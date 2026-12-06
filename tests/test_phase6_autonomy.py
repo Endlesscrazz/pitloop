@@ -651,7 +651,10 @@ class Phase6AutonomyTests(unittest.TestCase):
                     m.transition_task("bs-repo", "t-hold-fg", "held", source="hold:cli", reason="hold during run")
                 return BackendHandle(backend="container", container_id="c-1", exit_code=0, message="ok")
 
-            with mock.patch("ocx.containers.ContainerBackend.launch", new=concurrent_hold_launch):
+            with (
+                mock.patch("ocx.containers.ContainerBackend.is_available", return_value=True),
+                mock.patch("ocx.containers.ContainerBackend.launch", new=concurrent_hold_launch),
+            ):
                 code, out, err = self._run_cli([
                     "--db", str(db), "--state-out", str(st),
                     "run", "t-hold-fg", "--backend", "container", "--json",
@@ -681,6 +684,7 @@ class Phase6AutonomyTests(unittest.TestCase):
                 return real_transition(self_sm, project, task_id, to_state, **kwargs)
 
             with (
+                mock.patch("ocx.containers.ContainerBackend.is_available", return_value=True),
                 mock.patch(
                     "ocx.containers.ContainerBackend.launch",
                     return_value=BackendHandle(backend="container", container_id="c-race", exit_code=0, message="ok"),

@@ -37,6 +37,8 @@ Open `docs/architecture-overview.html` in any browser for the full visual system
 
 ## Quickstart
 
+**Supported platforms:** macOS and Linux (Windows via WSL2).
+
 ### Install with `uv` (recommended)
 
 ```bash
@@ -102,7 +104,7 @@ PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   python3 -m unittest discover -s tests -p 'test_*.py'
 rm -rf "$TMPD"
 
-# Claude Code mod formatter suite (330 tests, Node 20+)
+# Claude Code mod formatter suite (330 tests, Node 22.18+ / 24+)
 node --test mod/ocx-mod/hooks/format.test.mjs
 ```
 
