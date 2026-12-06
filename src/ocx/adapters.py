@@ -1,0 +1,457 @@
+"""Build symmetric launch plans for replaceable coding harnesses."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+import os
+from pathlib import Path
+
+from .schema import ExecutorKind, LaunchPlan, TaskContract
+
+from .harnesses import HarnessSpec, resolve_harness_spec
+
+DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
+DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
+DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+
+SAFE_ENV_PASSTHROUGH = frozenset({
+    "PATH", "HOME", "USER", "SHELL", "TERM", "COLORTERM", "LANG", "LC_ALL",
+    "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME",
+    "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID",
+    "HERDR_PANE_ID",
+})
+SECRET_ENV_PATTERNS = (
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH", "COOKIE",
+    "AZURE_", "AWS_", "DATABASE_URL",
+)
+
+
+def build_worker_env(
+    contract: TaskContract,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    db_path: Path | None = None,
+    state_path: Path | None = None,
+    scrub: bool = False,
+    offline_packages: bool = False,
+) -> dict[str, str]:
+    """Copy the chosen environment and replace inherited OCX task markers."""
+    source = os.environ if base_env is None else base_env
+    if scrub:
+        worker_env = {
+            name: value
+            for name, value in source.items()
+            if name in SAFE_ENV_PASSTHROUGH
+            and not any(pattern in name.upper() for pattern in SECRET_ENV_PATTERNS)
+        }
+        if offline_packages:
+            worker_env.update({
+                "npm_config_offline": "true",
+                "NPM_CONFIG_OFFLINE": "true",
+                "PIP_NO_INDEX": "1",
+                "UV_OFFLINE": "1",
+            })
+    else:
+        worker_env = {
+            name: value for name, value in source.items()
+            if not name.startswith("OCX_")
+        }
+    worker_env.update({
+        "OCX_ROLE": "executor",
+        "OCX_PROJECT": contract.project,
+        "OCX_TASK_ID": contract.task_id,
+        "OCX_TIER": str(contract.tier),
+    })
+    if db_path is not None:
+        worker_env["OCX_DB_PATH"] = str(db_path)
+    if state_path is not None:
+        worker_env["OCX_STATE_PATH"] = str(state_path)
+    return worker_env
+
+
+class HarnessAdapter(ABC):
+    """Translate a task contract into a harness launch plan."""
+
+    @property
+    @abstractmethod
+    def kind(self) -> ExecutorKind:
+        """Return the harness family."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def default_model(self) -> str:
+        """Return the model used when the contract has no override."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        """Return the command, environment, and working directory."""
+        raise NotImplementedError
+
+
+class ClaudeAdapter(HarnessAdapter):
+    """Build Claude Code commands (full parity by default; optional symmetric restriction)."""
+
+    kind: ExecutorKind = "claude"
+
+    def __init__(self, default_model: str = DEFAULT_CLAUDE_MODEL) -> None:
+        self._default_model = default_model
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        model = contract.model or self.default_model
+        cwd = contract.worktree or contract.repo_root
+        harness_args = ("--model", model, "--effort", effort)
+        prompt_args = (prompt_text,) if prompt_text else ()
+        return LaunchPlan(
+            executor=self.kind,
+            model=model,
+            argv=("claude", *harness_args, *prompt_args),
+            herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
+            herdr_kind=self.kind,
+            herdr_args=(*harness_args, *prompt_args),
+            env=build_worker_env(
+                contract,
+                base_env=base_env,
+                db_path=db_path,
+                state_path=state_path,
+                scrub=restricted,
+                offline_packages=restricted,
+            ),
+            cwd=cwd,
+            prompt_path=str(prompt_path) if prompt_path is not None else None,
+            prompt_text=prompt_text or None,
+        )
+
+
+class CodexAdapter(HarnessAdapter):
+    """Build Codex commands with full capability parity by default (restricted only on opt-in)."""
+
+    kind: ExecutorKind = "codex"
+    default_model = DEFAULT_CODEX_MODEL
+
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        model = contract.model or self.default_model
+        cwd = contract.worktree or contract.repo_root
+        sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
+        notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
+        harness_args = ("--model", model, *notify_args, *sandbox_args)
+        prompt_args = (prompt_text,) if prompt_text else ()
+        return LaunchPlan(
+            executor=self.kind,
+            model=model,
+            argv=("codex", *harness_args, "--cd", cwd, *prompt_args),
+            herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
+            herdr_kind=self.kind,
+            herdr_args=(*harness_args, *prompt_args),
+            env=build_worker_env(
+                contract,
+                base_env=base_env,
+                db_path=db_path,
+                state_path=state_path,
+                scrub=restricted,
+                offline_packages=restricted,
+            ),
+            cwd=cwd,
+            prompt_path=str(prompt_path) if prompt_path is not None else None,
+            prompt_text=prompt_text or None,
+        )
+
+
+class AgyAdapter(HarnessAdapter):
+    """Build Antigravity commands with full parity and optional sandbox mode."""
+
+    kind: ExecutorKind = "agy"
+
+    def __init__(self, default_model: str = DEFAULT_AGY_MODEL) -> None:
+        self._default_model = default_model
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        model = contract.model or self.default_model
+        cwd = contract.worktree or contract.repo_root
+        sandbox_args = ("--sandbox", "--mode", "accept-edits") if restricted else ("--mode", "auto")
+        harness_args = ("--model", model, "--effort", effort, *sandbox_args)
+        prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
+        return LaunchPlan(
+            executor=self.kind,
+            model=model,
+            argv=("agy", *harness_args, *prompt_args),
+            herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
+            herdr_kind="agy",
+            herdr_args=(*harness_args, *prompt_args),
+            env=build_worker_env(
+                contract,
+                base_env=base_env,
+                db_path=db_path,
+                state_path=state_path,
+                scrub=restricted,
+                offline_packages=restricted,
+            ),
+            cwd=cwd,
+            prompt_path=str(prompt_path) if prompt_path is not None else None,
+            prompt_text=prompt_text or None,
+        )
+
+
+class GeminiAdapter(HarnessAdapter):
+    """Build stock Gemini CLI commands with optional sandbox mode."""
+
+    kind: ExecutorKind = "gemini"
+
+    def __init__(self, default_model: str = DEFAULT_GEMINI_MODEL) -> None:
+        self._default_model = default_model
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        model = contract.model or self.default_model
+        approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
+        harness_args = ("--model", model, *approval_args)
+        prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
+        return LaunchPlan(
+            executor=self.kind,
+            model=model,
+            argv=("gemini", *harness_args, *prompt_args),
+            herdr_kind="gemini",
+            herdr_args=(*harness_args, *prompt_args),
+            herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
+            env=build_worker_env(
+                contract, base_env=base_env, db_path=db_path, state_path=state_path,
+                scrub=restricted, offline_packages=restricted,
+            ),
+            cwd=contract.worktree or contract.repo_root,
+            prompt_path=str(prompt_path) if prompt_path is not None else None,
+            prompt_text=prompt_text or None,
+        )
+
+
+class CustomHarnessAdapter(HarnessAdapter):
+    """Build launch plans from a declarative HarnessSpec registered in config.json."""
+
+    def __init__(self, spec: HarnessSpec, model_override: str | None = None) -> None:
+        self._spec = spec
+        self._default_model = model_override or spec.default_model
+
+    @property
+    def kind(self) -> ExecutorKind:
+        return self._spec.name
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        prompt_path: Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        effort: str = "high",
+        restricted: bool = False,
+    ) -> LaunchPlan:
+        model = contract.model or self.default_model
+        cwd = contract.worktree or contract.repo_root
+        if restricted and not self._spec.restricted_argv_template:
+            raise ValueError(
+                f"Custom harness {self.kind!r} cannot run with --restricted unless "
+                f"harnesses.{self.kind}.restricted_argv_template is configured"
+            )
+        chosen_template = self._spec.restricted_argv_template if restricted else self._spec.argv_template
+        if chosen_template:
+            expanded: list[str] = []
+            for tok in chosen_template:
+                val = (
+                    tok.replace("{model}", model)
+                    .replace("{cwd}", cwd)
+                    .replace("{effort}", effort)
+                    .replace("{prompt}", prompt_text)
+                )
+                if tok == "{prompt}" and not prompt_text:
+                    continue
+                expanded.append(val)
+            argv = (self._spec.executable, *expanded)
+            herdr_args = tuple(expanded)
+        else:
+            prompt_args = (prompt_text,) if prompt_text else ()
+            herdr_args = ("--model", model, *prompt_args)
+            argv = (self._spec.executable, *herdr_args)
+        return LaunchPlan(
+            executor=self.kind,
+            model=model,
+            argv=argv,
+            herdr_prompt_slot=(2, 3) if prompt_text and not chosen_template else None,
+            herdr_kind=self._spec.herdr_kind,
+            herdr_args=herdr_args,
+            env=build_worker_env(
+                contract,
+                base_env=base_env,
+                db_path=db_path,
+                state_path=state_path,
+                scrub=restricted,
+                offline_packages=restricted,
+            ),
+            cwd=cwd,
+            prompt_path=str(prompt_path) if prompt_path is not None else None,
+            prompt_text=prompt_text or None,
+        )
+
+
+def get_adapter(executor: str, *, custom_harnesses: Mapping[str, Any] | None = None) -> HarnessAdapter:
+    """Return the adapter for any built-in or user-registered harness name or alias."""
+    spec, alias_model = resolve_harness_spec(executor, custom=custom_harnesses)
+    if spec.name == "claude":
+        return ClaudeAdapter(alias_model or spec.default_model)
+    if spec.name == "codex":
+        return CodexAdapter()
+    if spec.name == "agy":
+        return AgyAdapter(alias_model or spec.default_model)
+    if spec.name == "gemini":
+        return GeminiAdapter(alias_model or spec.default_model)
+    return CustomHarnessAdapter(spec, model_override=alias_model)
+
+
+def ensure_claude_worktree_trusted(
+    repo_root: Path | str,
+    worktree_path: Path | str,
+    *,
+    claude_json_path: Path | None = None,
+) -> bool:
+    """Inherit Claude Code folder trust for a child worktree ONLY if parent repo_root is already trusted."""
+    import json
+    import tempfile
+
+    cfg_path = (Path.home() / ".claude.json") if claude_json_path is None else Path(claude_json_path)
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return False
+
+    repo_candidates = [str(Path(repo_root)), str(Path(repo_root).resolve())]
+    parent_entry = None
+    for candidate in repo_candidates:
+        item = projects.get(candidate)
+        if isinstance(item, dict) and item.get("hasTrustDialogAccepted") is True:
+            parent_entry = item
+            break
+    if parent_entry is None:
+        return False
+
+    wt_keys = list(dict.fromkeys([str(Path(worktree_path)), str(Path(worktree_path).resolve())]))
+    changed = False
+    for wt_key in wt_keys:
+        existing = projects.get(wt_key)
+        if isinstance(existing, dict) and existing.get("hasTrustDialogAccepted") is True:
+            continue
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        merged.setdefault("allowedTools", [])
+        merged.setdefault("disabledMcpjsonServers", [])
+        merged.setdefault("enabledMcpjsonServers", [])
+        merged.setdefault("mcpContextUris", [])
+        merged.setdefault("mcpServers", {})
+        merged["hasTrustDialogAccepted"] = True
+        merged["hasClaudeMdExternalIncludesApproved"] = bool(
+            parent_entry.get("hasClaudeMdExternalIncludesApproved", False)
+        )
+        merged["hasClaudeMdExternalIncludesWarningShown"] = bool(
+            parent_entry.get("hasClaudeMdExternalIncludesWarningShown", False)
+        )
+        projects[wt_key] = merged
+        changed = True
+
+    if not changed:
+        return False
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cfg_path.parent,
+            prefix=".claude.json.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, cfg_path)
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        return False
+    return True

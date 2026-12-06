@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pitloop Engine &amp; Portable Profile Architecture</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --paper: #f7f7f5;
+      --surface: #ffffff;
+      --ink: #1e293b;
+      --muted: #475569;
+      --subtle: #64748b;
+      --line: rgba(30, 41, 59, 0.14);
+      --line-strong: rgba(30, 41, 59, 0.28);
+      --teal: #0f766e;
+      --teal-soft: rgba(15, 118, 110, 0.06);
+      --teal-border: rgba(15, 118, 110, 0.42);
+      --amber: #b45309;
+      --amber-soft: rgba(180, 83, 9, 0.07);
+      --amber-border: rgba(180, 83, 9, 0.46);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      --font-display: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    html {
+      background: var(--paper);
+      color: var(--ink);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--paper);
+      color: var(--ink);
+      line-height: 1.55;
+      min-height: 100vh;
+      padding: 2.5rem 1.5rem 3.5rem;
+      overflow-x: hidden;
+    }
+
+    .page {
+      max-width: 1160px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2.75rem;
+    }
+
+    .page > * {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .doc-header {
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 1.35rem;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--teal);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-display);
+      font-size: clamp(1.55rem, 2.3vw + 0.85rem, 2.15rem);
+      font-weight: 650;
+      letter-spacing: -0.025em;
+      line-height: 1.18;
+      color: var(--ink);
+      margin-bottom: 0.6rem;
+    }
+
+    .lead {
+      max-width: 72ch;
+      font-size: 0.98rem;
+      color: var(--muted);
+    }
+
+    .diagram-section {
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      min-width: 0;
+      width: 100%;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem 1.25rem;
+    }
+
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--subtle);
+    }
+
+    h2 {
+      font-family: var(--font-display);
+      font-size: clamp(1.15rem, 1.4vw + 0.65rem, 1.42rem);
+      font-weight: 620;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .figure-frame {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 1rem 1rem 0.9rem;
+      min-width: 0;
+      width: 100%;
+      max-width: 100%;
+    }
+
+    .svg-scroll {
+      width: 100%;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border-radius: 6px;
+    }
+
+    .diagram-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 760px;
+    }
+
+    .legend {
+      list-style: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem 1.35rem;
+      margin-top: 0.85rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--line);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .legend li {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .swatch {
+      display: inline-block;
+      width: 14px;
+      height: 10px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .swatch-teal {
+      background: var(--teal-soft);
+      border: 1.5px solid var(--teal);
+    }
+
+    .swatch-amber {
+      background: var(--amber-soft);
+      border: 1.5px solid var(--amber);
+    }
+
+    .swatch-slate {
+      background: var(--surface);
+      border: 1.5px solid var(--line-strong);
+    }
+
+    .swatch-line-solid {
+      width: 20px;
+      height: 0;
+      border-top: 2px solid var(--teal);
+      border-radius: 0;
+    }
+
+    .swatch-line-dashed {
+      width: 20px;
+      height: 0;
+      border-top: 2px dashed var(--subtle);
+      border-radius: 0;
+    }
+
+    .swatch-line-amber {
+      width: 20px;
+      height: 0;
+      border-top: 2px dashed var(--amber);
+      border-radius: 0;
+    }
+
+    .caption {
+      font-size: 0.9rem;
+      color: var(--muted);
+      max-width: 82ch;
+    }
+
+    .caption strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .caption code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      background: rgba(30, 41, 59, 0.06);
+      padding: 0.08em 0.34em;
+      border-radius: 3px;
+      color: var(--ink);
+    }
+
+    .scroll-hint {
+      display: none;
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--subtle);
+      margin-top: 0.45rem;
+    }
+
+    .doc-footer {
+      border-top: 1px solid var(--line);
+      padding-top: 1rem;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--subtle);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem 1rem;
+    }
+
+    @media (max-width: 820px) {
+      body {
+        padding: 1.5rem 0.9rem 2.5rem;
+      }
+
+      .figure-frame {
+        padding: 0.75rem;
+      }
+
+      .scroll-hint {
+        display: block;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+        padding: 0.5in;
+      }
+
+      .figure-frame {
+        break-inside: avoid;
+        border-color: #cbd5e1;
+      }
+
+      .svg-scroll {
+        overflow: visible;
+      }
+
+      .diagram-svg {
+        min-width: 0;
+        width: 100%;
+      }
+
+      .scroll-hint {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="doc-header">
+      <p class="eyebrow">Architecture Overview · Pitloop &amp; Portable Profile</p>
+      <h1>Pitloop Engine vs. Private Portable Profile &amp; Cutover Plan</h1>
+      <p class="lead">
+        Pitloop separates reusable open-source execution logic from private personal configuration.
+        The control plane runs headless with Python standard library only, reads pure data from a private
+        profile repository, enforces hard isolation between work and personal trees, and migrates from
+        <code>ocx v2</code> through a byte-exact reversible cutover.
+      </p>
+    </header>
+
+    <!-- DIAGRAM 1 -->
+    <section class="diagram-section" aria-labelledby="sec-arch-heading">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Diagram 01 · Layered System Architecture</p>
+          <h2 id="sec-arch-heading">Pitloop Engine vs. Private Portable Profile Architecture</h2>
+        </div>
+        <p class="section-kicker">4 Layers · 12 Components · Hard Tree Isolation</p>
+      </div>
+
+      <figure class="figure-frame">
+        <div class="svg-scroll">
+          <svg class="diagram-svg" viewBox="0 0 1120 732" xmlns="http://www.w3.org/2000/svg"
+               role="img" aria-labelledby="arch-title arch-desc">
+            <title id="arch-title">Pitloop Engine versus Private Portable Profile Architecture</title>
+            <desc id="arch-desc">
+              Four-layer architecture diagram. Layer 1 shows You connecting to Master-planner with an always-on
+              Goal Progress strip via optional pitloop-mod, and Project Planners with an auto-appear and auto-clear
+              alert banner across Claude Code, Codex CLI, and Antigravity. Layer 2 shows the headless open-source
+              stdlib-only Pitloop control plane: skill-match under 15 milliseconds, models.toml Router plus
+              delegate-run, goals Rollup plus state.json, and verify plus Opposite-Family Critic and clean --into.
+              Layer 3 shows the private pure-data repository my-pitloop-profile containing profile.toml, models.toml,
+              topology.toml, guardrails.toml, and skills including /moonshot plus 14 universal skills, alongside
+              contexts/work.toml and contexts/personal.toml separated by a hard tree isolation wall. Layer 4 shows
+              isolated Git worktrees and containers alongside the sidecar-safe SQLite ledger ocx.db.
+            </desc>
+
+            <defs>
+              <pattern id="arch-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+                <circle cx="1.5" cy="1.5" r="0.85" fill="rgba(30,41,59,0.085)"/>
+              </pattern>
+              <marker id="arch-arrow-slate" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+              </marker>
+              <marker id="arch-arrow-teal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#0f766e"/>
+              </marker>
+              <marker id="arch-arrow-amber" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#b45309"/>
+              </marker>
+            </defs>
+
+            <!-- Paper background + subtle engineering dot grid -->
+            <rect width="1120" height="732" fill="#f7f7f5"/>
+            <rect width="1120" height="732" fill="url(#arch-dots)" opacity="0.6"/>
+
+            <!-- Left vertical stack direction spine -->
+            <line x1="22" y1="74" x2="22" y2="660" stroke="rgba(30,41,59,0.20)" stroke-width="1"/>
+            <polygon points="22,66 18,75 26,75" fill="rgba(30,41,59,0.34)"/>
+            <polygon points="22,668 18,659 26,659" fill="rgba(30,41,59,0.34)"/>
+            <text x="16" y="368" fill="#64748b" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace"
+                  letter-spacing="0.16em" text-anchor="middle"
+                  transform="rotate(-90 16 368)">INTERACTIVE &#8593;   &#183;   ISOLATED &#8595;</text>
+
+            <!-- ==================== LAYER BANDS (Z-ORDER: BEFORE ARROWS & NODES) ==================== -->
+
+            <!-- Band L1: Human & Interactive Planners -->
+            <rect x="44" y="24" width="1044" height="132" rx="8"
+                  fill="#ffffff" stroke="rgba(30,41,59,0.16)" stroke-width="1"/>
+            <text x="64" y="56" fill="#0f766e" font-size="10.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.12em">L1 · PLANNERS</text>
+            <text x="64" y="77" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Human &amp;</text>
+            <text x="64" y="95" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Interactive</text>
+            <text x="64" y="117" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace">Claude Code</text>
+            <text x="64" y="132" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace">Codex · Antigravity</text>
+            <text x="1068" y="42" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace"
+                  text-anchor="end">Interactive harness sessions · Human steering &amp; status surfaces</text>
+
+            <!-- Band L2: Headless Pitloop Control Plane (Focal Teal Band) -->
+            <rect x="44" y="196" width="1044" height="140" rx="8"
+                  fill="rgba(15,118,110,0.045)" stroke="rgba(15,118,110,0.42)" stroke-width="1.2"/>
+            <text x="64" y="230" fill="#0f766e" font-size="10.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.12em">L2 · ENGINE</text>
+            <text x="64" y="251" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Pitloop</text>
+            <text x="64" y="269" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Control Plane</text>
+            <text x="64" y="291" fill="#0f766e" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace">OSS Core</text>
+            <text x="64" y="306" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace">stdlib-only CLI</text>
+            <text x="196" y="216" fill="#0f766e" font-size="10" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace"
+                  text-anchor="start">OSS Core · Python stdlib-only · Headless</text>
+
+            <!-- Band L3: Private Portable Profile Repo (Dashed Data Boundary) -->
+            <rect x="44" y="382" width="1044" height="166" rx="8"
+                  fill="rgba(30,41,59,0.018)" stroke="rgba(30,41,59,0.22)" stroke-width="1" stroke-dasharray="6,4"/>
+            <text x="64" y="418" fill="#475569" font-size="10.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.12em">L3 · PROFILE</text>
+            <text x="64" y="439" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Private</text>
+            <text x="64" y="457" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Portable Repo</text>
+            <text x="64" y="479" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, Consolas, monospace">my-pitloop-profile</text>
+            <text x="64" y="494" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, Consolas, monospace">Pure data · Git repo</text>
+            <text x="64" y="509" fill="#64748b" font-size="9.5" font-family="ui-monospace, Menlo, Consolas, monospace">Zero engine code</text>
+
+            <!-- Band L4: Isolated Execution & Ledger -->
+            <rect x="44" y="592" width="1044" height="116" rx="8"
+                  fill="#ffffff" stroke="rgba(30,41,59,0.16)" stroke-width="1"/>
+            <text x="64" y="624" fill="#475569" font-size="10.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.12em">L4 · RUNTIME</text>
+            <text x="64" y="645" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Isolated</text>
+            <text x="64" y="663" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Execution</text>
+            <text x="64" y="684" fill="#64748b" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace">Sandboxed + SQLite</text>
+
+            <!-- ==================== CONNECTORS (DRAWN BEFORE NODES, ZERO CROSSINGS) ==================== -->
+
+            <!-- 1. You -> Master-planner -->
+            <line x1="316" y1="94" x2="364" y2="94" stroke="#0f766e" stroke-width="1.6" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 2. Master-planner -> Project Planners -->
+            <line x1="690" y1="94" x2="738" y2="94" stroke="#475569" stroke-width="1.4" marker-end="url(#arch-arrow-slate)"/>
+
+            <!-- 3. Master-planner -> models.toml Router (downward dispatch) -->
+            <line x1="511" y1="138" x2="511" y2="222" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 4. goals Rollup -> Master-planner (dashed upward state.json) -->
+            <line x1="668" y1="230" x2="668" y2="146" stroke="#0f766e" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 5. goals Rollup -> Project Planners (dashed upward alerts) -->
+            <line x1="796" y1="230" x2="796" y2="146" stroke="#b45309" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-amber)"/>
+
+            <!-- 6. Project Planners -> verify + Critic (downward verify) -->
+            <line x1="969" y1="138" x2="969" y2="222" stroke="#475569" stroke-width="1.4" marker-end="url(#arch-arrow-slate)"/>
+
+            <!-- 7. Shared Config & skills/ -> skill-match (dashed read up) -->
+            <line x1="295" y1="428" x2="295" y2="326" stroke="#0f766e" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 8. Shared Config & skills/ -> models.toml Router (dashed read up) -->
+            <line x1="511" y1="428" x2="511" y2="326" stroke="#0f766e" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 9. contexts/work.toml -> goals Rollup (dashed read up) -->
+            <line x1="735" y1="436" x2="735" y2="326" stroke="#475569" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-slate)"/>
+
+            <!-- 10. contexts/personal.toml -> verify + Critic (dashed read up) -->
+            <line x1="979" y1="436" x2="979" y2="326" stroke="#475569" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow-slate)"/>
+
+            <!-- 11. models.toml Router -> Git Worktrees & Containers (central corridor lane x=612, solid teal) -->
+            <path d="M 588,318 V 342 Q 588,350 596,350 H 604 Q 612,350 612,358 V 562 Q 612,570 604,570 H 404 Q 396,570 396,578 V 606"
+                  fill="none" stroke="#0f766e" stroke-width="1.6" marker-end="url(#arch-arrow-teal)"/>
+
+            <!-- 12. goals Rollup -> SQLite Ledger (central corridor lane x=630, solid slate) -->
+            <path d="M 668,318 V 342 Q 668,350 660,350 H 638 Q 630,350 630,358 V 562 Q 630,570 638,570 H 849 Q 857,570 857,578 V 606"
+                  fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arch-arrow-slate)"/>
+
+            <!-- ==================== MASKED CONNECTOR LABELS ==================== -->
+
+            <!-- Gap L1-L2 labels (y=166..184) -->
+            <rect x="478" y="166" width="66" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="511" y="178" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">dispatch</text>
+
+            <rect x="629" y="166" width="78" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="668" y="178" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">state.json</text>
+
+            <rect x="769" y="166" width="54" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="796" y="178" fill="#b45309" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">alerts</text>
+
+            <rect x="942" y="166" width="54" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="969" y="178" fill="#475569" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">verify</text>
+
+            <!-- Gap L2-L3 labels (y=350..368) -->
+            <rect x="265" y="350" width="60" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="295" y="362" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">skills/</text>
+
+            <rect x="467" y="350" width="88" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="511" y="362" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">TOML config</text>
+
+            <rect x="695" y="350" width="80" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="735" y="362" fill="#475569" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">active work</text>
+
+            <rect x="927" y="350" width="104" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="979" y="362" fill="#475569" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">active personal</text>
+
+            <!-- Gap L3-L4 labels (y=561..579) -->
+            <rect x="448" y="561" width="100" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="498" y="573" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">delegate-run</text>
+
+            <rect x="694" y="561" width="108" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="748" y="573" fill="#475569" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">ledger writes</text>
+
+            <!-- ==================== LAYER 1 NODES ==================== -->
+
+            <!-- N1: You -->
+            <rect x="196" y="58" width="120" height="72" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+            <text x="256" y="90" fill="#1e293b" font-size="14.5" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">You</text>
+            <text x="256" y="110" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Goals &amp; review</text>
+
+            <!-- N2: Master-planner (Teal Focal Node) -->
+            <rect x="372" y="50" width="318" height="88" rx="6" fill="#ffffff"/>
+            <rect x="372" y="50" width="318" height="88" rx="6" fill="rgba(15,118,110,0.065)" stroke="#0f766e" stroke-width="1.4"/>
+            <rect x="384" y="59" width="114" height="16" rx="3" fill="#ffffff" stroke="rgba(15,118,110,0.38)" stroke-width="0.9"/>
+            <text x="441" y="70" fill="#0f766e" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">ALWAYS-ON STRIP</text>
+            <text x="531" y="98" fill="#1e293b" font-size="14.5" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Master-planner</text>
+            <text x="531" y="118" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Goal Progress via optional pitloop-mod</text>
+
+            <!-- N3: Project Planners -->
+            <rect x="746" y="50" width="322" height="88" rx="6" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <rect x="758" y="59" width="96" height="16" rx="3" fill="#fffbeb" stroke="rgba(180,83,9,0.45)" stroke-width="0.9"/>
+            <text x="806" y="70" fill="#b45309" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">ALERT BANNER</text>
+            <text x="907" y="98" fill="#1e293b" font-size="14.5" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Project Planners</text>
+            <text x="907" y="118" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Auto-appear / auto-clear alert banner</text>
+
+            <!-- ==================== LAYER 2 NODES ==================== -->
+
+            <!-- N4: skill-match -->
+            <rect x="196" y="230" width="198" height="88" rx="6" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+            <text x="295" y="259" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">skill-match</text>
+            <text x="295" y="280" fill="#0f766e" font-size="11" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">&lt; 15 ms lookup</text>
+            <text x="295" y="299" fill="#475569" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Prompt to skill route</text>
+
+            <!-- N5: models.toml Router + delegate-run -->
+            <rect x="412" y="230" width="198" height="88" rx="6" fill="#ffffff" stroke="#0f766e" stroke-width="1.4"/>
+            <text x="511" y="259" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">models.toml Router</text>
+            <text x="511" y="280" fill="#0f766e" font-size="11" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">+ delegate-run</text>
+            <text x="511" y="299" fill="#475569" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Pool &amp; tier dispatch</text>
+
+            <!-- N6: goals Rollup + state.json -->
+            <rect x="648" y="230" width="198" height="88" rx="6" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+            <text x="747" y="259" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">goals Rollup</text>
+            <text x="747" y="280" fill="#0f766e" font-size="11" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">+ state.json</text>
+            <text x="747" y="299" fill="#475569" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Goal &amp; alert rollup</text>
+
+            <!-- N7: verify + Opposite-Family Critic + clean --into -->
+            <rect x="870" y="230" width="198" height="88" rx="6" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+            <text x="969" y="259" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">verify + Critic</text>
+            <text x="969" y="280" fill="#b45309" font-size="10.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Opposite-Family Critic</text>
+            <text x="969" y="299" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">+ clean --into</text>
+
+            <!-- ==================== LAYER 3 NODES + HARD TREE ISOLATION WALL ==================== -->
+
+            <!-- N8: Shared Portable Config & skills/ -->
+            <rect x="196" y="428" width="400" height="104" rx="6" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <text x="210" y="449" fill="#64748b" font-size="9" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.09em">CORE CONFIG (TOML)</text>
+            <text x="210" y="473" fill="#1e293b" font-size="10.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">profile.toml · models.toml</text>
+            <text x="210" y="494" fill="#1e293b" font-size="10.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">topology.toml · guardrails.toml</text>
+            <text x="210" y="516" fill="#64748b" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Shared defaults &amp; safety fences</text>
+
+            <line x1="438" y1="442" x2="438" y2="518" stroke="rgba(30,41,59,0.14)" stroke-width="1"/>
+
+            <text x="450" y="449" fill="#0f766e" font-size="9" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" letter-spacing="0.09em">SKILLS/</text>
+            <text x="450" y="473" fill="#0f766e" font-size="11.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">/moonshot</text>
+            <text x="450" y="494" fill="#1e293b" font-size="10.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">+ 14 universal skills</text>
+            <text x="450" y="516" fill="#64748b" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">Reusable playbooks</text>
+
+            <!-- Hard Tree Isolation Wall (Amber Focal Boundary between work.toml & personal.toml) -->
+            <rect x="761" y="408" width="192" height="19" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.1"/>
+            <text x="857" y="421" fill="#b45309" font-size="9" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.07em">HARD TREE ISOLATION WALL</text>
+            <line x1="854" y1="427" x2="854" y2="536" stroke="#b45309" stroke-width="2"/>
+            <line x1="860" y1="427" x2="860" y2="536" stroke="#b45309" stroke-width="2" stroke-dasharray="5,3"/>
+            <rect x="830" y="472" width="54" height="19" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1"/>
+            <text x="857" y="484.5" fill="#b45309" font-size="8" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.05em">NO LEAK</text>
+
+            <!-- N9: contexts/work.toml -->
+            <rect x="646" y="436" width="178" height="92" rx="6" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <rect x="658" y="446" width="66" height="15" rx="2" fill="#f1f5f9" stroke="rgba(71,85,105,0.32)" stroke-width="0.8"/>
+            <text x="691" y="456.5" fill="#475569" font-size="8" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">WORK TREE</text>
+            <text x="735" y="484" fill="#1e293b" font-size="12" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">contexts/work.toml</text>
+            <text x="735" y="506" fill="#64748b" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Scoped work rules &amp; roots</text>
+
+            <!-- N10: contexts/personal.toml -->
+            <rect x="890" y="436" width="178" height="92" rx="6" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <rect x="902" y="446" width="88" height="15" rx="2" fill="#f1f5f9" stroke="rgba(71,85,105,0.32)" stroke-width="0.8"/>
+            <text x="946" y="456.5" fill="#475569" font-size="8" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">PERSONAL TREE</text>
+            <text x="979" y="484" fill="#1e293b" font-size="11.2" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">contexts/personal.toml</text>
+            <text x="979" y="506" fill="#64748b" font-size="10.5"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Scoped personal roots</text>
+
+            <!-- ==================== LAYER 4 NODES ==================== -->
+
+            <!-- N11: Git Worktrees & Containers -->
+            <rect x="196" y="614" width="400" height="76" rx="6" fill="#f8fafc" stroke="#0f766e" stroke-width="1.2"/>
+            <rect x="208" y="623" width="60" height="15" rx="2" fill="#ffffff" stroke="rgba(15,118,110,0.40)" stroke-width="0.8"/>
+            <text x="238" y="633.5" fill="#0f766e" font-size="8" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">SANDBOX</text>
+            <text x="396" y="654" fill="#1e293b" font-size="14.5" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Git Worktrees &amp; Containers</text>
+            <text x="396" y="674" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Isolated branch &amp; filesystem per executor packet</text>
+
+            <!-- N12: SQLite Ledger (ocx.db) -->
+            <rect x="646" y="614" width="422" height="76" rx="6" fill="#f8fafc" stroke="#475569" stroke-width="1.2"/>
+            <rect x="658" y="623" width="54" height="15" rx="2" fill="#ffffff" stroke="rgba(71,85,105,0.38)" stroke-width="0.8"/>
+            <text x="685" y="633.5" fill="#475569" font-size="8" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">LEDGER</text>
+            <text x="857" y="654" fill="#1e293b" font-size="14.5" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">SQLite Ledger (ocx.db)</text>
+            <text x="857" y="674" fill="#475569" font-size="10.5"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Sidecar-safe tables · runs, locks &amp; verify receipts</text>
+          </svg>
+        </div>
+
+        <p class="scroll-hint">Scroll diagram horizontally on narrow screens to keep labels legible.</p>
+
+        <ul class="legend" aria-label="Diagram 1 legend">
+          <li><span class="swatch swatch-teal" aria-hidden="true"></span>Pitloop OSS core &amp; primary control surface</li>
+          <li><span class="swatch swatch-amber" aria-hidden="true"></span>Hard isolation wall, alerts &amp; opposite-family critic</li>
+          <li><span class="swatch swatch-slate" aria-hidden="true"></span>Profile data, planners &amp; runtime persistence</li>
+          <li><span class="swatch swatch-line-solid" aria-hidden="true"></span>Active command / execution path</li>
+          <li><span class="swatch swatch-line-dashed" aria-hidden="true"></span>Read-only config load or async status push</li>
+        </ul>
+      </figure>
+
+      <p class="caption">
+        <strong>How the four layers cooperate:</strong> You steer work in Claude Code, Codex CLI, or Antigravity
+        through a <code>Master-planner</code> and scoped <code>Project Planners</code>. The headless Pitloop control
+        plane reads shared TOML rules, skills, and exactly one active context file from <code>my-pitloop-profile</code>
+        — never crossing the hard tree isolation wall between <code>work.toml</code> and <code>personal.toml</code> —
+        then runs packets inside isolated worktrees or containers and records receipts in sidecar-safe
+        <code>ocx.db</code> tables.
+      </p>
+    </section>
+
+    <!-- DIAGRAM 2 -->
+    <section class="diagram-section" aria-labelledby="sec-cutover-heading">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Diagram 02 · Reversible Migration Pipeline</p>
+          <h2 id="sec-cutover-heading">Zero-Breakage Migration &amp; <code>ocx v2 &#8594; pitloop</code> Cutover Flow</h2>
+        </div>
+        <p class="section-kicker">5 Stages · SHA-256 Verified · Side-by-Side Coexistence</p>
+      </div>
+
+      <figure class="figure-frame">
+        <div class="svg-scroll">
+          <svg class="diagram-svg" viewBox="0 0 1120 340" xmlns="http://www.w3.org/2000/svg"
+               role="img" aria-labelledby="cutover-title cutover-desc">
+            <title id="cutover-title">Zero-Breakage Migration and ocx v2 to pitloop Cutover Flow</title>
+            <desc id="cutover-desc">
+              Five-stage left-to-right cutover pipeline. Stage 1 runs profile init --dry-run in a /tmp sandbox with
+              zero live writes. Stage 2 runs profile init --apply using fenced edits and SHA-256 backups while leaving
+              hand-written files and pinned plugins untouched. Stage 3 proves reversibility with profile eject matching
+              pre-apply SHA-256 hashes byte-for-byte. Stage 4 enters a dual-alias transition running pitloop and the
+              ocx2 alias side-by-side over the shared sidecar-safe ledger. Stage 5 retires ocx2 only after one full
+              week runs cleanly on pitloop.
+            </desc>
+
+            <defs>
+              <pattern id="cutover-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+                <circle cx="1.5" cy="1.5" r="0.85" fill="rgba(30,41,59,0.085)"/>
+              </pattern>
+              <marker id="cutover-arrow-slate" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+              </marker>
+              <marker id="cutover-arrow-teal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#0f766e"/>
+              </marker>
+              <marker id="cutover-arrow-amber" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="#b45309"/>
+              </marker>
+            </defs>
+
+            <!-- Paper background + subtle engineering dot grid -->
+            <rect width="1120" height="340" fill="#f7f7f5"/>
+            <rect width="1120" height="340" fill="url(#cutover-dots)" opacity="0.6"/>
+
+            <!-- ==================== PHASE ZONES (DRAWN BEFORE ARROWS & NODES) ==================== -->
+
+            <!-- Phase A: Reversible Safety Proof (Stages 1-3) -->
+            <rect x="26" y="34" width="636" height="224" rx="8"
+                  fill="rgba(180,83,9,0.025)" stroke="rgba(180,83,9,0.28)" stroke-width="1" stroke-dasharray="5,4"/>
+            <rect x="40" y="42" width="232" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="156" y="54" fill="#b45309" font-size="9.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.09em">PHASE A · REVERSIBLE SAFETY PROOF</text>
+
+            <!-- Phase B: Dual-Alias Cutover & Retirement (Stages 4-5) -->
+            <rect x="674" y="34" width="420" height="224" rx="8"
+                  fill="rgba(15,118,110,0.03)" stroke="rgba(15,118,110,0.32)" stroke-width="1"/>
+            <rect x="688" y="42" width="222" height="18" rx="3" fill="#f7f7f5"/>
+            <text x="799" y="54" fill="#0f766e" font-size="9.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.09em">PHASE B · DUAL-ALIAS CUTOVER</text>
+
+            <!-- ==================== CONNECTORS (DRAWN BEFORE NODES) ==================== -->
+
+            <!-- S1 -> S2 -->
+            <line x1="220" y1="164" x2="244" y2="164" stroke="#475569" stroke-width="1.5" marker-end="url(#cutover-arrow-slate)"/>
+
+            <!-- S2 -> S3 -->
+            <line x1="436" y1="164" x2="460" y2="164" stroke="#b45309" stroke-width="1.6" marker-end="url(#cutover-arrow-amber)"/>
+
+            <!-- S3 -> S4 (Verified Cutover Gate) -->
+            <line x1="652" y1="164" x2="676" y2="164" stroke="#0f766e" stroke-width="1.8" marker-end="url(#cutover-arrow-teal)"/>
+
+            <!-- S4 -> S5 -->
+            <line x1="868" y1="164" x2="892" y2="164" stroke="#0f766e" stroke-width="1.6" marker-end="url(#cutover-arrow-teal)"/>
+
+            <!-- Bottom Verification Return: S3 -> S2 (Byte-Exact SHA-256 Proof) -->
+            <path d="M 560,242 V 288 Q 560,296 552,296 H 352 Q 344,296 344,288 V 250"
+                  fill="none" stroke="#b45309" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#cutover-arrow-amber)"/>
+
+            <!-- Bottom Soak Gate: S4 -> S5 (1 Full Clean Week) -->
+            <path d="M 776,242 V 288 Q 776,296 784,296 H 984 Q 992,296 992,288 V 250"
+                  fill="none" stroke="#0f766e" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#cutover-arrow-teal)"/>
+
+            <!-- Masked Connector Labels -->
+            <rect x="366" y="286" width="172" height="20" rx="3" fill="#f7f7f5"/>
+            <text x="452" y="299" fill="#b45309" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">eject == pre-apply SHA-256</text>
+
+            <rect x="794" y="286" width="180" height="20" rx="3" fill="#f7f7f5"/>
+            <text x="884" y="299" fill="#0f766e" font-size="9.5" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">&gt;= 1 clean week on pitloop</text>
+
+            <!-- ==================== STAGE NODES ==================== -->
+
+            <!-- Stage 1: Dry-Run Sandbox -->
+            <rect x="36" y="86" width="184" height="156" rx="7" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <text x="48" y="106" fill="#475569" font-size="10" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">01</text>
+            <text x="208" y="106" fill="#64748b" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" letter-spacing="0.08em">SANDBOX</text>
+            <text x="128" y="132" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Dry-Run Sandbox</text>
+            <text x="128" y="150" fill="#64748b" font-size="11"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">/tmp preview</text>
+            <rect x="46" y="164" width="164" height="24" rx="4" fill="#f1f5f9" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+            <text x="128" y="179.5" fill="#1e293b" font-size="10.2" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">profile init --dry-run</text>
+            <text x="128" y="209" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Renders full target diff</text>
+            <text x="128" y="226" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Zero live file writes</text>
+
+            <!-- Stage 2: Fenced Apply + SHA-256 Backups -->
+            <rect x="252" y="86" width="184" height="156" rx="7" fill="#ffffff" stroke="#475569" stroke-width="1.2"/>
+            <text x="264" y="106" fill="#475569" font-size="10" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">02</text>
+            <text x="424" y="106" fill="#64748b" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" letter-spacing="0.08em">FENCED</text>
+            <text x="344" y="132" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Fenced Apply</text>
+            <text x="344" y="150" fill="#64748b" font-size="11"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">+ SHA-256 backups</text>
+            <rect x="262" y="164" width="164" height="24" rx="4" fill="#f1f5f9" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+            <text x="344" y="179.5" fill="#1e293b" font-size="10.2" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">profile init --apply</text>
+            <text x="344" y="209" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Hand-written files &amp;</text>
+            <text x="344" y="226" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">pinned plugins untouched</text>
+
+            <!-- Stage 3: Byte-Exact Eject Proof (Focal Amber Verification Gate) -->
+            <rect x="468" y="86" width="184" height="156" rx="7" fill="#ffffff"/>
+            <rect x="468" y="86" width="184" height="156" rx="7" fill="rgba(180,83,9,0.065)" stroke="#b45309" stroke-width="1.5"/>
+            <text x="480" y="106" fill="#b45309" font-size="10" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">03</text>
+            <text x="640" y="106" fill="#b45309" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" letter-spacing="0.08em">PROOF GATE</text>
+            <text x="560" y="132" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Byte-Exact Eject</text>
+            <text x="560" y="150" fill="#b45309" font-size="11" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Reversibility proof</text>
+            <rect x="478" y="164" width="164" height="24" rx="4" fill="#ffffff" stroke="rgba(180,83,9,0.42)" stroke-width="0.9"/>
+            <text x="560" y="179.5" fill="#92400e" font-size="10.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">profile eject</text>
+            <text x="560" y="209" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Restored tree matches</text>
+            <text x="560" y="226" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">pre-apply SHA-256</text>
+
+            <!-- Stage 4: Dual-Alias Transition (Focal Teal Active State) -->
+            <rect x="684" y="86" width="184" height="156" rx="7" fill="#ffffff"/>
+            <rect x="684" y="86" width="184" height="156" rx="7" fill="rgba(15,118,110,0.065)" stroke="#0f766e" stroke-width="1.5"/>
+            <text x="696" y="106" fill="#0f766e" font-size="10" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">04</text>
+            <text x="856" y="106" fill="#0f766e" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" letter-spacing="0.08em">COEXIST</text>
+            <text x="776" y="132" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Dual-Alias Run</text>
+            <text x="776" y="150" fill="#0f766e" font-size="11" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Side-by-side CLIs</text>
+            <rect x="694" y="164" width="164" height="24" rx="4" fill="#ffffff" stroke="rgba(15,118,110,0.42)" stroke-width="0.9"/>
+            <text x="776" y="179.5" fill="#0f766e" font-size="10.2" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">pitloop + ocx2 alias</text>
+            <text x="776" y="209" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Both entrypoints run on</text>
+            <text x="776" y="226" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">sidecar-safe ocx.db</text>
+
+            <!-- Stage 5: Retire ocx2 -->
+            <rect x="900" y="86" width="184" height="156" rx="7" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+            <text x="912" y="106" fill="#0f766e" font-size="10" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace">05</text>
+            <text x="1072" y="106" fill="#64748b" font-size="8.5" font-weight="700"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" letter-spacing="0.08em">STEADY STATE</text>
+            <text x="992" y="132" fill="#1e293b" font-size="14" font-weight="650"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Retire ocx2</text>
+            <text x="992" y="150" fill="#64748b" font-size="11"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">Single CLI cutover</text>
+            <rect x="910" y="164" width="164" height="24" rx="4" fill="#f1f5f9" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+            <text x="992" y="179.5" fill="#1e293b" font-size="10.2" font-weight="600"
+                  font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="middle">pitloop (sole CLI)</text>
+            <text x="992" y="209" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">Remove legacy alias after</text>
+            <text x="992" y="226" fill="#475569" font-size="11"
+                  font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" text-anchor="middle">1 full clean week</text>
+          </svg>
+        </div>
+
+        <p class="scroll-hint">Scroll diagram horizontally on narrow screens to keep labels legible.</p>
+
+        <ul class="legend" aria-label="Diagram 2 legend">
+          <li><span class="swatch swatch-amber" aria-hidden="true"></span>Byte-exact rollback proof gate</li>
+          <li><span class="swatch swatch-teal" aria-hidden="true"></span>Active dual-alias cutover &amp; steady state</li>
+          <li><span class="swatch swatch-line-amber" aria-hidden="true"></span>Verified SHA-256 eject match</li>
+          <li><span class="swatch swatch-line-dashed" aria-hidden="true"></span>Soak-period exit criterion (7 clean days)</li>
+        </ul>
+      </figure>
+
+      <p class="caption">
+        <strong>Why the cutover cannot break active workflows:</strong> Every change previews in <code>/tmp</code>
+        first, writes only inside managed fences with pre-apply SHA-256 backups, and proves byte-exact rollback via
+        <code>profile eject</code> before daily use begins. During transition, <code>pitloop</code> and the
+        <code>ocx2</code> alias operate side-by-side; <code>ocx2</code> retires only after one full week runs cleanly
+        on <code>pitloop</code>.
+      </p>
+    </section>
+
+    <footer class="doc-footer">
+      <span>Standalone HTML + Inline SVG · Zero external assets · Works with JavaScript disabled</span>
+      <span>Pitloop Architecture &amp; Cutover Reference</span>
+    </footer>
+  </main>
+</body>
+</html>

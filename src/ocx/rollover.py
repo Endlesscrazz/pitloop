@@ -1,0 +1,561 @@
+"""Subagent-aware context rollover state machine with leeway and immediate drain."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import contextlib
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Literal
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
+
+RolloverPhase = Literal["NONE", "DEFERRED_SUBAGENT", "HANDOFF_REQUESTED", "ROLLING_OVER"]
+RolloverAction = Literal["noop", "defer_for_subagents", "request_handoff", "trigger_clear"]
+
+DEFAULT_THRESHOLD_PCT = 48
+DEFAULT_HARD_CAP_PCT = 75
+DEFAULT_MAX_LEEWAY_SEC = 600.0
+DEFAULT_STALE_SUBAGENT_SEC = 900.0
+DEFAULT_ROLLOVER_COOLDOWN_SEC = 180.0
+DEFAULT_HANDOFF_TIMEOUT_SEC = 600.0
+
+_SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def default_rollover_state_dir() -> Path:
+    env_dir = (os.environ.get("PITLOOP_ROLLOVER_STATE_DIR") or os.environ.get("OCX_ROLLOVER_STATE_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "ocx" / "rollover"
+
+
+def _safe_key(value: str) -> str:
+    cleaned = _SAFE_KEY_RE.sub("_", value.strip())
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"Invalid rollover identifier: {value!r}")
+    return cleaned[:120]
+
+
+def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _session_state_path(state_dir: Path, session_id: str) -> Path:
+    return state_dir / "sessions" / f"{_safe_key(session_id)}.json"
+
+
+@contextlib.contextmanager
+def _session_lock(state_dir: Path, session_id: str) -> Iterator[None]:
+    """Serialize read-modify-write transitions on a session state file across concurrent hooks."""
+    lock_path = state_dir / "sessions" / f"{_safe_key(session_id)}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+
+
+def _subagent_dir(state_dir: Path, session_id: str) -> Path:
+    return state_dir / "subagents" / _safe_key(session_id)
+
+
+def _subagent_file(state_dir: Path, session_id: str, agent_id: str) -> Path:
+    return _subagent_dir(state_dir, session_id) / f"{_safe_key(agent_id)}.json"
+
+
+@dataclass(frozen=True)
+class RolloverDecision:
+    session_id: str
+    action: RolloverAction
+    phase: RolloverPhase
+    reason: str
+    context_pct: int
+    active_subagents: tuple[str, ...]
+    deferred_elapsed_sec: float = 0.0
+    handoff_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["active_subagents"] = list(self.active_subagents)
+        return payload
+
+
+def list_active_subagents(
+    session_id: str,
+    *,
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+    stale_after_sec: float = DEFAULT_STALE_SUBAGENT_SEC,
+) -> list[dict[str, Any]]:
+    """List live subagents for a session, automatically pruning stale entries."""
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    sdir = _subagent_dir(root, session_id)
+    if not sdir.is_dir():
+        return []
+    now = time.time() if now_epoch is None else float(now_epoch)
+    active: list[dict[str, Any]] = []
+    for entry in sorted(sdir.iterdir()):
+        if not entry.is_file() or entry.suffix != ".json" or entry.name.startswith("."):
+            continue
+        data = _read_json(entry)
+        started_at = float(data.get("started_at") or 0.0)
+        if started_at <= 0.0 or (stale_after_sec > 0 and (now - started_at) > stale_after_sec):
+            entry.unlink(missing_ok=True)
+            continue
+        active.append({
+            "agent_id": str(data.get("agent_id") or entry.stem),
+            "agent_type": str(data.get("agent_type") or "subagent"),
+            "started_at": started_at,
+        })
+    return active
+
+
+def record_subagent_start(
+    session_id: str,
+    agent_id: str,
+    *,
+    agent_type: str = "subagent",
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Record one running subagent in its own atomic file (race-free for parallel subagents)."""
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    payload = {
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "agent_type": agent_type,
+        "started_at": now,
+    }
+    _atomic_write_json(_subagent_file(root, session_id, agent_id), payload)
+    active = list_active_subagents(session_id, state_dir=root, now_epoch=now)
+    return {
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "active_count": len(active),
+        "active_subagents": [a["agent_id"] for a in active],
+    }
+
+
+def record_subagent_stop(
+    session_id: str,
+    agent_id: str,
+    *,
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+    stale_after_sec: float = DEFAULT_STALE_SUBAGENT_SEC,
+) -> dict[str, Any]:
+    """Remove a finished subagent and report whether a deferred rollover is now ready to drain."""
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    _subagent_file(root, session_id, agent_id).unlink(missing_ok=True)
+    with _session_lock(root, session_id):
+        active = list_active_subagents(
+            session_id, state_dir=root, now_epoch=now, stale_after_sec=stale_after_sec,
+        )
+        st_path = _session_state_path(root, session_id)
+        st = _read_json(st_path)
+        phase = str(st.get("phase") or "NONE")
+        drain_ready = (phase == "DEFERRED_SUBAGENT") and (len(active) == 0)
+        if drain_ready:
+            st["drain_ready"] = True
+            st["drained_at"] = now
+            _atomic_write_json(st_path, st)
+    return {
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "active_count": len(active),
+        "active_subagents": [a["agent_id"] for a in active],
+        "phase": phase,
+        "drain_ready": drain_ready,
+    }
+
+
+def evaluate_rollover_stop(
+    session_id: str,
+    *,
+    context_pct: int,
+    threshold_pct: int = DEFAULT_THRESHOLD_PCT,
+    hard_cap_pct: int = DEFAULT_HARD_CAP_PCT,
+    max_leeway_sec: float = DEFAULT_MAX_LEEWAY_SEC,
+    stale_subagent_sec: float = DEFAULT_STALE_SUBAGENT_SEC,
+    handoff_path: str | None = None,
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> RolloverDecision:
+    """Evaluate a planner Stop event with subagent leeway and immediate drain-on-finish."""
+    if threshold_pct < 1 or hard_cap_pct < threshold_pct:
+        raise ValueError("Require 1 <= threshold_pct <= hard_cap_pct")
+    if max_leeway_sec < 0:
+        raise ValueError("max_leeway_sec must be non-negative")
+
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    with _session_lock(root, session_id):
+        return _evaluate_rollover_stop_locked(
+            session_id,
+            root=root,
+            now=now,
+            context_pct=context_pct,
+            threshold_pct=threshold_pct,
+            hard_cap_pct=hard_cap_pct,
+            max_leeway_sec=max_leeway_sec,
+            stale_subagent_sec=stale_subagent_sec,
+            handoff_path=handoff_path,
+        )
+
+
+def _evaluate_rollover_stop_locked(
+    session_id: str,
+    *,
+    root: Path,
+    now: float,
+    context_pct: int,
+    threshold_pct: int,
+    hard_cap_pct: int,
+    max_leeway_sec: float,
+    stale_subagent_sec: float,
+    handoff_path: str | None,
+) -> RolloverDecision:
+    st_path = _session_state_path(root, session_id)
+    st = _read_json(st_path)
+
+    active = list_active_subagents(
+        session_id, state_dir=root, now_epoch=now, stale_after_sec=stale_subagent_sec,
+    )
+    active_ids = tuple(a["agent_id"] for a in active)
+
+    phase: RolloverPhase = st.get("phase", "NONE")
+    if phase not in ("NONE", "DEFERRED_SUBAGENT", "HANDOFF_REQUESTED", "ROLLING_OVER"):
+        phase = "NONE"
+    ts = float(st.get("ts") or 0.0)
+    age_s = max(0.0, now - ts) if ts > 0.0 else 0.0
+    deferred_since = float(st.get("deferred_since") or 0.0)
+    deferred_elapsed = max(0.0, now - deferred_since) if deferred_since > 0.0 else 0.0
+    saved_handoff = str(st.get("handoff_path") or handoff_path or "") or None
+
+    # 1. Handle ROLLING_OVER phase: never abandon rollover if a subagent woke the planner.
+    if phase == "ROLLING_OVER":
+        if active_ids and context_pct < hard_cap_pct and deferred_elapsed < max_leeway_sec:
+            new_deferred_since = deferred_since if deferred_since > 0.0 else now
+            st.update({
+                "phase": "DEFERRED_SUBAGENT",
+                "deferred_since": new_deferred_since,
+                "drain_ready": False,
+                "ts": now,
+                "pct": context_pct,
+            })
+            _atomic_write_json(st_path, st)
+            return RolloverDecision(
+                session_id=session_id,
+                action="defer_for_subagents",
+                phase="DEFERRED_SUBAGENT",
+                reason=f"Subagent(s) active during rollover ({', '.join(active_ids)}); deferring until drain",
+                context_pct=context_pct,
+                active_subagents=active_ids,
+                deferred_elapsed_sec=max(0.0, now - new_deferred_since),
+                handoff_path=saved_handoff,
+            )
+        if age_s < DEFAULT_ROLLOVER_COOLDOWN_SEC:
+            return RolloverDecision(
+                session_id=session_id,
+                action="noop",
+                phase="ROLLING_OVER",
+                reason="Rollover already in progress",
+                context_pct=context_pct,
+                active_subagents=active_ids,
+                deferred_elapsed_sec=deferred_elapsed,
+                handoff_path=saved_handoff,
+            )
+        phase = "NONE"
+    elif phase == "HANDOFF_REQUESTED" and age_s > DEFAULT_HANDOFF_TIMEOUT_SEC:
+        phase = "NONE"
+
+    # 2. NONE -> check threshold; if subagents are running, enter DEFERRED_SUBAGENT leeway.
+    if phase == "NONE":
+        if context_pct < threshold_pct:
+            return RolloverDecision(
+                session_id=session_id,
+                action="noop",
+                phase="NONE",
+                reason=f"Context {context_pct}% below threshold {threshold_pct}%",
+                context_pct=context_pct,
+                active_subagents=active_ids,
+                handoff_path=saved_handoff,
+            )
+        if active_ids and context_pct < hard_cap_pct:
+            st = {
+                "session_id": session_id,
+                "phase": "DEFERRED_SUBAGENT",
+                "deferred_since": now,
+                "drain_ready": False,
+                "handoff_path": saved_handoff,
+                "pct": context_pct,
+                "ts": now,
+            }
+            _atomic_write_json(st_path, st)
+            return RolloverDecision(
+                session_id=session_id,
+                action="defer_for_subagents",
+                phase="DEFERRED_SUBAGENT",
+                reason=(
+                    f"Context reached {context_pct}% (>= {threshold_pct}%), but {len(active_ids)} "
+                    f"subagent(s) still working; granting leeway up to {int(max_leeway_sec)}s"
+                ),
+                context_pct=context_pct,
+                active_subagents=active_ids,
+                deferred_elapsed_sec=0.0,
+                handoff_path=saved_handoff,
+            )
+        reason = (
+            f"Context reached hard cap {context_pct}% (>= {hard_cap_pct}%)"
+            if active_ids
+            else f"Context reached {context_pct}% (>= {threshold_pct}%)"
+        )
+        st = {
+            "session_id": session_id,
+            "phase": "HANDOFF_REQUESTED",
+            "deferred_since": 0.0,
+            "handoff_path": saved_handoff,
+            "pct": context_pct,
+            "ts": now,
+        }
+        _atomic_write_json(st_path, st)
+        return RolloverDecision(
+            session_id=session_id,
+            action="request_handoff",
+            phase="HANDOFF_REQUESTED",
+            reason=reason,
+            context_pct=context_pct,
+            active_subagents=active_ids,
+            handoff_path=saved_handoff,
+        )
+
+    # 3. DEFERRED_SUBAGENT -> stay deferred while subagents work inside leeway; drain IMMEDIATELY once done!
+    if phase == "DEFERRED_SUBAGENT":
+        if active_ids and deferred_elapsed < max_leeway_sec and context_pct < hard_cap_pct:
+            st["ts"] = now
+            st["pct"] = context_pct
+            _atomic_write_json(st_path, st)
+            return RolloverDecision(
+                session_id=session_id,
+                action="defer_for_subagents",
+                phase="DEFERRED_SUBAGENT",
+                reason=(
+                    f"Waiting for {len(active_ids)} active subagent(s) "
+                    f"({int(deferred_elapsed)}s/{int(max_leeway_sec)}s leeway)"
+                ),
+                context_pct=context_pct,
+                active_subagents=active_ids,
+                deferred_elapsed_sec=deferred_elapsed,
+                handoff_path=saved_handoff,
+            )
+        if not active_ids:
+            trigger_reason = "subagents_drained: all subagents finished; rolling over now"
+        elif context_pct >= hard_cap_pct:
+            trigger_reason = f"hard_cap_reached: context {context_pct}% >= {hard_cap_pct}%"
+        else:
+            trigger_reason = f"leeway_expired: deferred {int(deferred_elapsed)}s >= {int(max_leeway_sec)}s"
+        st.update({
+            "phase": "HANDOFF_REQUESTED",
+            "drain_ready": False,
+            "handoff_path": saved_handoff,
+            "pct": context_pct,
+            "ts": now,
+        })
+        _atomic_write_json(st_path, st)
+        return RolloverDecision(
+            session_id=session_id,
+            action="request_handoff",
+            phase="HANDOFF_REQUESTED",
+            reason=trigger_reason,
+            context_pct=context_pct,
+            active_subagents=active_ids,
+            deferred_elapsed_sec=deferred_elapsed,
+            handoff_path=saved_handoff,
+        )
+
+    # 4. HANDOFF_REQUESTED -> if new subagent started, defer; else trigger /clear!
+    if active_ids and context_pct < hard_cap_pct and deferred_elapsed < max_leeway_sec:
+        new_deferred_since = deferred_since if deferred_since > 0.0 else now
+        st.update({
+            "phase": "DEFERRED_SUBAGENT",
+            "deferred_since": new_deferred_since,
+            "drain_ready": False,
+            "pct": context_pct,
+            "ts": now,
+        })
+        _atomic_write_json(st_path, st)
+        return RolloverDecision(
+            session_id=session_id,
+            action="defer_for_subagents",
+            phase="DEFERRED_SUBAGENT",
+            reason="Active subagent detected before /clear; deferring until drain",
+            context_pct=context_pct,
+            active_subagents=active_ids,
+            deferred_elapsed_sec=max(0.0, now - new_deferred_since),
+            handoff_path=saved_handoff,
+        )
+
+    st.update({
+        "phase": "ROLLING_OVER",
+        "handoff_path": saved_handoff,
+        "pct": context_pct,
+        "ts": now,
+    })
+    _atomic_write_json(st_path, st)
+    return RolloverDecision(
+        session_id=session_id,
+        action="trigger_clear",
+        phase="ROLLING_OVER",
+        reason="Handoff saved and 0 active subagents; ready for /clear rollover",
+        context_pct=context_pct,
+        active_subagents=active_ids,
+        deferred_elapsed_sec=deferred_elapsed,
+        handoff_path=saved_handoff,
+    )
+
+
+def can_execute_clear(
+    session_id: str,
+    *,
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+    stale_subagent_sec: float = DEFAULT_STALE_SUBAGENT_SEC,
+) -> tuple[bool, str]:
+    """Final safety gate for clear-worker right before sending /clear.
+
+    If a subagent became active before /clear was sent, re-arms DEFERRED_SUBAGENT
+    instead of killing the subagent or silently abandoning rollover.
+    """
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    with _session_lock(root, session_id):
+        active = list_active_subagents(
+            session_id, state_dir=root, now_epoch=now, stale_after_sec=stale_subagent_sec,
+        )
+        if active:
+            st_path = _session_state_path(root, session_id)
+            st = _read_json(st_path)
+            st.update({
+                "session_id": session_id,
+                "phase": "DEFERRED_SUBAGENT",
+                "deferred_since": float(st.get("deferred_since") or now),
+                "drain_ready": False,
+                "ts": now,
+            })
+            _atomic_write_json(st_path, st)
+            ids = ", ".join(a["agent_id"] for a in active)
+            return False, f"Re-armed DEFERRED_SUBAGENT: active subagent(s) still running ({ids})"
+    return True, "0 active subagents; safe to /clear"
+
+
+def get_rollover_status(
+    session_id: str,
+    *,
+    state_dir: Path | None = None,
+    now_epoch: float | None = None,
+    stale_subagent_sec: float = DEFAULT_STALE_SUBAGENT_SEC,
+) -> dict[str, Any]:
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    st = _read_json(_session_state_path(root, session_id))
+    active = list_active_subagents(
+        session_id, state_dir=root, now_epoch=now, stale_after_sec=stale_subagent_sec,
+    )
+    return {
+        "session_id": session_id,
+        "phase": str(st.get("phase") or "NONE"),
+        "pct": int(st.get("pct") or 0),
+        "drain_ready": bool(st.get("drain_ready", False)),
+        "deferred_since": float(st.get("deferred_since") or 0.0),
+        "handoff_path": st.get("handoff_path"),
+        "active_subagents": active,
+    }
+
+
+def render_rollover_hook_config(pitloop_bin: str = "pitloop") -> dict[str, Any]:
+    """Return generic Claude Code hook configuration for subagent-aware rollover."""
+    return {
+        "hooks": {
+            "SubagentStart": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{pitloop_bin} rollover subagent-start",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+            "SubagentStop": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{pitloop_bin} rollover subagent-stop",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{pitloop_bin} rollover stop-check",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ],
+        }
+    }

@@ -1,0 +1,242 @@
+"""Validated user preferences and atomic JSON persistence."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
+from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig
+
+
+def default_config_path() -> Path:
+    configured = os.environ.get("OCX_CONFIG_PATH")
+    return Path(configured).expanduser() if configured else Path.home() / ".config" / "ocx" / "config.json"
+
+
+def _object(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return value
+
+
+def _integer(value: Any, label: str, minimum: int, maximum: int | None = None) -> None:
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        bounds = f"{minimum} to {maximum}" if maximum is not None else f"at least {minimum}"
+        raise ValueError(f"{label} must be an integer {bounds}")
+
+
+def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = None) -> None:
+    if not is_canonical_harness(value, custom=custom_harnesses):
+        raise ValueError(f"{label} must be a registered harness ('claude', 'codex', 'agy', 'gemini', or custom)")
+
+
+def _parse_config(payload: Any) -> OcxConfig:
+    payload = _object(payload, "configuration")
+    merged = OcxConfig().to_dict()
+    merged.setdefault("harnesses", {})
+    merged.setdefault("routing", {
+        "allowed_subagent_families": [],
+        "escalate_below_pass_rate": 0.60,
+        "min_bucket_samples": 5,
+    })
+    for section, values in payload.items():
+        if section not in merged:
+            raise ValueError(f"Unknown configuration section: {section}")
+        values = _object(values, section)
+        if section not in ("projects", "harnesses"):
+            unknown = values.keys() - merged[section].keys()
+            if unknown:
+                raise ValueError(f"Unknown {section} setting: {sorted(unknown)[0]}")
+        merged[section].update(deepcopy(values))
+
+    parse_custom_harnesses(merged["harnesses"])
+
+    ui = merged["ui"]
+    shunt = merged["shunt"]
+    defaults = merged["defaults"]
+    container = merged["container"]
+    budgets = merged["budgets"]
+    for label, value in (("ui.master_always_on", ui["master_always_on"]),
+                         ("shunt.enabled", shunt["enabled"]),
+                         ("budgets.enabled", budgets["enabled"])):
+        if type(value) is not bool:
+            raise ValueError(f"{label} must be a boolean")
+    _integer(ui["fresh_hours"], "ui.fresh_hours", 1)
+    _integer(ui["ready_window_hours"], "ui.ready_window_hours", 1)
+    _integer(ui["max_card_rows"], "ui.max_card_rows", 1, 20)
+    _integer(shunt["min_lines"], "shunt.min_lines", 50)
+    if not isinstance(shunt["worker_model"], str) or not shunt["worker_model"].strip():
+        raise ValueError("shunt.worker_model must be a non-empty string")
+    if not isinstance(shunt["worker_harness"], str) or shunt["worker_harness"].strip().lower() not in ("claude", "codex", "gemini", "agy"):
+        raise ValueError("shunt.worker_harness must be one of 'claude', 'codex', 'gemini', 'agy'")
+    shunt["worker_harness"] = shunt["worker_harness"].strip().lower()
+    _integer(shunt["max_inline_prompt_bytes"], "shunt.max_inline_prompt_bytes", 0)
+    _executor(defaults["executor"], "defaults.executor", merged["harnesses"])
+    _integer(defaults["tier"], "defaults.tier", 1, 3)
+    for setting in ("image", "memory", "cpus", "network"):
+        value = container[setting]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"container.{setting} must be a non-empty string")
+    mem_match = re.fullmatch(r"(\d+)([bkmgBKMG]?)", container["memory"])
+    if mem_match is None:
+        raise ValueError("container.memory must be digits with an optional b, k, m, or g suffix")
+    unit_mult = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[mem_match.group(2).lower()]
+    mem_bytes = int(mem_match.group(1)) * unit_mult
+    if mem_bytes < 6 * 1024 * 1024:
+        raise ValueError("container.memory must be at least 6m (6291456 bytes); 0 or tiny values disable/break Docker hard limits")
+    try:
+        cpu_count = float(container["cpus"])
+    except ValueError as error:
+        raise ValueError("container.cpus must be a positive finite number in a string") from error
+    if not math.isfinite(cpu_count) or cpu_count <= 0:
+        raise ValueError("container.cpus must be a positive finite number in a string")
+    _integer(container["pids_limit"], "container.pids_limit", 16)
+    _integer(container["lease_seconds"], "container.lease_seconds", 60)
+    _integer(budgets["max_total_tokens"], "budgets.max_total_tokens", 1000)
+    maximum_cost = budgets["max_cost_usd"]
+    if type(maximum_cost) not in (int, float):
+        raise ValueError("budgets.max_cost_usd must be a positive finite number")
+    try:
+        maximum_cost = float(maximum_cost)
+    except OverflowError as error:
+        raise ValueError("budgets.max_cost_usd must be a positive finite number") from error
+    if not math.isfinite(maximum_cost) or maximum_cost <= 0:
+        raise ValueError("budgets.max_cost_usd must be a positive finite number")
+    budgets["max_cost_usd"] = maximum_cost
+    for project, overrides in merged["projects"].items():
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError("projects keys must be non-empty strings")
+        overrides = _object(overrides, f"projects.{project}")
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model"}
+        if unknown:
+            raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
+        if "executor" in overrides:
+            _executor(overrides["executor"], f"projects.{project}.executor", merged["harnesses"])
+        if "tier" in overrides:
+            _integer(overrides["tier"], f"projects.{project}.tier", 1, 3)
+        for setting in ("acceptance_cmd", "model"):
+            if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
+                raise ValueError(f"projects.{project}.{setting} must be a string or null")
+    routing = merged["routing"]
+    raw_fams = routing["allowed_subagent_families"]
+    if not isinstance(raw_fams, list) or any(not isinstance(x, str) or not x.strip() for x in raw_fams):
+        raise ValueError("routing.allowed_subagent_families must be a list of non-empty strings")
+    allowed_families = tuple(x.strip().lower() for x in raw_fams)
+    esc_rate = routing["escalate_below_pass_rate"]
+    if type(esc_rate) not in (int, float) or not math.isfinite(float(esc_rate)) or not (0.0 <= float(esc_rate) <= 1.0):
+        raise ValueError("routing.escalate_below_pass_rate must be a number between 0.0 and 1.0")
+    _integer(routing["min_bucket_samples"], "routing.min_bucket_samples", 1)
+
+    return OcxConfig(
+        master_always_on=ui["master_always_on"], fresh_hours=ui["fresh_hours"],
+        ready_window_hours=ui["ready_window_hours"], max_card_rows=ui["max_card_rows"],
+        shunt_enabled=shunt["enabled"], shunt_min_lines=shunt["min_lines"],
+        shunt_worker_model=shunt["worker_model"],
+        shunt_worker_harness=shunt["worker_harness"],
+        shunt_max_inline_prompt_bytes=shunt["max_inline_prompt_bytes"],
+        default_executor=defaults["executor"],
+        default_tier=defaults["tier"], projects=merged["projects"],
+        container=ContainerSpec(**container), budgets=BudgetSpec(**budgets), harnesses=merged["harnesses"],
+        allowed_subagent_families=allowed_families,
+        routing_escalate_below=float(esc_rate),
+        routing_min_bucket_samples=int(routing["min_bucket_samples"]),
+    )
+
+
+def load_config(path: Path | None = None) -> OcxConfig:
+    source = default_config_path() if path is None else Path(path)
+    try:
+        with source.open(encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except FileNotFoundError:
+        cfg = OcxConfig()
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read configuration {source}: {error}") from error
+    else:
+        cfg = _parse_config(payload)
+    env_models = (os.environ.get("OCX_MODELS_PATH") or "").strip()
+    models_path: Path | None = None
+    if env_models:
+        models_path = Path(env_models).expanduser()
+    elif path is None:
+        from ocx.profile_models import default_models_path
+
+        models_path = default_models_path()
+    else:
+        sibling = Path(path).parent / "models.toml"
+        if sibling.is_file():
+            models_path = sibling
+    if models_path is not None and models_path.is_file():
+        from ocx.profile_models import load_model_overrides
+
+        overrides = load_model_overrides(models_path)
+        allowed = cfg.allowed_subagent_families or (overrides.allowed_subagent_families or ())
+        esc = (
+            overrides.escalate_below_pass_rate
+            if overrides.escalate_below_pass_rate is not None and cfg.routing_escalate_below == 0.60
+            else cfg.routing_escalate_below
+        )
+        min_samples = (
+            overrides.min_bucket_samples
+            if overrides.min_bucket_samples is not None and cfg.routing_min_bucket_samples == 5
+            else cfg.routing_min_bucket_samples
+        )
+        if (
+            allowed != cfg.allowed_subagent_families
+            or esc != cfg.routing_escalate_below
+            or min_samples != cfg.routing_min_bucket_samples
+        ):
+            from dataclasses import replace
+
+            cfg = replace(
+                cfg,
+                allowed_subagent_families=allowed,
+                routing_escalate_below=esc,
+                routing_min_bucket_samples=min_samples,
+            )
+    return cfg
+
+
+def save_config(config: OcxConfig, path: Path | None = None) -> Path:
+    validated = _parse_config(config.to_dict())
+    destination = default_config_path() if path is None else Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            json.dump(validated.to_dict(), stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, destination)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return destination
+
+
+def save_default_config(path: Path | None = None, *, overwrite: bool = False) -> Path:
+    """Initialize preferences without replacing an existing file by default."""
+    destination = default_config_path() if path is None else Path(path)
+    if destination.exists() and not overwrite:
+        return destination
+    return save_config(OcxConfig(), destination)
+
+
+def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str, Any]:
+    resolved = {"executor": config.default_executor, "tier": config.default_tier,
+                "acceptance_cmd": None, "model": None}
+    if project is not None:
+        resolved.update(deepcopy(config.projects.get(project, {})))
+    return resolved

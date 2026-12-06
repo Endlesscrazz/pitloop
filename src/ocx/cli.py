@@ -1,0 +1,4259 @@
+"""Zero-dependency OCX CLI for event-driven task orchestration, telemetry, and Herdr focus."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+from datetime import date
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from typing import Any
+
+from .adapters import ensure_claude_worktree_trusted, get_adapter
+from .doctor import run_harness_doctor
+from .evals import calibrate_critic, evaluate_harness_suite
+from .harness_sync import sync_harnesses
+from .harnesses import (
+    VALID_MODEL_PROFILES,
+    is_canonical_harness,
+    resolve_model_for_harness,
+    resolve_profile_model,
+    use_custom_harnesses,
+)
+from .routing_policy import VALID_DELEGATION_CLASSES, resolve_delegation
+from .arch_sync import check_architecture_sync
+from .autofix import build_repair_prompt, run_autofix_loop, run_guarded_host_repair
+from .autonomy import (
+    build_catchup_brief,
+    mark_decision_undone,
+    record_autonomous_decision,
+    record_human_escalation,
+    render_catchup_html,
+    render_catchup_text,
+    resolve_decision,
+)
+from .dag import DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue
+from .backends import BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, select_backend
+from .budgets import BudgetExceededError, enforce_task_budget, evaluate_task_budget, sync_budget_tokens
+from .containers import ContainerBackend, build_unattended_harness_argv, reap_stale_containers, stop_task_containers
+from .otel import (
+    build_otlp_payload,
+    build_task_spans,
+    export_otlp_http,
+    export_otlp_jsonl,
+    render_ascii_waterfall,
+)
+from .config import default_config_path, load_config, resolve_project_defaults, save_default_config
+from .contracts import (
+    build_contract,
+    load_contract,
+    render_prompt,
+    save_contract,
+    select_launch_prompt,
+    write_prompt_file,
+)
+from .critic import (
+    CriticError,
+    DEFAULT_MAX_DIFF_CHARS,
+    MAX_AUTO_ROUNDS,
+    default_max_rounds_for_tier,
+    RoundCapError,
+    list_critic_reviews,
+    next_state_from_critic,
+    run_critic_review,
+    save_critic_review,
+    should_run_critic,
+)
+from .delegate_runner import DelegationRunError, run_delegation
+from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, resolve_pool_tab, send_agent_prompt
+from .hooks import process_codex_notify, process_hook_stdin, render_claude_hook_config
+from .lessons import (
+    LESSON_KINDS,
+    LESSON_TIERS,
+    approve_lesson,
+    dismiss_lesson,
+    match_lessons,
+    mine_repeated_blockers,
+    prune_stale_lessons,
+)
+from .loop_engine import (
+    EnvelopeValidationError,
+    LoopBreakerTripped,
+    compute_hook_set_hash,
+    get_loop_run,
+    list_loop_runs,
+    load_goal_envelope_toml,
+    stop_loop_run,
+    validate_goal_envelope,
+)
+from .rollover import (
+    can_execute_clear,
+    evaluate_rollover_stop,
+    get_rollover_status,
+    record_subagent_start,
+    record_subagent_stop,
+    render_rollover_hook_config,
+)
+from .profile_models import default_models_path, load_model_overrides, render_default_models_toml
+from .profile_manager import (
+    ProfileError,
+    eject_profile,
+    init_profile,
+    profile_status,
+    sync_profile,
+)
+from .reconciler import STATE_PRIORITY, read_state, reconcile_state, write_state_atomic
+from .router import audit_rules, suggest_route
+from .skill_match import format_skill_pointers, match_skills
+from .schema import (
+    ALLOWED_TRANSITIONS,
+    StateSnapshot,
+    default_db_path,
+    default_diagnostics_path,
+    default_logs_dir,
+    default_state_path,
+    record_diagnostic,
+)
+from .shunt import (
+    ShuntError,
+    evaluate_pre_tool_use,
+    get_shunt_stats,
+    record_shunt_event,
+    run_bulk_read,
+    run_quiet_command,
+)
+from .tokens import get_today_telemetry, get_token_report, sync_token_logs
+from .state_machine import (
+    GoalNotFoundError,
+    InvalidTransitionError,
+    TaskNotFoundError,
+    TaskStateMachine,
+    VALID_GOAL_STATUSES,
+    list_goals_from_connection,
+)
+from .worktree import (
+    WorktreeError,
+    adopt_worktree,
+    check_worktree_removable,
+    create_worktree,
+    default_worktree_path,
+    is_branch_merged,
+    is_worktree_dirty,
+    remove_worktree,
+    resolve_ref_sha,
+    resolve_repo_root,
+)
+from .verifier import (
+    DEFAULT_REVIEW_EXCLUDES,
+    VerificationError,
+    format_excluded_manifest,
+    get_changed_files,
+    get_latest_verification,
+    get_review_diff,
+    match_excluded_paths,
+    get_unified_diff,
+    resolve_diff_range,
+    resolve_task_diff_range,
+    run_verification,
+    save_verification,
+)
+
+VALID_LIFECYCLE_STATES = tuple(sorted(ALLOWED_TRANSITIONS.keys()))
+
+
+def _open_store(db_path: Path) -> Any:
+    # Load the parallel store implementation only when a command needs it.
+    from .store import OcxStore
+
+    return OcxStore(db_path)
+
+
+def _open_machine(db_path: Path, state_path: Path) -> TaskStateMachine:
+    return TaskStateMachine(db_path, state_path)
+
+
+def _add_paths(parser: argparse.ArgumentParser, *, inherited: bool = False) -> None:
+    for flag, default in (
+        ("--logs-dir", default_logs_dir),
+        ("--db", default_db_path),
+        ("--state-out", default_state_path),
+    ):
+        parser.add_argument(
+            flag,
+            type=lambda value: Path(value).expanduser(),
+            default=argparse.SUPPRESS if inherited else default(),
+            metavar="PATH",
+        )
+
+
+def _positive_interval(value: str) -> float:
+    try:
+        interval = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("interval must be a positive number") from error
+    if not math.isfinite(interval) or interval <= 0:
+        raise argparse.ArgumentTypeError("interval must be greater than zero")
+    return interval
+
+
+def _iteration_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("iterations must be a non-negative integer") from error
+    if count < 0:
+        raise argparse.ArgumentTypeError("iterations must be zero or greater")
+    return count
+
+
+def _since_date(value: str) -> str:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise argparse.ArgumentTypeError("since must use YYYY-MM-DD")
+    try:
+        date.fromisoformat(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("since must be a valid calendar date") from error
+    return value
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ocx", description="OCX v2 task control plane")
+    _add_paths(parser)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    # Phase 1 observability commands
+    for name, help_text in (
+        ("sync", "Sync legacy logs and live Herdr state into SQLite and state.json"),
+        ("status", "Show active tasks from state.json"),
+        ("stats", "Show historical telemetry from SQLite"),
+        ("jump", "Focus the live Herdr pane for a task"),
+        ("watch", "Legacy polling loop (retired once tasks run via ocx cut/run)"),
+        ("cut", "Create an isolated git worktree, contract, prompt, and queued SQLite task"),
+        ("update", "Update --allow, --acceptance, --tier, or --model on an existing task"),
+        ("run", "Launch Claude Code or Codex in-place or into the 8-pane executor pool (--pool)"),
+        ("pool", "Inspect free and busy slots in the configured executor pool tabs"),
+        ("event", "Record an explicit task state transition and publish state.json immediately"),
+        ("hook-event", "Read Claude/Codex hook JSON on stdin and transition OCX task state"),
+        ("codex-notify", "Handle Codex turn-complete notification payload"),
+        ("hook-config", "Print zero-polling Claude Code settings.json hooks configuration"),
+        ("verify", "Run Stage 1 deterministic checks (tests, lint, scope, diff-only secret scan)"),
+        ("review", "Run Stage 2 opposite-family critic with strict JSON blockers/notes and 2-round cap"),
+        ("reopen", "Reopen an archived task whose branch is unmerged with an explicit audit event"),
+        ("hold", "Park a task in held state (e.g. waiting on merge-order rule) without archiving"),
+        ("unhold", "Release a held task back to ready_to_merge or running"),
+        ("dismiss", "Clear finished or failed tasks from the OCX attention strip without deleting files"),
+        ("clear", "Alias for dismiss (clear tasks from the OCX attention strip)"),
+        ("clean", "Remove a merged worktree via git worktree remove and archive the task"),
+        ("list", "List managed OCX v2 tasks from SQLite"),
+        ("tokens", "Sync and report Claude Code and Codex JSONL token usage"),
+        ("bulk-read", "Offload large file reading to a zero-bloat cheap model and record savings"),
+        ("exec", "Run a noisy command with full redacted log on disk and concise summary on stdout"),
+        ("shunt-guard", "Evaluate Claude PreToolUse payload and redirect untargeted large reads"),
+        ("route", "Recommend executor, model profile, effort, and critic from packet complexity and SQLite history"),
+        ("delegate-route", "Select canonical subagent harness, model, and effort for a planner task class"),
+        ("delegate-run", "Run a read-only subagent delegation on the cheapest allowed model and save verbose output to disk"),
+        ("skill-match", "Deterministically match universal skills from ~/.agents/skills and active repo for a task"),
+        ("models", "Inspect active resolved model tiers or initialize a hot-swappable models.toml"),
+        ("audit-rules", "Audit verification gates, critic loops, and shunt efficiency"),
+        ("config", "Inspect or initialize ~/.config/ocx/config.json"),
+        ("tell", "Send a prompt or reply directly to a task's live Herdr pane"),
+        ("logs", "Read recent terminal output from a task's live Herdr pane"),
+        ("diagnostics", "Inspect recent OCX CLI/hook/reconcile error and friction events"),
+        ("container-reap", "Stop and remove stale or finished ocx.managed=true containers"),
+        ("budget-check", "Inspect per-task token and API-equivalent USD budget status"),
+        ("trace", "Render ASCII span waterfall or export OTLP v1 JSON trace for a task"),
+        ("decision", "Record autonomous Tier A/B rulings with undo commands or Tier C human escalations"),
+        ("catchup", "Render the 90-second 3-bucket executive catch-up brief (terminal or HTML)"),
+        ("arch-check", "Verify North Star boundaries and project STATUS files against live git repos"),
+        ("autofix", "Run bounded 2-round Stage 1 + Stage 2 auto-repair loop before escalating"),
+        ("graph", "Validate or plan a multi-task wave dependency graph (DAG)"),
+        ("queue", "Merge verified wave branches in topological order with automatic rollback"),
+        ("harness-sync", "Compile canonical ~/.agents/ rules, skills, hooks, and MCP servers across harnesses"),
+        ("doctor", "Audit cross-harness instruction, guardrail, Herdr, and live MCP parity"),
+        ("calibrate", "Compute Stage 2 critic precision, false-block rate, and Cohen's kappa against outcomes"),
+        ("eval", "Score candidate harnesses across pass rate, first-pass reviews, and token efficiency"),
+        ("goal", "Create, update, link, and inspect goal rollups across tasks"),
+        ("profile", "Validate, apply (dry-run by default), sync, inspect, or eject a portable profile"),
+        ("loop", "Validate, inspect, or stop bounded unattended wave loop runs"),
+        ("learn", "Mine repeated review blockers, retrieve JIT lessons, approve/dismiss, or prune"),
+        ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        _add_paths(command, inherited=True)
+        if name == "sync":
+            command.add_argument("--json", action="store_true", help="Print state.json")
+        elif name == "status":
+            command.add_argument("--project", help="Filter tasks to one project")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "stats":
+            command.add_argument("--since", type=_since_date, help="Filter from YYYY-MM-DD")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "jump":
+            command.add_argument("task_id", help="Task identifier")
+        elif name == "watch":
+            command.add_argument("--interval", type=_positive_interval, default=5.0)
+            command.add_argument("--iterations", type=_iteration_count, default=None)
+        elif name == "cut":
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("task_id", help="Task slug (e.g. fix-auth-timeout)")
+            command.add_argument("--repo", type=lambda value: Path(value).expanduser(), default=Path("."))
+            command.add_argument("--project", help="Project name (defaults to repository directory name)")
+            command.add_argument("--goal", help="Short task objective (optional when --prompt-file is given)")
+            command.add_argument("--prompt-file", type=lambda value: Path(value).expanduser(), help="Full markdown/text task prompt or frame file")
+            command.add_argument("--worktree", type=lambda value: Path(value).expanduser(), help="Custom worktree directory path")
+            command.add_argument("--adopt", action="store_true", help="Attach an existing git worktree instead of creating a new one")
+            command.add_argument("--base", default="HEAD", help="Base git ref or commit (default: HEAD)")
+            command.add_argument("--branch", help="Branch name (default: ocx/<task_id>)")
+            command.add_argument("--executor", default="auto", help="Executor harness or alias (claude, codex, agy, auto, or custom)")
+            command.add_argument("--model", help="Optional model override")
+            command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
+            command.add_argument("--domain", help="Optional task domain hint (e.g. auth-security, migration, visual-ui, docs-config)")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), default=2)
+            command.add_argument("--acceptance", help="Deterministic test/check command")
+            command.add_argument("--allow", action="append", default=[], help="Allowed path boundary (repeatable)")
+            command.add_argument("--goal-id", help="Optional goal ID to link the new task to immediately")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "update":
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("task_id", help="Existing task identifier")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--allow", action="append", help="Replace allowed path boundaries in full (repeatable; use --add-allow to append)")
+            command.add_argument("--add-allow", action="append", help="Append allowed path boundaries to the existing list (repeatable)")
+            command.add_argument("--clear-allow", action="store_true", help="Clear allowed path boundaries (cannot combine with --allow/--add-allow)")
+            command.add_argument("--acceptance", help="Set deterministic acceptance command")
+            command.add_argument("--clear-acceptance", action="store_true", help="Clear acceptance command")
+            command.add_argument("--actor", help="Optional planner/session name recorded in task_events")
+            command.add_argument("--base", help="Update base ref or commit SHA")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), help="Update risk tier")
+            command.add_argument("--model", help="Update default model override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "run":
+            command.add_argument("task_id", help="Task identifier created with ocx cut")
+            command.add_argument("--project", help="Project name when task_id exists in multiple repos")
+            command.add_argument("--prompt-file", type=lambda value: Path(value).expanduser(), help="Override prompt file for this run")
+            command.add_argument("--executor", help="Executor harness or alias (claude, codex, agy, sonnet, opus, haiku, gpt, gemini, auto, or custom)")
+            command.add_argument("--restricted", action="store_true", help="Opt-in symmetric secret scrub + sandbox")
+            command.add_argument("--model", help="Optional model override")
+            command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
+            command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
+            command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
+            command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "subprocess", "container"), default="auto")
+            command.add_argument("--pool", action="store_true", help="Launch into a free pre-split pane in the configured executor pool tab")
+            command.add_argument("--pool-tab", default=None, help="Tab label substring for executor pool (default: $PITLOOP_POOL_TAB or executor-sessions)")
+            command.add_argument("--spawn", action="store_true", help="Spawn a new Herdr tab/split instead of running in this terminal")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
+            command.add_argument("--herdr-mode", choices=("tab", "split"), default="tab")
+            command.add_argument("--direction", choices=("right", "down"), default="right")
+            command.add_argument("--workspace", help="Optional Herdr workspace ID")
+            command.add_argument("--herdr-session", help="Optional named Herdr session (e.g. work)")
+            command.add_argument("--wait", action="store_true", help="Wait for subprocess exit")
+            command.add_argument("--dry-run", action="store_true", help="Print launch plan without starting")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "pool":
+            command.add_argument("--tab", default=None, help="Tab label substring (default: $PITLOOP_POOL_TAB or executor-sessions)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "event":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("to_state", choices=VALID_LIFECYCLE_STATES, help="Target lifecycle state")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--source", default="cli", help="Event source tag")
+            command.add_argument("--reason", help="Human-readable reason shown in mod/status")
+            command.add_argument("--pane-id", help="Optional Herdr pane ID")
+            command.add_argument("--herdr-state", help="Optional Herdr agent state")
+            command.add_argument("--review-rounds", type=int, help="Optional review round count")
+            command.add_argument("--review-lane", help="Optional review lane")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "hook-event":
+            command.add_argument("--json", action="store_true", help="Print JSON action if matched")
+        elif name == "codex-notify":
+            command.add_argument("payload", nargs="?", default="", help="Codex notify JSON argument")
+            command.add_argument("--json", action="store_true", help="Print JSON action if matched")
+        elif name == "hook-config":
+            command.add_argument("--python", dest="python_bin", default="python3", help="Python binary path")
+        elif name == "verify":
+            command.add_argument("task_id", help="Task identifier to verify")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
+            command.add_argument("--receipt-out", type=lambda value: Path(value).expanduser(), help="Path for SHA-pinned JSON receipt (defaults beside worktree)")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--base", help="Override base ref or commit SHA for diff checks")
+            command.add_argument("--lint", dest="lint_cmd", help="Optional linter/typecheck command")
+            command.add_argument("--allow-dirty", action="store_true", help="Allow uncommitted changes")
+            command.add_argument("--allow-test-deletion", action="store_true", help="Explicitly override the deleted/skipped-test integrity guard")
+            command.add_argument("--fast-acceptance", dest="fast_acceptance_cmd", help="Optional fast-tier acceptance command for inner fix loops")
+            command.add_argument("--timeout", type=_positive_interval, default=120.0)
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "review":
+            command.add_argument("task_id", help="Task identifier to review")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
+            command.add_argument("--receipt-out", type=lambda value: Path(value).expanduser(), help="Path for SHA-pinned JSON receipt (defaults beside worktree)")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--base", help="Override base ref or commit SHA for candidate diff")
+            command.add_argument("--detach", action="store_true", help="Run review in a detached session immune to planner /clear rollover")
+            command.add_argument("--reviewer", help="Override critic family (claude, codex, agy)")
+            command.add_argument("--model", help="Override critic model")
+            command.add_argument("--force", action="store_true", help="Force AI critic even on Tier 1 tasks")
+            command.add_argument("--round", dest="round_override", type=int, help="Explicit round number when continuing prior external reviews")
+            command.add_argument("--max-rounds", type=int, default=None, help="Override round cap (defaults by tier: Tier 2=2, Tier 3=3)")
+            command.add_argument("--exclude", action="append", default=[], help="Glob path excluded from Stage 2 prose diff (repeatable; evidence/** excluded by default)")
+            command.add_argument("--include-evidence", action="store_true", help="Include evidence/** and *.snap files in Stage 2 prose diff")
+            command.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS, help="Fail-closed diff size ceiling")
+            command.add_argument("--override", dest="override_reason", help="Explicit human override reason for round > max")
+            command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files")
+            command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor critic in code")
+            command.add_argument("--timeout", type=_positive_interval, default=180.0)
+            command.add_argument("--dry-run", action="store_true", help="Print review plan without invoking critic CLI")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "reopen":
+            command.add_argument("task_id", help="Task ID to reopen from archived")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--to", dest="to_state", choices=("running", "ready_to_merge", "needs_you"), default="ready_to_merge", help="Target active state (default: ready_to_merge)")
+            command.add_argument("--pane-id", help="Optional live Herdr pane ID to re-attach")
+            command.add_argument("--source", default="reopen:cli", help="Audit source tag")
+            command.add_argument("--reason", required=True, help="Explicit audit reason recorded in task_events")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "hold":
+            command.add_argument("task_id", help="Task ID to mark held")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--reason", required=True, help="Why this task is held (e.g. waiting on upstream merge)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "unhold":
+            command.add_argument("task_id", help="Held task ID to release")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--to", dest="to_state", choices=("ready_to_merge", "running", "needs_you"), default="ready_to_merge")
+            command.add_argument("--reason", default="released from hold", help="Audit reason")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name in ("dismiss", "clear"):
+            command.add_argument("task_id", nargs="?", help="Task ID to clear (or pass --all / 'all')")
+            command.add_argument("--all", action="store_true", dest="dismiss_all", help="Clear all failed/ready/needs_you items")
+            command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "clean":
+            command.add_argument("task_id", nargs="?", help="Task identifier to remove and archive (omit when using --merged)")
+            command.add_argument("--merged", action="store_true", help="Sweep and archive all verified-merged, clean, non-running managed tasks")
+            command.add_argument("--project", help="Project name when needed to disambiguate or filter --merged")
+            command.add_argument("--into", help="Verify merge ancestry against this git ref instead of the task base_ref (e.g. origin/wave/r1.2)")
+            command.add_argument("--force", action="store_true", help="Remove even if dirty or unmerged")
+            command.add_argument("--keep-branch", action="store_true", help="Do not delete the task git branch")
+            command.add_argument("--dry-run", action="store_true", help="Preview worktree/branch cleanup without removing anything")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "list":
+            command.add_argument("--project", help="Filter by project")
+            command.add_argument("--all", dest="include_archived", action="store_true", help="Include archived tasks")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "tokens":
+            command.add_argument("--since", type=_since_date, help="Filter from YYYY-MM-DD")
+            command.add_argument("--project", help="Filter by project")
+            command.add_argument("--no-sync", action="store_true", help="Skip scanning JSONL files before reporting")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "bulk-read":
+            command.add_argument("--question", required=True, help="Question to answer across the target files")
+            command.add_argument("--paths", nargs="+", required=True, type=lambda value: Path(value).expanduser(), help="Files to read")
+            command.add_argument("--harness", choices=("claude", "codex", "gemini", "agy"), help="Worker harness override (default from config)")
+            command.add_argument("--model", help="Cheap worker model override")
+            command.add_argument("--timeout", type=_positive_interval, default=60.0)
+            command.add_argument("--project", help="Optional project attribution")
+            command.add_argument("--task-id", help="Optional task attribution")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "exec":
+            command.add_argument("--log-out", type=lambda value: Path(value).expanduser(), help="File path for full redacted output")
+            command.add_argument("--max-lines", type=int, default=10, help="Max summary lines printed to stdout (default: 10)")
+            command.add_argument("--cwd", type=lambda value: Path(value).expanduser(), help="Working directory for the command")
+            command.add_argument("--timeout", type=_positive_interval, default=300.0)
+            command.add_argument("--json", action="store_true", help="Print JSON summary")
+            command.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+        elif name == "shunt-guard":
+            command.add_argument("--min-lines", type=int, help="Override shunt min_lines threshold")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--json", action="store_true", help="Print JSON decision")
+        elif name == "route":
+            command.add_argument("--project", help="Project name")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), help="Risk tier (1, 2, or 3)")
+            command.add_argument("--packet", type=lambda value: Path(value).expanduser(), help="Packet or prompt file for deterministic complexity scoring")
+            command.add_argument("--repo", type=lambda value: Path(value).expanduser(), help="Optional repository root for file LOC checks")
+            command.add_argument("--domain", help="Optional explicit domain override")
+            command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Optional portable profile override")
+            command.add_argument("--include-legacy", action="store_true", help="Include pre-parity legacy dispatch logs")
+            command.add_argument("--min-parity-runs", type=int, default=5, help="Per-lane parity exploration floor (default: 5)")
+            command.add_argument("--lanes", help="Comma-separated candidate harness lanes (e.g. claude,codex,agy)")
+            command.add_argument("--with-skills", action="store_true", help="Also match relevant universal skills for the packet")
+            command.add_argument("--global-skills", type=lambda value: Path(value).expanduser(), help="Override global skills dir when --with-skills is set")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "delegate-route":
+            command.add_argument("--class", dest="task_class", required=True, choices=VALID_DELEGATION_CLASSES, help="Planner delegation class")
+            command.add_argument("--harness", default="claude", help="Active or target harness (claude, codex, agy, gemini, or custom)")
+            command.add_argument("--files", type=int, help="Optional number of files in scope")
+            command.add_argument("--max-loc", type=int, help="Optional max line count among target files")
+            command.add_argument("--project", help="Optional project name for telemetry")
+            command.add_argument("--parent-harness", default="claude", help="Parent planner harness recording the delegation")
+            command.add_argument("--record", action="store_true", help="Record delegation decision in SQLite delegation_events")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "delegate-run":
+            command.add_argument("--class", dest="task_class", required=True, choices=VALID_DELEGATION_CLASSES, help="Planner delegation class")
+            command.add_argument("--prompt", required=True, help="Read-only prompt for the delegated worker")
+            command.add_argument("--harness", default=None, help="Preferred harness override (claude, codex, agy, gemini)")
+            command.add_argument("--cwd", type=lambda value: Path(value).expanduser(), help="Working directory for the delegated worker")
+            command.add_argument("--files", type=int, help="Optional number of files in scope")
+            command.add_argument("--max-loc", type=int, help="Optional max line count among target files")
+            command.add_argument("--output-dir", type=lambda value: Path(value).expanduser(), help="Directory for full worker output artifacts")
+            command.add_argument("--max-inline-chars", type=int, default=1800, help="Max inline characters returned before compacting to disk")
+            command.add_argument("--timeout", type=_positive_interval, default=120.0, help="Worker timeout in seconds")
+            command.add_argument("--dry-run", action="store_true", help="Resolve model and command without executing")
+            command.add_argument("--record", action="store_true", help="Record delegation event and token savings in SQLite")
+            command.add_argument("--parent-harness", default="claude", help="Parent planner harness recording the delegation")
+            command.add_argument("--project", help="Optional project name for telemetry")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "skill-match":
+            command.add_argument("--task", required=True, help="Task description or prompt to match skills against")
+            command.add_argument("--cwd", type=lambda value: Path(value).expanduser(), help="Active working directory for repo/tree skill discovery")
+            command.add_argument("--global-skills", type=lambda value: Path(value).expanduser(), help="Optional override for global ~/.agents/skills directory")
+            command.add_argument("--top-k", type=int, default=2, help="Max skills to return (default: 2)")
+            command.add_argument("--min-score", type=float, default=0.20, help="Minimum match score threshold (default: 0.20)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "models":
+            command.add_argument("--init", action="store_true", help="Write starter hot-swappable models.toml")
+            command.add_argument("--overwrite", action="store_true", help="Overwrite existing models.toml when --init is used")
+            command.add_argument("--path", dest="models_path", type=lambda value: Path(value).expanduser(), help="models.toml path override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "audit-rules":
+            command.add_argument("--min-samples", type=int, default=5, help="Minimum samples before pruning check")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "config":
+            command.add_argument("--init", action="store_true", help="Write default config file")
+            command.add_argument("--overwrite", action="store_true", help="Overwrite existing config when --init is used")
+            command.add_argument("--path", dest="config_path", type=lambda value: Path(value).expanduser(), help="Config path override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "tell":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("message", help="Prompt or reply to send into the worker pane")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--wait", action="store_true", help="Wait until agent finishes or blocks")
+            command.add_argument("--timeout", type=_positive_interval, default=30.0)
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "logs":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--lines", type=int, default=40, help="Number of recent terminal lines")
+            command.add_argument("--source", choices=("recent", "visible", "recent-unwrapped", "detection"), default="recent")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "diagnostics":
+            command.add_argument("--limit", type=int, default=25, help="Max recent events to show")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "container-reap":
+            command.add_argument("--dry-run", action="store_true", help="Inspect stale OCX containers without removing")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "budget-check":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "trace":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--export-jsonl", type=lambda value: Path(value).expanduser(), help="Append OTLP v1 JSON trace to file")
+            command.add_argument("--otlp-endpoint", help="POST OTLP v1 JSON trace to HTTP collector URL")
+            command.add_argument("--json", action="store_true", help="Print OTLP v1 JSON payload")
+        elif name == "decision":
+            command.add_argument("action", choices=("record", "escalate", "resolve", "undo"), help="Decision action")
+            command.add_argument("pos_id", nargs="?", type=int, help="Optional positional decision ID for resolve/undo")
+            command.add_argument("--id", dest="decision_id", type=int, help="Decision ID for resolve/undo")
+            command.add_argument("--actor", default="master-planner", help="Actor recording the decision")
+            command.add_argument("--tier", choices=("tier_a", "tier_b"), default="tier_b", help="Tier for autonomous ruling")
+            command.add_argument("--category", default="engineering", help="Decision category")
+            command.add_argument("--project", help="Optional project name")
+            command.add_argument("--task-id", help="Optional task ID")
+            command.add_argument("--summary", help="Concise 1-line summary")
+            command.add_argument("--undo", dest="undo_cmd", help="Mandatory 1-line undo command for Tier A/B")
+            command.add_argument("--option-a", help="Option A for Tier C escalation")
+            command.add_argument("--option-b", help="Option B for Tier C escalation")
+            command.add_argument("--recommended", default="A", help="Recommended option for Tier C")
+            command.add_argument("--choice", help="Chosen option for resolve")
+            command.add_argument("--rationale", default="", help="Optional short rationale")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "catchup":
+            command.add_argument("--since-hours", type=float, default=12.0, help="Lookback window in hours (default: 12)")
+            command.add_argument("--workspace-root", type=lambda v: Path(v).expanduser(), help="Optional workspace root for architecture sync check")
+            command.add_argument("--north-star", type=lambda v: Path(v).expanduser(), help="Optional North Star markdown path")
+            command.add_argument("--visual", type=lambda v: Path(v).expanduser(), help="Write executive HTML catch-up page to path")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "arch-check":
+            command.add_argument("workspace_root", nargs="?", default=".", type=lambda v: Path(v).expanduser(), help="Workspace root directory")
+            command.add_argument("--north-star", type=lambda v: Path(v).expanduser(), help="North Star file override")
+            command.add_argument("--max-lag-days", type=int, default=3, help="Max git-ahead-of-STATUS days before flagging (default: 3)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "autofix":
+            command.add_argument("task_id", help="Task identifier")
+            command.add_argument("--project", help="Optional project disambiguator")
+            command.add_argument("--max-rounds", type=int, default=MAX_AUTO_ROUNDS, help="Max repair rounds before escalating (hard cap: 2)")
+            command.add_argument("--override", dest="override_reason", help="Audited override reason for >2 repair passes")
+            command.add_argument("--restricted", action="store_true", help="Force symmetric secret scrub + offline package env during repair")
+            command.add_argument("--timeout", type=_positive_interval, default=300.0, help="Per-repair timeout in seconds")
+            command.add_argument("--config-path", type=lambda v: Path(v).expanduser(), help="Config path override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "graph":
+            command.add_argument("action", choices=("validate", "plan"), help="Validate or plan wave DAG")
+            command.add_argument("spec_file", type=lambda v: Path(v).expanduser(), help="Path to wave JSON spec")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "queue":
+            command.add_argument("wave_branch", help="Target wave integration branch (e.g. wave/s37)")
+            command.add_argument("--repo", required=True, type=lambda v: Path(v).expanduser(), help="Repository root")
+            command.add_argument("--base", default="main", help="Base ref for wave branch (default: main)")
+            command.add_argument("--tasks", required=True, help="Comma-separated ordered task IDs to merge")
+            command.add_argument("--reset", action="store_true", help="Reset existing wave branch back to --base before merging")
+            command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "harness-sync":
+            command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated target harnesses")
+            command.add_argument("--home-dir", type=lambda v: Path(v).expanduser(), help="Override home directory")
+            command.add_argument("--agents-dir", type=lambda v: Path(v).expanduser(), help="Override canonical ~/.agents directory")
+            command.add_argument("--dry-run", action="store_true", help="Report planned config updates without writing files")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "doctor":
+            command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated harnesses to audit")
+            command.add_argument("--home-dir", type=lambda v: Path(v).expanduser(), help="Override home directory")
+            command.add_argument("--agents-dir", type=lambda v: Path(v).expanduser(), help="Override canonical ~/.agents directory")
+            command.add_argument("--live-mcp", action="store_true", help="Send live JSON-RPC initialize probes to configured MCP servers")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "calibrate":
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--project", help="Filter calibration to one project")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "eval":
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("suite_file", nargs="?", type=lambda v: Path(v).expanduser(), help="Optional JSON benchmark suite file")
+            command.add_argument("--harnesses", default="claude,codex,agy", help="Comma-separated harnesses to score")
+            command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), help="Optional tier filter")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "goal":
+            goal_sub = command.add_subparsers(dest="goal_action", required=True)
+
+            g_create = goal_sub.add_parser("create", help="Create a new goal")
+            _add_paths(g_create, inherited=True)
+            g_create.add_argument("goal_id", help="Goal slug (matching ^[a-zA-Z0-9._-]+$)")
+            g_create.add_argument("--title", required=True, help="Human-readable goal title")
+            g_create.add_argument("--project", help="Optional project name")
+            g_create.add_argument("--wave", dest="wave_branch", help="Optional wave integration branch")
+            g_create.add_argument("--planned", dest="planned_sessions", type=int, default=0, help="Planned session count")
+            g_create.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_update = goal_sub.add_parser("update", help="Update goal metadata or status")
+            _add_paths(g_update, inherited=True)
+            g_update.add_argument("goal_id", help="Existing goal ID")
+            g_update.add_argument("--title", help="Updated title")
+            g_update.add_argument("--project", help="Updated project name")
+            g_update.add_argument("--wave", dest="wave_branch", help="Updated wave integration branch")
+            g_update.add_argument("--planned", dest="planned_sessions", type=int, default=None, help="Updated planned session count")
+            g_update.add_argument("--status", choices=VALID_GOAL_STATUSES, help="Updated status (active|done|paused)")
+            g_update.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_link = goal_sub.add_parser("link", help="Link an existing task to a goal")
+            _add_paths(g_link, inherited=True)
+            g_link.add_argument("goal_id", help="Target goal ID")
+            g_link.add_argument("task_id", help="Existing task ID to link")
+            g_link.add_argument("--project", help="Project name when needed to disambiguate")
+            g_link.add_argument("--merged", action="store_true", help="Mark task as merged on this goal")
+            g_link.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_list = goal_sub.add_parser("list", help="List goals with rollup progress")
+            _add_paths(g_list, inherited=True)
+            g_list.add_argument("--all", dest="include_done", action="store_true", help="Include done goals")
+            g_list.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_status = goal_sub.add_parser("status", help="Show rollup status for one goal or all active goals")
+            _add_paths(g_status, inherited=True)
+            g_status.add_argument("goal_id", nargs="?", help="Optional goal ID for detailed status")
+            g_status.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "profile":
+            profile_sub = command.add_subparsers(dest="profile_action", required=True)
+
+            p_init = profile_sub.add_parser("init", help="Validate and apply (or dry-run) a portable profile directory")
+            p_init.add_argument("--from", dest="profile_dir", required=True, type=lambda v: Path(v).expanduser(), help="Source profile directory")
+            p_init.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
+            p_init.add_argument("--apply", action="store_true", help="Apply profile changes (default is dry-run)")
+            p_init.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_sync = profile_sub.add_parser("sync", help="Re-sync installed profile from its recorded source (dry-run by default)")
+            p_sync.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
+            p_sync.add_argument("--apply", action="store_true", help="Apply profile changes (default is dry-run)")
+            p_sync.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_eject = profile_sub.add_parser("eject", help="Restore pre-existing files from backups and remove profile-created files")
+            p_eject.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
+            p_eject.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_status = profile_sub.add_parser("status", help="Inspect installed profile source, managed paths, drift, and backups")
+            p_status.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
+            p_status.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "loop":
+            loop_sub = command.add_subparsers(dest="loop_action", required=True)
+
+            l_start = loop_sub.add_parser("start", help="Validate a goal.toml envelope (and preview with --dry-run)")
+            _add_paths(l_start, inherited=True)
+            l_start.add_argument("--goal", dest="goal_file", required=True, type=lambda v: Path(v).expanduser(), help="Path to goal.toml envelope")
+            l_start.add_argument("--spend", dest="spend_cap_usd", type=float, default=None, help="Required spend cap in USD (overrides goal.toml)")
+            l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
+            l_start.add_argument("--hook", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable)")
+            l_start.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
+            l_start.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_status = loop_sub.add_parser("status", help="Show unattended loop runs and breaker states")
+            _add_paths(l_status, inherited=True)
+            l_status.add_argument("run_id", nargs="?", help="Optional loop run ID")
+            l_status.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_stop = loop_sub.add_parser("stop", help="Request clean stop for an active loop run")
+            _add_paths(l_stop, inherited=True)
+            l_stop.add_argument("run_id", help="Loop run ID to stop")
+            l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
+            l_stop.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "learn":
+            command.add_argument("--mine", action="store_true", help="Mine repeated review blockers (>=2 tasks) into proposals")
+            command.add_argument("--min-occurrences", type=int, default=2, help="Minimum distinct tasks before proposing a lesson (default: 2)")
+            command.add_argument("--match", action="store_true", help="Retrieve <=3 approved JIT lessons for a repo/paths/domain")
+            command.add_argument("--repo", help="Repository/project name for JIT lesson matching")
+            command.add_argument("--paths", action="append", default=[], help="Changed file path for JIT lesson matching (repeatable)")
+            command.add_argument("--domain", help="Task domain hint for JIT lesson matching")
+            command.add_argument("--top-k", type=int, default=3, help="Max JIT lessons returned (capped at 3)")
+            command.add_argument("--approve", type=int, help="Approve a proposed lesson ID")
+            command.add_argument("--tier", choices=LESSON_TIERS, default="aging", help="Lesson decay tier on --approve")
+            command.add_argument("--kind", choices=LESSON_KINDS, help="Override escalation-ladder kind on --approve")
+            command.add_argument("--summary", help="Override summary wording on --approve")
+            command.add_argument("--dismiss", type=int, help="Dismiss a lesson ID permanently")
+            command.add_argument("--prune", action="store_true", help="List stale 60d zero-catch checks and due 90d prose rules")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "rollover":
+            ro_sub = command.add_subparsers(dest="rollover_action", required=True)
+            for sub_name, sub_help in (
+                ("subagent-start", "Record an active subagent (reads stdin JSON or --session-id/--agent-id)"),
+                ("subagent-stop", "Mark a subagent finished and check if deferred rollover is ready to drain"),
+                ("stop-check", "Evaluate planner Stop with subagent leeway and immediate drain-on-finish"),
+                ("can-clear", "Final clear-worker gate: returns exit 0 only when 0 subagents are active"),
+                ("status", "Inspect current rollover phase and active subagents for a session"),
+                ("hook-config", "Print generic SubagentStart/SubagentStop/Stop hook config JSON"),
+            ):
+                sp = ro_sub.add_parser(sub_name, help=sub_help)
+                sp.add_argument("--state-dir", type=lambda v: Path(v).expanduser(), help="Rollover state directory override")
+                if sub_name != "hook-config":
+                    sp.add_argument("--session-id", help="Session ID (defaults to stdin hook payload session_id)")
+                if sub_name in ("subagent-start", "subagent-stop"):
+                    sp.add_argument("--agent-id", help="Subagent ID (defaults to stdin hook payload agent_id)")
+                    sp.add_argument("--agent-type", default="subagent", help="Optional subagent type label")
+                if sub_name == "stop-check":
+                    sp.add_argument("--pct", type=int, default=None, help="Live context usage percentage")
+                    sp.add_argument("--threshold", type=int, default=48, help="Rollover threshold percentage (default: 48)")
+                    sp.add_argument("--hard-cap", type=int, default=75, help="Emergency hard cap percentage (default: 75)")
+                    sp.add_argument("--leeway", type=float, default=600.0, help="Max subagent leeway in seconds (default: 600)")
+                    sp.add_argument("--handoff-path", help="Target handoff markdown path")
+                if sub_name == "hook-config":
+                    sp.add_argument("--bin", dest="pitloop_bin", default="pitloop", help="CLI binary name for hook commands")
+                sp.add_argument("--json", action="store_true", help="Print JSON")
+    return parser
+
+
+def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]:
+    telemetry = None
+    goals = None
+    with _open_store(arguments.db) as store:
+        store.sync_logs(arguments.logs_dir)
+        records = store.get_task_records()
+        connection = getattr(store, "connection", None)
+        if isinstance(connection, sqlite3.Connection):
+            sync_token_logs(connection)
+            summary = get_today_telemetry(connection)
+            if summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0:
+                telemetry = summary
+            try:
+                goals = list_goals_from_connection(connection, include_done=False) or None
+            except sqlite3.OperationalError:
+                goals = None
+    base_snapshot = reconcile_state(records, list_herdr_agents(), goals=goals)
+    snapshot = (
+        StateSnapshot(
+            version=base_snapshot.version,
+            updated_at=base_snapshot.updated_at,
+            counts=base_snapshot.counts,
+            tasks=base_snapshot.tasks,
+            telemetry=telemetry,
+            goals=base_snapshot.goals,
+        )
+        if telemetry is not None
+        else base_snapshot
+    )
+    write_state_atomic(snapshot, arguments.state_out)
+    payload = snapshot.to_dict()
+    if emit:
+        if getattr(arguments, "json", False):
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            counts = payload["counts"]
+            print(
+                f"Synced {len(payload['tasks'])} tasks · "
+                f"{counts['needs_you']} need you · {counts['failed']} failed · "
+                f"{counts['ready_to_merge']} ready · {counts['running']} running"
+            )
+    return payload
+
+
+def _state(arguments: argparse.Namespace) -> dict[str, Any]:
+    state = read_state(arguments.state_out)
+    return state if state is not None else _sync(arguments, emit=False)
+
+
+def _tasks(state: dict[str, Any]) -> list[dict[str, Any]]:
+    tasks = state.get("tasks")
+    if not isinstance(tasks, list) or not all(isinstance(item, dict) for item in tasks):
+        raise ValueError("state.json tasks must be a list of task objects. Run 'ocx sync'.")
+    return tasks
+
+
+
+def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
+    """Reap stale containers (even without Herdr) and reconcile vanished Herdr panes."""
+    if not db_path.exists():
+        return
+    with _open_machine(db_path, state_path) as machine:
+        open_tasks = machine.list_tasks(include_archived=False)
+        if any(t.backend == "container" for t in open_tasks):
+            active_keys = {
+                (t.project, t.task_id) for t in open_tasks
+                if t.state in ("running", "verifying", "reviewing", "held")
+            }
+            reap_stale_containers(active_tasks=active_keys)
+
+    live_pane_ids = list_all_live_pane_ids()
+    if live_pane_ids is None:
+        return
+    live_agent_panes = {agent.pane_id for agent in list_herdr_agents()}
+    with _open_machine(db_path, state_path) as machine:
+        for task in machine.list_tasks(include_archived=False):
+            if not task.herdr_pane_id:
+                continue
+            if task.state == "running" and task.herdr_pane_id not in live_agent_panes:
+                dead_pane = task.herdr_pane_id
+                record_diagnostic(
+                    "dead_pane_reconcile",
+                    f"no live agent in Herdr pane {dead_pane}",
+                    command="reconcile",
+                    project=task.project,
+                    task_id=task.task_id,
+                )
+                machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "failed",
+                    source="reconcile:herdr",
+                    reason=f"no live agent in Herdr pane {dead_pane} (exited or closed)",
+                    herdr_pane_id="",
+                    herdr_state="closed",
+                )
+            elif task.herdr_pane_id not in live_pane_ids:
+                machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    task.state,
+                    source="reconcile:herdr",
+                    herdr_pane_id="",
+                    herdr_state="closed",
+                )
+
+
+def _format_goal_line(goal: dict[str, Any]) -> str:
+    gid = goal.get("goal_id", "")
+    merged = int(goal.get("merged", 0))
+    planned = int(goal.get("planned", 0))
+    running = int(goal.get("running", 0))
+    ready = int(goal.get("ready", 0))
+    needs_you = int(goal.get("needs_you", 0))
+    failed = int(goal.get("failed", 0))
+    parts = [
+        f"{merged}/{planned} merged",
+        f"{running} live",
+        f"{ready} ready",
+        f"{needs_you} needs_you",
+    ]
+    if failed:
+        parts.append(f"{failed} failed")
+    return f"  {gid}: " + " · ".join(parts)
+
+
+def _status(arguments: argparse.Namespace) -> int:
+    _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
+    state = _state(arguments)
+    tasks = [
+        task for task in _tasks(state)
+        if arguments.project is None or task.get("project") == arguments.project
+    ]
+    tasks.sort(key=lambda task: STATE_PRIORITY.get(task.get("state"), 4))
+    raw_goals = state.get("goals")
+    goals = [
+        g for g in (raw_goals if isinstance(raw_goals, list) else [])
+        if isinstance(g, dict) and (arguments.project is None or g.get("project") == arguments.project)
+    ]
+    if arguments.json:
+        counts = {name: 0 for name in ("needs_you", "ready_to_merge", "running", "failed")}
+        for task in tasks:
+            if task.get("state") in counts:
+                counts[task["state"]] += 1
+        out = {**state, "tasks": tasks, "counts": counts}
+        if goals:
+            out["goals"] = goals
+        else:
+            out.pop("goals", None)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if goals:
+        print("Goals:")
+        for g in goals:
+            print(_format_goal_line(g))
+    if not tasks:
+        print("No active tasks" + (f" for {arguments.project}." if arguments.project else "."))
+        return 0
+    rows = [("STATE", "PROJECT", "TASK", "EXECUTOR", "SUMMARY")]
+    rows.extend(
+        tuple(str(task.get(key) or "") for key in (
+            "state", "project", "task_id", "executor", "summary"
+        ))
+        for task in tasks
+    )
+    widths = [max(len(row[index]) for row in rows) for index in range(4)]
+    for row in rows:
+        print("  ".join(
+            value.ljust(widths[index]) if index < 4 else value
+            for index, value in enumerate(row)
+        ))
+    return 0
+
+
+def _executor_split(by_executor: dict[str, int]) -> tuple[int, int]:
+    claude_count = 0
+    gpt_count = 0
+    for executor, count in by_executor.items():
+        label = executor.lower()
+        if any(name in label for name in ("claude", "sonnet", "opus", "haiku")):
+            claude_count += count
+        elif any(name in label for name in ("gpt", "codex")):
+            gpt_count += count
+    return claude_count, gpt_count
+
+
+def _stats(arguments: argparse.Namespace) -> int:
+    with _open_store(arguments.db) as store:
+        stats = store.get_stats(since=arguments.since)
+    if arguments.json:
+        print(json.dumps(stats, ensure_ascii=False))
+        return 0
+    claude_count, gpt_count = _executor_split(stats.get("by_executor", {}))
+    print(
+        f"Launches: {stats.get('real_launches', 0)} real, "
+        f"{stats.get('dryrun_launches', 0)} dry-run · "
+        f"Tasks: {stats.get('unique_tasks', 0)}"
+    )
+    print(f"Executors: Claude {claude_count} · GPT {gpt_count}")
+    print(
+        f"Reviews: {stats.get('review_launches', 0)} launches, "
+        f"{stats.get('review_attests', 0)} attests, "
+        f"{stats.get('review_overrides', 0)} overrides · "
+        f"Reviews/task: {stats.get('avg_reviews_per_reviewed_task', 0):.2f}"
+    )
+    print(
+        f"Dispatches: {stats.get('completed_dispatches', 0)} completed, "
+        f"{stats.get('failed_dispatches', 0)} failed · "
+        f"Parse errors: {stats.get('parse_errors', 0)}"
+    )
+    return 0
+
+
+def _jump(arguments: argparse.Namespace) -> int:
+    # Jump uses the saved snapshot. It never creates a store just to report
+    # a missing task or pane.
+    state = read_state(arguments.state_out)
+    if state is None:
+        print("No task snapshot found. Run 'ocx sync' first.", file=sys.stderr)
+        return 1
+    matches = [task for task in _tasks(state) if task.get("task_id") == arguments.task_id]
+    if not matches:
+        print(f"Task '{arguments.task_id}' was not found. Run 'ocx sync'.", file=sys.stderr)
+        return 1
+    if len(matches) > 1:
+        projects = ", ".join(sorted({str(task.get("project", "")) for task in matches}))
+        print(
+            f"Task '{arguments.task_id}' matches multiple projects: {projects}. "
+            "Use a unique task ID.",
+            file=sys.stderr,
+        )
+        return 1
+    pane_id = matches[0].get("herdr_pane_id")
+    if not pane_id:
+        print(
+            f"Task '{arguments.task_id}' has no live Herdr pane. Run 'ocx sync'.",
+            file=sys.stderr,
+        )
+        return 1
+    success, message = focus_pane(pane_id)
+    print(message, file=sys.stdout if success else sys.stderr)
+    return 0 if success else 1
+
+
+def _watch(arguments: argparse.Namespace) -> int:
+    completed = 0
+    try:
+        while arguments.iterations is None or completed < arguments.iterations:
+            _sync(arguments)
+            completed += 1
+            if arguments.iterations is None or completed < arguments.iterations:
+                time.sleep(arguments.interval)
+    except KeyboardInterrupt:
+        print("Watch stopped.")
+    return 0
+
+
+def _extract_goal_from_prompt(prompt_text: str) -> str:
+    for line in prompt_text.splitlines():
+        cleaned = line.strip().lstrip("#").strip()
+        if cleaned:
+            return cleaned[:140]
+    raise ValueError("Prompt file is empty; cannot derive task goal.")
+
+
+def _write_receipt_atomic(
+    receipt_path: Path,
+    *,
+    project: str,
+    task_id: str,
+    tier: int,
+    section: str,
+    section_payload: dict[str, Any],
+) -> Path:
+    import hashlib
+    import tempfile
+
+    existing: dict[str, Any] = {}
+    if receipt_path.is_file():
+        try:
+            loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except ValueError:
+            existing = {}
+
+    body: dict[str, Any] = {
+        "schema_version": 1,
+        "project": project,
+        "task_id": task_id,
+        "tier": tier,
+    }
+    for key in ("verify", "review"):
+        if key in existing and isinstance(existing[key], dict):
+            body[key] = existing[key]
+    body[section] = section_payload
+
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=receipt_path.parent,
+            prefix=f".{receipt_path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(body, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, receipt_path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    file_sha256 = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    sha_sidecar = receipt_path.with_name(receipt_path.name + ".sha256")
+    try:
+        sha_sidecar.write_text(f"{file_sha256}  {receipt_path.name}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return receipt_path
+
+
+def _default_receipt_path(task: Any) -> Path:
+    wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+    return wt.parent / f"{task.task_id}.receipt.json"
+
+
+def _cut(arguments: argparse.Namespace) -> int:
+    custom_prompt_text: str | None = None
+    if arguments.prompt_file is not None:
+        if not arguments.prompt_file.is_file():
+            raise ValueError(f"Prompt file not found: {arguments.prompt_file}")
+        custom_prompt_text = arguments.prompt_file.read_text(encoding="utf-8")
+        if not custom_prompt_text.strip():
+            raise ValueError(f"Prompt file is empty: {arguments.prompt_file}")
+
+    repo_root = resolve_repo_root(arguments.repo)
+    project = arguments.project or repo_root.name
+
+    if custom_prompt_text is None and arguments.adopt:
+        target = arguments.worktree or default_worktree_path(repo_root, arguments.task_id)
+        prompt_path = Path(target).absolute().parent / f"{arguments.task_id}.prompt.md"
+        if prompt_path.is_file():
+            existing_prompt = prompt_path.read_text(encoding="utf-8")
+            if existing_prompt.strip():
+                custom_prompt_text = existing_prompt
+
+    goal = (arguments.goal or "").strip()
+    if not goal:
+        if custom_prompt_text is not None:
+            goal = _extract_goal_from_prompt(custom_prompt_text)
+        else:
+            raise ValueError("Provide --goal or --prompt-file when cutting a task.")
+
+    cut_cfg = load_config(getattr(arguments, "config_path", None))
+    chosen_executor = arguments.executor
+    route_rec = None
+    if chosen_executor == "auto":
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            route_rec = suggest_route(
+                machine.connection,
+                project=project,
+                tier=arguments.tier,
+                config=cut_cfg,
+                domain=getattr(arguments, "domain", None),
+                profile=getattr(arguments, "profile", None),
+                packet_text=custom_prompt_text or goal,
+                repo_root=repo_root,
+            )
+            chosen_executor = route_rec.recommended
+
+    cut_model = arguments.model
+    if cut_model:
+        cut_model = resolve_model_for_harness(chosen_executor, cut_model, custom=cut_cfg.harnesses)
+    elif getattr(arguments, "profile", None):
+        cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
+    elif route_rec is not None and route_rec.metrics.get("model"):
+        cut_model = str(route_rec.metrics["model"])
+
+    goal_id_arg = getattr(arguments, "goal_id", None)
+    if goal_id_arg is not None:
+        if not str(goal_id_arg).strip():
+            raise GoalNotFoundError("Goal ID must be a non-empty string")
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            if machine.get_goal(goal_id_arg) is None:
+                raise GoalNotFoundError(f"Goal not found: {goal_id_arg}")
+
+    contract = build_contract(
+        task_id=arguments.task_id,
+        project=project,
+        repo_root=str(repo_root),
+        goal=goal,
+        base_ref=arguments.base,
+        branch=arguments.branch,
+        worktree=arguments.worktree,
+        acceptance_cmd=arguments.acceptance,
+        allowed_paths=tuple(arguments.allow or ()),
+        tier=arguments.tier,
+        executor=chosen_executor,
+        model=cut_model,
+        custom_harnesses=cut_cfg.harnesses,
+    )
+    if arguments.adopt:
+        worktree_path, branch, base_sha = adopt_worktree(
+            repo_root, arguments.task_id, base_ref=arguments.base, worktree_path=arguments.worktree,
+        )
+    else:
+        worktree_path, branch, base_sha = create_worktree(
+            repo_root, arguments.task_id, base_ref=arguments.base,
+            branch=arguments.branch, worktree_path=arguments.worktree,
+        )
+
+    try:
+        contract = replace(contract, base_sha=base_sha, branch=branch, worktree=str(worktree_path))
+        contract_path = worktree_path.parent / f"{contract.task_id}.ocx.json"
+        prompt_path = worktree_path.parent / f"{contract.task_id}.prompt.md"
+        save_contract(contract, contract_path)
+        if custom_prompt_text is not None:
+            prompt_path.parent.mkdir(parents=True, exist_ok=True)
+            prompt_path.write_text(custom_prompt_text, encoding="utf-8")
+        else:
+            write_prompt_file(contract, prompt_path)
+
+        ensure_claude_worktree_trusted(repo_root, worktree_path)
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            task_key = (contract.project, contract.task_id)
+            prev_task_row = machine.connection.execute(
+                "SELECT * FROM tasks WHERE project = ? AND task_id = ?", task_key,
+            ).fetchone()
+            prev_max_event_id = (machine.connection.execute(
+                "SELECT COALESCE(MAX(event_id), 0) FROM task_events "
+                "WHERE project = ? AND task_id = ?", task_key,
+            ).fetchone() or (0,))[0]
+            prev_active_reviews = [r[0] for r in machine.connection.execute(
+                "SELECT review_id FROM critic_reviews WHERE project = ? AND task_id = ? "
+                "AND COALESCE(superseded, 0) = 0", task_key,
+            ).fetchall()]
+            prev_active_verifs = [r[0] for r in machine.connection.execute(
+                "SELECT verification_id FROM verifications WHERE project = ? AND task_id = ? "
+                "AND COALESCE(superseded, 0) = 0", task_key,
+            ).fetchall()]
+            prev_active_turns = [r[0] for r in machine.connection.execute(
+                "SELECT turn_key FROM token_turns WHERE project = ? AND task_id = ? "
+                "AND COALESCE(superseded, 0) = 0", task_key,
+            ).fetchall()]
+            task = machine.create_task(contract, publish=False, custom_harnesses=cut_cfg.harnesses)
+            if route_rec is not None:
+                task = machine.update_task_routing(
+                    task.project,
+                    task.task_id,
+                    domain=route_rec.metrics.get("domain"),
+                    complexity_score=route_rec.metrics.get("complexity_score"),
+                    profile=route_rec.metrics.get("profile"),
+                    effort=route_rec.metrics.get("effort"),
+                    routing_reason=route_rec.reason,
+                )
+            goal_link = None
+            if goal_id_arg:
+                goal_link = machine.link_task_to_goal(
+                    goal_id_arg, task.project, task.task_id, publish=False,
+                )
+            try:
+                machine.publish_state()
+            except BaseException:
+                if goal_link is not None:
+                    machine.connection.execute(
+                        "DELETE FROM task_goals WHERE project = ? AND task_id = ?", task_key,
+                    )
+                machine.connection.execute(
+                    "DELETE FROM tasks WHERE project = ? AND task_id = ?", task_key,
+                )
+                machine.connection.execute(
+                    "DELETE FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
+                    (*task_key, prev_max_event_id),
+                )
+                if prev_task_row is not None:
+                    cols = list(prev_task_row.keys())
+                    machine.connection.execute(
+                        f"INSERT INTO tasks ({', '.join(cols)}) "
+                        f"VALUES ({', '.join('?' for _ in cols)})",
+                        tuple(prev_task_row[col] for col in cols),
+                    )
+                    for table, key, active_keys in (
+                        ("critic_reviews", "review_id", prev_active_reviews),
+                        ("verifications", "verification_id", prev_active_verifs),
+                        ("token_turns", "turn_key", prev_active_turns),
+                    ):
+                        machine.connection.executemany(
+                            f"UPDATE {table} SET superseded = 0 "
+                            f"WHERE project = ? AND task_id = ? AND {key} = ?",
+                            [(*task_key, active_key) for active_key in active_keys],
+                        )
+                machine.connection.commit()
+                raise
+    except BaseException:
+        if not arguments.adopt:
+            try:
+                remove_worktree(
+                    repo_root, worktree_path, branch=branch, base_ref=arguments.base,
+                    force=True, delete_branch=True,
+                )
+            except WorktreeError:
+                pass
+        raise
+    payload = {
+        "task": task.to_dict(),
+        "adopted": bool(arguments.adopt),
+        "contract_path": str(contract_path),
+        "prompt_path": str(prompt_path),
+    }
+    if goal_link is not None:
+        payload["goal_link"] = goal_link
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        verb = "Adopted" if arguments.adopt else "Cut"
+        print(
+            f"{verb} {task.project}/{task.task_id} on {task.branch} "
+            f"({task.worktree}) · state={task.state}"
+        )
+    return 0
+
+
+
+def _update(arguments: argparse.Namespace) -> int:
+    if arguments.clear_allow and (arguments.allow or getattr(arguments, "add_allow", None)):
+        raise ValueError("Cannot combine --clear-allow with --allow or --add-allow.")
+    if arguments.clear_acceptance and arguments.acceptance:
+        raise ValueError("Cannot combine --clear-acceptance with --acceptance.")
+    if arguments.allow and getattr(arguments, "add_allow", None):
+        raise ValueError("Use either --allow (replace in full) or --add-allow (append), not both.")
+
+    actor = (
+        getattr(arguments, "actor", None)
+        or os.environ.get("OCX_ACTOR")
+        or os.environ.get("HERDR_PANE_ID")
+        or "cli"
+    ).strip()
+    replaced_warning: dict[str, Any] | None = None
+
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        prev_allow = list(task.allowed_paths)
+        prev_actor = "cut"
+        for ev in reversed(machine.get_events(task.project, task.task_id)):
+            if ev.source.startswith("update:"):
+                prev_actor = ev.source.split(":", 1)[1]
+                break
+
+        allowed_arg: tuple[str, ...] | None = None
+        if arguments.clear_allow:
+            allowed_arg = ()
+        elif getattr(arguments, "add_allow", None):
+            merged_allow = list(dict.fromkeys([*prev_allow, *arguments.add_allow]))
+            allowed_arg = tuple(merged_allow)
+        elif arguments.allow:
+            allowed_arg = tuple(dict.fromkeys(arguments.allow))
+            if prev_allow and list(allowed_arg) != prev_allow:
+                replaced_warning = {
+                    "previous_allow": prev_allow,
+                    "previous_actor": prev_actor,
+                    "new_allow": list(allowed_arg),
+                }
+
+        new_base_ref = None
+        new_base_sha = None
+        if getattr(arguments, "base", None):
+            wt_check = Path(task.worktree) if task.worktree else Path(task.repo_root)
+            resolved = subprocess.run(
+                ["git", "-C", str(wt_check), "rev-parse", "--verify", f"{arguments.base}^{{commit}}"],
+                capture_output=True, text=True,
+            )
+            if resolved.returncode != 0:
+                raise VerificationError(f"Cannot resolve --base {arguments.base!r} in {wt_check}")
+            new_base_ref = arguments.base
+            new_base_sha = resolved.stdout.strip()
+        updated = machine.update_task_contract(
+            task.project,
+            task.task_id,
+            acceptance_cmd=arguments.acceptance,
+            clear_acceptance=arguments.clear_acceptance,
+            allowed_paths=allowed_arg,
+            tier=arguments.tier,
+            model=arguments.model,
+            base_ref=new_base_ref,
+            base_sha=new_base_sha,
+            source=f"update:{actor}",
+            audit_note=f"allow={list(allowed_arg) if allowed_arg is not None else prev_allow}",
+        )
+        wt = Path(updated.worktree) if updated.worktree else default_worktree_path(Path(updated.repo_root), updated.task_id)
+        contract_path = wt.parent / f"{updated.task_id}.ocx.json"
+        if contract_path.parent.is_dir():
+            updated_contract = build_contract(
+                task_id=updated.task_id,
+                project=updated.project,
+                repo_root=updated.repo_root,
+                goal=updated.goal,
+                base_ref=updated.base_ref,
+                base_sha=updated.base_sha,
+                branch=updated.branch,
+                worktree=updated.worktree,
+                acceptance_cmd=updated.acceptance_cmd,
+                allowed_paths=updated.allowed_paths,
+                tier=updated.tier,
+                executor=updated.executor if is_canonical_harness(updated.executor, custom=load_config(getattr(arguments, "config_path", None)).harnesses) else "claude",
+                model=updated.model or None,
+            )
+            save_contract(updated_contract, contract_path)
+
+    if replaced_warning and not arguments.json:
+        print(
+            f"Warning: replaced previous --allow list {replaced_warning['previous_allow']} "
+            f"(last set by {replaced_warning['previous_actor']}). Pass --add-allow to append instead.",
+            file=sys.stderr,
+        )
+    if arguments.json:
+        out_dict = updated.to_dict()
+        if replaced_warning:
+            out_dict["replaced_warning"] = replaced_warning
+        print(json.dumps(out_dict, ensure_ascii=False))
+    else:
+        print(
+            f"Updated {updated.project}/{updated.task_id} · "
+            f"tier={updated.tier} allow={list(updated.allowed_paths)} "
+            f"acceptance={updated.acceptance_cmd!r}"
+        )
+    return 0
+
+def _run(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+        contract_path = worktree_path.parent / f"{task.task_id}.ocx.json"
+        prompt_path = worktree_path.parent / f"{task.task_id}.prompt.md"
+        run_cfg = load_config(getattr(arguments, "config_path", None))
+
+        if contract_path.exists():
+            contract = load_contract(contract_path)
+        else:
+            contract = build_contract(
+                task_id=task.task_id,
+                project=task.project,
+                repo_root=task.repo_root,
+                goal=task.goal,
+                base_ref=task.base_ref,
+                base_sha=task.base_sha,
+                branch=task.branch,
+                worktree=str(worktree_path),
+                acceptance_cmd=task.acceptance_cmd,
+                allowed_paths=task.allowed_paths,
+                tier=task.tier,
+                executor=task.executor if is_canonical_harness(task.executor, custom=run_cfg.harnesses) else "claude",
+                model=task.model or None,
+                custom_harnesses=run_cfg.harnesses,
+            )
+
+        chosen_prompt_path = arguments.prompt_file if getattr(arguments, "prompt_file", None) is not None else prompt_path
+        if getattr(arguments, "prompt_file", None) is not None and not chosen_prompt_path.is_file():
+            raise ValueError(f"Prompt file not found: {chosen_prompt_path}")
+
+        selected_executor = arguments.executor or contract.executor
+        run_route_rec = None
+        if selected_executor == "auto":
+            probe_text = (
+                chosen_prompt_path.read_text(encoding="utf-8")
+                if chosen_prompt_path.is_file()
+                else contract.goal
+            )
+            run_route_rec = suggest_route(
+                machine.connection,
+                project=contract.project,
+                tier=contract.tier,
+                config=run_cfg,
+                domain=task.domain,
+                profile=getattr(arguments, "profile", None) or task.profile,
+                packet_text=probe_text,
+                repo_root=Path(contract.repo_root),
+                review_rounds=task.review_rounds,
+            )
+            selected_executor = run_route_rec.recommended
+        adapter = get_adapter(selected_executor, custom_harnesses=run_cfg.harnesses)
+        explicit_alias_model = adapter.default_model if arguments.executor in ("opus", "sonnet", "haiku") else None
+        validated_arg_model = (
+            resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
+            if arguments.model
+            else None
+        )
+        profile_model = (
+            resolve_profile_model(adapter.kind, arguments.profile, custom=run_cfg.harnesses)
+            if getattr(arguments, "profile", None)
+            else None
+        )
+        routed_model = str(run_route_rec.metrics["model"]) if (run_route_rec and run_route_rec.metrics.get("model")) else None
+        effective_model = validated_arg_model or profile_model or explicit_alias_model or routed_model or contract.model or adapter.default_model
+        effective_effort = (
+            arguments.effort
+            or (str(run_route_rec.metrics["effort"]) if (run_route_rec and run_route_rec.metrics.get("effort")) else None)
+            or task.effort
+            or "high"
+        )
+        effective_contract = build_contract(
+            task_id=contract.task_id,
+            project=contract.project,
+            repo_root=contract.repo_root,
+            goal=contract.goal,
+            base_ref=contract.base_ref,
+            base_sha=contract.base_sha,
+            branch=contract.branch,
+            worktree=str(worktree_path),
+            acceptance_cmd=contract.acceptance_cmd,
+            allowed_paths=contract.allowed_paths,
+            tier=contract.tier,
+            executor=adapter.kind,
+            model=effective_model,
+            custom_harnesses=run_cfg.harnesses,
+        )
+        if run_route_rec is not None:
+            machine.update_task_routing(
+                task.project,
+                task.task_id,
+                domain=run_route_rec.metrics.get("domain"),
+                complexity_score=run_route_rec.metrics.get("complexity_score"),
+                profile=run_route_rec.metrics.get("profile"),
+                effort=effective_effort,
+                routing_reason=run_route_rec.reason,
+            )
+        full_prompt_text = (
+            chosen_prompt_path.read_text(encoding="utf-8")
+            if chosen_prompt_path.is_file()
+            else render_prompt(effective_contract)
+        )
+        auto_restricted = bool(
+            re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", full_prompt_text)
+        )
+        effective_restricted = bool(arguments.restricted or auto_restricted)
+        prompt_text, used_pointer_prompt = select_launch_prompt(
+            effective_contract,
+            chosen_prompt_path if chosen_prompt_path.is_file() else None,
+            full_prompt_text,
+            max_inline_bytes=run_cfg.shunt_max_inline_prompt_bytes,
+            inline_prompt=bool(getattr(arguments, "inline_prompt", False)),
+        )
+        plan = adapter.build_launch_plan(
+            effective_contract,
+            prompt_text=prompt_text,
+            prompt_path=chosen_prompt_path if chosen_prompt_path.is_file() else None,
+            db_path=arguments.db,
+            state_path=arguments.state_out,
+            effort=effective_effort,
+            restricted=effective_restricted,
+        )
+
+        if arguments.dry_run:
+            preview = {
+                "task_id": task.task_id,
+                "project": task.project,
+                "executor": plan.executor,
+                "model": plan.model,
+                "effort": effective_effort,
+                "restricted": effective_restricted,
+                "prompt_mode": "pointer" if used_pointer_prompt else "inline",
+                "prompt_bytes": len(prompt_text.encode("utf-8")),
+                "cwd": plan.cwd,
+                "argv": list(plan.argv),
+                "herdr_kind": plan.herdr_kind,
+                "herdr_args": list(plan.herdr_args),
+            }
+            if arguments.json:
+                print(json.dumps(preview, ensure_ascii=False))
+            else:
+                print(
+                    f"[dry-run] {task.project}/{task.task_id} · "
+                    f"executor={plan.executor} model={plan.model} "
+                    f"prompt={preview['prompt_mode']}({preview['prompt_bytes']}B) cwd={plan.cwd}"
+                )
+            return 0
+
+        cfg = run_cfg
+        enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        if plan.executor == "claude":
+            ensure_claude_worktree_trusted(Path(task.repo_root), worktree_path)
+
+        want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
+        if want_pool:
+            raw_cfg = getattr(arguments, "config_path", None) or (os.environ.get("OCX_CONFIG_PATH") or "").strip() or None
+            effective_config_path = Path(os.path.abspath(os.path.expanduser(str(raw_cfg)))) if raw_cfg is not None else None
+            reserved_panes = {
+                t.herdr_pane_id for t in machine.list_tasks(include_archived=False)
+                if t.herdr_pane_id and t.state in ("running", "verifying", "reviewing") and t.task_id != task.task_id
+            }
+            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
+
+            def _build_pool_cmd(_pane_id: str) -> list[str]:
+                cmd = [
+                    ocx_bin,
+                    "--db", str(arguments.db),
+                    "--state-out", str(arguments.state_out),
+                    "run", task.task_id,
+                    "--project", task.project,
+                    "--backend", "inplace",
+                    "--executor", plan.executor,
+                    "--model", plan.model,
+                    "--effort", effective_effort,
+                    *(["--config-path", str(effective_config_path)] if effective_config_path is not None else []),
+                ]
+                if effective_restricted:
+                    cmd.append("--restricted")
+                if getattr(arguments, "inline_prompt", False):
+                    cmd.append("--inline-prompt")
+                if getattr(arguments, "prompt_file", None) is not None:
+                    cmd.extend(["--prompt-file", str(arguments.prompt_file)])
+                return cmd
+
+            pool_backend = ExecutorPoolBackend(
+                tab_substr=resolve_pool_tab(getattr(arguments, "pool_tab", None)),
+                reserved_panes=reserved_panes,
+                ocx_argv_builder=_build_pool_cmd,
+            )
+            handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "running",
+                source="run:pool",
+                reason=handle.message or f"launched on {plan.executor} (pool)",
+                herdr_pane_id=handle.pane_id,
+                herdr_agent=plan.herdr_kind,
+                herdr_state="working",
+                backend="pool",
+                executor=plan.executor,
+                model=plan.model,
+            )
+            payload = {
+                "task": updated.to_dict(),
+                "backend": "pool",
+                "pane_id": handle.pane_id,
+                "pid": None,
+                "exit_code": None,
+            }
+            if arguments.json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print(
+                    f"Running {updated.project}/{updated.task_id} via pool "
+                    f"(pane {handle.pane_id}) · executor={updated.executor} model={updated.model} state={updated.state}"
+                )
+            return 0
+
+        want_spawn = bool(arguments.spawn or arguments.workspace or arguments.herdr_session)
+        preferred_backend = "herdr" if (arguments.backend == "auto" and want_spawn) else arguments.backend
+        herdr_backend = HerdrBackend(
+            workspace_id=arguments.workspace,
+            session_name=arguments.herdr_session,
+            mode=arguments.herdr_mode,
+            direction=arguments.direction,
+        )
+        try:
+            backend = select_backend(
+                preferred_backend,
+                spawn=want_spawn,
+                herdr_backend=herdr_backend,
+                subprocess_backend=SubprocessBackend(),
+                inplace_backend=InPlaceBackend(),
+                container_backend=ContainerBackend(cfg.container),
+            )
+        except TypeError:
+            backend = select_backend(
+                preferred_backend,
+                herdr_backend=herdr_backend,
+                subprocess_backend=SubprocessBackend(),
+            )
+
+        from .containers import ContainerBackend as _RealContainerBackend
+        effective_wait = bool(arguments.wait or isinstance(backend, _RealContainerBackend))
+        blocking_foreground_container = isinstance(backend, _RealContainerBackend) and effective_wait
+
+        if backend.name == "inplace":
+            current_pane = (os.environ.get("HERDR_PANE_ID") or "").strip() or None
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "running",
+                source="run:inplace",
+                reason=f"launched on {plan.executor} (inplace)",
+                herdr_pane_id=current_pane or "",
+                herdr_agent=plan.herdr_kind if current_pane else None,
+                herdr_state="working" if current_pane else None,
+                backend="inplace",
+                executor=plan.executor,
+                model=plan.model,
+            )
+            project_name, task_name = task.project, task.task_id
+        elif blocking_foreground_container:
+            # Persist running state BEFORE blocking launch so concurrent reconciliation never reaps our live container!
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "running",
+                source="run:container",
+                reason=f"launched on {plan.executor} (container)",
+                herdr_pane_id="",
+                backend="container",
+                executor=plan.executor,
+                model=plan.model,
+            )
+            project_name, task_name = task.project, task.task_id
+        else:
+            handle = backend.launch(plan, task_id=task.task_id, wait=effective_wait)
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "running",
+                source=f"run:{handle.backend}",
+                reason=f"launched on {plan.executor} ({handle.backend})",
+                herdr_pane_id=handle.pane_id,
+                herdr_agent=plan.herdr_kind if handle.pane_id else None,
+                herdr_state="working" if handle.pane_id else None,
+                backend=handle.backend,
+                executor=plan.executor,
+                model=plan.model,
+            )
+            if effective_wait and handle.exit_code is not None:
+                final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
+                final_reason = (
+                    "worker exited cleanly"
+                    if handle.exit_code == 0
+                    else f"worker exited with code {handle.exit_code}"
+                )
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    final_state,
+                    source=f"exit:{handle.backend}",
+                    reason=final_reason,
+                    expected_from_states=("running",),
+                )
+
+    if blocking_foreground_container:
+        try:
+            handle = backend.launch(plan, task_id=task_name, wait=True)
+        except BaseException as exc:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                try:
+                    machine.transition_task(
+                        project_name,
+                        task_name,
+                        "failed",
+                        source="exit:container",
+                        reason=f"container launch failed: {exc}",
+                        expected_from_states=("running",),
+                    )
+                except TaskNotFoundError:
+                    pass
+            raise
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
+            final_reason = (
+                "worker exited cleanly"
+                if handle.exit_code == 0
+                else f"worker exited with code {handle.exit_code}"
+            )
+            try:
+                updated = machine.transition_task(
+                    project_name,
+                    task_name,
+                    final_state,
+                    source="exit:container",
+                    reason=final_reason,
+                    expected_from_states=("running",),
+                )
+            except TaskNotFoundError:
+                pass
+
+    if backend.name == "inplace":
+        if not arguments.json:
+            mode_tag = " · restricted" if effective_restricted else ""
+            print(
+                f"▸ ocx2 · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}\n"
+                f"  cwd: {plan.cwd}",
+                flush=True,
+            )
+        handle = backend.launch(plan, task_id=task_name, wait=True)
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            try:
+                if handle.exit_code not in (None, 0, 130, -2):
+                    updated = machine.transition_task(
+                        project_name,
+                        task_name,
+                        "failed",
+                        source="exit:inplace",
+                        reason=f"worker exited with code {handle.exit_code}",
+                        herdr_pane_id="",
+                        herdr_state="closed",
+                        expected_from_states=("running",),
+                    )
+                else:
+                    updated = machine.transition_task(
+                        project_name,
+                        task_name,
+                        "running",
+                        source="exit:inplace",
+                        herdr_pane_id="",
+                        expected_from_states=("running",),
+                    )
+            except TaskNotFoundError:
+                pass
+
+    payload = {
+        "task": updated.to_dict(),
+        "backend": handle.backend,
+        "pane_id": handle.pane_id,
+        "container_id": handle.container_id,
+        "pid": handle.pid,
+        "exit_code": handle.exit_code,
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        location = (
+            f"pane {handle.pane_id}" if handle.pane_id
+            else f"container {handle.container_id[:12]}" if handle.container_id
+            else f"pid {handle.pid}"
+        )
+        print(
+            f"Running {updated.project}/{updated.task_id} via {handle.backend} "
+            f"({location}) · executor={updated.executor} model={updated.model} state={updated.state}"
+        )
+    return 0
+
+
+def _event(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        updated = machine.transition_task(
+            task.project,
+            task.task_id,
+            arguments.to_state,
+            source=arguments.source,
+            reason=arguments.reason,
+            herdr_pane_id=arguments.pane_id,
+            herdr_state=arguments.herdr_state,
+            review_rounds=arguments.review_rounds,
+            last_review_lane=arguments.review_lane,
+        )
+    if arguments.json:
+        print(json.dumps(updated.to_dict(), ensure_ascii=False))
+    else:
+        detail = f" · {updated.reason}" if updated.reason else ""
+        print(f"{updated.project}/{updated.task_id} -> {updated.state}{detail}")
+    return 0
+
+
+def _hook_event(arguments: argparse.Namespace) -> int:
+    raw_stdin = sys.stdin.read()
+    action = process_hook_stdin(
+        raw_stdin,
+        env=os.environ,
+        db_path=arguments.db,
+        state_path=arguments.state_out,
+    )
+    if arguments.json:
+        payload = (
+            {
+                "matched": True,
+                "project": action.project,
+                "task_id": action.task_id,
+                "to_state": action.to_state,
+                "source": action.source,
+                "reason": action.reason,
+            }
+            if action is not None
+            else {"matched": False}
+        )
+        print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+
+def _codex_notify(arguments: argparse.Namespace) -> int:
+    raw_payload = arguments.payload or sys.stdin.read()
+    action = process_codex_notify(
+        raw_payload,
+        env=os.environ,
+        db_path=arguments.db,
+        state_path=arguments.state_out,
+    )
+    if arguments.json:
+        out = (
+            {
+                "matched": True,
+                "project": action.project,
+                "task_id": action.task_id,
+                "to_state": action.to_state,
+                "reason": action.reason,
+            }
+            if action is not None
+            else {"matched": False}
+        )
+        print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+def _hook_config(arguments: argparse.Namespace) -> int:
+    print(json.dumps(render_claude_hook_config(arguments.python_bin), indent=2))
+    return 0
+
+
+
+def _is_task_unmerged_or_present(task: Any) -> bool:
+    wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+    if not wt.exists():
+        return False
+    try:
+        return not is_branch_merged(Path(task.repo_root), task.branch, task.base_ref or "main")
+    except WorktreeError:
+        return True
+
+
+def _ensure_transition_ready(machine: TaskStateMachine, task: Any, target: str, source: str) -> Any:
+    """Advance queued/failed (or prematurely archived unmerged) tasks through running cleanly."""
+    if task.state == target:
+        return task
+    if task.state == "archived":
+        wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+        if wt.is_dir():
+            task = machine.reopen_task(
+                task.project,
+                task.task_id,
+                to_state="running",
+                source=f"reopen:{source}",
+                reason=f"auto-reopened existing worktree for {source}",
+            )
+    if target not in ALLOWED_TRANSITIONS.get(task.state, frozenset()):
+        if "running" in ALLOWED_TRANSITIONS.get(task.state, frozenset()):
+            task = machine.transition_task(
+                task.project,
+                task.task_id,
+                "running",
+                source=source,
+                reason=f"re-entering {target}",
+            )
+    return machine.transition_task(
+        task.project,
+        task.task_id,
+        target,
+        source=source,
+        reason=f"started {target}",
+    )
+
+
+def _verify(arguments: argparse.Namespace) -> int:
+    cfg = load_config(getattr(arguments, "config_path", None))
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        task = _ensure_transition_ready(machine, task, "verifying", source="verify")
+        report = run_verification(
+            task,
+            lint_cmd=arguments.lint_cmd,
+            allow_dirty=arguments.allow_dirty,
+            base_override=getattr(arguments, "base", None),
+            timeout_sec=arguments.timeout,
+            allow_test_deletion=bool(getattr(arguments, "allow_test_deletion", False)),
+            fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
+        )
+        verification_id = save_verification(machine.connection, report)
+        machine.connection.commit()
+
+        if report.passed:
+            run_critic, skip_reason = should_run_critic(task.tier)
+            if not run_critic:
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "ready_to_merge",
+                    source="verify:tier1",
+                    reason="Stage 1 checks passed (Tier 1 skips AI critic)",
+                )
+            else:
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "verifying",
+                    source="verify:pass",
+                    reason=f"Stage 1 passed ({len(report.checks)} checks) · ready for review",
+                )
+        else:
+            failed_names = ", ".join(check.name for check in report.checks if not check.passed)
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "failed",
+                source="verify:fail",
+                reason=f"Stage 1 failed: {failed_names}",
+            )
+
+    receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+    _write_receipt_atomic(
+        receipt_target,
+        project=updated.project,
+        task_id=updated.task_id,
+        tier=updated.tier,
+        section="verify",
+        section_payload={
+            "verification_id": verification_id,
+            "base_sha": report.base_sha,
+            "head_sha": report.head_sha,
+            "patch_id": report.patch_id,
+            "passed": report.passed,
+            "secret_count": len(report.secret_findings),
+            "scope_violation_count": len(report.scope_violations),
+            "checks": [item.to_dict() for item in report.checks],
+            "created_at": report.created_at,
+        },
+    )
+    import hashlib as _hashlib
+    receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
+    payload = {
+        "verification_id": verification_id,
+        "head_sha": report.head_sha,
+        "base_sha": report.base_sha,
+        "receipt_path": str(receipt_target),
+        "receipt_sha256": receipt_sha256,
+        "receipt_file_sha256": receipt_sha256,
+        "report": report.to_dict(),
+        "task": updated.to_dict(),
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        status_word = "PASSED" if report.passed else "FAILED"
+        state_display = "awaiting_review" if (report.passed and updated.state == "verifying") else updated.state
+        print(
+            f"Verify {status_word} · {updated.project}/{updated.task_id} · "
+            f"head={report.head_sha} ({report.base_sha[:8]}..{report.head_sha[:8]}) · "
+            f"{sum(1 for check in report.checks if check.passed)}/{len(report.checks)} checks · "
+            f"secrets={len(report.secret_findings)} scope_violations={len(report.scope_violations)} · "
+            f"state={state_display}\n"
+            f"  [receipt] {receipt_target} (sha256={receipt_sha256})"
+        )
+        for check in report.checks:
+            mark = "ok" if check.passed else "FAIL"
+            log_note = f" · log={check.log_path}" if (check.log_path and not check.passed) else ""
+            print(f"  [{mark}] {check.name}: {check.summary}{log_note}")
+    return 0 if report.passed else 1
+
+
+def _review(arguments: argparse.Namespace) -> int:
+    if getattr(arguments, "detach", False) and not arguments.dry_run:
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            task = machine.find_task(arguments.task_id, project=arguments.project)
+            wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+            receipt_target = arguments.receipt_out or _default_receipt_path(task)
+        log_path = wt.parent / f"{task.task_id}.review.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        child_argv = [sys.executable, "-m", "ocx.cli"]
+        raw = list(sys.argv[1:])
+        filtered = [arg for arg in raw if arg != "--detach"]
+        child_argv.extend(filtered)
+        with log_path.open("a", encoding="utf-8") as log_handle:
+            proc = subprocess.Popen(
+                child_argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=dict(os.environ),
+            )
+        payload = {
+            "detached": True,
+            "pid": proc.pid,
+            "task_id": task.task_id,
+            "project": task.project,
+            "log_path": str(log_path),
+            "receipt_path": str(receipt_target),
+        }
+        if arguments.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(
+                f"Detached review started (pid={proc.pid}, rollover-safe) · "
+                f"{task.project}/{task.task_id}\n"
+                f"  [log]     {log_path}\n"
+                f"  [receipt] {receipt_target}"
+            )
+        return 0
+
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        worktree_path = (
+            Path(task.worktree)
+            if task.worktree
+            else default_worktree_path(Path(task.repo_root), task.task_id)
+        )
+        run_critic, tier_note = should_run_critic(task.tier, force=arguments.force)
+        if not run_critic:
+            latest_v = get_latest_verification(machine.connection, task.project, task.task_id)
+            if latest_v is None or not latest_v.get("passed"):
+                raise VerificationError(
+                    "Tier 1 task has no passing Stage 1 verification yet. Run 'ocx verify' first."
+                )
+            updated = machine.transition_task(
+                task.project,
+                task.task_id,
+                "ready_to_merge",
+                source="review:tier1-skip",
+                reason=tier_note,
+            )
+            receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+            _write_receipt_atomic(
+                receipt_target,
+                project=updated.project,
+                task_id=updated.task_id,
+                tier=updated.tier,
+                section="review",
+                section_payload={
+                    "skipped": True,
+                    "verdict": "approve",
+                    "blocker_count": 0,
+                    "summary": tier_note,
+                    "reason": tier_note,
+                    "head_sha": latest_v.get("head_sha"),
+                    "truncated": False,
+                },
+            )
+            payload = {"skipped": True, "receipt_path": str(receipt_target), "reason": tier_note, "task": updated.to_dict()}
+            if arguments.json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print(f"Review skipped ({tier_note}) · {updated.project}/{updated.task_id} -> {updated.state}")
+            return 0
+
+        base_sha, head_sha = resolve_task_diff_range(
+            worktree_path,
+            base_ref=task.base_ref,
+            base_sha=task.base_sha,
+            override_base=getattr(arguments, "base", None),
+        )
+        effective_excludes: list[str] = []
+        if not getattr(arguments, "include_evidence", False):
+            effective_excludes.extend(DEFAULT_REVIEW_EXCLUDES)
+        for pat in (getattr(arguments, "exclude", None) or []):
+            if pat and pat.strip() and pat.strip() not in effective_excludes:
+                effective_excludes.append(pat.strip())
+
+        all_changed = get_changed_files(worktree_path, base_sha, head_sha)
+        excluded_paths = match_excluded_paths(all_changed, effective_excludes)
+        diff_text = get_review_diff(
+            worktree_path, base_sha, head_sha, context_lines=3, exclude_globs=effective_excludes
+        )
+        if excluded_paths:
+            manifest = format_excluded_manifest(worktree_path, excluded_paths)
+            if diff_text.strip():
+                diff_text = manifest + "\n" + diff_text
+            else:
+                diff_text = manifest
+
+        prompt_sidecar = worktree_path.parent / f"{task.task_id}.prompt.md"
+        frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+        prior_reviews = list_critic_reviews(machine.connection, task.project, task.task_id)
+        max_prior_round = max((int(r.get("round_num", 0)) for r in prior_reviews), default=0)
+        min_next_round = max(task.review_rounds, max_prior_round) + 1
+        has_override = bool(arguments.override_reason and arguments.override_reason.strip())
+        if getattr(arguments, "round_override", None) is not None:
+            requested_round = int(arguments.round_override)
+            if requested_round < 1:
+                raise ValueError("--round must be a positive integer")
+            if requested_round < min_next_round and not has_override:
+                raise RoundCapError(
+                    f"--round {requested_round} cannot rewind below persisted round history "
+                    f"(next round is {min_next_round}); pass --override '<reason>' to authorize reuse."
+                )
+            next_round = requested_round
+        else:
+            next_round = min_next_round
+
+        tier_cap = default_max_rounds_for_tier(task.tier)
+        if arguments.max_rounds is not None:
+            if int(arguments.max_rounds) < 1:
+                raise ValueError("--max-rounds must be a positive integer")
+            effective_max_rounds = min(int(arguments.max_rounds), tier_cap)
+        else:
+            effective_max_rounds = tier_cap
+
+        if arguments.dry_run:
+            from .critic import resolve_critic_target
+
+            cfg = load_config(getattr(arguments, "config_path", None))
+            chosen_reviewer, chosen_model = resolve_critic_target(
+                task.executor,
+                reviewer=arguments.reviewer,
+                model=arguments.model,
+                custom_harnesses=cfg.harnesses,
+            )
+            preview = {
+                "task_id": task.task_id,
+                "project": task.project,
+                "round_num": next_round,
+                "max_rounds": effective_max_rounds,
+                "reviewer": chosen_reviewer,
+                "model": chosen_model,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "diff_chars": len(diff_text),
+                "excluded_paths": excluded_paths,
+            }
+            if arguments.json:
+                print(json.dumps(preview, ensure_ascii=False))
+            else:
+                print(
+                    f"[dry-run] review R{next_round}/{effective_max_rounds} · "
+                    f"{task.project}/{task.task_id} · head={head_sha[:12]} · "
+                    f"reviewer={chosen_reviewer} ({chosen_model}) · "
+                    f"diff={len(diff_text)} chars (excluded={len(excluded_paths)} files)"
+                )
+            return 0
+
+        cfg = load_config(getattr(arguments, "config_path", None))
+        enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        if next_round > effective_max_rounds and not (
+            arguments.override_reason and arguments.override_reason.strip()
+        ):
+            raise RoundCapError(
+                f"Review round {next_round} exceeds automated cap ({effective_max_rounds} for tier {task.tier}). "
+                "Decide manually or pass --override '<reason>'."
+            )
+
+        task = _ensure_transition_ready(machine, task, "reviewing", source="review")
+        latest_v = get_latest_verification(machine.connection, task.project, task.task_id)
+        v_summary = ""
+        if latest_v is not None:
+            v_summary = (
+                f"Stage 1 verification passed={bool(latest_v['passed'])} "
+                f"secrets={latest_v['secret_count']} scope_violations={latest_v['scope_violation_count']}"
+            )
+        if excluded_paths:
+            v_summary = (v_summary + "\n" if v_summary else "") + (
+                f"Excluded {len(excluded_paths)} evidence/snapshot path(s) from prose diff: {excluded_paths[:15]}"
+            )
+
+        excluded_set = set(excluded_paths)
+        reviewable_files = [p for p in all_changed if p not in excluded_set]
+        report = run_critic_review(
+            task,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=diff_text,
+            round_num=next_round,
+            max_rounds=effective_max_rounds,
+            reviewer=arguments.reviewer,
+            model=arguments.model,
+            verification_summary=v_summary,
+            override_reason=arguments.override_reason,
+            max_diff_chars=arguments.max_diff_chars,
+            frame_text=frame_text,
+            timeout_sec=arguments.timeout,
+            custom_harnesses=load_config(getattr(arguments, "config_path", None)).harnesses,
+            changed_files=reviewable_files,
+            require_coverage=bool(getattr(arguments, "require_coverage", False)),
+            enforce_opposite_vendor=bool(getattr(arguments, "enforce_opposite_vendor", False)),
+        )
+        review_id = save_critic_review(machine.connection, report)
+        machine.connection.commit()
+
+        target_state, target_reason = next_state_from_critic(
+            report, max_rounds=effective_max_rounds, tier=task.tier
+        )
+        updated = machine.transition_task(
+            task.project,
+            task.task_id,
+            target_state,
+            source=f"review:{report.reviewer}",
+            reason=target_reason,
+            review_rounds=max(task.review_rounds, report.round_num),
+            last_review_lane=report.reviewer,
+        )
+
+    receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+    _write_receipt_atomic(
+        receipt_target,
+        project=updated.project,
+        task_id=updated.task_id,
+        tier=updated.tier,
+        section="review",
+        section_payload={
+            "review_id": review_id,
+            "round_num": report.round_num,
+            "reviewer": report.reviewer,
+            "model": report.model,
+            "base_sha": report.base_sha,
+            "head_sha": report.head_sha,
+            "verdict": report.verdict,
+            "summary": report.summary,
+            "blocker_count": len(report.blockers),
+            "note_count": len(report.notes),
+            "diff_chars_total": len(diff_text),
+            "diff_chars_sent": len(diff_text) if len(diff_text) <= arguments.max_diff_chars else 0,
+            "diff_lines_total": len(diff_text.splitlines()),
+            "diff_lines_sent": len(diff_text.splitlines()) if len(diff_text) <= arguments.max_diff_chars else 0,
+            "excluded_file_count": len(excluded_paths),
+            "excluded_paths": excluded_paths[:50],
+            "truncated": len(diff_text) > arguments.max_diff_chars,
+            "override_reason": report.override_reason,
+            "created_at": report.created_at,
+        },
+    )
+    import hashlib as _hashlib
+    receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
+    payload = {
+        "review_id": review_id,
+        "head_sha": report.head_sha,
+        "receipt_path": str(receipt_target),
+        "receipt_sha256": receipt_sha256,
+        "receipt_file_sha256": receipt_sha256,
+        "report": report.to_dict(),
+        "task": updated.to_dict(),
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"Review R{report.round_num} {report.verdict.upper()} · {updated.project}/{updated.task_id} · "
+            f"head={report.head_sha} · reviewer={report.reviewer} ({report.model}) · "
+            f"blockers={len(report.blockers)} notes={len(report.notes)} · state={updated.state}\n"
+            f"  [receipt] {receipt_target} (sha256={receipt_sha256})"
+        )
+        for item in report.blockers:
+            loc = f"{item.file_path}:{item.line_number}" if item.file_path and item.line_number else (item.file_path or "-")
+            print(f"  [BLOCKER] {loc} · {item.title}: {item.detail}")
+        for item in report.notes:
+            loc = f"{item.file_path}:{item.line_number}" if item.file_path and item.line_number else (item.file_path or "-")
+            print(f"  [note]    {loc} · {item.title}")
+    return 0 if report.verdict == "approve" else 1
+
+def _reopen(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        reopened = machine.reopen_task(
+            task.project,
+            task.task_id,
+            to_state=arguments.to_state,
+            source=arguments.source,
+            reason=arguments.reason,
+            herdr_pane_id=arguments.pane_id,
+        )
+        events = machine.get_events(reopened.project, reopened.task_id)
+        latest_event = events[-1] if events else None
+    payload = {
+        "task": reopened.to_dict(),
+        "event": (
+            {
+                "event_id": latest_event.event_id,
+                "from_state": latest_event.from_state,
+                "to_state": latest_event.to_state,
+                "source": latest_event.source,
+                "reason": latest_event.reason,
+                "created_at": latest_event.created_at,
+            }
+            if latest_event is not None else None
+        ),
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        ev_id = latest_event.event_id if latest_event else "?"
+        print(f"Reopened {reopened.project}/{reopened.task_id} -> {reopened.state} (event #{ev_id}: {reopened.reason})")
+    return 0
+
+
+def _dismiss_one(machine: TaskStateMachine, item: Any) -> dict[str, Any]:
+    # Never archive a task whose worktree is still present with an unmerged branch!
+    if _is_task_unmerged_or_present(item):
+        next_state = "running" if item.state in ("needs_you", "failed") else item.state
+        acked = machine.transition_task(
+            item.project,
+            item.task_id,
+            next_state,
+            source="dismiss:ack",
+            reason="alert acknowledged (branch unmerged; kept active)",
+        )
+        return acked.to_dict()
+    archived = machine.transition_task(
+        item.project,
+        item.task_id,
+        "archived",
+        source="dismiss",
+        reason="dismissed merged/removed task from attention strip",
+        herdr_pane_id="",
+    )
+    return archived.to_dict()
+
+
+def _dismiss(arguments: argparse.Namespace) -> int:
+    dismiss_all = bool(arguments.dismiss_all or arguments.task_id in (None, "all"))
+    cleared: list[dict[str, Any]] = []
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        if dismiss_all:
+            for item in machine.list_tasks(project=arguments.project, include_archived=False):
+                if item.state in ("failed", "ready_to_merge", "needs_you"):
+                    cleared.append(_dismiss_one(machine, item))
+        else:
+            target = machine.find_task(arguments.task_id, project=arguments.project)
+            cleared.append(_dismiss_one(machine, target))
+    if arguments.json:
+        print(json.dumps({"cleared": cleared, "count": len(cleared)}, ensure_ascii=False))
+    elif not cleared:
+        print("Nothing to clear.")
+    elif len(cleared) == 1:
+        print(f"Cleared {cleared[0]['project']}/{cleared[0]['task_id']}.")
+    else:
+        print(f"Cleared {len(cleared)} tasks.")
+    return 0
+
+
+def _clean_merged(arguments: argparse.Namespace) -> int:
+    """Sweep all non-archived managed tasks that are clean, non-running, and merged into base_ref."""
+    dry_run = bool(getattr(arguments, "dry_run", False))
+    keep_branch = bool(getattr(arguments, "keep_branch", False))
+    cleaned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    active_states = {"running", "verifying", "reviewing"}
+    try:
+        live_agents = list_herdr_agents()
+        busy_panes = {
+            a.pane_id for a in live_agents
+            if a.pane_id and a.status in ("working", "blocked")
+        }
+    except Exception:
+        busy_panes = set()
+
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        tasks = machine.list_tasks(project=arguments.project, include_archived=False)
+        for task in tasks:
+            if task.state in active_states:
+                skipped.append({"project": task.project, "task_id": task.task_id, "reason": f"active_state:{task.state}"})
+                continue
+            if task.herdr_pane_id and task.herdr_pane_id in busy_panes:
+                skipped.append({"project": task.project, "task_id": task.task_id, "reason": "busy_pane"})
+                continue
+            repo_root = Path(task.repo_root)
+            if not repo_root.is_dir():
+                skipped.append({"project": task.project, "task_id": task.task_id, "reason": "missing_repo"})
+                continue
+            worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(repo_root, task.task_id)
+            if worktree_path.exists():
+                try:
+                    if is_worktree_dirty(worktree_path):
+                        skipped.append({"project": task.project, "task_id": task.task_id, "reason": "dirty_worktree"})
+                        continue
+                except WorktreeError:
+                    skipped.append({"project": task.project, "task_id": task.task_id, "reason": "git_status_failed"})
+                    continue
+            into_ref = getattr(arguments, "into", None)
+            merge_target = into_ref or task.base_ref
+            try:
+                if into_ref:
+                    resolve_ref_sha(repo_root, into_ref)
+                merged = is_branch_merged(repo_root, task.branch, merge_target)
+            except WorktreeError:
+                merged = False
+            if not merged:
+                skipped.append({"project": task.project, "task_id": task.task_id, "reason": "unmerged"})
+                continue
+
+            if dry_run:
+                cleaned.append({
+                    "project": task.project,
+                    "task_id": task.task_id,
+                    "branch": task.branch,
+                    "merge_target": merge_target,
+                    "worktree": str(worktree_path),
+                    "worktree_exists": worktree_path.exists(),
+                    "dry_run": True,
+                })
+                continue
+
+            removal = remove_worktree(
+                repo_root,
+                worktree_path,
+                branch=task.branch,
+                base_ref=merge_target,
+                force=False,
+                delete_branch=not keep_branch,
+                strict_base_ref=bool(into_ref),
+            )
+            stopped = stop_task_containers(task.project, task.task_id)
+            machine.transition_task(
+                task.project,
+                task.task_id,
+                "archived",
+                source="clean:merged",
+                reason="merged worktree removed and archived",
+            )
+            cleaned.append({
+                "project": task.project,
+                "task_id": task.task_id,
+                "branch": task.branch,
+                "removal": removal,
+                "stopped_containers": stopped,
+            })
+
+    payload = {"dry_run": dry_run, "cleaned": cleaned, "skipped": skipped}
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        prefix = "[dry-run] " if dry_run else ""
+        print(f"{prefix}Cleaned {len(cleaned)} merged task(s) · skipped {len(skipped)}")
+        for item in cleaned:
+            print(f"  [clean] {item['project']}/{item['task_id']} ({item['branch']})")
+        for item in skipped:
+            print(f"  [skip]  {item['project']}/{item['task_id']} ({item['reason']})")
+    return 0
+
+
+def _clean(arguments: argparse.Namespace) -> int:
+    if getattr(arguments, "merged", False):
+        if arguments.task_id:
+            raise ValueError("Do not pass task_id together with --merged.")
+        return _clean_merged(arguments)
+    if not arguments.task_id:
+        raise ValueError("Provide a task_id or pass --merged to clean merged tasks.")
+    into_ref = getattr(arguments, "into", None)
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+        merge_target = into_ref or task.base_ref
+        if getattr(arguments, "dry_run", False):
+            checked = check_worktree_removable(
+                Path(task.repo_root),
+                worktree_path,
+                branch=task.branch,
+                base_ref=merge_target,
+                force=arguments.force,
+                strict_base_ref=bool(into_ref),
+            )
+            exists = bool(checked["path_exists"])
+            preview = {
+                "dry_run": True,
+                "project": task.project,
+                "task_id": task.task_id,
+                "worktree": str(worktree_path),
+                "worktree_exists": exists,
+                "branch": task.branch,
+                "merge_target": merge_target,
+                "dirty": bool(checked["dirty"]),
+                "merged": bool(checked["merged"]),
+                "keep_branch": bool(arguments.keep_branch),
+                "force": bool(arguments.force),
+            }
+            if arguments.json:
+                print(json.dumps(preview, ensure_ascii=False))
+            else:
+                print(
+                    f"[dry-run] clean {task.project}/{task.task_id} · "
+                    f"worktree={worktree_path} (exists={exists}) · branch={task.branch} "
+                    f"into={merge_target} (delete_branch={not arguments.keep_branch})"
+                )
+            return 0
+        removal = remove_worktree(
+            Path(task.repo_root),
+            worktree_path,
+            branch=task.branch,
+            base_ref=merge_target,
+            force=arguments.force,
+            delete_branch=not arguments.keep_branch,
+            strict_base_ref=bool(into_ref),
+        )
+        stopped_containers = stop_task_containers(task.project, task.task_id)
+        archived = machine.transition_task(
+            task.project,
+            task.task_id,
+            "archived",
+            source="clean",
+            reason="worktree removed and archived",
+        )
+    payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers}
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"Cleaned {archived.project}/{archived.task_id} · "
+            f"worktree_removed={removal['removed_worktree']} branch_deleted={removal['deleted_branch']}"
+        )
+    return 0
+
+
+def _list(arguments: argparse.Namespace) -> int:
+    _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        tasks = machine.list_tasks(
+            project=arguments.project,
+            include_archived=arguments.include_archived,
+        )
+    if arguments.json:
+        print(json.dumps([task.to_dict() for task in tasks], ensure_ascii=False))
+        return 0
+    if not tasks:
+        print("No managed tasks" + (f" for {arguments.project}." if arguments.project else "."))
+        return 0
+    rows = [("STATE", "PROJECT", "TASK", "EXECUTOR", "PANE", "BRANCH")]
+    rows.extend(
+        (
+            task.state,
+            task.project,
+            task.task_id,
+            task.executor,
+            task.herdr_pane_id or "-",
+            task.branch,
+        )
+        for task in tasks
+    )
+    widths = [max(len(row[index]) for row in rows) for index in range(5)]
+    for row in rows:
+        print("  ".join(
+            value.ljust(widths[index]) if index < 5 else value
+            for index, value in enumerate(row)
+        ))
+    return 0
+
+
+
+def _format_tok(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _tokens(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        sync_info = (
+            {"files_scanned": 0, "turns_upserted": 0, "parse_errors": 0}
+            if arguments.no_sync
+            else sync_token_logs(machine.connection)
+        )
+        report = get_token_report(
+            machine.connection,
+            since=arguments.since,
+            project=arguments.project,
+        )
+        shunt_stats = get_shunt_stats(machine.connection, since=arguments.since)
+        machine.publish_state()
+    payload = {"sync": sync_info, "report": report, "shunt": shunt_stats}
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    totals = report["totals"]
+    cache_pct = round(float(totals.get("cache_hit_ratio", 0.0)) * 100.0, 1)
+    print(
+        f"Tokens: {_format_tok(totals['total_tokens'])} total "
+        f"(in={_format_tok(totals['input_tokens'])} "
+        f"cache_create={_format_tok(totals['cache_create_tokens'])} "
+        f"cache_read={_format_tok(totals['cache_read_tokens'])} "
+        f"out={_format_tok(totals['output_tokens'])}) · cache hit {cache_pct}%"
+    )
+    if totals.get("shunt_tokens_saved", 0) > 0:
+        print(f"Shunt saved: {_format_tok(totals['shunt_tokens_saved'])} est. context tokens")
+    if report.get("by_harness"):
+        parts = [
+            f"{row.get('harness') or 'unknown'} {_format_tok(int(row['total_tokens']))}"
+            for row in report["by_harness"]
+        ]
+        print("By harness: " + " · ".join(parts))
+    if report.get("by_role"):
+        parts = [
+            f"{row.get('role') or 'unknown'} {_format_tok(int(row['total_tokens']))}"
+            for row in report["by_role"]
+        ]
+        print("By role:    " + " · ".join(parts))
+    if report.get("by_project"):
+        top_proj = [row for row in report["by_project"] if row.get("project")][:5]
+        if top_proj:
+            parts = [f"{row['project']} {_format_tok(int(row['total_tokens']))}" for row in top_proj]
+            print("Top repos:  " + " · ".join(parts))
+    return 0
+
+
+def _bulk_read(arguments: argparse.Namespace) -> int:
+    cfg = load_config()
+    worker_harness = getattr(arguments, "harness", None) or cfg.shunt_worker_harness
+    if arguments.model:
+        worker_model = arguments.model
+    elif worker_harness != "claude":
+        worker_model = resolve_profile_model(worker_harness, "cheap", custom=cfg.harnesses)
+    else:
+        worker_model = cfg.shunt_worker_model
+    result = run_bulk_read(
+        arguments.question,
+        arguments.paths,
+        worker_model=worker_model,
+        worker_harness=worker_harness,
+        timeout_sec=arguments.timeout,
+    )
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        record_shunt_event(
+            machine.connection,
+            action="bulk_read",
+            tool_name="bulk-read",
+            file_path=",".join(result["files"]),
+            line_count=result["line_count"],
+            worker_model=result["worker_model"],
+            raw_est_tokens=result["raw_est_tokens"],
+            summary_tokens=result["summary_tokens"],
+            tokens_saved=result["tokens_saved"],
+            duration_ms=result["duration_ms"],
+            project=arguments.project or os.environ.get("OCX_PROJECT"),
+            task_id=arguments.task_id or os.environ.get("OCX_TASK_ID"),
+        )
+        machine.connection.commit()
+        machine.publish_state()
+    if arguments.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result["answer"])
+        print(
+            f"[ocx bulk-read: harness={result.get('worker_harness', worker_harness)} model={result['worker_model']} "
+            f"lines={result['line_count']} saved~{result['tokens_saved']} tok "
+            f"in {result['duration_ms']}ms]",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _exec(arguments: argparse.Namespace) -> int:
+    cmd = list(arguments.cmd or ())
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise ValueError("Provide a command to run after '--' (e.g. ocx2 exec -- pytest -q).")
+    result = run_quiet_command(
+        cmd,
+        cwd=arguments.cwd,
+        log_path=arguments.log_out,
+        max_lines=arguments.max_lines,
+        timeout_sec=arguments.timeout,
+    )
+    if arguments.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        status = "PASS" if result["passed"] else "FAIL"
+        print(
+            f"[ocx exec: {status} exit={result['exit_code']} lines={result['total_lines']} "
+            f"saved~{result['tokens_saved']}tok in {result['duration_ms']}ms · log={result['log_path']}]"
+        )
+        for line in result["summary_lines"]:
+            print(line)
+    return int(result["exit_code"])
+
+
+def _shunt_guard(arguments: argparse.Namespace) -> int:
+    cfg = load_config(arguments.config_path)
+    min_lines = arguments.min_lines if arguments.min_lines is not None else int(
+        os.environ.get("OCX_SHUNT_MIN_LINES", cfg.shunt_min_lines)
+    )
+    raw = sys.stdin.read()
+    try:
+        hook_payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        hook_payload = {}
+    cwd_val = hook_payload.get("cwd") if isinstance(hook_payload, dict) else None
+    decision = evaluate_pre_tool_use(
+        hook_payload if isinstance(hook_payload, dict) else {},
+        min_lines=min_lines,
+        enabled=cfg.shunt_enabled,
+        cwd=Path(cwd_val) if isinstance(cwd_val, str) and cwd_val else None,
+    )
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        record_shunt_event(
+            machine.connection,
+            action=decision.action,
+            tool_name=decision.tool_name,
+            file_path=decision.file_path,
+            line_count=decision.line_count,
+            project=os.environ.get("OCX_PROJECT"),
+            task_id=os.environ.get("OCX_TASK_ID"),
+        )
+        machine.connection.commit()
+    if arguments.json:
+        print(json.dumps(decision.to_dict(), ensure_ascii=False))
+    if not decision.allowed:
+        msg = f"{decision.reason}"
+        if decision.redirect_command:
+            msg += f"\nUse instead: {decision.redirect_command}"
+        print(msg, file=sys.stderr)
+        return 2
+    return 0
+
+
+def _route(arguments: argparse.Namespace) -> int:
+    cfg = load_config(arguments.config_path)
+    defaults = resolve_project_defaults(cfg, arguments.project)
+    tier = arguments.tier if arguments.tier is not None else int(defaults["tier"])
+    cand_lanes = (
+        [x.strip() for x in arguments.lanes.split(",") if x.strip()]
+        if getattr(arguments, "lanes", None)
+        else None
+    )
+    packet_text = None
+    packet_path = getattr(arguments, "packet", None)
+    if packet_path is not None:
+        if not packet_path.is_file():
+            raise ValueError(f"Packet file not found: {packet_path}")
+        packet_text = packet_path.read_text(encoding="utf-8", errors="replace")
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        rec = suggest_route(
+            machine.connection,
+            project=arguments.project,
+            tier=tier,
+            config=cfg,
+            include_legacy=arguments.include_legacy,
+            min_parity_runs=arguments.min_parity_runs,
+            candidate_lanes=cand_lanes,
+            domain=getattr(arguments, "domain", None),
+            profile=getattr(arguments, "profile", None),
+            packet_text=packet_text,
+            repo_root=getattr(arguments, "repo", None),
+        )
+    matched_skills = []
+    if getattr(arguments, "with_skills", False) and packet_text:
+        matched_skills = match_skills(
+            packet_text,
+            cwd=getattr(arguments, "repo", None),
+            global_skills_dir=getattr(arguments, "global_skills", None),
+        )
+    if arguments.json:
+        out_payload = rec.to_dict()
+        if getattr(arguments, "with_skills", False):
+            out_payload["matched_skills"] = [m.to_dict() for m in matched_skills]
+            out_payload["skill_pointers"] = format_skill_pointers(matched_skills)
+        print(json.dumps(out_payload, ensure_ascii=False))
+    else:
+        scope = arguments.project or "all projects"
+        print(
+            f"Recommended executor for {scope} (tier {tier}): {rec.recommended} "
+            f"[model={rec.metrics.get('model')} profile={rec.metrics.get('profile')} "
+            f"effort={rec.metrics.get('effort')} confidence={rec.confidence}]"
+        )
+        if rec.metrics.get("complexity_score") is not None:
+            c_reasons = ", ".join(rec.metrics.get("complexity_reasons") or [])
+            print(
+                f"Complexity: {rec.metrics['complexity_score']}/10 "
+                f"(domain={rec.metrics.get('domain')}) · {c_reasons}"
+            )
+        if rec.metrics.get("critic_harness"):
+            print(
+                f"Opposite critic: {rec.metrics['critic_harness']} "
+                f"(model={rec.metrics.get('critic_model')} effort={rec.metrics.get('critic_effort')})"
+            )
+        if matched_skills:
+            print("Skills:")
+            for line in format_skill_pointers(matched_skills).splitlines():
+                print(f"  {line}")
+        lanes = rec.metrics.get("lanes") or ["claude", "codex"]
+        score_parts = [
+            f"{l}={rec.metrics[l]['score']:.3f} (n={rec.metrics[l]['n_runs']})"
+            for l in lanes if isinstance(rec.metrics.get(l), dict)
+        ]
+        print("Scores: " + " · ".join(score_parts))
+        print(f"Reason: {rec.reason}")
+    return 0
+
+
+def _delegate_route(arguments: argparse.Namespace) -> int:
+    cfg = load_config(arguments.config_path)
+    plan = resolve_delegation(
+        arguments.task_class,
+        harness=arguments.harness,
+        files=arguments.files,
+        max_loc=arguments.max_loc,
+        allowed_families=cfg.allowed_subagent_families,
+        custom_harnesses=cfg.harnesses,
+    )
+    payload = plan.to_dict()
+    if getattr(arguments, "record", False):
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            did = machine.record_delegation_event(
+                parent_harness=arguments.parent_harness,
+                task_class=plan.task_class,
+                worker_harness=plan.harness,
+                worker_model=plan.model,
+                profile=plan.profile,
+                effort=plan.effort,
+                project=arguments.project,
+            )
+            payload["delegation_id"] = did
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"Delegate [{plan.task_class}] -> harness={plan.harness} model={plan.model} "
+            f"(profile={plan.profile} effort={plan.effort})"
+        )
+        print(f"Command: {plan.command_hint}")
+        print(f"Reason:  {plan.reason}")
+    return 0
+
+
+def _delegate_run(arguments: argparse.Namespace) -> int:
+    cfg = load_config(arguments.config_path)
+    result = run_delegation(
+        arguments.task_class,
+        arguments.prompt,
+        harness=arguments.harness,
+        cwd=arguments.cwd,
+        files=arguments.files,
+        max_loc=arguments.max_loc,
+        allowed_families=cfg.allowed_subagent_families,
+        custom_harnesses=cfg.harnesses,
+        output_dir=arguments.output_dir,
+        max_inline_chars=arguments.max_inline_chars,
+        timeout_sec=arguments.timeout,
+        dry_run=bool(arguments.dry_run),
+    )
+    payload = result.to_dict()
+    if getattr(arguments, "record", False) and not result.dry_run:
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            did = machine.record_delegation_event(
+                parent_harness=arguments.parent_harness,
+                task_class=result.plan.task_class,
+                worker_harness=result.plan.harness,
+                worker_model=result.plan.model,
+                profile=result.plan.profile,
+                effort=result.plan.effort,
+                project=arguments.project,
+                raw_est_tokens=result.full_chars // 4,
+                summary_tokens=result.summary_chars // 4,
+                outcome="completed",
+            )
+            payload["delegation_id"] = did
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    elif result.dry_run:
+        print(
+            f"[dry-run] delegate [{result.plan.task_class}] -> harness={result.plan.harness} "
+            f"model={result.plan.model} (profile={result.plan.profile} effort={result.plan.effort})"
+        )
+        print("Command: " + " ".join(result.command))
+    else:
+        print(result.summary)
+        if result.output_path:
+            print(
+                f"Delegated [{result.plan.task_class}] via {result.plan.harness}/{result.plan.model} "
+                f"in {result.duration_ms}ms · est_tokens_saved={result.est_tokens_saved} · artifact={result.output_path}"
+            )
+    return 0
+
+
+def _skill_match(arguments: argparse.Namespace) -> int:
+    matches = match_skills(
+        arguments.task,
+        cwd=arguments.cwd,
+        global_skills_dir=arguments.global_skills,
+        top_k=arguments.top_k,
+        min_score=arguments.min_score,
+    )
+    pointers = format_skill_pointers(matches)
+    if arguments.json:
+        print(json.dumps({
+            "task": arguments.task,
+            "matches": [m.to_dict() for m in matches],
+            "pointers": pointers,
+        }, ensure_ascii=False))
+    elif not matches:
+        print("No matching skills found.")
+    else:
+        print(pointers)
+    return 0
+
+
+def _models(arguments: argparse.Namespace) -> int:
+    from .harnesses import BUILTIN_HARNESS_SPECS, build_registry
+
+    target = arguments.models_path or default_models_path()
+    assert target is not None
+    if arguments.init:
+        if target.exists() and not arguments.overwrite:
+            status = "kept_existing"
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(render_default_models_toml(BUILTIN_HARNESS_SPECS), encoding="utf-8")
+            status = "initialized"
+        if arguments.json:
+            print(json.dumps({"path": str(target), "status": status}, ensure_ascii=False))
+        else:
+            print(f"{status}: {target}")
+        return 0
+    if arguments.models_path is not None:
+        overrides = load_model_overrides(arguments.models_path)
+        from .profile_models import apply_model_overrides
+
+        specs = apply_model_overrides(BUILTIN_HARNESS_SPECS, overrides)
+    else:
+        specs = build_registry()
+    payload = {
+        "models_path": str(target),
+        "models_file_active": target.is_file(),
+        "harnesses": {
+            name: {
+                "family": spec.family,
+                "default_model": spec.default_model,
+                "profile_models": dict(spec.profile_models),
+                "profile_effort": dict(spec.profile_effort),
+                "preferred_critics": list(spec.preferred_critics),
+            }
+            for name, spec in sorted(specs.items())
+        },
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        source_lbl = f"{target} (active)" if target.is_file() else f"{target} (not created; using built-in defaults)"
+        print(f"Models table · {source_lbl}")
+        for name, info in payload["harnesses"].items():
+            pm = info["profile_models"]
+            print(
+                f"  {name:<8} [{info['family']:<9}] default={info['default_model']} · "
+                f"cheap={pm.get('cheap')} · std={pm.get('standard')} · frontier={pm.get('frontier')}"
+            )
+    return 0
+
+
+def _audit_rules(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        items = audit_rules(machine.connection, min_samples=arguments.min_samples)
+    if arguments.json:
+        print(json.dumps([item.to_dict() for item in items], ensure_ascii=False))
+        return 0
+    rows = [("STATUS", "RULE", "HITS/SAMPLES", "RECOMMENDATION")]
+    for item in items:
+        rows.append((
+            item.status,
+            item.rule_id,
+            f"{item.hits}/{item.samples} ({item.hit_rate * 100:.0f}%)",
+            item.recommendation,
+        ))
+    widths = [max(len(row[idx]) for row in rows) for idx in range(3)]
+    for row in rows:
+        print("  ".join(
+            val.ljust(widths[idx]) if idx < 3 else val
+            for idx, val in enumerate(row)
+        ))
+    return 0
+
+
+def _config(arguments: argparse.Namespace) -> int:
+    target = arguments.config_path or default_config_path()
+    if arguments.init:
+        written = save_default_config(target, overwrite=arguments.overwrite)
+        cfg = load_config(written)
+        payload = {"path": str(written), "initialized": True, "config": cfg.to_dict()}
+        if arguments.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"Initialized OCX config at {written}")
+        return 0
+    cfg = load_config(target)
+    payload = {"path": str(target), "exists": target.exists(), "config": cfg.to_dict()}
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _resolve_task_pane(arguments: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Find live Herdr pane_id for task_id across managed SQLite tasks and state.json."""
+    if arguments.db.exists():
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            try:
+                task = machine.find_task(arguments.task_id, project=arguments.project)
+                if task.herdr_pane_id:
+                    return task.herdr_pane_id, None
+            except TaskNotFoundError:
+                pass
+            except ValueError as error:
+                return None, str(error)
+    state = read_state(arguments.state_out)
+    if state is not None:
+        matches = [
+            item for item in _tasks(state)
+            if item.get("task_id") == arguments.task_id
+            and (arguments.project is None or item.get("project") == arguments.project)
+        ]
+        if len(matches) > 1:
+            return None, f"Task '{arguments.task_id}' matches multiple projects; pass --project."
+        if len(matches) == 1 and matches[0].get("herdr_pane_id"):
+            return str(matches[0]["herdr_pane_id"]), None
+    return None, f"Task '{arguments.task_id}' has no live Herdr pane."
+
+
+def _tell(arguments: argparse.Namespace) -> int:
+    pane_id, err = _resolve_task_pane(arguments)
+    if not pane_id:
+        print(err, file=sys.stderr)
+        return 1
+    ok, message = send_agent_prompt(
+        pane_id,
+        arguments.message,
+        wait=arguments.wait,
+        timeout_sec=arguments.timeout,
+    )
+    if arguments.json:
+        print(json.dumps({"ok": ok, "pane_id": pane_id, "message": message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
+def _logs(arguments: argparse.Namespace) -> int:
+    pane_id, err = _resolve_task_pane(arguments)
+    if not pane_id:
+        print(err, file=sys.stderr)
+        return 1
+    ok, output = read_agent_output(
+        pane_id,
+        lines=arguments.lines,
+        source=arguments.source,
+    )
+    if arguments.json:
+        print(json.dumps({"ok": ok, "pane_id": pane_id, "output": output}, ensure_ascii=False))
+    elif ok:
+        print(output, end="" if output.endswith("\n") else "\n")
+    else:
+        print(output, file=sys.stderr)
+    return 0 if ok else 1
+
+def _diagnostics(arguments: argparse.Namespace) -> int:
+    path = default_diagnostics_path()
+    rows: list[dict[str, Any]] = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
+            except ValueError:
+                continue
+    recent = rows[-max(1, int(arguments.limit)):]
+    if arguments.json:
+        print(json.dumps({"count": len(rows), "events": recent, "path": str(path)}, ensure_ascii=False))
+        return 0
+    if not recent:
+        print(f"No diagnostic friction/error events recorded ({path}).")
+        return 0
+    print(f"Diagnostics ({len(recent)} of {len(rows)} total · {path}):")
+    for item in recent:
+        target = f"{item.get('project') or '-'}/{item.get('task_id') or '-'}"
+        print(f"  {item.get('ts', '-')}  [{item.get('kind', '-')}] cmd={item.get('command') or '-'} {target} · {item.get('detail', '')}")
+    return 0
+
+
+def _hold(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        held = machine.transition_task(
+            task.project,
+            task.task_id,
+            "held",
+            source="hold:cli",
+            reason=arguments.reason.strip(),
+        )
+    if arguments.json:
+        print(json.dumps(held.to_dict(), ensure_ascii=False))
+    else:
+        print(f"Held {held.project}/{held.task_id} · HELD: {held.reason}")
+    return 0
+
+
+def _unhold(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        released = machine.transition_task(
+            task.project,
+            task.task_id,
+            arguments.to_state,
+            source="unhold:cli",
+            reason=arguments.reason.strip(),
+        )
+    if arguments.json:
+        print(json.dumps(released.to_dict(), ensure_ascii=False))
+    else:
+        print(f"Released {released.project}/{released.task_id} -> {released.state} · {released.reason}")
+    return 0
+
+
+def _pool(arguments: argparse.Namespace) -> int:
+    reserved: set[str] = set()
+    by_pane: dict[str, Any] = {}
+    active_states = ("running", "verifying", "reviewing")
+    if arguments.db.exists():
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            # list_tasks returns newest updated_at first; prefer active states,
+            # then keep the newest non-closed row per pane instead of overwriting with older rows.
+            tasks = machine.list_tasks(include_archived=False)
+            for t in tasks:
+                if not t.herdr_pane_id:
+                    continue
+                if t.state in active_states:
+                    reserved.add(t.herdr_pane_id)
+                    by_pane.setdefault(t.herdr_pane_id, t)
+            for t in tasks:
+                if t.herdr_pane_id and t.herdr_state != "closed" and t.herdr_pane_id not in by_pane:
+                    by_pane[t.herdr_pane_id] = t
+    tab_substr = resolve_pool_tab(arguments.tab)
+    slots = inspect_executor_pool(tab_substr=tab_substr, reserved_panes=reserved)
+    for s in slots:
+        if s.get("free"):
+            continue
+        matched = by_pane.get(s["pane_id"])
+        if matched is not None:
+            s["ocx_task_id"] = matched.task_id
+            s["ocx_state"] = matched.state
+            s["ocx_reason"] = matched.reason
+    free_count = sum(1 for s in slots if s.get("free"))
+    if arguments.json:
+        print(json.dumps({"total": len(slots), "free": free_count, "slots": slots}, ensure_ascii=False))
+        return 0
+    if not slots:
+        print(f"No executor pool panes found matching tab {tab_substr!r}.")
+        return 1
+    print(f"Executor Pool · {free_count}/{len(slots)} free slots:")
+    for s in slots:
+        state_lbl = "FREE" if s["free"] else f"BUSY ({s.get('agent') or 'shell'}:{s.get('agent_status')})"
+        if not s["free"] and s.get("ocx_task_id"):
+            detail = f" · {s['ocx_task_id']} [{s['ocx_state']}: {s.get('ocx_reason') or 'active'}]"
+        elif not s["free"] and s.get("title"):
+            detail = f" · {s['title']}"
+        else:
+            detail = ""
+        print(f"  {s['tab_label']:<20} {s['pane_id']:<8} {state_lbl}{detail}")
+    return 0
+
+
+
+def _container_reap(arguments: argparse.Namespace) -> int:
+    active_set: set[tuple[str, str]] | None = None
+    if arguments.db.exists():
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            active_set = {(t.project, t.task_id) for t in machine.list_tasks(include_archived=False)}
+    result = reap_stale_containers(active_tasks=active_set, dry_run=arguments.dry_run)
+    if arguments.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        prefix = "[dry-run] " if arguments.dry_run else ""
+        print(
+            f"{prefix}Inspected {result['inspected']} OCX container(s) · "
+            f"reaped={len(result['reaped'])} kept={len(result['kept'])}"
+        )
+        for cid in result["reaped"]:
+            print(f"  reaped {cid[:12]} ({result['reasons'].get(cid, 'stale')})")
+    return 0
+
+
+def _budget_check(arguments: argparse.Namespace) -> int:
+    cfg = load_config(arguments.config_path)
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        try:
+            task = machine.find_task(arguments.task_id, project=arguments.project)
+            project = task.project
+        except TaskNotFoundError:
+            if not arguments.project:
+                raise
+            project = arguments.project
+        if cfg.budgets.enabled:
+            sync_budget_tokens(machine.connection)
+        status = evaluate_task_budget(
+            machine.connection, project, arguments.task_id, spec=cfg.budgets
+        )
+    if arguments.json:
+        print(json.dumps(status.to_dict(), ensure_ascii=False))
+    else:
+        mode_tag = "ENFORCED" if status.enabled else "ADVISORY (off)"
+        verdict = "OK" if status.within_budget else "EXCEEDED"
+        print(
+            f"Budget [{mode_tag}] {verdict} · {status.project}/{status.task_id} · "
+            f"{status.total_tokens}/{status.max_total_tokens} tok · "
+            f"${status.estimated_cost_usd:.4f}/${status.max_cost_usd:.2f} est."
+        )
+        print(f"  {status.reason}")
+    return 0 if status.within_budget else 1
+
+
+def _trace(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        try:
+            task = machine.find_task(arguments.task_id, project=arguments.project)
+            project = task.project
+        except TaskNotFoundError:
+            if not arguments.project:
+                raise
+            project = arguments.project
+        spans = build_task_spans(machine.connection, project, arguments.task_id)
+
+    if not spans:
+        raise TaskNotFoundError(f"No trace spans found for task '{arguments.task_id}'.")
+
+    otlp = build_otlp_payload(spans)
+    exported_path: str | None = None
+    http_result: tuple[bool, str] | None = None
+
+    if arguments.export_jsonl is not None:
+        written = export_otlp_jsonl(otlp, arguments.export_jsonl)
+        exported_path = str(written)
+    if arguments.otlp_endpoint:
+        http_result = export_otlp_http(otlp, arguments.otlp_endpoint)
+        if not http_result[0]:
+            print(f"OTLP HTTP export failed: {http_result[1]}", file=sys.stderr)
+            return 1
+
+    if arguments.json:
+        print(json.dumps(otlp, ensure_ascii=False))
+    else:
+        print(render_ascii_waterfall(spans))
+        if exported_path:
+            print(f"Exported OTLP JSONL -> {exported_path}")
+        if http_result:
+            print(http_result[1])
+    return 0
+
+def _decision(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        conn = machine.connection
+        if arguments.action == "record":
+            rec = record_autonomous_decision(
+                conn,
+                actor=arguments.actor,
+                tier=arguments.tier,
+                category=arguments.category,
+                project=arguments.project,
+                task_id=arguments.task_id,
+                summary=arguments.summary or "",
+                undo_cmd=arguments.undo_cmd or "",
+                rationale=arguments.rationale,
+            )
+        elif arguments.action == "escalate":
+            rec = record_human_escalation(
+                conn,
+                actor=arguments.actor,
+                category=arguments.category,
+                project=arguments.project,
+                task_id=arguments.task_id,
+                summary=arguments.summary or "",
+                option_a=arguments.option_a or "",
+                option_b=arguments.option_b or "",
+                recommended=arguments.recommended,
+                rationale=arguments.rationale,
+            )
+        elif arguments.action == "resolve":
+            did = arguments.decision_id if arguments.decision_id is not None else getattr(arguments, "pos_id", None)
+            if did is None:
+                raise ValueError("--id is required for 'decision resolve'")
+            rec = resolve_decision(conn, did, choice=arguments.choice or "")
+        else:
+            did = arguments.decision_id if arguments.decision_id is not None else getattr(arguments, "pos_id", None)
+            if did is None:
+                raise ValueError("--id is required for 'decision undo'")
+            rec = mark_decision_undone(conn, did)
+    if arguments.json:
+        print(json.dumps(rec.to_dict(), ensure_ascii=False))
+    elif arguments.action == "undo":
+        print(f"Marked #{rec.decision_id} undone. Run undo command:\n  {rec.undo_cmd}")
+    else:
+        print(f"Decision #{rec.decision_id} ({rec.tier}/{rec.status}): {rec.summary}")
+    return 0
+
+
+def _catchup(arguments: argparse.Namespace) -> int:
+    drift_dict = None
+    if arguments.workspace_root is not None:
+        drift = check_architecture_sync(arguments.workspace_root, north_star_path=arguments.north_star)
+        drift_dict = drift.to_dict()
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        brief = build_catchup_brief(
+            machine.connection,
+            since_hours=arguments.since_hours,
+            drift_summary=drift_dict,
+        )
+    if arguments.visual is not None:
+        arguments.visual.parent.mkdir(parents=True, exist_ok=True)
+        arguments.visual.write_text(render_catchup_html(brief), encoding="utf-8")
+    if arguments.json:
+        out = brief.to_dict()
+        if arguments.visual is not None:
+            out["visual_path"] = str(arguments.visual)
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(render_catchup_text(brief))
+        if arguments.visual is not None:
+            print(f"\nVisual executive catch-up written to: {arguments.visual}")
+    return 0
+
+
+def _arch_check(arguments: argparse.Namespace) -> int:
+    report = check_architecture_sync(
+        arguments.workspace_root,
+        north_star_path=arguments.north_star,
+        max_git_lag_days=arguments.max_lag_days,
+    )
+    if arguments.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False))
+    else:
+        print(
+            f"Architecture Sync · {report.repo_count} repo(s) scanned · "
+            f"drift_findings={report.drift_count}"
+        )
+        for item in report.findings:
+            print(f"  [{item.kind}] {item.project}: {item.detail}")
+    return 0 if report.drift_count == 0 else 1
+
+
+def _autofix(arguments: argparse.Namespace) -> int:
+    from dataclasses import replace as _dc_replace
+
+    cfg = load_config(getattr(arguments, "config_path", None))
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+
+        def _check_budget(current: Any) -> None:
+            enforce_task_budget(machine, current.project, current.task_id, spec=cfg.budgets)
+
+        def _dispatch_repair(current: Any, prompt_text: str, round_idx: int) -> int:
+            wt = Path(current.worktree) if current.worktree else default_worktree_path(Path(current.repo_root), current.task_id)
+            prompt_sidecar = wt.parent / f"{current.task_id}.prompt.md"
+            orig_prompt = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+            auto_restricted = bool(re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", orig_prompt))
+            effective_restricted = bool(getattr(arguments, "restricted", False) or auto_restricted)
+
+            adapter = get_adapter(current.executor)
+            contract = build_contract(
+                task_id=current.task_id,
+                project=current.project,
+                repo_root=current.repo_root,
+                goal=current.goal,
+                base_ref=current.base_ref,
+                base_sha=current.base_sha,
+                branch=current.branch,
+                worktree=str(wt),
+                acceptance_cmd=current.acceptance_cmd,
+                allowed_paths=current.allowed_paths,
+                tier=current.tier,
+                executor=adapter.kind,
+                model=current.model or adapter.default_model,
+            )
+            base_plan = adapter.build_launch_plan(
+                contract,
+                prompt_text=prompt_text,
+                db_path=arguments.db,
+                state_path=arguments.state_out,
+                restricted=effective_restricted,
+            )
+
+            if current.backend == "container":
+                c_backend = ContainerBackend(cfg.container, custom_harnesses=cfg.harnesses)
+                handle = c_backend.launch(
+                    base_plan,
+                    task_id=current.task_id,
+                    wait=True,
+                    run_timeout_sec=arguments.timeout,
+                )
+                return int(handle.exit_code or 0)
+
+            if adapter.kind == "codex":
+                base_tokens = ["codex", "--model", base_plan.model, "--cd", str(wt), "-"]
+                if effective_restricted:
+                    base_tokens = ["codex", "--model", base_plan.model, "--sandbox", "workspace-write", "--cd", str(wt), "-"]
+                cmd = build_unattended_harness_argv(
+                    "codex", base_tokens, workdir=str(wt), restricted=effective_restricted
+                )
+                return run_guarded_host_repair(
+                    cmd, cwd=wt, env=base_plan.env, stdin_text=prompt_text, timeout_sec=arguments.timeout
+                )
+            if adapter.kind == "gemini":
+                cmd = build_unattended_harness_argv(
+                    "gemini", ["gemini", "--model", base_plan.model, f"--prompt={prompt_text}"],
+                    workdir=str(wt), restricted=effective_restricted,
+                )
+                return run_guarded_host_repair(
+                    cmd, cwd=wt, env=base_plan.env, timeout_sec=arguments.timeout
+                )
+            if adapter.kind == "agy":
+                cmd = build_unattended_harness_argv(
+                    "agy",
+                    ["agy", "--model", base_plan.model, "--effort", "high", f"--prompt={prompt_text}"],
+                    workdir=str(wt),
+                    restricted=effective_restricted,
+                )
+                return run_guarded_host_repair(
+                    cmd, cwd=wt, env=base_plan.env, timeout_sec=arguments.timeout
+                )
+            if adapter.kind != "claude":
+                return run_guarded_host_repair(
+                    list(base_plan.argv), cwd=wt, env=base_plan.env, timeout_sec=arguments.timeout
+                )
+            cmd = build_unattended_harness_argv(
+                "claude",
+                ["claude", "--model", base_plan.model, "--effort", "high", prompt_text],
+                workdir=str(wt),
+                restricted=effective_restricted,
+            )
+            return run_guarded_host_repair(
+                cmd, cwd=wt, env=base_plan.env, stdin_text=None, timeout_sec=arguments.timeout
+            )
+
+        result = run_autofix_loop(
+            machine,
+            task,
+            repair_dispatcher=_dispatch_repair,
+            max_rounds=arguments.max_rounds,
+            override_reason=getattr(arguments, "override_reason", None),
+            budget_enforcer=_check_budget,
+        )
+    if arguments.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+    else:
+        word = "PASSED" if result.passed else "ESCALATED"
+        print(
+            f"Auto-fix {word} · {result.project}/{result.task_id} · "
+            f"rounds={result.rounds_used} state={result.final_state} · {result.summary}"
+        )
+    return 0 if result.passed else 1
+
+
+def _graph(arguments: argparse.Namespace) -> int:
+    wave_name, repo_root, base_ref, nodes = load_wave_spec(arguments.spec_file)
+    plan = build_wave_plan(wave_name, repo_root, base_ref, nodes)
+    if arguments.json:
+        print(json.dumps(plan.to_dict(), ensure_ascii=False))
+    else:
+        print(f"Wave '{plan.wave_name}' valid · {len(plan.nodes)} tasks across {len(plan.layers)} parallel layer(s):")
+        for idx, layer in enumerate(plan.layers, 1):
+            print(f"  Layer {idx} (parallel): {', '.join(layer)}")
+    return 0
+
+
+def _queue(arguments: argparse.Namespace) -> int:
+    resolved_repo = resolve_repo_root(arguments.repo)
+    task_ids = [t.strip() for t in arguments.tasks.split(",") if t.strip()]
+    if not task_ids:
+        raise ValueError("Provide at least one task ID in --tasks")
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        entries: list[tuple[str, str, str | None]] = []
+        proj_name = arguments.project
+        for tid in task_ids:
+            t = machine.find_task(tid, project=arguments.project)
+            if Path(t.repo_root).resolve() != resolved_repo:
+                raise MergeQueueError(
+                    f"Task {t.project}/{t.task_id} belongs to {t.repo_root}, not {resolved_repo}"
+                )
+            if t.state != "ready_to_merge":
+                raise MergeQueueError(
+                    f"Task {t.project}/{t.task_id} is in state {t.state!r} (must be 'ready_to_merge' to enter merge queue)"
+                )
+            try:
+                cand_sha = resolve_ref_sha(resolved_repo, t.branch)
+            except WorktreeError as exc:
+                raise MergeQueueError(f"Cannot resolve branch {t.branch!r} for {t.task_id}: {exc}") from exc
+
+            latest_v = get_latest_verification(machine.connection, t.project, t.task_id)
+            if latest_v is None or not latest_v.get("passed") or latest_v.get("head_sha") != cand_sha:
+                raise MergeQueueError(
+                    f"Task {t.project}/{t.task_id} has no passing Stage 1 verification on branch head {cand_sha[:12]}"
+                )
+            needs_critic, _ = should_run_critic(t.tier)
+            if needs_critic:
+                reviews = list_critic_reviews(machine.connection, t.project, t.task_id)
+                matching_reviews = [r for r in reviews if r.get("head_sha") == cand_sha]
+                latest_review = max(matching_reviews, key=lambda r: int(r.get("review_id", 0))) if matching_reviews else None
+                if latest_review is None or latest_review.get("verdict") != "approve":
+                    latest_verdict = latest_review.get("verdict") if latest_review else "none"
+                    raise MergeQueueError(
+                        f"Task {t.project}/{t.task_id} (Tier {t.tier}) latest critic verdict on {cand_sha[:12]} is {latest_verdict!r} (must be 'approve')"
+                    )
+            proj_name = t.project
+            entries.append((t.task_id, cand_sha, t.acceptance_cmd))
+
+        report = run_wave_merge_queue(
+            resolved_repo,
+            wave_branch=arguments.wave_branch,
+            base_ref=arguments.base,
+            task_candidates=entries,
+            reset=bool(getattr(arguments, "reset", False)),
+            conn=machine.connection,
+            project=proj_name,
+        )
+    if arguments.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False))
+    else:
+        print(
+            f"Wave queue merged {len(report.merged_tasks)} task(s) into {report.wave_branch} "
+            f"({report.final_sha[:12]}) · worktree={report.worktree_path}"
+        )
+    return 0
+
+
+
+
+def _harness_sync(arguments: argparse.Namespace) -> int:
+    targets = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+    result = sync_harnesses(
+        home_dir=arguments.home_dir,
+        agents_dir=arguments.agents_dir,
+        harnesses=targets,
+        dry_run=arguments.dry_run,
+    )
+    if arguments.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        mode = "DRY-RUN" if arguments.dry_run else "SYNCED"
+        print(f"[{mode}] {result['changed_count']} file(s) updated across {targets}")
+        for item in result["changes"]:
+            flag = "updated" if item["changed"] else "ok"
+            print(f"  [{flag:7s}] {item['harness']:6s} · {item['kind']:12s} · {item['path']}")
+    return 0
+
+
+def _doctor(arguments: argparse.Namespace) -> int:
+    targets = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+    report = run_harness_doctor(
+        home_dir=arguments.home_dir,
+        agents_dir=arguments.agents_dir,
+        harnesses=targets,
+        live_mcp=arguments.live_mcp,
+    )
+    if arguments.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        status = "HEALTHY" if report["healthy"] else "DRIFT_DETECTED"
+        print(f"OCX Doctor [{status}] · {report['summary']}")
+        for chk in report["checks"]:
+            mark = "ok" if chk["passed"] else "FAIL"
+            print(f"  [{mark:4s}] {chk['harness']:9s} · {chk['check']:15s} · {chk['detail']}")
+    return 0 if report["healthy"] else 1
+
+
+def _calibrate(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        report = calibrate_critic(machine.connection, project=arguments.project)
+    if arguments.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        ov = report["overall"]
+        kappa = f"{ov['cohens_kappa']:.3f}" if ov["cohens_kappa"] is not None else "n/a"
+        agree = f"{ov['agreement_rate'] * 100:.1f}%" if ov["agreement_rate"] is not None else "n/a"
+        fblock = f"{ov['false_block_rate'] * 100:.1f}%" if ov["false_block_rate"] is not None else "n/a"
+        print(
+            f"Critic Calibration · n={ov['n_tasks']} · agreement={agree} · "
+            f"false_block={fblock} · kappa={kappa}"
+        )
+        for rev, stats in report["by_reviewer"].items():
+            rk = f"{stats['cohens_kappa']:.3f}" if stats["cohens_kappa"] is not None else "n/a"
+            ra = f"{stats['agreement_rate'] * 100:.1f}%" if stats["agreement_rate"] is not None else "n/a"
+            print(f"  reviewer={rev:6s} · n={stats['n_tasks']} · agreement={ra} · kappa={rk}")
+    return 0
+
+
+def _eval(arguments: argparse.Namespace) -> int:
+    suite_spec = None
+    if arguments.suite_file is not None:
+        suite_spec = json.loads(arguments.suite_file.read_text(encoding="utf-8"))
+    harnesses = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        report = evaluate_harness_suite(
+            machine.connection,
+            suite_spec,
+            harnesses=harnesses,
+            project=arguments.project,
+            tier=arguments.tier,
+        )
+    if arguments.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"Harness Eval Scorecard · winner={report['winner'] or 'none'}")
+        for row in report["scorecard"]:
+            sc = f"{row['composite_score']:.3f}" if row["composite_score"] is not None else "n/a"
+            pr = f"{row['pass_rate'] * 100:.1f}%" if row["pass_rate"] is not None else "n/a"
+            mt = f"{row['mean_tokens']:.0f}" if row["mean_tokens"] is not None else "n/a"
+            print(f"  {row['harness']:8s} · score={sc} · pass={pr} · mean_tok={mt} · n={row['n_runs']}")
+    return 0
+
+
+
+
+def _goal(arguments: argparse.Namespace) -> int:
+    action = arguments.goal_action
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        if action == "create":
+            goal = machine.create_goal(
+                arguments.goal_id,
+                arguments.title,
+                project=arguments.project,
+                wave_branch=arguments.wave_branch,
+                planned_sessions=arguments.planned_sessions,
+            )
+            if arguments.json:
+                print(json.dumps(goal, ensure_ascii=False))
+            else:
+                meta = [f"planned={goal['planned_sessions']}"]
+                if goal.get("project"):
+                    meta.append(f"project={goal['project']}")
+                if goal.get("wave_branch"):
+                    meta.append(f"wave={goal['wave_branch']}")
+                print(f"Created goal {goal['goal_id']}: {goal['title']} ({' · '.join(meta)})")
+            return 0
+
+        if action == "update":
+            goal = machine.update_goal(
+                arguments.goal_id,
+                title=arguments.title,
+                project=arguments.project,
+                wave_branch=arguments.wave_branch,
+                planned_sessions=arguments.planned_sessions,
+                status=arguments.status,
+            )
+            if arguments.json:
+                print(json.dumps(goal, ensure_ascii=False))
+            else:
+                print(
+                    f"Updated goal {goal['goal_id']}: {goal['title']} · "
+                    f"status={goal['status']} · planned={goal['planned_sessions']}"
+                )
+            return 0
+
+        if action == "link":
+            task = machine.find_task(arguments.task_id, project=arguments.project)
+            link = machine.link_task_to_goal(
+                arguments.goal_id,
+                task.project,
+                task.task_id,
+                merged=bool(arguments.merged),
+            )
+            if arguments.json:
+                print(json.dumps(link, ensure_ascii=False))
+            else:
+                suffix = " (merged)" if link.get("merged_at") else ""
+                print(f"Linked {task.project}/{task.task_id} -> goal {link['goal_id']}{suffix}")
+            return 0
+
+        if action == "list":
+            summaries = machine.list_goals(include_done=bool(arguments.include_done))
+            if arguments.json:
+                print(json.dumps([g.to_dict() for g in summaries], ensure_ascii=False))
+                return 0
+            if not summaries:
+                print("No goals.")
+                return 0
+            print("Goals:")
+            for g in summaries:
+                print(_format_goal_line(g.to_dict()))
+            return 0
+
+        if action == "status":
+            if arguments.goal_id:
+                goal_row = machine.get_goal(arguments.goal_id)
+                if goal_row is None:
+                    raise GoalNotFoundError(f"Goal not found: {arguments.goal_id}")
+                all_summaries = machine.list_goals(include_done=True)
+                summary = next(g for g in all_summaries if g.goal_id == arguments.goal_id)
+                linked_tasks = machine.list_goal_tasks(arguments.goal_id)
+                payload = {
+                    **summary.to_dict(),
+                    "status": goal_row["status"],
+                    "tasks": linked_tasks,
+                }
+                if arguments.json:
+                    print(json.dumps(payload, ensure_ascii=False))
+                else:
+                    print(f"Goal {summary.goal_id} ({goal_row['status']}): {summary.title}")
+                    print(_format_goal_line(summary.to_dict()))
+                    for item in linked_tasks:
+                        state_label = "merged" if (item.get("merged_at") or item.get("state") == "archived") else (item.get("state") or "unknown")
+                        print(f"    - {item['project']}/{item['task_id']} [{state_label}]")
+                return 0
+
+            summaries = machine.list_goals(include_done=False)
+            if arguments.json:
+                print(json.dumps({"goals": [g.to_dict() for g in summaries]}, ensure_ascii=False))
+                return 0
+            if not summaries:
+                print("No active goals.")
+                return 0
+            print("Goals:")
+            for g in summaries:
+                print(_format_goal_line(g.to_dict()))
+            return 0
+
+    raise ValueError(f"Unknown goal action: {action}")
+
+
+def _profile(arguments: argparse.Namespace) -> int:
+    action = arguments.profile_action
+    if action == "init":
+        result = init_profile(
+            arguments.profile_dir,
+            home_dir=arguments.home_dir,
+            apply=bool(arguments.apply),
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            mode = "APPLIED" if result["applied"] else "DRY-RUN"
+            print(
+                f"Profile init [{mode}] · source={result['profile_source']} · "
+                f"planned={len(result['planned_actions'])} skipped={len(result['skipped_actions'])}"
+            )
+            for item in result["planned_actions"]:
+                reason = f" ({item['reason']})" if item.get("reason") else ""
+                print(f"  [{item['action']:9s}] {item['kind']:14s} · {item['path']}{reason}")
+        return 0
+    if action == "sync":
+        result = sync_profile(
+            home_dir=arguments.home_dir,
+            apply=bool(arguments.apply),
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            mode = "APPLIED" if result["applied"] else "DRY-RUN"
+            print(
+                f"Profile sync [{mode}] · source={result['profile_source']} · "
+                f"planned={len(result['planned_actions'])} skipped={len(result['skipped_actions'])}"
+            )
+            for item in result["planned_actions"]:
+                reason = f" ({item['reason']})" if item.get("reason") else ""
+                print(f"  [{item['action']:9s}] {item['kind']:14s} · {item['path']}{reason}")
+        return 0
+    if action == "eject":
+        result = eject_profile(arguments.home_dir)
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(
+                f"Profile ejected · restored={len(result['restored'])} · "
+                f"removed={len(result['removed'])} · verified={len(result['verified_hashes'])}"
+            )
+            for item in result["restored"]:
+                print(f"  [restored ] {item['path']} ({item['sha256'][:12]})")
+            for item in result["removed"]:
+                print(f"  [removed  ] {item['path']} ({item['entry_type']})")
+        return 0
+    if action == "status":
+        result = profile_status(home_dir=arguments.home_dir)
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            if not result["installed"]:
+                print(f"Profile status [NOT_INSTALLED] · home={result['home_dir']}")
+                return 0
+            drift_label = "DRIFT_DETECTED" if result["drift_detected"] else "CLEAN"
+            print(
+                f"Profile status [{drift_label}] · source={result['profile_source']} · "
+                f"managed={len(result['managed_paths'])} · backups_present={result['backups_present']}"
+            )
+            for item in result["managed_paths"]:
+                print(f"  [{item['status']:7s}] {item['kind']:14s} · {item['path']}")
+        return 0
+    raise ProfileError(f"Unknown profile action: {action}")
+
+
+def _loop(arguments: argparse.Namespace) -> int:
+    action = arguments.loop_action
+    if action == "start":
+        hook_hash = compute_hook_set_hash(getattr(arguments, "hook_paths", None) or ())
+        goal_path = Path(arguments.goal_file)
+        if not goal_path.is_file():
+            raise EnvelopeValidationError(f"Goal file not found: {goal_path}")
+        # Resolve base_sha from the goal repo root HEAD (matching load_goal_envelope_toml precedence)
+        import tomllib as _tomllib
+        raw_toml = _tomllib.loads(goal_path.read_text(encoding="utf-8"))
+        goal_sec = raw_toml.get("goal") if isinstance(raw_toml.get("goal"), dict) else {}
+        limits_sec = raw_toml.get("limits") if isinstance(raw_toml.get("limits"), dict) else {}
+        raw_repo = (
+            goal_sec.get("repo_root")
+            or goal_sec.get("repo")
+            or limits_sec.get("repo_root")
+            or limits_sec.get("repo")
+            or raw_toml.get("repo_root")
+            or raw_toml.get("repo")
+            or "."
+        )
+        repo_root = Path(str(raw_repo)).expanduser()
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True, text=True, timeout=10.0,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            detail = (res.stderr or res.stdout or "unborn or non-git repository").strip()
+            raise EnvelopeValidationError(
+                f"Cannot resolve base_sha from repo_root {repo_root}: {detail}"
+            )
+        base_sha = res.stdout.strip()
+        envelope = load_goal_envelope_toml(
+            goal_path,
+            spend_cap_usd=arguments.spend_cap_usd,
+            wall_clock_hours=arguments.wall_clock_hours,
+            base_sha=base_sha,
+            hook_set_hash=hook_hash,
+        )
+        validate_goal_envelope(envelope)
+        payload = {
+            "validated": True,
+            "dry_run": bool(arguments.dry_run),
+            "goal_id": envelope.goal_id,
+            "title": envelope.title,
+            "project": envelope.project,
+            "wave_branch": envelope.wave_branch,
+            "base_sha": envelope.base_sha,
+            "spend_cap_usd": envelope.spend_cap_usd,
+            "wall_clock_sec": envelope.wall_clock_sec,
+            "max_fix_rounds": envelope.max_fix_rounds,
+            "max_consecutive_failures": envelope.max_consecutive_failures,
+            "hook_set_hash": envelope.hook_set_hash,
+            "task_count": len(envelope.tasks),
+            "tasks": [t.task_id for t in envelope.tasks],
+        }
+        if not arguments.dry_run:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                from .loop_engine import create_loop_run
+                run_id = create_loop_run(machine.connection, envelope)
+                payload["run_id"] = run_id
+                payload["status"] = "queued_envelope"
+        if arguments.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            mode = "DRY-RUN" if arguments.dry_run else f"ENVELOPE_LOCKED ({payload.get('run_id')})"
+            print(
+                f"Loop [{mode}] · goal={envelope.goal_id} · wave={envelope.wave_branch} · "
+                f"tasks={len(envelope.tasks)} · spend_cap=${envelope.spend_cap_usd:g} · "
+                f"wall={envelope.wall_clock_sec / 3600.0:g}h"
+            )
+        return 0
+    if action == "status":
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            if arguments.run_id:
+                run = get_loop_run(machine.connection, arguments.run_id)
+                if run is None:
+                    raise LookupError(f"Loop run not found: {arguments.run_id}")
+                from .loop_engine import CircuitBreakerTracker
+                payload = {**run, "breakers": CircuitBreakerTracker(machine.connection).list_breakers(arguments.run_id)}
+                if arguments.json:
+                    print(json.dumps(payload, ensure_ascii=False))
+                else:
+                    print(
+                        f"Loop {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
+                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
+                    )
+                return 0
+            runs = list_loop_runs(machine.connection)
+            if arguments.json:
+                print(json.dumps({"runs": runs}, ensure_ascii=False))
+            else:
+                if not runs:
+                    print("No loop runs.")
+                    return 0
+                for run in runs:
+                    print(
+                        f"  {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
+                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
+                    )
+            return 0
+    if action == "stop":
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            stopped = stop_loop_run(machine.connection, arguments.run_id, reason=arguments.reason)
+        if arguments.json:
+            print(json.dumps(stopped, ensure_ascii=False))
+        else:
+            print(f"Stopped loop {stopped['run_id']} ({stopped['stop_reason']})")
+        return 0
+    raise ValueError(f"Unknown loop action: {action}")
+
+
+def _learn(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        if arguments.approve is not None:
+            row = approve_lesson(
+                machine.connection,
+                arguments.approve,
+                tier=arguments.tier,
+                kind=arguments.kind,
+                summary=arguments.summary,
+            )
+            if arguments.json:
+                print(json.dumps(row, ensure_ascii=False))
+            else:
+                print(f"Approved lesson #{row['lesson_id']} [{row['kind']}/{row['tier']}]: {row['summary']}")
+            return 0
+        if arguments.dismiss is not None:
+            row = dismiss_lesson(machine.connection, arguments.dismiss)
+            if arguments.json:
+                print(json.dumps(row, ensure_ascii=False))
+            else:
+                print(f"Dismissed lesson #{row['lesson_id']}: {row['summary']}")
+            return 0
+        if arguments.match:
+            matches = match_lessons(
+                machine.connection,
+                repo=arguments.repo,
+                changed_paths=arguments.paths,
+                domain=arguments.domain,
+                top_k=arguments.top_k,
+            )
+            if arguments.json:
+                print(json.dumps({"matches": matches}, ensure_ascii=False))
+            else:
+                if not matches:
+                    print("No matching approved lessons.")
+                for item in matches:
+                    print(f"  [#{item['lesson_id']} {item['kind']}/{item['tier']}] {item['summary']}")
+            return 0
+        if arguments.prune:
+            candidates = prune_stale_lessons(machine.connection)
+            if arguments.json:
+                print(json.dumps({"prune_candidates": candidates}, ensure_ascii=False))
+            else:
+                if not candidates:
+                    print("No stale lessons to prune or review.")
+                for item in candidates:
+                    print(f"  [#{item['lesson_id']} {item['prune_reason']}] {item['summary']}")
+            return 0
+        proposals = mine_repeated_blockers(
+            machine.connection, min_occurrences=arguments.min_occurrences,
+        )
+        if arguments.json:
+            print(json.dumps({"proposals": proposals}, ensure_ascii=False))
+        else:
+            if not proposals:
+                print("No repeated review blockers (>=2 tasks) to propose.")
+            for item in proposals:
+                print(
+                    f"  [#{item['lesson_id']} {item['kind']} · seen {item['evidence_count']}x] "
+                    f"{item['summary']}"
+                )
+        return 0
+
+
+def _read_rollover_stdin() -> dict[str, Any]:
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _rollover(arguments: argparse.Namespace) -> int:
+    action = arguments.rollover_action
+    if action == "hook-config":
+        cfg = render_rollover_hook_config(arguments.pitloop_bin)
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    stdin_data: dict[str, Any] = {}
+    if (
+        getattr(arguments, "session_id", None) is None
+        or (action in ("subagent-start", "subagent-stop") and getattr(arguments, "agent_id", None) is None)
+        or (action == "stop-check" and getattr(arguments, "pct", None) is None)
+    ):
+        stdin_data = _read_rollover_stdin()
+
+    session_id = str(getattr(arguments, "session_id", None) or stdin_data.get("session_id") or "").strip()
+    if not session_id:
+        raise ValueError("Missing session_id (pass --session-id or provide session_id in stdin JSON)")
+    state_dir = getattr(arguments, "state_dir", None)
+
+    if action == "subagent-start":
+        agent_id = str(
+            getattr(arguments, "agent_id", None)
+            or stdin_data.get("agent_id")
+            or stdin_data.get("subagent_id")
+            or f"sub-{os.getpid()}"
+        ).strip()
+        agent_type = str(
+            stdin_data.get("agent_type") or getattr(arguments, "agent_type", None) or "subagent"
+        )
+        res = record_subagent_start(session_id, agent_id, agent_type=agent_type, state_dir=state_dir)
+        if arguments.json:
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if action == "subagent-stop":
+        agent_id = str(
+            getattr(arguments, "agent_id", None)
+            or stdin_data.get("agent_id")
+            or stdin_data.get("subagent_id")
+            or ""
+        ).strip()
+        if not agent_id:
+            raise ValueError("Missing agent_id for subagent-stop")
+        res = record_subagent_stop(session_id, agent_id, state_dir=state_dir)
+        if arguments.json:
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if action == "stop-check":
+        pct = arguments.pct if arguments.pct is not None else int(stdin_data.get("pct") or 0)
+        decision = evaluate_rollover_stop(
+            session_id,
+            context_pct=pct,
+            threshold_pct=arguments.threshold,
+            hard_cap_pct=arguments.hard_cap,
+            max_leeway_sec=arguments.leeway,
+            handoff_path=arguments.handoff_path,
+            state_dir=state_dir,
+        )
+        if arguments.json:
+            print(json.dumps(decision.to_dict(), ensure_ascii=False))
+        else:
+            print(f"[{decision.action}] phase={decision.phase} · {decision.reason}")
+        return 0
+
+    if action == "can-clear":
+        ok, msg = can_execute_clear(session_id, state_dir=state_dir)
+        if arguments.json:
+            print(json.dumps({"can_clear": ok, "reason": msg}, ensure_ascii=False))
+        else:
+            print(msg)
+        return 0 if ok else 2
+
+    if action == "status":
+        st = get_rollover_status(session_id, state_dir=state_dir)
+        if arguments.json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print(
+                f"Rollover {st['session_id']} · phase={st['phase']} · pct={st['pct']}% · "
+                f"active_subagents={len(st['active_subagents'])} · drain_ready={st['drain_ready']}"
+            )
+        return 0
+
+    raise ValueError(f"Unknown rollover action: {action}")
+
+
+def _dispatch_command(arguments: argparse.Namespace) -> int:
+    if arguments.command == "sync":
+        _sync(arguments)
+        return 0
+    if arguments.command == "status":
+        return _status(arguments)
+    if arguments.command == "stats":
+        return _stats(arguments)
+    if arguments.command == "jump":
+        return _jump(arguments)
+    if arguments.command == "watch":
+        return _watch(arguments)
+    if arguments.command == "cut":
+        return _cut(arguments)
+    if arguments.command == "update":
+        return _update(arguments)
+    if arguments.command == "run":
+        return _run(arguments)
+    if arguments.command == "pool":
+        return _pool(arguments)
+    if arguments.command == "event":
+        return _event(arguments)
+    if arguments.command == "hook-event":
+        return _hook_event(arguments)
+    if arguments.command == "codex-notify":
+        return _codex_notify(arguments)
+    if arguments.command == "hook-config":
+        return _hook_config(arguments)
+    if arguments.command == "verify":
+        return _verify(arguments)
+    if arguments.command == "review":
+        return _review(arguments)
+    if arguments.command == "reopen":
+        return _reopen(arguments)
+    if arguments.command == "hold":
+        return _hold(arguments)
+    if arguments.command == "unhold":
+        return _unhold(arguments)
+    if arguments.command in ("dismiss", "clear"):
+        return _dismiss(arguments)
+    if arguments.command == "clean":
+        return _clean(arguments)
+    if arguments.command == "tokens":
+        return _tokens(arguments)
+    if arguments.command == "bulk-read":
+        return _bulk_read(arguments)
+    if arguments.command == "exec":
+        return _exec(arguments)
+    if arguments.command == "shunt-guard":
+        return _shunt_guard(arguments)
+    if arguments.command == "route":
+        return _route(arguments)
+    if arguments.command == "delegate-route":
+        return _delegate_route(arguments)
+    if arguments.command == "delegate-run":
+        return _delegate_run(arguments)
+    if arguments.command == "skill-match":
+        return _skill_match(arguments)
+    if arguments.command == "models":
+        return _models(arguments)
+    if arguments.command == "audit-rules":
+        return _audit_rules(arguments)
+    if arguments.command == "config":
+        return _config(arguments)
+    if arguments.command == "tell":
+        return _tell(arguments)
+    if arguments.command == "logs":
+        return _logs(arguments)
+    if arguments.command == "diagnostics":
+        return _diagnostics(arguments)
+    if arguments.command == "container-reap":
+        return _container_reap(arguments)
+    if arguments.command == "budget-check":
+        return _budget_check(arguments)
+    if arguments.command == "trace":
+        return _trace(arguments)
+    if arguments.command == "decision":
+        return _decision(arguments)
+    if arguments.command == "catchup":
+        return _catchup(arguments)
+    if arguments.command == "arch-check":
+        return _arch_check(arguments)
+    if arguments.command == "autofix":
+        return _autofix(arguments)
+    if arguments.command == "graph":
+        return _graph(arguments)
+    if arguments.command == "queue":
+        return _queue(arguments)
+    if arguments.command == "harness-sync":
+        return _harness_sync(arguments)
+    if arguments.command == "doctor":
+        return _doctor(arguments)
+    if arguments.command == "calibrate":
+        return _calibrate(arguments)
+    if arguments.command == "eval":
+        return _eval(arguments)
+    if arguments.command == "goal":
+        return _goal(arguments)
+    if arguments.command == "profile":
+        return _profile(arguments)
+    if arguments.command == "loop":
+        return _loop(arguments)
+    if arguments.command == "learn":
+        return _learn(arguments)
+    if arguments.command == "rollover":
+        return _rollover(arguments)
+    return _list(arguments)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one OCX command and return its process exit code."""
+    arguments = _parser().parse_args(argv)
+    try:
+        active_custom = None
+        cfg_override = getattr(arguments, "config_path", None)
+        skip_preload = (
+            arguments.command == "config"
+            and getattr(arguments, "init", False)
+            and getattr(arguments, "overwrite", False)
+        )
+        if not skip_preload and cfg_override is not None and Path(cfg_override).is_file():
+            active_custom = load_config(cfg_override).harnesses
+        with use_custom_harnesses(active_custom):
+            return _dispatch_command(arguments)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        sqlite3.Error,
+        ValueError,
+        ImportError,
+        WorktreeError,
+        BackendError,
+        TaskNotFoundError,
+        InvalidTransitionError,
+        VerificationError,
+        CriticError,
+        RoundCapError,
+        ShuntError,
+        DelegationRunError,
+        BudgetExceededError,
+        LookupError,
+        DagValidationError,
+        MergeQueueError,
+        ProfileError,
+        EnvelopeValidationError,
+        LoopBreakerTripped,
+    ) as error:
+        if argv is None:
+            record_diagnostic(
+                "cli_error",
+                f"{type(error).__name__}: {error}",
+                command=getattr(arguments, "command", None),
+                project=getattr(arguments, "project", None),
+                task_id=getattr(arguments, "task_id", None),
+            )
+        print(f"OCX failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

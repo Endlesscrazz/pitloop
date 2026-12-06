@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Configure git identity for hermetic tests
+        shell: bash
+        run: |
+          git config --global user.name "Pitloop CI"
+          git config --global user.email "ci@pitloop.dev"
+          git config --global init.defaultBranch main
+      - name: Run hermetic Python test suite
+        shell: bash
+        run: |
+          TMPD="$(mktemp -d)"
+          export PYTHONPATH="${PWD}/src"
+          export XDG_DATA_HOME="${TMPD}/xdg"
+          export XDG_CONFIG_HOME="${TMPD}/cfg"
+          export OCX_DB_PATH="${TMPD}/ocx.db"
+          export OCX_STATE_PATH="${TMPD}/state.json"
+          export OCX_DIAGNOSTICS_PATH="${TMPD}/diag.jsonl"
+          export OCX_MODELS_PATH="${TMPD}/models.toml"
+          python -m unittest discover -s tests -p "test_*.py"
+      - name: Verify pitloop CLI entry point
+        shell: bash
+        run: |
+          PYTHONPATH="${PWD}/src" python -m pitloop --help >/dev/null
+          PYTHONPATH="${PWD}/src" python -m pitloop.cli models --json >/dev/null
+
+  mod-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run ocx-mod format suite
+        run: node --test mod/ocx-mod/hooks/format.test.mjs
+
+  package-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheel and sdist
+        run: uv build

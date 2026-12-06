@@ -1,0 +1,44 @@
+{
+  "captured_at_utc": "2026-12-06T04:37:24Z",
+  "method": "sqlite-ro+health-jsonl",
+  "ledger_totals": {
+    "total_tasks": 63,
+    "by_state": {
+      "archived": 41,
+      "ready_to_merge": 22
+    },
+    "by_executor": {
+      "claude": 55,
+      "codex": 8
+    },
+    "review_rounds_distribution": {
+      "0": 12,
+      "1": 20,
+      "2": 10,
+      "3": 10,
+      "4": 7,
+      "5": 2,
+      "6": 1,
+      "9": 1
+    },
+    "tasks_r3_plus": 21,
+    "r3_plus_pct": 33.33,
+    "token_turns_rows": 427907,
+    "shunt_events_rows": 0,
+    "delegation_events_rows": 0
+  },
+  "health_5d_totals": {
+    "turn1_median_toks": 56472,
+    "turn1_p90_toks": 61107,
+    "compactions_total": 124,
+    "sessions_over_500k": 22,
+    "big_cw_bursts": 274,
+    "big_cw_m": 35.68,
+    "haiku_subagent_pct": 5.8,
+    "subagent_mix": {
+      "haiku": 14,
+      "opus": 31,
+      "sonnet": 197
+    }
+  }
+}

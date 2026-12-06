@@ -1,0 +1,262 @@
+"""Translate Claude Code hook events into immediate OCX task transitions."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import shlex
+from typing import Any
+
+from ocx.schema import LifecycleState, default_db_path, default_state_path
+
+
+_TRANSIENT_PROMPT_REASONS = frozenset({
+    "waiting for permission", "waiting for answer", "waiting for your answer",
+    "executor idle", "executor blocked", "blocked in herdr",
+    "executor session ended", "session closed", "",
+})
+
+
+@dataclass(frozen=True)
+class HookAction:
+    project: str
+    task_id: str
+    to_state: LifecycleState
+    source: str
+    reason: str
+    herdr_pane_id: str | None
+    herdr_state: str | None
+    origin_pane_id: str | None = None
+
+
+def classify_claude_hook(
+    payload: dict[str, Any], env: Mapping[str, str]
+) -> HookAction | None:
+    """Classify only top-level events from managed executor sessions."""
+    if env.get("OCX_ROLE", "").lower() != "executor":
+        return None
+    project = env.get("OCX_PROJECT", "").strip()
+    task_id = env.get("OCX_TASK_ID", "").strip()
+    if not project or not task_id:
+        return None
+    if payload.get("agent_id"):
+        return None
+
+    event_name = payload.get("hook_event_name")
+    herdr_pane_id = env.get("HERDR_PANE_ID") or None
+    origin_pane_id = herdr_pane_id
+    to_state: LifecycleState
+    if event_name == "Notification":
+        notification_type = payload.get("notification_type")
+        message = payload.get("message")
+        message = message.lower() if isinstance(message, str) else ""
+        if notification_type == "permission_prompt":
+            reason = "waiting for permission"
+        elif notification_type == "elicitation_dialog":
+            reason = "waiting for answer"
+        elif "approval" in message or "permission" in message:
+            reason = "waiting for permission"
+        elif "question" in message:
+            reason = "waiting for answer"
+        elif "blocked" in message:
+            reason = "executor blocked"
+        else:
+            return None
+        to_state = "needs_you"
+        herdr_state = "blocked"
+    elif event_name == "Stop":
+        if payload.get("stop_hook_active") is True:
+            return None
+        to_state = "ready_to_merge"
+        herdr_state = "done"
+        reason = "executor turn finished"
+    elif event_name == "SessionEnd":
+        end_reason = payload.get("reason")
+        end_reason = end_reason.lower() if isinstance(end_reason, str) else ""
+        herdr_state = "idle"
+        if "crash" in end_reason:
+            to_state = "failed"
+            reason = "executor session crashed"
+        elif "error" in end_reason:
+            to_state = "failed"
+            reason = "executor session error"
+        else:
+            to_state = "ready_to_merge"
+            reason = "executor session ended"
+            herdr_state = "closed"
+            herdr_pane_id = None
+    else:
+        # SubagentStop is intentionally excluded, even without an agent_id.
+        return None
+
+    return HookAction(
+        project=project,
+        task_id=task_id,
+        to_state=to_state,
+        source="claude_hook",
+        reason=reason,
+        herdr_pane_id=herdr_pane_id,
+        herdr_state=herdr_state,
+        origin_pane_id=origin_pane_id,
+    )
+
+
+def process_hook_stdin(
+    raw_json: str,
+    *,
+    env: Mapping[str, str],
+    db_path: Path | None = None,
+    state_path: Path | None = None,
+    apply_action: Callable[[HookAction], Any] | None = None,
+    transition_fn: Callable[..., Any] | None = None,
+) -> HookAction | None:
+    """Apply a hook without letting malformed input or store errors block Claude.
+
+    apply_action receives the classified action. transition_fn instead accepts
+    transition_task arguments. Both avoid importing the optional state machine.
+    The returned action describes the event, even if its transition was rejected.
+    """
+    try:
+        payload = json.loads(raw_json)
+        if not isinstance(payload, dict):
+            return None
+        action = classify_claude_hook(payload, env)
+        if action is None:
+            return None
+    except Exception:
+        return None
+
+    machine = None
+    try:
+        if apply_action is not None:
+            apply_action(action)
+        else:
+            if transition_fn is None:
+                from ocx.state_machine import TaskStateMachine
+
+                resolved_db = db_path
+                if resolved_db is None:
+                    resolved_db = (
+                        Path(env["OCX_DB_PATH"]).expanduser()
+                        if env.get("OCX_DB_PATH") else default_db_path()
+                    )
+                resolved_state = state_path
+                if resolved_state is None:
+                    resolved_state = (
+                        Path(env["OCX_STATE_PATH"]).expanduser()
+                        if env.get("OCX_STATE_PATH") else default_state_path()
+                    )
+                machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
+                effective_to_state = action.to_state
+                effective_reason: str | None = action.reason
+                if action.reason == "executor session ended" and action.to_state == "ready_to_merge":
+                    current = machine.get_task(action.project, action.task_id)
+                    if current is not None:
+                        if current.state == "failed":
+                            effective_to_state = "failed"
+                            effective_reason = current.reason
+                        elif current.state == "needs_you" and (
+                            (current.review_rounds or 0) >= 3
+                            or (current.reason or "").strip().lower() not in _TRANSIENT_PROMPT_REASONS
+                        ):
+                            effective_to_state = "needs_you"
+                            effective_reason = current.reason
+                        elif current.state == "ready_to_merge" and (
+                            (current.review_rounds or 0) > 0
+                            or (current.reason or "").strip().lower() not in (
+                                _TRANSIENT_PROMPT_REASONS
+                                | {"executor turn finished", "ready to merge", "ready_to_merge"}
+                            )
+                        ):
+                            effective_to_state = "ready_to_merge"
+                            effective_reason = current.reason
+                machine.transition_task(
+                    action.project,
+                    action.task_id,
+                    effective_to_state,
+                    source=action.source,
+                    reason=effective_reason,
+                    herdr_pane_id=action.herdr_pane_id,
+                    herdr_state=action.herdr_state,
+                    origin_pane_id=action.origin_pane_id,
+                    preserve_held=True,
+                )
+            else:
+                transition_fn(
+                    action.project,
+                    action.task_id,
+                    action.to_state,
+                    source=action.source,
+                    reason=action.reason,
+                    herdr_pane_id=action.herdr_pane_id,
+                    herdr_state=action.herdr_state,
+                )
+    except Exception as error:
+        # Hooks must never block Claude, but log transition failures for pilot observability.
+        if db_path is None and apply_action is None:
+            from ocx.schema import record_diagnostic
+
+            record_diagnostic(
+                "hook_error",
+                f"{type(error).__name__}: {error}",
+                command="hook-event",
+                project=action.project,
+                task_id=action.task_id,
+                extra={"to_state": action.to_state, "reason": action.reason},
+            )
+    finally:
+        if machine is not None:
+            try:
+                machine.close()
+            except Exception:
+                pass
+    return action
+
+
+def render_claude_hook_config(python_bin: str = "python3") -> dict[str, Any]:
+    """Return a settings.json snippet for command-only, zero-token hooks."""
+    command = f"{shlex.quote(python_bin)} -m ocx.cli hook-event"
+    return {
+        "hooks": {
+            event_name: [
+                {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+            ]
+            for event_name in ("Notification", "Stop", "SessionEnd")
+        }
+    }
+
+
+def process_codex_notify(
+    raw_payload: str,
+    *,
+    env: Mapping[str, str],
+    db_path: Path | None = None,
+    state_path: Path | None = None,
+    apply_action: Callable[[HookAction], Any] | None = None,
+) -> HookAction | None:
+    """Translate a Codex notify JSON payload (e.g. agent-turn-complete) into an OCX transition."""
+    if env.get("OCX_ROLE", "").strip().lower() != "executor":
+        return None
+    project = env.get("OCX_PROJECT", "").strip()
+    task_id = env.get("OCX_TASK_ID", "").strip()
+    if not project or not task_id:
+        return None
+    try:
+        payload = json.loads(raw_payload) if raw_payload.strip() else {}
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    event_type = str(payload.get("type") or "").strip()
+    if event_type and event_type != "agent-turn-complete":
+        return None
+    synthetic_stop = json.dumps({"hook_event_name": "Stop"})
+    return process_hook_stdin(
+        synthetic_stop,
+        env=env,
+        db_path=db_path,
+        state_path=state_path,
+        apply_action=apply_action,
+    )

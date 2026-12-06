@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pitloop"
+version = "1.0.0"
+description = "Zero-dependency local control plane, portable profile manager, and bounded unattended wave engine for multi-harness coding agents."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["ai-agents", "coding-agents", "claude-code", "codex", "orchestration", "sqlite", "worktree"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+]
+
+[project.scripts]
+pitloop = "pitloop.cli:main"
+ocx2 = "ocx.cli:main"
+ocx = "ocx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

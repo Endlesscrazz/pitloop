@@ -1,0 +1,717 @@
+"""Run deterministic checks against a task's committed Git diff."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Callable, Iterator, Sequence
+from datetime import datetime, timezone
+import fnmatch
+import json
+from pathlib import Path
+import posixpath
+import re
+import sqlite3
+import subprocess
+import time
+from typing import Any
+
+from .evals import _load_task_cuts, _parse_iso_ts
+from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
+
+
+class VerificationError(RuntimeError):
+    """Verification could not read the repository or resolve its commits."""
+
+
+SECRET_RULES: dict[str, re.Pattern[str]] = {
+    "anthropic_key": re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}"),
+    "openai_key": re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"),
+    "aws_access_key_id": re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    "github_pat": re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
+    "private_key_header": re.compile(
+        r"-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+    ),
+    "database_url": re.compile(
+        r"(?:postgres|postgresql|mysql|mongodb|redis)(?:\+\w+)?://"
+        r"[^:\s/]+:(?P<secret>[^@\s]{8,})@"
+    ),
+    "generic_assignment": re.compile(
+        r"(?:api_key|secret_key|access_token|private_key)\s*[:=]\s*"
+        r"[\"'](?P<secret>[A-Za-z0-9/_+=.-]{20,})[\"']", re.IGNORECASE
+    ),
+}
+_EXEMPTION = re.compile(r"(?:#|//)\s*ocx-allow-secret\b", re.IGNORECASE)
+_PLACEHOLDER = re.compile(
+    r"example|change[_-]?me|placeholder|your[_-]?api[_-]?key|x{4,}|redacted",
+    re.IGNORECASE,
+)
+_HUNK_HEADER = re.compile(
+    r"^@@ -\d+(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_PY_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(")
+_JS_TEST_DEF_RE = re.compile(
+    r"""^\s*(?:it|test)\s*\(\s*(?:(['"`])(?P<name>[^'"`]+)\1)?"""
+)
+_TEST_SKIP_RE = re.compile(
+    r"(?:^\s*@(?:unittest\.skip(?:If|Unless)?\b|pytest\.mark\.(?:skip(?:if)?|xfail)\b)"
+    r"|^\s*(?:(?:self|cls)\.)?skipTest\s*\("
+    r"|^\s*pytest\.skip\s*\("
+    r"|^\s*(?:it|test|describe)\.skip\s*\("
+    r"|^\s*x(?:it|test)\s*\()"
+)
+_ASSERTION_RE = re.compile(
+    r"(?:^\s*assert\b"
+    r"|\bself\.assert(?:Equal|NotEqual|True|False|Raises|RaisesRegex|In|NotIn|Is|IsNone|IsNotNone|Greater|GreaterEqual|Less|LessEqual|AlmostEqual|Regex|CountEqual)\s*\("
+    r"|\bassert(?:Equal|True|False|Raises|In)\s*\("
+    r"|\bexpect\s*\()"
+)
+_EXCERPT_LIMIT = 1500
+CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def redact_secret(text: str) -> str:
+    """Remove every matched secret, including exempt and placeholder values."""
+    for pattern in SECRET_RULES.values():
+        text = pattern.sub("<REDACTED>", text)
+    return text
+
+
+def _secret_matches(line: str) -> Iterator[tuple[str, re.Match[str]]]:
+    occupied_spans: list[tuple[int, int]] = []
+    for rule, pattern in SECRET_RULES.items():
+        for match in pattern.finditer(line):
+            if rule in ("database_url", "generic_assignment"):
+                value = match.group("secret")
+                if _PLACEHOLDER.search(value) or re.fullmatch(
+                    r"(?:<[^<>]*>|\$?\{[^{}]*\})", value,
+                ):
+                    continue
+                start, end = match.span("secret")
+            else:
+                start, end = match.span()
+            if any(start < previous_end and end > previous_start
+                   for previous_start, previous_end in occupied_spans):
+                continue
+            occupied_spans.append((start, end))
+            yield rule, match
+
+
+def _diff_header_path(header: str, prefix: str) -> str | None:
+    raw_path = header[4:].split("\t", 1)[0]
+    if raw_path.startswith('"'):
+        try:
+            # Git quotes UTF-8 bytes with C escapes, including octal escapes.
+            raw_path = ast.literal_eval("b" + raw_path).decode("utf-8", errors="replace")
+        except (SyntaxError, ValueError, UnicodeError) as error:
+            raise VerificationError("Invalid quoted path in Git diff") from error
+    if raw_path == "/dev/null":
+        return None
+    return raw_path.removeprefix(prefix)
+
+
+def _diff_path(header: str) -> str | None:
+    return _diff_header_path(header, "b/")
+
+
+def _is_test_file(path: str) -> bool:
+    norm = posixpath.normpath(path.replace("\\", "/").lstrip("/"))
+    if norm in ("", ".") or norm.startswith("../"):
+        return False
+    base = posixpath.basename(norm)
+    return (
+        norm.startswith("tests/")
+        or "/tests/" in norm
+        or fnmatch.fnmatchcase(base, "test_*.py")
+        or fnmatch.fnmatchcase(base, "*_test.py")
+        or fnmatch.fnmatchcase(base, "*.test.*")
+        or fnmatch.fnmatchcase(base, "*.spec.*")
+    )
+
+
+def check_test_integrity(unified_diff: str) -> list[str]:
+    """Detect deleted tests, added skip/xfail markers, or stripped assertions in test files."""
+    if not unified_diff:
+        return []
+    violations: list[str] = []
+    old_path: str | None = None
+    new_path: str | None = None
+    saw_file_body = False
+    old_remaining = 0
+    new_remaining = 0
+
+    removed_py_tests: list[str] = []
+    added_py_tests: set[str] = set()
+    removed_js_named: list[str] = []
+    added_js_named: set[str] = set()
+    removed_js_unnamed = 0
+    added_js_unnamed = 0
+    skip_violations: list[str] = []
+    removed_assertions = 0
+    added_assertions = 0
+
+    def _flush() -> None:
+        nonlocal old_path, new_path, saw_file_body
+        nonlocal removed_py_tests, added_py_tests, removed_js_named, added_js_named
+        nonlocal removed_js_unnamed, added_js_unnamed, skip_violations
+        nonlocal removed_assertions, added_assertions
+
+        file_path = new_path or old_path
+        if file_path and _is_test_file(file_path):
+            seen_py: set[str] = set()
+            for name in removed_py_tests:
+                if name not in added_py_tests and name not in seen_py:
+                    seen_py.add(name)
+                    violations.append(f"{file_path}: deleted test function '{name}'")
+            seen_js: set[str] = set()
+            for name in removed_js_named:
+                if name not in added_js_named and name not in seen_js:
+                    seen_js.add(name)
+                    violations.append(f"{file_path}: deleted test '{name}'")
+            if removed_js_unnamed > added_js_unnamed:
+                diff_count = removed_js_unnamed - added_js_unnamed
+                violations.append(f"{file_path}: deleted {diff_count} test case(s)")
+            violations.extend(skip_violations)
+            if removed_assertions > 0 and added_assertions == 0:
+                violations.append(
+                    f"{file_path}: removed {removed_assertions} assertion(s) without replacement"
+                )
+
+        old_path = None
+        new_path = None
+        saw_file_body = False
+        removed_py_tests = []
+        added_py_tests = set()
+        removed_js_named = []
+        added_js_named = set()
+        removed_js_unnamed = 0
+        added_js_unnamed = 0
+        skip_violations = []
+        removed_assertions = 0
+        added_assertions = 0
+
+    for line in unified_diff.split("\n"):
+        if line.startswith("diff --git "):
+            _flush()
+            old_remaining = new_remaining = 0
+            continue
+        header = _HUNK_HEADER.match(line)
+        if header:
+            saw_file_body = True
+            old_remaining = int(header.group("old_count") or "1")
+            new_remaining = int(header.group("new_count") or "1")
+            continue
+        if old_remaining == 0 and new_remaining == 0:
+            if line.startswith("--- "):
+                if saw_file_body or new_path is not None:
+                    _flush()
+                old_path = _diff_header_path(line, "a/")
+            elif line.startswith("+++ "):
+                new_path = _diff_header_path(line, "b/")
+            continue
+
+        file_path = new_path or old_path
+        in_test = bool(file_path and _is_test_file(file_path))
+
+        if line.startswith("+"):
+            content = line[1:]
+            if in_test:
+                stripped = content.lstrip()
+                is_comment = stripped.startswith(("#", "//"))
+                py_match = _PY_TEST_DEF_RE.match(content)
+                if py_match:
+                    added_py_tests.add(py_match.group(1))
+                else:
+                    js_match = _JS_TEST_DEF_RE.match(content)
+                    if js_match:
+                        js_name = js_match.group("name")
+                        if js_name is not None:
+                            added_js_named.add(js_name)
+                        else:
+                            added_js_unnamed += 1
+                if not is_comment:
+                    if _TEST_SKIP_RE.search(content):
+                        skip_violations.append(
+                            f"{file_path}: added test skip/xfail marker: {stripped[:100]}"
+                        )
+                    if _ASSERTION_RE.search(content):
+                        added_assertions += 1
+            new_remaining -= 1
+        elif line.startswith("-"):
+            content = line[1:]
+            if in_test:
+                stripped = content.lstrip()
+                is_comment = stripped.startswith(("#", "//"))
+                py_match = _PY_TEST_DEF_RE.match(content)
+                if py_match:
+                    removed_py_tests.append(py_match.group(1))
+                else:
+                    js_match = _JS_TEST_DEF_RE.match(content)
+                    if js_match:
+                        js_name = js_match.group("name")
+                        if js_name is not None:
+                            removed_js_named.append(js_name)
+                        else:
+                            removed_js_unnamed += 1
+                if not is_comment and _ASSERTION_RE.search(content):
+                    removed_assertions += 1
+            old_remaining -= 1
+        elif line.startswith(" "):
+            old_remaining -= 1
+            new_remaining -= 1
+
+    _flush()
+    return violations
+
+
+def scan_diff_for_secrets(unified_diff: str) -> list[SecretFinding]:
+    """Scan added hunk lines and retain their destination paths and numbers."""
+    findings: list[SecretFinding] = []
+    current_path: str | None = None
+    new_line_number = 0
+    old_remaining = 0
+    new_remaining = 0
+    for line in unified_diff.split("\n"):
+        if line.startswith("diff --git "):
+            current_path = None
+            old_remaining = new_remaining = 0
+            continue
+        header = _HUNK_HEADER.match(line)
+        if header:
+            new_line_number = int(header.group("new_start"))
+            old_remaining = int(header.group("old_count") or "1")
+            new_remaining = int(header.group("new_count") or "1")
+            continue
+        if old_remaining == 0 and new_remaining == 0:
+            if line.startswith("+++ "):
+                current_path = _diff_path(line)
+            continue
+        if line.startswith("+"):
+            content = line[1:]
+            if current_path is not None and not _EXEMPTION.search(content):
+                for rule, _match in _secret_matches(content):
+                    findings.append(SecretFinding(
+                        path=current_path, line_number=new_line_number,
+                        rule=rule, redacted_snippet=redact_secret(content),
+                    ))
+            new_line_number += 1
+            new_remaining -= 1
+        elif line.startswith(" "):
+            new_line_number += 1
+            new_remaining -= 1
+            old_remaining -= 1
+        elif line.startswith("-"):
+            old_remaining -= 1
+    return findings
+
+
+def _git(worktree: Path, *arguments: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(worktree), *arguments], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", check=False, timeout=120.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise VerificationError(redact_secret(f"Git could not run: {error}")) from error
+    if result.returncode != 0:
+        detail = redact_secret(result.stderr or result.stdout).strip()
+        raise VerificationError(f"Git {arguments[0]} failed: {detail or 'command failed'}")
+    return result.stdout
+
+
+def resolve_diff_range(worktree: Path, base_ref: str) -> tuple[str, str]:
+    """Resolve a common ancestor, with a ref fallback for unrelated histories."""
+    head_sha = _git(worktree, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    resolved_base = _git(
+        worktree, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"
+    ).strip()
+    try:
+        base_sha = _git(worktree, "merge-base", resolved_base, head_sha).strip()
+    except VerificationError:
+        base_sha = resolved_base
+    return base_sha, head_sha
+
+
+def resolve_task_diff_range(
+    worktree: Path,
+    *,
+    base_ref: str | None,
+    base_sha: str | None,
+    override_base: str | None = None,
+) -> tuple[str, str]:
+    """Follow moved base_ref when merged into HEAD, or honor explicit --base override."""
+    if override_base and override_base.strip():
+        return resolve_diff_range(worktree, override_base.strip())
+    pinned_sha, head_sha = resolve_diff_range(worktree, (base_sha or base_ref or "HEAD").strip())
+    if base_ref and base_ref.strip() and base_ref.strip().upper() != "HEAD" and base_ref.strip() != (base_sha or "").strip():
+        try:
+            ref_mb, _ = resolve_diff_range(worktree, base_ref.strip())
+            if ref_mb != pinned_sha:
+                res = subprocess.run(
+                    ["git", "-C", str(worktree), "merge-base", "--is-ancestor", pinned_sha, ref_mb],
+                    capture_output=True, timeout=10.0,
+                )
+                if res.returncode == 0:
+                    return ref_mb, head_sha
+        except (VerificationError, OSError, subprocess.SubprocessError):
+            pass
+    return pinned_sha, head_sha
+
+
+def get_changed_files(worktree: Path, base_sha: str, head_sha: str) -> list[str]:
+    """Return committed paths, including both sides of renames, without quoting."""
+    output = _git(
+        worktree, "diff", "--name-only", "-z", "--no-renames", "--no-relative",
+        "--ignore-submodules=none", f"{base_sha}..{head_sha}", "--",
+    )
+    return [path for path in output.split("\0") if path]
+
+
+def get_unified_diff(worktree: Path, base_sha: str, head_sha: str) -> str:
+    """Read added text without external diff tools, text conversions, or renames."""
+    return _git(
+        worktree, "diff", "--no-color", "--unified=0", "--no-ext-diff",
+        "--no-textconv", "--no-renames", "--no-relative", "--text",
+        "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
+        f"{base_sha}..{head_sha}", "--",
+    )
+
+
+def compute_patch_id(worktree: Path, base_sha: str, head_sha: str) -> str | None:
+    """Compute the stable 40-char git patch-id for base_sha..head_sha, or None if empty."""
+    diff_text = _git(
+        worktree, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", f"{base_sha}..{head_sha}", "--",
+    )
+    if not diff_text.strip():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "patch-id", "--stable"],
+            input=diff_text, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False, timeout=60.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise VerificationError(redact_secret(f"Git patch-id could not run: {error}")) from error
+    if result.returncode != 0:
+        detail = redact_secret(result.stderr or result.stdout).strip()
+        raise VerificationError(f"Git patch-id failed: {detail or 'command failed'}")
+    tokens = result.stdout.strip().split()
+    if not tokens:
+        return None
+    patch_id = tokens[0]
+    if not _SHA40_RE.fullmatch(patch_id):
+        raise VerificationError(f"Unexpected git patch-id output: {patch_id!r}")
+    return patch_id
+
+
+def verify_receipt_for_merge(
+    worktree: Path,
+    *,
+    receipt_head_sha: str,
+    receipt_patch_id: str | None,
+    receipt_base_sha: str,
+    current_base_sha: str,
+    current_head_sha: str,
+) -> tuple[bool, str]:
+    """Validate whether a verification/review receipt still covers current_head_sha."""
+    if receipt_head_sha == current_head_sha:
+        if receipt_base_sha == current_base_sha:
+            return True, "exact_head_match"
+        upstream_files = set(get_changed_files(worktree, receipt_base_sha, current_base_sha))
+        branch_files = set(get_changed_files(worktree, receipt_base_sha, current_head_sha))
+        if upstream_files & branch_files:
+            return False, "upstream_file_overlap"
+        return True, "exact_head_match"
+    current_patch_id = compute_patch_id(worktree, current_base_sha, current_head_sha)
+    if not receipt_patch_id or current_patch_id != receipt_patch_id:
+        return False, "patch_id_changed"
+    if current_base_sha != receipt_base_sha:
+        upstream_files = set(get_changed_files(worktree, receipt_base_sha, current_base_sha))
+        branch_files = set(get_changed_files(worktree, current_base_sha, current_head_sha))
+        if upstream_files & branch_files:
+            return False, "upstream_file_overlap"
+    return True, "clean_rebase_patch_id_match"
+
+
+
+DEFAULT_REVIEW_EXCLUDES: tuple[str, ...] = (
+    "evidence/**",
+    "**/evidence/**",
+    "**/*.snap",
+    "*.junit.xml",
+    "**/*.junit.xml",
+)
+
+
+def format_excluded_manifest(worktree: Path, excluded_paths: Sequence[str], *, max_entries: int = 40) -> str:
+    """Build a compact SHA-256 + line-count manifest for excluded evidence/JUnit files."""
+    import hashlib as _hashlib
+
+    if not excluded_paths:
+        return ""
+    lines = [f"# Excluded generated evidence/snapshot/JUnit files ({len(excluded_paths)} total; omitted from diff body):"]
+    root = Path(worktree)
+    for rel in excluded_paths[:max_entries]:
+        full = root / rel
+        if full.is_file():
+            try:
+                raw = full.read_bytes()
+                digest = _hashlib.sha256(raw).hexdigest()[:16]
+                line_cnt = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
+                lines.append(f"#   - {rel} | sha256={digest} | lines={line_cnt} | bytes={len(raw)}")
+            except OSError:
+                lines.append(f"#   - {rel} | unreadable")
+        else:
+            lines.append(f"#   - {rel} | deleted")
+    if len(excluded_paths) > max_entries:
+        lines.append(f"#   ... (+{len(excluded_paths) - max_entries} more excluded files)")
+    return "\n".join(lines) + "\n"
+
+
+def match_excluded_paths(
+    changed_files: Sequence[str], exclude_globs: Sequence[str]
+) -> list[str]:
+    """Return changed paths matching any exclude glob."""
+    if not exclude_globs:
+        return []
+    matched: list[str] = []
+    for path in changed_files:
+        norm = path.lstrip("/")
+        for pat in exclude_globs:
+            clean = pat.strip().lstrip("/")
+            if not clean:
+                continue
+            prefix = clean[:-3].rstrip("/") if clean.endswith("/**") else None
+            if (
+                fnmatch.fnmatchcase(norm, clean)
+                or (prefix and (norm == prefix or norm.startswith(prefix + "/")))
+            ):
+                matched.append(path)
+                break
+    return matched
+
+
+def get_review_diff(
+    worktree: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    context_lines: int = 3,
+    exclude_globs: Sequence[str] = (),
+) -> str:
+    """Read contextual candidate diff with optional pathspec exclusions."""
+    pathspecs = [f":(exclude,glob){pat.strip()}" for pat in exclude_globs if pat and pat.strip()]
+    return _git(
+        worktree, "diff", "--no-color", f"--unified={max(0, int(context_lines))}",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
+        "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
+        f"{base_sha}..{head_sha}", "--", *pathspecs,
+    )
+
+def check_allowed_paths(
+    changed_files: Sequence[str], allowed_paths: Sequence[str],
+) -> list[str]:
+    """Return paths outside all declared exact paths, directories, and globs."""
+    if not allowed_paths:
+        return []
+    rules = [posixpath.normpath(rule) for rule in allowed_paths if rule]
+    violations = []
+    for path in changed_files:
+        normalized_path = posixpath.normpath(path)
+        if not any(
+            normalized_path == rule
+            or normalized_path.startswith(rule.rstrip("/") + "/")
+            or fnmatch.fnmatch(normalized_path, rule)
+            or (rule == "." and not normalized_path.startswith(("../", "/")))
+            for rule in rules
+        ):
+            violations.append(path)
+    return sorted(violations)
+
+
+def _as_text(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
+
+def _excerpt(text: str) -> str:
+    # Redact before truncation so a token crossing the boundary cannot leak.
+    return redact_secret(text)[-_EXCERPT_LIMIT:]
+
+
+def run_shell_check(
+    name: str, command: str, cwd: Path, *, timeout_sec: float = 120.0,
+    runner: CommandRunner = subprocess.run, log_path: Path | None = None,
+) -> CheckResult:
+    """Run one declared command, persist redacted full output to disk if requested, and return a concise check."""
+    started = time.perf_counter()
+    try:
+        result = runner(
+            ["/bin/sh", "-lc", command], cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout_sec, check=False,
+        )
+        exit_code = result.returncode
+        output = "\n".join(filter(None, (_as_text(result.stdout), _as_text(result.stderr))))
+        summary = "Command passed." if exit_code == 0 else f"Command failed (exit {exit_code})."
+    except subprocess.TimeoutExpired as error:
+        exit_code = 124
+        summary = f"Command timed out after {timeout_sec:g} seconds."
+        output = "\n".join(filter(None, (
+            _as_text(error.stdout), _as_text(error.stderr), summary,
+        )))
+    except OSError as error:
+        exit_code = 127
+        summary = "Command could not start."
+        output = str(error)
+    saved_log: str | None = None
+    if log_path is not None and output:
+        try:
+            target = Path(log_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(redact_secret(output) + ("\n" if not output.endswith("\n") else ""), encoding="utf-8")
+            saved_log = str(target)
+        except OSError:
+            saved_log = None
+    return CheckResult(
+        name=name, passed=exit_code == 0, command=redact_secret(command), exit_code=exit_code,
+        duration_sec=time.perf_counter() - started, summary=summary,
+        output_excerpt=_excerpt(output), log_path=saved_log,
+    )
+
+
+def run_verification(
+    task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
+    base_override: str | None = None,
+    timeout_sec: float = 120.0, runner: CommandRunner = subprocess.run,
+    now_iso: str | None = None,
+    allow_test_deletion: bool = False,
+    fast_acceptance_cmd: str | None = None,
+    include_patch_id: bool = True,
+) -> VerificationReport:
+    """Check the committed task diff and fail if any required check fails."""
+    started = time.perf_counter()
+    if not task.worktree:
+        raise VerificationError("Task has no worktree")
+    worktree = Path(task.worktree)
+    if not worktree.is_dir():
+        raise VerificationError("Task worktree does not exist or is not a directory")
+    base_sha, head_sha = resolve_task_diff_range(
+        worktree, base_ref=task.base_ref, base_sha=task.base_sha, override_base=base_override
+    )
+    checks: list[CheckResult] = []
+
+    check_started = time.perf_counter()
+    status = _git(worktree, "status", "--porcelain", "--untracked-files=all",
+                  "--ignore-submodules=none")
+    clean = allow_dirty or not status.strip()
+    checks.append(CheckResult(
+        name="clean_worktree", passed=clean, command="git status --porcelain",
+        exit_code=0 if clean else 1, duration_sec=time.perf_counter() - check_started,
+        summary=("Uncommitted changes are allowed." if allow_dirty else
+                 "Worktree is clean." if clean else "Worktree has uncommitted changes."),
+        output_excerpt=_excerpt(status),
+    ))
+
+    check_started = time.perf_counter()
+    unified_diff = get_unified_diff(worktree, base_sha, head_sha)
+    findings = scan_diff_for_secrets(unified_diff)
+    checks.append(CheckResult(
+        name="secret_scan", passed=not findings, command=None,
+        exit_code=1 if findings else 0, duration_sec=time.perf_counter() - check_started,
+        summary=f"{len(findings)} secret finding(s) in added lines.",
+        output_excerpt=_excerpt("\n".join(
+            f"{finding.path}:{finding.line_number}: {finding.rule}: {finding.redacted_snippet}"
+            for finding in findings
+        )),
+    ))
+
+    check_started = time.perf_counter()
+    changed_files = get_changed_files(worktree, base_sha, head_sha)
+    violations = check_allowed_paths(changed_files, task.allowed_paths)
+    checks.append(CheckResult(
+        name="scope_boundary", passed=not violations, command=None,
+        exit_code=1 if violations else 0, duration_sec=time.perf_counter() - check_started,
+        summary=f"{len(violations)} file(s) outside allowed paths.",
+        output_excerpt=_excerpt("\n".join(violations)),
+    ))
+
+    check_started = time.perf_counter()
+    test_integrity_violations = check_test_integrity(unified_diff)
+    if test_integrity_violations and not allow_test_deletion:
+        checks.append(CheckResult(
+            name="test_integrity", passed=False, command=None,
+            exit_code=1, duration_sec=time.perf_counter() - check_started,
+            summary=f"{len(test_integrity_violations)} test integrity violation(s).",
+            output_excerpt=_excerpt("\n".join(test_integrity_violations)),
+        ))
+    elif allow_test_deletion:
+        checks.append(CheckResult(
+            name="test_integrity", passed=True, command=None,
+            exit_code=0, duration_sec=time.perf_counter() - check_started,
+            summary="Test deletion explicitly overridden.",
+            output_excerpt=_excerpt("\n".join(test_integrity_violations)),
+        ))
+
+    effective_acceptance = (
+        fast_acceptance_cmd
+        if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
+        else task.acceptance_cmd
+    )
+    if effective_acceptance:
+        acc_log = worktree.parent / f"{task.task_id}.verify-acceptance.log" if worktree.parent.is_dir() else None
+        checks.append(run_shell_check(
+            "acceptance", effective_acceptance, worktree,
+            timeout_sec=timeout_sec, runner=runner, log_path=acc_log,
+        ))
+    if lint_cmd:
+        lint_log = worktree.parent / f"{task.task_id}.verify-lint.log" if worktree.parent.is_dir() else None
+        checks.append(run_shell_check(
+            "lint", lint_cmd, worktree, timeout_sec=timeout_sec, runner=runner, log_path=lint_log,
+        ))
+    patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
+    return VerificationReport(
+        project=task.project, task_id=task.task_id, base_sha=base_sha, head_sha=head_sha,
+        passed=all(check.passed for check in checks), checks=tuple(checks),
+        secret_findings=tuple(findings), scope_violations=tuple(violations),
+        changed_files=tuple(changed_files), duration_sec=time.perf_counter() - started,
+        created_at=(now_iso if now_iso is not None else
+                    datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
+        patch_id=patch_id,
+    )
+
+
+def save_verification(connection: sqlite3.Connection, report: VerificationReport) -> int:
+    """Insert and commit a report using the shared verifications table."""
+    with connection:
+        cursor = connection.execute(
+            "INSERT INTO verifications "
+            "(project, task_id, base_sha, head_sha, passed, checks_json, secret_count, "
+            "scope_violation_count, changed_files_json, duration_sec, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (report.project, report.task_id, report.base_sha, report.head_sha,
+             int(report.passed), json.dumps([check.to_dict() for check in report.checks]),
+             len(report.secret_findings), len(report.scope_violations),
+             json.dumps(list(report.changed_files)), report.duration_sec, report.created_at),
+        )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def get_latest_verification(
+    connection: sqlite3.Connection, project: str, task_id: str,
+) -> dict[str, Any] | None:
+    """Return the most recently inserted row for one task, if present."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(verifications)")}
+    active = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
+    cursor = connection.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        "SELECT * FROM verifications WHERE project = ? AND task_id = ?"
+        + active + " ORDER BY verification_id DESC", (project, task_id),
+    ).fetchall()
+    cut = _load_task_cuts(connection).get((project, task_id))
+    cutoff = cut[0] if cut and cut[2] >= 2 else float("-inf")
+    return next((dict(row) for row in rows if _parse_iso_ts(row["created_at"]) >= cutoff), None)

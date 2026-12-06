@@ -1,0 +1,414 @@
+"""Runtime backend tests without live harnesses or terminal panes."""
+
+from dataclasses import replace
+import json
+import os
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+from ocx.backends import (
+    BackendError, HerdrBackend, RuntimeBackend, SubprocessBackend, select_backend,
+)
+from ocx.schema import LaunchPlan
+
+
+def launch_plan(**changes):
+    return replace(LaunchPlan(
+        executor="codex", model="custom-model",
+        argv=("codex", "--model", "custom-model", "--sandbox", "workspace-write",
+              "--cd", "/work/repo-alpha", "Implement task-001."),
+        env={"PATH": "/bin", "OCX_ROLE": "executor", "OCX_TASK_ID": "task-001"},
+        cwd="/work/repo-alpha", herdr_kind="codex",
+        herdr_args=("--model", "custom-model", "--sandbox", "workspace-write", "Implement task-001."),
+    ), **changes)
+
+
+def response(returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+
+
+def pane_response(field_name="root_pane", nested=True):
+    pane = {"pane_id": "w1:p5"} if nested else "w1:p5"
+    return response(stdout=json.dumps({"result": {field_name: pane}}))
+
+
+class HerdrAvailabilityTests(unittest.TestCase):
+    def test_requires_binary_and_active_session_or_socket(self):
+        for binary, environment, expected in (
+            ("/bin/herdr", {"HERDR_ENV": "1"}, True),
+            ("/bin/herdr", {"HERDR_SOCKET_PATH": "/runtime/herdr.sock"}, True),
+            ("/bin/herdr", {"HERDR_ENV": "0", "HERDR_SOCKET_PATH": "/runtime/herdr.sock"}, True),
+            (None, {"HERDR_ENV": "1"}, False),
+            (None, {"HERDR_SOCKET_PATH": "/runtime/herdr.sock"}, False),
+            ("/bin/herdr", {}, False),
+            ("/bin/herdr", {"HERDR_ENV": "true"}, False),
+            ("/bin/herdr", {"HERDR_ENV": "0", "HERDR_SOCKET_PATH": ""}, False),
+        ):
+            with self.subTest(binary=binary, environment=environment):
+                which = Mock(return_value=binary)
+                runner = Mock()
+                backend = HerdrBackend(runner=runner, which=which, env=environment)
+                self.assertIs(backend.is_available(), expected)
+                which.assert_called_once_with("herdr")
+                runner.assert_not_called()
+
+    def test_default_environment_and_explicit_empty_environment_differ(self):
+        with patch.dict(os.environ, {"HERDR_ENV": "1"}, clear=True):
+            inherited = HerdrBackend(runner=Mock(), which=Mock(return_value="/bin/herdr"))
+            empty = HerdrBackend(runner=Mock(), which=Mock(return_value="/bin/herdr"), env={})
+            self.assertTrue(inherited.is_available())
+            self.assertFalse(empty.is_available())
+
+    def test_interface_is_abstract(self):
+        with self.assertRaises(TypeError):
+            RuntimeBackend()
+
+    def test_invalid_mode_or_direction_is_refused(self):
+        for changes in ({"mode": "window"}, {"direction": "left"}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    HerdrBackend(runner=Mock(), **changes)
+
+
+class HerdrParsingTests(unittest.TestCase):
+    def test_agent_name_rules_and_edge_cases(self):
+        for task_id, expected in (
+            ("task-001", "task-001"), ("TASK-001", "task-001"),
+            ("123task", "t-123task"), ("Task.001", "task-001"),
+            ("_task", "t-_task"), ("-task", "t--task"), ("", "t-"),
+            ("task with spaces/!", "task-with-spaces--"),
+            ("éTask", "t--task"), ("task_001", "task_001"),
+            ("TASK" * 12, "task" * 8), ("1" * 40, "t-" + "1" * 30),
+        ):
+            with self.subTest(task_id=task_id):
+                actual = HerdrBackend._sanitize_agent_name(task_id)
+                self.assertEqual(actual, expected)
+                self.assertRegex(actual, r"^[a-z][a-z0-9_-]{0,31}$")
+
+    def test_tab_and_split_json_support_strings_and_objects(self):
+        for field_name in ("root_pane", "pane"):
+            for nested in (False, True):
+                with self.subTest(field_name=field_name, nested=nested):
+                    raw_json = pane_response(field_name, nested).stdout
+                    self.assertEqual(HerdrBackend._parse_pane_id(raw_json), "w1:p5")
+
+    def test_invalid_pane_json_has_no_id(self):
+        invalid_payloads = (
+            None, [], 7, {}, {"result": None}, {"result": []}, {"result": {}},
+            {"result": {"root_pane": None}}, {"result": {"root_pane": 9}},
+            {"result": {"root_pane": " "}}, {"result": {"pane": []}},
+            {"result": {"root_pane": {}}}, {"result": {"pane": {"pane_id": 3}}},
+            {"result": {"pane": {"pane_id": ""}}},
+        )
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                self.assertIsNone(HerdrBackend._parse_pane_id(json.dumps(payload)))
+        for raw_json in ("", "{", "not-json", None):
+            with self.subTest(raw_json=raw_json):
+                self.assertIsNone(HerdrBackend._parse_pane_id(raw_json))
+
+    def test_invalid_root_pane_does_not_hide_valid_split_pane(self):
+        raw_json = json.dumps({"result": {"root_pane": {}, "pane": "w1:p5"}})
+        self.assertEqual(HerdrBackend._parse_pane_id(raw_json), "w1:p5")
+
+
+class HerdrLaunchTests(unittest.TestCase):
+    def test_tab_launch_uses_attribution_only_and_requested_workspace(self):
+        plan = launch_plan(env={
+            "PATH": "/bin", "HOME": "/home/worker", "OCX_ROLE": "executor",
+            "OCX_PROJECT": "repo-alpha", "OCX_TASK_ID": "task-001", "OCX_TIER": "2",
+            "OCX_DB_PATH": "/state/ocx.db", "OCX_STATE_PATH": "/state/state.json",
+            "ANTHROPIC_API_KEY": "fixture-secret-value",
+            "OPENAI_API_KEY": "fixture-other-secret", "DATABASE_URL": "fixture-url",
+        })
+        runner = Mock(side_effect=[pane_response(), response()])
+        backend = HerdrBackend(runner=runner, env={}, workspace_id="w1", timeout_sec=2.5)
+        handle = backend.launch(plan, task_id="task-001")
+        self.assertEqual(handle.backend, "herdr")
+        self.assertEqual(handle.pane_id, "w1:p5")
+        self.assertIsNone(handle.pid)
+        self.assertIsNone(handle.exit_code)
+        self.assertIn("agent start", handle.message)
+        create_command = runner.call_args_list[0].args[0]
+        self.assertEqual(create_command[:9], [
+            "herdr", "tab", "create", "--cwd", plan.cwd,
+            "--label", "task-001", "--no-focus", "--env",
+        ])
+        self.assertEqual(create_command[-2:], ["--workspace", "w1"])
+        forwarded_env = [
+            create_command[index + 1] for index, argument in enumerate(create_command)
+            if argument == "--env"
+        ]
+        self.assertCountEqual(forwarded_env, [
+            f"{name}={value}" for name, value in plan.env.items() if name.startswith("OCX_")
+        ])
+        runner.assert_called_with(
+            ["herdr", "agent", "start", "task-001", "--kind", "codex", "--pane", "w1:p5",
+             "--", *plan.herdr_args],
+            capture_output=True, text=True, timeout=2.5, env=plan.env,
+        )
+        for call in runner.call_args_list:
+            self.assertEqual(call.kwargs, {
+                "capture_output": True, "text": True, "timeout": 2.5, "env": plan.env,
+            })
+            command_text = " ".join(call.args[0])
+            for forbidden in (
+                "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DATABASE_URL",
+                "fixture-secret-value", "fixture-other-secret", "fixture-url",
+            ):
+                self.assertNotIn(forbidden, command_text)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_split_launch_passes_direction_and_string_pane_id(self):
+        plan = launch_plan()
+        runner = Mock(side_effect=[pane_response("pane", nested=False), response()])
+        backend = HerdrBackend(runner=runner, env={}, mode="split", direction="down")
+        handle = backend.launch(plan, task_id="123.TASK")
+        self.assertEqual(handle.pane_id, "w1:p5")
+        self.assertEqual(runner.call_args_list[0].args[0], [
+            "herdr", "pane", "split", "--cwd", plan.cwd,
+            "--direction", "down", "--no-focus",
+            "--env", "OCX_ROLE=executor", "--env", "OCX_TASK_ID=task-001",
+        ])
+        self.assertEqual(runner.call_args_list[1].args[0][3], "t-123-task")
+
+    def test_launch_accepts_all_tab_and_split_pane_shapes(self):
+        for mode, field_name in (("tab", "root_pane"), ("split", "pane")):
+            for nested in (False, True):
+                with self.subTest(mode=mode, nested=nested):
+                    runner = Mock(side_effect=[pane_response(field_name, nested), response()])
+                    handle = HerdrBackend(runner=runner, env={}, mode=mode).launch(
+                        launch_plan(), task_id="task-001",
+                    )
+                    self.assertEqual(handle.pane_id, "w1:p5")
+                    self.assertNotIn("--workspace", runner.call_args_list[0].args[0])
+
+    def test_agent_failure_falls_back_to_literal_pane_command(self):
+        plan = launch_plan(argv=("claude", "--model", "custom-model", "A prompt; $(fixture)"))
+        runner = Mock(side_effect=[pane_response(), response(2, stderr="unsupported flag"), response()])
+        handle = HerdrBackend(runner=runner, env={}).launch(plan, task_id="task-001")
+        self.assertEqual(runner.call_count, 3)
+        self.assertEqual(runner.call_args_list[2].args[0], ["herdr", "pane", "run", "w1:p5", *plan.argv])
+        self.assertEqual(handle.pane_id, "w1:p5")
+        self.assertIn("pane run", handle.message)
+
+    def test_both_start_methods_failing_reports_both_reasons(self):
+        runner = Mock(side_effect=[
+            pane_response(), response(2, stderr="unsupported flag"),
+            response(3, stderr="pane unavailable"),
+        ])
+        with self.assertRaises(BackendError) as caught:
+            HerdrBackend(runner=runner, env={}).launch(launch_plan(), task_id="task-001")
+        self.assertIn("unsupported flag", str(caught.exception))
+        self.assertIn("pane unavailable", str(caught.exception))
+        self.assertEqual(runner.call_count, 3)
+
+    def test_pane_creation_failure_stops_before_agent_start(self):
+        for result, expected in (
+            (response(1, stderr="workspace missing"), "workspace missing"),
+            (response(2, stdout="runtime unavailable"), "runtime unavailable"),
+            (response(7), "exit code 7"),
+        ):
+            with self.subTest(expected=expected):
+                runner = Mock(return_value=result)
+                with self.assertRaisesRegex(BackendError, expected):
+                    HerdrBackend(runner=runner, env={}).launch(launch_plan(), task_id="task-001")
+                runner.assert_called_once()
+
+    def test_missing_or_malformed_pane_id_stops_before_agent_start(self):
+        for stdout in ("not-json", "{}", '{"result":{"root_pane":{}}}'):
+            with self.subTest(stdout=stdout):
+                runner = Mock(return_value=response(stdout=stdout))
+                with self.assertRaisesRegex(BackendError, "no valid pane ID"):
+                    HerdrBackend(runner=runner, env={}).launch(launch_plan(), task_id="task-001")
+                runner.assert_called_once()
+
+    def test_os_and_timeout_errors_are_backend_errors_at_each_command(self):
+        for command_index in range(3):
+            for error in (
+                FileNotFoundError("missing herdr"), OSError("runtime unavailable"),
+                subprocess.TimeoutExpired("herdr", 1), subprocess.SubprocessError("failed"),
+            ):
+                with self.subTest(command_index=command_index, error=type(error).__name__):
+                    prior = [pane_response(), response(2, stderr="unsupported")][:command_index]
+                    runner = Mock(side_effect=[*prior, error])
+                    with self.assertRaises(BackendError) as caught:
+                        HerdrBackend(runner=runner, env={}).launch(launch_plan(), task_id="task-001")
+                    self.assertIs(caught.exception.__cause__, error)
+                    self.assertEqual(runner.call_count, command_index + 1)
+
+    def test_wait_returns_a_pane_handle_without_inventing_exit_status(self):
+        runner = Mock(side_effect=[pane_response(), response()])
+        handle = HerdrBackend(runner=runner, env={}).launch(
+            launch_plan(), task_id="task-001", wait=True,
+        )
+        self.assertEqual(handle.pane_id, "w1:p5")
+        self.assertIsNone(handle.exit_code)
+        self.assertEqual(runner.call_count, 2)
+
+
+class SubprocessBackendTests(unittest.TestCase):
+    def test_subprocess_is_always_available(self):
+        popen = Mock()
+        self.assertTrue(SubprocessBackend(popen=popen).is_available())
+        popen.assert_not_called()
+
+    def test_detached_launch_returns_immediately(self):
+        plan = launch_plan()
+        process = Mock(pid=4321, returncode=9)
+        popen = Mock(return_value=process)
+        handle = SubprocessBackend(popen=popen).launch(plan, task_id="task-001")
+        popen.assert_called_once_with(
+            plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=True,
+        )
+        process.wait.assert_not_called()
+        self.assertEqual(handle.backend, "subprocess")
+        self.assertEqual(handle.pid, 4321)
+        self.assertIsNone(handle.exit_code)
+        self.assertIsNone(handle.pane_id)
+        self.assertIn("task-001", handle.message)
+
+    def test_wait_launch_reports_success_and_failure(self):
+        plan = launch_plan()
+        for exit_code in (0, 7):
+            with self.subTest(exit_code=exit_code):
+                process = Mock(pid=4321, returncode=None)
+                def finish_process():
+                    process.returncode = exit_code
+                    return exit_code
+                process.wait.side_effect = finish_process
+                popen = Mock(return_value=process)
+                handle = SubprocessBackend(popen=popen).launch(plan, task_id="task-001", wait=True)
+                popen.assert_called_once_with(
+                    plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=False,
+                )
+                process.wait.assert_called_once_with()
+                self.assertEqual(handle.pid, 4321)
+                self.assertEqual(handle.exit_code, exit_code)
+
+    def test_launch_os_errors_are_backend_errors(self):
+        for error in (FileNotFoundError("missing harness"), PermissionError("denied"), OSError("failed")):
+            with self.subTest(error=type(error).__name__):
+                popen = Mock(side_effect=error)
+                with self.assertRaises(BackendError) as caught:
+                    SubprocessBackend(popen=popen).launch(launch_plan(), task_id="task-001")
+                self.assertIs(caught.exception.__cause__, error)
+                popen.assert_called_once()
+
+    def test_wait_os_errors_are_backend_errors(self):
+        error = OSError("wait failed")
+        process = Mock(pid=4321)
+        process.wait.side_effect = error
+        with self.assertRaisesRegex(BackendError, "wait failed"):
+            SubprocessBackend(popen=Mock(return_value=process)).launch(
+                launch_plan(), task_id="task-001", wait=True,
+            )
+
+
+class BackendSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.herdr = Mock(spec=HerdrBackend)
+        self.subprocess = Mock(spec=SubprocessBackend)
+
+    def test_auto_prefers_available_herdr(self):
+        self.herdr.is_available.return_value = True
+        self.assertIs(select_backend(
+            herdr_backend=self.herdr, subprocess_backend=self.subprocess,
+        ), self.herdr)
+        self.herdr.is_available.assert_called_once_with()
+        self.subprocess.is_available.assert_not_called()
+
+    def test_auto_falls_back_when_herdr_is_unavailable(self):
+        self.herdr.is_available.return_value = False
+        self.assertIs(select_backend(
+            "auto", herdr_backend=self.herdr, subprocess_backend=self.subprocess,
+        ), self.subprocess)
+        self.herdr.is_available.assert_called_once_with()
+
+    def test_explicit_herdr_is_selected_when_available(self):
+        self.herdr.is_available.return_value = True
+        self.assertIs(select_backend("herdr", herdr_backend=self.herdr), self.herdr)
+
+    def test_explicit_unavailable_herdr_raises_without_fallback(self):
+        self.herdr.is_available.return_value = False
+        with self.assertRaisesRegex(BackendError, "Herdr is unavailable"):
+            select_backend("herdr", herdr_backend=self.herdr, subprocess_backend=self.subprocess)
+        self.subprocess.is_available.assert_not_called()
+
+    def test_explicit_subprocess_never_probes_herdr(self):
+        self.assertIs(select_backend(
+            "subprocess", herdr_backend=self.herdr, subprocess_backend=self.subprocess,
+        ), self.subprocess)
+        self.herdr.is_available.assert_not_called()
+
+    def test_explicit_container_uses_injected_backend_when_available(self):
+        container = Mock(spec=RuntimeBackend)
+        container.is_available.return_value = True
+        self.assertIs(select_backend(
+            "container", container_backend=container, herdr_backend=self.herdr,
+            subprocess_backend=self.subprocess,
+        ), container)
+        container.is_available.assert_called_once_with()
+        self.herdr.is_available.assert_not_called()
+        self.subprocess.is_available.assert_not_called()
+
+    def test_explicit_unavailable_container_raises_without_fallback(self):
+        container = Mock(spec=RuntimeBackend)
+        container.is_available.return_value = False
+        with self.assertRaisesRegex(BackendError, "Docker/OrbStack is unavailable"):
+            select_backend("container", container_backend=container, herdr_backend=self.herdr,
+                           subprocess_backend=self.subprocess)
+        container.is_available.assert_called_once_with()
+        self.herdr.is_available.assert_not_called()
+        self.subprocess.is_available.assert_not_called()
+
+    def test_other_modes_never_probe_or_construct_containers(self):
+        for preferred, herdr_available in (("auto", True), ("auto", False),
+                                            ("herdr", True), ("subprocess", False)):
+            with self.subTest(preferred=preferred, herdr_available=herdr_available):
+                self.herdr.is_available.return_value = herdr_available
+                container = Mock(spec=RuntimeBackend)
+                with patch("ocx.containers.ContainerBackend") as container_type:
+                    selected = select_backend(
+                        preferred, container_backend=container, herdr_backend=self.herdr,
+                        subprocess_backend=self.subprocess,
+                    )
+                    self.assertIs(selected, self.herdr if herdr_available else self.subprocess)
+                    container_type.assert_not_called()
+                    container.is_available.assert_not_called()
+                    select_backend(preferred, herdr_backend=self.herdr, subprocess_backend=self.subprocess)
+                    container_type.assert_not_called()
+
+    def test_default_container_is_constructed_only_for_explicit_selection(self):
+        with patch("ocx.containers.ContainerBackend") as container_type:
+            container_type.return_value.is_available.return_value = True
+            self.assertIs(select_backend("container"), container_type.return_value)
+            container_type.assert_called_once_with()
+            container_type.return_value.is_available.assert_called_once_with()
+        with patch("ocx.containers.ContainerBackend") as container_type:
+            container_type.return_value.is_available.return_value = False
+            with self.assertRaisesRegex(BackendError, "Docker/OrbStack"):
+                select_backend("container")
+
+    def test_unknown_backend_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "Unknown backend"):
+            select_backend("unknown", herdr_backend=self.herdr, subprocess_backend=self.subprocess)
+        self.herdr.is_available.assert_not_called()
+        self.subprocess.is_available.assert_not_called()
+
+    def test_default_backends_are_constructed_without_launching_processes(self):
+        with patch("ocx.backends.HerdrBackend") as herdr_type:
+            with patch("ocx.backends.SubprocessBackend") as subprocess_type:
+                herdr_type.return_value.is_available.return_value = False
+                self.assertIs(select_backend(), subprocess_type.return_value)
+                herdr_type.assert_called_once_with()
+                subprocess_type.assert_called_once_with()
+        with patch("ocx.backends.HerdrBackend") as herdr_type:
+            with patch("ocx.backends.SubprocessBackend") as subprocess_type:
+                self.assertIs(select_backend("subprocess"), subprocess_type.return_value)
+                herdr_type.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

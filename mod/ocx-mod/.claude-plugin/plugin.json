@@ -1,0 +1,9 @@
+{
+  "name": "ocx-mod",
+  "version": "0.1.0",
+  "description": "Read-only OCX task status above the Claude Code prompt, with no extra LLM tokens.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Shreyas Patil"
+  }
+}

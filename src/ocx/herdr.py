@@ -1,0 +1,496 @@
+"""Read live Herdr panes and identify their worktrees."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import PurePath
+import subprocess
+from typing import Any, Callable
+
+from .schema import HerdrAgent
+
+Runner = Callable[..., Any]
+
+
+def parse_herdr_agents(raw_json: str) -> list[HerdrAgent]:
+    """Return valid agents from the Herdr v0.9.3 response."""
+    try:
+        payload = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    result = payload.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("agents"), list):
+        return []
+
+    agents = []
+    for item in result["agents"]:
+        if not isinstance(item, dict):
+            continue
+        cwd = item.get("foreground_cwd")
+        if not isinstance(cwd, str) or not cwd.strip():
+            cwd = item.get("cwd")
+        required = (item.get("pane_id"), item.get("agent"), item.get("agent_status"), cwd)
+        if not all(isinstance(value, str) and value.strip() for value in required):
+            continue
+        agents.append(
+            HerdrAgent(
+                pane_id=item["pane_id"],
+                agent=item["agent"],
+                agent_status=item["agent_status"],
+                cwd=cwd,
+                workspace_id=_text(item.get("workspace_id")),
+                tab_id=_text(item.get("tab_id")),
+                focused=item.get("focused") is True,
+                title=_text(item.get("terminal_title_stripped")),
+            )
+        )
+    return agents
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+
+
+def list_running_sessions(
+    timeout_sec: float = 1.5, runner: Runner = subprocess.run
+) -> list[str]:
+    """Return names of running Herdr sessions from `herdr session list`."""
+    try:
+        result = runner(
+            ["herdr", "session", "list"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if result.returncode != 0:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+    sessions = []
+    for line in _text(result.stdout).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "name" and parts[1] == "running":
+            sessions.append(parts[0])
+    return sessions
+
+
+def list_herdr_agents(
+    timeout_sec: float = 1.5, runner: Runner = subprocess.run
+) -> list[HerdrAgent]:
+    """Read agents across all running Herdr sessions (or mock runner in unit tests)."""
+    if runner is not subprocess.run:
+        try:
+            result = runner(
+                ["herdr", "agent", "list"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            return parse_herdr_agents(result.stdout) if result.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+    sessions = list_running_sessions(timeout_sec=timeout_sec, runner=runner)
+    if sessions:
+        merged: list[HerdrAgent] = []
+        seen: set[tuple[str, str]] = set()
+        for session_name in sessions:
+            try:
+                res = runner(
+                    ["herdr", "--session", session_name, "agent", "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                if res.returncode != 0:
+                    continue
+                for agent in parse_herdr_agents(res.stdout):
+                    key = (session_name, agent.pane_id)
+                    if key not in seen:
+                        seen.add(key)
+                        merged.append(agent)
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return merged
+
+    try:
+        result = runner(
+            ["herdr", "agent", "list"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        return parse_herdr_agents(result.stdout) if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def focus_pane(
+    pane_id: str, timeout_sec: float = 1.5, runner: Runner = subprocess.run
+) -> tuple[bool, str]:
+    """Focus a pane with the agent command, then the legacy pane command."""
+    if not isinstance(pane_id, str) or not pane_id.strip():
+        return False, "No Herdr pane ID was provided."
+    failures = []
+    for command in (
+        ["herdr", "agent", "focus", pane_id],
+        ["herdr", "pane", "focus", pane_id],
+    ):
+        try:
+            result = runner(
+                command, capture_output=True, text=True, timeout=timeout_sec
+            )
+        except FileNotFoundError:
+            return False, "Herdr is not installed or is not on PATH."
+        except subprocess.TimeoutExpired:
+            return False, "Herdr focus timed out."
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, f"Herdr focus failed: {error}"
+        if result.returncode == 0:
+            return True, f"Focused Herdr pane {pane_id}."
+        reason = (
+            _text(result.stderr).strip()
+            or _text(result.stdout).strip()
+            or f"exit code {result.returncode}"
+        )
+        failures.append(reason)
+    if runner is subprocess.run:
+        sess = resolve_session_for_pane(pane_id, timeout_sec=timeout_sec, runner=runner)
+        if sess:
+            for sub in (["herdr", "--session", sess, "agent", "focus", pane_id], ["herdr", "--session", sess, "pane", "focus", pane_id]):
+                res = runner(sub, capture_output=True, text=True, timeout=timeout_sec)
+                if res.returncode == 0:
+                    return True, f"Focused Herdr pane {pane_id} (session {sess})."
+    return False, "Herdr focus failed: " + "; ".join(failures)
+
+
+def extract_worktree_identity(cwd: str) -> tuple[str, str] | None:
+    """Identify a standard worktree root, including paths below that root."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    parts = PurePath(os.path.normpath(cwd)).parts
+    for index, part in enumerate(parts):
+        if (
+            part == ".claude"
+            and index >= 1
+            and index + 2 < len(parts)
+            and parts[index + 1] == "worktrees"
+            and parts[index - 1] not in (os.sep, ".", "..")
+            and parts[index + 2] not in (".", "..")
+        ):
+            return parts[index - 1], parts[index + 2]
+        if (
+            part.endswith("-worktrees")
+            and part != "-worktrees"
+            and index + 1 < len(parts)
+            and parts[index + 1] not in (".", "..")
+        ):
+            return part.removesuffix("-worktrees"), parts[index + 1]
+    return None
+
+
+def send_agent_prompt(
+    pane_id: str,
+    message: str,
+    *,
+    wait: bool = False,
+    timeout_sec: float = 30.0,
+    runner: Runner = subprocess.run,
+) -> tuple[bool, str]:
+    """Send a prompt/message directly into a live Claude or Codex Herdr pane."""
+    if not isinstance(pane_id, str) or not pane_id.strip():
+        return False, "No Herdr pane ID was provided."
+    if not isinstance(message, str) or not message.strip():
+        return False, "Message text cannot be empty."
+    command = ["herdr", "agent", "prompt", pane_id.strip(), message]
+    if wait:
+        timeout_ms = max(1000, int(timeout_sec * 1000))
+        command.extend(["--wait", "--timeout", str(timeout_ms)])
+    try:
+        result = runner(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=max(2.0, timeout_sec + 2.0),
+        )
+    except FileNotFoundError:
+        return False, "Herdr is not installed or is not on PATH."
+    except subprocess.TimeoutExpired:
+        return False, f"Herdr prompt timed out after {timeout_sec:.0f}s."
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"Herdr prompt failed: {error}"
+    if result.returncode == 0:
+        return True, f"Sent message to Herdr pane {pane_id}."
+    reason = (
+        _text(result.stderr).strip()
+        or _text(result.stdout).strip()
+        or f"exit code {result.returncode}"
+    )
+    if runner is subprocess.run:
+        sess = resolve_session_for_pane(pane_id, runner=runner)
+        if sess:
+            retry_cmd = ["herdr", "--session", sess, *command[1:]]
+            res2 = runner(retry_cmd, capture_output=True, text=True, timeout=max(2.0, timeout_sec + 2.0))
+            if res2.returncode == 0:
+                return True, f"Sent message to Herdr pane {pane_id} (session {sess})."
+    return False, f"Herdr prompt refused: {reason}"
+
+
+def read_agent_output(
+    pane_id: str,
+    *,
+    lines: int = 40,
+    source: str = "recent",
+    timeout_sec: float = 3.0,
+    runner: Runner = subprocess.run,
+) -> tuple[bool, str]:
+    """Read recent terminal output from a live Claude or Codex Herdr pane."""
+    if not isinstance(pane_id, str) or not pane_id.strip():
+        return False, "No Herdr pane ID was provided."
+    safe_lines = str(max(1, min(500, int(lines))))
+    safe_source = source if source in ("visible", "recent", "recent-unwrapped", "detection") else "recent"
+    for command in (
+        ["herdr", "agent", "read", pane_id.strip(), "--source", safe_source, "--lines", safe_lines],
+        ["herdr", "pane", "read", pane_id.strip(), "--lines", safe_lines],
+    ):
+        try:
+            result = runner(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except FileNotFoundError:
+            return False, "Herdr is not installed or is not on PATH."
+        except subprocess.TimeoutExpired:
+            return False, "Herdr read timed out."
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, f"Herdr read failed: {error}"
+        if result.returncode == 0:
+            return True, _text(result.stdout)
+    reason = (
+        _text(result.stderr).strip()
+        or _text(result.stdout).strip()
+        or f"exit code {result.returncode}"
+    )
+    if runner is subprocess.run:
+        sess = resolve_session_for_pane(pane_id, timeout_sec=timeout_sec, runner=runner)
+        if sess:
+            for sub in (
+                ["herdr", "--session", sess, "agent", "read", pane_id.strip(), "--source", safe_source, "--lines", safe_lines],
+                ["herdr", "--session", sess, "pane", "read", pane_id.strip(), "--lines", safe_lines],
+            ):
+                res2 = runner(sub, capture_output=True, text=True, timeout=timeout_sec)
+                if res2.returncode == 0:
+                    return True, _text(res2.stdout)
+    return False, f"Herdr read failed: {reason}"
+
+
+def resolve_session_for_workspace(
+    workspace_id: str,
+    *,
+    timeout_sec: float = 1.5,
+    runner: Runner = subprocess.run,
+) -> str | None:
+    """Find which running Herdr session owns workspace_id (e.g. 'w2' -> 'work')."""
+    if not isinstance(workspace_id, str) or not workspace_id.strip():
+        return None
+    target_ws = workspace_id.strip()
+    for session_name in list_running_sessions(timeout_sec=timeout_sec, runner=runner):
+        try:
+            res = runner(
+                ["herdr", "--session", session_name, "workspace", "list"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if res.returncode != 0:
+                continue
+            payload = json.loads(_text(res.stdout))
+            workspaces = (payload.get("result") or {}).get("workspaces") or []
+            if any(isinstance(w, dict) and w.get("workspace_id") == target_ws for w in workspaces):
+                return session_name
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            continue
+    return None
+
+
+def resolve_session_for_pane(
+    pane_id: str,
+    *,
+    timeout_sec: float = 1.5,
+    runner: Runner = subprocess.run,
+) -> str | None:
+    """Find which running Herdr session owns pane_id (e.g. 'w2:pH' -> 'work')."""
+    if not isinstance(pane_id, str) or not pane_id.strip():
+        return None
+    clean_pane = pane_id.strip()
+    if ":" in clean_pane:
+        ws_prefix = clean_pane.split(":", 1)[0]
+        by_ws = resolve_session_for_workspace(ws_prefix, timeout_sec=timeout_sec, runner=runner)
+        if by_ws is not None:
+            return by_ws
+    for session_name in list_running_sessions(timeout_sec=timeout_sec, runner=runner):
+        try:
+            res = runner(
+                ["herdr", "--session", session_name, "pane", "get", clean_pane],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if res.returncode == 0:
+                return session_name
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def list_all_live_pane_ids(
+    *, timeout_sec: float = 1.5, runner: Runner = subprocess.run
+) -> set[str] | None:
+    """Return all live pane IDs across running Herdr sessions, or None if Herdr is not running."""
+    sessions = list_running_sessions(timeout_sec=timeout_sec, runner=runner)
+    if not sessions:
+        return None
+    live_ids: set[str] = set()
+    responded = False
+    for session_name in sessions:
+        try:
+            res = runner(
+                ["herdr", "--session", session_name, "pane", "list"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if res.returncode != 0:
+                continue
+            payload = json.loads(_text(res.stdout))
+            panes = (payload.get("result") or {}).get("panes") or []
+            responded = True
+            for item in panes:
+                if isinstance(item, dict) and isinstance(item.get("pane_id"), str):
+                    live_ids.add(item["pane_id"])
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            continue
+    return live_ids if responded else None
+
+
+def default_pool_tab() -> str:
+    """Return configured executor pool tab substring from env or generic fallback."""
+    for env_key in ("PITLOOP_POOL_TAB", "OCX_POOL_TAB"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return "executor-sessions"
+
+
+def resolve_pool_tab(tab_substr: str | None) -> str:
+    """Normalize an optional tab substring, falling back to default_pool_tab() when blank."""
+    cleaned = (tab_substr or "").strip() if isinstance(tab_substr, str) else ""
+    return cleaned if cleaned else default_pool_tab()
+
+
+def inspect_executor_pool(
+    *,
+    tab_substr: str | None = None,
+    reserved_panes: set[str] | None = None,
+    timeout_sec: float = 1.5,
+    runner: Runner = subprocess.run,
+) -> list[dict[str, Any]]:
+    reserved = reserved_panes or set()
+    effective_tab = resolve_pool_tab(tab_substr)
+    needle = effective_tab.strip().lower()
+    if not needle:
+        return []
+    slots: list[dict[str, Any]] = []
+    for session_name in list_running_sessions(timeout_sec=timeout_sec, runner=runner):
+        try:
+            tres = runner(
+                ["herdr", "--session", session_name, "tab", "list"],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+            pres = runner(
+                ["herdr", "--session", session_name, "pane", "list"],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+            if tres.returncode != 0 or pres.returncode != 0:
+                continue
+            tabs = (json.loads(_text(tres.stdout)).get("result") or {}).get("tabs") or []
+            panes = (json.loads(_text(pres.stdout)).get("result") or {}).get("panes") or []
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            continue
+
+        matched_tabs: dict[str, str] = {}
+        for t in tabs:
+            if isinstance(t, dict) and isinstance(t.get("tab_id"), str):
+                label = _text(t.get("label"))
+                if needle in label.lower():
+                    matched_tabs[t["tab_id"]] = label
+        if not matched_tabs:
+            continue
+
+        for p in panes:
+            if not isinstance(p, dict):
+                continue
+            tab_id = _text(p.get("tab_id"))
+            pane_id = _text(p.get("pane_id"))
+            if tab_id not in matched_tabs or not pane_id:
+                continue
+            tab_label = matched_tabs[tab_id]
+            agent = p.get("agent") if isinstance(p.get("agent"), str) and p.get("agent").strip() else None
+            agent_status = _text(p.get("agent_status")) or "unknown"
+            title = _text(p.get("terminal_title_stripped"))
+
+            at_shell_prompt = False
+            if agent is None and pane_id not in reserved:
+                try:
+                    rread = runner(
+                        ["herdr", "--session", session_name, "pane", "read", pane_id, "--lines", "4"],
+                        capture_output=True, text=True, timeout=timeout_sec,
+                    )
+                    if rread.returncode == 0:
+                        non_empty = [ln.rstrip() for ln in _text(rread.stdout).splitlines() if ln.strip()]
+                        last_ln = non_empty[-1] if non_empty else ""
+                        at_shell_prompt = last_ln.endswith(("%", "$", ">", "#"))
+                except (OSError, subprocess.SubprocessError):
+                    at_shell_prompt = False
+
+            free = (agent is None) and (pane_id not in reserved) and at_shell_prompt
+            slots.append({
+                "session": session_name,
+                "tab_id": tab_id,
+                "tab_label": tab_label,
+                "pane_id": pane_id,
+                "free": free,
+                "agent": agent,
+                "agent_status": agent_status,
+                "reserved": pane_id in reserved,
+                "title": title,
+            })
+
+    slots.sort(key=lambda item: (str(item["tab_label"]), str(item["pane_id"])))
+    return slots
+
+
+def find_free_executor_pool_pane(
+    *,
+    tab_substr: str | None = None,
+    reserved_panes: set[str] | None = None,
+    timeout_sec: float = 1.5,
+    runner: Runner = subprocess.run,
+) -> tuple[dict[str, Any] | None, int]:
+    slots = inspect_executor_pool(
+        tab_substr=tab_substr,
+        reserved_panes=reserved_panes,
+        timeout_sec=timeout_sec,
+        runner=runner,
+    )
+    for slot in slots:
+        if slot.get("free") is True:
+            return slot, len(slots)
+    return None, len(slots)

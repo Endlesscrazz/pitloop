@@ -1,0 +1,982 @@
+"""Shared dataclasses, SQLite DDL, and state.json v1 contract for OCX."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+import os
+
+TaskState = Literal["needs_you", "ready_to_merge", "running", "failed"]
+LifecycleState = Literal[
+    "queued",
+    "running",
+    "verifying",
+    "reviewing",
+    "ready_to_merge",
+    "held",
+    "needs_you",
+    "failed",
+    "archived",
+]
+ExecutorKind = str
+
+STATE_VERSION = 1
+
+LIFECYCLE_TO_UI_STATE: dict[str, TaskState | None] = {
+    "queued": "running",
+    "running": "running",
+    "verifying": "running",
+    "reviewing": "running",
+    "needs_you": "needs_you",
+    "ready_to_merge": "ready_to_merge",
+    "held": "running",
+    "failed": "failed",
+    "archived": None,
+}
+
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"running", "held", "needs_you", "failed", "archived"}),
+    "running": frozenset({"verifying", "reviewing", "ready_to_merge", "held", "needs_you", "failed", "archived"}),
+    "verifying": frozenset({"reviewing", "ready_to_merge", "held", "running", "needs_you", "failed", "archived"}),
+    "reviewing": frozenset({"ready_to_merge", "held", "running", "needs_you", "failed", "archived"}),
+    "needs_you": frozenset({"running", "verifying", "reviewing", "ready_to_merge", "held", "failed", "archived"}),
+    "failed": frozenset({"running", "held", "needs_you", "archived"}),
+    "ready_to_merge": frozenset({"running", "reviewing", "held", "needs_you", "archived"}),
+    "held": frozenset({"running", "verifying", "reviewing", "ready_to_merge", "needs_you", "failed", "archived"}),
+    "archived": frozenset(),
+}
+
+DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "ocx"
+DEFAULT_LOGS_DIR = Path.home() / ".claude" / "logs"
+
+
+def default_db_path() -> Path:
+    env_val = os.environ.get("OCX_DB_PATH")
+    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "ocx.db"
+
+
+def default_state_path() -> Path:
+    env_val = os.environ.get("OCX_STATE_PATH")
+    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "state.json"
+
+
+def default_logs_dir() -> Path:
+    env_val = os.environ.get("OCX_LOGS_DIR")
+    return Path(env_val).expanduser() if env_val else DEFAULT_LOGS_DIR
+
+
+@dataclass(frozen=True)
+class LaunchEvent:
+    line_hash: str
+    ts: str
+    project: str
+    task_id: str
+    executor: str
+    model: str
+    base_main: str | None = None
+    runtime: str | None = None
+    dryrun: bool = False
+
+
+@dataclass(frozen=True)
+class DispatchEvent:
+    line_hash: str
+    ts: str
+    event: Literal["start", "exit"]
+    run_id: str
+    role: str | None = None
+    project: str | None = None
+    task_id: str | None = None
+    lane: str | None = None
+    worktree: str | None = None
+    tier: int | None = None
+    risk: str | None = None
+    exit_code: int | None = None
+    epoch_sec: float | None = None
+
+
+@dataclass(frozen=True)
+class ReviewEvent:
+    line_hash: str
+    ts: str
+    event: Literal["launch", "attest", "override"]
+    project: str
+    task_id: str
+    reviewer: str | None = None
+    account: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    base_sha: str | None = None
+    candidate_sha: str | None = None
+    worktree: str | None = None
+    exit_code: int | None = None
+    served_run: str | None = None
+    approval: str | None = None
+    round_num: int | None = None
+
+
+@dataclass(frozen=True)
+class CutEvent:
+    line_hash: str
+    ts: str
+    project: str
+    task_id: str
+    run_id: str
+    repo_root: str | None = None
+    worktree: str | None = None
+    ref: str | None = None
+    base_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class HerdrAgent:
+    pane_id: str
+    agent: str
+    agent_status: str
+    cwd: str
+    workspace_id: str = ""
+    tab_id: str = ""
+    focused: bool = False
+    title: str = ""
+
+
+@dataclass(frozen=True)
+class TaskContract:
+    task_id: str
+    project: str
+    repo_root: str
+    goal: str
+    base_ref: str = "main"
+    base_sha: str | None = None
+    branch: str | None = None
+    worktree: str | None = None
+    acceptance_cmd: str | None = None
+    allowed_paths: tuple[str, ...] = ()
+    tier: int = 2
+    executor: ExecutorKind = "claude"
+    model: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["allowed_paths"] = list(self.allowed_paths)
+        return payload
+
+
+@dataclass(frozen=True)
+class ManagedTask:
+    project: str
+    task_id: str
+    repo_root: str
+    branch: str
+    base_ref: str
+    base_sha: str | None
+    worktree: str | None
+    goal: str
+    acceptance_cmd: str | None
+    allowed_paths: tuple[str, ...]
+    tier: int
+    executor: str
+    model: str
+    state: LifecycleState
+    herdr_pane_id: str | None
+    herdr_agent: str | None
+    herdr_state: str | None
+    backend: str | None
+    review_rounds: int
+    last_review_lane: str | None
+    reason: str | None
+    created_at: str
+    updated_at: str
+    started_at: str | None
+    completed_at: str | None
+    domain: str | None = None
+    complexity_score: int | None = None
+    profile: str | None = None
+    effort: str | None = None
+    routing_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["allowed_paths"] = list(self.allowed_paths)
+        return payload
+
+
+@dataclass(frozen=True)
+class TaskEventRecord:
+    event_id: int
+    project: str
+    task_id: str
+    from_state: str | None
+    to_state: str
+    source: str
+    reason: str | None
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    executor: ExecutorKind
+    model: str
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    cwd: str
+    prompt_path: str | None = None
+    herdr_kind: str = "claude"
+    herdr_args: tuple[str, ...] = ()
+    prompt_text: str | None = None
+    herdr_prompt_slot: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class BackendHandle:
+    backend: str
+    pane_id: str | None = None
+    pid: int | None = None
+    container_id: str | None = None
+    exit_code: int | None = None
+    message: str = ""
+
+
+
+@dataclass(frozen=True)
+class SecretFinding:
+    path: str
+    line_number: int
+    rule: str
+    redacted_snippet: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str
+    passed: bool
+    command: str | None
+    exit_code: int
+    duration_sec: float
+    summary: str
+    output_excerpt: str = ""
+    log_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        if payload.get("log_path") is None:
+            payload.pop("log_path", None)
+        return payload
+
+
+@dataclass(frozen=True)
+class VerificationReport:
+    project: str
+    task_id: str
+    base_sha: str
+    head_sha: str
+    passed: bool
+    checks: tuple[CheckResult, ...]
+    secret_findings: tuple[SecretFinding, ...]
+    scope_violations: tuple[str, ...]
+    changed_files: tuple[str, ...]
+    duration_sec: float
+    created_at: str
+    patch_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "project": self.project,
+            "task_id": self.task_id,
+            "base_sha": self.base_sha,
+            "head_sha": self.head_sha,
+            "passed": self.passed,
+            "checks": [item.to_dict() for item in self.checks],
+            "secret_findings": [item.to_dict() for item in self.secret_findings],
+            "scope_violations": list(self.scope_violations),
+            "changed_files": list(self.changed_files),
+            "duration_sec": self.duration_sec,
+            "created_at": self.created_at,
+        }
+        if self.patch_id is not None:
+            payload["patch_id"] = self.patch_id
+        return payload
+
+
+@dataclass(frozen=True)
+class CriticFinding:
+    severity: Literal["blocker", "note"]
+    category: str
+    file_path: str | None
+    line_number: int | None
+    title: str
+    detail: str
+    suggested_fix: str | None = None
+    action: Literal["fix", "ask", "no_action"] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        if payload.get("action") is None:
+            payload.pop("action", None)
+        return payload
+
+
+@dataclass(frozen=True)
+class CriticReport:
+    project: str
+    task_id: str
+    round_num: int
+    reviewer: ExecutorKind
+    model: str
+    base_sha: str
+    head_sha: str
+    verdict: Literal["approve", "changes_requested", "error"]
+    blockers: tuple[CriticFinding, ...]
+    notes: tuple[CriticFinding, ...]
+    summary: str
+    duration_sec: float
+    created_at: str
+    override_reason: str | None = None
+    reviewed_files: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "project": self.project,
+            "task_id": self.task_id,
+            "round_num": self.round_num,
+            "reviewer": self.reviewer,
+            "model": self.model,
+            "base_sha": self.base_sha,
+            "head_sha": self.head_sha,
+            "verdict": self.verdict,
+            "blockers": [item.to_dict() for item in self.blockers],
+            "notes": [item.to_dict() for item in self.notes],
+            "summary": self.summary,
+            "duration_sec": self.duration_sec,
+            "created_at": self.created_at,
+            "override_reason": self.override_reason,
+        }
+        if self.reviewed_files:
+            payload["reviewed_files"] = list(self.reviewed_files)
+        return payload
+
+
+@dataclass(frozen=True)
+class TaskSnapshot:
+    task_id: str
+    project: str
+    state: TaskState
+    executor: str
+    model: str
+    worktree: str | None
+    herdr_pane_id: str | None
+    herdr_agent: str | None
+    herdr_state: str | None
+    review_rounds: int
+    last_review_lane: str | None
+    last_event_at: str
+    elapsed_sec: int | None
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+
+@dataclass(frozen=True)
+class TokenSummary:
+    today_total_tokens: int = 0
+    today_input_tokens: int = 0
+    today_cache_read_tokens: int = 0
+    today_output_tokens: int = 0
+    cache_hit_ratio: float = 0.0
+    shunt_tokens_saved: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ShuntDecision:
+    allowed: bool
+    action: Literal["pass", "block_redirect"]
+    tool_name: str
+    file_path: str | None
+    line_count: int
+    reason: str
+    redirect_command: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RouteRecommendation:
+    recommended: ExecutorKind
+    confidence: Literal["low", "medium", "high"]
+    reason: str
+    claude_score: float
+    codex_score: float
+    claude_runs: int
+    codex_runs: int
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recommended": self.recommended,
+            "confidence": self.confidence,
+            "reason": self.reason,
+            "claude_score": self.claude_score,
+            "codex_score": self.codex_score,
+            "claude_runs": self.claude_runs,
+            "codex_runs": self.codex_runs,
+            "metrics": dict(self.metrics),
+        }
+
+
+@dataclass(frozen=True)
+class RuleAuditItem:
+    rule_id: str
+    category: str
+    samples: int
+    hits: int
+    hit_rate: float
+    status: Literal["security_invariant", "keep", "tune", "prune_candidate"]
+    recommendation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ContainerSpec:
+    image: str = "python:3.12-slim"
+    memory: str = "2g"
+    cpus: str = "2"
+    pids_limit: int = 256
+    network: str = "none"
+    lease_seconds: int = 3600
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BudgetSpec:
+    enabled: bool = False
+    max_total_tokens: int = 5_000_000
+    max_cost_usd: float = 10.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BudgetStatus:
+    project: str
+    task_id: str
+    enabled: bool
+    within_budget: bool
+    total_tokens: int
+    max_total_tokens: int
+    estimated_cost_usd: float
+    max_cost_usd: float
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class TraceSpan:
+    trace_id: str
+    span_id: str
+    parent_span_id: str | None
+    name: str
+    kind: str
+    start_time_unix_nano: int
+    end_time_unix_nano: int
+    status_code: Literal["OK", "ERROR", "UNSET"]
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id,
+            "name": self.name,
+            "kind": self.kind,
+            "start_time_unix_nano": self.start_time_unix_nano,
+            "end_time_unix_nano": self.end_time_unix_nano,
+            "status_code": self.status_code,
+            "attributes": dict(self.attributes),
+        }
+
+
+@dataclass(frozen=True)
+class OcxConfig:
+    master_always_on: bool = True
+    fresh_hours: int = 24
+    ready_window_hours: int = 6
+    max_card_rows: int = 5
+    shunt_enabled: bool = True
+    shunt_min_lines: int = 400
+    shunt_worker_model: str = "claude-haiku-4-5"
+    shunt_worker_harness: str = "claude"
+    shunt_max_inline_prompt_bytes: int = 4096
+    default_executor: ExecutorKind = "claude"
+    default_tier: int = 2
+    projects: dict[str, dict[str, Any]] = field(default_factory=dict)
+    container: ContainerSpec = field(default_factory=ContainerSpec)
+    budgets: BudgetSpec = field(default_factory=BudgetSpec)
+    harnesses: dict[str, dict[str, Any]] = field(default_factory=dict)
+    allowed_subagent_families: tuple[str, ...] = ()
+    routing_escalate_below: float = 0.60
+    routing_min_bucket_samples: int = 5
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ui": {
+                "master_always_on": self.master_always_on,
+                "fresh_hours": self.fresh_hours,
+                "ready_window_hours": self.ready_window_hours,
+                "max_card_rows": self.max_card_rows,
+            },
+            "shunt": {
+                "enabled": self.shunt_enabled,
+                "min_lines": self.shunt_min_lines,
+                "worker_model": self.shunt_worker_model,
+                "worker_harness": self.shunt_worker_harness,
+                "max_inline_prompt_bytes": self.shunt_max_inline_prompt_bytes,
+            },
+            "defaults": {
+                "executor": self.default_executor,
+                "tier": self.default_tier,
+            },
+            "container": self.container.to_dict(),
+            "budgets": self.budgets.to_dict(),
+            "projects": dict(self.projects),
+        }
+        if self.harnesses:
+            payload["harnesses"] = dict(self.harnesses)
+        if (
+            self.allowed_subagent_families
+            or self.routing_escalate_below != 0.60
+            or self.routing_min_bucket_samples != 5
+        ):
+            payload["routing"] = {
+                "allowed_subagent_families": list(self.allowed_subagent_families),
+                "escalate_below_pass_rate": self.routing_escalate_below,
+                "min_bucket_samples": self.routing_min_bucket_samples,
+            }
+        return payload
+
+
+@dataclass(frozen=True)
+class GoalSummary:
+    goal_id: str
+    title: str
+    project: str | None = None
+    wave_branch: str | None = None
+    planned: int = 0
+    running: int = 0
+    ready: int = 0
+    merged: int = 0
+    needs_you: int = 0
+    failed: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class StateSnapshot:
+    version: int
+    updated_at: str
+    counts: dict[str, int]
+    tasks: list[TaskSnapshot] = field(default_factory=list)
+    telemetry: TokenSummary | None = None
+    goals: list[GoalSummary] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "updated_at": self.updated_at,
+            "counts": dict(self.counts),
+            "tasks": [task.to_dict() for task in self.tasks],
+        }
+        if self.telemetry is not None:
+            payload["telemetry"] = self.telemetry.to_dict()
+        if self.goals:
+            payload["goals"] = [goal.to_dict() for goal in self.goals]
+        return payload
+
+
+SQLITE_DDL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS watermarks (
+    log_name TEXT PRIMARY KEY,
+    inode INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    parse_errors INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS launches (
+    line_hash TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    model TEXT NOT NULL,
+    base_main TEXT,
+    runtime TEXT,
+    dryrun INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_launches_proj_task ON launches(project, task_id, ts);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+    line_hash TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    event TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    role TEXT,
+    project TEXT,
+    task_id TEXT,
+    lane TEXT,
+    worktree TEXT,
+    tier INTEGER,
+    risk TEXT,
+    exit_code INTEGER,
+    epoch_sec REAL
+);
+CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id, event);
+CREATE INDEX IF NOT EXISTS idx_dispatches_proj_task ON dispatches(project, task_id, ts);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    line_hash TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    event TEXT NOT NULL,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    reviewer TEXT,
+    account TEXT,
+    model TEXT,
+    effort TEXT,
+    base_sha TEXT,
+    candidate_sha TEXT,
+    worktree TEXT,
+    exit_code INTEGER,
+    served_run TEXT,
+    approval TEXT,
+    round_num INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_proj_task ON reviews(project, task_id, ts);
+
+CREATE TABLE IF NOT EXISTS cuts (
+    line_hash TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    repo_root TEXT,
+    worktree TEXT,
+    ref TEXT,
+    base_sha TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cuts_proj_task ON cuts(project, task_id, ts);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base_sha TEXT,
+    worktree TEXT,
+    goal TEXT NOT NULL,
+    acceptance_cmd TEXT,
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+    tier INTEGER NOT NULL DEFAULT 2,
+    executor TEXT NOT NULL DEFAULT 'claude',
+    model TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'queued',
+    herdr_pane_id TEXT,
+    herdr_agent TEXT,
+    herdr_state TEXT,
+    backend TEXT,
+    review_rounds INTEGER NOT NULL DEFAULT 0,
+    last_review_lane TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    PRIMARY KEY (project, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
+
+CREATE TABLE IF NOT EXISTS task_routing (
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    domain TEXT,
+    complexity_score INTEGER,
+    profile TEXT,
+    effort TEXT,
+    routing_reason TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(project, task_id, event_id);
+
+CREATE TABLE IF NOT EXISTS verifications (
+    verification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    checks_json TEXT NOT NULL,
+    secret_count INTEGER NOT NULL DEFAULT 0,
+    scope_violation_count INTEGER NOT NULL DEFAULT 0,
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verifications_task ON verifications(project, task_id, verification_id);
+
+CREATE TABLE IF NOT EXISTS critic_reviews (
+    review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    reviewer TEXT NOT NULL,
+    model TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    blocker_count INTEGER NOT NULL DEFAULT 0,
+    note_count INTEGER NOT NULL DEFAULT 0,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    override_reason TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_critic_reviews_task ON critic_reviews(project, task_id, review_id);
+
+CREATE TABLE IF NOT EXISTS token_watermarks (
+    file_path TEXT PRIMARY KEY,
+    inode INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS token_turns (
+    turn_key TEXT PRIMARY KEY,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    harness TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    cwd TEXT,
+    project TEXT,
+    task_id TEXT,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_token_turns_ts ON token_turns(ts);
+CREATE INDEX IF NOT EXISTS idx_token_turns_proj_task ON token_turns(project, task_id);
+
+CREATE TABLE IF NOT EXISTS shunt_events (
+    shunt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    action TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    file_path TEXT,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    worker_model TEXT,
+    raw_est_tokens INTEGER NOT NULL DEFAULT 0,
+    summary_tokens INTEGER NOT NULL DEFAULT 0,
+    tokens_saved INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    project TEXT,
+    task_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shunt_events_ts ON shunt_events(ts);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    category TEXT NOT NULL,
+    project TEXT,
+    task_id TEXT,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    undo_cmd TEXT,
+    option_a TEXT,
+    option_b TEXT,
+    recommended TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    resolution TEXT,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_status_ts ON decisions(status, ts);
+
+CREATE TABLE IF NOT EXISTS delegation_events (
+    delegation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    project TEXT,
+    parent_harness TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    worker_harness TEXT NOT NULL,
+    worker_model TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    raw_est_tokens INTEGER NOT NULL DEFAULT 0,
+    summary_tokens INTEGER NOT NULL DEFAULT 0,
+    override_reason TEXT,
+    outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_events_ts ON delegation_events(ts);
+
+CREATE TABLE IF NOT EXISTS goals (
+    goal_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    project TEXT,
+    wave_branch TEXT,
+    planned_sessions INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_goals (
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    merged_at TEXT,
+    PRIMARY KEY (project, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_goals_goal ON task_goals(goal_id);
+
+CREATE TABLE IF NOT EXISTS loop_runs (
+    run_id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    spend_cap_usd REAL NOT NULL,
+    wall_clock_sec REAL NOT NULL,
+    max_fix_rounds INTEGER NOT NULL DEFAULT 2,
+    max_consecutive_failures INTEGER NOT NULL DEFAULT 3,
+    hook_set_hash TEXT NOT NULL,
+    envelope_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    elapsed_active_sec REAL NOT NULL DEFAULT 0.0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS loop_breakers (
+    run_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    breaker_kind TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    last_signature TEXT,
+    tripped INTEGER NOT NULL DEFAULT 0,
+    tripped_reason TEXT,
+    cooldown_until TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, scope_key, breaker_kind)
+);
+
+CREATE TABLE IF NOT EXISTS lessons (
+    lesson_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT,
+    domain TEXT,
+    path_glob TEXT,
+    category TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'code_invariant',
+    summary TEXT NOT NULL,
+    evidence_count INTEGER NOT NULL DEFAULT 2,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    tier TEXT NOT NULL DEFAULT 'aging',
+    catch_count INTEGER NOT NULL DEFAULT 0,
+    review_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status, repo, domain);
+"""
+
+
+def default_diagnostics_path() -> Path:
+    env_val = os.environ.get("OCX_DIAGNOSTICS_PATH")
+    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "diagnostics.jsonl"
+
+
+def record_diagnostic(
+    kind: str,
+    detail: str,
+    *,
+    command: str | None = None,
+    project: str | None = None,
+    task_id: str | None = None,
+    extra: dict[str, Any] | None = None,
+    diagnostics_path: Path | None = None,
+) -> None:
+    """Append a structured non-blocking diagnostic row for pilot debugging and workflow tuning."""
+    from datetime import datetime, timezone
+    import json
+
+    import sys
+    if diagnostics_path is None and not os.environ.get("OCX_DIAGNOSTICS_PATH") and "unittest" in sys.modules:
+        return
+    target = diagnostics_path if diagnostics_path is not None else default_diagnostics_path()
+    row: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "kind": kind,
+        "command": command,
+        "project": project,
+        "task_id": task_id,
+        "detail": detail,
+    }
+    if extra:
+        row["extra"] = extra
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass

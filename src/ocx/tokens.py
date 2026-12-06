@@ -1,0 +1,1597 @@
+"""Incremental token accounting for native Claude Code and Codex JSONL logs."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import zlib
+from typing import Any
+from urllib.parse import quote, unquote, urlparse
+
+from ocx.herdr import extract_worktree_identity
+from ocx.schema import TokenSummary
+
+_TOKEN_COLUMNS = (
+    "input_tokens", "cache_create_tokens", "cache_read_tokens",
+    "output_tokens", "reasoning_tokens", "total_tokens",
+)
+_INSERT = """
+INSERT INTO token_turns (
+    turn_key, harness, session_id, ts, cwd, project, task_id, role, model,
+    input_tokens, cache_create_tokens, cache_read_tokens, output_tokens,
+    reasoning_tokens, total_tokens
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+_CLAUDE_UPSERT = _INSERT + """
+ON CONFLICT(turn_key) DO UPDATE SET
+    output_tokens = MAX(token_turns.output_tokens, excluded.output_tokens),
+    input_tokens = MAX(token_turns.input_tokens, excluded.input_tokens),
+    cache_create_tokens = MAX(token_turns.cache_create_tokens, excluded.cache_create_tokens),
+    cache_read_tokens = MAX(token_turns.cache_read_tokens, excluded.cache_read_tokens),
+    reasoning_tokens = MAX(token_turns.reasoning_tokens, excluded.reasoning_tokens),
+    total_tokens = MAX(token_turns.input_tokens, excluded.input_tokens)
+        + MAX(token_turns.cache_create_tokens, excluded.cache_create_tokens)
+        + MAX(token_turns.cache_read_tokens, excluded.cache_read_tokens)
+        + MAX(token_turns.output_tokens, excluded.output_tokens),
+    ts = excluded.ts
+"""
+_AGY_UPSERT = _INSERT + """
+ON CONFLICT(turn_key) DO UPDATE SET
+    cwd = CASE WHEN excluded.cwd IS NOT NULL AND excluded.cwd != '' THEN excluded.cwd ELSE token_turns.cwd END,
+    project = COALESCE(excluded.project, token_turns.project),
+    task_id = COALESCE(excluded.task_id, token_turns.task_id),
+    role = CASE
+        WHEN excluded.task_id IS NOT NULL THEN excluded.role
+        WHEN token_turns.task_id IS NOT NULL THEN token_turns.role
+        WHEN excluded.cwd IS NOT NULL AND excluded.cwd != '' THEN excluded.role
+        ELSE token_turns.role
+    END,
+    model = CASE
+        WHEN excluded.model IS NOT NULL AND excluded.model != '' AND excluded.model NOT IN ('gemini-unknown', 'unknown')
+             AND (token_turns.model IN ('gemini-unknown', 'gemini-4-hydrogen', 'unknown', '') OR excluded.model != 'gemini-4-hydrogen')
+        THEN excluded.model
+        ELSE token_turns.model
+    END,
+    input_tokens = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN excluded.input_tokens ELSE token_turns.input_tokens END,
+    cache_create_tokens = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN excluded.cache_create_tokens ELSE token_turns.cache_create_tokens END,
+    cache_read_tokens = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN excluded.cache_read_tokens ELSE token_turns.cache_read_tokens END,
+    output_tokens = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN excluded.output_tokens ELSE token_turns.output_tokens END,
+    reasoning_tokens = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN excluded.reasoning_tokens ELSE token_turns.reasoning_tokens END,
+    total_tokens = MAX(token_turns.total_tokens, excluded.total_tokens),
+    ts = CASE WHEN excluded.total_tokens >= token_turns.total_tokens THEN MAX(token_turns.ts, excluded.ts) ELSE token_turns.ts END
+"""
+def _ensure_agy_stream_totals(connection: sqlite3.Connection) -> None:
+    _ensure_session_totals(connection, "agy_stream_totals")
+
+
+def _ensure_codex_session_totals(connection: sqlite3.Connection) -> None:
+    _ensure_session_totals(connection, "codex_session_totals")
+
+
+def _ensure_session_totals(connection: sqlite3.Connection, table: str) -> None:
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {table} ("
+        "turn_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts TEXT NOT NULL, "
+        "cwd TEXT, model TEXT NOT NULL, "
+        + ", ".join(f"{column} INTEGER NOT NULL" for column in _TOKEN_COLUMNS) + ")"
+    )
+    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    for column in _TOKEN_COLUMNS:
+        if f"sup_{column}" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
+            )
+
+
+def _seed_codex_session_totals(
+    connection: sqlite3.Connection, session_id: str, *, key_prefix: str = "",
+) -> None:
+    """Upgrade a legacy ledger before accepting a newer cumulative snapshot."""
+    from .evals import _parse_iso_ts
+
+    _ensure_codex_session_totals(connection)
+    key = f"{key_prefix}codex:{session_id}"
+    if connection.execute("SELECT 1 FROM codex_session_totals WHERE turn_key = ?", (key,)).fetchone():
+        return
+    rows = connection.execute(
+        "SELECT turn_key, ts, cwd, model, " + ", ".join(_TOKEN_COLUMNS)
+        + " FROM token_turns WHERE turn_key IN (?, ?)", (key, key + "#sup"),
+    ).fetchall()
+    if not rows:
+        return
+    latest = max(rows, key=lambda row: _parse_iso_ts(row[1]))
+    counts = tuple(sum(row[4 + i] for row in rows) for i in range(6))
+    # The active row may itself be newly superseded; reconciliation latches it.
+    ceiling = next((tuple(row[4:]) for row in rows if row[0] == key + "#sup"), (0,) * 6)
+    connection.execute(
+        "INSERT INTO codex_session_totals (turn_key, session_id, ts, cwd, model, "
+        + ", ".join(_TOKEN_COLUMNS) + ", " + ", ".join(f"sup_{col}" for col in _TOKEN_COLUMNS)
+        + ") VALUES (" + ", ".join("?" for _ in range(17)) + ")",
+        (key, key_prefix + session_id, *latest[1:4], *counts, *ceiling),
+    )
+
+
+def _upsert_codex_session_total(
+    connection: sqlite3.Connection, session_id: str, ts: str, cwd: str | None,
+    model: str, counts: Sequence[int], *, key_prefix: str = "",
+) -> None:
+    from .evals import _parse_iso_ts
+
+    _seed_codex_session_totals(connection, session_id, key_prefix=key_prefix)
+    key = f"{key_prefix}codex:{session_id}"
+    prior = connection.execute(
+        "SELECT ts, total_tokens FROM codex_session_totals WHERE turn_key = ?", (key,),
+    ).fetchone()
+    if prior and (counts[5] < prior[1] or (counts[5] == prior[1] and _parse_iso_ts(ts) <= _parse_iso_ts(prior[0]))):
+        ts = prior[0]
+    connection.execute(
+        "INSERT INTO codex_session_totals (turn_key, session_id, ts, cwd, model, "
+        + ", ".join(_TOKEN_COLUMNS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(turn_key) DO UPDATE SET ts = excluded.ts, "
+        "cwd = COALESCE(NULLIF(excluded.cwd, ''), codex_session_totals.cwd), "
+        "model = CASE WHEN excluded.model NOT IN ('unknown', '') THEN excluded.model "
+        "ELSE codex_session_totals.model END, "
+        + ", ".join(f"{col} = CASE WHEN excluded.total_tokens >= codex_session_totals.total_tokens "
+                    f"THEN excluded.{col} ELSE codex_session_totals.{col} END" for col in _TOKEN_COLUMNS),
+        (key, key_prefix + session_id, ts, cwd, model, *counts),
+    )
+
+
+def _reconcile_codex_session(
+    connection: sqlite3.Connection, session_id: str, *, key_prefix: str = "",
+    project_override: tuple[str, str, str, str] | None = None,
+) -> int:
+    """Split a cumulative Codex session into archived usage and post-cut usage."""
+    _seed_codex_session_totals(connection, session_id, key_prefix=key_prefix)
+    key = f"{key_prefix}codex:{session_id}"
+    raw = connection.execute(
+        "SELECT ts, cwd, model, " + ", ".join(_TOKEN_COLUMNS)
+        + ", " + ", ".join(f"sup_{col}" for col in _TOKEN_COLUMNS)
+        + " FROM codex_session_totals WHERE turn_key = ?", (key,),
+    ).fetchone()
+    if raw is None:
+        return 0
+    scope = (key, key + "#sup")
+    previous = connection.execute(
+        "SELECT * FROM token_turns WHERE turn_key IN (?, ?) ORDER BY turn_key", scope,
+    ).fetchall()
+    has_superseded = "superseded" in {
+        row[1] for row in connection.execute("PRAGMA table_info(token_turns)")
+    }
+    prior = connection.execute(
+        "SELECT turn_key, ts, cwd, project, task_id, role, model, " + ", ".join(_TOKEN_COLUMNS)
+        + (", COALESCE(superseded, 0)" if has_superseded else ", 0")
+        + " FROM token_turns WHERE turn_key IN (?, ?) ORDER BY turn_key", scope,
+    ).fetchall()
+    active = next((row for row in prior if row[0] == key), None)
+    historical = next((row for row in prior if row[0] == key + "#sup"), None)
+    cumulative, ceiling = tuple(raw[3:9]), tuple(raw[9:15])
+    if active is not None and active[-1]:
+        ceiling = tuple(min(total, old + cut) for total, old, cut in zip(cumulative, ceiling, active[7:13]))
+        connection.execute(
+            "UPDATE codex_session_totals SET " + ", ".join(f"sup_{col} = ?" for col in _TOKEN_COLUMNS)
+            + " WHERE turn_key = ?", (*ceiling, key),
+        )
+        historical = historical or active
+    model = raw[2]
+    remaining = _agy_stream_residuals({model: cumulative}, {model: ceiling})[model]
+    connection.execute("DELETE FROM token_turns WHERE turn_key = ?", (key,))
+    if ceiling[5] > 0:
+        counts = _normalize_agy_residual(ceiling)
+        if historical is not None and historical[0] == key + "#sup":
+            # Keep the original project, task, timestamp, and worktree attribution.
+            connection.execute(
+                "UPDATE token_turns SET " + ", ".join(f"{col} = ?" for col in _TOKEN_COLUMNS)
+                + " WHERE turn_key = ?", (*counts, key + "#sup"),
+            )
+        else:
+            values = _record_values("codex", session_id, key + "#sup", raw[0], raw[1], model, counts)
+            if historical is not None:
+                values = (*values[:3], historical[1], *historical[2:7], *counts)
+            elif project_override is not None:
+                project, task_id, role, host_cwd = project_override
+                values = (*values[:4], host_cwd, project, task_id, role, *values[8:])
+            connection.execute(_INSERT, values)
+        if has_superseded:
+            connection.execute("UPDATE token_turns SET superseded = 1 WHERE turn_key = ?", (key + "#sup",))
+    if remaining[5] > 0:
+        values = _record_values("codex", session_id, key, raw[0], raw[1], model, remaining)
+        if project_override is not None:
+            project, task_id, role, host_cwd = project_override
+            values = (*values[:4], host_cwd, project, task_id, role, *values[8:])
+        elif key_prefix and prior:
+            values = (*values[:5], *prior[0][3:6], *values[8:])
+        connection.execute(_INSERT, values)
+        if has_superseded:
+            connection.execute("UPDATE token_turns SET superseded = 0 WHERE turn_key = ?", (key,))
+    current = connection.execute(
+        "SELECT * FROM token_turns WHERE turn_key IN (?, ?) ORDER BY turn_key", scope,
+    ).fetchall()
+    return int(previous != current)
+
+
+def _agy_stream_by_model(rows: Sequence[Sequence[Any]], flat_key: str) -> dict[str, tuple[int, ...]]:
+    """Combine cumulative summaries without counting flat and per-model usage twice."""
+    flat_rows = [row for row in rows if row[0] == flat_key]
+    model_rows = [row for row in rows if row[0] != flat_key]
+    if model_rows and flat_rows:
+        flat = max(flat_rows, key=lambda row: int(row[9]))
+        total = int(flat[9]) - sum(int(row[9]) for row in model_rows)
+        rows = list(model_rows)
+        if total > 0:
+            counts = [max(0, int(flat[4 + i]) - sum(int(row[4 + i]) for row in model_rows))
+                      for i in range(6)]
+            counts[5] = total
+            rows.append((*flat[:4], *_normalize_agy_residual(counts)))
+    result: dict[str, tuple[int, ...]] = {}
+    for _, _, _, model, *counts in rows:
+        result[model] = tuple(a + b for a, b in zip(result.get(model, (0,) * 6), counts))
+    return result
+
+
+def _normalize_agy_residual(counts: Sequence[int]) -> tuple[int, ...]:
+    total = max(0, int(counts[5]))
+    out_tok = min(max(0, int(counts[3])), total)
+    prompt_budget = total - out_tok
+    in_tok, cc_tok, cr_tok = (max(0, int(value)) for value in counts[:3])
+    prompt_sum = in_tok + cc_tok + cr_tok
+    if prompt_sum > prompt_budget:
+        in_tok -= min(in_tok, prompt_sum - prompt_budget)
+        cached_sum = cc_tok + cr_tok
+        if cached_sum > prompt_budget:
+            cc_tok, cr_tok = (value * prompt_budget // cached_sum for value in (cc_tok, cr_tok))
+            cr_tok += prompt_budget - cc_tok - cr_tok
+    elif prompt_sum < prompt_budget:
+        out_tok += prompt_budget - prompt_sum
+    rsn_tok = min(max(0, int(counts[4])), out_tok)
+    return in_tok, cc_tok, cr_tok, out_tok, rsn_tok, total
+
+
+def _agy_stream_residuals(
+    stream_by_model: Mapping[str, Sequence[int]], transcript_by_model: Mapping[str, Sequence[int]],
+    *, normalize: bool = True,
+) -> dict[str, tuple[int, ...]]:
+    zero = (0,) * 6
+    unmatched = [sum(vals[i] for mod, vals in transcript_by_model.items() if mod not in stream_by_model)
+                 for i in range(6)]
+    remaining: dict[str, list[int]] = {}
+    for model, stream in stream_by_model.items():
+        transcript = transcript_by_model.get(model, zero)
+        rem = [max(0, s - t) for s, t in zip(stream, transcript)]
+        stream_unexplained = max(0, stream[5] - sum(stream[:4]))
+        # Cache metadata may reclassify prompt usage already counted as input.
+        for category, targets in ((1, (0, 2, 1)), (2, (0, 2, 1)), (0, (2, 1))):
+            overflow = max(0, transcript[category] - stream[category])
+            take = min(overflow, stream_unexplained)
+            stream_unexplained -= take
+            overflow -= take
+            for target in targets:
+                take = min(overflow, rem[target])
+                rem[target] -= take
+                overflow -= take
+            unmatched[category] += overflow
+        overflow_out = max(0, transcript[3] - stream[3])
+        take_out = min(overflow_out, stream_unexplained)
+        stream_unexplained -= take_out
+        unmatched[3] += overflow_out - take_out
+        unmatched[4] += max(0, transcript[4] - stream[4] - take_out)
+        unmatched[5] += max(0, transcript[5] - stream[5])
+        remaining[model] = rem
+    # Spend unmatched usage and exact-match overflow across every remaining stream.
+    for model in sorted(remaining, key=lambda m: m not in ("gemini-4-hydrogen", "gemini-unknown", "unknown", "")):
+        if unmatched[5] <= 0:
+            break
+        residual = remaining[model]
+        take_total = min(unmatched[5], residual[5])
+        if take_total <= 0:
+            continue
+        for i in (3, 4, 0, 1, 2):
+            take = min(unmatched[i], residual[i])
+            residual[i] -= take
+            unmatched[i] -= take
+        # Unmatched prompt categories share a pool, never the output budget.
+        for target in (0, 2, 1):
+            for category in (0, 1, 2):
+                take = min(unmatched[category], residual[target])
+                residual[target] -= take
+                unmatched[category] -= take
+        residual[5] -= take_total
+        unmatched[5] -= take_total
+    return {model: _normalize_agy_residual(counts) if normalize else tuple(counts)
+            for model, counts in remaining.items()}
+
+
+def _reconcile_agy_session(
+    connection: sqlite3.Connection, session_id: str, *, key_prefix: str = "",
+    project_override: tuple[str, str, str, str] | None = None,
+) -> int:
+    """Reconcile transcript coverage separately for superseded and active usage."""
+    from .evals import _parse_iso_ts
+
+    _ensure_agy_stream_totals(connection)
+    raw_rows = connection.execute(
+        "SELECT turn_key, ts, cwd, model, " + ", ".join(_TOKEN_COLUMNS)
+        + ", " + ", ".join(f"sup_{column}" for column in _TOKEN_COLUMNS)
+        + " FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key",
+        (key_prefix + session_id,),
+    ).fetchall()
+    if not raw_rows:
+        return 0
+    has_superseded = "superseded" in {
+        row[1] for row in connection.execute("PRAGMA table_info(token_turns)")
+    }
+    stream_scope = (session_id, len(key_prefix + "agy-stream:"), key_prefix + "agy-stream:")
+    previous = connection.execute(
+        "SELECT * FROM token_turns WHERE harness = 'agy' AND session_id = ? "
+        "AND substr(turn_key, 1, ?) = ? ORDER BY turn_key", stream_scope,
+    ).fetchall()
+    # Use explicit columns so reconciliation also works with plain sqlite connections.
+    prior_rows = connection.execute(
+        "SELECT turn_key, ts, cwd, model, " + ", ".join(_TOKEN_COLUMNS)
+        + (", COALESCE(superseded, 0)" if has_superseded else ", 0")
+        + " FROM token_turns WHERE harness = 'agy' AND session_id = ? "
+        "AND substr(turn_key, 1, ?) = ?", stream_scope,
+    ).fetchall()
+    # A cumulative summary can later resolve an unknown model on the same key.
+    raw_models = {row[0]: row[3] for row in raw_rows}
+    prior_rows = [(*row[:3], raw_models.get(row[0].removesuffix("#sup"), row[3]), *row[4:])
+                  for row in prior_rows]
+    flat_key = f"{key_prefix}agy-stream:{session_id}"
+    stream_by_model = _agy_stream_by_model([row[:10] for row in raw_rows], flat_key)
+    zero = (0,) * 6
+    sup_ceiling: dict[str, tuple[int, ...]] = {}
+    for row in raw_rows:
+        # Ceilings are stored once per model; flat summaries do not overlap them.
+        model = row[3]
+        sup_ceiling[model] = tuple(a + b for a, b in zip(sup_ceiling.get(model, zero), row[10:]))
+    latest: dict[str, tuple[str, str | None]] = {}
+    historical: dict[str, tuple[str, str | None]] = {}
+    for _, ts, cwd, model, *_ in raw_rows:
+        if model not in latest or _parse_iso_ts(ts) > _parse_iso_ts(latest[model][0]):
+            latest[model] = (ts, cwd)
+    for key, ts, cwd, model, *counts in prior_rows:
+        if counts[-1] and (model not in historical or "#sup" in key):
+            historical[model] = (ts, cwd)
+    transcript_rows = connection.execute(
+        "SELECT model, MAX(NULLIF(cwd, '')), "
+        + ("COALESCE(superseded, 0)" if has_superseded else "0") + ", "
+        + ", ".join(f"COALESCE(SUM({column}), 0)" for column in _TOKEN_COLUMNS)
+        + " FROM token_turns WHERE harness = 'agy' AND session_id = ? "
+        "AND substr(turn_key, 1, ?) = ? GROUP BY model, 3",
+        (session_id, len(key_prefix + "agy:"), key_prefix + "agy:"),
+    ).fetchall()
+    sup_transcript = {model: tuple(counts) for model, _, sup, *counts in transcript_rows if sup}
+    active_transcript = {model: tuple(counts) for model, _, sup, *counts in transcript_rows if not sup}
+    sup_budget = {model: tuple(max(a, b) for a, b in zip(sup_ceiling.get(model, zero),
+                                                         sup_transcript.get(model, zero)))
+                  for model in sup_ceiling.keys() | sup_transcript.keys()}
+    newly_superseded: dict[str, tuple[int, ...]] = {}
+    historical_residual: dict[str, tuple[int, ...]] = {}
+    for key, _, _, model, *counts in prior_rows:
+        if counts[-1]:
+            bucket = historical_residual if "#sup" in key else newly_superseded
+            bucket[model] = tuple(a + b for a, b in zip(bucket.get(model, zero), counts[:6]))
+    if newly_superseded:
+        for model, counts in newly_superseded.items():
+            # Include transcript turns superseded by this cut as well as its residual.
+            # A late transcript can replace historical residual, so cap at observed usage.
+            ceiling = sup_ceiling.get(model, zero)
+            transcript = sup_transcript.get(model, zero)
+            prior_residual = historical_residual.get(model, zero)
+            stream = stream_by_model.get(model)
+            latched = tuple(max(ceiling[i] + counts[i], prior_residual[i] + transcript[i] + counts[i])
+                            for i in range(6))
+            if stream is not None:
+                latched = tuple(min(value, stream[i]) for i, value in enumerate(latched))
+            sup_budget[model] = tuple(max(a, b) for a, b in zip(latched, transcript))
+        # Store each model ceiling once, even when flat and per-model summaries overlap.
+        for row in raw_rows:
+            connection.execute(
+                "UPDATE agy_stream_totals SET " + ", ".join(f"sup_{col} = 0" for col in _TOKEN_COLUMNS)
+                + " WHERE turn_key = ?", (row[0],),
+            )
+        for model, counts in sup_budget.items():
+            candidates = [row for row in raw_rows if row[3] == model]
+            if candidates:
+                target = max(candidates, key=lambda row: row[0] != flat_key)
+                connection.execute(
+                    "UPDATE agy_stream_totals SET " + ", ".join(f"sup_{col} = ?" for col in _TOKEN_COLUMNS)
+                    + " WHERE turn_key = ?", (*counts, target[0]),
+                )
+    sup_remaining = _agy_stream_residuals(sup_budget, sup_transcript)
+    # Preserve unreported categories until the active transcript has reclassified them.
+    active_stream = _agy_stream_residuals(stream_by_model, sup_budget, normalize=False)
+    active_remaining = _agy_stream_residuals(active_stream, active_transcript)
+    fallback_cwd = next((row[2] for row in reversed(raw_rows) if row[2]), None) or next(
+        (row[1] for row in transcript_rows if row[1]), None,
+    )
+    connection.execute(
+        "DELETE FROM token_turns WHERE harness = 'agy' AND session_id = ? AND substr(turn_key, 1, ?) = ?",
+        stream_scope,
+    )
+    models = stream_by_model.keys() | {model for model, counts in sup_budget.items() if counts[5] > 0}
+    for superseded, remaining in ((1, sup_remaining), (0, active_remaining)):
+        for model, counts in remaining.items():
+            if counts[5] <= 0:
+                continue
+            ts, cwd = latest.get(model, (raw_rows[0][1], fallback_cwd))
+            if superseded:
+                ts, cwd = historical.get(model, (ts, cwd))
+            key = flat_key if len(models) == 1 else f"{flat_key}:{model}"
+            if superseded:
+                key += "#sup"
+            values = _record_values("agy", session_id, key, ts, cwd or fallback_cwd, model, counts)
+            if project_override is not None:
+                project, task_id, role, host_cwd = project_override
+                values = (*values[:4], host_cwd, project, task_id, role, *values[8:])
+            connection.execute(_INSERT, values)
+            if has_superseded:
+                connection.execute("UPDATE token_turns SET superseded = ? WHERE turn_key = ?", (superseded, key))
+    current = connection.execute(
+        "SELECT * FROM token_turns WHERE harness = 'agy' AND session_id = ? "
+        "AND substr(turn_key, 1, ?) = ? ORDER BY turn_key", stream_scope,
+    ).fetchall()
+    return int(previous != current)
+
+
+def default_claude_projects_dir() -> Path:
+    """Return the configured Claude projects directory."""
+    configured = os.environ.get("OCX_CLAUDE_PROJECTS_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".claude" / "projects"
+
+
+def default_codex_sessions_dirs() -> list[Path]:
+    """Return configured session roots, or the existing standard roots."""
+    configured = os.environ.get("OCX_CODEX_SESSIONS_DIRS")
+    if configured is not None:
+        return [Path(part).expanduser() for part in configured.split(":") if part]
+    return [
+        candidate for candidate in (
+            Path.home() / ".codex" / "sessions",
+            Path.home() / ".codex-uni" / "sessions",
+        ) if candidate.is_dir()
+    ]
+
+
+def default_gemini_dirs() -> list[Path]:
+    """Return configured Antigravity / Gemini session directories."""
+    configured = os.environ.get("OCX_GEMINI_DIRS")
+    if configured is not None:
+        return [Path(part).expanduser() for part in configured.split(":") if part]
+    return [
+        candidate for candidate in (
+            Path.home() / ".gemini" / "antigravity-cli" / "conversations",
+            Path.home() / ".gemini" / "tmp",
+        ) if candidate.is_dir()
+    ]
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        byte = buf[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("Varint overflow")
+    raise ValueError("Truncated varint")
+
+
+def _iter_proto_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    fields: list[tuple[int, int, int | bytes]] = []
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum <= 0:
+            break
+        if wtype == 0:
+            val, pos = _read_varint(buf, pos)
+            fields.append((fnum, wtype, val))
+        elif wtype == 1:
+            if pos + 8 > n:
+                break
+            pos += 8
+        elif wtype == 2:
+            ln, pos = _read_varint(buf, pos)
+            if ln < 0 or pos + ln > n:
+                break
+            fields.append((fnum, wtype, buf[pos:pos + ln]))
+            pos += ln
+        elif wtype == 5:
+            if pos + 4 > n:
+                break
+            pos += 4
+        else:
+            break
+    return fields
+
+
+def _uri_to_cwd(raw_uri: str | None) -> str | None:
+    if not raw_uri:
+        return None
+    s = raw_uri.strip()
+    if s.startswith("file://"):
+        parsed = urlparse(s)
+        return unquote(parsed.path) or None
+    return s if s.startswith("/") else None
+
+
+def _extract_agy_cwd_and_session(conn: sqlite3.Connection, fallback_session_id: str) -> tuple[str, str | None]:
+    session_id = fallback_session_id
+    cwd: str | None = None
+    has_tmeta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'"
+    ).fetchone()
+    if has_tmeta is None:
+        return session_id, cwd
+    row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+    if not row or not isinstance(row[0], (bytes, memoryview)):
+        return session_id, cwd
+    blob = bytes(row[0])
+    try:
+        for fnum, wtype, val in _iter_proto_fields(blob):
+            if fnum == 6 and wtype == 2 and isinstance(val, bytes):
+                cand_sid = val.decode("utf-8", errors="ignore").strip()
+                if cand_sid:
+                    session_id = cand_sid
+            elif fnum == 7 and wtype == 2 and isinstance(val, bytes) and cwd is None:
+                cwd = _uri_to_cwd(val.decode("utf-8", errors="ignore"))
+            elif fnum == 1 and wtype == 2 and isinstance(val, bytes) and cwd is None:
+                for sub_f, sub_w, sub_v in _iter_proto_fields(val):
+                    if sub_f in (1, 2) and sub_w == 2 and isinstance(sub_v, bytes):
+                        cwd = _uri_to_cwd(sub_v.decode("utf-8", errors="ignore"))
+                        if cwd:
+                            break
+    except ValueError:
+        pass
+    return session_id, cwd
+
+
+def _extract_agy_model_map(conn: sqlite3.Connection) -> tuple[dict[str, str], str]:
+    models_by_group: dict[str, str] = {}
+    latest_model = "gemini-4-hydrogen"
+    has_gm = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gen_metadata'"
+    ).fetchone()
+    if has_gm is None:
+        return models_by_group, latest_model
+    for (raw_data,) in conn.execute("SELECT data FROM gen_metadata ORDER BY idx ASC"):
+        if not isinstance(raw_data, (bytes, memoryview)):
+            continue
+        group_id: str | None = None
+        model_name: str | None = None
+        try:
+            for fnum, wtype, val in _iter_proto_fields(bytes(raw_data)):
+                if fnum == 4 and wtype == 2 and isinstance(val, bytes):
+                    group_id = val.decode("utf-8", errors="ignore").strip() or None
+                elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
+                    for sf, sw, sv in _iter_proto_fields(val):
+                        if sf == 28 and sw == 2 and isinstance(sv, bytes):
+                            cand = sv.decode("utf-8", errors="ignore").strip()
+                            if cand:
+                                model_name = cand
+        except ValueError:
+            continue
+        if model_name:
+            latest_model = model_name
+            if group_id:
+                models_by_group[group_id] = model_name
+    return models_by_group, latest_model
+
+
+def _sqlite_db_change_signature(db_path: Path, db_stat: os.stat_result) -> tuple[int, int, float]:
+    """Return (real_inode, wal_aware_change_signature, effective_mtime) for a mutable SQLite DB."""
+    wal_path = Path(str(db_path) + "-wal")
+    wal_size = 0
+    wal_mtime_ns = 0
+    effective_mtime = db_stat.st_mtime
+    try:
+        wstat = wal_path.stat()
+        wal_size = wstat.st_size
+        wal_mtime_ns = wstat.st_mtime_ns
+        if wstat.st_mtime > effective_mtime:
+            effective_mtime = wstat.st_mtime
+    except OSError:
+        pass
+    # Combine sizes and nanosecond timestamps into a positive 62-bit integer signature.
+    raw_sig = hash((db_stat.st_size, db_stat.st_mtime_ns, wal_size, wal_mtime_ns)) & 0x3FFF_FFFF_FFFF_FFFF
+    return db_stat.st_ino, raw_sig, effective_mtime
+
+
+def _ingest_agy_sqlite_db(
+    connection: sqlite3.Connection,
+    db_path: Path,
+    observed_at: str,
+) -> tuple[int, int]:
+    """Read-only idempotent ingestion of all completed generation steps in an Antigravity .db file."""
+    accepted = 0
+    errors = 0
+    if db_path.is_symlink() or not db_path.is_file():
+        return 0, 0
+    resolved = db_path.resolve()
+    if not resolved.is_file():
+        return 0, 0
+    safe_uri = f"file:{quote(str(resolved), safe='/')}?mode=ro"
+    try:
+        ext_conn = sqlite3.connect(safe_uri, uri=True, timeout=2.0)
+    except sqlite3.Error:
+        try:
+            ext_conn = sqlite3.connect(safe_uri + "&immutable=1", uri=True, timeout=2.0)
+        except sqlite3.Error:
+            return 0, 1
+    try:
+        has_steps = ext_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'"
+        ).fetchone()
+        if has_steps is None:
+            return 0, 0
+        session_id, cwd = _extract_agy_cwd_and_session(ext_conn, db_path.stem)
+        models_by_group, fallback_model = _extract_agy_model_map(ext_conn)
+
+        rows = ext_conn.execute(
+            "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx ASC"
+        ).fetchall()
+
+        for step_idx, raw_meta in rows:
+            if not isinstance(raw_meta, (bytes, memoryview)):
+                continue
+            try:
+                ts_iso = observed_at
+                group_id: str | None = None
+                usage_vars: dict[int, int] = {}
+                for fnum, wtype, val in _iter_proto_fields(bytes(raw_meta)):
+                    if fnum == 1 and wtype == 2 and isinstance(val, bytes):
+                        sec = 0
+                        for tf, tw, tv in _iter_proto_fields(val):
+                            if tf == 1 and tw == 0 and isinstance(tv, int):
+                                sec = tv
+                        if sec > 0:
+                            ts_iso = datetime.fromtimestamp(sec, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                    elif fnum == 12 and wtype == 2 and isinstance(val, bytes):
+                        group_id = val.decode("utf-8", errors="ignore").strip() or None
+                    elif fnum == 9 and wtype == 2 and isinstance(val, bytes):
+                        for uf, uw, uv in _iter_proto_fields(val):
+                            if uw == 0 and isinstance(uv, int):
+                                usage_vars[uf] = uv
+                if not usage_vars:
+                    continue
+                in_tok = max(0, int(usage_vars.get(2, 0)))
+                out_tok = max(0, int(usage_vars.get(3, 0)))
+                cache_read = max(0, int(usage_vars.get(5, 0)))
+                reasoning = max(0, int(usage_vars.get(10, 0)))
+                total_tok = max(in_tok + cache_read + out_tok, int(usage_vars.get(1, 0)) if usage_vars.get(1, 0) > in_tok + cache_read + out_tok else 0)
+                if total_tok <= 0:
+                    continue
+                model_name = (models_by_group.get(group_id) if group_id else None) or fallback_model
+                cursor = connection.execute(
+                    _AGY_UPSERT,
+                    _record_values(
+                        "agy",
+                        session_id,
+                        f"agy:{session_id}:{step_idx}",
+                        ts_iso,
+                        cwd,
+                        model_name,
+                        (in_tok, 0, cache_read, out_tok, reasoning, total_tok),
+                    ),
+                )
+                accepted += cursor.rowcount
+            except (ValueError, TypeError, OverflowError):
+                errors += 1
+        _reconcile_agy_session(connection, session_id)
+    except sqlite3.Error:
+        errors += 1
+    finally:
+        ext_conn.close()
+    return accepted, errors
+
+
+def _build_gemini_project_hash_map(
+    connection: sqlite3.Connection, gemini_roots: Sequence[Path],
+) -> dict[str, str]:
+    """Match Gemini project hashes to known repository and worktree paths."""
+    candidates: dict[str, None] = {}
+    repo_roots: list[str] = []
+    project_hash_map: dict[str, str] = {}
+    for query in (
+        "SELECT repo_root, worktree FROM tasks",
+        "SELECT repo_root, worktree FROM cuts",
+        "SELECT worktree FROM dispatches",
+        "SELECT DISTINCT cwd FROM token_turns WHERE cwd IS NOT NULL AND cwd != ''",
+    ):
+        try:
+            for row in connection.execute(query):
+                for raw_p in row:
+                    if isinstance(raw_p, str) and raw_p:
+                        candidates.setdefault(raw_p, None)
+                if query.endswith("FROM tasks") and row[0]:
+                    repo_roots.append(row[0])
+        except sqlite3.OperationalError:
+            continue
+    for gem_root in gemini_roots:
+        for p_file in gem_root.rglob(".project_root"):
+            try:
+                raw_p = p_file.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                continue
+            if raw_p:
+                project_hash_map[p_file.parent.name] = raw_p
+                candidates.setdefault(raw_p, None)
+                repo_roots.append(raw_p)
+    for raw_p in repo_roots:
+        repo_root = Path(raw_p).expanduser()
+        if not repo_root.is_dir():
+            continue
+        for worktrees_root in (
+            repo_root / ".claude" / "worktrees",
+            repo_root.parent / f"{repo_root.name}-worktrees",
+        ):
+            for child in worktrees_root.glob("*"):
+                if child.is_dir():
+                    candidates.setdefault(str(child), None)
+    for raw_p in candidates:
+        variants = [raw_p, os.path.normpath(raw_p), str(Path(raw_p).expanduser())]
+        try:
+            variants.append(str(Path(raw_p).resolve()))
+        except OSError:
+            pass
+        for value in variants:
+            project_hash_map.setdefault(hashlib.sha256(value.encode("utf-8")).hexdigest(), raw_p)
+    return project_hash_map
+
+
+def _resolve_gemini_path_cwd(
+    file_obj: Path, project_hash_map: dict[str, str] | None,
+) -> str | None:
+    """Resolve a Gemini log's cwd from nearby markers or project hashes."""
+    parents = (file_obj.parent, file_obj.parent.parent)
+    for parent in parents:
+        p_file = parent / ".project_root"
+        try:
+            if p_file.is_file():
+                cwd = p_file.read_text(encoding="utf-8").strip()
+                if cwd:
+                    return cwd
+        except (OSError, UnicodeError):
+            continue
+    if project_hash_map:
+        for parent in parents:
+            if parent.name in project_hash_map:
+                return project_hash_map[parent.name]
+    return None
+
+
+def _split_gemini_prompt_and_cached(
+    tok: Mapping[str, Any], out_tok: int, thoughts: int, raw_total: int,
+) -> tuple[int, int]:
+    """Separate uncached input from cache reads across Gemini usage formats."""
+    cached = max(0, int(
+        tok.get("cached_tokens") or tok.get("cache_read_tokens")
+        or tok.get("cachedContentTokenCount") or tok.get("cached") or 0
+    ))
+    for key in ("promptTokenCount", "prompt_tokens", "prompt"):
+        if tok.get(key) is not None:
+            p_tot = max(0, int(tok.get(key) or 0))
+            if tok.get("input") is not None:
+                in_u = max(0, int(tok.get("input") or 0))
+                if in_u + cached == p_tot:
+                    return in_u, cached
+            return (max(0, p_tot - cached) if cached <= p_tot else p_tot), cached
+    if "input_tokens" in tok and "input" in tok:
+        in_tot = max(0, int(tok.get("input_tokens") or 0))
+        in_u = max(0, int(tok.get("input") or 0))
+        if in_u + cached == in_tot:
+            return in_u, cached
+        return (max(0, in_tot - cached) if cached <= in_tot else in_tot), cached
+    if "input" in tok:
+        val = max(0, int(tok.get("input") or 0))
+        if cached > 0 and raw_total > 0:
+            if val + cached + out_tok + thoughts == raw_total or val + cached + out_tok == raw_total:
+                return val, cached
+            if val >= cached and (val + out_tok + thoughts == raw_total or val + out_tok == raw_total):
+                return val - cached, cached
+        return (max(0, val - cached) if cached <= val else val), cached
+    if "input_tokens" in tok:
+        val = max(0, int(tok.get("input_tokens") or 0))
+        if cached > 0 and raw_total > 0 and val >= cached and (
+            val + out_tok + thoughts == raw_total or val + out_tok == raw_total
+        ):
+            return val - cached, cached
+        return val, cached
+    return 0, cached
+
+
+def _ingest_gemini_session_json(
+    connection: sqlite3.Connection,
+    json_path: Path,
+    observed_at: str,
+    project_hash_map: dict[str, str] | None = None,
+) -> tuple[int, int]:
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, 1
+    if not isinstance(payload, dict):
+        return 0, 1
+    session_id = str(payload.get("sessionId") or payload.get("conversationId") or json_path.stem)
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else None
+    if cwd is None and project_hash_map:
+        project_hash = payload.get("projectHash")
+        if isinstance(project_hash, str):
+            cwd = project_hash_map.get(project_hash)
+    if cwd is None:
+        cwd = _resolve_gemini_path_cwd(json_path, project_hash_map)
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return 0, 0
+    accepted = 0
+    errors = 0
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        tok = msg.get("tokens") or msg.get("usage")
+        if not isinstance(tok, dict):
+            continue
+        try:
+            out_tok = max(0, int(
+                tok.get("output") or tok.get("output_tokens") or tok.get("completion_tokens")
+                or tok.get("candidatesTokenCount") or tok.get("candidates") or 0
+            ))
+            thoughts = max(0, int(
+                tok.get("thoughts") or tok.get("thinking_tokens") or tok.get("reasoning_tokens")
+                or tok.get("thoughtsTokenCount") or 0
+            ))
+            raw_total = max(0, int(tok.get("total") or tok.get("total_tokens") or tok.get("totalTokenCount") or 0))
+            uncached, cached = _split_gemini_prompt_and_cached(tok, out_tok, thoughts, raw_total)
+            billed_out = out_tok
+            if thoughts > 0 and (raw_total == 0 or raw_total >= uncached + cached + out_tok + thoughts or out_tok < thoughts):
+                billed_out += thoughts
+            total = max(uncached + cached + billed_out, raw_total)
+            billed_out += max(0, total - (uncached + cached + billed_out))
+            if total <= 0:
+                continue
+            msg_id = str(msg.get("id") or idx)
+            model = str(msg.get("model") or payload.get("model") or "gemini-unknown")
+            ts = str(msg.get("timestamp") or payload.get("lastUpdated") or observed_at)
+            cursor = connection.execute(
+                _AGY_UPSERT,
+                _record_values(
+                    "agy", session_id, f"agy:{session_id}:{msg_id}",
+                    ts, cwd, model, (uncached, 0, cached, billed_out, thoughts, total),
+                ),
+            )
+            accepted += cursor.rowcount
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            errors += 1
+            continue
+    _reconcile_agy_session(connection, session_id)
+    return accepted, errors
+
+
+def attribute_cwd(
+    cwd: str | None, *, is_sidechain: bool = False,
+) -> tuple[str | None, str | None, str]:
+    """Attribute a working directory to a project, task, and agent role."""
+    identity = extract_worktree_identity(cwd or "")
+    if identity is not None:
+        project, task_id = identity
+        return project, task_id, "subagent" if is_sidechain else "executor"
+    project = None
+    if cwd:
+        parts = Path(os.path.normpath(cwd)).parts
+        for index, part in enumerate(parts):
+            if part == "projects" and index + 1 < len(parts):
+                project_index = index + 1
+                if parts[project_index] == "Clones":
+                    project_index += 1
+                if project_index < len(parts):
+                    project = parts[project_index]
+                break
+    return project, None, "subagent" if is_sidechain else "planner"
+
+
+def _record_values(
+    harness: str, session_id: str, turn_key: str, timestamp: str,
+    cwd: str | None, model: str, counts: tuple[int, ...], *,
+    is_sidechain: bool = False,
+) -> tuple[Any, ...]:
+    project, task_id, role = attribute_cwd(cwd, is_sidechain=is_sidechain)
+    return (
+        turn_key, harness, session_id, timestamp, cwd, project, task_id, role,
+        model, *counts,
+    )
+
+
+def _ingest_claude(
+    connection: sqlite3.Connection, row: dict[str, Any],
+    file_key: str, line_offset: int, observed_at: str,
+) -> int:
+    if row.get("type") != "assistant":
+        return 0
+    message = row.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+        return 0
+    usage = message["usage"]
+    session_id = str(row.get("sessionId") or row.get("session_id") or file_key)
+    message_id = str(
+        message.get("id") or row.get("requestId") or row.get("uuid") or line_offset
+    )
+    input_tokens = int(usage.get("input_tokens") or 0)
+    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
+    reasoning = int((usage.get("output_tokens_details") or {}).get("thinking_tokens") or 0)
+    counts = (
+        input_tokens, cache_create, cache_read, output_tokens, reasoning,
+        input_tokens + cache_create + cache_read + output_tokens,
+    )
+    cursor = connection.execute(_CLAUDE_UPSERT, _record_values(
+        "claude", session_id, f"claude:{session_id}:{message_id}",
+        str(row.get("timestamp") or observed_at), row.get("cwd"),
+        str(message.get("model") or "unknown"), counts,
+        is_sidechain=bool(row.get("isSidechain") or row.get("is_sidechain")),
+    ))
+    return cursor.rowcount
+
+
+def _stored_codex_context(
+    connection: sqlite3.Connection, file_key: str,
+) -> dict[str, Any] | None:
+    key = f"codex:{file_key}"
+    stored = None
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'codex_session_totals'"
+    ).fetchone():
+        stored = connection.execute(
+            "SELECT session_id, cwd, model FROM codex_session_totals WHERE turn_key = ?", (key,),
+        ).fetchone()
+    if stored is None:
+        stored = connection.execute(
+            "SELECT session_id, cwd, model FROM token_turns WHERE turn_key IN (?, ?) ORDER BY turn_key",
+            (key, key + "#sup"),
+        ).fetchone()
+    if stored is None:
+        return None
+    return dict(zip(("session_id", "cwd", "model"), stored))
+
+
+def _codex_context(
+    connection: sqlite3.Connection, file_path: str, file_key: str, offset: int,
+) -> dict[str, Any]:
+    context = {"session_id": file_key, "cwd": None, "model": "unknown"}
+    if not offset:
+        return context
+    stored = connection.execute(
+        "SELECT session_id, cwd, model FROM token_file_contexts WHERE file_path = ?",
+        (file_path,),
+    ).fetchone()
+    if stored is not None:
+        context.update(zip(("session_id", "cwd", "model"), stored))
+    # The public session row remains authoritative once usage exists.
+    return _stored_codex_context(connection, context["session_id"]) or context
+
+
+def _ingest_codex(
+    connection: sqlite3.Connection, row: dict[str, Any],
+    context: dict[str, Any], observed_at: str,
+) -> int:
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return 0
+    event_type = row.get("type")
+    if event_type in ("session_meta", "turn_context"):
+        if event_type == "session_meta":
+            context["session_id"] = str(
+                payload.get("id") or payload.get("session_id") or context["session_id"]
+            )
+        context["cwd"] = payload.get("cwd") or context["cwd"]
+        context["model"] = str(payload.get("model") or context["model"])
+        # Latch any cut before moving live metadata to a different worktree.
+        _reconcile_codex_session(connection, context["session_id"])
+        connection.execute(
+            "UPDATE codex_session_totals SET cwd = ?, model = ? WHERE turn_key = ?",
+            (context["cwd"], context["model"], f"codex:{context['session_id']}"),
+        )
+        # Preserve metadata changes even if no token snapshot follows this row.
+        project, task_id, role = attribute_cwd(context["cwd"])
+        connection.execute(
+            "UPDATE token_turns SET cwd = ?, project = ?, task_id = ?, role = ?, "
+            "model = ? WHERE turn_key = ?",
+            (
+                context["cwd"], project, task_id, role, context["model"],
+                f"codex:{context['session_id']}",
+            ),
+        )
+        return 0
+    if event_type != "event_msg" or payload.get("type") != "token_count":
+        return 0
+    info = payload.get("info")
+    if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
+        return 0
+    total = info["total_token_usage"]
+    raw_input = int(total.get("input_tokens") or 0)
+    cached_input = int(total.get("cached_input_tokens") or 0)
+    cache_write = int(total.get("cache_write_input_tokens") or 0)
+    uncached_input = max(0, raw_input - cached_input)
+    output_tokens = int(total.get("output_tokens") or 0)
+    reasoning = int(total.get("reasoning_output_tokens") or 0)
+    total_tokens = int(total.get("total_tokens") or (
+        uncached_input + cache_write + cached_input + output_tokens
+    ))
+    session_id = context["session_id"]
+    _upsert_codex_session_total(
+        connection, session_id,
+        str(row.get("timestamp") or observed_at), context["cwd"], context["model"],
+        (uncached_input, cache_write, cached_input, output_tokens, reasoning, total_tokens),
+    )
+    return _reconcile_codex_session(connection, session_id)
+
+
+
+
+def _ingest_agy_stream_jsonl(
+    connection: sqlite3.Connection,
+    row: dict[str, Any],
+    file_key: str,
+    line_offset: int,
+    observed_at: str,
+    *,
+    context: dict[str, Any] | None = None,
+    project_hash_map: dict[str, str] | None = None,
+) -> int:
+    """Ingest an Antigravity / Gemini CLI stream-json NDJSON usage event."""
+    explicit_msg_id = row.get("message_id") or row.get("id") or row.get("turn_id")
+    usage = (
+        row.get("usage")
+        or row.get("usageMetadata")
+        or row.get("stats")
+        or row.get("tokens")
+    )
+    if not isinstance(usage, dict) and isinstance(row.get("result"), dict):
+        res_obj = row["result"]
+        usage = res_obj.get("usage") or res_obj.get("usageMetadata") or res_obj.get("stats") or res_obj.get("tokens")
+    sid = row.get("conversation_id") or row.get("conversationId") or row.get("session_id") or row.get("sessionId")
+    mod = row.get("model") or (usage.get("model") if isinstance(usage, dict) else None)
+    row_cwd = row.get("cwd") if isinstance(row.get("cwd"), str) and row.get("cwd") else None
+    project_hash = row.get("projectHash")
+    if row_cwd is None and project_hash_map and isinstance(project_hash, str):
+        row_cwd = project_hash_map.get(project_hash)
+    context = {} if context is None else context
+    if isinstance(project_hash, str) and project_hash:
+        context["project_hash"] = project_hash
+    for key, value in (("session_id", sid), ("model", mod), ("cwd", row_cwd)):
+        if value:
+            context[key] = value
+    if not isinstance(usage, dict):
+        return 0
+    stats = row.get("stats")
+    if not isinstance(stats, dict) and isinstance(row.get("result"), dict):
+        stats = row["result"].get("stats")
+    models = stats.get("models") if isinstance(stats, dict) else None
+    token_fields = (
+        "input_tokens", "prompt_tokens", "promptTokenCount", "input", "prompt",
+        "cached_tokens", "cache_read_tokens", "cachedContentTokenCount", "cached",
+        "output_tokens", "completion_tokens", "candidatesTokenCount", "output", "candidates",
+        "thinking_tokens", "reasoning_tokens", "thoughtsTokenCount", "thoughts",
+        "total_tokens", "totalTokenCount", "total",
+    )
+    if not isinstance(models, dict) and not any(isinstance(usage.get(key), int) for key in token_fields):
+        models = usage.get("models")
+    if isinstance(models, dict) and models:
+        accepted = 0
+        for model_name, model_stats in models.items():
+            if not isinstance(model_stats, dict):
+                continue
+            model_usage = model_stats.get("tokens", model_stats)
+            if not isinstance(model_usage, dict):
+                continue
+            model_row = {key: value for key, value in row.items() if key not in ("stats", "result")}
+            model_row.update(usage=model_usage, model=model_name)
+            if row.get("_stream_summary_key") or explicit_msg_id is None:
+                model_row["_stream_summary_key"] = f"agy-stream:{sid or context.get('session_id') or file_key}:{model_name}"
+            else:
+                model_row["message_id"] = f"{explicit_msg_id}:{model_name}"
+            accepted += _ingest_agy_stream_jsonl(
+                connection, model_row, file_key, line_offset, observed_at,
+                context=context, project_hash_map=project_hash_map,
+            )
+        return accepted
+    out_tok = max(0, int(
+        usage.get("output_tokens")
+        or usage.get("completion_tokens")
+        or usage.get("candidatesTokenCount")
+        or usage.get("output")
+        or usage.get("candidates")
+        or 0
+    ))
+    thoughts = max(0, int(
+        usage.get("thinking_tokens")
+        or usage.get("reasoning_tokens")
+        or usage.get("thoughtsTokenCount")
+        or usage.get("thoughts")
+        or 0
+    ))
+    raw_total = max(0, int(usage.get("total_tokens") or usage.get("totalTokenCount") or usage.get("total") or 0))
+    uncached, cached = _split_gemini_prompt_and_cached(usage, out_tok, thoughts, raw_total)
+    billed_out = out_tok
+    if thoughts > 0 and (raw_total == 0 or raw_total >= uncached + cached + out_tok + thoughts or out_tok < thoughts):
+        billed_out += thoughts
+    total = max(uncached + cached + billed_out, raw_total)
+    if total <= 0:
+        return 0
+    session_id = str(sid or context.get("session_id") or file_key)
+    cwd = row_cwd or context.get("cwd")
+    model = str(mod or context.get("model") or "gemini-4-hydrogen")
+    ts = str(row.get("timestamp") or row.get("created_at") or observed_at)
+    if row.get("_stream_summary_key") or explicit_msg_id is None:
+        _ensure_agy_stream_totals(connection)
+        turn_key = str(row.get("_stream_summary_key") or f"agy-stream:{session_id}")
+        from .evals import _parse_iso_ts
+
+        prior = connection.execute(
+            "SELECT ts, total_tokens FROM agy_stream_totals WHERE turn_key = ?", (turn_key,),
+        ).fetchone()
+        if prior and (total < prior[1] or (total == prior[1] and _parse_iso_ts(ts) <= _parse_iso_ts(prior[0]))):
+            ts = prior[0]
+        connection.execute(
+            "INSERT INTO agy_stream_totals (turn_key, session_id, ts, cwd, model, "
+            + ", ".join(_TOKEN_COLUMNS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(turn_key) DO UPDATE SET "
+            "cwd = COALESCE(NULLIF(excluded.cwd, ''), agy_stream_totals.cwd), "
+            "model = CASE WHEN excluded.model NOT IN ('unknown', 'gemini-unknown', '', 'gemini-4-hydrogen') "
+            "OR agy_stream_totals.model IN ('unknown', 'gemini-unknown', '') "
+            "THEN excluded.model ELSE agy_stream_totals.model END, "
+            "ts = excluded.ts, "
+            + ", ".join(
+                f"{column} = CASE WHEN excluded.total_tokens >= agy_stream_totals.total_tokens "
+                f"THEN excluded.{column} ELSE agy_stream_totals.{column} END"
+                for column in _TOKEN_COLUMNS
+            ),
+            (turn_key, session_id, ts, cwd, model, uncached, 0, cached, billed_out, thoughts, total),
+        )
+        return _reconcile_agy_session(connection, session_id)
+    turn_key = f"agy:{session_id}:{explicit_msg_id}"
+    billed_out += max(0, total - (uncached + cached + billed_out))
+    cursor = connection.execute(
+        _AGY_UPSERT,
+        _record_values(
+            "agy", session_id, turn_key,
+            ts, cwd, model, (uncached, 0, cached, billed_out, thoughts, total),
+        ),
+    )
+    _reconcile_agy_session(connection, session_id)
+    return cursor.rowcount
+
+
+def sync_token_logs(
+    connection: sqlite3.Connection, *,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dirs: Sequence[Path] | None = None,
+    gemini_dirs: Sequence[Path] | None = None,
+    max_age_days: float | None = 30.0,
+) -> dict[str, int]:
+    """Commit complete JSONL lines and byte watermarks together.
+
+    files_scanned counts files with unread bytes or a reset watermark.
+    turns_upserted counts accepted usage rows, including streaming updates.
+    """
+    claude_root = (
+        default_claude_projects_dir() if claude_projects_dir is None
+        else Path(claude_projects_dir).expanduser()
+    )
+    codex_roots = (
+        default_codex_sessions_dirs() if codex_sessions_dirs is None
+        else [Path(directory).expanduser() for directory in codex_sessions_dirs]
+    )
+    gemini_roots = (
+        default_gemini_dirs() if gemini_dirs is None
+        else [Path(directory).expanduser() for directory in gemini_dirs]
+    )
+    now = datetime.now(timezone.utc)
+    observed_at = now.isoformat().replace("+00:00", "Z")
+    cutoff = None if max_age_days is None else now.timestamp() - max_age_days * 86400
+    summary = {"files_scanned": 0, "turns_upserted": 0, "parse_errors": 0}
+    watermarks = {
+        stored[0]: (stored[1], stored[2])
+        for stored in connection.execute(
+            "SELECT file_path, inode, byte_offset FROM token_watermarks"
+        )
+    }
+    seen: set[str] = set()
+    with connection:
+        _ensure_agy_stream_totals(connection)
+        _ensure_codex_session_totals(connection)
+        # A private metadata ledger links arbitrary imported filenames to their
+        # session IDs, including files that have not emitted usage yet. Keeping
+        # it beside the watermark prevents replaying headers after a restart.
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS token_file_contexts ("
+            "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
+            "model TEXT NOT NULL)"
+        )
+        for harness, root in [("claude", claude_root), *(
+            ("codex", directory) for directory in codex_roots
+        )]:
+            # Recursive discovery includes Claude's usual */*.jsonl layout and
+            # nested subagent logs, as well as Codex's date directories.
+            for path in root.rglob("*.jsonl"):
+                file_path = str(path.absolute())
+                if file_path in seen:
+                    continue
+                seen.add(file_path)
+                try:
+                    file_stat = path.stat()
+                except OSError:
+                    continue
+                watermark = watermarks.get(file_path)
+                if watermark is None and cutoff is not None and file_stat.st_mtime < cutoff:
+                    continue
+                if watermark == (file_stat.st_ino, file_stat.st_size):
+                    continue
+                try:
+                    stream = path.open("rb")
+                except OSError:
+                    continue
+                with stream:
+                    file_stat = os.fstat(stream.fileno())
+                    offset = 0
+                    if watermark is not None:
+                        previous_inode, previous_offset = watermark
+                        if previous_inode == file_stat.st_ino and previous_offset <= file_stat.st_size:
+                            offset = previous_offset
+                    summary["files_scanned"] += 1
+                    context = (
+                        _codex_context(connection, file_path, path.stem, offset)
+                        if harness == "codex" else None
+                    )
+                    stream.seek(offset)
+                    while True:
+                        line_offset = stream.tell()
+                        raw_line = stream.readline()
+                        if not raw_line or not raw_line.endswith(b"\n"):
+                            break
+                        offset = stream.tell()
+                        if not raw_line.strip():
+                            continue
+                        try:
+                            row = json.loads(raw_line)
+                            if not isinstance(row, dict):
+                                raise ValueError("JSONL row must be an object")
+                            if harness == "claude":
+                                accepted = _ingest_claude(
+                                    connection, row, path.stem, line_offset, observed_at,
+                                )
+                            else:
+                                accepted = _ingest_codex(connection, row, context, observed_at)
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            summary["parse_errors"] += 1
+                            continue
+                        summary["turns_upserted"] += accepted
+                    if context is not None:
+                        connection.execute(
+                            "INSERT INTO token_file_contexts "
+                            "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(file_path) DO UPDATE SET "
+                            "session_id = excluded.session_id, cwd = excluded.cwd, "
+                            "model = excluded.model",
+                            (file_path, context["session_id"], context["cwd"], context["model"]),
+                        )
+                    connection.execute(
+                        "INSERT INTO token_watermarks "
+                        "(file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                        (file_path, file_stat.st_ino, offset, observed_at),
+                    )
+        project_hash_map = _build_gemini_project_hash_map(connection, gemini_roots) if gemini_roots else {}
+        unattributed_agy_sessions = {
+            str(r[0]) for r in connection.execute(
+                "SELECT DISTINCT session_id FROM token_turns WHERE harness = 'agy' "
+                "AND (cwd IS NULL OR cwd = '' OR project IS NULL OR task_id IS NULL)"
+            )
+        }
+        for gem_root in gemini_roots:
+            if not gem_root.is_dir():
+                continue
+            for db_file in gem_root.rglob("*.db"):
+                if db_file.is_symlink():
+                    continue
+                if not db_file.resolve().is_relative_to(gem_root.resolve()):
+                    continue
+                if db_file.name == "conversation_summaries.db":
+                    continue
+                file_path = str(db_file.absolute())
+                if file_path in seen:
+                    continue
+                seen.add(file_path)
+                try:
+                    fstat = db_file.stat()
+                except OSError:
+                    continue
+                real_ino, change_sig, eff_mtime = _sqlite_db_change_signature(db_file, fstat)
+                wm = watermarks.get(file_path)
+                if wm is None and cutoff is not None and eff_mtime < cutoff:
+                    continue
+                if wm == (real_ino, change_sig):
+                    continue
+                summary["files_scanned"] += 1
+                acc, errs = _ingest_agy_sqlite_db(connection, db_file, observed_at)
+                summary["turns_upserted"] += acc
+                summary["parse_errors"] += errs
+                if errs == 0:
+                    connection.execute(
+                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                        (file_path, real_ino, change_sig, observed_at),
+                    )
+            for sj_file in gem_root.rglob("session-*.json"):
+                file_path = str(sj_file.absolute())
+                if file_path in seen:
+                    continue
+                seen.add(file_path)
+                try:
+                    fstat = sj_file.stat()
+                    raw_sj = sj_file.read_bytes()
+                except OSError:
+                    continue
+                wm = watermarks.get(file_path)
+                if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
+                    continue
+                sj_sig = ((fstat.st_size & 0xFFFF_FFFF) << 30) ^ (zlib.crc32(raw_sj) & 0x3FFF_FFFF)
+                if wm == (fstat.st_ino, sj_sig):
+                    if not unattributed_agy_sessions:
+                        continue
+                    try:
+                        payload = json.loads(raw_sj)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    sid = str(payload.get("sessionId") or payload.get("conversationId") or sj_file.stem)
+                    cwd = payload.get("cwd")
+                    if not isinstance(cwd, str) or not cwd:
+                        project_hash = payload.get("projectHash")
+                        cwd = project_hash_map.get(project_hash) if isinstance(project_hash, str) else None
+                    cwd = cwd or _resolve_gemini_path_cwd(sj_file, project_hash_map)
+                    if sid not in unattributed_agy_sessions or not cwd:
+                        continue
+                summary["files_scanned"] += 1
+                acc, errs = _ingest_gemini_session_json(connection, sj_file, observed_at, project_hash_map)
+                summary["turns_upserted"] += acc
+                summary["parse_errors"] += errs
+                if errs == 0:
+                    connection.execute(
+                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                        (file_path, fstat.st_ino, sj_sig, observed_at),
+                    )
+            for gj_file in gem_root.rglob("*.jsonl"):
+                file_path = str(gj_file.absolute())
+                if file_path in seen:
+                    continue
+                seen.add(file_path)
+                try:
+                    fstat = gj_file.stat()
+                except OSError:
+                    continue
+                wm = watermarks.get(file_path)
+                if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
+                    continue
+                if wm == (fstat.st_ino, fstat.st_size):
+                    if unattributed_agy_sessions:
+                        stored = connection.execute(
+                            "SELECT session_id, cwd FROM token_file_contexts WHERE file_path = ?",
+                            (file_path,),
+                        ).fetchone()
+                        sid = str(stored[0] or gj_file.stem) if stored else gj_file.stem
+                        stored_cwd = stored[1] if stored else None
+                        resolved_cwd = (
+                            project_hash_map.get(stored_cwd[5:])
+                            if stored_cwd and stored_cwd.startswith("hash:") else stored_cwd
+                        ) or _resolve_gemini_path_cwd(gj_file, project_hash_map)
+                        if sid in unattributed_agy_sessions and resolved_cwd:
+                            proj, tid, role = attribute_cwd(resolved_cwd)
+                            cursor = connection.execute(
+                                "UPDATE token_turns SET cwd = ?, project = ?, task_id = ?, role = ? "
+                                "WHERE harness = 'agy' AND session_id = ? "
+                                "AND (cwd IS NULL OR cwd = '' OR task_id IS NULL)",
+                                (resolved_cwd, proj, tid, role, sid),
+                            )
+                            summary["turns_upserted"] += cursor.rowcount
+                            connection.execute(
+                                "UPDATE agy_stream_totals SET cwd = ? WHERE session_id = ?",
+                                (resolved_cwd, sid),
+                            )
+                            connection.execute(
+                                "UPDATE token_file_contexts SET cwd = ? WHERE file_path = ?",
+                                (resolved_cwd, file_path),
+                            )
+                    continue
+                try:
+                    stream = gj_file.open("rb")
+                except OSError:
+                    continue
+                with stream:
+                    fstat = os.fstat(stream.fileno())
+                    offset = 0
+                    if wm is not None and wm[0] == fstat.st_ino and wm[1] <= fstat.st_size:
+                        offset = wm[1]
+                    summary["files_scanned"] += 1
+                    context = {"session_id": None, "cwd": None, "model": None}
+                    if offset > 0:
+                        stored = connection.execute(
+                            "SELECT session_id, cwd, model FROM token_file_contexts WHERE file_path = ?",
+                            (file_path,),
+                        ).fetchone()
+                        if stored is not None:
+                            context.update(zip(("session_id", "cwd", "model"), stored))
+                            stored_cwd = context["cwd"]
+                            if stored_cwd and stored_cwd.startswith("hash:"):
+                                context["project_hash"] = stored_cwd[5:]
+                                context["cwd"] = project_hash_map.get(stored_cwd[5:])
+                    if context["cwd"] is None:
+                        context["cwd"] = _resolve_gemini_path_cwd(gj_file, project_hash_map)
+                    stream.seek(offset)
+                    while True:
+                        line_off = stream.tell()
+                        raw_ln = stream.readline()
+                        if not raw_ln or not raw_ln.endswith(b"\n"):
+                            break
+                        offset = stream.tell()
+                        if not raw_ln.strip():
+                            continue
+                        try:
+                            row = json.loads(raw_ln)
+                            if not isinstance(row, dict):
+                                raise ValueError("JSONL row must be an object")
+                            summary["turns_upserted"] += _ingest_agy_stream_jsonl(
+                                connection, row, gj_file.stem, line_off, observed_at,
+                                context=context, project_hash_map=project_hash_map,
+                            )
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            summary["parse_errors"] += 1
+                            continue
+                    if any(context.values()):
+                        stored_cwd = context["cwd"]
+                        if stored_cwd is None and context.get("project_hash"):
+                            stored_cwd = f"hash:{context['project_hash']}"
+                        connection.execute(
+                            "INSERT INTO token_file_contexts "
+                            "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(file_path) DO UPDATE SET "
+                            "session_id = excluded.session_id, cwd = excluded.cwd, model = excluded.model",
+                            (file_path, context["session_id"] or gj_file.stem, stored_cwd, context["model"] or ""),
+                        )
+                    connection.execute(
+                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                        (file_path, fstat.st_ino, offset, observed_at),
+                    )
+        from .evals import _load_task_cuts, _parse_iso_ts
+        if "superseded" in {row[1] for row in connection.execute("PRAGMA table_info(token_turns)")}:
+            for (proj, tid), (cutoff, _, count) in _load_task_cuts(connection).items():
+                if count < 2:
+                    continue
+                rows = connection.execute(
+                    "SELECT turn_key, ts, harness, session_id FROM token_turns WHERE project = ? AND task_id = ? "
+                    "AND COALESCE(superseded, 0) = 0", (proj, tid)).fetchall()
+                newly_superseded = [row for row in rows if _parse_iso_ts(row[1]) < cutoff]
+                connection.executemany("UPDATE token_turns SET superseded = 1 WHERE turn_key = ?",
+                                       [(row[0],) for row in newly_superseded])
+                for sid in {row[3] for row in newly_superseded if row[2] == "agy"}:
+                    _reconcile_agy_session(connection, sid)
+            # Re-cuts can supersede rows between syncs, even when no file grew.
+            codex_cuts = connection.execute(
+                "SELECT turn_key, session_id FROM token_turns WHERE harness = 'codex' "
+                "AND COALESCE(superseded, 0) = 1"
+            ).fetchall()
+            for key, sid in codex_cuts:
+                suffix = f"codex:{sid}"
+                if key.endswith(suffix):
+                    _reconcile_codex_session(connection, sid, key_prefix=key[:-len(suffix)])
+    return summary
+
+
+def _cache_hit_ratio(values: dict[str, Any]) -> float:
+    denominator = (
+        values["input_tokens"] + values["cache_create_tokens"] + values["cache_read_tokens"]
+    )
+    return round(values["cache_read_tokens"] / denominator, 4) if denominator else 0.0
+
+
+def _sum_expression() -> str:
+    return ", ".join(f"COALESCE(SUM({column}), 0) AS {column}" for column in _TOKEN_COLUMNS)
+
+
+def _query_dicts(
+    connection: sqlite3.Connection, query: str, parameters: Sequence[Any],
+) -> list[dict[str, Any]]:
+    cursor = connection.execute(query, parameters)
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor]
+
+
+def get_today_telemetry(
+    connection: sqlite3.Connection, *, today_prefix: str | None = None,
+) -> TokenSummary:
+    """Summarize token usage and shunt savings for a UTC date."""
+    if today_prefix is None:
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    parameters = (f"{today_prefix}%",)
+    totals = _query_dicts(
+        connection, f"SELECT {_sum_expression()} FROM token_turns WHERE ts LIKE ?",
+        parameters,
+    )[0]
+    saved = connection.execute(
+        "SELECT COALESCE(SUM(tokens_saved), 0) FROM shunt_events WHERE ts LIKE ?",
+        parameters,
+    ).fetchone()[0]
+    return TokenSummary(
+        today_total_tokens=totals["total_tokens"],
+        today_input_tokens=totals["input_tokens"],
+        today_cache_read_tokens=totals["cache_read_tokens"],
+        today_output_tokens=totals["output_tokens"],
+        cache_hit_ratio=_cache_hit_ratio(totals),
+        shunt_tokens_saved=saved,
+    )
+
+
+def get_token_report(
+    connection: sqlite3.Connection, *,
+    since: str | None = None, project: str | None = None,
+) -> dict[str, Any]:
+    """Return totals and ranked lists of grouped usage with the same filters."""
+    clauses = []
+    parameters = []
+    if since is not None:
+        clauses.append("ts >= ?")
+        parameters.append(since)
+    if project is not None:
+        clauses.append("project = ?")
+        parameters.append(project)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    totals = _query_dicts(
+        connection, f"SELECT {_sum_expression()} FROM token_turns{where}", parameters,
+    )[0]
+    totals["cache_hit_ratio"] = _cache_hit_ratio(totals)
+    totals["shunt_tokens_saved"] = connection.execute(
+        f"SELECT COALESCE(SUM(tokens_saved), 0) FROM shunt_events{where}", parameters,
+    ).fetchone()[0]
+    report: dict[str, Any] = {"totals": totals}
+    for key, dimensions, limit in (
+        ("by_harness", "harness", None),
+        ("by_role", "role", None),
+        ("by_model", "model", None),
+        ("by_project", "project", 15),
+        ("top_tasks", "project, task_id", 10),
+    ):
+        group_where = where
+        if key == "top_tasks":
+            group_where += " AND " if group_where else " WHERE "
+            group_where += "task_id IS NOT NULL"
+        query = (
+            f"SELECT {dimensions}, {_sum_expression()} FROM token_turns{group_where} "
+            f"GROUP BY {dimensions} ORDER BY total_tokens DESC, {dimensions}"
+        )
+        if limit is not None:
+            query += f" LIMIT {limit}"
+        groups = _query_dicts(connection, query, parameters)
+        for group in groups:
+            group["cache_hit_ratio"] = _cache_hit_ratio(group)
+        report[key] = groups
+    return report

@@ -1,0 +1,247 @@
+"""Build and atomically publish the state.json v1 snapshot."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Callable
+
+from .herdr import extract_worktree_identity
+from .schema import GoalSummary, HerdrAgent, STATE_VERSION, StateSnapshot, TaskSnapshot, TaskState
+
+STATE_PRIORITY = {"needs_you": 0, "failed": 1, "ready_to_merge": 2, "running": 3}
+_AGENT_PRIORITY = {"blocked": 0, "working": 1, "done": 2, "idle": 3}
+
+
+def _normalized_path(value: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.expanduser(value)))
+
+
+def _timestamp(value: Any) -> float:
+    if not isinstance(value, str) or not value:
+        return float("-inf")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
+def _clean_attest(record: dict[str, Any]) -> bool:
+    if record.get("last_attest_exit_code") != 0:
+        return False
+    last_review = record.get("last_review_ts")
+    return not last_review or _timestamp(record.get("last_attest_ts")) >= _timestamp(
+        last_review
+    )
+
+
+def _task_state(
+    record: dict[str, Any], live_agent: HerdrAgent | None, worktree_exists: bool
+) -> TaskState | None:
+    status = live_agent.agent_status if live_agent else None
+    dispatch_event = record.get("latest_dispatch_event")
+    exit_code = record.get("latest_dispatch_exit_code")
+    clean_attest = _clean_attest(record)
+    if dispatch_event == "exit" and exit_code not in (None, 0) and status != "working":
+        return "failed"
+    if status == "blocked" or (
+        record.get("review_rounds", 0) >= 3 and not clean_attest
+    ):
+        return "needs_you"
+    if status == "working" or (
+        dispatch_event == "start" and status not in ("done", "idle")
+    ):
+        return "running"
+    if (worktree_exists or status in ("done", "idle")) and (
+        clean_attest
+        or record.get("tier") == 1
+        or (dispatch_event == "exit" and exit_code == 0)
+        or status == "done"
+    ):
+        return "ready_to_merge"
+    # An unclassified live pane still represents active work. An untouched,
+    # unoccupied worktree has no evidence of work and is omitted.
+    return "running" if live_agent is not None else None
+
+
+def _summary(
+    state: TaskState, record: dict[str, Any], live_agent: HerdrAgent | None
+) -> str:
+    rounds = record.get("review_rounds", 0)
+    round_label = f"{rounds} round" + ("" if rounds == 1 else "s")
+    if state == "failed":
+        summary = f"dispatch failed · exit {record.get('latest_dispatch_exit_code')}"
+    elif state == "needs_you":
+        if live_agent and live_agent.agent_status == "blocked":
+            summary = f"blocked in herdr · {live_agent.pane_id}"
+        else:
+            summary = f"review needs attention · {round_label}"
+    elif state == "ready_to_merge":
+        if _clean_attest(record):
+            summary = f"tests/R4 clean · {round_label}"
+        elif record.get("tier") == 1:
+            summary = "tier 1 · ready to merge"
+        else:
+            summary = "work complete · ready to merge"
+    else:
+        executor = record.get("executor") or (live_agent.agent if live_agent else "unknown")
+        review_label = f"{rounds} review" + ("" if rounds == 1 else "s")
+        summary = f"running ({executor}) · {review_label}"
+    return summary if len(summary) < 60 else summary[:58] + "…"
+
+
+def reconcile_state(
+    task_records: list[dict[str, Any]],
+    herdr_agents: list[HerdrAgent],
+    *,
+    now_iso: str | None = None,
+    now_epoch: float | None = None,
+    path_exists: Callable[[str], bool] = os.path.exists,
+    goals: list[GoalSummary] | None = None,
+) -> StateSnapshot:
+    """Merge ledger evidence and live panes without retaining archived tasks."""
+    if now_epoch is None:
+        parsed_now = _timestamp(now_iso)
+        now_epoch = parsed_now if math.isfinite(parsed_now) else datetime.now(timezone.utc).timestamp()
+    if now_iso is None:
+        now_iso = datetime.fromtimestamp(now_epoch, timezone.utc).isoformat(
+            timespec="seconds"
+        ).replace("+00:00", "Z")
+
+    agents = sorted(
+        herdr_agents,
+        key=lambda agent: (_AGENT_PRIORITY.get(agent.agent_status, 4), agent.pane_id),
+    )
+    records = list(task_records)
+    identities = {(record["project"], record["task_id"]) for record in records}
+    assigned_panes = set()
+    matches: dict[int, HerdrAgent] = {}
+    # Reserve every exact path match before matching identities. This prevents
+    # a less-specific record from claiming a pane assigned to another task.
+    for exact_only in (True, False):
+        for record_index, record in enumerate(records):
+            if record_index in matches:
+                continue
+            for agent in agents:
+                if agent.pane_id in assigned_panes:
+                    continue
+                exact_match = bool(record.get("worktree")) and (
+                    _normalized_path(agent.cwd) == _normalized_path(record["worktree"])
+                )
+                identity_match = extract_worktree_identity(agent.cwd) == (
+                    record["project"], record["task_id"]
+                )
+                candidate_matches = exact_match if exact_only else identity_match
+                if candidate_matches:
+                    matches[record_index] = agent
+                    assigned_panes.add(agent.pane_id)
+                    break
+
+    for agent in agents:
+        identity = extract_worktree_identity(agent.cwd)
+        if agent.pane_id in assigned_panes or identity is None or identity in identities:
+            continue
+        project, task_id = identity
+        records.append({
+            "project": project,
+            "task_id": task_id,
+            "executor": agent.agent,
+            "model": "",
+            "worktree": agent.cwd,
+            "review_rounds": 0,
+            "last_event_at": now_iso,
+        })
+        matches[len(records) - 1] = agent
+        identities.add(identity)
+        assigned_panes.add(agent.pane_id)
+
+    tasks = []
+    for record_index, record in enumerate(records):
+        live_agent = matches.get(record_index)
+        worktree = record.get("worktree") or None
+        worktree_exists = bool(worktree) and path_exists(worktree)
+        if live_agent is None and not worktree_exists:
+            continue
+        state = _task_state(record, live_agent, worktree_exists)
+        if state is None:
+            continue
+        dispatch_epoch = record.get("latest_dispatch_epoch")
+        elapsed_sec = None
+        if (
+            state == "running"
+            and record.get("latest_dispatch_event") == "start"
+            and isinstance(dispatch_epoch, (int, float))
+            and math.isfinite(dispatch_epoch)
+        ):
+            elapsed_sec = max(0, int(now_epoch - dispatch_epoch))
+        tasks.append(TaskSnapshot(
+            task_id=record["task_id"],
+            project=record["project"],
+            state=state,
+            executor=record.get("executor") or (live_agent.agent if live_agent else ""),
+            model=record.get("model") or "",
+            worktree=worktree,
+            herdr_pane_id=live_agent.pane_id if live_agent else None,
+            herdr_agent=live_agent.agent if live_agent else None,
+            herdr_state=live_agent.agent_status if live_agent else None,
+            review_rounds=record.get("review_rounds", 0),
+            last_review_lane=record.get("last_review_lane"),
+            last_event_at=record.get("last_event_at") or now_iso,
+            elapsed_sec=elapsed_sec,
+            summary=_summary(state, record, live_agent),
+        ))
+    tasks.sort(key=lambda task: (
+        STATE_PRIORITY[task.state], -_timestamp(task.last_event_at), task.project, task.task_id
+    ))
+    counts = {state: 0 for state in ("needs_you", "ready_to_merge", "running", "failed")}
+    for task in tasks:
+        counts[task.state] += 1
+    return StateSnapshot(
+        version=STATE_VERSION,
+        updated_at=now_iso,
+        counts=counts,
+        tasks=tasks,
+        goals=list(goals) if goals else None,
+    )
+
+
+def write_state_atomic(snapshot: StateSnapshot, state_path: Path) -> None:
+    """Replace state.json only after a complete sibling file reaches disk."""
+    state_path = Path(state_path)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=state_path.parent,
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            json.dump(snapshot.to_dict(), temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, state_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def read_state(state_path: Path) -> dict[str, Any] | None:
+    """Return the JSON object, or None for an absent or unreadable snapshot."""
+    try:
+        with Path(state_path).open(encoding="utf-8") as state_file:
+            state = json.load(state_file)
+        return state if isinstance(state, dict) else None
+    except (OSError, ValueError):
+        return None

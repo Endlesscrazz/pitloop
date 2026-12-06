@@ -1,0 +1,602 @@
+"""Anti-bloat self-learning engine and deterministic JIT lesson retrieval."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+import contextlib
+from datetime import datetime, timedelta, timezone
+import fnmatch
+import hashlib
+import json
+import posixpath
+import re
+import sqlite3
+from typing import Any
+
+from .schema import SQLITE_DDL
+
+LESSON_KINDS = ("code_invariant", "check", "review", "repo_rule", "global_rule")
+LESSON_TIERS = ("pinned", "aging", "perishable")
+LESSON_STATUSES = ("proposed", "approved", "dismissed", "retired")
+MAX_JIT_LESSONS = 3
+
+_CODE_INVARIANT_CATEGORIES = frozenset({
+    "validation",
+    "null_safety",
+    "boundary",
+    "concurrency",
+    "schema",
+    "type",
+    "invariant",
+    "security",
+    "auth",
+    "input_validation",
+    "race_condition",
+    "error_handling",
+    "state",
+})
+_CHECK_CATEGORIES = frozenset({
+    "test_integrity",
+    "lint",
+    "scope",
+    "secret",
+    "secrets",
+    "formatting",
+    "import",
+    "imports",
+    "static_analysis",
+    "typing",
+})
+_REVIEW_CATEGORIES = frozenset({
+    "review",
+    "test_hygiene",
+    "architecture",
+    "edge_case",
+    "maintainability",
+    "design",
+    "bloat",
+    "spaghetti",
+})
+_PROSE_LESSON_KINDS = frozenset({"repo_rule", "global_rule", "review"})
+
+_HEX_RE = re.compile(r"\b(?:0x)?[0-9a-f]{7,64}\b", re.IGNORECASE)
+_NUM_RE = re.compile(r"\b\d+\b")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s_]+")
+_WS_RE = re.compile(r"\s+")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_iso(ts: str) -> datetime:
+    parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+@contextlib.contextmanager
+def _write_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+def _ensure_tables(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        return
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master "
+        "WHERE type = 'table' AND name IN ('lessons', 'critic_reviews')"
+    ).fetchone()
+    if row is None or int(row[0]) < 2:
+        conn.executescript(SQLITE_DDL)
+
+
+def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
+    columns = [col[0] for col in (cursor.description or ())]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def _normalize_category(category: str) -> str:
+    return re.sub(r"[\s-]+", "_", (category or "general").strip().lower()) or "general"
+
+
+def _normalize_title(title: str) -> str:
+    text = (title or "").strip().lower()
+    text = _HEX_RE.sub("<hex>", text)
+    text = _NUM_RE.sub("<n>", text)
+    text = _NON_ALNUM_RE.sub(" ", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _blocker_fingerprint(category: str, title: str) -> str:
+    norm_cat = _normalize_category(category)
+    norm_title = _normalize_title(title)
+    payload = f"{norm_cat}\0{norm_title}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
+def _normalize_rel_path(path: str) -> str:
+    cleaned = (path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _infer_path_glob(file_paths: Sequence[str]) -> str | None:
+    cleaned = sorted({_normalize_rel_path(p) for p in file_paths if p and p.strip()})
+    if not cleaned:
+        return None
+    if len(cleaned) == 1:
+        return cleaned[0]
+    split_parts = [p.split("/") for p in cleaned]
+    prefix: list[str] = []
+    for segments in zip(*split_parts):
+        if len(set(segments)) == 1:
+            prefix.append(segments[0])
+        else:
+            break
+    if not prefix:
+        return None
+    return "/".join(prefix) + "/*"
+
+
+def _path_matches_glob(path: str, glob: str) -> bool:
+    norm_path = _normalize_rel_path(path)
+    norm_glob = _normalize_rel_path(glob)
+    if not norm_path or not norm_glob:
+        return False
+    if norm_glob.endswith("/"):
+        norm_glob = norm_glob + "*"
+    if fnmatch.fnmatchcase(norm_path, norm_glob):
+        return True
+    # Also support directory-prefix glob without trailing wildcard (e.g. "src/auth")
+    if "*" not in norm_glob and "?" not in norm_glob and "[" not in norm_glob:
+        prefix = posixpath.normpath(norm_glob).rstrip("/")
+        if norm_path == prefix or norm_path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def suggest_lesson_kind(category: str, repo_count: int) -> str:
+    """Enforce strongest-fix-first escalation ladder (never jump straight to global prose)."""
+    norm_cat = _normalize_category(category)
+    if norm_cat in _CODE_INVARIANT_CATEGORIES:
+        return "code_invariant"
+    if norm_cat in _CHECK_CATEGORIES:
+        return "check"
+    if norm_cat in _REVIEW_CATEGORIES:
+        return "review"
+    return "global_rule" if int(repo_count) >= 2 else "repo_rule"
+
+
+def _load_task_domains(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_routing'"
+    ).fetchone()
+    if row is None:
+        return {}
+    cur = conn.execute(
+        "SELECT project, task_id, domain FROM task_routing WHERE domain IS NOT NULL AND domain != ''"
+    )
+    return {(str(p), str(t)): str(d) for p, t, d in cur.fetchall()}
+
+
+def mine_repeated_blockers(
+    conn: sqlite3.Connection,
+    *,
+    min_occurrences: int = 2,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    """Mine repeated critic blockers across distinct tasks and upsert ladder proposals."""
+    _ensure_tables(conn)
+    if min_occurrences < 1:
+        raise ValueError("min_occurrences must be >= 1")
+    ts = now_iso or _utc_now_iso()
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(critic_reviews)")}
+    active_filter = "WHERE COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
+    cur = conn.execute(
+        f"SELECT review_id, project, task_id, findings_json, created_at "
+        f"FROM critic_reviews {active_filter} ORDER BY review_id"
+    )
+    review_rows = _fetch_dicts(cur)
+    task_domains = _load_task_domains(conn)
+
+    groups: dict[str, dict[str, Any]] = {}
+    for row in review_rows:
+        project = str(row.get("project") or "").strip()
+        task_id = str(row.get("task_id") or "").strip()
+        raw_findings = row.get("findings_json") or "[]"
+        try:
+            findings = json.loads(raw_findings)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(findings, list):
+            continue
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            severity = str(item.get("severity") or "blocker").strip().lower()
+            if severity != "blocker":
+                continue
+            raw_cat = str(item.get("category") or "general").strip()
+            title = str(item.get("title") or item.get("detail") or "").strip()
+            if not title:
+                continue
+            norm_cat = _normalize_category(raw_cat)
+            fp = _blocker_fingerprint(norm_cat, title)
+            entry = groups.get(fp)
+            if entry is None:
+                entry = {
+                    "category": norm_cat,
+                    "fingerprint": fp,
+                    "title": title,
+                    "detail": str(item.get("detail") or "").strip(),
+                    "tasks": set(),
+                    "repos": set(),
+                    "paths": [],
+                    "domains": set(),
+                }
+                groups[fp] = entry
+            entry["tasks"].add((project, task_id))
+            if project:
+                entry["repos"].add(project)
+            file_path = item.get("file_path")
+            if isinstance(file_path, str) and file_path.strip():
+                entry["paths"].append(file_path.strip())
+            domain = task_domains.get((project, task_id))
+            if domain:
+                entry["domains"].add(domain)
+
+    open_proposals: list[dict[str, Any]] = []
+    with _write_tx(conn):
+        for fp, entry in sorted(groups.items()):
+            distinct_task_count = len(entry["tasks"])
+            if distinct_task_count < min_occurrences:
+                continue
+            repos = sorted(entry["repos"])
+            repo_count = len(repos)
+            repo_scope = repos[0] if repo_count == 1 else None
+            domains = sorted(entry["domains"])
+            domain_scope = domains[0] if len(domains) == 1 else None
+            path_glob = _infer_path_glob(entry["paths"])
+            kind = suggest_lesson_kind(entry["category"], repo_count)
+            summary = f"[{entry['category']}] {entry['title']}"
+
+            existing_cur = conn.execute(
+                "SELECT * FROM lessons WHERE fingerprint = ?",
+                (fp,),
+            )
+            existing_rows = _fetch_dicts(existing_cur)
+            if existing_rows:
+                existing = existing_rows[0]
+                new_evidence = max(int(existing["evidence_count"]), distinct_task_count)
+                if existing["status"] == "proposed":
+                    conn.execute(
+                        """UPDATE lessons
+                           SET repo = ?,
+                               domain = ?,
+                               path_glob = ?,
+                               category = ?,
+                               kind = ?,
+                               summary = ?,
+                               evidence_count = ?,
+                               updated_at = ?
+                         WHERE lesson_id = ?""",
+                        (
+                            repo_scope,
+                            domain_scope,
+                            path_glob,
+                            entry["category"],
+                            kind,
+                            summary,
+                            new_evidence,
+                            ts,
+                            existing["lesson_id"],
+                        ),
+                    )
+                    refreshed = _fetch_dicts(
+                        conn.execute(
+                            "SELECT * FROM lessons WHERE lesson_id = ?",
+                            (existing["lesson_id"],),
+                        )
+                    )[0]
+                    open_proposals.append(refreshed)
+                else:
+                    # Preserve approved/dismissed/retired status; never resurface dismissed lessons.
+                    if new_evidence != int(existing["evidence_count"]):
+                        conn.execute(
+                            "UPDATE lessons SET evidence_count = ?, updated_at = ? "
+                            "WHERE lesson_id = ?",
+                            (new_evidence, ts, existing["lesson_id"]),
+                        )
+            else:
+                cur_ins = conn.execute(
+                    """INSERT INTO lessons (
+                        repo, domain, path_glob, category, fingerprint, kind,
+                        summary, evidence_count, status, tier, catch_count,
+                        review_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', 'aging', 0, NULL, ?, ?)""",
+                    (
+                        repo_scope,
+                        domain_scope,
+                        path_glob,
+                        entry["category"],
+                        fp,
+                        kind,
+                        summary,
+                        distinct_task_count,
+                        ts,
+                        ts,
+                    ),
+                )
+                assert cur_ins.lastrowid is not None
+                created = _fetch_dicts(
+                    conn.execute(
+                        "SELECT * FROM lessons WHERE lesson_id = ?",
+                        (cur_ins.lastrowid,),
+                    )
+                )[0]
+                open_proposals.append(created)
+
+    return open_proposals
+
+
+def approve_lesson(
+    conn: sqlite3.Connection,
+    lesson_id: int,
+    *,
+    tier: str = "aging",
+    kind: str | None = None,
+    summary: str | None = None,
+    review_days: int = 90,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Approve a lesson with an explicit tier and optional review date."""
+    _ensure_tables(conn)
+    if tier not in LESSON_TIERS:
+        raise ValueError(f"Invalid lesson tier {tier!r}; expected one of {LESSON_TIERS}")
+    if kind is not None and kind not in LESSON_KINDS:
+        raise ValueError(f"Invalid lesson kind {kind!r}; expected one of {LESSON_KINDS}")
+    if review_days < 0:
+        raise ValueError("review_days must be >= 0")
+
+    ts = now_iso or _utc_now_iso()
+    review_by: str | None
+    if tier == "pinned":
+        review_by = None
+    else:
+        review_by = (
+            (_parse_iso(ts) + timedelta(days=int(review_days)))
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+
+    with _write_tx(conn):
+        rows = _fetch_dicts(
+            conn.execute("SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))
+        )
+        if not rows:
+            raise ValueError(f"Lesson {lesson_id} not found")
+        current = rows[0]
+        next_kind = kind if kind is not None else current["kind"]
+        next_summary = summary.strip() if summary is not None and summary.strip() else current["summary"]
+        conn.execute(
+            """UPDATE lessons
+               SET status = 'approved',
+                   tier = ?,
+                   kind = ?,
+                   summary = ?,
+                   review_by = ?,
+                   updated_at = ?
+             WHERE lesson_id = ?""",
+            (tier, next_kind, next_summary, review_by, ts, lesson_id),
+        )
+        updated = _fetch_dicts(
+            conn.execute("SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))
+        )[0]
+    return updated
+
+
+def dismiss_lesson(
+    conn: sqlite3.Connection,
+    lesson_id: int,
+    *,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Dismiss a proposed lesson so re-mining never resurfaces its fingerprint."""
+    _ensure_tables(conn)
+    ts = now_iso or _utc_now_iso()
+    with _write_tx(conn):
+        cur = conn.execute(
+            "UPDATE lessons SET status = 'dismissed', updated_at = ? WHERE lesson_id = ?",
+            (ts, lesson_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"Lesson {lesson_id} not found")
+        updated = _fetch_dicts(
+            conn.execute("SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))
+        )[0]
+    return updated
+
+
+def record_lesson_catch(
+    conn: sqlite3.Connection,
+    lesson_id: int,
+    *,
+    now_iso: str | None = None,
+) -> None:
+    """Record a real catch attributed to a lesson."""
+    _ensure_tables(conn)
+    ts = now_iso or _utc_now_iso()
+    with _write_tx(conn):
+        cur = conn.execute(
+            "UPDATE lessons SET catch_count = catch_count + 1, updated_at = ? WHERE lesson_id = ?",
+            (ts, lesson_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"Lesson {lesson_id} not found")
+
+
+def match_lessons(
+    conn: sqlite3.Connection,
+    *,
+    repo: str | None = None,
+    changed_paths: Sequence[str] = (),
+    domain: str | None = None,
+    top_k: int = 3,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministic zero-LLM JIT retrieval capped at <= 3 relevant approved lessons."""
+    _ensure_tables(conn)
+    limit = max(0, min(int(top_k), MAX_JIT_LESSONS))
+    if limit == 0:
+        return []
+
+    now_dt = _parse_iso(now_iso or _utc_now_iso())
+    norm_repo = repo.strip().lower() if isinstance(repo, str) and repo.strip() else None
+    norm_domain = domain.strip().lower() if isinstance(domain, str) and domain.strip() else None
+    norm_paths = [_normalize_rel_path(p) for p in changed_paths if p and p.strip()]
+
+    cur = conn.execute("SELECT * FROM lessons WHERE status = 'approved'")
+    candidates = _fetch_dicts(cur)
+
+    scored: list[tuple[tuple[float, int, int, int, int], dict[str, Any]]] = []
+    for lesson in candidates:
+        # Exclude expired perishable lessons.
+        if lesson.get("tier") == "perishable" and lesson.get("review_by"):
+            try:
+                if _parse_iso(str(lesson["review_by"])) <= now_dt:
+                    continue
+            except ValueError:
+                pass
+
+        lesson_repo = (
+            str(lesson["repo"]).strip().lower()
+            if lesson.get("repo") and str(lesson["repo"]).strip()
+            else None
+        )
+        lesson_domain = (
+            str(lesson["domain"]).strip().lower()
+            if lesson.get("domain") and str(lesson["domain"]).strip()
+            else None
+        )
+        lesson_glob = (
+            str(lesson["path_glob"]).strip()
+            if lesson.get("path_glob") and str(lesson["path_glob"]).strip()
+            else None
+        )
+
+        # Strict isolation: unmatched repo-scoped, domain-scoped, or path-scoped lessons never bleed.
+        if lesson_repo is not None:
+            if norm_repo is None or lesson_repo != norm_repo:
+                continue
+        if lesson_domain is not None and norm_domain is not None and lesson_domain != norm_domain:
+            continue
+
+        path_matched = False
+        if lesson_glob is not None:
+            if not norm_paths:
+                continue
+            path_matched = any(_path_matches_glob(p, lesson_glob) for p in norm_paths)
+            if not path_matched:
+                continue
+
+        relevance = 0.0
+        if lesson_repo is not None and norm_repo == lesson_repo:
+            relevance += 3.0
+        if path_matched:
+            relevance += 4.0
+        if lesson_domain is not None and norm_domain == lesson_domain:
+            relevance += 2.5
+
+        if relevance <= 0.0:
+            continue
+
+        is_pinned = 1 if lesson.get("tier") == "pinned" else 0
+        sort_key = (
+            relevance,
+            is_pinned,
+            int(lesson.get("catch_count") or 0),
+            int(lesson.get("evidence_count") or 0),
+            -int(lesson["lesson_id"]),
+        )
+        enriched = dict(lesson)
+        enriched["relevance_score"] = relevance
+        scored.append((sort_key, enriched))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[:limit]]
+
+
+def prune_stale_lessons(
+    conn: sqlite3.Connection,
+    *,
+    now_iso: str | None = None,
+    check_idle_days: int = 60,
+) -> list[dict[str, Any]]:
+    """Surface idle checks and review-due prose rules without auto-deleting by age."""
+    _ensure_tables(conn)
+    now_dt = _parse_iso(now_iso or _utc_now_iso())
+    idle_delta = timedelta(days=int(check_idle_days))
+
+    cur = conn.execute(
+        "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id"
+    )
+    approved = _fetch_dicts(cur)
+
+    candidates: list[dict[str, Any]] = []
+    for lesson in approved:
+        kind = str(lesson.get("kind") or "")
+        tier = str(lesson.get("tier") or "aging")
+        catch_count = int(lesson.get("catch_count") or 0)
+        review_by = lesson.get("review_by")
+        created_at = str(lesson.get("created_at") or "")
+
+        if kind == "check" and catch_count == 0 and created_at:
+            try:
+                age = now_dt - _parse_iso(created_at)
+            except ValueError:
+                age = timedelta(0)
+            if age >= idle_delta:
+                item = dict(lesson)
+                item["prune_reason"] = f"zero_catches_in_{check_idle_days}_days"
+                item["recommended_action"] = "archive"
+                candidates.append(item)
+                continue
+
+        if kind in _PROSE_LESSON_KINDS and tier != "pinned" and review_by:
+            try:
+                due = _parse_iso(str(review_by)) <= now_dt
+            except ValueError:
+                due = False
+            if due:
+                item = dict(lesson)
+                item["prune_reason"] = "review_due"
+                item["recommended_action"] = "review_keep_promote_or_retire"
+                candidates.append(item)
+                continue
+
+        if tier == "perishable" and review_by:
+            try:
+                expired = _parse_iso(str(review_by)) <= now_dt
+            except ValueError:
+                expired = False
+            if expired:
+                item = dict(lesson)
+                item["prune_reason"] = "perishable_expired"
+                item["recommended_action"] = "retire"
+                candidates.append(item)
+
+    return candidates

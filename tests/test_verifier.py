@@ -1,0 +1,600 @@
+"""Test deterministic verification with synthetic secrets and real Git repos."""
+
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from ocx.schema import (
+    SQLITE_DDL, CheckResult, ManagedTask, SecretFinding, VerificationReport,
+)
+from ocx.verifier import (
+    SECRET_RULES, VerificationError, check_allowed_paths, get_changed_files,
+    get_latest_verification, get_unified_diff, redact_secret, resolve_diff_range,
+    run_shell_check, run_verification, save_verification, scan_diff_for_secrets,
+)
+
+
+OPENAI_TOKEN = "sk-proj-synthetic-test-00000000000000000000"  # ocx-allow-secret: synthetic scanner fixture
+ANTHROPIC_TOKEN = "sk-ant-synthetic-test-00000000000000000000"  # ocx-allow-secret: synthetic scanner fixture
+AWS_TOKEN = "AKIAIOSFODNN7EXAMPLE"  # ocx-allow-secret: synthetic scanner fixture
+GITHUB_TOKEN = "ghp_synthetictest00000000000000000000"  # ocx-allow-secret: synthetic scanner fixture
+GENERIC_TOKEN = "synthetic-test-token-0000000000000000"
+DATABASE_PASSWORD = "synthetic-password-00000000"
+
+
+def added_diff(lines: list[str], path: str = "src/config.py", start: int = 1) -> str:
+    return (f"diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n"
+            f"@@ -0,0 +{start},{len(lines)} @@\n"
+            + "\n".join("+" + line for line in lines) + "\n")
+
+
+class SecretScannerTests(unittest.TestCase):
+    def test_rules_are_compiled(self):
+        self.assertTrue(SECRET_RULES)
+        self.assertTrue(all(isinstance(pattern, re.Pattern) for pattern in SECRET_RULES.values()))
+
+    def test_added_provider_keys_are_found_and_redacted(self):
+        for token in (OPENAI_TOKEN, ANTHROPIC_TOKEN, AWS_TOKEN, GITHUB_TOKEN):
+            with self.subTest(token_kind=token.split("-", 1)[0]):
+                findings = scan_diff_for_secrets(added_diff([f'token = "{token}"']))
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].path, "src/config.py")
+                self.assertEqual(findings[0].line_number, 1)
+                self.assertNotIn(token, findings[0].redacted_snippet)
+                self.assertIn("<REDACTED>", findings[0].redacted_snippet)
+
+    def test_all_github_pat_prefixes(self):
+        for prefix in "pousr":
+            with self.subTest(prefix=prefix):
+                token = f"gh{prefix}_synthetictest00000000000000000000"
+                self.assertEqual(len(scan_diff_for_secrets(added_diff([token]))), 1)
+
+    def test_private_key_headers(self):
+        for kind in ("", "RSA ", "EC ", "OPENSSH ", "DSA ", "PGP "):
+            with self.subTest(kind=kind):
+                header = f"-----BEGIN {kind}PRIVATE KEY-----"
+                finding = scan_diff_for_secrets(added_diff([header]))[0]
+                self.assertEqual(finding.rule, "private_key_header")
+                self.assertNotIn(header, finding.redacted_snippet)
+
+    def test_database_urls_and_drivers(self):
+        for scheme in ("postgres", "postgresql", "mysql", "mongodb", "redis", "postgresql+psycopg"):
+            with self.subTest(scheme=scheme):
+                database_url = f"{scheme}://synthetic_user:{DATABASE_PASSWORD}@localhost/test"
+                findings = scan_diff_for_secrets(added_diff([database_url]))
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].rule, "database_url")
+                self.assertNotIn(DATABASE_PASSWORD, findings[0].redacted_snippet)
+
+    def test_generic_assignment_names_case_and_separators(self):
+        for name in ("api_key", "secret_key", "access_token", "PRIVATE_KEY"):
+            for separator in ("=", ":"):
+                with self.subTest(name=name, separator=separator):
+                    findings = scan_diff_for_secrets(added_diff([
+                        f"{name} {separator} '{GENERIC_TOKEN}'",
+                    ]))
+                    self.assertEqual(len(findings), 1)
+                    self.assertEqual(findings[0].rule, "generic_assignment")
+                    self.assertNotIn(GENERIC_TOKEN, findings[0].redacted_snippet)
+
+    def test_overlapping_provider_and_generic_matches_are_not_duplicated(self):
+        findings = scan_diff_for_secrets(added_diff([f'api_key = "{ANTHROPIC_TOKEN}"']))
+        self.assertEqual(len(findings), 1)
+
+    def test_context_deleted_and_metadata_lines_are_never_scanned(self):
+        patch_text = (
+            f"diff --git a/{OPENAI_TOKEN} b/{OPENAI_TOKEN}\n"
+            f"--- a/{OPENAI_TOKEN}\n+++ b/{OPENAI_TOKEN}\n"
+            "@@ -4,2 +4,2 @@\n"
+            f" {OPENAI_TOKEN}\n-{AWS_TOKEN}\n+ordinary text\n"
+            "\\ No newline at end of file\n"
+        )
+        self.assertEqual(scan_diff_for_secrets(patch_text), [])
+        self.assertEqual(scan_diff_for_secrets("+" + OPENAI_TOKEN), [])
+        self.assertEqual(scan_diff_for_secrets(""), [])
+
+    def test_line_numbers_across_context_deletions_and_hunks(self):
+        patch_text = (
+            "--- a/src/settings.py\n+++ b/src/settings.py\n"
+            "@@ -10,3 +10,4 @@\n context\n-deleted\n"
+            f"+{OPENAI_TOKEN}\n+ordinary text\n context\n"
+            f"@@ -80 +81 @@\n-old\n+{AWS_TOKEN}\n"
+            "--- /dev/null\n+++ b/second.txt\n"
+            f"@@ -0,0 +1 @@\n+{GITHUB_TOKEN}\n"
+        )
+        findings = scan_diff_for_secrets(patch_text)
+        self.assertEqual([(finding.path, finding.line_number) for finding in findings], [
+            ("src/settings.py", 11), ("src/settings.py", 81), ("second.txt", 1),
+        ])
+
+    def test_exemption_markers_skip_the_entire_added_line(self):
+        for marker in ("# ocx-allow-secret", "// ocx-allow-secret", "# OCX-ALLOW-SECRET"):
+            with self.subTest(marker=marker):
+                self.assertEqual(scan_diff_for_secrets(added_diff([
+                    f"{OPENAI_TOKEN} {AWS_TOKEN} {marker}",
+                ])), [])
+        findings = scan_diff_for_secrets(added_diff([
+            f"# ocx-allow-secret {OPENAI_TOKEN}", AWS_TOKEN,
+        ]))
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].line_number, 2)
+
+    def test_placeholder_filter_applies_to_assignments_and_database_passwords(self):
+        placeholders = (
+            "example", "changeme", "placeholder", "your_api_key", "xxxx", "redacted",
+            "<synthetic-secret-value>", "{synthetic_secret_value}", "${SYNTHETIC_SECRET_VALUE}",
+        )
+        for placeholder in placeholders:
+            with self.subTest(placeholder=placeholder):
+                template = (placeholder if placeholder.startswith(("<", "{", "$"))
+                            else placeholder + "-00000000000000000000")
+                self.assertEqual(scan_diff_for_secrets(added_diff([
+                    f'api_key = "{template}"',
+                    f"postgres://template_user:{template}@localhost/test",
+                ])), [])
+        # Provider-specific shapes remain high signal, including AWS's public example ID.
+        self.assertEqual(len(scan_diff_for_secrets(added_diff([AWS_TOKEN]))), 1)
+
+    def test_short_or_unquoted_values_do_not_trigger_generic_rules(self):
+        self.assertEqual(scan_diff_for_secrets(added_diff([
+            'api_key = "short"', f"api_key = {GENERIC_TOKEN}",
+            "postgres://template_user:short@localhost/test", 'message = "ordinary text"',
+        ])), [])
+
+    def test_all_secrets_on_a_line_are_redacted_in_every_finding(self):
+        secrets = (OPENAI_TOKEN, AWS_TOKEN, GITHUB_TOKEN, GENERIC_TOKEN)
+        content = f'{OPENAI_TOKEN} {AWS_TOKEN} {GITHUB_TOKEN} api_key="{GENERIC_TOKEN}"'
+        findings = scan_diff_for_secrets(added_diff([content]))
+        self.assertEqual(len(findings), 4)
+        for finding in findings:
+            for token in secrets:
+                self.assertNotIn(token, finding.redacted_snippet)
+        self.assertEqual(redact_secret("ordinary text"), "ordinary text")
+        self.assertEqual(redact_secret(""), "")
+        self.assertNotIn(OPENAI_TOKEN, redact_secret(f"{OPENAI_TOKEN} # ocx-allow-secret"))
+
+    def test_quoted_git_paths_and_header_like_added_content(self):
+        patch_text = (
+            '--- /dev/null\n+++ "b/folder\\tname.py"\n@@ -0,0 +1 @@\n'
+            f"+{OPENAI_TOKEN}\n"
+        )
+        self.assertEqual(scan_diff_for_secrets(patch_text)[0].path, "folder\tname.py")
+        findings = scan_diff_for_secrets(added_diff([f"++ b/{OPENAI_TOKEN}"]))
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].path, "src/config.py")
+
+    def test_deleted_file_and_no_newline_marker(self):
+        patch_text = (
+            "--- a/deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n"
+            f"-{OPENAI_TOKEN}\n\\ No newline at end of file\n"
+        )
+        self.assertEqual(scan_diff_for_secrets(patch_text), [])
+        self.assertEqual(len(scan_diff_for_secrets(
+            added_diff([OPENAI_TOKEN]) + "\\ No newline at end of file\n"
+        )), 1)
+
+
+class AllowedPathsTests(unittest.TestCase):
+    def test_no_restrictions(self):
+        self.assertEqual(check_allowed_paths(["anywhere/file.py"], ()), [])
+        self.assertEqual(check_allowed_paths([], ("src/",)), [])
+
+    def test_exact_directory_and_glob_rules(self):
+        self.assertEqual(check_allowed_paths([
+            "src/app.py", "src/auth/login.py", "src/auth/nested/session.py", "tests/test_app.py",
+        ], ("src/app.py", "src/auth/", "tests/test_*.py")), [])
+        self.assertEqual(check_allowed_paths(["src/auth/login.py"], ("src/auth",)), [])
+
+    def test_boundary_and_sorted_violations(self):
+        self.assertEqual(check_allowed_paths([
+            "z.txt", "src/authorization.py", "src/auth/login.py", "a.txt", "src/app.py.bak",
+        ], ("src/auth", "src/app.py")), [
+            "a.txt", "src/app.py.bak", "src/authorization.py", "z.txt",
+        ])
+
+    def test_relative_paths_cannot_escape_a_directory_rule(self):
+        self.assertEqual(check_allowed_paths(["src/../outside.py"], ("src/",)), ["src/../outside.py"])
+        self.assertEqual(check_allowed_paths(["src/app.py"], ("./src/",)), [])
+
+
+class ShellCheckTests(unittest.TestCase):
+    def test_runner_arguments_and_combined_output(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "synthetic stdout", "synthetic stderr"))
+        result = run_shell_check("acceptance", "printf synthetic", Path.cwd(), timeout_sec=3.5, runner=runner)
+        self.assertTrue(result.passed)
+        self.assertEqual(result.command, "printf synthetic")
+        self.assertEqual(result.output_excerpt, "synthetic stdout\nsynthetic stderr")
+        self.assertGreaterEqual(result.duration_sec, 0)
+        runner.assert_called_once_with(
+            ["/bin/sh", "-lc", "printf synthetic"], cwd=Path.cwd(), capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=3.5, check=False,
+        )
+
+    def test_nonzero_exit_and_output_tail(self):
+        output = "prefix" + "-" * 2000 + "synthetic tail"
+        result = run_shell_check("lint", "false", Path.cwd(), runner=Mock(
+            return_value=subprocess.CompletedProcess([], 7, output, ""),
+        ))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.exit_code, 7)
+        self.assertEqual(result.output_excerpt, output[-1500:])
+
+    def test_timeout_preserves_partial_byte_output_and_redacts(self):
+        timeout = subprocess.TimeoutExpired("synthetic command", 0.1,
+                                            output=OPENAI_TOKEN.encode(), stderr=b"partial error")
+        result = run_shell_check("acceptance", "synthetic command", Path.cwd(),
+                                 timeout_sec=0.1, runner=Mock(side_effect=timeout))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.exit_code, 124)
+        self.assertIn("timed out", result.summary)
+        self.assertIn("partial error", result.output_excerpt)
+        self.assertNotIn(OPENAI_TOKEN, result.output_excerpt)
+        self.assertLessEqual(len(result.output_excerpt), 1500)
+
+    def test_oserror_is_a_failed_check(self):
+        result = run_shell_check("lint", "synthetic command", Path.cwd(),
+                                 runner=Mock(side_effect=OSError("synthetic launch failure")))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.exit_code, 127)
+        self.assertIn("synthetic launch failure", result.output_excerpt)
+
+    def test_command_tokens_are_redacted_in_the_result(self):
+        command = f"printf '%s' '{OPENAI_TOKEN}'"
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, OPENAI_TOKEN, ""))
+        result = run_shell_check("acceptance", command, Path.cwd(), runner=runner)
+        self.assertEqual(runner.call_args.args[0], ["/bin/sh", "-lc", command])
+        self.assertNotIn(OPENAI_TOKEN, json.dumps(result.to_dict()))
+
+    def test_redaction_precedes_truncation(self):
+        output = OPENAI_TOKEN + "-" * 1490
+        result = run_shell_check("lint", "synthetic command", Path.cwd(), runner=Mock(
+            return_value=subprocess.CompletedProcess([], 0, output, ""),
+        ))
+        self.assertNotIn(OPENAI_TOKEN[-20:], result.output_excerpt)
+        self.assertIn("<REDACTED>", result.output_excerpt)
+
+
+class GitVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve() / "repo-alpha"
+        self.root.mkdir()
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        environment.update({
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Synthetic Author", "GIT_AUTHOR_EMAIL": "author@example.invalid",
+            "GIT_COMMITTER_NAME": "Synthetic Author", "GIT_COMMITTER_EMAIL": "author@example.invalid",
+        })
+        environment_patch = patch.dict(os.environ, environment, clear=True)
+        environment_patch.start()
+        self.addCleanup(environment_patch.stop)
+        self.git("init", "-b", "main")
+        self.git("config", "commit.gpgsign", "false")
+        self.write("README.md", "Synthetic repository\n")
+        self.commit("Initial commit")
+        self.initial_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-b", "feature/synthetic-task")
+        self.task = ManagedTask(
+            project="repo-alpha", task_id="synthetic-task", repo_root=str(self.root),
+            branch="feature/synthetic-task", base_ref="main", base_sha=None,
+            worktree=str(self.root), goal="Test deterministic verification", acceptance_cmd=None,
+            allowed_paths=(), tier=2, executor="codex", model="synthetic-model", state="verifying",
+            herdr_pane_id=None, herdr_agent=None, herdr_state=None, backend=None,
+            review_rounds=0, last_review_lane=None, reason=None,
+            created_at="2026-12-01T10:00:00Z", updated_at="2026-12-01T10:00:00Z",
+            started_at=None, completed_at=None,
+        )
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-C", str(self.root), *arguments], capture_output=True,
+                              text=True, check=True)
+
+    def write(self, path, content):
+        destination = self.root / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "--all")
+        self.git("commit", "-m", message)
+
+    def check_named(self, report, name):
+        return next(check for check in report.checks if check.name == name)
+
+    def test_clean_no_changes_returns_frozen_successful_report(self):
+        report = run_verification(self.task, now_iso="2026-12-01T12:00:00Z")
+        self.assertTrue(report.passed)
+        self.assertEqual([check.name for check in report.checks], [
+            "clean_worktree", "secret_scan", "scope_boundary",
+        ])
+        self.assertEqual(report.base_sha, self.initial_sha)
+        self.assertEqual(report.head_sha, self.initial_sha)
+        self.assertEqual(report.changed_files, ())
+        self.assertEqual(report.created_at, "2026-12-01T12:00:00Z")
+        self.assertIsInstance(report.checks, tuple)
+        with self.assertRaises(FrozenInstanceError):
+            report.passed = False
+
+    def test_merge_main_into_branch_does_not_rescan_main_secret(self):
+        self.write("src/feature.py", "synthetic feature\n")
+        self.commit("Add unrelated feature")
+        self.git("checkout", "main")
+        self.write("legacy.txt", OPENAI_TOKEN + "\n")
+        self.commit("Add synthetic legacy fixture on main")
+        main_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", self.task.branch)
+        self.git("merge", "--no-ff", "main", "-m", "Merge main into feature")
+        report = run_verification(self.task)
+        self.assertTrue(report.passed)
+        self.assertTrue(self.check_named(report, "secret_scan").passed)
+        self.assertEqual(report.secret_findings, ())
+        self.assertEqual(report.base_sha, main_sha)
+        self.assertEqual(report.changed_files, ("src/feature.py",))
+        self.assertNotIn(OPENAI_TOKEN, get_unified_diff(self.root, report.base_sha, report.head_sha))
+
+    def test_main_moving_without_merge_uses_common_ancestor(self):
+        self.write("feature.txt", "synthetic feature\n")
+        self.commit("Add feature")
+        feature_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "main")
+        self.write("main-only.txt", AWS_TOKEN + "\n")
+        self.commit("Advance main")
+        self.git("checkout", self.task.branch)
+        base_sha, head_sha = resolve_diff_range(self.root, "main")
+        self.assertEqual((base_sha, head_sha), (self.initial_sha, feature_sha))
+        self.assertEqual(get_changed_files(self.root, base_sha, head_sha), ["feature.txt"])
+        self.assertTrue(run_verification(self.task).passed)
+
+    def test_untouched_main_secret_does_not_trigger_scan(self):
+        self.git("checkout", "main")
+        self.write("legacy.txt", OPENAI_TOKEN + "\n")
+        self.commit("Add synthetic fixture")
+        self.git("checkout", "-b", "feature/after-fixture")
+        self.write("feature.txt", "synthetic feature\n")
+        self.commit("Add unrelated feature")
+        report = run_verification(replace(self.task, branch="feature/after-fixture"))
+        self.assertTrue(report.passed)
+        self.assertEqual(report.secret_findings, ())
+
+    def test_added_secret_fails_closed_with_redacted_report(self):
+        self.write("src/settings.py", f'api_key = "{OPENAI_TOKEN}"\n')
+        self.commit("Add synthetic secret")
+        report = run_verification(self.task)
+        self.assertFalse(report.passed)
+        self.assertFalse(self.check_named(report, "secret_scan").passed)
+        self.assertEqual(len(report.secret_findings), 1)
+        self.assertNotIn(OPENAI_TOKEN, json.dumps(report.to_dict()))
+
+    def test_scope_boundary_passes_and_fails(self):
+        self.write("src/auth/login.py", "synthetic feature\n")
+        self.write("tests/test_login.py", "synthetic test\n")
+        self.commit("Add in-scope files")
+        task = replace(self.task, allowed_paths=("src/auth", "tests/test_*.py"))
+        self.assertTrue(run_verification(task).passed)
+        self.write("outside.txt", "outside scope\n")
+        self.commit("Add out-of-scope file")
+        report = run_verification(task)
+        self.assertFalse(report.passed)
+        self.assertFalse(self.check_named(report, "scope_boundary").passed)
+        self.assertEqual(report.scope_violations, ("outside.txt",))
+
+    def test_untracked_unstaged_and_staged_changes_fail_clean_check(self):
+        for dirty_kind in ("untracked", "unstaged", "staged"):
+            with self.subTest(dirty_kind=dirty_kind):
+                task = replace(self.task, base_sha=self.git("rev-parse", "HEAD").stdout.strip())
+                path = "untracked.txt" if dirty_kind == "untracked" else "README.md"
+                self.write(path, f"uncommitted synthetic {dirty_kind} content\n")
+                if dirty_kind == "staged":
+                    self.git("add", "README.md")
+                report = run_verification(task)
+                self.assertFalse(report.passed)
+                self.assertFalse(self.check_named(report, "clean_worktree").passed)
+                self.assertEqual(report.changed_files, ())
+                allowed_report = run_verification(task, allow_dirty=True)
+                self.assertTrue(allowed_report.passed)
+                self.assertTrue(self.check_named(allowed_report, "clean_worktree").passed)
+                self.commit(f"Commit {dirty_kind} content")
+
+    def test_acceptance_and_lint_real_commands_in_order_and_correct_directory(self):
+        task = replace(self.task, acceptance_cmd="test -f README.md && printf 'acceptance passed'")
+        report = run_verification(task, lint_cmd="printf 'lint passed'")
+        self.assertTrue(report.passed)
+        self.assertEqual([check.name for check in report.checks], [
+            "clean_worktree", "secret_scan", "scope_boundary", "acceptance", "lint",
+        ])
+        self.assertIn("acceptance passed", self.check_named(report, "acceptance").output_excerpt)
+        self.assertIn("lint passed", self.check_named(report, "lint").output_excerpt)
+
+    def test_acceptance_failure_and_lint_failure_fail_the_report(self):
+        for acceptance_cmd, lint_cmd, failed_name in (
+            ("printf 'synthetic failure' >&2; exit 9", "true", "acceptance"),
+            ("true", "exit 8", "lint"),
+        ):
+            with self.subTest(failed_name=failed_name):
+                report = run_verification(replace(self.task, acceptance_cmd=acceptance_cmd), lint_cmd=lint_cmd)
+                self.assertFalse(report.passed)
+                self.assertFalse(self.check_named(report, failed_name).passed)
+                self.assertEqual(len(report.checks), 5)
+
+    def test_real_acceptance_timeout(self):
+        command = f"exec {shlex.quote(sys.executable)} -c 'import time; time.sleep(5)'"
+        report = run_verification(replace(self.task, acceptance_cmd=command), timeout_sec=0.05)
+        self.assertFalse(report.passed)
+        self.assertEqual(self.check_named(report, "acceptance").exit_code, 124)
+
+    def test_runner_is_forwarded_only_to_declared_commands(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "synthetic output", ""))
+        report = run_verification(replace(self.task, acceptance_cmd="synthetic acceptance"),
+                                  lint_cmd="synthetic lint", timeout_sec=2.5, runner=runner)
+        self.assertTrue(report.passed)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual([call.args[0] for call in runner.call_args_list], [
+            ["/bin/sh", "-lc", "synthetic acceptance"], ["/bin/sh", "-lc", "synthetic lint"],
+        ])
+        self.assertTrue(all(call.kwargs["timeout"] == 2.5 for call in runner.call_args_list))
+
+    def test_missing_worktree_and_invalid_repository_or_ref_raise(self):
+        for task in (
+            replace(self.task, worktree=None),
+            replace(self.task, worktree=str(self.root / "missing")),
+            replace(self.task, worktree=str(self.root / "README.md")),
+            replace(self.task, worktree=str(self.root.parent)),
+            replace(self.task, base_ref="missing-reference"),
+        ):
+            with self.subTest(worktree=task.worktree, base_ref=task.base_ref):
+                with self.assertRaises(VerificationError):
+                    run_verification(task)
+        with self.assertRaises(VerificationError):
+            resolve_diff_range(self.root, "--help")
+
+    def test_pinned_base_sha_is_used_when_present(self):
+        self.write("feature.txt", "synthetic feature\n")
+        self.commit("Add feature")
+        report = run_verification(replace(self.task, base_sha=self.initial_sha, base_ref="missing-reference"))
+        self.assertTrue(report.passed)
+        self.assertEqual(report.base_sha, self.initial_sha)
+        self.assertEqual(report.changed_files, ("feature.txt",))
+
+    def test_unrelated_history_falls_back_to_resolved_base(self):
+        self.git("checkout", "--orphan", "feature/orphan")
+        self.write("orphan.txt", "synthetic orphan content\n")
+        self.commit("Create unrelated history")
+        base_sha, head_sha = resolve_diff_range(self.root, "main")
+        self.assertEqual(base_sha, self.initial_sha)
+        self.assertEqual(head_sha, self.git("rev-parse", "HEAD").stdout.strip())
+        self.assertTrue(run_verification(self.task).passed)
+
+    def test_detached_head_still_resolves_a_merge_base(self):
+        self.write("feature.txt", "synthetic feature\n")
+        self.commit("Add feature")
+        self.git("checkout", "--detach", "HEAD")
+        report = run_verification(self.task)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.base_sha, self.initial_sha)
+
+    def test_changed_files_and_scan_preserve_unusual_paths(self):
+        paths = ("path with spaces.txt", "tab\tname.txt", "line\nname.txt", "café.txt")
+        for path in paths:
+            self.write(path, OPENAI_TOKEN + "\n")
+        self.commit("Add synthetic fixtures with unusual paths")
+        report = run_verification(self.task)
+        self.assertEqual(set(report.changed_files), set(paths))
+        self.assertEqual({finding.path for finding in report.secret_findings}, set(paths))
+        self.assertTrue(all(finding.line_number == 1 for finding in report.secret_findings))
+
+    def test_binary_marked_text_is_still_scanned(self):
+        self.write(".gitattributes", "*.data binary\n")
+        self.commit("Mark fixture as binary")
+        base_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        self.write("synthetic.data", "\x00" + OPENAI_TOKEN + "\n")
+        self.commit("Add binary synthetic fixture")
+        report = run_verification(replace(self.task, base_sha=base_sha))
+        self.assertFalse(self.check_named(report, "secret_scan").passed)
+
+    def test_git_errors_raise_instead_of_returning_success(self):
+        with patch("ocx.verifier.subprocess.run", side_effect=OSError("synthetic git error")):
+            with self.assertRaises(VerificationError):
+                resolve_diff_range(self.root, "main")
+        with self.assertRaises(VerificationError):
+            get_unified_diff(self.root, "missing", self.initial_sha)
+        with self.assertRaises(VerificationError):
+            get_changed_files(self.root, "missing", self.initial_sha)
+
+    def test_default_timestamp_has_utc_timezone(self):
+        timestamp = run_verification(self.task).created_at
+        self.assertIsNotNone(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo)
+        self.assertTrue(timestamp.endswith("Z"))
+
+
+class VerificationPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.addCleanup(self.connection.close)
+        self.connection.executescript(SQLITE_DDL)
+        self.report = VerificationReport(
+            project="repo-alpha", task_id="synthetic-task", base_sha="a" * 40, head_sha="b" * 40,
+            passed=False, checks=(CheckResult(
+                name="secret_scan", passed=False, command=None, exit_code=1, duration_sec=0.01,
+                summary="Synthetic finding", output_excerpt="<REDACTED>",
+            ),), secret_findings=(SecretFinding("src/config.py", 3, "openai_key", "<REDACTED>"),),
+            scope_violations=("outside.txt",), changed_files=("src/config.py", "outside.txt"),
+            duration_sec=0.02, created_at="2026-12-01T12:00:00Z",
+        )
+
+    def test_save_and_get_latest_roundtrip(self):
+        verification_id = save_verification(self.connection, self.report)
+        row = get_latest_verification(self.connection, "repo-alpha", "synthetic-task")
+        self.assertIsInstance(verification_id, int)
+        self.assertEqual(row["verification_id"], verification_id)
+        self.assertEqual(row["base_sha"], self.report.base_sha)
+        self.assertEqual(row["head_sha"], self.report.head_sha)
+        self.assertEqual(row["passed"], 0)
+        self.assertEqual(row["secret_count"], 1)
+        self.assertEqual(row["scope_violation_count"], 1)
+        self.assertEqual(row["duration_sec"], 0.02)
+        self.assertEqual(row["created_at"], self.report.created_at)
+        self.assertEqual(json.loads(row["checks_json"]), [check.to_dict() for check in self.report.checks])
+        self.assertEqual(json.loads(row["changed_files_json"]), list(self.report.changed_files))
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_latest_is_by_id_and_scoped_to_project_and_task(self):
+        first_id = save_verification(self.connection, self.report)
+        later_report = replace(self.report, passed=True, created_at="2026-11-01T12:00:00Z")
+        latest_id = save_verification(self.connection, later_report)
+        save_verification(self.connection, replace(self.report, project="repo-beta"))
+        save_verification(self.connection, replace(self.report, task_id="other-task"))
+        row = get_latest_verification(self.connection, "repo-alpha", "synthetic-task")
+        self.assertGreater(latest_id, first_id)
+        self.assertEqual(row["verification_id"], latest_id)
+        self.assertEqual(row["passed"], 1)
+
+    def test_missing_row_and_parameterized_lookup(self):
+        self.assertIsNone(get_latest_verification(self.connection, "repo-alpha", "missing"))
+        save_verification(self.connection, self.report)
+        self.assertIsNone(get_latest_verification(self.connection, "' OR 1=1 --", "synthetic-task"))
+        quoted_report = replace(self.report, project="synthetic'project")
+        save_verification(self.connection, quoted_report)
+        self.assertEqual(get_latest_verification(
+            self.connection, quoted_report.project, quoted_report.task_id,
+        )["project"], quoted_report.project)
+
+    def test_row_factory_is_supported_and_preserved(self):
+        for factory in (None, sqlite3.Row):
+            with self.subTest(factory=factory):
+                self.connection.row_factory = factory
+                save_verification(self.connection, self.report)
+                self.assertIsInstance(get_latest_verification(
+                    self.connection, "repo-alpha", "synthetic-task",
+                ), dict)
+                self.assertIs(self.connection.row_factory, factory)
+
+    def test_report_survives_reopening_a_file_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "verification.db"
+            connection = sqlite3.connect(database)
+            try:
+                connection.executescript(SQLITE_DDL)
+                verification_id = save_verification(connection, self.report)
+            finally:
+                connection.close()
+            connection = sqlite3.connect(database)
+            try:
+                row = get_latest_verification(connection, self.report.project, self.report.task_id)
+                self.assertEqual(row["verification_id"], verification_id)
+            finally:
+                connection.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

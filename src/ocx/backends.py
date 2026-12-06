@@ -1,0 +1,532 @@
+"""Select and launch harness plans in panes, subprocesses, or containers."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+import json
+import os
+import re
+import shutil
+import subprocess
+from typing import Any, Literal
+
+from .schema import BackendHandle, LaunchPlan
+
+_HERDR_PROMPT_FLAGS = frozenset({
+    "-p", "--print", "-i", "--prompt-interactive", "--prompt", "--message",
+    "--query", "--instruction", "--task",
+})
+_HERDR_BOOL_SWITCHES = frozenset({
+    "--read-only", "--readonly", "--restricted", "--isolated", "--offline",
+    "--no-network", "--ephemeral", "--strict",
+})
+_HERDR_KNOWN_VALUE_OPTS = frozenset({
+    "--model", "-m", "--effort", "--mode", "--dir", "--cd", "-C", "-s", "-c",
+    "--config", "--profile", "--agent", "--project", "--system", "--system-prompt",
+    "--append-system-prompt", "--output-format", "--input-format", "--permission-mode",
+    "--permission-prompts", "--allowedTools", "--add-dir", "--settings", "--log-file",
+}) | _HERDR_PROMPT_FLAGS
+_HERDR_PROMPT_EQ_PREFIXES = (
+    "--prompt-interactive=", "--prompt=", "--message=", "-i=", "--print=",
+)
+
+
+class BackendError(RuntimeError):
+    """A runtime could not launch the worker."""
+
+
+class RuntimeBackend(ABC):
+    """Execute a launch plan without choosing the coding harness."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Return the runtime name."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return whether this runtime can accept a launch."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+    ) -> BackendHandle:
+        """Launch the worker and return its runtime identity."""
+        raise NotImplementedError
+
+
+class HerdrBackend(RuntimeBackend):
+    """Create a Herdr pane and start its coding harness."""
+
+    name = "herdr"
+
+    def __init__(
+        self,
+        *,
+        runner: Callable[..., Any] = subprocess.run,
+        which: Callable[[str], str | None] = shutil.which,
+        env: Mapping[str, str] | None = None,
+        workspace_id: str | None = None,
+        session_name: str | None = None,
+        mode: Literal["split", "tab"] = "tab",
+        direction: Literal["right", "down"] = "right",
+        timeout_sec: float = 45.0,
+    ) -> None:
+        if mode not in ("split", "tab"):
+            raise ValueError(f"Unknown Herdr mode: {mode!r}")
+        if direction not in ("right", "down"):
+            raise ValueError(f"Unknown Herdr direction: {direction!r}")
+        self._runner = runner
+        self._which = which
+        self._env = dict(os.environ if env is None else env)
+        self.workspace_id = workspace_id
+        self.session_name = session_name
+        self.mode = mode
+        self.direction = direction
+        self.timeout_sec = timeout_sec
+
+    def is_available(self) -> bool:
+        if self._which("herdr") is None:
+            return False
+        if self._env.get("HERDR_ENV") == "1" or self._env.get("HERDR_SOCKET_PATH"):
+            return True
+        if (self.workspace_id is not None or self.session_name is not None) and self._runner is subprocess.run:
+            from .herdr import list_running_sessions
+
+            return bool(list_running_sessions(runner=self._runner))
+        return False
+
+    @staticmethod
+    def _sanitize_agent_name(task_id: str) -> str:
+        agent_name = re.sub(r"[^a-z0-9_-]", "-", task_id.lower())
+        if not agent_name or not ("a" <= agent_name[0] <= "z"):
+            agent_name = "t-" + agent_name
+        return agent_name[:32]
+
+    @staticmethod
+    def _parse_pane_id(stdout: str) -> str | None:
+        try:
+            payload = json.loads(stdout)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return None
+        for field_name in ("root_pane", "pane"):
+            pane = result.get(field_name)
+            pane_id = pane.get("pane_id") if isinstance(pane, dict) else pane
+            if isinstance(pane_id, str) and pane_id.strip():
+                return pane_id.strip()
+        return None
+
+    def _control_env(self, plan: LaunchPlan) -> dict[str, str]:
+        merged = dict(plan.env)
+        for key in ("HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID"):
+            if key in self._env and key not in merged:
+                merged[key] = self._env[key]
+        return merged
+
+    def _run(self, command: list[str], plan: LaunchPlan) -> Any:
+        try:
+            return self._runner(
+                command, capture_output=True, text=True, timeout=self.timeout_sec,
+                env=self._control_env(plan),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise BackendError(f"Herdr command failed: {error}") from error
+
+    @staticmethod
+    def _failure_reason(result: Any) -> str:
+        return (
+            (result.stderr or "").strip()
+            or (result.stdout or "").strip()
+            or f"exit code {result.returncode}"
+        )
+
+    def _herdr_prefix(self) -> list[str]:
+        if self.session_name:
+            return ["herdr", "--session", self.session_name]
+        if self._runner is subprocess.run:
+            from .herdr import list_running_sessions, resolve_session_for_workspace
+
+            if self.workspace_id is not None:
+                owner = resolve_session_for_workspace(self.workspace_id, runner=self._runner)
+                if owner:
+                    return ["herdr", "--session", owner]
+            elif not (self._env.get("HERDR_ENV") == "1" or self._env.get("HERDR_SOCKET_PATH")):
+                running = list_running_sessions(runner=self._runner)
+                if "work" in running:
+                    return ["herdr", "--session", "work"]
+                if len(running) == 1:
+                    return ["herdr", "--session", running[0]]
+        return ["herdr"]
+
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+    ) -> BackendHandle:
+        """Start a pane worker across the owning Herdr session and verify liveness."""
+        prefix = self._herdr_prefix()
+        env_flags = [
+            argument
+            for name, value in plan.env.items()
+            if name.startswith("OCX_")
+            for argument in ("--env", f"{name}={value}")
+        ]
+        if self.mode == "tab":
+            create_command = [
+                *prefix, "tab", "create", "--cwd", plan.cwd,
+                "--label", task_id, "--no-focus", *env_flags,
+            ]
+            if self.workspace_id is not None:
+                create_command.extend(("--workspace", self.workspace_id))
+        else:
+            create_command = [
+                *prefix, "pane", "split", "--cwd", plan.cwd,
+                "--direction", self.direction, "--no-focus", *env_flags,
+            ]
+        created = self._run(create_command, plan)
+        if created.returncode != 0:
+            raise BackendError(
+                f"Herdr pane creation failed: {self._failure_reason(created)}"
+            )
+        pane_id = self._parse_pane_id(created.stdout)
+        if pane_id is None:
+            raise BackendError("Herdr pane creation returned no valid pane ID.")
+
+        agent_name = self._sanitize_agent_name(task_id)
+        # Identify the prompt before splitting; trailing option values may contain newlines too.
+        kinds = ["positional"] * len(plan.herdr_args)
+        idx = 0
+        while idx < len(plan.herdr_args):
+            argument = plan.herdr_args[idx]
+            if argument == "--":
+                kinds[idx] = "bool_flag"
+                break
+            elif argument in _HERDR_BOOL_SWITCHES:
+                kinds[idx] = "bool_flag"
+            elif argument in _HERDR_KNOWN_VALUE_OPTS and idx + 1 < len(plan.herdr_args):
+                kinds[idx] = "opt_flag"
+                kinds[idx + 1] = "opt_val"
+                idx += 2
+                continue
+            elif plan.prompt_text is not None and argument == plan.prompt_text and not any(
+                argument == f"{pfx}{plan.prompt_text}" for pfx in _HERDR_PROMPT_EQ_PREFIXES
+            ):
+                # A known prompt remains positional even when its text looks like an option.
+                pass
+            elif argument.startswith("-") and "=" in argument:
+                kinds[idx] = "opt_eq"
+            elif argument in _HERDR_KNOWN_VALUE_OPTS:
+                kinds[idx] = "opt_flag"
+            elif argument.startswith("-"):
+                kinds[idx] = "unknown_flag"
+            idx += 1
+
+        prompt_slot: tuple[int, int, str] | None = None
+        if plan.herdr_prompt_slot is not None:
+            rm_start, rm_end = plan.herdr_prompt_slot
+            prompt_val = plan.prompt_text if plan.prompt_text is not None else plan.herdr_args[rm_end - 1]
+            prompt_slot = (rm_start, rm_end, prompt_val)
+        elif plan.prompt_text is not None:
+            for idx, argument in enumerate(plan.herdr_args):
+                if kinds[idx] == "opt_eq" and any(
+                    argument == f"{pfx}{plan.prompt_text}" for pfx in _HERDR_PROMPT_EQ_PREFIXES
+                ):
+                    prompt_slot = (idx, idx + 1, plan.prompt_text)
+                    break
+                if argument != plan.prompt_text:
+                    continue
+                if idx > 0 and kinds[idx - 1] == "unknown_flag":
+                    # An unknown option may require this value; keep both intact.
+                    prompt_slot = None
+                    break
+                if kinds[idx] == "opt_val" and plan.herdr_args[idx - 1] in _HERDR_PROMPT_FLAGS:
+                    prompt_slot = (idx - 1, idx + 1, plan.prompt_text)
+                    break
+                elif kinds[idx] == "positional" and prompt_slot is None:
+                    prompt_slot = (idx, idx + 1, plan.prompt_text)
+        elif plan.herdr_args:
+            last_idx = len(plan.herdr_args) - 1
+            last_arg = plan.herdr_args[last_idx]
+            if last_arg.startswith(_HERDR_PROMPT_EQ_PREFIXES):
+                prompt_slot = (last_idx, last_idx + 1, last_arg.split("=", 1)[1])
+            elif len(plan.herdr_args) >= 2:
+                if kinds[last_idx] == "opt_val" and plan.herdr_args[last_idx - 1] in _HERDR_PROMPT_FLAGS:
+                    prompt_slot = (last_idx - 1, last_idx + 1, last_arg)
+                elif kinds[last_idx] == "positional":
+                    prompt_slot = (last_idx, last_idx + 1, last_arg)
+
+        start_args = plan.herdr_args
+        prompt_to_send = None
+        if self._runner is subprocess.run and prompt_slot is not None:
+            rm_start, rm_end, prompt_val = prompt_slot
+            is_positional_slot = (
+                rm_end - rm_start == 1
+                and not plan.herdr_args[rm_start].startswith(_HERDR_PROMPT_EQ_PREFIXES)
+            )
+            if len(prompt_val) > 200 or "\n" in prompt_val or (is_positional_slot and prompt_val.startswith("-")):
+                start_args = (*plan.herdr_args[:rm_start], *plan.herdr_args[rm_end:])
+                prompt_to_send = prompt_val
+
+        try:
+            started = self._run([
+                *prefix, "agent", "start", agent_name,
+                "--kind", plan.herdr_kind, "--pane", pane_id, "--", *start_args,
+            ], plan)
+            launch_method = "agent start"
+            if started.returncode != 0:
+                if self._runner is subprocess.run:
+                    existing = self._run([*prefix, "agent", "get", pane_id], plan)
+                    if existing.returncode == 0:
+                        raise BackendError(
+                            f"Agent in pane {pane_id} is blocked on a startup dialog (e.g. folder trust): "
+                            f"{self._failure_reason(started)}"
+                        )
+                fallback = self._run([*prefix, "pane", "run", pane_id, *plan.argv], plan)
+                if fallback.returncode != 0:
+                    raise BackendError(
+                        f"Herdr agent start failed: {self._failure_reason(started)}. "
+                        f"Herdr pane run failed: {self._failure_reason(fallback)}"
+                    )
+                launch_method = "pane run"
+            elif prompt_to_send:
+                delivered = self._run([*prefix, "agent", "prompt", pane_id, prompt_to_send], plan)
+                if delivered.returncode != 0:
+                    raise BackendError(
+                        f"Herdr agent started in {pane_id}, but prompt delivery failed: "
+                        f"{self._failure_reason(delivered)}"
+                    )
+
+            if self._runner is subprocess.run:
+                probe = self._run([*prefix, "agent", "get", pane_id], plan)
+                if probe.returncode != 0:
+                    tail = self._run([*prefix, "pane", "read", pane_id, "--lines", "12"], plan)
+                    snippet = (tail.stdout or "").strip()
+                    detail = snippet if snippet else self._failure_reason(probe)
+                    raise BackendError(
+                        f"No live {plan.herdr_kind} agent in Herdr pane {pane_id} after launch:\n{detail}"
+                    )
+        except BackendError:
+            if self._runner is subprocess.run:
+                try:
+                    self._run([*prefix, "pane", "close", pane_id], plan)
+                except BackendError:
+                    pass
+            raise
+
+        return BackendHandle(
+            backend=self.name,
+            pane_id=pane_id,
+            message=f"Started task {task_id} in pane {pane_id} with {launch_method}.",
+        )
+
+
+class SubprocessBackend(RuntimeBackend):
+    """Start a harness process directly when no terminal runtime is needed."""
+
+    name = "subprocess"
+
+    def __init__(self, *, popen: Callable[..., Any] = subprocess.Popen) -> None:
+        self._popen = popen
+
+    def is_available(self) -> bool:
+        return True
+
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+    ) -> BackendHandle:
+        try:
+            process = self._popen(
+                plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=not wait,
+            )
+            if wait:
+                process.wait()
+        except OSError as error:
+            raise BackendError(f"Subprocess launch failed: {error}") from error
+        return BackendHandle(
+            backend=self.name,
+            pid=process.pid,
+            exit_code=process.returncode if wait else None,
+            message=f"{'Finished' if wait else 'Started'} task {task_id} as PID {process.pid}.",
+        )
+
+
+class InPlaceBackend(RuntimeBackend):
+    """Run the harness interactively inside the current terminal/Ghostty window (zero new windows)."""
+
+    name = "inplace"
+
+    def __init__(
+        self,
+        *,
+        runner: Callable[..., Any] = subprocess.run,
+        isatty: Callable[[], bool] | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        import sys
+
+        self._runner = runner
+        self._isatty = isatty or (lambda: bool(sys.stdin.isatty() and sys.stdout.isatty()))
+        self._env = dict(os.environ if env is None else env)
+
+    def is_available(self) -> bool:
+        return bool(self._isatty())
+
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = True,
+    ) -> BackendHandle:
+        pane_id = (self._env.get("HERDR_PANE_ID") or "").strip() or None
+        try:
+            completed = self._runner(plan.argv, cwd=plan.cwd, env=plan.env)
+            code = getattr(completed, "returncode", 0)
+        except KeyboardInterrupt:
+            code = 130
+        except OSError as error:
+            raise BackendError(f"In-place launch failed: {error}") from error
+        return BackendHandle(
+            backend=self.name,
+            pane_id=pane_id,
+            exit_code=code,
+            message=f"Finished in-place session for {task_id} (exit {code}).",
+        )
+
+
+
+
+class ExecutorPoolBackend(RuntimeBackend):
+    name = "pool"
+
+    def __init__(
+        self,
+        *,
+        tab_substr: str | None = None,
+        reserved_panes: set[str] | None = None,
+        ocx_argv_builder: Callable[[str], list[str]] | None = None,
+        runner: Callable[..., Any] = subprocess.run,
+        timeout_sec: float = 20.0,
+    ) -> None:
+        from .herdr import resolve_pool_tab
+
+        self.tab_substr = resolve_pool_tab(tab_substr)
+        self.reserved_panes = set(reserved_panes or ())
+        self._ocx_argv_builder = ocx_argv_builder
+        self._runner = runner
+        self.timeout_sec = timeout_sec
+
+    def is_available(self) -> bool:
+        from .herdr import inspect_executor_pool
+
+        return bool(inspect_executor_pool(tab_substr=self.tab_substr, runner=self._runner))
+
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+    ) -> BackendHandle:
+        import shlex
+        import time
+        from .herdr import find_free_executor_pool_pane
+
+        slot, total = find_free_executor_pool_pane(
+            tab_substr=self.tab_substr,
+            reserved_panes=self.reserved_panes,
+            runner=self._runner,
+        )
+        if slot is None:
+            if total == 0:
+                raise BackendError(
+                    f"No Herdr tabs matching {self.tab_substr!r} found "
+                    "(set PITLOOP_POOL_TAB or pass --pool-tab to match your executor tab label)."
+                )
+            raise BackendError(
+                f"All {total} executor pool panes in {self.tab_substr!r} are occupied; "
+                "close a finished worker pane first."
+            )
+
+        sess = str(slot["session"])
+        pane_id = str(slot["pane_id"])
+        tab_label = str(slot["tab_label"])
+        if self._ocx_argv_builder is not None:
+            cmd_tokens = self._ocx_argv_builder(pane_id)
+        else:
+            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
+            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor, "--model", plan.model]
+        shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
+
+        sent = self._runner(
+            ["herdr", "--session", sess, "pane", "run", pane_id, shell_line],
+            capture_output=True, text=True, timeout=5.0,
+        )
+        if sent.returncode != 0:
+            detail = (sent.stderr or sent.stdout or f"exit {sent.returncode}").strip()
+            raise BackendError(f"Failed sending launch to pool pane {pane_id}: {detail}")
+
+        if self._runner is subprocess.run:
+            deadline = time.monotonic() + self.timeout_sec
+            started_ok = False
+            while time.monotonic() < deadline:
+                probe = self._runner(
+                    ["herdr", "--session", sess, "agent", "get", pane_id],
+                    capture_output=True, text=True, timeout=2.0,
+                )
+                if probe.returncode == 0:
+                    started_ok = True
+                    break
+                time.sleep(0.4)
+            if not started_ok:
+                tail = self._runner(
+                    ["herdr", "--session", sess, "pane", "read", pane_id, "--lines", "10"],
+                    capture_output=True, text=True, timeout=2.0,
+                )
+                snippet = (tail.stdout or "").strip()
+                raise BackendError(
+                    f"Dispatched into {tab_label} ({pane_id}), but no live {plan.herdr_kind} agent detected within "
+                    f"{self.timeout_sec:.0f}s:\n{snippet}"
+                )
+
+        return BackendHandle(
+            backend=self.name,
+            pane_id=pane_id,
+            message=f"Started {task_id} in {tab_label} ({pane_id}).",
+        )
+
+
+def select_backend(
+    preferred: str = "auto",
+    *,
+    spawn: bool = False,
+    herdr_backend: HerdrBackend | None = None,
+    subprocess_backend: SubprocessBackend | None = None,
+    inplace_backend: InPlaceBackend | None = None,
+    container_backend: RuntimeBackend | None = None,
+) -> RuntimeBackend:
+    if preferred not in ("auto", "inplace", "pool", "herdr", "subprocess", "container"):
+        raise ValueError(f"Unknown backend: {preferred!r}")
+    if preferred == "container":
+        if container_backend is None:
+            from .containers import ContainerBackend
+
+            container_backend = ContainerBackend()
+        if not container_backend.is_available():
+            raise BackendError(
+                "Docker/OrbStack is unavailable. Install Docker or OrbStack and start "
+                "its Docker engine, or select the subprocess backend."
+            )
+        return container_backend
+    if preferred == "inplace":
+        return inplace_backend if inplace_backend is not None else InPlaceBackend()
+    if preferred == "auto" and not spawn and inplace_backend is not None and inplace_backend.is_available():
+        return inplace_backend
+    if preferred != "subprocess":
+        herdr = herdr_backend if herdr_backend is not None else HerdrBackend()
+        if herdr.is_available():
+            return herdr
+        if preferred == "herdr":
+            raise BackendError(
+                "Herdr is unavailable in this window. Run inside a Herdr pane, pass --herdr-session <name>, "
+                "or omit --backend herdr to run in this terminal."
+            )
+    return subprocess_backend if subprocess_backend is not None else SubprocessBackend()

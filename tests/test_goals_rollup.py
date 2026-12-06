@@ -1,0 +1,456 @@
+"""Hermetic tests for rollback-safe Goals Rollup sidecar tables, state machine, reconciler, and CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from ocx import cli
+from ocx.contracts import build_contract
+from ocx.reconciler import read_state, reconcile_state, write_state_atomic
+from ocx.schema import GoalSummary, StateSnapshot
+from ocx.state_machine import GoalNotFoundError, TaskNotFoundError, TaskStateMachine
+
+EXPECTED_TASKS_COLUMNS = [
+    "project",
+    "task_id",
+    "repo_root",
+    "branch",
+    "base_ref",
+    "base_sha",
+    "worktree",
+    "goal",
+    "acceptance_cmd",
+    "allowed_paths_json",
+    "tier",
+    "executor",
+    "model",
+    "state",
+    "herdr_pane_id",
+    "herdr_agent",
+    "herdr_state",
+    "backend",
+    "review_rounds",
+    "last_review_lane",
+    "reason",
+    "created_at",
+    "updated_at",
+    "started_at",
+    "completed_at",
+]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(parent: Path, name: str = "repo-alpha") -> Path:
+    repo = parent / name
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+class GoalsRollupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "ocx.db"
+        self.state_path = self.root / "state.json"
+
+        # Keep CLI status/clean tests 100% hermetic from any live terminal multiplexer.
+        p1 = mock.patch("ocx.cli.list_all_live_pane_ids", return_value=None)
+        p2 = mock.patch("ocx.cli.list_herdr_agents", return_value=[])
+        p3 = mock.patch("ocx.cli.ensure_claude_worktree_trusted", return_value=None)
+        for patcher in (p1, p2, p3):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--db", str(self.db_path), "--state-out", str(self.state_path), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_tasks_table_columns_unchanged_and_sidecar_tables_present(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            task_cols = [
+                row[1]
+                for row in machine.connection.execute("PRAGMA table_info(tasks)").fetchall()
+            ]
+            self.assertEqual(task_cols, EXPECTED_TASKS_COLUMNS)
+
+            goal_cols = [
+                row[1]
+                for row in machine.connection.execute("PRAGMA table_info(goals)").fetchall()
+            ]
+            self.assertEqual(
+                goal_cols,
+                [
+                    "goal_id",
+                    "title",
+                    "project",
+                    "wave_branch",
+                    "planned_sessions",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                ],
+            )
+
+            link_cols = [
+                row[1]
+                for row in machine.connection.execute("PRAGMA table_info(task_goals)").fetchall()
+            ]
+            self.assertEqual(link_cols, ["project", "task_id", "goal_id", "merged_at"])
+
+    def test_empty_goals_omits_goals_key_for_backward_compatibility(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            contract = build_contract(
+                task_id="t-solo",
+                project="repo-alpha",
+                repo_root=str(self.root / "repo-alpha"),
+                goal="Standalone task",
+            )
+            machine.create_task(contract, now_iso="2026-12-01T10:00:00Z")
+
+        raw_state = read_state(self.state_path)
+        self.assertIsNotNone(raw_state)
+        assert raw_state is not None
+        self.assertNotIn("goals", raw_state)
+
+        code, out, err = self._run_cli(["status", "--json"])
+        self.assertEqual(code, 0, err)
+        parsed = json.loads(out)
+        self.assertNotIn("goals", parsed)
+
+        # StateSnapshot with empty list also omits "goals".
+        empty_snap = StateSnapshot(
+            version=1,
+            updated_at="2026-12-01T10:00:00Z",
+            counts={"needs_you": 0, "ready_to_merge": 0, "running": 0, "failed": 0},
+            tasks=[],
+            goals=[],
+        )
+        self.assertNotIn("goals", empty_snap.to_dict())
+
+    def test_reconciler_round_trips_goals_atomically(self) -> None:
+        summary = GoalSummary(
+            goal_id="goal-rt",
+            title="Round-trip goal",
+            project="repo-alpha",
+            wave_branch="wave/w1",
+            planned=4,
+            running=1,
+            ready=1,
+            merged=1,
+            needs_you=1,
+            failed=0,
+        )
+        snap = reconcile_state([], [], now_iso="2026-12-01T12:00:00Z", goals=[summary])
+        write_state_atomic(snap, self.state_path)
+        loaded = read_state(self.state_path)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["goals"], [summary.to_dict()])
+
+    def test_full_goal_rollup_counts_sqlite_state_json_and_cli_status(self) -> None:
+        repo = _init_repo(self.root, "repo-alpha")
+
+        code, out, err = self._run_cli([
+            "goal", "create", "ship-v2",
+            "--title", "Ship release v2",
+            "--project", "repo-alpha",
+            "--wave", "wave/v2",
+            "--planned", "5",
+            "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(created["goal_id"], "ship-v2")
+        self.assertEqual(created["planned_sessions"], 5)
+        self.assertEqual(created["status"], "active")
+
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            for tid, state in (
+                ("t-run", "running"),
+                ("t-need", "needs_you"),
+                ("t-ready", "ready_to_merge"),
+                ("t-fail", "failed"),
+                ("t-clean", "ready_to_merge"),
+            ):
+                contract = build_contract(
+                    task_id=tid,
+                    project="repo-alpha",
+                    repo_root=str(repo),
+                    goal=f"Work on {tid}",
+                )
+                machine.create_task(contract, publish=False, now_iso="2026-12-01T10:00:00Z")
+                machine.transition_task(
+                    "repo-alpha", tid, "running", source="test", publish=False, now_iso="2026-12-01T10:01:00Z"
+                )
+                if state != "running":
+                    machine.transition_task(
+                        "repo-alpha", tid, state, source="test", publish=False, now_iso="2026-12-01T10:02:00Z"
+                    )
+                machine.link_task_to_goal("ship-v2", "repo-alpha", tid, publish=False, now_iso="2026-12-01T10:02:30Z")
+
+            # Clean/archive t-clean via source="clean" -> automatically sets task_goals.merged_at!
+            machine.transition_task(
+                "repo-alpha",
+                "t-clean",
+                "archived",
+                source="clean",
+                reason="worktree removed and archived",
+                publish=True,
+                now_iso="2026-12-01T10:05:00Z",
+            )
+
+            merged_at_row = machine.connection.execute(
+                "SELECT merged_at FROM task_goals WHERE project = ? AND task_id = ?",
+                ("repo-alpha", "t-clean"),
+            ).fetchone()
+            self.assertEqual(merged_at_row["merged_at"], "2026-12-01T10:05:00Z")
+
+            summaries = machine.list_goals()
+            self.assertEqual(len(summaries), 1)
+            expected = GoalSummary(
+                goal_id="ship-v2",
+                title="Ship release v2",
+                project="repo-alpha",
+                wave_branch="wave/v2",
+                planned=5,
+                running=1,
+                ready=1,
+                merged=1,
+                needs_you=1,
+                failed=1,
+            )
+            self.assertEqual(summaries[0], expected)
+
+        # Assert exact counts in state.json
+        state = read_state(self.state_path)
+        self.assertIsNotNone(state)
+        assert state is not None
+        self.assertEqual(state["goals"], [expected.to_dict()])
+
+        # Assert exact counts in `ocx status --json`
+        code, status_json_out, err = self._run_cli(["status", "--json"])
+        self.assertEqual(code, 0, err)
+        status_payload = json.loads(status_json_out)
+        self.assertEqual(status_payload["goals"], [expected.to_dict()])
+
+        # Assert human `ocx status` prints compact Goals: header
+        code, status_text, err = self._run_cli(["status"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Goals:", status_text)
+        self.assertIn("ship-v2: 1/5 merged · 1 live · 1 ready · 1 needs_you · 1 failed", status_text)
+
+        # Assert `ocx goal status ship-v2 --json` returns detailed rollup + linked tasks
+        code, gstat_out, err = self._run_cli(["goal", "status", "ship-v2", "--json"])
+        self.assertEqual(code, 0, err)
+        gstat = json.loads(gstat_out)
+        self.assertEqual(gstat["merged"], 1)
+        self.assertEqual(gstat["planned"], 5)
+        self.assertEqual(len(gstat["tasks"]), 5)
+
+        # Assert `ocx goal status` (no id) returns active goals
+        code, all_gstat_out, err = self._run_cli(["goal", "status", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(all_gstat_out)["goals"], [expected.to_dict()])
+
+    def test_cut_with_goal_id_links_automatically_and_rejects_unknown_goal(self) -> None:
+        repo = _init_repo(self.root, "repo-alpha")
+
+        code, _, err = self._run_cli([
+            "goal", "create", "wave-1", "--title", "Wave 1", "--project", "repo-alpha", "--planned", "2",
+        ])
+        self.assertEqual(code, 0, err)
+
+        # Cutting with an unknown goal fails cleanly without creating a worktree.
+        bad_wt = self.root / "wt-bad"
+        code, _, err = self._run_cli([
+            "cut", "pkt-bad",
+            "--repo", str(repo),
+            "--worktree", str(bad_wt),
+            "--goal", "Should fail",
+            "--goal-id", "does-not-exist",
+            "--executor", "claude",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("Goal not found", err)
+        self.assertFalse(bad_wt.exists())
+
+        # Cutting with a valid --goal-id links the task immediately and publishes state.json.
+        wt = self.root / "wt-ok"
+        code, out, err = self._run_cli([
+            "cut", "pkt-ok",
+            "--repo", str(repo),
+            "--worktree", str(wt),
+            "--goal", "Implement linked task",
+            "--goal-id", "wave-1",
+            "--executor", "claude",
+            "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        cut_payload = json.loads(out)
+        self.assertEqual(cut_payload["goal_link"]["goal_id"], "wave-1")
+        self.assertEqual(cut_payload["goal_link"]["task_id"], "pkt-ok")
+
+        # Verify task_goals row and state.json
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            linked = machine.list_goal_tasks("wave-1")
+            self.assertEqual(len(linked), 1)
+            self.assertEqual(linked[0]["task_id"], "pkt-ok")
+
+        state = read_state(self.state_path)
+        assert state is not None
+        self.assertEqual(len(state["goals"]), 1)
+        self.assertEqual(state["goals"][0]["goal_id"], "wave-1")
+        self.assertEqual(state["goals"][0]["planned"], 2)
+
+    def test_planned_scales_up_when_more_tasks_linked_than_planned_sessions(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            machine.create_goal("scale-g", "Auto-scale planned", planned_sessions=2)
+            for idx in range(1, 5):
+                tid = f"task-{idx}"
+                c = build_contract(task_id=tid, project="repo-alpha", repo_root="/tmp/repo-alpha", goal=tid)
+                machine.create_task(c, publish=False)
+                if idx == 1:
+                    machine.transition_task("repo-alpha", tid, "running", source="test", publish=False)
+                    machine.transition_task("repo-alpha", tid, "verifying", source="test", publish=False)
+                elif idx == 2:
+                    machine.transition_task("repo-alpha", tid, "running", source="test", publish=False)
+                    machine.transition_task("repo-alpha", tid, "reviewing", source="test", publish=False)
+                elif idx == 3:
+                    machine.transition_task("repo-alpha", tid, "held", source="hold", reason="waiting", publish=False)
+                # idx == 4 remains queued
+                machine.link_task_to_goal("scale-g", "repo-alpha", tid, publish=False)
+
+            machine.publish_state()
+            summaries = machine.list_goals()
+            self.assertEqual(len(summaries), 1)
+            g = summaries[0]
+            self.assertEqual(g.planned, 4)  # max(2, 4)
+            self.assertEqual(g.running, 2)  # verifying + reviewing
+            self.assertEqual(g.needs_you, 1)  # held
+            self.assertEqual(g.ready, 0)
+            self.assertEqual(g.merged, 0)
+            self.assertEqual(g.failed, 0)
+
+    def test_goal_lifecycle_update_done_filtering_link_merged_and_clean_merged(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            machine.create_goal("g-done", "Finish milestone", project="repo-alpha", planned_sessions=2)
+            for tid in ("t-1", "t-2"):
+                c = build_contract(task_id=tid, project="repo-alpha", repo_root="/tmp/repo-alpha", goal=tid)
+                machine.create_task(c, publish=False)
+                machine.transition_task("repo-alpha", tid, "running", source="test", publish=False)
+                machine.link_task_to_goal("g-done", "repo-alpha", tid, publish=False)
+
+            # Explicit CLI `goal link --merged` marks merged even before archive
+            code, link_out, err = self._run_cli([
+                "goal", "link", "g-done", "t-1", "--project", "repo-alpha", "--merged", "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            self.assertIsNotNone(json.loads(link_out)["merged_at"])
+
+            # `clean:merged` transition automatically marks t-2 merged
+            machine.transition_task(
+                "repo-alpha", "t-2", "archived", source="clean:merged", now_iso="2026-12-01T11:00:00Z",
+            )
+
+            g = machine.list_goals()[0]
+            self.assertEqual((g.merged, g.running, g.planned), (2, 0, 2))
+
+            # Update goal to done via CLI -> excluded from active state.json & default list, included with --all
+            code, upd_out, err = self._run_cli([
+                "goal", "update", "g-done", "--status", "done", "--title", "Milestone complete", "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(upd_out)["status"], "done")
+            self.assertEqual(json.loads(upd_out)["title"], "Milestone complete")
+
+            state = read_state(self.state_path)
+            assert state is not None
+            self.assertNotIn("goals", state)
+
+            code, list_active, err = self._run_cli(["goal", "list", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(list_active), [])
+
+            code, list_all, err = self._run_cli(["goal", "list", "--all", "--json"])
+            self.assertEqual(code, 0, err)
+            all_rows = json.loads(list_all)
+            self.assertEqual(len(all_rows), 1)
+            self.assertEqual(all_rows[0]["goal_id"], "g-done")
+            self.assertEqual(all_rows[0]["merged"], 2)
+
+    def test_goal_validation_and_error_handling(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            for bad_id in ("", "has space", "bad/slash", "semi;colon"):
+                with self.assertRaises(ValueError):
+                    machine.create_goal(bad_id, "Valid title")
+            with self.assertRaises(ValueError):
+                machine.create_goal("ok-id", "   ")
+            with self.assertRaises(ValueError):
+                machine.create_goal("ok-id", "Valid", planned_sessions=-1)
+
+            machine.create_goal("ok-id", "Valid")
+            with self.assertRaises(ValueError):
+                machine.create_goal("ok-id", "Duplicate")
+
+            with self.assertRaises(ValueError):
+                machine.update_goal("ok-id", status="cancelled")
+            with self.assertRaises(GoalNotFoundError):
+                machine.update_goal("missing-goal", title="Nope")
+            with self.assertRaises(GoalNotFoundError):
+                machine.link_task_to_goal("missing-goal", "repo-alpha", "t1")
+            with self.assertRaises(TaskNotFoundError):
+                machine.link_task_to_goal("ok-id", "repo-alpha", "missing-task")
+
+    def test_recut_archived_task_clears_old_goal_link_and_empty_goal_id_rejected(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            machine.create_goal("old-goal", "Old Wave", project="repo-alpha", planned_sessions=1)
+            c = build_contract(task_id="reuse-me", project="repo-alpha", repo_root="/tmp/repo-alpha", goal="v1")
+            machine.create_task(c, publish=False)
+            machine.link_task_to_goal("old-goal", "repo-alpha", "reuse-me", publish=False)
+            machine.transition_task("repo-alpha", "reuse-me", "running", source="test", publish=False)
+            machine.transition_task("repo-alpha", "reuse-me", "archived", source="clean", publish=False)
+            self.assertEqual(machine.list_goals()[0].merged, 1)
+
+            # Re-cutting the archived task clears its stale task_goals link so it does not count as merged
+            c2 = build_contract(task_id="reuse-me", project="repo-alpha", repo_root="/tmp/repo-alpha", goal="v2")
+            machine.create_task(c2, publish=True)
+            self.assertEqual(machine.list_goals()[0].merged, 0)
+            self.assertEqual(machine.list_goal_tasks("old-goal"), [])
+
+        # Empty --goal-id fails closed
+        repo = _init_repo(self.root, "repo-empty")
+        code, _, err = self._run_cli([
+            "cut", "empty-goal-task", "--repo", str(repo), "--goal", "test", "--goal-id", "", "--json",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("Goal", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

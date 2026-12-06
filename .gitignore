@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
+
+# OS & editors
+.DS_Store
+.vscode/
+.idea/
+
+# Local state & secrets
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.claude/worktrees/
+mod/ocx-mod/.claude-plugin/types/
+node_modules/

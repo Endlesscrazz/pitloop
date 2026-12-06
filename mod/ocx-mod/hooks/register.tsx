@@ -1,0 +1,766 @@
+import { atom, read, update } from 'claude-code'
+import type { Hook, Register } from 'claude-code'
+
+import type { OcxModState, OcxTask } from '../types/index.d.ts'
+import type { PaneOwnerRecord } from './format'
+import {
+  detectScope,
+  diffToasts,
+  filterGoalsForScope,
+  filterTasksForScope,
+  formatAge,
+  formatGoalRows,
+  formatMasterCalmStrip,
+  parseEpochMs,
+  parseStateJson,
+  selectAttentionTasks,
+  selectFreshTasks,
+  updatePaneOwners,
+  whyAttention,
+} from './format'
+
+const INITIAL: OcxModState = {
+  scope: { role: 'global', project: null },
+  snapshot: null,
+  expanded: false,
+  hidden: false,
+  seeded: false,
+  previousStates: {},
+  dismissedKeys: {},
+  paneOwners: {},
+  statePath: null,
+  lastMtimeMs: null,
+  lastSize: null,
+}
+const view = atom({ plugin: 'ocx-mod', key: 'view' } as const, INITIAL)
+
+const PALETTE = {
+  brandBg: '#1D3333',
+  brandFg: '#7FD1CA',
+  warnBg: '#362B1A',
+  failBg: '#381E22',
+  surfaceBg: '#1A1C22',
+  rowHoverBg: '#232732',
+  border: '#343946',
+  divider: '#3E4452',
+  ink: '#E6E9EF',
+  muted: '#8B92A0',
+  dim: '#5C6370',
+  live: '#7FD1CA',
+  ready: '#89D185',
+  warn: '#E5B567',
+  fail: '#E06C75',
+  pane: '#A3B8EF',
+} as const
+
+const STATE_STYLE = {
+  needs_you: { glyph: '▲', label: 'needs you', color: PALETTE.warn },
+  failed: { glyph: '✕', label: 'failed', color: PALETTE.fail },
+  ready_to_merge: { glyph: '✓', label: 'ready', color: PALETTE.ready },
+  running: { glyph: '●', label: 'live', color: PALETTE.live },
+} as const
+
+type Api = Parameters<Hook<'session.start'>>[0]
+let pendingRefresh: Promise<void> = Promise.resolve()
+
+async function resolveStatePath($: Api): Promise<string | null> {
+  const override = await $.env.get('OCX_STATE_PATH')
+  if (override && override.trim()) return override.trim()
+  const home = await $.env.get('HOME')
+  if (!home || !home.trim()) return null
+  return `${home.trim().replace(/\/+$/, '')}/.local/share/ocx/state.json`
+}
+
+async function resolveOcxBin($: Api): Promise<string> {
+  const home = await $.env.get('HOME')
+  if (home && home.trim()) {
+    return `${home.trim().replace(/\/+$/, '')}/.local/bin/ocx2`
+  }
+  return 'ocx2'
+}
+
+async function resolveScope($: Api): Promise<OcxModState['scope']> {
+  const ocxRole = (await $.env.get('OCX_ROLE'))?.trim().toLowerCase()
+  if (ocxRole === 'master') return { role: 'global', project: null }
+  if (ocxRole === 'executor') return { role: 'executor', project: null }
+  const cwd = await $.session.cwd()
+  if (ocxRole === 'planner' || ocxRole === 'project') {
+    return { role: 'project', project: detectScope(cwd).project }
+  }
+  return detectScope(cwd)
+}
+
+function isPlannerRole(role: OcxModState['scope']['role']): boolean {
+  return role === 'global' || role === 'project'
+}
+
+async function toastPlanner($: Api, message: string): Promise<void> {
+  if (isPlannerRole((await read($, view)).scope.role)) await $.ui.toast(message)
+}
+
+function filterDismissed(tasks: OcxTask[], dismissed?: Record<string, string>): OcxTask[] {
+  if (!dismissed) return tasks
+  return tasks.filter(task => {
+    const key = `${task.project}:${task.task_id}`
+    const stamp = task.last_event_at || task.state
+    return dismissed[key] !== stamp
+  })
+}
+
+function commandTasks(current: OcxModState): OcxTask[] {
+  if (!current.snapshot) return []
+  return current.scope.role === 'executor'
+    ? current.snapshot.tasks
+    : filterTasksForScope(current.snapshot, current.scope)
+}
+
+function rememberDismissedPanes(
+  prev: Record<string, PaneOwnerRecord> | undefined,
+  tasks: OcxTask[],
+): Record<string, PaneOwnerRecord> {
+  const next = { ...prev }
+  for (const task of tasks) {
+    const pane = task.herdr_pane_id
+    if (!pane || !pane.trim()) continue
+    const key = `${task.project}:${task.task_id}`
+    const epochMs = parseEpochMs(task.last_event_at) ?? Date.now()
+    const existing = next[pane]
+    if (!existing || epochMs > existing.epochMs || (epochMs === existing.epochMs && key === existing.key)) {
+      next[pane] = { key, epochMs }
+    }
+  }
+  return next
+}
+
+/** Read state.json through the Mods API. Self-heals statePath/scope across /reload-plugins. Zero LLM tokens. */
+async function loadSnapshot($: Api, force = false, allowNonMaster = false): Promise<void> {
+  try {
+    let current = await read($, view)
+    let scope = current.scope
+    let statePath = current.statePath
+
+    if (!isPlannerRole(scope.role) && !allowNonMaster) return
+
+    if (!statePath) {
+      scope = await resolveScope($)
+      statePath = await resolveStatePath($)
+      await update($, view, latest => ({ ...latest, scope, statePath }))
+      if (!isPlannerRole(scope.role)) {
+        await $.ui.invalidate('ui.render')
+      }
+      current = await read($, view)
+    }
+
+    if ((!isPlannerRole(scope.role) && !allowNonMaster) || !statePath) return
+
+    const metadata = await $.fs.stat(statePath)
+    if (!force && current.snapshot !== null &&
+        metadata.mtimeMs === current.lastMtimeMs && metadata.size === current.lastSize) return
+
+    const raw = await $.fs.read(statePath)
+    const snapshot = typeof raw === 'string' ? parseStateJson(raw) : null
+    if (!snapshot) return
+
+    const nextPaneOwners = updatePaneOwners(current.paneOwners, snapshot.tasks)
+    const scoped = filterTasksForScope(snapshot, scope)
+    const { urgent: candidates } = selectAttentionTasks(scoped, undefined, 6, nextPaneOwners)
+    const urgent = filterDismissed(candidates, current.dismissedKeys)
+    const { toasts, nextStates } = diffToasts(current.previousStates, urgent, current.seeded)
+
+    await update($, view, latest => ({
+      ...latest,
+      scope,
+      statePath,
+      snapshot,
+      lastMtimeMs: metadata.mtimeMs,
+      lastSize: metadata.size,
+      seeded: true,
+      previousStates: nextStates,
+      paneOwners: nextPaneOwners,
+    }))
+    if (isPlannerRole(scope.role)) {
+      await $.ui.invalidate('ui.render')
+      for (const message of toasts) await toastPlanner($, message)
+    }
+  } catch {
+    // Missing or replacing file must never interrupt the prompt.
+  }
+}
+
+function refresh($: Api, force = false, allowNonMaster = false): Promise<void> {
+  pendingRefresh = pendingRefresh.then(() => loadSnapshot($, force, allowNonMaster)).catch(() => {})
+  return pendingRefresh
+}
+
+async function openCard($: Api): Promise<boolean> {
+  await update($, view, current => ({ ...current, hidden: false, expanded: !current.expanded }))
+  await $.ui.invalidate('ui.render')
+  const updated = await read($, view)
+  return updated.expanded
+}
+
+async function jumpToTask($: Api, task: OcxTask): Promise<string> {
+  if (!task.herdr_pane_id) {
+    const msg = `${task.task_id}: no live Herdr pane (use /ocx clear ${task.task_id} to dismiss)`
+    await toastPlanner($, msg)
+    return msg
+  }
+  try {
+    const ocxBin = await resolveOcxBin($)
+    const viaOcx = await $.process.run([ocxBin, 'jump', task.task_id, '--project', task.project], { timeoutMs: 2500 })
+    if (viaOcx.exitCode === 0) return `Focused ${task.task_id} (${task.herdr_pane_id}).`
+  } catch {
+    // Fall back to direct herdr calls below.
+  }
+  try {
+    const first = await $.process.run(['herdr', 'agent', 'focus', task.herdr_pane_id], { timeoutMs: 1500 })
+    if (first.exitCode === 0) return `Focused ${task.task_id} (${task.herdr_pane_id}).`
+    const second = await $.process.run(['herdr', 'pane', 'focus', task.herdr_pane_id], { timeoutMs: 1500 })
+    if (second.exitCode === 0) return `Focused ${task.task_id} (${task.herdr_pane_id}).`
+  } catch {
+    // Fall through to toast hint.
+  }
+  const fallback = `Could not focus ${task.herdr_pane_id}. Run: ocx2 jump ${task.task_id} or /ocx clear ${task.task_id}`
+  await toastPlanner($, fallback)
+  return fallback
+}
+
+async function dismissTask($: Api, task: OcxTask): Promise<string> {
+  const key = `${task.project}:${task.task_id}`
+  const stamp = task.last_event_at || task.state
+  await update($, view, latest => ({
+    ...latest,
+    dismissedKeys: { ...(latest.dismissedKeys || {}), [key]: stamp },
+    paneOwners: rememberDismissedPanes(latest.paneOwners, [task]),
+  }))
+  await $.ui.invalidate('ui.render')
+  try {
+    const ocxBin = await resolveOcxBin($)
+    await $.process.run([ocxBin, 'dismiss', task.task_id, '--project', task.project], { timeoutMs: 2500 })
+  } catch {
+    // Local dismissedKeys already hides the item cleanly.
+  }
+  await refresh($, true, true)
+  const msg = `Cleared ${task.task_id}.`
+  await toastPlanner($, msg)
+  return msg
+}
+
+async function dismissAll($: Api, tasks: OcxTask[], projectFilter: string | null): Promise<string> {
+  const additions: Record<string, string> = {}
+  for (const task of tasks) {
+    additions[`${task.project}:${task.task_id}`] = task.last_event_at || task.state
+  }
+  await update($, view, latest => ({
+    ...latest,
+    dismissedKeys: { ...(latest.dismissedKeys || {}), ...additions },
+    paneOwners: rememberDismissedPanes(latest.paneOwners, tasks),
+  }))
+  await $.ui.invalidate('ui.render')
+  try {
+    const ocxBin = await resolveOcxBin($)
+    const args = [ocxBin, 'dismiss', '--all']
+    if (projectFilter) args.push('--project', projectFilter)
+    await $.process.run(args, { timeoutMs: 2500 })
+  } catch {
+    // Local dismissedKeys already hides the items cleanly.
+  }
+  await refresh($, true, true)
+  const msg = tasks.length === 1 ? `Cleared ${tasks[0]?.task_id}.` : `Cleared ${tasks.length} items.`
+  await toastPlanner($, msg)
+  return msg
+}
+
+async function tellTask($: Api, task: OcxTask, message: string): Promise<string> {
+  if (!task.herdr_pane_id) {
+    return `${task.task_id} has no live Herdr pane to receive messages.`
+  }
+  try {
+    const ocxBin = await resolveOcxBin($)
+    const res = await $.process.run(
+      [ocxBin, 'tell', task.task_id, '--project', task.project, message],
+      { timeoutMs: 5000 },
+    )
+    if (res.exitCode === 0) {
+      await toastPlanner($, `Sent to ${task.task_id}.`)
+      return `Sent to ${task.task_id} (${task.herdr_pane_id}).`
+    }
+  } catch {
+    // Fall back to direct herdr prompt below.
+  }
+  try {
+    const fallback = await $.process.run(['herdr', 'agent', 'prompt', task.herdr_pane_id, message], { timeoutMs: 5000 })
+    if (fallback.exitCode === 0) {
+      await toastPlanner($, `Sent to ${task.task_id}.`)
+      return `Sent to ${task.task_id} (${task.herdr_pane_id}).`
+    }
+  } catch {
+    // Fall through.
+  }
+  return `Could not deliver message to ${task.task_id}. Run: ocx2 tell ${task.task_id} "${message}"`
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, event, next) => {
+    try {
+      const scope = await resolveScope($)
+      if (!isPlannerRole(scope.role)) {
+        await update($, view, latest => ({ ...latest, scope }))
+        return next(event)
+      }
+      const statePath = await resolveStatePath($)
+      await update($, view, latest => ({ ...latest, scope, statePath }))
+      await refresh($)
+      $.clock.every(5_000, () => refresh($))
+    } catch {
+      // Optional UI must never block startup.
+    }
+    return next(event)
+  })
+
+  on('command.run', { command: 'ocx' }, async ($, event) => {
+    const rawArgs = event.args.trim()
+    const tokens = rawArgs.split(/\s+/).filter(Boolean)
+    const sub = tokens[0]?.toLowerCase()
+    if (sub === 'sync' || sub === 'refresh') {
+      await refresh($, true, true)
+      return { text: 'OCX state synced.', isTextDisplayOnly: true }
+    }
+
+    if (sub === 'jump' && tokens[1]) {
+      await refresh($, false, true)
+      const query = tokens[1]
+      const current = await read($, view)
+      const tasks = filterDismissed(commandTasks(current), current.dismissedKeys)
+      const match = tasks.find(task => task.task_id === query) || tasks.find(task => task.task_id.includes(query))
+      if (!match) return { text: `No active OCX task matching "${query}".`, isTextDisplayOnly: true }
+      return { text: await jumpToTask($, match), isTextDisplayOnly: true }
+    }
+
+    if (sub && ['clear', 'dismiss'].includes(sub)) {
+      await refresh($, false, true)
+      const current = await read($, view)
+      const scoped = commandTasks(current)
+      const { urgent: candidates } = selectAttentionTasks(scoped, undefined, 6, current.paneOwners)
+      const urgent = filterDismissed(candidates, current.dismissedKeys)
+      const targetQuery = tokens[1]
+      if (!targetQuery || targetQuery.toLowerCase() === 'all') {
+        if (urgent.length === 0) return { text: 'Nothing to clear.', isTextDisplayOnly: true }
+        return {
+          text: await dismissAll($, urgent, current.scope.role === 'project' ? current.scope.project : null),
+          isTextDisplayOnly: true,
+        }
+      }
+      const match = urgent.find(task => task.task_id === targetQuery)
+        || urgent.find(task => task.task_id.includes(targetQuery))
+        || filterDismissed(scoped, current.dismissedKeys).find(task => task.task_id === targetQuery)
+      if (!match) return { text: `No OCX task matching "${targetQuery}".`, isTextDisplayOnly: true }
+      return { text: await dismissTask($, match), isTextDisplayOnly: true }
+    }
+
+    if (sub && ['say', 'tell', 'reply'].includes(sub)) {
+      const targetQuery = tokens[1]
+      const msgMatch = rawArgs.match(/^\S+\s+\S+\s+([\s\S]+)$/)
+      const message = msgMatch?.[1]?.trim() ?? ''
+      if (!targetQuery || !message) {
+        return { text: 'Usage: /ocx say <task-id> <message>', isTextDisplayOnly: true }
+      }
+      await refresh($, false, true)
+      const current = await read($, view)
+      const tasks = filterDismissed(commandTasks(current), current.dismissedKeys)
+      const match = tasks.find(task => task.task_id === targetQuery) || tasks.find(task => task.task_id.includes(targetQuery))
+      if (!match) return { text: `No active OCX task matching "${targetQuery}".`, isTextDisplayOnly: true }
+      return { text: await tellTask($, match, message), isTextDisplayOnly: true }
+    }
+
+    if ((!sub || ['open', 'card', 'details', 'expand', 'hide', 'toggle', 'show'].includes(sub)) &&
+        !isPlannerRole((await read($, view)).scope.role)) {
+      return { text: 'The OCX strip is unavailable in executor sessions. Use /ocx say, clear, jump, or sync here.', isTextDisplayOnly: true }
+    }
+
+    if (sub && ['open', 'card', 'details', 'expand'].includes(sub)) {
+      await refresh($)
+      const expanded = await openCard($)
+      return {
+        text: expanded ? 'OCX fleet card opened.' : 'OCX card collapsed to strip.',
+        isTextDisplayOnly: true,
+      }
+    }
+
+    if (!sub || ['hide', 'toggle', 'show'].includes(sub)) {
+      const current = await read($, view)
+      const show = current.hidden || sub === 'show'
+      await update($, view, latest => ({
+        ...latest, hidden: !show, expanded: show ? latest.expanded : false,
+      }))
+      if (show) await refresh($)
+      await $.ui.invalidate('ui.render')
+      return {
+        text: show ? 'OCX strip shown.' : 'OCX strip hidden. Run /ocx to show again.',
+        isTextDisplayOnly: true,
+      }
+    }
+
+    return {
+      text: 'Use /ocx, /ocx open, /ocx clear [id], /ocx say <id> <msg>, /ocx jump <id>, or /ocx sync.',
+      isTextDisplayOnly: true,
+    }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, event, next) => {
+    if (event.props?.hasSurvey) return next(event)
+    const current = await read($, view)
+    if (!isPlannerRole(current.scope.role) || current.hidden) return next(event)
+
+    if (!current.statePath) {
+      void refresh($)
+    }
+
+    const scoped = current.snapshot
+      ? filterTasksForScope(current.snapshot, current.scope)
+      : []
+    const scopedGoals = filterGoalsForScope(current.snapshot, current.scope)
+    const { urgent: candidates, liveRunning, readyCount } = selectAttentionTasks(scoped, undefined, 6, current.paneOwners)
+    const urgent = filterDismissed(candidates, current.dismissedKeys)
+
+    if (current.scope.role === 'project' && !current.expanded && urgent.length === 0) {
+      return next(event)
+    }
+
+    const { Box, Text, Button } = $.ui.resolve(event)
+    const columns = event.props?.bodyColumns ?? event.viewport?.columns ?? 100
+    const { statusText, tokenText, goalText } = formatMasterCalmStrip(
+      liveRunning,
+      current.snapshot?.telemetry,
+      readyCount,
+      scopedGoals,
+    )
+
+    if (!current.expanded && urgent.length === 0) {
+      const [status, ...activity] = statusText.split(' · ')
+      return (
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} gap={1}>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+            <Text backgroundColor={PALETTE.brandBg} color={PALETTE.brandFg} weight="semibold">
+              {' OCX '}
+            </Text>
+            <Text color={PALETTE.ready} wrap="truncate-end" maxLines={1}>{status}</Text>
+            <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{`· ${activity.join(' · ')}`}</Text>
+            {goalText && (
+              <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
+            )}
+            {tokenText && (
+              <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{`│ ${tokenText}`}</Text>
+            )}
+          </Box>
+          <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+            <Text color={PALETTE.dim}>/ocx hide</Text>
+            <Button key="ocx-open" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+              <Text color={PALETTE.muted}>▾</Text>
+            </Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    const needsCount = urgent.filter(task => task.state === 'needs_you').length
+    const failCount = urgent.filter(task => task.state === 'failed').length
+    const top = urgent[0] ?? null
+
+    // Project Planner auto-appear attention banner: high-contrast, auto-clears when calm.
+    if (current.scope.role === 'project' && !current.expanded && top) {
+      const pillBg = failCount > 0 ? PALETTE.failBg : PALETTE.warnBg
+      const pillFg = failCount > 0 ? PALETTE.fail : PALETTE.warn
+      const visibleUrgent = urgent.slice(0, 3)
+      const extraCount = urgent.length - visibleUrgent.length
+      return (
+        <Box
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={pillFg}
+          backgroundColor={PALETTE.surfaceBg}
+          paddingX={1}
+          gap={0}
+        >
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+              <Text backgroundColor={pillBg} color={pillFg} weight="semibold">
+                {` ${urgent.length} ACTION `}
+              </Text>
+              {current.scope.project && (
+                <Text color={PALETTE.brandFg} weight="semibold" wrap="truncate-end" maxLines={1}>
+                  {current.scope.project}
+                </Text>
+              )}
+              {needsCount > 0 && <Text color={PALETTE.warn} weight="medium">{`▲ ${needsCount}`}</Text>}
+              {failCount > 0 && <Text color={PALETTE.fail} weight="medium">{`✕ ${failCount}`}</Text>}
+              {goalText && (
+                <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
+              )}
+            </Box>
+            <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+              {extraCount > 0 && <Text color={PALETTE.muted}>{`+${extraCount} more`}</Text>}
+              <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+                <Text color={PALETTE.muted}>▾</Text>
+              </Button>
+            </Box>
+          </Box>
+          {visibleUrgent.map((task, idx) => {
+            const style = STATE_STYLE[task.state]
+            const reason = whyAttention(task)
+            const key = `${task.project}:${task.task_id}`
+            const hotkey = idx < 3 ? String(idx + 1) : undefined
+            return (
+              <Box
+                key={`banner-${key}`}
+                flexDirection="row"
+                justifyContent="space-between"
+                alignItems="center"
+                gap={1}
+                hover={{ backgroundColor: PALETTE.rowHoverBg }}
+              >
+                <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+                  <Text color={style.color} weight="bold">{style.glyph}</Text>
+                  <Text color={PALETTE.ink} weight="medium" wrap="truncate-end" maxLines={1}>
+                    {task.task_id}
+                  </Text>
+                  <Text color={style.color} wrap="truncate-end" maxLines={1}>
+                    {reason}
+                  </Text>
+                  {task.herdr_pane_id && (
+                    <Text color={PALETTE.pane} wrap="truncate-end" maxLines={1}>
+                      {task.herdr_pane_id}
+                    </Text>
+                  )}
+                </Box>
+                <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                  {task.herdr_pane_id && (
+                    <Button
+                      key={`jump-${key}`}
+                      plain
+                      hotkey={hotkey}
+                      label={`Jump ${task.herdr_pane_id}`}
+                      onPress={() => jumpToTask($, task)}
+                    >
+                      <Text color={PALETTE.pane}>↗ Jump</Text>
+                    </Button>
+                  )}
+                  <Button
+                    key={`dismiss-${key}`}
+                    plain
+                    dimColor
+                    hotkey={task.herdr_pane_id ? undefined : hotkey}
+                    label={`Dismiss ${task.task_id}`}
+                    onPress={() => dismissTask($, task)}
+                  >
+                    <Text color={PALETTE.muted}>✕ Dismiss</Text>
+                  </Button>
+                </Box>
+              </Box>
+            )
+          })}
+        </Box>
+      )
+    }
+
+    // Collapsed attention strip, with goal progress and telemetry when the terminal has room.
+    if (!current.expanded && top) {
+      const topStyle = STATE_STYLE[top.state]
+      const pillBg = failCount > 0 ? PALETTE.failBg : needsCount > 0 ? PALETTE.warnBg : PALETTE.brandBg
+      const pillFg = failCount > 0 ? PALETTE.fail : needsCount > 0 ? PALETTE.warn : PALETTE.ready
+      const reason = whyAttention(top)
+      const showReason = columns >= 78
+
+      return (
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} gap={1}>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+            <Text backgroundColor={pillBg} color={pillFg} weight="semibold">
+              {` ${urgent.length} ACTION `}
+            </Text>
+            {needsCount > 0 && <Text color={PALETTE.warn} weight="medium">{`▲ ${needsCount}`}</Text>}
+            {failCount > 0 && <Text color={PALETTE.fail} weight="medium">{`✕ ${failCount}`}</Text>}
+            <Text color={PALETTE.divider}>│</Text>
+            <Text color={PALETTE.ink} weight="medium" wrap="truncate-end" maxLines={1}>
+              {top.task_id}
+            </Text>
+            {showReason && (
+              <Text color={topStyle.color} wrap="truncate-end" maxLines={1}>
+                {reason}
+              </Text>
+            )}
+            {goalText && (
+              <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
+            )}
+          </Box>
+          <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+            {columns >= 92 && tokenText && (
+              <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{tokenText}</Text>
+            )}
+            {top.herdr_pane_id ? (
+              <Button key="ocx-top-jump" plain hotkey="1" label={`Jump ${top.herdr_pane_id}`} onPress={() => jumpToTask($, top)}>
+                <Text color={PALETTE.pane}>{`↗ ${top.herdr_pane_id}`}</Text>
+              </Button>
+            ) : (
+              <Button key="ocx-top-clear" plain dimColor hotkey="c" label={`Clear ${top.task_id}`} onPress={() => dismissTask($, top)}>
+                <Text color={PALETTE.muted}>✕ clear</Text>
+              </Button>
+            )}
+            <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+              <Text color={PALETTE.muted}>▾</Text>
+            </Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    // ── EXPANDED: Goals summary + actionable items (+ tiny count of background live workers) ──
+    const maxRows = Math.min(5, Math.max(2, (event.props?.maxRows ?? 12) - 4))
+    const visible = urgent.slice(0, maxRows)
+    const hiddenCount = urgent.length - visible.length
+    const { staleCount } = selectFreshTasks(scoped, undefined, 24, current.paneOwners)
+    const goalRows = formatGoalRows(scopedGoals, 4)
+    const projectFilter = current.scope.role === 'project' ? current.scope.project : null
+    const dividerLine = '─'.repeat(Math.max(24, Math.min(120, columns - 6)))
+
+    return (
+      <Box
+        flexDirection="column"
+        borderStyle="round"
+        borderColor={PALETTE.border}
+        backgroundColor={PALETTE.surfaceBg}
+        paddingX={1}
+        gap={0}
+      >
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            <Text backgroundColor={PALETTE.brandBg} color={PALETTE.brandFg} weight="semibold">
+              {projectFilter ? ` OCX · ${projectFilter} ` : ' OCX '}
+            </Text>
+            <Text color={PALETTE.ink} weight="medium">
+              {urgent.length > 0 ? `${urgent.length} needs attention` : 'all clear'}
+            </Text>
+            {liveRunning > 0 && (
+              <Text color={PALETTE.muted}>{`· ${liveRunning} running quietly`}</Text>
+            )}
+          </Box>
+          <Box flexDirection="row" alignItems="center" gap={2}>
+            {urgent.length > 0 && (
+              <Button key="ocx-clear-all" plain dimColor hotkey="c" label="Clear all" onPress={() => dismissAll($, urgent, projectFilter)}>
+                <Text color={PALETTE.muted}>✓ clear</Text>
+              </Button>
+            )}
+            <Button key="ocx-refresh" plain dimColor hotkey="r" label="Sync" onPress={() => refresh($, true)}>
+              <Text color={PALETTE.muted}>↻ sync</Text>
+            </Button>
+            <Button key="ocx-close" plain dimColor hotkey="h" role="dismiss" label="Hide" onPress={() => openCard($)}>
+              <Text color={PALETTE.muted}>▴ hide</Text>
+            </Button>
+          </Box>
+        </Box>
+
+        <Text color={PALETTE.divider} wrap="clip" maxLines={1}>
+          {dividerLine}
+        </Text>
+
+        {goalRows.length > 0 && (
+          <Box flexDirection="column" gap={0}>
+            <Text color={PALETTE.brandFg} weight="semibold">GOALS</Text>
+            {goalRows.map((row, idx) => (
+              <Text key={`goal-row-${idx}`} color={PALETTE.ink} wrap="truncate-end" maxLines={1}>
+                {row}
+              </Text>
+            ))}
+            <Text color={PALETTE.divider} wrap="clip" maxLines={1}>
+              {dividerLine}
+            </Text>
+          </Box>
+        )}
+
+        {visible.length === 0 ? (
+          <Text color={PALETTE.muted}>
+            {liveRunning > 0
+              ? `Nothing needs you right now (${liveRunning} workers running in background).`
+              : 'Nothing needs your attention.'}
+          </Text>
+        ) : (
+          visible.map((task, idx) => {
+            const style = STATE_STYLE[task.state]
+            const reason = whyAttention(task)
+            const age = formatAge(task.last_event_at)
+            const key = `${task.project}:${task.task_id}`
+            const hotkey = idx < 5 ? String(idx + 1) : undefined
+            return (
+              <Box
+                key={`row-${key}`}
+                flexDirection="row"
+                justifyContent="space-between"
+                alignItems="center"
+                gap={1}
+                hover={{ backgroundColor: PALETTE.rowHoverBg }}
+              >
+                <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+                  <Text color={style.color} weight="bold">{style.glyph}</Text>
+                  <Text color={PALETTE.ink} weight="medium" wrap="truncate-end" maxLines={1}>
+                    {task.task_id}
+                  </Text>
+                  <Text color={style.color} wrap="truncate-end" maxLines={1}>
+                    {reason}
+                  </Text>
+                  <Text color={PALETTE.dim} wrap="truncate-end" maxLines={1}>
+                    {`${task.project}${age ? ` · ${age}` : ''}`}
+                  </Text>
+                </Box>
+                <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                  {task.herdr_pane_id ? (
+                    <>
+                      <Button
+                        key={`jump-${key}`}
+                        plain
+                        hotkey={hotkey}
+                        label={`Focus ${task.herdr_pane_id}`}
+                        onPress={() => jumpToTask($, task)}
+                      >
+                        <Text color={PALETTE.pane}>{`↗ ${task.herdr_pane_id}`}</Text>
+                      </Button>
+                      <Button
+                        key={`clear-${key}`}
+                        plain
+                        dimColor
+                        label={`Clear ${task.task_id}`}
+                        onPress={() => dismissTask($, task)}
+                      >
+                        <Text color={PALETTE.dim}>✕</Text>
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      key={`clear-${key}`}
+                      plain
+                      dimColor
+                      hotkey={hotkey}
+                      label={`Clear ${task.task_id}`}
+                      onPress={() => dismissTask($, task)}
+                    >
+                      <Text color={PALETTE.muted}>{`${age ? `${age} · ` : ''}✕ clear`}</Text>
+                    </Button>
+                  )}
+                </Box>
+              </Box>
+            )
+          })
+        )}
+
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Text color={PALETTE.dim} wrap="truncate-end" maxLines={1}>
+            {[
+              hiddenCount > 0 ? `+${hiddenCount} more` : null,
+              staleCount > 0 ? `${staleCount} older hidden` : null,
+              'Ctrl+X Tab then 1-5 action · c clear · /ocx clear [id] · /ocx say <id> <msg> · h hide',
+            ].filter(Boolean).join(' · ')}
+          </Text>
+          {tokenText && <Text color={PALETTE.dim}>{tokenText}</Text>}
+        </Box>
+      </Box>
+    )
+  })
+}

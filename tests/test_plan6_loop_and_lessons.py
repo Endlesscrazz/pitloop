@@ -1,0 +1,1376 @@
+"""Hermetic unit and fake-agent integration tests for Plan 6 loop engine and lessons."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from ocx.lessons import (
+    LESSON_KINDS,
+    LESSON_TIERS,
+    approve_lesson,
+    dismiss_lesson,
+    match_lessons,
+    mine_repeated_blockers,
+    prune_stale_lessons,
+    record_lesson_catch,
+    suggest_lesson_kind,
+)
+from ocx.loop_engine import (
+    DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_MAX_FIX_ROUNDS,
+    DEFAULT_WALL_CLOCK_SEC,
+    FORBIDDEN_WAVE_BRANCHES,
+    NEVER_AUTONOMOUS_ACTIONS,
+    SLEEP_GAP_THRESHOLD_SEC,
+    CircuitBreakerTracker,
+    EnvelopeValidationError,
+    GoalEnvelope,
+    LoopTaskSpec,
+    classify_failure,
+    compute_hook_set_hash,
+    create_loop_run,
+    get_loop_run,
+    is_autonomous_action_allowed,
+    list_loop_runs,
+    load_goal_envelope_toml,
+    normalize_error_signature,
+    run_unattended_loop,
+    stop_loop_run,
+    validate_goal_envelope,
+)
+from ocx.schema import SQLITE_DDL
+
+
+def _make_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(SQLITE_DDL)
+    return conn
+
+
+def _make_task(
+    task_id: str = "t1",
+    *,
+    goal: str = "Implement module behavior cleanly",
+    allowed_paths: tuple[str, ...] = ("src/mod_a.py",),
+    acceptance_cmd: str = "python3 -m unittest",
+    depends_on: tuple[str, ...] = (),
+    tier: int = 2,
+) -> LoopTaskSpec:
+    return LoopTaskSpec(
+        task_id=task_id,
+        goal=goal,
+        allowed_paths=allowed_paths,
+        acceptance_cmd=acceptance_cmd,
+        depends_on=depends_on,
+        tier=tier,
+    )
+
+
+def _make_envelope(
+    tasks: tuple[LoopTaskSpec, ...] | None = None,
+    *,
+    goal_id: str = "demo-goal",
+    wave_branch: str = "wave/demo-goal",
+    base_sha: str = "abc1234",
+    spend_cap_usd: float = 10.0,
+    wall_clock_sec: float = DEFAULT_WALL_CLOCK_SEC,
+    max_fix_rounds: int = DEFAULT_MAX_FIX_ROUNDS,
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    hook_set_hash: str = "hookhash-v1",
+) -> GoalEnvelope:
+    return GoalEnvelope(
+        goal_id=goal_id,
+        title="Demo Unattended Wave",
+        project="demo-repo",
+        repo_root="/tmp/demo-repo",
+        wave_branch=wave_branch,
+        base_sha=base_sha,
+        spend_cap_usd=spend_cap_usd,
+        wall_clock_sec=wall_clock_sec,
+        max_fix_rounds=max_fix_rounds,
+        max_consecutive_failures=max_consecutive_failures,
+        hook_set_hash=hook_set_hash,
+        tasks=tasks if tasks is not None else (_make_task(),),
+    )
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip()
+
+
+class EnvelopeValidationTests(unittest.TestCase):
+    def test_valid_envelope_passes(self) -> None:
+        env = _make_envelope(
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a/",)),
+                _make_task("t2", allowed_paths=("src/b/",)),
+                _make_task("t3", allowed_paths=("src/a/",), depends_on=("t1",)),
+            )
+        )
+        validate_goal_envelope(env)
+
+    def test_rejects_missing_or_non_positive_spend_cap(self) -> None:
+        for bad_spend in (0.0, -5.0, math.nan, math.inf):
+            with self.assertRaises(EnvelopeValidationError):
+                validate_goal_envelope(_make_envelope(spend_cap_usd=bad_spend))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "goal.toml"
+            toml_path.write_text(
+                'goal_id = "no-spend"\n'
+                'wave_branch = "wave/no-spend"\n'
+                '[[tasks]]\n'
+                'task_id = "t1"\n'
+                'goal = "Do work"\n'
+                'allowed_paths = ["src/a.py"]\n'
+                'acceptance_cmd = "pytest"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(toml_path, base_sha="abc", hook_set_hash="h1")
+
+    def test_load_goal_envelope_toml_cli_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "goal.toml"
+            toml_path.write_text(
+                '[goal]\n'
+                'goal_id = "overnight"\n'
+                'title = "Overnight Refactor"\n'
+                'project = "sample"\n'
+                'repo_root = "/tmp/sample"\n'
+                'wave_branch = "wave/overnight"\n'
+                '[limits]\n'
+                'spend_cap_usd = 5.0\n'
+                'wall_clock_hours = 4.0\n'
+                '[[tasks]]\n'
+                'id = "t1"\n'
+                'goal = "Refactor parser"\n'
+                'allow = ["src/parser.py"]\n'
+                'acceptance = "python3 -m unittest"\n',
+                encoding="utf-8",
+            )
+            env = load_goal_envelope_toml(
+                toml_path,
+                spend_cap_usd=12.5,
+                wall_clock_hours=6.0,
+                base_sha="deadbeef",
+                hook_set_hash="hash-123",
+            )
+            validate_goal_envelope(env)
+            self.assertEqual(env.spend_cap_usd, 12.5)
+            self.assertEqual(env.wall_clock_sec, 6.0 * 3600.0)
+            self.assertEqual(env.wave_branch, "wave/overnight")
+            self.assertEqual(len(env.tasks), 1)
+            self.assertEqual(env.tasks[0].task_id, "t1")
+
+    def test_rejects_forbidden_wave_branches_and_bad_prefixes(self) -> None:
+        for branch in (*FORBIDDEN_WAVE_BRANCHES, "refs/heads/main", "feature/x", "wave/", "wave/a..b", "wave/bad name"):
+            with self.assertRaises(EnvelopeValidationError, msg=f"branch={branch!r}"):
+                validate_goal_envelope(_make_envelope(wave_branch=branch))
+
+    def test_rejects_cyclic_dag_and_unknown_deps(self) -> None:
+        cyclic = _make_envelope(
+            tasks=(
+                _make_task("a", allowed_paths=("src/a.py",), depends_on=("b",)),
+                _make_task("b", allowed_paths=("src/b.py",), depends_on=("a",)),
+            )
+        )
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(cyclic)
+
+        unknown = _make_envelope(
+            tasks=(_make_task("a", allowed_paths=("src/a.py",), depends_on=("missing",)),)
+        )
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(unknown)
+
+    def test_rejects_overlapping_allowed_paths_on_parallel_tasks(self) -> None:
+        overlapping = _make_envelope(
+            tasks=(
+                _make_task("a", allowed_paths=("src/core/",)),
+                _make_task("b", allowed_paths=("src/core/parser.py",)),
+            )
+        )
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(overlapping)
+
+        # Serializing via depends_on makes overlapping paths valid.
+        serialized = _make_envelope(
+            tasks=(
+                _make_task("a", allowed_paths=("src/core/",)),
+                _make_task("b", allowed_paths=("src/core/parser.py",), depends_on=("a",)),
+            )
+        )
+        validate_goal_envelope(serialized)
+
+    def test_rejects_missing_acceptance_cmd_and_oversized_goal(self) -> None:
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(_make_envelope(tasks=(_make_task("a", acceptance_cmd="  "),)))
+
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(_make_envelope(tasks=(_make_task("a", goal="x" * 601),)))
+
+    def test_never_autonomous_actions_hard_enforced(self) -> None:
+        for action in NEVER_AUTONOMOUS_ACTIONS:
+            self.assertFalse(is_autonomous_action_allowed(action))
+            self.assertFalse(is_autonomous_action_allowed(action.upper()))
+        self.assertTrue(is_autonomous_action_allowed("format_code"))
+        self.assertTrue(is_autonomous_action_allowed("merge_to_wave_branch"))
+
+    def test_compute_hook_set_hash_deterministic_and_tamper_evident(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h1 = Path(tmp) / "pre-commit"
+            h2 = Path(tmp) / "post-edit"
+            h1.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            h2.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+            digest_a = compute_hook_set_hash([h1, h2])
+            digest_b = compute_hook_set_hash([h2, h1])
+            self.assertEqual(digest_a, digest_b)
+
+            h2.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
+            digest_c = compute_hook_set_hash([h1, h2])
+            self.assertNotEqual(digest_a, digest_c)
+
+
+class FakeAgentSubprocessEndToEndTests(unittest.TestCase):
+    def _db(self) -> sqlite3.Connection:
+        conn = _make_db()
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_real_subprocess_fake_agent_dag_merges_only_to_wave_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Loop Tester")
+            _git(repo, "config", "user.email", "tester@example.com")
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("VAL_A = 0\n", encoding="utf-8")
+            (repo / "src" / "b.py").write_text("VAL_B = 0\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial")
+
+            base_sha = _git(repo, "rev-parse", "main")
+            _git(repo, "checkout", "-b", "wave/demo")
+
+            # Fake agent script invoked as a real subprocess.
+            # On task t1 round 1 it intentionally writes a broken value (forcing a real retry),
+            # then fixes it on round 2. On task t2 it succeeds on round 1.
+            fake_agent = root / "fake_agent.py"
+            fake_agent.write_text(
+                "import pathlib, sys\n"
+                "repo = pathlib.Path(sys.argv[1])\n"
+                "task_id = sys.argv[2]\n"
+                "round_num = int(sys.argv[3])\n"
+                "if task_id == 't1':\n"
+                "    val = 1 if round_num == 1 else 42\n"
+                "    (repo / 'src' / 'a.py').write_text(f'VAL_A = {val}\\n', encoding='utf-8')\n"
+                "elif task_id == 't2':\n"
+                "    (repo / 'src' / 'b.py').write_text('VAL_B = 99\\n', encoding='utf-8')\n"
+                "print(f'agent ok {task_id} r{round_num}')\n",
+                encoding="utf-8",
+            )
+
+            hook_file = root / "hook.sh"
+            hook_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            hook_hash = compute_hook_set_hash([hook_file])
+
+            envelope = GoalEnvelope(
+                goal_id="demo",
+                title="Real Subprocess Wave",
+                project="demo-proj",
+                repo_root=str(repo),
+                wave_branch="wave/demo",
+                base_sha=base_sha,
+                spend_cap_usd=5.0,
+                wall_clock_sec=3600.0,
+                max_fix_rounds=2,
+                max_consecutive_failures=3,
+                hook_set_hash=hook_hash,
+                tasks=(
+                    LoopTaskSpec(
+                        task_id="t1",
+                        goal="Set VAL_A to 42",
+                        allowed_paths=("src/a.py",),
+                        acceptance_cmd=(
+                            f"{sys.executable} -c "
+                            "\"import sys; sys.path.insert(0, 'src'); import a; assert a.VAL_A == 42\""
+                        ),
+                    ),
+                    LoopTaskSpec(
+                        task_id="t2",
+                        goal="Set VAL_B to 99",
+                        allowed_paths=("src/b.py",),
+                        acceptance_cmd=(
+                            f"{sys.executable} -c "
+                            "\"import sys; sys.path.insert(0, 'src'); import b; assert b.VAL_B == 99\""
+                        ),
+                        depends_on=("t1",),
+                    ),
+                ),
+            )
+
+            conn = self._db()
+            worker_rounds: list[tuple[str, int]] = []
+
+            def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+                worker_rounds.append((task.task_id, round_num))
+                proc = subprocess.run(
+                    [sys.executable, str(fake_agent), str(repo), task.task_id, str(round_num)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                # Hash working tree files to measure real progress
+                tree_blob = (repo / "src" / "a.py").read_text() + (repo / "src" / "b.py").read_text()
+                tree_hash = f"tree-{hash(tree_blob)}"
+                return {
+                    "exit_code": proc.returncode,
+                    "cost_usd": 0.25,
+                    "tree_hash": tree_hash,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+
+            def verify_fn(task: LoopTaskSpec) -> dict:
+                proc = subprocess.run(
+                    task.acceptance_cmd,
+                    cwd=repo,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    "passed": proc.returncode == 0,
+                    "summary": "ok" if proc.returncode == 0 else "acceptance failed",
+                    "test_integrity_failed": False,
+                    "error_text": proc.stderr or proc.stdout,
+                }
+
+            def critic_fn(task: LoopTaskSpec, round_num: int) -> dict:
+                return {
+                    "verdict": "approve",
+                    "blockers": [],
+                    "ask_findings": [],
+                    "summary": f"Approved {task.task_id} r{round_num}",
+                    "cost_usd": 0.05,
+                }
+
+            def merge_fn(task: LoopTaskSpec, wave_branch: str) -> tuple[bool, str]:
+                self.assertEqual(wave_branch, "wave/demo")
+                _git(repo, "checkout", wave_branch)
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", f"merge {task.task_id}")
+                return True, f"committed {task.task_id} to {wave_branch}"
+
+            result = run_unattended_loop(
+                conn,
+                envelope,
+                worker_fn=worker_fn,
+                verify_fn=verify_fn,
+                critic_fn=critic_fn,
+                merge_fn=merge_fn,
+                hook_hash_fn=lambda: compute_hook_set_hash([hook_file]),
+            )
+
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["merged_tasks"], ["t1", "t2"])
+            self.assertEqual(result["parked_tasks"], {})
+            self.assertEqual(worker_rounds, [("t1", 1), ("t1", 2), ("t2", 1)])
+            self.assertAlmostEqual(result["spent_usd"], 0.85, places=4)
+
+            # Verify zero touches to main while wave/demo advanced with both commits.
+            self.assertEqual(_git(repo, "rev-parse", "main"), base_sha)
+            self.assertNotEqual(_git(repo, "rev-parse", "wave/demo"), base_sha)
+            log_subjects = _git(repo, "log", f"{base_sha}..wave/demo", "--pretty=%s").splitlines()
+            self.assertEqual(log_subjects, ["merge t2", "merge t1"])
+
+
+class CircuitBreakerTests(unittest.TestCase):
+    def _db(self) -> sqlite3.Connection:
+        conn = _make_db()
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_classify_failure_and_normalize_error_signature(self) -> None:
+        self.assertEqual(classify_failure(1, "HTTP 429 Too Many Requests"), ("quota_exceeded", False))
+        self.assertEqual(classify_failure(1, "401 Unauthorized: invalid api key"), ("auth_error", False))
+        self.assertEqual(classify_failure(0, "approval required: interactive prompt"), ("permission_denied", False))
+        self.assertEqual(classify_failure(124, "command timed out"), ("timeout", True))
+        self.assertEqual(classify_failure(137, "killed"), ("crash", True))
+        self.assertEqual(classify_failure(0, "all good"), ("unknown", False))
+
+        sig_a = normalize_error_signature(
+            "2026-12-06T08:01:02Z ERROR in /tmp/run_aaa/mod.py:42 commit a1b2c3d4: BoomError"
+        )
+        sig_b = normalize_error_signature(
+            "2026-12-06T09:15:44Z ERROR in /var/folders/xx/yy/T/mod.py:99 commit deadbeef: BoomError"
+        )
+        sig_c = normalize_error_signature("DifferentError: completely other failure")
+        self.assertEqual(sig_a, sig_b)
+        self.assertEqual(len(sig_a), 16)
+        self.assertNotEqual(sig_a, sig_c)
+
+    def test_fix_rounds_hard_cap_and_reset(self) -> None:
+        conn = self._db()
+        env = _make_envelope(max_fix_rounds=2)
+        rounds_seen: list[int] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            rounds_seen.append(round_num)
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"tree-r{round_num}"}
+
+        def verify_fn(task: LoopTaskSpec) -> dict:
+            # Distinct error per round so same_error does not trip before fix_rounds cap.
+            return {
+                "passed": False,
+                "summary": f"fail round {len(rounds_seen)}",
+                "test_integrity_failed": False,
+                "error_text": f"unique_error_kind_{len(rounds_seen)}",
+            }
+
+        result = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=verify_fn,
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(rounds_seen, [1, 2])
+        self.assertIn("t1", result["parked_tasks"])
+        self.assertIn("fix_rounds_cap", result["parked_tasks"]["t1"])
+
+        tracker = CircuitBreakerTracker(conn)
+        tripped = [b for b in tracker.list_breakers(result["run_id"]) if b["breaker_kind"] == "fix_rounds"]
+        self.assertEqual(len(tripped), 1)
+        self.assertTrue(tripped[0]["tripped"])
+
+        tracker.reset_breaker(result["run_id"], "t1", "fix_rounds", "2026-12-06T10:00:00Z")
+        after = [b for b in tracker.list_breakers(result["run_id"]) if b["breaker_kind"] == "fix_rounds"]
+        self.assertFalse(after[0]["tripped"])
+        self.assertEqual(after[0]["count"], 0)
+
+    def test_goal_spend_cap_stops_loop(self) -> None:
+        conn = self._db()
+        env = _make_envelope(
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+                _make_task("t3", allowed_paths=("src/c.py",)),
+            ),
+            spend_cap_usd=1.0,
+        )
+        launched: list[str] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            launched.append(task.task_id)
+            return {"exit_code": 0, "cost_usd": 0.6, "tree_hash": f"tree-{task.task_id}"}
+
+        result = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(result["status"], "stopped_spend_cap")
+        self.assertEqual(launched, ["t1", "t2"])
+        self.assertEqual(result["merged_tasks"], ["t1"])
+
+    def test_wall_clock_cap_with_injected_clock_excludes_sleep_gap(self) -> None:
+        conn = self._db()
+        now = [0.0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        # Test 1: 1-hour sleep gap (3600s > 300s) is excluded from 6-hour budget.
+        env_sleep = _make_envelope(
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+            ),
+            wall_clock_sec=6 * 3600.0,
+        )
+
+        def worker_sleep(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            if task.task_id == "t1":
+                now[0] += 100.0  # active work (<= 300s)
+                # Machine sleeps 1 hour after t1 completes before next tick? Advance inside verify/merge
+            else:
+                now[0] += 120.0  # active work
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"t-{task.task_id}"}
+
+        def merge_sleep(task: LoopTaskSpec, branch: str) -> tuple[bool, str]:
+            if task.task_id == "t1":
+                now[0] += 3600.0  # 1-hour machine sleep gap (> SLEEP_GAP_THRESHOLD_SEC)
+            return True, "ok"
+
+        res_sleep = run_unattended_loop(
+            conn,
+            env_sleep,
+            worker_fn=worker_sleep,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=merge_sleep,
+            clock=fake_clock,
+        )
+        self.assertEqual(res_sleep["status"], "completed")
+        self.assertEqual(res_sleep["merged_tasks"], ["t1", "t2"])
+        # Active time should be ~220s, NOT 3820s!
+        self.assertLess(res_sleep["elapsed_active_sec"], SLEEP_GAP_THRESHOLD_SEC)
+        self.assertAlmostEqual(res_sleep["elapsed_active_sec"], 220.0, places=2)
+
+        # Test 2: Active time reaches wall_clock_sec and stops the loop.
+        now[0] = 0.0
+        env_cap = _make_envelope(
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+                _make_task("t3", allowed_paths=("src/c.py",)),
+            ),
+            wall_clock_sec=400.0,
+        )
+        ran: list[str] = []
+
+        def worker_cap(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            ran.append(task.task_id)
+            now[0] += 250.0  # <= 300s so counted as active
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"t-{task.task_id}"}
+
+        res_cap = run_unattended_loop(
+            conn,
+            env_cap,
+            worker_fn=worker_cap,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+            clock=fake_clock,
+        )
+        self.assertEqual(res_cap["status"], "stopped_wall_clock")
+        self.assertEqual(ran, ["t1", "t2"])
+        self.assertGreaterEqual(res_cap["elapsed_active_sec"], 400.0)
+
+    def test_consecutive_failures_pauses_goal_after_three(self) -> None:
+        conn = self._db()
+        env = _make_envelope(
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+                _make_task("t3", allowed_paths=("src/c.py",)),
+                _make_task("t4", allowed_paths=("src/d.py",)),
+            ),
+            max_consecutive_failures=3,
+        )
+        attempted: list[str] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            attempted.append(task.task_id)
+            return {"exit_code": 1, "cost_usd": 0.1, "tree_hash": "x", "stderr": "429 quota exceeded"}
+
+        result = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=lambda t: {"passed": False, "summary": "no", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=None,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(result["status"], "paused_consecutive_failures")
+        self.assertEqual(attempted, ["t1", "t2", "t3"])
+        self.assertNotIn("t4", result["parked_tasks"])
+        self.assertEqual(result["consecutive_failures"], 3)
+
+    def test_no_progress_breaker_trips_and_resets(self) -> None:
+        conn = self._db()
+        env = _make_envelope()
+        run_id = create_loop_run(conn, env, now_iso="2026-12-06T08:00:00Z")
+        tracker = CircuitBreakerTracker(conn)
+
+        # Falling blockers counts as progress.
+        tripped, reason = tracker.record_no_progress(
+            run_id, "t1", tree_hash_changed=False, blocker_count=1, prev_blocker_count=3, now_iso="2026-12-06T08:01:00Z"
+        )
+        self.assertFalse(tripped)
+        self.assertIsNone(reason)
+
+        # Unchanged tree + non-falling blockers trips after 1 round.
+        tripped, reason = tracker.record_no_progress(
+            run_id, "t1", tree_hash_changed=False, blocker_count=2, prev_blocker_count=2, now_iso="2026-12-06T08:02:00Z"
+        )
+        self.assertTrue(tripped)
+        self.assertIn("no_progress", reason or "")
+
+        # Reset clears breaker.
+        tracker.reset_breaker(run_id, "t1", "no_progress", "2026-12-06T08:03:00Z")
+        rows = [b for b in tracker.list_breakers(run_id) if b["breaker_kind"] == "no_progress"]
+        self.assertFalse(rows[0]["tripped"])
+        self.assertEqual(rows[0]["count"], 0)
+
+        # Inside loop: worker leaves tree unchanged (equals base_sha) -> parks after R1 without R2.
+        calls: list[int] = []
+        res = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=lambda t, r, fb: (calls.append(r) or {"exit_code": 0, "cost_usd": 0.1, "tree_hash": env.base_sha}),
+            verify_fn=lambda t: {"passed": False, "summary": "still broken", "test_integrity_failed": False, "error_text": "err"},
+            critic_fn=None,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(calls, [1])
+        self.assertIn("no_progress", res["parked_tasks"]["t1"])
+
+    def test_same_error_breaker_trips_on_normalized_repeat_and_resets(self) -> None:
+        conn = self._db()
+        env = _make_envelope(max_fix_rounds=2)
+        calls: list[int] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            calls.append(round_num)
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"tree-r{round_num}"}
+
+        def verify_fn(task: LoopTaskSpec) -> dict:
+            if len(calls) == 1:
+                err = "2026-12-06T08:00:01Z /tmp/wt1/foo.py:12 commit 1234abcd: AssertionError: bad state"
+            else:
+                err = "2026-12-06T08:04:59Z /var/folders/a/b/T/foo.py:88 commit feedcafe: AssertionError: bad state"
+            return {"passed": False, "summary": "failed", "test_integrity_failed": False, "error_text": err}
+
+        res = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=verify_fn,
+            critic_fn=None,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(calls, [1, 2])
+        self.assertIn("same_error", res["parked_tasks"]["t1"])
+
+        tracker = CircuitBreakerTracker(conn)
+        tracker.reset_breaker(res["run_id"], "t1", "same_error", "2026-12-06T09:00:00Z")
+        row = next(b for b in tracker.list_breakers(res["run_id"]) if b["breaker_kind"] == "same_error")
+        self.assertFalse(row["tripped"])
+        self.assertEqual(row["count"], 0)
+
+    def test_permission_denial_launch_failure_and_mass_failure_probe(self) -> None:
+        conn = self._db()
+        env = _make_envelope()
+        run_id = create_loop_run(conn, env, now_iso="2026-12-06T08:00:00Z")
+        tracker = CircuitBreakerTracker(conn)
+
+        # Permission denial: 1st round does not trip, 2nd consecutive round trips.
+        t1, r1 = tracker.record_permission_denial(run_id, "t1", "2026-12-06T08:01:00Z")
+        self.assertFalse(t1)
+        self.assertIsNone(r1)
+        t2, r2 = tracker.record_permission_denial(run_id, "t1", "2026-12-06T08:02:00Z")
+        self.assertTrue(t2)
+        self.assertIn("permission_denial", r2 or "")
+        tracker.reset_breaker(run_id, "t1", "permission_denial", "2026-12-06T08:03:00Z")
+        t3, _ = tracker.record_permission_denial(run_id, "t1", "2026-12-06T08:04:00Z")
+        self.assertFalse(t3)
+
+        # Same launch failure: failures within 10s dedup and count once; 3 distinct windows trip.
+        f1, _ = tracker.record_launch_failure(run_id, "codex:gpt", "timeout", 100.0, "2026-12-06T08:01:00Z")
+        self.assertFalse(f1)
+        # 5 seconds later -> deduped (still count 1)
+        f1_dup, _ = tracker.record_launch_failure(run_id, "codex:gpt", "timeout", 105.0, "2026-12-06T08:01:05Z")
+        self.assertFalse(f1_dup)
+        # 15 seconds later -> count 2
+        f2, _ = tracker.record_launch_failure(run_id, "codex:gpt", "timeout", 115.0, "2026-12-06T08:01:15Z")
+        self.assertFalse(f2)
+        # 30 seconds later -> count 3 -> TRIPS!
+        f3, f3_reason = tracker.record_launch_failure(run_id, "codex:gpt", "timeout", 130.0, "2026-12-06T08:01:30Z")
+        self.assertTrue(f3)
+        self.assertIn("same_launch_failure", f3_reason or "")
+        tracker.reset_breaker(run_id, "codex:gpt", "same_launch_failure", "2026-12-06T08:02:00Z")
+        f_after, _ = tracker.record_launch_failure(run_id, "codex:gpt", "timeout", 200.0, "2026-12-06T08:03:00Z")
+        self.assertFalse(f_after)
+
+        # Mass failure probe: 5+ workers and >50% dead = failed probe (True)
+        self.assertTrue(tracker.check_mass_failure_probe(5, 3))
+        self.assertTrue(tracker.check_mass_failure_probe(6, 4))
+        self.assertFalse(tracker.check_mass_failure_probe(5, 2))
+        self.assertFalse(tracker.check_mass_failure_probe(6, 3))
+        self.assertFalse(tracker.check_mass_failure_probe(4, 4))
+
+    def test_test_integrity_hard_stop_hook_change_and_critic_ask_human(self) -> None:
+        conn = self._db()
+
+        # 1. Test integrity hard stop: parks immediately on R1 without retrying.
+        calls_ti: list[int] = []
+        res_ti = run_unattended_loop(
+            conn,
+            _make_envelope(goal_id="ti"),
+            worker_fn=lambda t, r, fb: (calls_ti.append(r) or {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"h{r}"}),
+            verify_fn=lambda t: {"passed": False, "summary": "deleted test", "test_integrity_failed": True, "error_text": ""},
+            critic_fn=None,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(calls_ti, [1])
+        self.assertEqual(res_ti["parked_tasks"]["t1"], "test_integrity_violation")
+
+        # 2. Hook-set hash change mid-run halts before launching next task.
+        hook_state = ["hash-initial"]
+        env_hook = _make_envelope(
+            goal_id="hook-change",
+            hook_set_hash="hash-initial",
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+            ),
+        )
+        launched_hook: list[str] = []
+
+        def worker_hook(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            launched_hook.append(task.task_id)
+            hook_state[0] = "hash-tampered"
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"h-{task.task_id}"}
+
+        res_hook = run_unattended_loop(
+            conn,
+            env_hook,
+            worker_fn=worker_hook,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+            hook_hash_fn=lambda: hook_state[0],
+        )
+        self.assertEqual(res_hook["status"], "stopped_hook_changed")
+        self.assertEqual(res_hook["stop_reason"], "hook_set_changed")
+        self.assertEqual(launched_hook, ["t1"])
+
+        # 3. Critic ask_findings parks without burning a fix round.
+        calls_ask: list[int] = []
+        res_ask = run_unattended_loop(
+            conn,
+            _make_envelope(goal_id="ask-human"),
+            worker_fn=lambda t, r, fb: (calls_ask.append(r) or {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"h{r}"}),
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {
+                "verdict": "changes_requested",
+                "blockers": [],
+                "ask_findings": [{"title": "Confirm schema migration strategy"}],
+                "summary": "Needs human choice",
+                "cost_usd": 0.05,
+            },
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(calls_ask, [1])
+        self.assertEqual(res_ask["parked_tasks"]["t1"], "critic_ask_human")
+        fix_breakers = [b for b in res_ask["breakers"] if b["breaker_kind"] == "fix_rounds"]
+        self.assertEqual(fix_breakers, [])
+
+    def test_fault_isolation_independent_task_merges_and_dependent_skips(self) -> None:
+        conn = self._db()
+        env = _make_envelope(
+            goal_id="fault-iso",
+            tasks=(
+                _make_task("task_a", allowed_paths=("src/a.py",)),
+                _make_task("task_b", allowed_paths=("src/b.py",)),
+                _make_task("task_c", allowed_paths=("src/c.py",), depends_on=("task_a",)),
+            ),
+        )
+        launched: list[str] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            launched.append(task.task_id)
+            if task.task_id == "task_a":
+                return {"exit_code": 1, "cost_usd": 0.1, "tree_hash": "a", "stderr": "401 unauthorized"}
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"ok-{task.task_id}"}
+
+        res = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "merged"),
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertIn("task_a", res["parked_tasks"])
+        self.assertEqual(res["merged_tasks"], ["task_b"])
+        self.assertEqual(res["skipped_tasks"]["task_c"], "blocked_by_dependency:task_a")
+        self.assertNotIn("task_c", launched)
+
+        # Verify loop_runs persistence & manual stop API.
+        runs = list_loop_runs(conn)
+        self.assertEqual(len(runs), 1)
+        stored = get_loop_run(conn, res["run_id"])
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual(stored["status"], "completed")
+
+        active_run_id = create_loop_run(conn, env, now_iso="2026-12-06T12:00:00Z")
+        stopped = stop_loop_run(conn, active_run_id, "operator_requested", now_iso="2026-12-06T12:05:00Z")
+        self.assertEqual(stopped["status"], "stopped_manual")
+        self.assertEqual(stopped["stop_reason"], "operator_requested")
+
+    def test_critic_bundled_feedback_round2_approval_and_permission_denial_loop(self) -> None:
+        conn = self._db()
+        env = _make_envelope(goal_id="critic-r2")
+        feedbacks: list[str | None] = []
+
+        def worker_fn(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            feedbacks.append(feedback)
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"tree-r{round_num}"}
+
+        def critic_fn(task: LoopTaskSpec, round_num: int) -> dict:
+            if round_num == 1:
+                return {
+                    "verdict": "changes_requested",
+                    "blockers": [
+                        {"category": "boundary", "file_path": "src/a.py", "line_number": 10, "title": "Check empty input", "detail": "Guard None"},
+                        {"category": "type", "file_path": "src/a.py", "line_number": 20, "title": "Return int", "detail": "Wrong type"},
+                    ],
+                    "ask_findings": [],
+                    "summary": "2 blockers in round 1",
+                    "cost_usd": 0.05,
+                }
+            return {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "Fixed", "cost_usd": 0.05}
+
+        res = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_fn,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=critic_fn,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["merged_tasks"], ["t1"])
+        self.assertIsNone(feedbacks[0])
+        self.assertIsNotNone(feedbacks[1])
+        self.assertIn("Check empty input", feedbacks[1] or "")
+        self.assertIn("Return int", feedbacks[1] or "")
+
+        # Permission denial in 2 consecutive rounds parks the task inside the loop.
+        perm_res = run_unattended_loop(
+            conn,
+            _make_envelope(goal_id="perm-loop"),
+            worker_fn=lambda t, r, fb: {"exit_code": 1, "cost_usd": 0.05, "tree_hash": f"p{r}", "stderr": "permission denied"},
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=None,
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertIn("permission_denial", perm_res["parked_tasks"]["t1"])
+
+    def test_consecutive_failure_streak_resets_on_merge_and_manual_stop_mid_loop(self) -> None:
+        conn = self._db()
+        env = _make_envelope(
+            goal_id="streak-reset",
+            tasks=(
+                _make_task("f1", allowed_paths=("src/f1.py",)),
+                _make_task("f2", allowed_paths=("src/f2.py",)),
+                _make_task("ok1", allowed_paths=("src/ok1.py",)),
+                _make_task("f3", allowed_paths=("src/f3.py",)),
+                _make_task("f4", allowed_paths=("src/f4.py",)),
+            ),
+            max_consecutive_failures=3,
+        )
+
+        def worker_streak(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            if task.task_id == "ok1":
+                return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": "ok1-hash"}
+            return {"exit_code": 1, "cost_usd": 0.1, "tree_hash": "x", "stderr": "429 rate limit"}
+
+        res = run_unattended_loop(
+            conn,
+            env,
+            worker_fn=worker_streak,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        # 2 fails -> 1 merge (streak=0) -> 2 fails (streak=2 < 3) => completed!
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["merged_tasks"], ["ok1"])
+        self.assertEqual(res["consecutive_failures"], 2)
+
+        # Manual stop invoked mid-run halts before next task.
+        env_stop = _make_envelope(
+            goal_id="manual-stop",
+            tasks=(
+                _make_task("t1", allowed_paths=("src/a.py",)),
+                _make_task("t2", allowed_paths=("src/b.py",)),
+            ),
+        )
+        ran_stop: list[str] = []
+
+        def worker_stop(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            ran_stop.append(task.task_id)
+            running = [r for r in list_loop_runs(conn) if r["goal_id"] == "manual-stop" and r["status"] == "running"]
+            if running:
+                stop_loop_run(conn, running[0]["run_id"], "user_ctrl_c", now_iso="2026-12-06T12:10:00Z")
+            return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"h-{task.task_id}"}
+
+        res_stop = run_unattended_loop(
+            conn,
+            env_stop,
+            worker_fn=worker_stop,
+            verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+            critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
+            merge_fn=lambda t, b: (True, "ok"),
+        )
+        self.assertEqual(res_stop["status"], "stopped_manual")
+        self.assertEqual(ran_stop, ["t1"])
+
+
+class LessonsEngineTests(unittest.TestCase):
+    def _db(self) -> sqlite3.Connection:
+        conn = _make_db()
+        self.addCleanup(conn.close)
+        return conn
+    def _insert_critic_review(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        project: str,
+        task_id: str,
+        findings: list[dict],
+        round_num: int = 1,
+        superseded: int = 0,
+    ) -> None:
+        conn.execute(
+            """INSERT INTO critic_reviews (
+                superseded, project, task_id, round_num, reviewer, model,
+                base_sha, head_sha, verdict, blocker_count, note_count,
+                findings_json, summary, duration_sec, created_at
+            ) VALUES (?, ?, ?, ?, 'codex', 'gpt', 'base', 'head', 'changes_requested',
+                      ?, 0, ?, 'review summary', 1.0, '2026-12-06T08:00:00Z')""",
+            (superseded, project, task_id, round_num, len(findings), json.dumps(findings)),
+        )
+        conn.commit()
+
+    def test_suggest_lesson_kind_escalation_ladder(self) -> None:
+        self.assertEqual(suggest_lesson_kind("boundary", 1), "code_invariant")
+        self.assertEqual(suggest_lesson_kind("concurrency", 3), "code_invariant")
+        self.assertEqual(suggest_lesson_kind("test_integrity", 2), "check")
+        self.assertEqual(suggest_lesson_kind("lint", 1), "check")
+        self.assertEqual(suggest_lesson_kind("test_hygiene", 2), "review")
+        self.assertEqual(suggest_lesson_kind("workflow_note", 1), "repo_rule")
+        self.assertEqual(suggest_lesson_kind("workflow_note", 2), "global_rule")
+        for k in ("code_invariant", "check", "review", "repo_rule", "global_rule"):
+            self.assertIn(k, LESSON_KINDS)
+        self.assertEqual(LESSON_TIERS, ("pinned", "aging", "perishable"))
+
+    def test_mining_one_off_vs_repeated_and_dismissed_never_resurfaces(self) -> None:
+        conn = self._db()
+        # One-off blocker -> 0 proposals.
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="t1",
+            findings=[{
+                "severity": "blocker",
+                "category": "boundary",
+                "file_path": "src/auth/login.py",
+                "title": "Missing null guard on session token",
+                "detail": "Token can be None",
+            }],
+        )
+        # Same task round 2 still only 1 distinct task -> 0 proposals!
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="t1",
+            round_num=2,
+            findings=[{
+                "severity": "blocker",
+                "category": "boundary",
+                "file_path": "src/auth/login.py",
+                "title": "Missing null guard on session token",
+                "detail": "Token can be None",
+            }],
+        )
+        self.assertEqual(mine_repeated_blockers(conn, now_iso="2026-12-06T08:10:00Z"), [])
+
+        # Second distinct task with same blocker -> 1 proposal with kind='code_invariant'.
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="t2",
+            findings=[
+                {
+                    "severity": "blocker",
+                    "category": "boundary",
+                    "file_path": "src/auth/refresh.py",
+                    "title": "Missing null guard on session token",
+                    "detail": "Token can be None",
+                },
+                {
+                    "severity": "blocker",
+                    "category": "test_integrity",
+                    "file_path": "tests/test_auth.py",
+                    "title": "Skipped failing unit test",
+                    "detail": "Removed assertion",
+                },
+            ],
+        )
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="t3",
+            findings=[{
+                "severity": "blocker",
+                "category": "test_integrity",
+                "file_path": "tests/test_billing.py",
+                "title": "Skipped failing unit test",
+                "detail": "Removed assertion",
+            }],
+        )
+        proposals = mine_repeated_blockers(conn, now_iso="2026-12-06T08:20:00Z")
+        self.assertEqual(len(proposals), 2)
+        by_cat = {p["category"]: p for p in proposals}
+        self.assertEqual(by_cat["boundary"]["kind"], "code_invariant")
+        self.assertEqual(by_cat["boundary"]["path_glob"], "src/auth/*")
+        self.assertEqual(by_cat["boundary"]["evidence_count"], 2)
+        self.assertEqual(by_cat["test_integrity"]["kind"], "check")
+        self.assertEqual(by_cat["test_integrity"]["path_glob"], "tests/*")
+
+        # Dismiss the boundary proposal -> never resurfaces on re-mine even with new evidence!
+        dismissed = dismiss_lesson(conn, by_cat["boundary"]["lesson_id"], now_iso="2026-12-06T08:30:00Z")
+        self.assertEqual(dismissed["status"], "dismissed")
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="t4",
+            findings=[{
+                "severity": "blocker",
+                "category": "boundary",
+                "file_path": "src/auth/logout.py",
+                "title": "Missing null guard on session token",
+                "detail": "Token can be None",
+            }],
+        )
+        remine = mine_repeated_blockers(conn, now_iso="2026-12-06T08:40:00Z")
+        self.assertEqual([p["category"] for p in remine], ["test_integrity"])
+
+    def test_jit_match_lessons_zero_bloat_top3_cap_and_latency(self) -> None:
+        conn = self._db()
+        # Seed 100 approved lessons across unrelated repos + 5 relevant lessons in repo-a.
+        for idx in range(100):
+            conn.execute(
+                """INSERT INTO lessons (
+                    repo, domain, path_glob, category, fingerprint, kind, summary,
+                    evidence_count, status, tier, catch_count, review_by, created_at, updated_at
+                ) VALUES (?, 'other', 'pkg/other/*', 'boundary', ?, 'code_invariant', ?,
+                          2, 'approved', 'aging', 0, '2027-06-01T00:00:00Z',
+                          '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')""",
+                (f"unrelated-repo-{idx}", f"fp-unrelated-{idx}", f"Unrelated rule {idx}"),
+            )
+        for idx in range(5):
+            tier = "pinned" if idx == 4 else "aging"
+            conn.execute(
+                """INSERT INTO lessons (
+                    repo, domain, path_glob, category, fingerprint, kind, summary,
+                    evidence_count, status, tier, catch_count, review_by, created_at, updated_at
+                ) VALUES ('repo-a', 'auth', 'src/auth/*', 'boundary', ?, 'code_invariant', ?,
+                          3, 'approved', ?, ?, '2027-06-01T00:00:00Z',
+                          '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')""",
+                (f"fp-auth-{idx}", f"Auth rule {idx}", tier, idx),
+            )
+        # Add an expired perishable lesson that would otherwise match repo-a.
+        conn.execute(
+            """INSERT INTO lessons (
+                repo, domain, path_glob, category, fingerprint, kind, summary,
+                evidence_count, status, tier, catch_count, review_by, created_at, updated_at
+            ) VALUES ('repo-a', 'auth', 'src/auth/*', 'boundary', 'fp-expired', 'code_invariant',
+                      'Expired temporary workaround', 2, 'approved', 'perishable', 0,
+                      '2026-12-05T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')"""
+        )
+        conn.commit()
+
+        # Zero bloat for unrelated repo or unrelated paths.
+        self.assertEqual(
+            match_lessons(
+                conn,
+                repo="totally-other-repo",
+                changed_paths=["docs/readme.md"],
+                now_iso="2026-12-06T09:00:00Z",
+            ),
+            [],
+        )
+        self.assertEqual(
+            match_lessons(
+                conn,
+                repo="repo-a",
+                changed_paths=["src/billing/invoice.py"],
+                now_iso="2026-12-06T09:00:00Z",
+            ),
+            [],
+        )
+
+        # Relevant match capped at <= 3 and executes in <15ms.
+        started = time.perf_counter()
+        matched = match_lessons(
+            conn,
+            repo="repo-a",
+            changed_paths=["src/auth/login.py"],
+            domain="auth",
+            top_k=10,
+            now_iso="2026-12-06T09:00:00Z",
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.assertEqual(len(matched), 3)
+        self.assertLess(elapsed_ms, 15.0)
+        # Pinned tie-break ranks first, and expired perishable is excluded.
+        self.assertEqual(matched[0]["summary"], "Auth rule 4")
+        self.assertNotIn("fp-expired", [m["fingerprint"] for m in matched])
+
+    def test_prune_stale_lessons_surfaces_idle_checks_and_due_prose(self) -> None:
+        conn = self._db()
+        # Insert 4 lessons to approve with different kinds/tiers.
+        rows = [
+            ("repo-a", "check", "fp-idle-check", "Idle check rule"),
+            ("repo-a", "check", "fp-active-check", "Active check rule"),
+            ("repo-a", "repo_rule", "fp-due-prose", "Due repo prose rule"),
+            ("repo-a", "repo_rule", "fp-pinned-prose", "Pinned repo prose rule"),
+        ]
+        ids: dict[str, int] = {}
+        for repo, kind, fp, summary in rows:
+            cur = conn.execute(
+                """INSERT INTO lessons (
+                    repo, domain, path_glob, category, fingerprint, kind, summary,
+                    evidence_count, status, tier, catch_count, review_by, created_at, updated_at
+                ) VALUES (?, NULL, NULL, 'general', ?, ?, ?, 2, 'proposed', 'aging', 0, NULL,
+                          '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')""",
+                (repo, fp, kind, summary),
+            )
+            assert cur.lastrowid is not None
+            ids[fp] = cur.lastrowid
+        conn.commit()
+
+        approve_lesson(conn, ids["fp-idle-check"], tier="aging", kind="check", review_days=90, now_iso="2026-09-01T00:00:00Z")
+        approve_lesson(conn, ids["fp-active-check"], tier="aging", kind="check", review_days=90, now_iso="2026-09-01T00:00:00Z")
+        record_lesson_catch(conn, ids["fp-active-check"], now_iso="2026-10-01T00:00:00Z")
+        approve_lesson(conn, ids["fp-due-prose"], tier="aging", kind="repo_rule", review_days=90, now_iso="2026-09-01T00:00:00Z")
+        approve_lesson(conn, ids["fp-pinned-prose"], tier="pinned", kind="repo_rule", review_days=90, now_iso="2026-09-01T00:00:00Z")
+
+        # 95 days later (2026-12-05): idle check (>60d, 0 catches) and due prose (>90d) surface;
+        # active check (catch_count=1) and pinned prose do NOT surface.
+        candidates = prune_stale_lessons(conn, now_iso="2026-12-05T00:00:00Z", check_idle_days=60)
+        by_fp = {c["fingerprint"]: c for c in candidates}
+        self.assertEqual(set(by_fp.keys()), {"fp-idle-check", "fp-due-prose"})
+        self.assertEqual(by_fp["fp-idle-check"]["recommended_action"], "archive")
+        self.assertEqual(by_fp["fp-due-prose"]["recommended_action"], "review_keep_promote_or_retire")
+
+        # Confirm nothing was auto-deleted from SQLite.
+        total = conn.execute("SELECT COUNT(*) FROM lessons WHERE status = 'approved'").fetchone()[0]
+        self.assertEqual(total, 4)
+
+    def test_mining_cross_repo_global_rule_ignores_notes_and_superseded(self) -> None:
+        conn = self._db()
+        # Repeated note (not blocker) -> ignored.
+        for tid in ("n1", "n2"):
+            self._insert_critic_review(
+                conn,
+                project="repo-a",
+                task_id=tid,
+                findings=[{"severity": "note", "category": "style", "title": "Prefer shorter var name", "detail": "nit"}],
+            )
+        # Superseded blockers -> ignored.
+        for tid in ("s1", "s2"):
+            self._insert_critic_review(
+                conn,
+                project="repo-a",
+                task_id=tid,
+                superseded=1,
+                findings=[{"severity": "blocker", "category": "boundary", "title": "Old superseded issue", "detail": "old"}],
+            )
+        # Generic category across 2 distinct repos -> promoted to global_rule with repo=None.
+        self._insert_critic_review(
+            conn,
+            project="repo-a",
+            task_id="g1",
+            findings=[{"severity": "blocker", "category": "workflow", "file_path": "scripts/deploy.sh", "title": "Always quote shell paths", "detail": "Unquoted var"}],
+        )
+        self._insert_critic_review(
+            conn,
+            project="repo-b",
+            task_id="g2",
+            findings=[{"severity": "blocker", "category": "workflow", "file_path": "scripts/build.sh", "title": "Always quote shell paths", "detail": "Unquoted var"}],
+        )
+        proposals = mine_repeated_blockers(conn, now_iso="2026-12-06T09:00:00Z")
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0]["kind"], "global_rule")
+        self.assertIsNone(proposals[0]["repo"])
+        self.assertEqual(proposals[0]["path_glob"], "scripts/*")
+
+
+class Plan6ReviewRegressionTests(unittest.TestCase):
+    def test_mid_task_spend_cap_blocks_critic_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn = sqlite3.connect(Path(td) / "ocx.db")
+            self.addCleanup(conn.close)
+            env = GoalEnvelope(
+                goal_id="g-mid-spend",
+                title="Mid-task spend test",
+                project="demo",
+                repo_root=td,
+                wave_branch="wave/g-mid-spend",
+                base_sha="a" * 40,
+                spend_cap_usd=1.0,
+                wall_clock_sec=3600.0,
+                max_fix_rounds=2,
+                max_consecutive_failures=3,
+                hook_set_hash="h" * 64,
+                tasks=(
+                    LoopTaskSpec(
+                        task_id="t1",
+                        goal="Work",
+                        allowed_paths=("a.py",),
+                        acceptance_cmd="true",
+                        tier=2,
+                    ),
+                ),
+            )
+            critic_called = False
+            merge_called = False
+
+            def _worker(_task, _r, _fb):
+                return {"exit_code": 0, "cost_usd": 1.5, "tree_hash": "tree-1", "stdout": "ok", "stderr": ""}
+
+            def _verify(_task):
+                return {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""}
+
+            def _critic(_task, _r):
+                nonlocal critic_called
+                critic_called = True
+                return {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.5}
+
+            def _merge(_task, _branch):
+                nonlocal merge_called
+                merge_called = True
+                return True, "merged"
+
+            res = run_unattended_loop(
+                conn, env, worker_fn=_worker, verify_fn=_verify, critic_fn=_critic, merge_fn=_merge,
+            )
+            self.assertEqual(res["status"], "stopped_spend_cap")
+            self.assertFalse(critic_called)
+            self.assertFalse(merge_called)
+
+    def test_manual_stop_during_final_task_is_not_overwritten_to_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn = sqlite3.connect(Path(td) / "ocx.db")
+            self.addCleanup(conn.close)
+            env = GoalEnvelope(
+                goal_id="g-stop-last",
+                title="Stop on final task",
+                project="demo",
+                repo_root=td,
+                wave_branch="wave/g-stop-last",
+                base_sha="a" * 40,
+                spend_cap_usd=10.0,
+                wall_clock_sec=3600.0,
+                max_fix_rounds=2,
+                max_consecutive_failures=3,
+                hook_set_hash="h" * 64,
+                tasks=(
+                    LoopTaskSpec(
+                        task_id="t1",
+                        goal="Work",
+                        allowed_paths=("a.py",),
+                        acceptance_cmd="true",
+                        tier=1,
+                    ),
+                ),
+            )
+
+            def _worker(_task, _r, _fb):
+                runs = list_loop_runs(conn)
+                stop_loop_run(conn, runs[0]["run_id"], "operator_stop", now_iso="2026-12-06T09:00:00Z")
+                return {"exit_code": 0, "cost_usd": 0.1, "tree_hash": "tree-1", "stdout": "ok", "stderr": ""}
+
+            merge_called = False
+
+            def _merge(_task, _branch):
+                nonlocal merge_called
+                merge_called = True
+                return True, "merged"
+
+            res = run_unattended_loop(
+                conn,
+                env,
+                worker_fn=_worker,
+                verify_fn=lambda _t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
+                critic_fn=None,
+                merge_fn=_merge,
+            )
+            self.assertEqual(res["status"], "stopped_manual")
+            self.assertFalse(merge_called)
+            row = get_loop_run(conn, res["run_id"])
+            assert row is not None
+            self.assertEqual(row["status"], "stopped_manual")
+
+    def test_launch_failure_stays_tripped_across_different_error_classes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn = sqlite3.connect(Path(td) / "ocx.db")
+            self.addCleanup(conn.close)
+            tracker = CircuitBreakerTracker(conn)
+            for idx in range(3):
+                tripped, _ = tracker.record_launch_failure(
+                    "run-1", "codex:gpt-6.1-sol", "crash", float(idx * 20), "2026-12-06T09:00:00Z",
+                )
+            self.assertTrue(tripped)
+            # Different error class must NOT untrip the breaker!
+            still_tripped, reason = tracker.record_launch_failure(
+                "run-1", "codex:gpt-6.1-sol", "timeout", 100.0, "2026-12-06T09:02:00Z",
+            )
+            self.assertTrue(still_tripped)
+            self.assertIn("same_launch_failure", reason or "")
+
+    def test_load_goal_envelope_toml_rejects_string_paths_and_bool_coercion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bad_paths = tmp / "bad_paths.toml"
+            bad_paths.write_text(
+                'goal_id = "g1"\nspend_cap_usd = 5.0\nwave_branch = "wave/g1"\n'
+                '[[tasks]]\ntask_id = "t1"\ngoal = "Fix"\nallowed_paths = "src/auth/"\nacceptance_cmd = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(bad_paths, base_sha="a" * 40, hook_set_hash="h" * 64)
+
+            bad_bool_tier = tmp / "bad_tier.toml"
+            bad_bool_tier.write_text(
+                'goal_id = "g1"\nspend_cap_usd = 5.0\nwave_branch = "wave/g1"\n'
+                '[[tasks]]\ntask_id = "t1"\ngoal = "Fix"\nallowed_paths = ["a.py"]\ntier = true\nacceptance_cmd = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(bad_bool_tier, base_sha="a" * 40, hook_set_hash="h" * 64)
+
+            bad_bool_hours = tmp / "bad_hours.toml"
+            bad_bool_hours.write_text(
+                'goal_id = "g1"\nspend_cap_usd = 5.0\nwall_clock_hours = true\nwave_branch = "wave/g1"\n'
+                '[[tasks]]\ntask_id = "t1"\ngoal = "Fix"\nallowed_paths = ["a.py"]\nacceptance_cmd = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(bad_bool_hours, base_sha="a" * 40, hook_set_hash="h" * 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

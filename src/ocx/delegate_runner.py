@@ -1,0 +1,328 @@
+"""Portable, stdlib-only cross-harness read-only delegation runner.
+
+Resolves a DelegationPlan from routing_policy, builds safe non-interactive
+read-only CLI argv for canonical harnesses, persists full output to disk,
+and compacts verbose outputs to preserve caller context budgets.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
+import math
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+from .routing_policy import DelegationPlan, resolve_delegation
+
+SUPPORTED_DELEGATION_HARNESSES: tuple[str, ...] = ("claude", "codex", "gemini", "agy")
+
+
+class DelegationRunError(RuntimeError):
+    """Raised when a delegation command cannot be constructed or fails to run."""
+
+
+@dataclass(frozen=True)
+class DelegationRunResult:
+    plan: DelegationPlan
+    command: tuple[str, ...]
+    dry_run: bool
+    exit_code: int
+    summary: str
+    output_path: str | None
+    full_chars: int
+    summary_chars: int
+    est_tokens_saved: int
+    duration_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["plan"] = self.plan.to_dict()
+        payload["command"] = list(self.command)
+        return payload
+
+
+def build_delegate_command(
+    plan: DelegationPlan,
+    prompt: str,
+    *,
+    cwd: Path | None = None,
+) -> list[str]:
+    """Build safe, read-only, non-interactive argv for a canonical harness."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+
+    harness = (plan.harness or "").strip().lower()
+    if harness == "claude":
+        return [
+            "claude",
+            "-p",
+            "--model",
+            plan.model,
+            "--effort",
+            plan.effort,
+            "--permission-mode",
+            "plan",
+            "--strict-mcp-config",
+            "--",
+            prompt,
+        ]
+    if harness == "codex":
+        argv = [
+            "codex",
+            "exec",
+            "--model",
+            plan.model,
+            "-c",
+            f'model_reasoning_effort="{plan.effort}"',
+            "--sandbox",
+            "read-only",
+        ]
+        if cwd is not None and str(cwd):
+            argv.extend(["-C", str(cwd)])
+        argv.extend(["--", prompt])
+        return argv
+    if harness == "gemini":
+        return [
+            "gemini",
+            "--approval-mode",
+            "plan",
+            "-m",
+            plan.model,
+            f"--prompt={prompt}",
+        ]
+    if harness == "agy":
+        return [
+            "agy",
+            "-p",
+            "--mode",
+            "plan",
+            "--model",
+            plan.model,
+            "--effort",
+            plan.effort,
+            "--",
+            prompt,
+        ]
+    raise DelegationRunError(
+        f"Unsupported delegation harness: {plan.harness!r} "
+        f"(supported: {', '.join(SUPPORTED_DELEGATION_HARNESSES)})"
+    )
+
+
+def _clean_stderr_snippet(stderr: str, *, max_chars: int = 300) -> str:
+    cleaned = " ".join(stderr.strip().split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def _render_head_tail(head: list[str], tail_rev: list[str], omitted: int) -> str:
+    parts: list[str] = []
+    if head:
+        parts.append("\n".join(head))
+    if omitted > 0:
+        parts.append(f"... ({omitted} lines omitted) ...")
+    if tail_rev:
+        parts.append("\n".join(reversed(tail_rev)))
+    return "\n".join(parts)
+
+
+def _compact_output(
+    full_output: str,
+    output_path: Path,
+    *,
+    max_inline_chars: int,
+) -> str:
+    pointer = f"[Full output saved to {output_path}]"
+    text = full_output.strip()
+    if not text:
+        return pointer
+
+    body_budget = max_inline_chars - len(pointer) - 1
+    if body_budget <= 0:
+        return pointer
+
+    lines = text.splitlines()
+    if len(lines) > 1:
+        head: list[str] = []
+        tail_rev: list[str] = []
+        lo = 0
+        hi = len(lines) - 1
+        head_open = True
+        tail_open = True
+
+        while lo <= hi and (head_open or tail_open):
+            progressed = False
+            if head_open and lo <= hi:
+                cand_head = [*head, lines[lo]]
+                cand_omitted = hi - lo
+                if len(_render_head_tail(cand_head, tail_rev, cand_omitted)) <= body_budget:
+                    head = cand_head
+                    lo += 1
+                    progressed = True
+                else:
+                    head_open = False
+            if tail_open and lo <= hi:
+                cand_tail = [*tail_rev, lines[hi]]
+                cand_omitted = hi - lo
+                if len(_render_head_tail(head, cand_tail, cand_omitted)) <= body_budget:
+                    tail_rev = cand_tail
+                    hi -= 1
+                    progressed = True
+                else:
+                    tail_open = False
+            if not progressed:
+                break
+
+        if head or tail_rev:
+            omitted = max(0, hi - lo + 1)
+            body = _render_head_tail(head, tail_rev, omitted)
+            return f"{body}\n{pointer}"
+
+    marker = "\n... (truncated) ...\n"
+    if body_budget > len(marker) + 2:
+        avail = body_budget - len(marker)
+        head_len = avail // 2
+        tail_len = avail - head_len
+        body = text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
+        return f"{body}\n{pointer}"
+    if body_budget > 4:
+        return f"{text[: body_budget - 3].rstrip()}...\n{pointer}"
+    return pointer
+
+
+def run_delegation(
+    task_class: str,
+    prompt: str,
+    *,
+    harness: str | None = None,
+    cwd: Path | None = None,
+    files: int | None = None,
+    max_loc: int | None = None,
+    allowed_families: Sequence[str] = (),
+    custom_harnesses: Mapping[str, Any] | None = None,
+    output_dir: Path | None = None,
+    max_inline_chars: int = 1800,
+    timeout_sec: float = 120.0,
+    dry_run: bool = False,
+    runner: Callable[..., Any] | None = None,
+) -> DelegationRunResult:
+    """Resolve policy, execute a read-only delegation worker, and compact verbose output."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+    if type(max_inline_chars) is not int or max_inline_chars < 1:
+        raise ValueError("max_inline_chars must be a positive integer")
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0
+    ):
+        raise ValueError("timeout_sec must be a positive finite number")
+
+    effective_harness = "claude" if harness is None else harness
+    plan = resolve_delegation(
+        task_class,
+        harness=effective_harness,
+        files=files,
+        max_loc=max_loc,
+        allowed_families=allowed_families,
+        custom_harnesses=custom_harnesses,
+    )
+    argv = build_delegate_command(plan, prompt, cwd=cwd)
+
+    if dry_run:
+        return DelegationRunResult(
+            plan=plan,
+            command=tuple(argv),
+            dry_run=True,
+            exit_code=0,
+            summary="",
+            output_path=None,
+            full_chars=0,
+            summary_chars=0,
+            est_tokens_saved=0,
+            duration_ms=0,
+        )
+
+    exec_runner = subprocess.run if runner is None else runner
+    started = time.perf_counter()
+    try:
+        completed = exec_runner(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            cwd=str(cwd) if cwd else None,
+        )
+    except FileNotFoundError as exc:
+        raise DelegationRunError(
+            f"Delegation binary not found ({argv[0]}): {exc}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DelegationRunError(
+            f"Delegation worker {plan.harness!r} timed out after {timeout_sec:g}s"
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DelegationRunError(
+            f"Delegation worker {plan.harness!r} failed to execute: {exc}"
+        ) from exc
+
+    duration_ms = max(0, int((time.perf_counter() - started) * 1000))
+    exit_code = int(completed.returncode)
+    if exit_code != 0:
+        stderr_raw = getattr(completed, "stderr", "") or ""
+        if isinstance(stderr_raw, bytes):
+            stderr_raw = stderr_raw.decode("utf-8", errors="replace")
+        snippet = _clean_stderr_snippet(stderr_raw)
+        detail = f": {snippet}" if snippet else ""
+        raise DelegationRunError(
+            f"Delegation worker {plan.harness!r} exited with status {exit_code}{detail}"
+        )
+
+    stdout_raw = getattr(completed, "stdout", "") or ""
+    if isinstance(stdout_raw, bytes):
+        stdout_raw = stdout_raw.decode("utf-8", errors="replace")
+    full_output = stdout_raw
+
+    target_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else (Path(tempfile.gettempdir()) / "ocx-delegations")
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    hash_input = f"{plan.task_class}:{plan.harness}:{prompt}:{time.time_ns()}".encode("utf-8")
+    short_hash = hashlib.sha256(hash_input).hexdigest()[:8]
+    artifact_path = target_dir / f"delegate-{plan.task_class}-{ts}-{short_hash}.md"
+    artifact_path.write_text(full_output, encoding="utf-8")
+
+    if len(full_output) <= max_inline_chars:
+        summary = full_output.strip()
+        est_tokens_saved = 0
+    else:
+        summary = _compact_output(
+            full_output,
+            artifact_path,
+            max_inline_chars=max_inline_chars,
+        )
+        est_tokens_saved = max(0, (len(full_output) - len(summary)) // 4)
+
+    return DelegationRunResult(
+        plan=plan,
+        command=tuple(argv),
+        dry_run=False,
+        exit_code=exit_code,
+        summary=summary,
+        output_path=str(artifact_path),
+        full_chars=len(full_output),
+        summary_chars=len(summary),
+        est_tokens_saved=est_tokens_saved,
+        duration_ms=duration_ms,
+    )

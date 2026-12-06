@@ -1,0 +1,930 @@
+"""Persist lifecycle events and publish the UI snapshot after each change."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any
+
+from .contracts import build_contract
+from .harnesses import HARNESS_NAME_RE, is_canonical_harness
+from .reconciler import STATE_PRIORITY, write_state_atomic
+from .schema import (
+    ALLOWED_TRANSITIONS, LIFECYCLE_TO_UI_STATE, SQLITE_DDL, STATE_VERSION,
+    GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
+    TaskEventRecord, TaskSnapshot,
+)
+
+
+class InvalidTransitionError(ValueError):
+    """The requested lifecycle change is not allowed."""
+
+
+class TaskNotFoundError(LookupError):
+    """No task matches the requested identity."""
+
+
+class GoalNotFoundError(LookupError):
+    """No goal matches the requested identifier."""
+
+
+_GOAL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+VALID_GOAL_STATUSES = ("active", "done", "paused")
+
+
+def list_goals_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    include_done: bool = False,
+) -> list[GoalSummary]:
+    """Compute live GoalSummary rollups from goals + task_goals LEFT JOIN tasks."""
+    where_clause = "" if include_done else "WHERE g.status != 'done'"
+    query = f"""
+        SELECT
+            g.goal_id,
+            g.title,
+            g.project,
+            g.wave_branch,
+            g.planned_sessions,
+            COUNT(tg.task_id) AS total_linked,
+            COALESCE(SUM(CASE
+                WHEN tg.task_id IS NOT NULL AND (tg.merged_at IS NOT NULL OR t.state = 'archived')
+                THEN 1 ELSE 0 END), 0) AS merged_count,
+            COALESCE(SUM(CASE
+                WHEN tg.task_id IS NOT NULL AND tg.merged_at IS NULL AND t.state IN ('running', 'verifying', 'reviewing')
+                THEN 1 ELSE 0 END), 0) AS running_count,
+            COALESCE(SUM(CASE
+                WHEN tg.task_id IS NOT NULL AND tg.merged_at IS NULL AND t.state = 'ready_to_merge'
+                THEN 1 ELSE 0 END), 0) AS ready_count,
+            COALESCE(SUM(CASE
+                WHEN tg.task_id IS NOT NULL AND tg.merged_at IS NULL AND t.state IN ('needs_you', 'held')
+                THEN 1 ELSE 0 END), 0) AS needs_you_count,
+            COALESCE(SUM(CASE
+                WHEN tg.task_id IS NOT NULL AND tg.merged_at IS NULL AND t.state = 'failed'
+                THEN 1 ELSE 0 END), 0) AS failed_count
+        FROM goals g
+        LEFT JOIN task_goals tg ON tg.goal_id = g.goal_id
+        LEFT JOIN tasks t ON t.project = tg.project AND t.task_id = tg.task_id
+        {where_clause}
+        GROUP BY g.goal_id
+        ORDER BY g.updated_at DESC, g.goal_id ASC
+    """
+    rows = connection.execute(query).fetchall()
+    summaries: list[GoalSummary] = []
+    for row in rows:
+        planned_sessions = int(row["planned_sessions"] or 0)
+        total_linked = int(row["total_linked"] or 0)
+        summaries.append(GoalSummary(
+            goal_id=str(row["goal_id"]),
+            title=str(row["title"]),
+            project=row["project"],
+            wave_branch=row["wave_branch"],
+            planned=max(planned_sessions, total_linked),
+            running=int(row["running_count"] or 0),
+            ready=int(row["ready_count"] or 0),
+            merged=int(row["merged_count"] or 0),
+            needs_you=int(row["needs_you_count"] or 0),
+            failed=int(row["failed_count"] or 0),
+        ))
+    return summaries
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _timestamp(value: str) -> float:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+_TASK_TABLE_COLUMNS = (
+    "project", "task_id", "repo_root", "branch", "base_ref", "base_sha", "worktree",
+    "goal", "acceptance_cmd", "allowed_paths_json", "tier", "executor", "model",
+    "state", "herdr_pane_id", "herdr_agent", "herdr_state", "backend", "review_rounds",
+    "last_review_lane", "reason", "created_at", "updated_at", "started_at", "completed_at",
+)
+_ROUTING_FIELDS = ("domain", "complexity_score", "profile", "effort", "routing_reason")
+
+
+def _managed_task(row: sqlite3.Row, routing_row: sqlite3.Row | None = None) -> ManagedTask:
+    payload = dict(row)
+    payload["allowed_paths"] = tuple(json.loads(payload.pop("allowed_paths_json")))
+    for rf in _ROUTING_FIELDS:
+        if routing_row is not None and rf in routing_row.keys():
+            payload[rf] = routing_row[rf]
+        else:
+            payload.setdefault(rf, None)
+    return ManagedTask(**payload)
+
+
+def _summary(task: ManagedTask) -> str:
+    if task.state == "held":
+        return f"HELD: {task.reason}" if task.reason else "HELD"
+    if task.reason:
+        return task.reason
+    if task.state == "running":
+        return f"running ({task.executor})"
+    if task.state == "reviewing" and task.review_rounds:
+        return f"reviewing (R{task.review_rounds})"
+    return task.state.replace("_", " ")
+
+
+class TaskStateMachine:
+    def __init__(self, db_path: Path, state_path: Path | None = None) -> None:
+        self.db_path = Path(db_path)
+        self.state_path = Path(state_path) if state_path is not None else None
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(self.db_path, timeout=15.0)
+        self.connection.row_factory = sqlite3.Row
+        try:
+            self.connection.execute("PRAGMA busy_timeout = 5000;")
+            self._ensure_schema()
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def _ensure_schema(self) -> None:
+        def _safe_ts(val: Any) -> float | None:
+            try:
+                return _timestamp(val) if isinstance(val, str) else None
+            except (ValueError, TypeError):
+                return None
+
+        self.connection.executescript(SQLITE_DDL)
+        with self.connection:
+            cuts: dict[tuple[str, str], list[sqlite3.Row]] = {}
+            for row in self.connection.execute(
+                "SELECT event_id, project, task_id, created_at FROM task_events WHERE from_state IS NULL"
+            ):
+                cuts.setdefault((str(row[1]), str(row[2])), []).append(row)
+            cutoffs: dict[tuple[str, str], float] = {}
+            for task, group in cuts.items():
+                if len(group) < 2:
+                    continue
+                cutoff = max(
+                    (ts for ts in (_safe_ts(row[3]) for row in group) if ts is not None),
+                    default=None,
+                )
+                if cutoff is not None:
+                    cutoffs[task] = cutoff
+            for table, key, timestamp in (
+                ("critic_reviews", "review_id", "created_at"),
+                ("verifications", "verification_id", "created_at"),
+                ("token_turns", "turn_key", "ts"),
+            ):
+                columns = {row[1] for row in self.connection.execute(f"PRAGMA table_info({table})")}
+                if "superseded" not in columns:
+                    self.connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0"
+                    )
+                for (project, task_id), cutoff in cutoffs.items():
+                    rows = self.connection.execute(
+                        f"SELECT {key}, {timestamp} FROM {table} "
+                        "WHERE project = ? AND task_id = ? AND COALESCE(superseded, 0) = 0",
+                        (project, task_id),
+                    ).fetchall()
+                    self.connection.executemany(
+                        f"UPDATE {table} SET superseded = 1 WHERE {key} = ?",
+                        [(row[0],) for row in rows
+                         if (row_ts := _safe_ts(row[1])) is not None and row_ts < cutoff],
+                    )
+
+    def __enter__(self) -> TaskStateMachine:
+        return self
+
+    def __exit__(self, exception_type: Any, exception: Any, traceback: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def _store_task(self, task: ManagedTask, *, insert: bool = False) -> None:
+        raw = task.to_dict()
+        raw["allowed_paths_json"] = json.dumps(raw.pop("allowed_paths"))
+        payload = {col: raw[col] for col in _TASK_TABLE_COLUMNS}
+        if insert:
+            columns = ", ".join(payload)
+            placeholders = ", ".join(f":{column}" for column in payload)
+            self.connection.execute(
+                f"INSERT INTO tasks ({columns}) VALUES ({placeholders})", payload,
+            )
+        else:
+            assignments = ", ".join(
+                f"{column} = :{column}" for column in payload
+                if column not in ("project", "task_id")
+            )
+            self.connection.execute(
+                f"UPDATE tasks SET {assignments} WHERE project = :project AND task_id = :task_id",
+                payload,
+            )
+
+    def _record_event(
+        self, task: ManagedTask, from_state: str | None, source: str,
+    ) -> None:
+        self.connection.execute(
+            "INSERT INTO task_events "
+            "(project, task_id, from_state, to_state, source, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task.project, task.task_id, from_state, task.state, source, task.reason, task.updated_at),
+        )
+
+    def create_task(
+        self,
+        contract: TaskContract,
+        *,
+        publish: bool = True,
+        now_iso: str | None = None,
+        custom_harnesses: Mapping[str, Any] | None = None,
+    ) -> ManagedTask:
+        contract = build_contract(**contract.to_dict(), custom_harnesses=custom_harnesses)
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        task = ManagedTask(
+            project=contract.project, task_id=contract.task_id, repo_root=contract.repo_root,
+            branch=contract.branch, base_ref=contract.base_ref, base_sha=contract.base_sha,
+            worktree=contract.worktree, goal=contract.goal, acceptance_cmd=contract.acceptance_cmd,
+            allowed_paths=contract.allowed_paths, tier=contract.tier, executor=contract.executor,
+            model=contract.model or "", state="queued", herdr_pane_id=None,
+            herdr_agent=None, herdr_state=None, backend=None, review_rounds=0,
+            last_review_lane=None, reason=None, created_at=timestamp, updated_at=timestamp,
+            started_at=None, completed_at=None,
+        )
+        with self.connection:
+            # Lock before reading so two writers cannot both accept the same task.
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(contract.project, contract.task_id)
+            if current is not None:
+                if current.state != "archived":
+                    raise ValueError(f"Active task already exists: {contract.project}/{contract.task_id}")
+                for table in ("critic_reviews", "verifications", "token_turns"):
+                    try:
+                        self.connection.execute(
+                            f"UPDATE {table} SET superseded = 1 WHERE project = ? AND task_id = ?",
+                            (contract.project, contract.task_id),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+                try:
+                    self.connection.execute(
+                        "DELETE FROM task_goals WHERE project = ? AND task_id = ?",
+                        (contract.project, contract.task_id),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                self.connection.execute(
+                    "DELETE FROM tasks WHERE project = ? AND task_id = ?",
+                    (contract.project, contract.task_id),
+                )
+            self._store_task(task, insert=True)
+            self._record_event(task, None, "cut")
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return task
+
+    def _get_routing_row(self, project: str, task_id: str) -> sqlite3.Row | None:
+        try:
+            return self.connection.execute(
+                "SELECT * FROM task_routing WHERE project = ? AND task_id = ?",
+                (project, task_id),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+
+    def update_task_routing(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        domain: str | None = None,
+        complexity_score: int | None = None,
+        profile: str | None = None,
+        effort: str | None = None,
+        routing_reason: str | None = None,
+    ) -> ManagedTask:
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            task = self.get_task(project, task_id)
+            if task is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            now = _now_iso()
+            new_domain = domain if domain is not None else task.domain
+            new_score = complexity_score if complexity_score is not None else task.complexity_score
+            new_profile = profile if profile is not None else task.profile
+            new_effort = effort if effort is not None else task.effort
+            new_reason = routing_reason if routing_reason is not None else task.routing_reason
+            self.connection.execute(
+                """INSERT INTO task_routing (
+                    project, task_id, domain, complexity_score, profile, effort, routing_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project, task_id) DO UPDATE SET
+                    domain = excluded.domain,
+                    complexity_score = excluded.complexity_score,
+                    profile = excluded.profile,
+                    effort = excluded.effort,
+                    routing_reason = excluded.routing_reason,
+                    updated_at = excluded.updated_at""",
+                (project, task_id, new_domain, new_score, new_profile, new_effort, new_reason, now),
+            )
+            return replace(
+                task,
+                domain=new_domain,
+                complexity_score=new_score,
+                profile=new_profile,
+                effort=new_effort,
+                routing_reason=new_reason,
+                updated_at=now,
+            )
+
+    def record_delegation_event(
+        self,
+        *,
+        parent_harness: str,
+        task_class: str,
+        worker_harness: str,
+        worker_model: str,
+        profile: str,
+        effort: str,
+        project: str | None = None,
+        raw_est_tokens: int = 0,
+        summary_tokens: int = 0,
+        override_reason: str | None = None,
+        outcome: str | None = None,
+        now_iso: str | None = None,
+    ) -> int:
+        ts = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            cur = self.connection.execute(
+                """INSERT INTO delegation_events (
+                    ts, project, parent_harness, task_class, worker_harness,
+                    worker_model, profile, effort, raw_est_tokens,
+                    summary_tokens, override_reason, outcome
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ts, project, parent_harness, task_class, worker_harness,
+                    worker_model, profile, effort, int(raw_est_tokens),
+                    int(summary_tokens), override_reason, outcome,
+                ),
+            )
+            assert cur.lastrowid is not None
+            return cur.lastrowid
+
+    def get_task(self, project: str, task_id: str) -> ManagedTask | None:
+        row = self.connection.execute(
+            "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (project, task_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return _managed_task(row, self._get_routing_row(project, task_id))
+
+    def find_task(self, task_id: str, project: str | None = None) -> ManagedTask:
+        parameters = [task_id]
+        query = "SELECT * FROM tasks WHERE task_id = ?"
+        if project is not None:
+            query += " AND project = ?"
+            parameters.append(project)
+        rows = self.connection.execute(query, parameters).fetchall()
+        if not rows:
+            raise TaskNotFoundError(f"Task not found: {project + '/' if project else ''}{task_id}")
+        if len(rows) > 1:
+            raise ValueError(f"Task ID is ambiguous across projects: {task_id}; specify project")
+        r = rows[0]
+        return _managed_task(r, self._get_routing_row(str(r["project"]), str(r["task_id"])))
+
+    def list_tasks(
+        self, *, project: str | None = None, include_archived: bool = False,
+    ) -> list[ManagedTask]:
+        clauses = []
+        parameters = []
+        if project is not None:
+            clauses.append("project = ?")
+            parameters.append(project)
+        if not include_archived:
+            clauses.append("state != 'archived'")
+        query = "SELECT * FROM tasks"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, project, task_id"
+        return [_managed_task(row) for row in self.connection.execute(query, parameters)]
+
+    def update_task_contract(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        acceptance_cmd: str | None = None,
+        clear_acceptance: bool = False,
+        allowed_paths: tuple[str, ...] | None = None,
+        tier: int | None = None,
+        model: str | None = None,
+        base_ref: str | None = None,
+        base_sha: str | None = None,
+        source: str = "update:cli",
+        audit_note: str | None = None,
+        now_iso: str | None = None,
+    ) -> ManagedTask:
+        """Update contract boundaries/tests on an existing task without interrupting a live worker."""
+        if tier is not None and (type(tier) is not int or tier not in (1, 2, 3)):
+            raise ValueError("tier must be 1, 2, or 3")
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(project, task_id)
+            if current is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            new_acc = None if clear_acceptance else (acceptance_cmd if acceptance_cmd is not None else current.acceptance_cmd)
+            new_paths = tuple(allowed_paths) if allowed_paths is not None else current.allowed_paths
+            new_tier = tier if tier is not None else current.tier
+            new_model = model if model is not None else current.model
+            updated = replace(
+                current,
+                acceptance_cmd=new_acc,
+                allowed_paths=new_paths,
+                tier=new_tier,
+                model=new_model,
+                base_ref=base_ref if base_ref is not None else current.base_ref,
+                base_sha=base_sha if base_sha is not None else current.base_sha,
+                updated_at=timestamp,
+            )
+            self._store_task(updated)
+            note = audit_note or f"allow={list(updated.allowed_paths)}"
+            self.connection.execute(
+                "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (updated.project, updated.task_id, current.state, updated.state, source, note, timestamp),
+            )
+        self.publish_state(now_iso=timestamp)
+        return updated
+
+    def reopen_task(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        to_state: LifecycleState = "running",
+        source: str = "reopen",
+        reason: str = "reopened unmerged task",
+        herdr_pane_id: str | None = None,
+        herdr_agent: str | None = None,
+        herdr_state: str | None = None,
+        publish: bool = True,
+        now_iso: str | None = None,
+    ) -> ManagedTask:
+        if to_state not in ("running", "ready_to_merge", "needs_you", "queued"):
+            raise InvalidTransitionError(f"Cannot reopen directly into state: {to_state}")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a nonempty string")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a nonempty string")
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        delegate_non_archived = False
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(project, task_id)
+            if current is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            if current.state != "archived":
+                delegate_non_archived = True
+            else:
+                pane_val = (
+                    None if herdr_pane_id == ""
+                    else (herdr_pane_id if herdr_pane_id is not None else current.herdr_pane_id)
+                )
+                if pane_val:
+                    if herdr_pane_id is not None:
+                        self.connection.execute(
+                            "UPDATE tasks SET herdr_pane_id = NULL WHERE herdr_pane_id = ? "
+                            "AND NOT (project = ? AND task_id = ?)",
+                            (pane_val, project, task_id),
+                        )
+                    elif self.connection.execute(
+                        "SELECT 1 FROM tasks WHERE herdr_pane_id = ? AND state != 'archived' "
+                        "AND NOT (project = ? AND task_id = ?) LIMIT 1",
+                        (pane_val, project, task_id),
+                    ).fetchone():
+                        pane_val = None
+                effective_herdr_state = herdr_state if herdr_state is not None else current.herdr_state
+                if herdr_state is None and current.herdr_state == "closed":
+                    if to_state == "running":
+                        effective_herdr_state = "working"
+                    elif to_state == "queued":
+                        effective_herdr_state = None
+                    elif to_state == "needs_you":
+                        effective_herdr_state = "waiting" if pane_val else None
+                    elif to_state == "ready_to_merge":
+                        effective_herdr_state = "done" if pane_val else "closed"
+                task = replace(
+                    current,
+                    state=to_state,
+                    reason=reason.strip(),
+                    herdr_pane_id=pane_val,
+                    herdr_agent=herdr_agent if herdr_agent is not None else current.herdr_agent,
+                    herdr_state=effective_herdr_state,
+                    started_at=current.started_at if current.started_at is not None else (
+                        timestamp if to_state == "running" else None
+                    ),
+                    completed_at=None if to_state != "ready_to_merge" else timestamp,
+                    updated_at=timestamp,
+                )
+                self._store_task(task)
+                self._record_event(task, "archived", source.strip())
+        if delegate_non_archived:
+            return self.transition_task(
+                project,
+                task_id,
+                to_state,
+                source=source,
+                reason=reason,
+                herdr_pane_id=herdr_pane_id,
+                herdr_agent=herdr_agent,
+                herdr_state=herdr_state,
+                publish=publish,
+                now_iso=timestamp,
+            )
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return task
+
+    def transition_task(
+        self, project: str, task_id: str, to_state: LifecycleState, *, source: str,
+        reason: str | None = None, herdr_pane_id: str | None = None,
+        herdr_agent: str | None = None, herdr_state: str | None = None,
+        backend: str | None = None, executor: str | None = None, model: str | None = None,
+        review_rounds: int | None = None, last_review_lane: str | None = None,
+        expected_from_states: Collection[LifecycleState] | None = None,
+        preserve_held: bool = False,
+        origin_pane_id: str | None = None,
+        publish: bool = True, now_iso: str | None = None,
+    ) -> ManagedTask:
+        if to_state not in ALLOWED_TRANSITIONS:
+            raise InvalidTransitionError(f"Unknown lifecycle state: {to_state}")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a nonempty string")
+        if executor is not None and not is_canonical_harness(executor):
+            raise ValueError(f"executor must be 'claude', 'codex', 'agy', 'gemini', or a registered harness (got {executor!r})")
+        if review_rounds is not None and (type(review_rounds) is not int or review_rounds < 0):
+            raise ValueError("review_rounds must be a nonnegative integer")
+        metadata = {
+            "herdr_pane_id": herdr_pane_id, "herdr_agent": herdr_agent,
+            "herdr_state": herdr_state, "backend": backend, "executor": executor,
+            "model": model, "review_rounds": review_rounds, "last_review_lane": last_review_lane,
+        }
+        changes = {
+            name: (None if name == "herdr_pane_id" and value == "" else value)
+            for name, value in metadata.items()
+            if value is not None
+        }
+        if herdr_state == "closed" and herdr_pane_id is None:
+            changes["herdr_pane_id"] = None
+        if reason is not None:
+            changes["reason"] = reason
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(project, task_id)
+            if current is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            if expected_from_states is not None and current.state not in expected_from_states:
+                return current
+            effective_to_state: LifecycleState = to_state
+            if preserve_held and current.state == "held" and to_state != "held":
+                effective_to_state = "held"
+                changes.pop("reason", None)
+            is_hook_source = (source == "claude_hook" or source.startswith("hook") or source.endswith("_hook"))
+            if is_hook_source and origin_pane_id:
+                if current.herdr_pane_id and current.herdr_pane_id != origin_pane_id:
+                    return current
+                if current.herdr_pane_id is None and current.state == "running" and herdr_state == "closed":
+                    owner = self.connection.execute(
+                        "SELECT 1 FROM tasks WHERE herdr_pane_id = ? "
+                        "AND NOT (project = ? AND task_id = ?) "
+                        "AND (state != 'archived' OR (? IS NOT NULL AND updated_at >= ?)) LIMIT 1",
+                        (origin_pane_id, project, task_id, current.started_at, current.started_at),
+                    ).fetchone()
+                    if owner:
+                        return current
+            if is_hook_source and current.herdr_state == "closed" and current.state != "running":
+                if effective_to_state != "failed":
+                    return current
+                changes["herdr_pane_id"] = None
+                changes["herdr_state"] = "closed"
+            claimed_pane = changes.get("herdr_pane_id")
+            if (claimed_pane and current.herdr_pane_id != claimed_pane
+                    and is_hook_source):
+                # Archived owners fence delayed hooks only after this task started.
+                owner = self.connection.execute(
+                    "SELECT 1 FROM tasks WHERE herdr_pane_id = ? "
+                    "AND NOT (project = ? AND task_id = ?) "
+                    "AND (state != 'archived' OR (? IS NOT NULL AND "
+                    "CASE WHEN ? IS NULL THEN updated_at ELSE COALESCE(started_at, updated_at) END >= ?)) LIMIT 1",
+                    (claimed_pane, project, task_id, current.started_at,
+                     current.herdr_pane_id, current.started_at),
+                ).fetchone()
+                if owner:
+                    changes.pop("herdr_pane_id", None)
+                    if effective_to_state == "needs_you" and (reason or "").strip().lower() in {
+                        "waiting for permission", "waiting for your answer", "waiting for answer", "executor idle",
+                    }:
+                        return current
+                    if changes.get("herdr_state") in {"blocked", "waiting", "idle"}:
+                        changes["herdr_state"] = "closed"
+            if herdr_state is None and current.herdr_state == "closed":
+                next_herdr_state = current.herdr_state
+                if effective_to_state == "running":
+                    next_herdr_state = "working"
+                elif effective_to_state in ("queued", "verifying", "reviewing"):
+                    next_herdr_state = None
+                elif effective_to_state == "ready_to_merge" and not is_hook_source:
+                    next_herdr_state = "done"
+                elif effective_to_state == "needs_you" and not is_hook_source:
+                    next_herdr_state = "waiting" if (changes.get("herdr_pane_id") or current.herdr_pane_id) else None
+                changes["herdr_state"] = next_herdr_state
+            state_changed = effective_to_state != current.state
+            late_closed_failure = (is_hook_source and current.herdr_state == "closed"
+                                   and current.state == "ready_to_merge" and effective_to_state == "failed")
+            if state_changed and effective_to_state not in ALLOWED_TRANSITIONS[current.state] and not late_closed_failure:
+                raise InvalidTransitionError(f"Illegal transition: {current.state} -> {effective_to_state}")
+            metadata_changed = any(
+                getattr(current, name) != value for name, value in changes.items()
+            )
+            if not state_changed and not metadata_changed:
+                return current
+            if state_changed:
+                changes["reason"] = reason
+                if effective_to_state == "running" and current.started_at is None:
+                    changes["started_at"] = timestamp
+                changes["completed_at"] = (
+                    timestamp if effective_to_state in ("ready_to_merge", "failed", "archived") else None
+                )
+            task = replace(current, state=effective_to_state, updated_at=timestamp, **changes)
+            self._store_task(task)
+            if task.herdr_pane_id:
+                self.connection.execute(
+                    "UPDATE tasks SET herdr_pane_id = NULL WHERE herdr_pane_id = ? "
+                    "AND NOT (project = ? AND task_id = ?)",
+                    (task.herdr_pane_id, project, task_id),
+                )
+            self._record_event(task, current.state, source)
+            if effective_to_state == "archived" and source in ("clean", "clean:merged"):
+                self.mark_task_goal_merged(project, task_id, now_iso=timestamp)
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return task
+
+    def create_goal(
+        self,
+        goal_id: str,
+        title: str,
+        *,
+        project: str | None = None,
+        wave_branch: str | None = None,
+        planned_sessions: int = 0,
+        publish: bool = True,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(goal_id, str) or not _GOAL_ID_RE.fullmatch(goal_id):
+            raise ValueError(
+                "goal_id must be a non-empty string matching ^[a-zA-Z0-9._-]+$"
+            )
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("title must be a non-empty string")
+        if type(planned_sessions) is not int or planned_sessions < 0:
+            raise ValueError("planned_sessions must be a non-negative integer")
+        clean_title = title.strip()
+        clean_project = project.strip() or None if isinstance(project, str) else None
+        clean_wave = wave_branch.strip() or None if isinstance(wave_branch, str) else None
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            existing = self.connection.execute(
+                "SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Goal already exists: {goal_id}")
+            self.connection.execute(
+                "INSERT INTO goals "
+                "(goal_id, title, project, wave_branch, planned_sessions, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+                (goal_id, clean_title, clean_project, clean_wave, planned_sessions, timestamp, timestamp),
+            )
+            row = self.connection.execute(
+                "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return dict(row)
+
+    def get_goal(self, goal_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def update_goal(
+        self,
+        goal_id: str,
+        *,
+        title: str | None = None,
+        project: str | None = None,
+        wave_branch: str | None = None,
+        planned_sessions: int | None = None,
+        status: str | None = None,
+        publish: bool = True,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            raise ValueError("title must be a non-empty string")
+        if planned_sessions is not None and (type(planned_sessions) is not int or planned_sessions < 0):
+            raise ValueError("planned_sessions must be a non-negative integer")
+        if status is not None and status not in VALID_GOAL_STATUSES:
+            raise ValueError(f"status must be one of {VALID_GOAL_STATUSES} (got {status!r})")
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.connection.execute(
+                "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            if current is None:
+                raise GoalNotFoundError(f"Goal not found: {goal_id}")
+            new_title = title.strip() if title is not None else current["title"]
+            new_project = (
+                (project.strip() or None) if isinstance(project, str) else current["project"]
+            )
+            new_wave = (
+                (wave_branch.strip() or None) if isinstance(wave_branch, str) else current["wave_branch"]
+            )
+            new_planned = planned_sessions if planned_sessions is not None else current["planned_sessions"]
+            new_status = status if status is not None else current["status"]
+            self.connection.execute(
+                "UPDATE goals SET title = ?, project = ?, wave_branch = ?, "
+                "planned_sessions = ?, status = ?, updated_at = ? WHERE goal_id = ?",
+                (new_title, new_project, new_wave, new_planned, new_status, timestamp, goal_id),
+            )
+            row = self.connection.execute(
+                "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return dict(row)
+
+    def link_task_to_goal(
+        self,
+        goal_id: str,
+        project: str,
+        task_id: str,
+        *,
+        merged: bool = False,
+        publish: bool = True,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            goal_row = self.connection.execute(
+                "SELECT 1 FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            if goal_row is None:
+                raise GoalNotFoundError(f"Goal not found: {goal_id}")
+            task = self.get_task(project, task_id)
+            if task is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            merged_at = timestamp if merged else None
+            self.connection.execute(
+                """INSERT INTO task_goals (project, task_id, goal_id, merged_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project, task_id) DO UPDATE SET
+                    goal_id = excluded.goal_id,
+                    merged_at = CASE
+                        WHEN excluded.merged_at IS NOT NULL THEN excluded.merged_at
+                        WHEN task_goals.goal_id = excluded.goal_id THEN task_goals.merged_at
+                        ELSE NULL
+                    END""",
+                (project, task_id, goal_id, merged_at),
+            )
+            self.connection.execute(
+                "UPDATE goals SET updated_at = ? WHERE goal_id = ?",
+                (timestamp, goal_id),
+            )
+            row = self.connection.execute(
+                "SELECT project, task_id, goal_id, merged_at FROM task_goals "
+                "WHERE project = ? AND task_id = ?",
+                (project, task_id),
+            ).fetchone()
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return dict(row)
+
+    def mark_task_goal_merged(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        now_iso: str | None = None,
+    ) -> None:
+        timestamp = now_iso if now_iso is not None else _now_iso()
+
+        def _apply() -> None:
+            cur = self.connection.execute(
+                "UPDATE task_goals SET merged_at = ? "
+                "WHERE project = ? AND task_id = ? AND merged_at IS NULL",
+                (timestamp, project, task_id),
+            )
+            if cur.rowcount:
+                self.connection.execute(
+                    "UPDATE goals SET updated_at = ? "
+                    "WHERE goal_id IN (SELECT goal_id FROM task_goals WHERE project = ? AND task_id = ?)",
+                    (timestamp, project, task_id),
+                )
+
+        if self.connection.in_transaction:
+            _apply()
+        else:
+            with self.connection:
+                self.connection.execute("BEGIN IMMEDIATE")
+                _apply()
+
+    def list_goals(self, *, include_done: bool = False) -> list[GoalSummary]:
+        return list_goals_from_connection(self.connection, include_done=include_done)
+
+    def list_goal_tasks(self, goal_id: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT
+                tg.project,
+                tg.task_id,
+                tg.goal_id,
+                tg.merged_at,
+                t.state,
+                t.executor,
+                t.branch,
+                t.reason,
+                t.updated_at
+            FROM task_goals tg
+            LEFT JOIN tasks t ON t.project = tg.project AND t.task_id = tg.task_id
+            WHERE tg.goal_id = ?
+            ORDER BY tg.project, tg.task_id""",
+            (goal_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_events(self, project: str, task_id: str) -> list[TaskEventRecord]:
+        rows = self.connection.execute(
+            "SELECT * FROM task_events WHERE project = ? AND task_id = ? ORDER BY event_id",
+            (project, task_id),
+        )
+        return [TaskEventRecord(**dict(row)) for row in rows]
+
+    def build_snapshot(self, *, now_iso: str | None = None) -> StateSnapshot:
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        now_epoch = _timestamp(timestamp)
+        tasks = []
+        for task in self.list_tasks():
+            ui_state = LIFECYCLE_TO_UI_STATE[task.state]
+            if ui_state is None:
+                continue
+            elapsed_sec = None
+            if ui_state == "running" and task.started_at:
+                elapsed_sec = max(0, int(now_epoch - _timestamp(task.started_at)))
+            tasks.append(TaskSnapshot(
+                task_id=task.task_id, project=task.project, state=ui_state,
+                executor=task.executor, model=task.model, worktree=task.worktree,
+                herdr_pane_id=task.herdr_pane_id, herdr_agent=task.herdr_agent,
+                herdr_state=task.herdr_state, review_rounds=task.review_rounds,
+                last_review_lane=task.last_review_lane, last_event_at=task.updated_at,
+                elapsed_sec=elapsed_sec, summary=_summary(task),
+            ))
+        tasks.sort(key=lambda task: (
+            STATE_PRIORITY[task.state], -_timestamp(task.last_event_at), task.project, task.task_id,
+        ))
+        counts = {state: 0 for state in ("needs_you", "ready_to_merge", "running", "failed")}
+        for task in tasks:
+            counts[task.state] += 1
+        from .tokens import get_today_telemetry
+
+        today_prefix = timestamp[:10] if len(timestamp) >= 10 else None
+        summary = get_today_telemetry(self.connection, today_prefix=today_prefix)
+        telemetry = (
+            summary
+            if (summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0)
+            else None
+        )
+        active_goals = self.list_goals(include_done=False)
+        return StateSnapshot(
+            version=STATE_VERSION,
+            updated_at=timestamp,
+            counts=counts,
+            tasks=tasks,
+            telemetry=telemetry,
+            goals=active_goals or None,
+        )
+
+    def publish_state(self, *, now_iso: str | None = None) -> StateSnapshot:
+        snapshot = self.build_snapshot(now_iso=now_iso)
+        if self.state_path is not None:
+            write_state_atomic(snapshot, self.state_path)
+        return snapshot

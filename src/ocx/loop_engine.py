@@ -1,0 +1,1457 @@
+"""Unattended wave loop engine with fail-closed envelopes and SQLite circuit breakers."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+import tomllib
+from typing import Any
+import uuid
+
+from .dag import _task_walls_overlap
+from .schema import SQLITE_DDL
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+NEVER_AUTONOMOUS_ACTIONS = frozenset({
+    "merge_to_main",
+    "deploy_prod",
+    "new_spend",
+    "credentials",
+    "external_comms",
+    "security_boundary",
+})
+
+FORBIDDEN_WAVE_BRANCHES = frozenset({
+    "main",
+    "master",
+    "prod",
+    "production",
+    "release",
+})
+
+DEFAULT_WALL_CLOCK_SEC = 6 * 3600.0
+DEFAULT_MAX_FIX_ROUNDS = 2
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+SLEEP_GAP_THRESHOLD_SEC = 300.0
+LAUNCH_FAILURE_DEDUP_SEC = 10.0
+MAX_TASK_GOAL_CHARS = 600
+
+_QUOTA_RE = re.compile(
+    r"(?<!\d)429(?!\d)|rate[\s_-]*limit|quota\s+exceeded|too\s+many\s+requests|usage\s+limit",
+    re.IGNORECASE,
+)
+_AUTH_RE = re.compile(
+    r"(?<!\d)(?:401|403)(?!\d)|unauthorized|not\s+logged\s+in|invalid[\s_-]+api[\s_-]+key|"
+    r"sign[\s_-]*in|login\s+required|authentication\s+failed|token\s+expired",
+    re.IGNORECASE,
+)
+_PERMISSION_RE = re.compile(
+    r"permission\s+denied|approval\s+required|interactive\s+prompt|"
+    r"requires\s+approval|awaiting\s+approval",
+    re.IGNORECASE,
+)
+_TIMEOUT_RE = re.compile(r"timed?\s*out|timeout\s+expired", re.IGNORECASE)
+
+_ISO_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?",
+    re.IGNORECASE,
+)
+_HMS_TS_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+_TMP_PATH_RE = re.compile(
+    r"(?:/private)?/(?:tmp|var/folders)/[^\s'\",;:)\]]+",
+    re.IGNORECASE,
+)
+_HEX_PREFIX_RE = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
+_SHA_RE = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
+_LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+_COLON_LINE_RE = re.compile(r":\d+(?::\d+)?\b")
+_PID_RE = re.compile(r"\bpid[=:\s]+\d+\b", re.IGNORECASE)
+_WS_RE = re.compile(r"\s+")
+
+
+class EnvelopeValidationError(ValueError):
+    """Raised when a goal envelope violates unattended safety or graph invariants."""
+
+
+class LoopBreakerTripped(RuntimeError):
+    """Raised when a circuit breaker trips and requires intervention or reset."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        breaker_kind: str | None = None,
+        scope_key: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.breaker_kind = breaker_kind
+        self.scope_key = scope_key
+
+
+@dataclass(frozen=True)
+class LoopTaskSpec:
+    task_id: str
+    goal: str
+    allowed_paths: tuple[str, ...]
+    acceptance_cmd: str
+    depends_on: tuple[str, ...] = ()
+    tier: int = 2
+    fast_acceptance_cmd: str | None = None
+    executor: str = "auto"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class GoalEnvelope:
+    goal_id: str
+    title: str
+    project: str
+    repo_root: str
+    wave_branch: str
+    base_sha: str
+    spend_cap_usd: float
+    wall_clock_sec: float
+    max_fix_rounds: int
+    max_consecutive_failures: int
+    hook_set_hash: str
+    tasks: tuple[LoopTaskSpec, ...]
+    isolation: str = "auto"
+    critic_profile: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["tasks"] = [task.to_dict() for task in self.tasks]
+        return payload
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@contextlib.contextmanager
+def _write_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run writes inside BEGIN IMMEDIATE unless caller already holds a transaction."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+def _ensure_tables(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        return
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master "
+        "WHERE type = 'table' AND name IN ('loop_runs', 'loop_breakers')"
+    ).fetchone()
+    if row is None or int(row[0]) < 2:
+        conn.executescript(SQLITE_DDL)
+
+
+def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
+    columns = [col[0] for col in (cursor.description or ())]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def compute_hook_set_hash(hook_paths: Sequence[Path]) -> str:
+    """Compute a deterministic SHA-256 over sorted (path, content-digest-or-missing)."""
+    entries: list[tuple[str, Path]] = sorted(
+        ((os.path.normpath(str(Path(p))), Path(p)) for p in hook_paths),
+        key=lambda item: item[0],
+    )
+    outer = hashlib.sha256()
+    for path_str, path_obj in entries:
+        if path_obj.is_file():
+            digest = hashlib.sha256(path_obj.read_bytes()).hexdigest()
+        elif path_obj.exists():
+            digest = "<non-file>"
+        else:
+            digest = "<missing>"
+        outer.update(f"{path_str}\0{digest}\n".encode("utf-8"))
+    return outer.hexdigest()
+
+
+def is_autonomous_action_allowed(action_kind: str) -> bool:
+    """Enforce the never-autonomous action list in code."""
+    if not isinstance(action_kind, str):
+        return False
+    normalized = action_kind.strip().lower()
+    if not normalized:
+        return False
+    return normalized not in NEVER_AUTONOMOUS_ACTIONS
+
+
+def load_goal_envelope_toml(
+    path: Path,
+    *,
+    spend_cap_usd: float | None = None,
+    wall_clock_hours: float | None = None,
+    base_sha: str,
+    hook_set_hash: str,
+) -> GoalEnvelope:
+    """Load a goal.toml file and apply optional CLI spend/hours overrides."""
+    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    goal_section = raw.get("goal") if isinstance(raw.get("goal"), dict) else {}
+    limits_section = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
+
+    def _pick(key: str, default: Any = None) -> Any:
+        if key in goal_section:
+            return goal_section[key]
+        if key in limits_section:
+            return limits_section[key]
+        return raw.get(key, default)
+
+    goal_id = str(_pick("goal_id") or _pick("id") or Path(path).stem).strip()
+    title = str(_pick("title") or goal_id).strip()
+    project = str(_pick("project") or "").strip()
+    repo_root = str(_pick("repo_root") or _pick("repo") or ".").strip()
+
+    raw_wave = _pick("wave_branch")
+    wave_branch = str(raw_wave).strip() if raw_wave is not None else f"wave/{goal_id}"
+
+    raw_spend = spend_cap_usd if spend_cap_usd is not None else _pick("spend_cap_usd")
+    if raw_spend is None:
+        raise EnvelopeValidationError("spend_cap_usd is required (no default is allowed)")
+    if isinstance(raw_spend, bool) or not isinstance(raw_spend, (int, float)):
+        raise EnvelopeValidationError(f"spend_cap_usd must be a positive number, got {raw_spend!r}")
+    effective_spend = float(raw_spend)
+
+    if wall_clock_hours is not None:
+        if isinstance(wall_clock_hours, bool) or not isinstance(wall_clock_hours, (int, float)):
+            raise EnvelopeValidationError("wall_clock_hours must be a positive number")
+        effective_wall_clock_sec = float(wall_clock_hours) * 3600.0
+    elif _pick("wall_clock_hours") is not None:
+        raw_hours = _pick("wall_clock_hours")
+        if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)):
+            raise EnvelopeValidationError(f"wall_clock_hours must be a positive number, got {raw_hours!r}")
+        effective_wall_clock_sec = float(raw_hours) * 3600.0
+    elif _pick("wall_clock_sec") is not None:
+        raw_sec = _pick("wall_clock_sec")
+        if isinstance(raw_sec, bool) or not isinstance(raw_sec, (int, float)):
+            raise EnvelopeValidationError(f"wall_clock_sec must be a positive number, got {raw_sec!r}")
+        effective_wall_clock_sec = float(raw_sec)
+    else:
+        effective_wall_clock_sec = DEFAULT_WALL_CLOCK_SEC
+
+    max_fix_rounds = _pick("max_fix_rounds", DEFAULT_MAX_FIX_ROUNDS)
+    max_consecutive_failures = _pick("max_consecutive_failures", DEFAULT_MAX_CONSECUTIVE_FAILURES)
+    isolation = str(_pick("isolation", "auto")).strip() or "auto"
+    raw_critic = _pick("critic_profile")
+    critic_profile = str(raw_critic).strip() if raw_critic else None
+
+    raw_tasks = raw.get("tasks")
+    if not isinstance(raw_tasks, list):
+        raise EnvelopeValidationError("goal.toml must define a [[tasks]] array")
+
+    tasks: list[LoopTaskSpec] = []
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            raise EnvelopeValidationError("Each [[tasks]] entry must be a table")
+        tid = str(item.get("task_id") or item.get("id") or "").strip()
+        goal_text = str(item.get("goal") or "").strip()
+        raw_paths = item.get("allowed_paths")
+        if raw_paths is None:
+            raw_paths = item.get("allow")
+        if raw_paths is None:
+            raw_paths = []
+        if not isinstance(raw_paths, list) or not all(isinstance(p, str) for p in raw_paths):
+            raise EnvelopeValidationError(
+                f"Task {tid!r} allowed_paths must be a list of strings, got {type(raw_paths).__name__}"
+            )
+        allowed_paths = tuple(p.strip() for p in raw_paths if p.strip())
+        acceptance_cmd = str(item.get("acceptance_cmd") or item.get("acceptance") or "").strip()
+        raw_deps = item.get("depends_on")
+        if raw_deps is None:
+            raw_deps = []
+        if not isinstance(raw_deps, list) or not all(isinstance(d, str) for d in raw_deps):
+            raise EnvelopeValidationError(
+                f"Task {tid!r} depends_on must be a list of strings, got {type(raw_deps).__name__}"
+            )
+        depends_on = tuple(d.strip() for d in raw_deps if d.strip())
+        raw_tier = item.get("tier", 2)
+        if type(raw_tier) is not int:
+            raise EnvelopeValidationError(
+                f"Task {tid!r} tier must be an integer (1, 2, or 3), got {raw_tier!r}"
+            )
+        tier = raw_tier
+        fast_raw = item.get("fast_acceptance_cmd") or item.get("fast_acceptance")
+        fast_cmd = str(fast_raw).strip() if fast_raw else None
+        executor = str(item.get("executor") or "auto").strip() or "auto"
+        tasks.append(LoopTaskSpec(
+            task_id=tid,
+            goal=goal_text,
+            allowed_paths=allowed_paths,
+            acceptance_cmd=acceptance_cmd,
+            depends_on=depends_on,
+            tier=tier,
+            fast_acceptance_cmd=fast_cmd,
+            executor=executor,
+        ))
+
+    return GoalEnvelope(
+        goal_id=goal_id,
+        title=title,
+        project=project,
+        repo_root=repo_root,
+        wave_branch=wave_branch,
+        base_sha=base_sha,
+        spend_cap_usd=effective_spend,
+        wall_clock_sec=effective_wall_clock_sec,
+        max_fix_rounds=max_fix_rounds,
+        max_consecutive_failures=max_consecutive_failures,
+        hook_set_hash=hook_set_hash,
+        tasks=tuple(tasks),
+        isolation=isolation,
+        critic_profile=critic_profile,
+    )
+
+
+def _topological_order(tasks: Sequence[LoopTaskSpec]) -> list[str]:
+    by_id: dict[str, LoopTaskSpec] = {}
+    for task in tasks:
+        tid = task.task_id.strip() if isinstance(task.task_id, str) else ""
+        if not tid:
+            raise EnvelopeValidationError("Every task must have a non-empty task_id")
+        if tid in by_id:
+            raise EnvelopeValidationError(f"Duplicate task_id in goal envelope: {tid!r}")
+        by_id[tid] = task
+
+    in_degree: dict[str, int] = {tid: 0 for tid in by_id}
+    dependents: dict[str, list[str]] = {tid: [] for tid in by_id}
+
+    for tid, task in by_id.items():
+        seen_deps: set[str] = set()
+        for dep in task.depends_on:
+            if dep == tid:
+                raise EnvelopeValidationError(f"Task {tid!r} cannot depend on itself")
+            if dep not in by_id:
+                raise EnvelopeValidationError(
+                    f"Task {tid!r} depends on unknown task {dep!r}"
+                )
+            if dep in seen_deps:
+                continue
+            seen_deps.add(dep)
+            in_degree[tid] += 1
+            dependents[dep].append(tid)
+
+    queue: deque[str] = deque(tid for tid in by_id if in_degree[tid] == 0)
+    order: list[str] = []
+    while queue:
+        current = queue.popleft()
+        order.append(current)
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(order) != len(by_id):
+        cycle_nodes = sorted(tid for tid, deg in in_degree.items() if deg > 0)
+        raise EnvelopeValidationError(
+            f"Goal task graph contains a dependency cycle involving: {', '.join(cycle_nodes)}"
+        )
+    return order
+
+
+def validate_goal_envelope(envelope: GoalEnvelope) -> None:
+    """Fail-closed validation of limits, branch target, tasks, DAG, and path isolation."""
+    if not isinstance(envelope.goal_id, str) or not envelope.goal_id.strip():
+        raise EnvelopeValidationError("goal_id must be a non-empty string")
+    if not isinstance(envelope.base_sha, str) or not envelope.base_sha.strip():
+        raise EnvelopeValidationError("base_sha must be a non-empty string")
+    if not isinstance(envelope.hook_set_hash, str) or not envelope.hook_set_hash.strip():
+        raise EnvelopeValidationError("hook_set_hash must be a non-empty string")
+
+    spend = envelope.spend_cap_usd
+    if (
+        isinstance(spend, bool)
+        or not isinstance(spend, (int, float))
+        or not math.isfinite(spend)
+        or spend <= 0
+    ):
+        raise EnvelopeValidationError(
+            f"spend_cap_usd must be a finite positive number (no default), got {spend!r}"
+        )
+
+    wall = envelope.wall_clock_sec
+    if (
+        isinstance(wall, bool)
+        or not isinstance(wall, (int, float))
+        or not math.isfinite(wall)
+        or wall <= 0
+    ):
+        raise EnvelopeValidationError(
+            f"wall_clock_sec must be a finite positive number, got {wall!r}"
+        )
+
+    if type(envelope.max_fix_rounds) is not int or not (1 <= envelope.max_fix_rounds <= 2):
+        raise EnvelopeValidationError(
+            f"max_fix_rounds must be an integer in [1, 2], got {envelope.max_fix_rounds!r}"
+        )
+
+    if (
+        type(envelope.max_consecutive_failures) is not int
+        or envelope.max_consecutive_failures < 1
+    ):
+        raise EnvelopeValidationError(
+            "max_consecutive_failures must be an integer >= 1, "
+            f"got {envelope.max_consecutive_failures!r}"
+        )
+
+    wb = envelope.wave_branch
+    if not isinstance(wb, str) or not wb:
+        raise EnvelopeValidationError("wave_branch must be a non-empty string")
+    normalized_ref = wb.removeprefix("refs/heads/").lower()
+    if normalized_ref in FORBIDDEN_WAVE_BRANCHES or wb.lower() in FORBIDDEN_WAVE_BRANCHES:
+        raise EnvelopeValidationError(
+            f"Forbidden wave_branch {wb!r}: unattended runs never target main/prod branches"
+        )
+    if (
+        not wb.startswith("wave/")
+        or len(wb) <= len("wave/")
+        or wb.endswith("/")
+        or "//" in wb
+        or ".." in wb
+        or any(ch.isspace() for ch in wb)
+    ):
+        raise EnvelopeValidationError(
+            f"wave_branch {wb!r} must start with 'wave/' and contain no spaces or '..'"
+        )
+
+    if not envelope.tasks:
+        raise EnvelopeValidationError("Goal envelope must contain at least one task")
+
+    for task in envelope.tasks:
+        if not isinstance(task.goal, str) or not task.goal.strip():
+            raise EnvelopeValidationError(f"Task {task.task_id!r} must have a non-empty goal")
+        if len(task.goal.strip()) > MAX_TASK_GOAL_CHARS:
+            raise EnvelopeValidationError(
+                f"Task {task.task_id!r} goal exceeds {MAX_TASK_GOAL_CHARS} characters; split it"
+            )
+        if not isinstance(task.acceptance_cmd, str) or not task.acceptance_cmd.strip():
+            raise EnvelopeValidationError(
+                f"Task {task.task_id!r} must have a non-empty verifiable acceptance_cmd"
+            )
+        if type(task.tier) is not int or task.tier not in (1, 2, 3):
+            raise EnvelopeValidationError(
+                f"Task {task.task_id!r} tier must be 1, 2, or 3, got {task.tier!r}"
+            )
+
+    topo = _topological_order(envelope.tasks)
+    by_id = {task.task_id: task for task in envelope.tasks}
+
+    # Compute transitive ancestors to identify potentially parallel task pairs.
+    ancestors: dict[str, set[str]] = {}
+    for tid in topo:
+        anc: set[str] = set()
+        for dep in by_id[tid].depends_on:
+            anc.add(dep)
+            anc.update(ancestors[dep])
+        ancestors[tid] = anc
+
+    task_ids = list(by_id.keys())
+    for idx, tid_a in enumerate(task_ids):
+        for tid_b in task_ids[idx + 1:]:
+            if tid_a in ancestors[tid_b] or tid_b in ancestors[tid_a]:
+                continue
+            overlaps, detail = _task_walls_overlap(
+                by_id[tid_a].allowed_paths,
+                by_id[tid_b].allowed_paths,
+            )
+            if overlaps:
+                raise EnvelopeValidationError(
+                    f"Potentially parallel tasks {tid_a!r} and {tid_b!r} have overlapping "
+                    f"allowed_paths ({detail}); serialize via depends_on or separate paths"
+                )
+
+
+def classify_failure(
+    exit_code: int | None,
+    stderr: str = "",
+    stdout: str = "",
+) -> tuple[str, bool]:
+    """Classify worker failure into (error_class, retryable) before burning retries."""
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    if _QUOTA_RE.search(combined):
+        return ("quota_exceeded", False)
+    if _AUTH_RE.search(combined):
+        return ("auth_error", False)
+    if _PERMISSION_RE.search(combined):
+        return ("permission_denied", False)
+    if exit_code == 124 or _TIMEOUT_RE.search(combined):
+        return ("timeout", True)
+    if exit_code not in (None, 0):
+        return ("crash", True)
+    return ("unknown", False)
+
+
+def normalize_error_signature(text: str) -> str:
+    """Strip volatile tokens (timestamps, tmp paths, line numbers, SHAs) and hash."""
+    cleaned = (text or "").lower()
+    cleaned = _ISO_TS_RE.sub("<ts>", cleaned)
+    cleaned = _HMS_TS_RE.sub("<ts>", cleaned)
+    cleaned = _TMP_PATH_RE.sub("<tmp>", cleaned)
+    cleaned = _HEX_PREFIX_RE.sub("<hex>", cleaned)
+    cleaned = _SHA_RE.sub("<hex>", cleaned)
+    cleaned = _LINE_WORD_RE.sub("line <n>", cleaned)
+    cleaned = _COLON_LINE_RE.sub(":<n>", cleaned)
+    cleaned = _PID_RE.sub("pid=<n>", cleaned)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+class CircuitBreakerTracker:
+    """SQLite-persisted circuit breakers scoped by run_id and scope_key."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        _ensure_tables(conn)
+
+    def _get_row(
+        self,
+        run_id: str,
+        scope_key: str,
+        breaker_kind: str,
+    ) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT run_id, scope_key, breaker_kind, count, last_signature, "
+            "tripped, tripped_reason, cooldown_until, updated_at "
+            "FROM loop_breakers WHERE run_id = ? AND scope_key = ? AND breaker_kind = ?",
+            (run_id, scope_key, breaker_kind),
+        )
+        rows = _fetch_dicts(cur)
+        return rows[0] if rows else None
+
+    def _upsert_row(
+        self,
+        *,
+        run_id: str,
+        scope_key: str,
+        breaker_kind: str,
+        count: int,
+        last_signature: str | None,
+        tripped: bool,
+        tripped_reason: str | None,
+        cooldown_until: str | None,
+        now_iso: str,
+    ) -> None:
+        self.conn.execute(
+            """INSERT INTO loop_breakers (
+                run_id, scope_key, breaker_kind, count, last_signature,
+                tripped, tripped_reason, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, scope_key, breaker_kind) DO UPDATE SET
+                count = excluded.count,
+                last_signature = excluded.last_signature,
+                tripped = excluded.tripped,
+                tripped_reason = excluded.tripped_reason,
+                cooldown_until = excluded.cooldown_until,
+                updated_at = excluded.updated_at""",
+            (
+                run_id,
+                scope_key,
+                breaker_kind,
+                count,
+                last_signature,
+                1 if tripped else 0,
+                tripped_reason,
+                cooldown_until,
+                now_iso,
+            ),
+        )
+
+    def record_no_progress(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        tree_hash_changed: bool,
+        blocker_count: int | None,
+        prev_blocker_count: int | None,
+        now_iso: str,
+    ) -> tuple[bool, str | None]:
+        """Trip after 1 round with neither tree-hash progress nor falling blocker count."""
+        falling_blockers = (
+            blocker_count is not None
+            and prev_blocker_count is not None
+            and blocker_count < prev_blocker_count
+        )
+        made_progress = bool(tree_hash_changed) or falling_blockers
+        with _write_tx(self.conn):
+            existing = self._get_row(run_id, task_id, "no_progress")
+            if made_progress:
+                self._upsert_row(
+                    run_id=run_id,
+                    scope_key=task_id,
+                    breaker_kind="no_progress",
+                    count=0,
+                    last_signature=None,
+                    tripped=False,
+                    tripped_reason=None,
+                    cooldown_until=None,
+                    now_iso=now_iso,
+                )
+                return (False, None)
+            new_count = (int(existing["count"]) if existing else 0) + 1
+            reason = "no_progress: tree unchanged and blocker count did not fall"
+            self._upsert_row(
+                run_id=run_id,
+                scope_key=task_id,
+                breaker_kind="no_progress",
+                count=new_count,
+                last_signature=f"tree_changed={tree_hash_changed};blockers={blocker_count}",
+                tripped=True,
+                tripped_reason=reason,
+                cooldown_until=None,
+                now_iso=now_iso,
+            )
+            return (True, reason)
+
+    def record_error(
+        self,
+        run_id: str,
+        task_id: str,
+        error_text: str,
+        now_iso: str,
+    ) -> tuple[bool, str | None]:
+        """Trip on 1 repeat of the same normalized error signature."""
+        sig = normalize_error_signature(error_text)
+        with _write_tx(self.conn):
+            existing = self._get_row(run_id, task_id, "same_error")
+            if existing and existing["last_signature"] == sig:
+                new_count = int(existing["count"]) + 1
+                reason = f"same_error: repeated normalized error signature {sig}"
+                self._upsert_row(
+                    run_id=run_id,
+                    scope_key=task_id,
+                    breaker_kind="same_error",
+                    count=new_count,
+                    last_signature=sig,
+                    tripped=True,
+                    tripped_reason=reason,
+                    cooldown_until=None,
+                    now_iso=now_iso,
+                )
+                return (True, reason)
+            self._upsert_row(
+                run_id=run_id,
+                scope_key=task_id,
+                breaker_kind="same_error",
+                count=1,
+                last_signature=sig,
+                tripped=False,
+                tripped_reason=None,
+                cooldown_until=None,
+                now_iso=now_iso,
+            )
+            return (False, None)
+
+    def record_permission_denial(
+        self,
+        run_id: str,
+        task_id: str,
+        now_iso: str,
+    ) -> tuple[bool, str | None]:
+        """Trip after 2 consecutive permission-denied rounds."""
+        with _write_tx(self.conn):
+            existing = self._get_row(run_id, task_id, "permission_denial")
+            new_count = (int(existing["count"]) if existing else 0) + 1
+            tripped = new_count >= 2
+            reason = (
+                f"permission_denial: denied in {new_count} consecutive rounds"
+                if tripped
+                else None
+            )
+            self._upsert_row(
+                run_id=run_id,
+                scope_key=task_id,
+                breaker_kind="permission_denial",
+                count=new_count,
+                last_signature="permission_denied",
+                tripped=tripped,
+                tripped_reason=reason,
+                cooldown_until=None,
+                now_iso=now_iso,
+            )
+            return (tripped, reason)
+
+    def record_launch_failure(
+        self,
+        run_id: str,
+        launch_key: str,
+        error_class: str,
+        now_epoch: float,
+        now_iso: str,
+    ) -> tuple[bool, str | None]:
+        """Count failures within 10s once; trip at 3 failures to pause that launch key."""
+        with _write_tx(self.conn):
+            existing = self._get_row(run_id, launch_key, "same_launch_failure")
+            prev_class: str | None = None
+            prev_epoch: float | None = None
+            if existing and existing["last_signature"]:
+                try:
+                    parsed = json.loads(existing["last_signature"])
+                    prev_class = parsed.get("error_class")
+                    raw_epoch = parsed.get("last_epoch")
+                    prev_epoch = float(raw_epoch) if raw_epoch is not None else None
+                except (ValueError, TypeError):
+                    prev_class = None
+                    prev_epoch = None
+
+            if existing and bool(existing["tripped"]):
+                return (True, existing["tripped_reason"])
+
+            if (
+                existing
+                and prev_class == error_class
+                and prev_epoch is not None
+                and 0.0 <= (now_epoch - prev_epoch) <= LAUNCH_FAILURE_DEDUP_SEC
+            ):
+                # Failures within the 10-second dedup window count as a single incident.
+                self._upsert_row(
+                    run_id=run_id,
+                    scope_key=launch_key,
+                    breaker_kind="same_launch_failure",
+                    count=int(existing["count"]),
+                    last_signature=existing["last_signature"],
+                    tripped=bool(existing["tripped"]),
+                    tripped_reason=existing["tripped_reason"],
+                    cooldown_until=existing["cooldown_until"],
+                    now_iso=now_iso,
+                )
+                return (bool(existing["tripped"]), existing["tripped_reason"])
+
+            if existing and prev_class == error_class:
+                new_count = int(existing["count"]) + 1
+            else:
+                new_count = 1
+
+            tripped = new_count >= 3
+            reason = (
+                f"same_launch_failure: {launch_key} ({error_class}) failed {new_count} times"
+                if tripped
+                else None
+            )
+            sig = json.dumps({"error_class": error_class, "last_epoch": float(now_epoch)})
+            self._upsert_row(
+                run_id=run_id,
+                scope_key=launch_key,
+                breaker_kind="same_launch_failure",
+                count=new_count,
+                last_signature=sig,
+                tripped=tripped,
+                tripped_reason=reason,
+                cooldown_until=now_iso if tripped else None,
+                now_iso=now_iso,
+            )
+            return (tripped, reason)
+
+    def record_hard_trip(
+        self,
+        run_id: str,
+        scope_key: str,
+        breaker_kind: str,
+        reason: str,
+        now_iso: str,
+    ) -> None:
+        """Persist an immediate trip for single-event breakers (e.g. test_integrity, fix_rounds)."""
+        with _write_tx(self.conn):
+            existing = self._get_row(run_id, scope_key, breaker_kind)
+            new_count = (int(existing["count"]) if existing else 0) + 1
+            self._upsert_row(
+                run_id=run_id,
+                scope_key=scope_key,
+                breaker_kind=breaker_kind,
+                count=new_count,
+                last_signature=reason,
+                tripped=True,
+                tripped_reason=reason,
+                cooldown_until=None,
+                now_iso=now_iso,
+            )
+
+    @staticmethod
+    def check_mass_failure_probe(total_workers: int, dead_workers: int) -> bool:
+        """Return True when 5+ workers and >50% appear dead (treat as probe error, not mass death)."""
+        return total_workers >= 5 and dead_workers > (total_workers / 2.0)
+
+    def reset_breaker(
+        self,
+        run_id: str,
+        scope_key: str,
+        breaker_kind: str,
+        now_iso: str,
+    ) -> None:
+        """Explicit single reset path for any persisted circuit breaker."""
+        with _write_tx(self.conn):
+            self.conn.execute(
+                """UPDATE loop_breakers
+                   SET count = 0,
+                       last_signature = NULL,
+                       tripped = 0,
+                       tripped_reason = NULL,
+                       cooldown_until = NULL,
+                       updated_at = ?
+                 WHERE run_id = ? AND scope_key = ? AND breaker_kind = ?""",
+                (now_iso, run_id, scope_key, breaker_kind),
+            )
+
+    def list_breakers(self, run_id: str) -> list[dict[str, Any]]:
+        """List persisted breaker states for a loop run."""
+        cur = self.conn.execute(
+            "SELECT run_id, scope_key, breaker_kind, count, last_signature, "
+            "tripped, tripped_reason, cooldown_until, updated_at "
+            "FROM loop_breakers WHERE run_id = ? ORDER BY scope_key, breaker_kind",
+            (run_id,),
+        )
+        rows = _fetch_dicts(cur)
+        for row in rows:
+            row["tripped"] = bool(row["tripped"])
+        return rows
+
+
+def create_loop_run(
+    conn: sqlite3.Connection,
+    envelope: GoalEnvelope,
+    *,
+    now_iso: str | None = None,
+) -> str:
+    """Validate envelope fail-closed and persist an immutable loop_runs row."""
+    _ensure_tables(conn)
+    validate_goal_envelope(envelope)
+    ts = now_iso if now_iso is not None else _now_iso()
+    run_id = f"loop-{envelope.goal_id}-{uuid.uuid4().hex[:8]}"
+    envelope_json = json.dumps(envelope.to_dict(), sort_keys=True)
+    with _write_tx(conn):
+        conn.execute(
+            """INSERT INTO loop_runs (
+                run_id, goal_id, wave_branch, base_sha, spend_cap_usd,
+                wall_clock_sec, max_fix_rounds, max_consecutive_failures,
+                hook_set_hash, envelope_json, status, spent_usd,
+                elapsed_active_sec, consecutive_failures, stop_reason,
+                started_at, updated_at, ended_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.0, 0.0, 0, NULL, ?, ?, NULL)""",
+            (
+                run_id,
+                envelope.goal_id,
+                envelope.wave_branch,
+                envelope.base_sha,
+                float(envelope.spend_cap_usd),
+                float(envelope.wall_clock_sec),
+                int(envelope.max_fix_rounds),
+                int(envelope.max_consecutive_failures),
+                envelope.hook_set_hash,
+                envelope_json,
+                ts,
+                ts,
+            ),
+        )
+    return run_id
+
+
+def get_loop_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """Return a single loop_runs row as a plain dict, or None if not found."""
+    _ensure_tables(conn)
+    cur = conn.execute("SELECT * FROM loop_runs WHERE run_id = ?", (run_id,))
+    rows = _fetch_dicts(cur)
+    return rows[0] if rows else None
+
+
+def list_loop_runs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return all loop_runs rows newest-first."""
+    _ensure_tables(conn)
+    cur = conn.execute("SELECT * FROM loop_runs ORDER BY started_at DESC, run_id DESC")
+    return _fetch_dicts(cur)
+
+
+def stop_loop_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    reason: str,
+    *,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Request a clean stop for a loop run and persist the reason."""
+    _ensure_tables(conn)
+    ts = now_iso if now_iso is not None else _now_iso()
+    with _write_tx(conn):
+        cur = conn.execute(
+            """UPDATE loop_runs
+               SET status = CASE WHEN status = 'running' THEN 'stopped_manual' ELSE status END,
+                   stop_reason = COALESCE(stop_reason, ?),
+                   updated_at = ?,
+                   ended_at = COALESCE(ended_at, ?)
+             WHERE run_id = ?""",
+            (reason, ts, ts, run_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"Unknown loop run: {run_id!r}")
+    row = get_loop_run(conn, run_id)
+    assert row is not None
+    return row
+
+
+def _update_loop_progress(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    spent_usd: float,
+    elapsed_active_sec: float,
+    consecutive_failures: int,
+    now_iso: str,
+    status: str | None = None,
+    stop_reason: str | None = None,
+    ended: bool = False,
+) -> None:
+    with _write_tx(conn):
+        if status is not None:
+            conn.execute(
+                """UPDATE loop_runs
+                   SET spent_usd = ?,
+                       elapsed_active_sec = ?,
+                       consecutive_failures = ?,
+                       status = CASE WHEN status = 'running' THEN ? ELSE status END,
+                       stop_reason = COALESCE(stop_reason, ?),
+                       updated_at = ?,
+                       ended_at = CASE WHEN ? THEN COALESCE(ended_at, ?) ELSE ended_at END
+                 WHERE run_id = ?""",
+                (
+                    float(spent_usd),
+                    float(elapsed_active_sec),
+                    int(consecutive_failures),
+                    status,
+                    stop_reason,
+                    now_iso,
+                    1 if ended else 0,
+                    now_iso,
+                    run_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """UPDATE loop_runs
+                   SET spent_usd = ?,
+                       elapsed_active_sec = ?,
+                       consecutive_failures = ?,
+                       updated_at = ?
+                 WHERE run_id = ?""",
+                (
+                    float(spent_usd),
+                    float(elapsed_active_sec),
+                    int(consecutive_failures),
+                    now_iso,
+                    run_id,
+                ),
+            )
+
+
+def _format_critic_feedback(
+    round_num: int,
+    blockers: Sequence[dict[str, Any]],
+    summary: str,
+) -> str:
+    lines = [f"Critic requested changes in round {round_num}: {summary}".strip()]
+    for idx, finding in enumerate(blockers, start=1):
+        title = finding.get("title") or finding.get("detail") or "blocker"
+        location = finding.get("file_path") or ""
+        if location and finding.get("line_number"):
+            location = f"{location}:{finding['line_number']}"
+        detail = finding.get("detail") or ""
+        suggested = finding.get("suggested_fix") or ""
+        entry = f"{idx}. [{finding.get('category', 'general')}] {title}"
+        if location:
+            entry += f" ({location})"
+        if detail and detail != title:
+            entry += f": {detail}"
+        if suggested:
+            entry += f" | Fix: {suggested}"
+        lines.append(entry)
+    return "\n".join(lines)
+
+
+def _detect_tree_hash_changed(
+    worker_result: dict[str, Any],
+    *,
+    prev_tree_hash: str | None,
+    base_sha: str,
+) -> tuple[bool, str | None]:
+    raw_tree = worker_result.get("tree_hash")
+    tree_hash = str(raw_tree) if raw_tree is not None else None
+    if "tree_hash_changed" in worker_result:
+        return bool(worker_result["tree_hash_changed"]), tree_hash
+    if "base_tree_hash" in worker_result and worker_result["base_tree_hash"] is not None:
+        base_tree = str(worker_result["base_tree_hash"])
+        return (tree_hash is not None and tree_hash != base_tree), tree_hash
+    if prev_tree_hash is not None:
+        return (tree_hash is not None and tree_hash != prev_tree_hash), tree_hash
+    if tree_hash is None or not tree_hash.strip():
+        return False, tree_hash
+    return (tree_hash != base_sha), tree_hash
+
+
+def run_unattended_loop(
+    conn: sqlite3.Connection,
+    envelope: GoalEnvelope,
+    *,
+    worker_fn: Callable[[LoopTaskSpec, int, str | None], dict[str, Any]],
+    verify_fn: Callable[[LoopTaskSpec], dict[str, Any]],
+    critic_fn: Callable[[LoopTaskSpec, int], dict[str, Any]] | None = None,
+    merge_fn: Callable[[LoopTaskSpec, str], tuple[bool, str]],
+    clock: Callable[[], float] = time.monotonic,
+    now_iso_fn: Callable[[], str] | None = None,
+    hook_hash_fn: Callable[[], str] | None = None,
+) -> dict[str, Any]:
+    """Execute a validated goal DAG unattended inside hard limits onto wave_branch."""
+    validate_goal_envelope(envelope)
+    if is_autonomous_action_allowed("merge_to_main"):
+        raise LoopBreakerTripped("Autonomous merge_to_main must never be allowed")
+
+    get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
+    run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
+    breakers = CircuitBreakerTracker(conn)
+
+    topo_order = _topological_order(envelope.tasks)
+    tasks_by_id = {task.task_id: task for task in envelope.tasks}
+    pending_ids = list(topo_order)
+
+    merged_tasks: list[str] = []
+    parked_tasks: dict[str, str] = {}
+    skipped_tasks: dict[str, str] = {}
+
+    spent_usd = 0.0
+    elapsed_active_sec = 0.0
+    consecutive_failures = 0
+    last_tick = float(clock())
+
+    final_status: str | None = None
+    stop_reason: str | None = None
+
+    def _advance_clock() -> float:
+        nonlocal last_tick, elapsed_active_sec
+        now_t = float(clock())
+        delta = now_t - last_tick
+        last_tick = now_t
+        if 0.0 < delta <= SLEEP_GAP_THRESHOLD_SEC:
+            elapsed_active_sec += delta
+        return elapsed_active_sec
+
+    def _check_goal_guards() -> tuple[str, str] | None:
+        current_row = get_loop_run(conn, run_id)
+        if current_row is not None and current_row["status"] != "running":
+            return (
+                str(current_row["status"]),
+                str(current_row["stop_reason"] or "stopped_manual"),
+            )
+        _advance_clock()
+        if elapsed_active_sec >= envelope.wall_clock_sec:
+            return (
+                "stopped_wall_clock",
+                f"wall_clock_cap:{elapsed_active_sec:.1f}s>={envelope.wall_clock_sec:.1f}s",
+            )
+        if spent_usd >= envelope.spend_cap_usd:
+            return (
+                "stopped_spend_cap",
+                f"spend_cap:{spent_usd:.4f}>={envelope.spend_cap_usd:.4f}",
+            )
+        if consecutive_failures >= envelope.max_consecutive_failures:
+            return (
+                "paused_consecutive_failures",
+                f"consecutive_failures:{consecutive_failures}>={envelope.max_consecutive_failures}",
+            )
+        if hook_hash_fn is not None:
+            current_hash = hook_hash_fn()
+            if current_hash != envelope.hook_set_hash:
+                breakers.record_hard_trip(
+                    run_id,
+                    "goal",
+                    "hook_set_changed",
+                    f"hook_set_changed:{current_hash}!=expected",
+                    get_now_iso(),
+                )
+                return ("stopped_hook_changed", "hook_set_changed")
+        return None
+
+    while pending_ids:
+        task_id = pending_ids.pop(0)
+        task = tasks_by_id[task_id]
+
+        blocked_dep = next(
+            (dep for dep in task.depends_on if dep in parked_tasks or dep in skipped_tasks),
+            None,
+        )
+        if blocked_dep is not None:
+            skipped_tasks[task_id] = f"blocked_by_dependency:{blocked_dep}"
+            continue
+
+        guard_hit = _check_goal_guards()
+        if guard_hit is not None:
+            final_status, stop_reason = guard_hit
+            break
+
+        prev_tree_hash: str | None = None
+        prev_blocker_count: int | None = None
+        feedback: str | None = None
+        task_merged = False
+        task_park_reason: str | None = None
+        halted_mid_task = False
+
+        for round_num in range(1, envelope.max_fix_rounds + 1):
+            if round_num > 1:
+                guard_hit = _check_goal_guards()
+                if guard_hit is not None:
+                    final_status, stop_reason = guard_hit
+                    halted_mid_task = True
+                    break
+
+            worker_result = worker_fn(task, round_num, feedback)
+            _advance_clock()
+            worker_cost = float(worker_result.get("cost_usd") or 0.0)
+            if worker_cost > 0:
+                spent_usd += worker_cost
+            now_iso = get_now_iso()
+            _update_loop_progress(
+                conn,
+                run_id,
+                spent_usd=spent_usd,
+                elapsed_active_sec=elapsed_active_sec,
+                consecutive_failures=consecutive_failures,
+                now_iso=now_iso,
+            )
+
+            exit_code = worker_result.get("exit_code")
+            stdout = str(worker_result.get("stdout") or "")
+            stderr = str(worker_result.get("stderr") or "")
+            tree_hash_changed, tree_hash = _detect_tree_hash_changed(
+                worker_result,
+                prev_tree_hash=prev_tree_hash,
+                base_sha=envelope.base_sha,
+            )
+
+            err_class, retryable = classify_failure(
+                exit_code,
+                stderr,
+                "" if exit_code == 0 else stdout,
+            )
+            worker_failed = (
+                exit_code not in (None, 0)
+                or err_class in ("quota_exceeded", "auth_error", "permission_denied")
+            )
+            if worker_failed:
+                if err_class == "permission_denied":
+                    tripped, reason = breakers.record_permission_denial(
+                        run_id, task.task_id, now_iso
+                    )
+                    if tripped:
+                        task_park_reason = reason or "permission_denial"
+                        break
+                    if round_num >= envelope.max_fix_rounds:
+                        breakers.record_hard_trip(
+                            run_id,
+                            task.task_id,
+                            "fix_rounds",
+                            f"fix_rounds_cap:permission_denied_round_{round_num}",
+                            now_iso,
+                        )
+                        task_park_reason = "fix_rounds_cap:permission_denied"
+                        break
+                    feedback = (
+                        f"Permission denied in round {round_num}; stay inside allowed_paths "
+                        "without requesting interactive approval."
+                    )
+                    if tree_hash is not None:
+                        prev_tree_hash = tree_hash
+                    continue
+
+                if not retryable:
+                    breakers.record_hard_trip(
+                        run_id,
+                        task.task_id,
+                        err_class,
+                        f"{err_class}: non-retryable worker failure",
+                        now_iso,
+                    )
+                    task_park_reason = f"{err_class}: non-retryable worker failure"
+                    break
+
+                # Retryable worker failure (crash or timeout)
+                err_text = (stderr or stdout or f"{err_class}:exit={exit_code}").strip()
+                se_tripped, se_reason = breakers.record_error(
+                    run_id, task.task_id, err_text, now_iso
+                )
+                if se_tripped:
+                    task_park_reason = se_reason or "same_error"
+                    break
+                if round_num >= envelope.max_fix_rounds:
+                    breakers.record_hard_trip(
+                        run_id,
+                        task.task_id,
+                        "fix_rounds",
+                        f"fix_rounds_cap:{err_class}",
+                        now_iso,
+                    )
+                    task_park_reason = f"fix_rounds_cap:{err_class}"
+                    break
+                feedback = f"Worker {err_class} in round {round_num}: {err_text[:500]}"
+                if tree_hash is not None:
+                    prev_tree_hash = tree_hash
+                continue
+
+            # Worker exited cleanly without permission denial; clear consecutive permission streak.
+            breakers.reset_breaker(run_id, task.task_id, "permission_denial", now_iso)
+
+            # Stage 1: Deterministic verification
+            verify_result = verify_fn(task)
+            _advance_clock()
+            now_iso = get_now_iso()
+
+            if verify_result.get("test_integrity_failed"):
+                reason = "test_integrity_violation: deleted or skipped test or weakened assertions"
+                breakers.record_hard_trip(
+                    run_id, task.task_id, "test_integrity", reason, now_iso
+                )
+                task_park_reason = "test_integrity_violation"
+                break
+
+            if not verify_result.get("passed"):
+                err_text = str(
+                    verify_result.get("error_text")
+                    or verify_result.get("summary")
+                    or "verification_failed"
+                ).strip()
+                se_tripped, se_reason = breakers.record_error(
+                    run_id, task.task_id, err_text, now_iso
+                )
+                if se_tripped:
+                    task_park_reason = se_reason or "same_error"
+                    break
+                np_tripped, np_reason = breakers.record_no_progress(
+                    run_id,
+                    task.task_id,
+                    tree_hash_changed=tree_hash_changed,
+                    blocker_count=None,
+                    prev_blocker_count=prev_blocker_count,
+                    now_iso=now_iso,
+                )
+                if np_tripped:
+                    task_park_reason = np_reason or "no_progress"
+                    break
+                if round_num >= envelope.max_fix_rounds:
+                    breakers.record_hard_trip(
+                        run_id,
+                        task.task_id,
+                        "fix_rounds",
+                        f"fix_rounds_cap:verification_failed_round_{round_num}",
+                        now_iso,
+                    )
+                    task_park_reason = "fix_rounds_cap:verification_failed"
+                    break
+                summary = str(verify_result.get("summary") or "").strip()
+                feedback = f"Verification failed (round {round_num}): {summary}\n{err_text}".strip()
+                if tree_hash is not None:
+                    prev_tree_hash = tree_hash
+                continue
+
+            # Stage 2: Opposite-family critic (tier >= 2)
+            if task.tier >= 2 and critic_fn is not None:
+                guard_hit = _check_goal_guards()
+                if guard_hit is not None:
+                    final_status, stop_reason = guard_hit
+                    halted_mid_task = True
+                    break
+                critic_result = critic_fn(task, round_num)
+                _advance_clock()
+                critic_cost = float(critic_result.get("cost_usd") or 0.0)
+                if critic_cost > 0:
+                    spent_usd += critic_cost
+                now_iso = get_now_iso()
+                _update_loop_progress(
+                    conn,
+                    run_id,
+                    spent_usd=spent_usd,
+                    elapsed_active_sec=elapsed_active_sec,
+                    consecutive_failures=consecutive_failures,
+                    now_iso=now_iso,
+                )
+
+                ask_findings = critic_result.get("ask_findings") or []
+                if ask_findings:
+                    # Parks for human input WITHOUT burning or tripping fix_rounds.
+                    task_park_reason = "critic_ask_human"
+                    break
+
+                verdict = str(critic_result.get("verdict") or "error")
+                if verdict == "changes_requested":
+                    blockers = critic_result.get("blockers") or []
+                    blocker_count = len(blockers)
+                    np_tripped, np_reason = breakers.record_no_progress(
+                        run_id,
+                        task.task_id,
+                        tree_hash_changed=tree_hash_changed,
+                        blocker_count=blocker_count,
+                        prev_blocker_count=prev_blocker_count,
+                        now_iso=now_iso,
+                    )
+                    if np_tripped:
+                        task_park_reason = np_reason or "no_progress"
+                        break
+                    if round_num >= envelope.max_fix_rounds:
+                        breakers.record_hard_trip(
+                            run_id,
+                            task.task_id,
+                            "fix_rounds",
+                            f"fix_rounds_cap:critic_changes_requested_round_{round_num}",
+                            now_iso,
+                        )
+                        task_park_reason = "fix_rounds_cap:critic_changes_requested"
+                        break
+                    feedback = _format_critic_feedback(
+                        round_num,
+                        blockers,
+                        str(critic_result.get("summary") or ""),
+                    )
+                    prev_blocker_count = blocker_count
+                    if tree_hash is not None:
+                        prev_tree_hash = tree_hash
+                    continue
+
+                if verdict != "approve":
+                    err_text = str(critic_result.get("summary") or f"critic_{verdict}")
+                    se_tripped, se_reason = breakers.record_error(
+                        run_id, task.task_id, err_text, now_iso
+                    )
+                    if se_tripped:
+                        task_park_reason = se_reason or "same_error"
+                        break
+                    if round_num >= envelope.max_fix_rounds:
+                        breakers.record_hard_trip(
+                            run_id,
+                            task.task_id,
+                            "fix_rounds",
+                            f"fix_rounds_cap:critic_{verdict}",
+                            now_iso,
+                        )
+                        task_park_reason = f"fix_rounds_cap:critic_{verdict}"
+                        break
+                    feedback = f"Critic error in round {round_num}: {err_text}"
+                    if tree_hash is not None:
+                        prev_tree_hash = tree_hash
+                    continue
+
+            # Stage 3: Merge onto wave_branch (NEVER main)
+            guard_hit = _check_goal_guards()
+            if guard_hit is not None:
+                final_status, stop_reason = guard_hit
+                halted_mid_task = True
+                break
+            if (
+                not envelope.wave_branch.startswith("wave/")
+                or envelope.wave_branch.lower() in FORBIDDEN_WAVE_BRANCHES
+            ):
+                raise LoopBreakerTripped(
+                    f"Refused merge to forbidden target {envelope.wave_branch!r}"
+                )
+            merged_ok, merge_msg = merge_fn(task, envelope.wave_branch)
+            _advance_clock()
+            if merged_ok:
+                task_merged = True
+            else:
+                task_park_reason = f"merge_failed:{merge_msg}"
+            break
+
+        if halted_mid_task:
+            break
+
+        now_iso = get_now_iso()
+        if task_merged:
+            merged_tasks.append(task.task_id)
+            consecutive_failures = 0
+            _update_loop_progress(
+                conn,
+                run_id,
+                spent_usd=spent_usd,
+                elapsed_active_sec=elapsed_active_sec,
+                consecutive_failures=consecutive_failures,
+                now_iso=now_iso,
+            )
+        else:
+            parked_tasks[task.task_id] = task_park_reason or "parked"
+            consecutive_failures += 1
+            _update_loop_progress(
+                conn,
+                run_id,
+                spent_usd=spent_usd,
+                elapsed_active_sec=elapsed_active_sec,
+                consecutive_failures=consecutive_failures,
+                now_iso=now_iso,
+            )
+            if consecutive_failures >= envelope.max_consecutive_failures:
+                breakers.record_hard_trip(
+                    run_id,
+                    "goal",
+                    "consecutive_failures",
+                    f"consecutive_failures:{consecutive_failures}>={envelope.max_consecutive_failures}",
+                    now_iso,
+                )
+                final_status = "paused_consecutive_failures"
+                stop_reason = (
+                    f"consecutive_failures:{consecutive_failures}"
+                    f">={envelope.max_consecutive_failures}"
+                )
+                break
+
+    if final_status is None:
+        current_run = get_loop_run(conn, run_id)
+        if current_run is not None and current_run["status"] != "running":
+            final_status = str(current_run["status"])
+            stop_reason = current_run.get("stop_reason")
+        else:
+            final_status = "completed"
+
+    _update_loop_progress(
+        conn,
+        run_id,
+        spent_usd=spent_usd,
+        elapsed_active_sec=elapsed_active_sec,
+        consecutive_failures=consecutive_failures,
+        now_iso=get_now_iso(),
+        status=final_status,
+        stop_reason=stop_reason,
+        ended=True,
+    )
+
+    return {
+        "run_id": run_id,
+        "goal_id": envelope.goal_id,
+        "status": final_status,
+        "wave_branch": envelope.wave_branch,
+        "merged_tasks": merged_tasks,
+        "parked_tasks": parked_tasks,
+        "skipped_tasks": skipped_tasks,
+        "spent_usd": round(spent_usd, 6),
+        "elapsed_active_sec": round(elapsed_active_sec, 6),
+        "consecutive_failures": consecutive_failures,
+        "stop_reason": stop_reason,
+        "breakers": breakers.list_breakers(run_id),
+    }

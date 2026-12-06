@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pitloop · moonshot vision</title>
+<meta name="description" content="What Pitloop is and what is being built: the system, the commands, the seven pillars, built versus new, the landscape, releases and metrics.">
+<style>
+:root{--paper:#f4f2ec;--panel:#fcfbf8;--ink:#17181a;--ink2:#3a3b3e;--muted:#66645e;--rule:#d6d1c5;--band:#ebe8df;--gate:#e3ddcc;--you:#c2410c;--term:#1c1d1f;--termt:#e9e6dd;--termm:#9a968b;
+--serif:"Iowan Old Style","Charter","Palatino Linotype","Book Antiqua",Georgia,serif;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 var(--sans)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 28px}
+a{color:inherit}
+code,.mono{font-family:var(--mono);font-size:.9em}
+.cli{font-family:var(--mono);font-size:.9em;white-space:nowrap}
+/* status markers */
+.st{display:inline-block;width:12px;height:12px;border:1.6px solid var(--ink);position:relative;vertical-align:-1px;flex:none}
+.st-built{background:var(--ink)}
+.st-part::before{content:"";position:absolute;left:0;top:0;bottom:0;width:50%;background:var(--ink)}
+.st-new{border-style:dashed;background:transparent}
+.stl{display:inline-flex;align-items:baseline;gap:.4em;white-space:normal}
+.stl b{font-weight:650}
+.stx{color:var(--muted);font-size:.9em}
+.youdot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--you);vertical-align:-1px}
+/* header */
+header{padding:56px 0 30px;border-bottom:1px solid var(--rule)}
+.meta{font:12.5px/1.4 var(--mono);color:var(--muted);letter-spacing:.02em;display:flex;flex-wrap:wrap;gap:6px 18px}
+.name{margin:30px 0 6px;display:flex;align-items:center;flex-wrap:wrap;gap:14px 24px}
+.mark{width:clamp(58px,8vw,96px);height:auto;flex:none}
+.mark .mf{fill:var(--ink)} .mark .ms{fill:none;stroke:var(--ink);stroke-width:4} .mark .mo{fill:none;stroke:var(--you);stroke-width:4;stroke-dasharray:7 5} .mark .mfo{fill:var(--you)}
+.word{font:500 clamp(52px,9vw,108px)/.9 var(--serif);letter-spacing:-.025em;margin:0}
+.word span{font-style:italic}
+.cliline{font:13px/1.4 var(--mono);color:var(--muted);padding-bottom:10px}
+.cliline b{color:var(--ink);font-weight:600}
+h1{font:500 clamp(28px,3.6vw,44px)/1.16 var(--serif);margin:26px 0 16px;max-width:900px;letter-spacing:-.01em}
+.lede{font-size:18px;max-width:780px;color:var(--ink2);margin:0}
+.toc{margin:34px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:0;border-top:1px solid var(--rule)}
+.toc li{border-bottom:1px solid var(--rule);border-right:1px solid var(--rule)}
+.toc li:nth-child(4n){border-right:0}
+.toc a{display:block;padding:12px 14px 14px 0;text-decoration:none;font-size:14.5px;line-height:1.35}
+.toc li:not(:nth-child(4n+1)) a{padding-left:14px}
+.toc a span{display:block;font:12px var(--mono);color:var(--muted);margin-bottom:3px}
+.toc a:hover{text-decoration:underline}
+/* sections */
+section{padding:64px 0 10px}
+.q{display:grid;grid-template-columns:84px 1fr;gap:0 24px;margin-bottom:26px}
+.qn{font:500 54px/1 var(--serif);color:var(--muted)}
+h2{font:500 clamp(25px,2.8vw,34px)/1.2 var(--serif);margin:2px 0 8px;letter-spacing:-.005em}
+.qsub{margin:0;color:var(--ink2);max-width:760px}
+h3{font:650 13px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:34px 0 12px}
+p{max-width:780px}
+.tag{font:600 11px/1 var(--mono);text-transform:uppercase;letter-spacing:.08em;border:1.3px solid var(--you);color:var(--you);padding:3px 6px 3px;border-radius:3px;white-space:nowrap;vertical-align:2px}
+/* day */
+.day{border-top:2px solid var(--ink)}
+.dayh,.dayr{display:grid;grid-template-columns:1fr 1.35fr 185px;gap:0 28px}
+.dayh{font:12px var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);padding:10px 0;border-bottom:1px solid var(--rule)}
+.dayr{padding:16px 0;border-bottom:1px solid var(--rule);align-items:start}
+.today{color:var(--ink2);font-family:var(--serif);font-size:18px;line-height:1.4}
+.today s{text-decoration-thickness:1px}
+.with{font-size:15.5px}
+.pil{font-size:13px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+.ten{display:grid;grid-template-columns:auto 1fr;gap:24px 40px;align-items:center;margin-top:34px;padding:22px 24px;background:var(--panel);border:1px solid var(--rule);border-radius:6px}
+.att{display:flex;gap:28px;align-items:flex-end;flex-wrap:wrap}
+.att figure{margin:0;display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--muted)}
+.tasks{display:flex;gap:5px;height:34px;align-items:flex-end}
+.tk{width:24px;height:34px;border:1.6px solid var(--ink);border-radius:2px}
+.tk.v{width:14px;height:22px;background:var(--ink)}
+.bar{height:8px;background:var(--you);border-radius:1px}
+.ten p{margin:0}
+.not{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:0;padding:0;list-style:none}
+.not li{border-top:1px solid var(--ink);padding-top:10px;font-size:14px;color:var(--ink2)}
+.not b{display:block;color:var(--ink);font-weight:650;margin-bottom:2px}
+/* diagram */
+.legend{display:flex;flex-wrap:wrap;gap:10px 26px;font-size:14px;margin:0 0 14px;color:var(--ink2);align-items:center}
+.legend span{display:inline-flex;gap:8px;align-items:center}
+.lg-line{display:inline-block;width:34px;border-top:2px solid var(--ink)}
+.lg-line.d{border-top-style:dashed}
+.diagram{background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:12px 10px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.sys{display:block;width:100%;min-width:1090px;height:auto;font-family:var(--sans)}
+.sys .box{fill:var(--panel);stroke:var(--ink);stroke-width:1.4}
+.sys .n-new .box{fill:var(--paper)}
+.sys .n-neutral .box{fill:var(--band);stroke:var(--muted);stroke-width:1.1}
+.sys .gi .box{fill:var(--panel);stroke:var(--ink);stroke-width:1.1}
+.sys .t{font-size:16.5px;font-weight:650;fill:var(--ink)}
+.sys .l{font-size:14.5px;fill:var(--ink2)}
+.sys .ts{font-family:var(--mono)}
+.sys .fn{font-family:var(--mono);font-size:14.5px;font-weight:650;fill:var(--ink)}
+.sys .fd{font-size:14.5px;fill:var(--muted)}
+.sys .mk-f{fill:var(--ink)}
+.sys .mk-e{fill:none;stroke:var(--ink);stroke-width:1.6}
+.sys .mk-n{stroke-dasharray:3 2}
+.sys .you{fill:var(--you)}
+.sys .ar{fill:none;stroke:var(--ink);stroke-width:1.6}
+.sys .ahp{fill:var(--ink)}
+.sys .ahpo{fill:var(--you)}
+.sys .ret{stroke:var(--you);stroke-width:2.2;stroke-dasharray:7 5}
+.sys .al{font-size:14.5px;fill:var(--muted);font-style:italic}
+.sys .retl{font-size:14.5px;fill:var(--you);font-weight:650}
+.sys .gl{font-family:var(--mono);font-size:14.5px;fill:var(--muted);font-weight:600}
+.sys .band{fill:var(--band);stroke:var(--rule)}
+.sys .bl{font-size:14.5px;fill:var(--ink2)}
+.sys .gbox{fill:var(--gate);stroke:var(--ink);stroke-width:2.6}
+.sys .gt{font-family:var(--serif);font-size:20px;font-weight:600;fill:var(--ink)}
+.sys .dia{fill:var(--panel);stroke:var(--ink);stroke-width:1.4}
+.sys .dl{font-size:14.5px;fill:var(--ink);font-weight:650}
+.sys .esc{font-size:14.5px;fill:var(--you);font-weight:650}
+.ulh{font:500 clamp(22px,2.4vw,28px)/1.2 var(--serif);text-transform:none;letter-spacing:0;color:var(--ink);margin:56px 0 10px;padding-top:26px;border-top:2px solid var(--ink)}
+.sys .ek{font-size:14.5px;font-weight:650;fill:var(--ink)}
+.sys .ar.thin{stroke-dasharray:3 3;stroke-width:1.4}
+.sys2 .b2{fill:var(--paper)}
+.grules{display:grid;grid-template-columns:repeat(5,1fr);gap:0;border-top:2px solid var(--ink)}
+.grules > div{padding:14px 16px 16px 0;font-size:14px;color:var(--ink2);border-bottom:1px solid var(--rule)}
+.grules > div + div{padding-left:16px;border-left:1px solid var(--rule)}
+.grules b{display:block;font:600 16.5px/1.25 var(--serif);color:var(--ink);margin:4px 0 6px}
+.grules .gn{font:12px var(--mono);color:var(--muted)}
+.brk td:first-child{white-space:nowrap}
+.never{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:10px}
+.never li{border:2px solid var(--ink);border-radius:4px;padding:7px 12px;font-weight:600;font-size:14.5px;background:var(--panel)}
+.never li::before{content:"";display:inline-block;width:9px;height:9px;background:var(--ink);margin-right:9px;vertical-align:1px}
+.scrollhint{display:none;font-size:13px;color:var(--muted);margin:8px 0 0}
+.cap{font-size:14.5px;color:var(--ink2);max-width:900px;margin:14px 0 0}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:8px}
+.split > div{border:1px solid var(--rule);background:var(--panel);border-radius:6px;padding:16px 18px}
+.split h4{margin:0 0 4px;font:600 18px/1.3 var(--serif)}
+.split p{margin:0;font-size:14.5px;color:var(--ink2)}
+/* tables */
+.tbl{width:100%;border-collapse:collapse;font-size:14.5px}
+.tbl th{text-align:left;font:600 11.5px var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);padding:8px 14px 8px 0;border-bottom:2px solid var(--ink);vertical-align:bottom}
+.tbl td{padding:11px 14px 11px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+.tbl td:first-child{font-weight:600}
+.tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.nowrap{white-space:nowrap}
+/* terminal */
+.use{display:grid;grid-template-columns:1.55fr 1fr;gap:24px;align-items:start}
+.use > *{min-width:0}
+.term{background:var(--term);color:var(--termt);border-radius:8px;overflow:hidden}
+.termbar{font:12px var(--mono);color:var(--termm);padding:9px 14px;border-bottom:1px solid #34353a}
+.term pre{margin:0;padding:14px 16px 16px;overflow-x:auto;font:13.2px/1.75 var(--mono)}
+.term .c{color:var(--termm)}
+.term .p{color:#8c887e}
+.term .tl{color:#f0b38f}
+.term .stt{display:inline-block;width:10px;height:10px;border:1.4px solid var(--termt);vertical-align:-1px;margin-right:10px;position:relative}
+.term .stt.built{background:var(--termt)}
+.term .stt.part::before{content:"";position:absolute;left:0;top:0;bottom:0;width:50%;background:var(--termt)}
+.term .stt.new{border-style:dashed}
+.term .stt.none{border-color:transparent}
+.out{border-top:1px solid #34353a}
+.out .termbar{border:0;padding-bottom:0}
+.out pre{white-space:pre-wrap}
+.side pre{margin:0;font:12.6px/1.55 var(--mono);background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:14px;overflow-x:auto}
+.side pre .c{color:var(--muted)}
+.more{font-size:14px;color:var(--ink2);margin:12px 0 0}
+.more code{background:var(--band);padding:1px 4px;border-radius:3px}
+.topo{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:6px}
+.topo figure{margin:0;border:1px solid var(--rule);border-radius:6px;padding:12px;background:var(--panel)}
+.topo figure.def{border:2px solid var(--ink)}
+.topo svg{display:block;height:52px;width:100%}
+.topo figcaption{font-size:13.5px;color:var(--ink2);margin-top:6px}
+.topo figcaption b{display:block;font-family:var(--mono);font-size:13px;color:var(--ink)}
+.topo .gs{fill:none;stroke:var(--ink);stroke-width:1.5}
+.topo .gf{fill:var(--ink)}
+.topo .gd{fill:none;stroke:var(--muted);stroke-width:1.4;stroke-dasharray:4 3}
+/* pillars */
+.tally{display:flex;gap:28px;flex-wrap:wrap;font-size:15px;margin:0 0 18px}
+.pillars{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border-top:2px solid var(--ink)}
+.pillar{padding:18px 20px 20px 0;border-bottom:1px solid var(--rule)}
+.pillar:not(:nth-child(3n+1)){padding-left:20px;border-left:1px solid var(--rule)}
+.pillar .n{font:500 30px/1 var(--serif);color:var(--muted)}
+.pillar h4{font:600 20px/1.25 var(--serif);margin:8px 0 6px}
+.pillar p{margin:10px 0 0;font-size:14.5px;color:var(--ink2)}
+.pillar.p7{grid-column:1/-1}
+.pillar.p7 p{max-width:820px}
+.pillar.s-new h4{text-decoration:underline dashed 1.4px;text-underline-offset:5px}
+.principles{columns:2;column-gap:40px;padding-left:1.4em;margin:0;font-size:15px;max-width:none}
+.principles li{margin:0 0 8px;break-inside:avoid}
+/* built vs new */
+.stats{display:flex;flex-wrap:wrap;gap:0;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);margin-bottom:22px}
+.stats div{padding:12px 26px 12px 0;margin-right:26px;border-right:1px solid var(--rule)}
+.stats div:last-child{border-right:0}
+.stats b{display:block;font:500 28px/1.1 var(--serif)}
+.stats span{font-size:13px;color:var(--muted)}
+.bn{display:grid;grid-template-columns:170px 1fr 1fr;gap:0}
+.bn > div{padding:11px 16px 11px 0;border-bottom:1px solid var(--rule);font-size:14.5px}
+.bn .h{font:600 11.5px var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);border-bottom:2px solid var(--ink);display:flex;gap:8px;align-items:center}
+.bn .ly{font-weight:650}
+.bn .nw{padding-left:16px;border-left:1.5px dashed var(--muted)}
+.bn .bt{padding-right:16px}
+.note{font-size:14.5px;color:var(--ink2);border-left:3px solid var(--ink);padding:4px 0 4px 14px;margin-top:20px}
+/* landscape */
+.proj{display:inline-block;margin:0 10px 3px 0;white-space:nowrap}
+.proj i{font-style:normal;font-family:var(--mono);font-size:12px;color:var(--muted);margin-left:3px}
+.us{display:grid;grid-template-columns:repeat(4,1fr);margin-top:22px;border:2px solid var(--ink);border-radius:6px;overflow:hidden;background:var(--panel)}
+.us div{padding:14px 16px;font-size:14.5px;border-right:1px solid var(--rule)}
+.us div:last-child{border-right:0}
+.us b{display:block;font:600 17px/1.2 var(--serif);margin-bottom:3px}
+.stamp{font:12.5px var(--mono);color:var(--muted)}
+.agents{font-size:14.5px;color:var(--ink2);border-left:3px solid var(--ink);padding:4px 0 4px 14px;margin:18px 0 0;max-width:900px}
+.agents .stamp{display:block;margin-top:4px}
+/* roadmap */
+.road{display:grid;grid-template-columns:repeat(5,1fr);gap:34px 0;margin-top:10px}
+.rel{padding:0 18px 0 0;position:relative}
+.rel .dot{height:22px;position:relative;margin:0 0 12px}
+.rel .dot::before{content:"";position:absolute;left:0;right:0;top:10px;border-top:2px solid var(--ink)}
+.rel .dot::after{content:"";position:absolute;left:0;top:3px;width:14px;height:14px;background:var(--ink);border-radius:50%}
+.rel.p7 .dot::after{width:18px;height:18px;top:1px;box-shadow:0 0 0 3px var(--paper),0 0 0 5px var(--ink)}
+.rel.p7 .th::after{content:" · pillar 7";font-weight:400;color:var(--muted)}
+.rel.hz .dot::before{border-top-style:dashed;border-color:var(--muted)}
+.rel.hz .dot::after{background:var(--paper);border:2px dashed var(--muted)}
+.rel .v{font:500 26px/1 var(--serif)}
+.rel .th{font-weight:650;font-size:15px;margin:6px 0 8px;line-height:1.3}
+.rel .get{font-size:14px;color:var(--ink2);margin:0}
+.rel .ss{font:12px var(--mono);color:var(--muted);margin:10px 0 0}
+.rel details{margin-top:8px;font-size:13.5px}
+.rel summary{cursor:pointer;font:12.5px var(--mono);color:var(--ink)}
+.rel details ul{padding-left:1.1em;margin:8px 0 0}
+.rel details li{margin-bottom:8px}
+.rel details li b{display:block}
+.pilnums{font:12px var(--mono);color:var(--muted)}
+.open{display:grid;grid-template-columns:1fr 1.4fr 1.1fr;gap:20px;align-items:start}
+.open > div{border:1.5px dashed var(--ink);border-radius:6px;padding:14px 16px;font-size:14.5px}
+.open b{font-family:var(--serif);font-size:17px;display:block;margin-bottom:4px}
+.open .dstate{display:block;font:600 11.5px var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:-2px 0 8px}
+.open .closed{border-style:solid;background:var(--panel)}
+.open .closed ul{margin:0;padding-left:1.1em}
+.open .closed li{margin-bottom:5px}
+.open .rec{margin:10px 0 0;padding-top:8px;border-top:1px solid var(--rule);font-weight:600;font-size:14px}
+/* metrics */
+.north{display:grid;grid-template-columns:1.1fr 1fr;gap:30px;align-items:center;padding:26px 28px;border:2px solid var(--ink);border-radius:8px;background:var(--panel)}
+.north .k{font:12px var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.north .m{font:500 clamp(26px,3.2vw,40px)/1.15 var(--serif);margin:6px 0 0}
+.north p{margin:0;font-size:15px;color:var(--ink2)}
+.north .tgt{margin-top:12px;font-size:15px}
+.kills{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.kills li{border-top:4px solid var(--ink);padding:12px 0 0;font-size:15px}
+.kills li span{display:block;font:12px var(--mono);color:var(--muted);margin-bottom:4px;text-transform:uppercase;letter-spacing:.06em}
+footer{margin-top:70px;padding:24px 0 50px;border-top:1px solid var(--rule);font-size:13.5px;color:var(--muted)}
+footer code{color:var(--ink2)}
+/* responsive */
+@media (max-width:980px){
+ .toc{grid-template-columns:repeat(2,1fr)}
+ .toc li:nth-child(4n){border-right:1px solid var(--rule)}
+ .toc li:nth-child(2n){border-right:0}
+ .toc li a{padding-left:0!important}
+ .toc li:nth-child(2n) a{padding-left:14px!important}
+ .use{grid-template-columns:1fr}
+ .pillars{grid-template-columns:1fr 1fr}
+ .pillar{padding-left:0!important;border-left:0!important;padding-right:20px}
+ .pillar:nth-child(2n){padding-left:20px!important;border-left:1px solid var(--rule)!important}
+ .road{grid-template-columns:1fr;gap:0}
+ .open{grid-template-columns:1fr 1fr}
+ .rel,.rel+.rel{padding:0 0 22px 28px;border-left:2px solid var(--ink)}
+ .rel.hz{border-left:2px dashed var(--muted)}
+ .rel .dot{height:auto;margin:0!important;position:absolute;left:-9px;top:0}
+ .rel .dot::before{display:none}
+ .rel .dot::after,.rel+.rel .dot::after{left:0;top:2px}
+ .not{grid-template-columns:repeat(3,1fr)}
+ .grules{grid-template-columns:1fr 1fr}
+ .grules > div + div{padding-left:0;border-left:0}
+ .grules > div:nth-child(2n){padding-left:16px;border-left:1px solid var(--rule)}
+ .us{grid-template-columns:1fr 1fr}
+ .us div:nth-child(2){border-right:0}
+ .us div:nth-child(-n+2){border-bottom:1px solid var(--rule)}
+}
+@media (max-width:700px){
+ .wrap{padding:0 18px}
+ header{padding-top:34px}
+ .q{grid-template-columns:1fr}
+ .qn{font-size:34px;margin-bottom:6px}
+ .toc{grid-template-columns:1fr}
+ .toc li{border-right:0!important}
+ .toc li:nth-child(n) a{padding-left:0!important}
+ .dayh{display:none}
+ .dayr{grid-template-columns:1fr;gap:8px}
+ .today::before{content:"Today: ";font:600 12px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+ .with::before{content:"With Pitloop: ";font:600 12px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+ .pil{flex-direction:row;flex-wrap:wrap;gap:4px 14px}
+ .ten{grid-template-columns:1fr}
+ .not{grid-template-columns:1fr 1fr}
+ .scrollhint{display:block}
+ .split,.open,.north,.kills,.topo{grid-template-columns:1fr}
+ .grules{grid-template-columns:1fr}
+ .grules > div:nth-child(2n){padding-left:0;border-left:0}
+ .brk td:first-child{white-space:normal}
+ .pillars{grid-template-columns:1fr}
+ .pillar:nth-child(2n){padding-left:0!important;border-left:0!important}
+ .principles{columns:1}
+ .bn{grid-template-columns:1fr}
+ .bn .h{display:none}
+ .bn > div{border-bottom:0;padding:4px 0}
+ .bn .ly{padding-top:16px;border-top:1px solid var(--rule)}
+ .bn .bt::before{content:"Built: ";font:600 12px var(--mono);color:var(--muted)}
+ .bn .nw{padding-left:12px}
+ .bn .nw::before{content:"New: ";font:600 12px var(--mono);color:var(--muted)}
+ .us{grid-template-columns:1fr}
+ .us div{border-right:0;border-bottom:1px solid var(--rule)}
+ .stats div{padding-right:16px;margin-right:16px}
+ .tbl.stack thead{display:none}
+ .tbl.stack,.tbl.stack tbody,.tbl.stack tr,.tbl.stack td{display:block;width:100%}
+ .tbl.stack tr{border-bottom:1px solid var(--rule);padding:10px 0}
+ .tbl.stack td{border:0;padding:3px 0}
+ .tbl.stack td[data-l]::before{content:attr(data-l) ": ";font:600 11.5px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+}
+@media print{.diagram{overflow:visible}.sys{min-width:0}}
+</style></head><body>
+<header><div class="wrap">
+<div class="meta"><span>Moonshot vision</span><span>Redline v4 · 2026-12-04</span><span>Built on the ocx core</span><span>CLI: pitloop</span><span>MIT license</span><span>Local first · no account</span></div>
+<div class="name"><svg class="mark" viewBox="0 0 96 96" aria-hidden="true"><path d="M22,14 H66" class="ms"/><path d="M82,22 V66" class="ms"/><path d="M74,82 H30" class="ms"/><path d="M14,74 V30" class="mo"/><path d="M60,8 L72,14 L60,20 Z" class="mf"/><path d="M76,60 L82,72 L88,60 Z" class="mf"/><path d="M36,76 L24,82 L36,88 Z" class="mf"/><path d="M8,36 L14,24 L20,36 Z" class="mfo"/><rect x="6" y="6" width="16" height="16" class="mf"/><rect x="74" y="6" width="16" height="16" class="mf"/><rect x="74" y="74" width="16" height="16" class="mf"/><rect x="6" y="74" width="16" height="16" class="ms" style="fill:var(--paper)"/></svg><div><p class="word" aria-label="Pitloop">Pit<span>loop</span></p></div><div class="cliline">profile → gate → ledger → learn<br><b>$ pitloop</b> · built on the ocx core</div></div>
+<h1>Your agent setup, on any machine and any harness: it checks its own work, repairs itself, and gets better every week.</h1>
+<p class="lede">Pitloop is one agent setup that travels with you. It adopts the rules, hooks, skills and worktrees you already have. It does not ask you to change tools. It wraps the coding-agent CLIs you already pay for: Claude Code, Codex, Gemini CLI and others. And it can run unattended inside hard limits, while you are away.</p>
+<ol class="toc"><li><a href="#what"><span>01</span>What is it, and what does it remove from my day?</a></li><li><a href="#how"><span>02</span>How does it work end to end?</a></li><li><a href="#use"><span>03</span>What does using it look like?</a></li><li><a href="#pillars"><span>04</span>What are the seven pillars, and which are built?</a></li><li><a href="#code"><span>05</span>What exists in the code today, and what will we build?</a></li><li><a href="#landscape"><span>06</span>Where does it sit among other tools?</a></li><li><a href="#ships"><span>07</span>What ships when?</a></li><li><a href="#works"><span>08</span>How will we know it works?</a></li></ol>
+</div></header>
+<main class="wrap"><section id="what"><div class="q"><div class="qn">01</div><div><h2>What is it, and what does it remove from my day?</h2><p class="qsub">A developer who runs coding agents spends the day as a babysitter. Six jobs fill that day. Each one maps to a pillar of the product, and the marks show how much of each fix exists today.</p></div></div>
+<div class="day"><div class="dayh"><div>Today, by hand</div><div>With Pitloop</div><div>Pillar and status</div></div>
+<div class="dayr"><div class="today">You set up each machine and each tool by hand.</div><div class="with">Run <code>pitloop init</code> once to adopt the setup you have. On a new machine, <code>init --from &lt;git-url&gt;</code> brings the same profile.</div><div class="pil"><span class="stl"><span class="st st-part" aria-hidden="true"></span><span>1 Adopt · Part-built</span></span><span class="stl"><span class="st st-new" aria-hidden="true"></span><span>2 Portable profile · New</span></span></div></div><div class="dayr"><div class="today">You read every diff, because you cannot trust the agent to check itself.</div><div class="with">Each task passes a merge gate: deterministic checks, then a critic from a different model family, then at most two fix rounds, then a receipt pinned to the commit.</div><div class="pil"><span class="stl"><span class="st st-built" aria-hidden="true"></span><span>3 Verified merges · Built</span></span></div></div><div class="dayr"><div class="today">You clean up worktrees, ports and lock files.</div><div class="with">Bounded self-repair: env files and port slots per worktree, stale locks cleared, stuck agents paused, rate limits failed over. Every loop has a hard cap.</div><div class="pil"><span class="stl"><span class="st st-part" aria-hidden="true"></span><span>4 Self-repair · Part-built</span></span></div></div><div class="dayr"><div class="today">Your context fills with logs and specs the agent did not need.</div><div class="with">Specs and logs stay on disk. The agent gets a short pointer and a summary of at most ten lines.</div><div class="pil"><span class="stl"><span class="st st-built" aria-hidden="true"></span><span>6 Measured and lean · Built</span></span></div></div><div class="dayr"><div class="today">You give the same correction again next week.</div><div class="with"><code>pitloop learn</code> finds failures that repeat and proposes a check or a rule. You approve each one with one key.</div><div class="pil"><span class="stl"><span class="st st-new" aria-hidden="true"></span><span>5 Self-learning · New</span></span></div></div><div class="dayr"><div class="today">You cannot leave agents running while you are away, because nothing stops a loop or a runaway bill.</div><div class="with">You approve one goal. It runs on a wave branch behind hard limits. You read one brief and do one merge.</div><div class="pil"><span class="stl"><span class="st st-part" aria-hidden="true"></span><span>7 Runs unattended · Part-built</span></span></div></div>
+</div>
+<div class="ten">
+ <div class="att" aria-hidden="true">
+  <figure><div class="tasks"><span class="tk"></span></div><div class="bar" style="width:120px"></div>1 unverified task, today</figure>
+  <figure><div class="tasks"><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span><span class="tk v"></span></div><div class="bar" style="width:120px"></div>10 verified tasks, same attention</figure>
+ </div>
+ <p><span class="tag">Proposed</span> <b>The 10x target.</b> One developer runs ten verified tasks in parallel with the attention that one unverified task costs today. The measure is human interventions per merged change. The wording stays open until the baseline exists.</p>
+</div>
+<h3>What it is not</h3>
+<ul class="not">
+ <li><b>Not a new coding agent.</b>It wraps the CLIs developers already pay for.</li>
+ <li><b>Not a cloud service.</b>Local SQLite and your own Git repo.</li>
+ <li><b>Not a workflow to convert to.</b>It adapts to your setup.</li>
+ <li><b>Not silent prompt mutation.</b>Learning proposes; you approve.</li>
+ <li><b>Not unattended merges to main.</b>An unattended run stops at a wave branch.</li>
+ <li><b>Not a dependency stack.</b>Python standard library and SQLite only.</li>
+</ul></section><section id="how"><div class="q"><div class="qn">02</div><div><h2>How does it work end to end?</h2><p class="qsub">One loop. The profile carries the rules, the gate enforces them, the ledger measures them, and learning feeds the profile. Read it top to bottom, then follow the orange line back up.</p></div></div>
+<div class="legend">
+ <span><span class="st st-built" aria-hidden="true"></span> Built in ocx today</span><span><span class="st st-part" aria-hidden="true"></span> Part-built</span><span><span class="st st-new" aria-hidden="true"></span> New</span>
+ <span><i class="lg-line"></i> solid outline: in the code</span><span><i class="lg-line d"></i> dashed outline: to build</span>
+ <span><i class="youdot"></i> where you act</span>
+</div>
+<figure class="diagram" id="system" style="margin:0"><svg viewBox="0 0 1200 1235" class="sys" role="img" aria-labelledby="sysT sysD" xmlns="http://www.w3.org/2000/svg">
+<title id="sysT">How Pitloop works end to end</title>
+<desc id="sysD">Adopt your existing setup into a profile repo; sync compiles it into each harness without dirtying a clean working tree; each task passes a merge gate of deterministic checks, a critic from another model family, at most two fix rounds and a receipt; every step writes to a local ledger; learn mines repeated failures into proposals you approve, which flow back into the profile.</desc>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahp"/></marker><marker id="aho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahpo"/></marker></defs><text x="12" y="48" class="gl" text-anchor="start">1 · Adopt</text><text x="12" y="228" class="gl" text-anchor="start">2 · Profile</text><text x="12" y="448" class="gl" text-anchor="start">3 · Task</text><text x="12" y="668" class="gl" text-anchor="start">4 · Gate</text><text x="12" y="968" class="gl" text-anchor="start">5 · Measure</text><text x="12" y="1108" class="gl" text-anchor="start">6 · Learn</text><g class="node  n-neutral" data-box="160,20,300,122"><rect x="160" y="20" width="300" height="122" rx="4" class="box"/><text x="174" y="46" class="t">Your setup today</text><text x="174" y="70" class="l">AGENTS.md · CLAUDE.md · GEMINI.md</text><text x="174" y="90" class="l">.cursor/rules · hooks · skills</text><text x="174" y="110" class="l">worktrees and branches in flight</text></g><path d="M460,81 L498,81" class="ar " marker-end="url(#ah)"/><g class="node  n-part" data-box="500,20,330,122"><rect x="500" y="20" width="330" height="122" rx="4" class="box"/><circle cx="519" cy="40" r="6.5" class="you"/><text x="532" y="46" class="t"><tspan class="ts">pitloop init</tspan></text><text x="514" y="70" class="l">detects and reports; changes nothing</text><text x="514" y="90" class="l"><tspan class="ts">--apply</tspan> writes only what you approve</text><text x="514" y="110" class="l">your files stay the source;</text><text x="514" y="130" class="l">Pitloop adds one fenced block</text><rect x="804" y="32" width="14" height="14" class="mk-e"/><rect x="804" y="32" width="7" height="14" class="mk-f"/></g><g class="node  n-new" data-box="860,20,325,122"><rect x="860" y="20" width="325" height="122" rx="4" class="box" stroke-dasharray="6 4"/><text x="874" y="46" class="t">Or: a new machine</text><text x="874" y="70" class="l"><tspan class="ts">pitloop init --from &lt;git-url&gt;</tspan></text><text x="874" y="90" class="l">clones your profile repo,</text><text x="874" y="110" class="l">then <tspan class="ts">pitloop doctor --fix</tspan></text><rect x="1159" y="32" width="14" height="14" class="mk-e mk-n"/></g><path d="M640,142 L640,198" class="ar " marker-end="url(#ah)"/><text x="630" y="176" class="al" text-anchor="end">--apply</text><path d="M1022,142 L1022,170 L700,170 L700,198" class="ar " marker-end="url(#ah)"/><text x="860" y="163" class="al" text-anchor="middle">clone</text><g class="node n-new" data-box="160,200,560,190"><rect x="160" y="200" width="560" height="190" rx="4" class="box" stroke-dasharray="6 4"/><text x="174" y="226" class="t">Profile repo: one Git repo that travels</text><rect x="694" y="212" width="14" height="14" class="mk-e mk-n"/><text x="174" y="258" class="fn">profile.toml</text><text x="174" y="277" class="fd">harnesses, tiers, failover</text><text x="449" y="258" class="fn">topology.toml</text><text x="449" y="277" class="fd">optional; absent means flat</text><text x="174" y="302" class="fn">worktree.toml</text><text x="174" y="321" class="fd">env files, ports, cleanup</text><text x="449" y="302" class="fn">rules/</text><text x="449" y="321" class="fd">global, learned, per project</text><text x="174" y="346" class="fn">checks/</text><text x="174" y="365" class="fd">promoted by learn</text><text x="449" y="346" class="fn">skills/</text><text x="449" y="365" class="fd">shared workflows</text></g><path d="M720,295 L748,295" class="ar " marker-end="url(#ah)"/><g class="node  n-part" data-box="750,200,435,190"><rect x="750" y="200" width="435" height="190" rx="4" class="box"/><text x="764" y="226" class="t"><tspan class="ts">pitloop sync</tspan>: the rule compiler</text><text x="764" y="250" class="l">global rules → user-level harness paths</text><text x="764" y="270" class="l">repo rules → paths Git excludes</text><text x="764" y="290" class="l">a clean working tree stays clean;</text><text x="764" y="310" class="l">tracked files change only with <tspan class="ts">--commit</tspan></text><text x="764" y="330" class="l">offers a bridge block if CLAUDE.md exists</text><text x="764" y="350" class="l">checks → the verifier, zero prompt tokens</text><rect x="1159" y="212" width="14" height="14" class="mk-e"/><rect x="1159" y="212" width="7" height="14" class="mk-f"/></g><path d="M1100,390 L1100,438" class="ar " marker-end="url(#ah)"/><text x="1090" y="420" class="al" text-anchor="end">compiled into each harness</text><rect x="160" y="440" width="1025" height="168" rx="6" class="band"/><text x="176" y="466" class="bl" text-anchor="start">Every task runs inside a harness you already use: Claude Code · Codex · Gemini CLI · Antigravity</text><g class="node  n-neutral" data-box="176,486,150,104"><rect x="176" y="486" width="150" height="104" rx="4" class="box"/><circle cx="195" cy="506" r="6.5" class="you"/><text x="208" y="512" class="t">You</text><text x="190" y="536" class="l">one session,</text><text x="190" y="556" class="l">flat by default</text></g><path d="M326,538 L418,538" class="ar " marker-end="url(#ah)"/><text x="372" y="528" class="al" text-anchor="middle">cut a task</text><g class="node  n-built" data-box="420,486,240,104"><rect x="420" y="486" width="240" height="104" rx="4" class="box"/><text x="434" y="512" class="t">Task</text><text x="434" y="536" class="l">isolated worktree or container</text><text x="434" y="556" class="l">runs in a pane or headless</text><rect x="634" y="498" width="14" height="14" class="mk-f"/></g><g class="node  n-part" data-box="690,486,320,104"><rect x="690" y="486" width="320" height="104" rx="4" class="box"/><text x="704" y="512" class="t">Bounded self-repair</text><text x="704" y="536" class="l">ports, locks, stalls, rate limits;</text><text x="704" y="556" class="l">every loop has a hard cap</text><rect x="984" y="498" width="14" height="14" class="mk-e"/><rect x="984" y="498" width="7" height="14" class="mk-f"/></g><g class="gate" data-box="160,640,860,262"><rect x="160" y="640" width="860" height="262" rx="6" class="gbox"/><text x="176" y="668" class="gt">Merge gate</text><rect x="990" y="652" width="14" height="14" class="mk-f"/><g class="node gi n-neutral" data-box="180,690,205,120"><rect x="180" y="690" width="205" height="120" rx="4" class="box"/><text x="194" y="716" class="t">1 · Checks</text><text x="194" y="740" class="l">tests · lint · scope</text><text x="194" y="760" class="l">secret scan over the</text><text x="194" y="780" class="l">branch diff only</text></g><path d="M385,750 L406,750" class="ar " marker-end="url(#ah)"/><g class="node gi n-neutral" data-box="408,690,222,120"><rect x="408" y="690" width="222" height="120" rx="4" class="box"/><text x="422" y="716" class="t">2 · Critic</text><text x="422" y="740" class="l">from a different model</text><text x="422" y="760" class="l">family; fails closed on</text><text x="422" y="780" class="l">a truncated diff</text></g><path d="M630,750 L646,750" class="ar " marker-end="url(#ah)"/><path d="M708,710 L770,750 L708,790 L646,750 Z" class="dia"/><text x="708" y="755" class="dl" text-anchor="middle">blockers?</text><path d="M770,750 L804,750" class="ar " marker-end="url(#ah)"/><text x="787" y="740" class="al" text-anchor="middle">no</text><g class="node gi n-neutral" data-box="806,690,194,120"><rect x="806" y="690" width="194" height="120" rx="4" class="box"/><text x="820" y="716" class="t">Receipt</text><text x="820" y="740" class="l">pinned to the</text><text x="820" y="760" class="l">commit SHA</text></g><path d="M708,790 L708,858 L592,858" class="ar " marker-end="url(#ah)"/><text x="718" y="826" class="al" text-anchor="start">yes</text><g class="node gi gfix n-neutral" data-box="260,830,330,62"><rect x="260" y="830" width="330" height="62" rx="4" class="box"/><text x="274" y="856" class="t">3 · Fix round · at most 2</text><text x="274" y="880" class="l">blockers only; notes never</text></g><path d="M260,861 L240,861 L240,812" class="ar " marker-end="url(#ah)"/><circle cx="752" cy="846" r="6.5" class="you"/><text x="766" y="851" class="esc">After round 2, escalates</text><text x="766" y="872" class="esc">to you with the exact logs</text></g><path d="M540,590 L540,622 L300,622 L300,688" class="ar " marker-end="url(#ah)"/><path d="M1000,750 L1038,750" class="ar " marker-end="url(#ah)"/><g class="node  n-built" data-box="1040,690,145,120"><rect x="1040" y="690" width="145" height="120" rx="4" class="box"/><text x="1054" y="716" class="t">Merge</text><text x="1054" y="740" class="l">DAG-ordered</text><text x="1054" y="760" class="l">merge queue</text><rect x="1159" y="702" width="14" height="14" class="mk-f"/></g><path d="M900,902 L900,948" class="ar " marker-end="url(#ah)"/><path d="M1112,810 L1112,948" class="ar " marker-end="url(#ah)"/><g class="node  n-built" data-box="160,950,1025,100"><rect x="160" y="950" width="1025" height="100" rx="4" class="box"/><text x="174" y="976" class="t">Local ledger · SQLite on your machine</text><text x="174" y="1000" class="l">Records every task: cost, checks, review findings, fix rounds, human overrides. Nothing leaves the machine.</text><text x="174" y="1020" class="l">Parallel writers: WAL is on today; a write retry and a concurrency test are new.</text><rect x="1159" y="962" width="14" height="14" class="mk-f"/></g><path d="M1050,1050 L1050,1088" class="ar " marker-end="url(#ah)"/><g class="node  n-new" data-box="860,1090,325,126"><rect x="860" y="1090" width="325" height="126" rx="4" class="box" stroke-dasharray="6 4"/><text x="874" y="1116" class="t"><tspan class="ts">pitloop learn</tspan>: the miner</text><text x="874" y="1140" class="l">finds patterns seen at least twice:</text><text x="874" y="1160" class="l">repeated verify failures, critic</text><text x="874" y="1180" class="l">blockers, your own notes</text><rect x="1159" y="1102" width="14" height="14" class="mk-e mk-n"/></g><path d="M860,1153 L828,1153" class="ar " marker-end="url(#ah)"/><g class="node  n-new" data-box="494,1090,334,126"><rect x="494" y="1090" width="334" height="126" rx="4" class="box" stroke-dasharray="6 4"/><text x="508" y="1116" class="t">Proposal, strongest fix first</text><text x="508" y="1140" class="l">1 · check or worktree hook</text><text x="508" y="1160" class="l">2 · one-sentence project rule</text><text x="508" y="1180" class="l">3 · global rule, only in 2+ repos</text><rect x="802" y="1102" width="14" height="14" class="mk-e mk-n"/></g><path d="M494,1153 L462,1153" class="ar " marker-end="url(#ah)"/><g class="node  n-new" data-box="160,1090,300,126"><rect x="160" y="1090" width="300" height="126" rx="4" class="box" stroke-dasharray="6 4"/><circle cx="179" cy="1110" r="6.5" class="you"/><text x="192" y="1116" class="t">You decide, one key</text><text x="174" y="1140" class="l">[a] approve · [e] edit · [d] dismiss</text><text x="174" y="1160" class="l">approved → checks/, learned.md</text><text x="174" y="1180" class="l">or worktree.toml, then sync</text><rect x="434" y="1102" width="14" height="14" class="mk-e mk-n"/></g><path d="M160,1153 L140,1153 L140,295 L157,295" class="ar ret" marker-end="url(#aho)"/><text x="128" y="738" class="retl" text-anchor="end">approved</text><text x="128" y="759" class="retl" text-anchor="end">checks and</text><text x="128" y="780" class="retl" text-anchor="end">rules flow</text><text x="128" y="801" class="retl" text-anchor="end">back into</text><text x="128" y="822" class="retl" text-anchor="end">the profile</text></svg></figure>
+<p class="scrollhint">The diagram is wide. Scroll it sideways.</p>
+<p class="cap">Default shape is flat: you work in one session and cut verified tasks from it. Escalation after the second fix round is one of the three things the north-star metric counts as an intervention. The other two are a human override and a manual message to a running task.</p>
+<h3>The safety split</h3>
+<div class="split">
+ <div><h4>Self-repair: automatic, bounded</h4><p>Mechanical, reversible failures: env files, ports, locks, retries, failover, cleanup. No approval. Every loop has a hard cap.</p></div>
+ <div><h4>Self-learning: proposed, audited</h4><p>Rules, checks, routing defaults, pruning. One key per proposal. This prevents silent prompt drift and runaway loops.</p></div>
+</div>
+<h3>Self-repair, capability by capability</h3>
+<div class="tscroll"><table class="tbl stack"><thead><tr><th>Capability</th><th>What it does</th><th>Bound</th><th>Status</th></tr></thead><tbody>
+<tr><td>Worktree provisioner</td><td data-l="Does">Links env files, clones dependencies, gives each worktree a port slot (<code>PITLOOP_PORT_OFFSET</code>)</td><td data-l="Bound">Runs once per worktree</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td><code>doctor --fix</code></td><td data-l="Does">Clears a stale <code>.git/index.lock</code>, prunes orphan worktrees and dead panes, re-syncs drifted configs. Flags big caches; never deletes them.</td><td data-l="Bound">Repairs only what a dead process owns</td><td><span class="stl"><span class="st st-part" aria-hidden="true"></span><b>Part-built</b></span></td></tr>
+<tr><td>Verify, critic, autofix</td><td data-l="Does">The merge gate in the diagram</td><td data-l="Bound">2 rounds, then escalate</td><td><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>Built</b></span></td></tr>
+<tr><td>Rate-limit failover</td><td data-l="Does">Checkpoints the task and resumes on the next harness in your failover order. Headless runs first; interactive panes later.</td><td data-l="Bound">One hop per task per hour</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Lockfile-safe merge queue</td><td data-l="Does">Merges manifests and regenerates the lockfile with the package manager</td><td data-l="Bound">Regenerate, never hand-edit</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b> <span class="stx">(queue is built)</span></span></td></tr>
+<tr><td>Stuck-agent watchdog</td><td data-l="Does">Flags a task that repeats one error or makes no progress; keeps the last 20 log lines</td><td data-l="Bound">Pause, never kill</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+</tbody></table></div>
+<h3 class="ulh">The same gate, unattended</h3>
+<p class="cap" style="margin-top:0">Pillar 7. You approve one goal in the evening. Pitloop cuts, runs, checks, repairs and merges the tasks onto a wave branch while you are away. A Python process drives the loop, so supervision costs no model tokens, and every limit is enforced in code. A goal is a task graph, not a hierarchy: the default shape is still flat.</p>
+<figure class="diagram" id="loop" style="margin:14px 0 0"><svg viewBox="0 0 1200 540" class="sys sys2" role="img" aria-labelledby="ulT ulD" xmlns="http://www.w3.org/2000/svg">
+<title id="ulT">The same gate, unattended</title>
+<desc id="ulD">In the evening you approve a goal envelope with pinned limits. Overnight a Python process picks the next ready task from the graph, starts a fresh worker in a container or an allowlisted worktree, runs the same merge gate, and merges passing tasks onto a wave branch, never main. A parked task leaves the flow while the others continue. In the morning you read a three-bucket brief and do one merge to main.</desc>
+<defs><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahp"/></marker></defs><rect x="20" y="16" width="282" height="508" rx="6" class="band"/><rect x="318" y="16" width="616" height="508" rx="6" class="band b2"/><rect x="950" y="16" width="234" height="508" rx="6" class="band"/><text x="36" y="46" class="gl" text-anchor="start">Evening · you</text><text x="334" y="46" class="gl" text-anchor="start">Overnight · a Python process drives it</text><text x="964" y="46" class="gl" text-anchor="start">Morning · you</text><g class="node n-new" data-box="36,62,250,412"><rect x="36" y="62" width="250" height="412" rx="4" class="box" stroke-dasharray="6 4"/><circle cx="55" cy="82" r="6.5" class="you"/><text x="68" y="88" class="t">Goal envelope</text><rect x="260" y="74" width="14" height="14" class="mk-e mk-n"/><text x="50" y="112" class="fd">you approve it; then it is pinned</text><text x="50" y="146" class="ek">6 hours wall clock</text><text x="50" y="166" class="fd">machine sleep not counted</text><text x="50" y="192" class="ek">Spend cap: required</text><text x="50" y="212" class="fd">no default; set at launch</text><text x="50" y="238" class="ek">2 fix rounds per task</text><text x="50" y="258" class="fd">pinned on the task row</text><text x="50" y="284" class="ek">3 failed tasks in a row</text><text x="50" y="304" class="fd">then the goal pauses</text><text x="50" y="330" class="ek">Base commit</text><text x="50" y="350" class="fd">rules and checks read here</text><text x="50" y="376" class="ek">Hook-set hash</text><text x="50" y="396" class="fd">a change stops the run</text><text x="50" y="422" class="ek">Wave branch</text><text x="50" y="442" class="fd"><tspan class="ts">wave/&lt;goal&gt;</tspan>, never main</text></g><path d="M286,120 L334,120" class="ar " marker-end="url(#ah2)"/><g class="node  n-built" data-box="336,80,180,140"><rect x="336" y="80" width="180" height="140" rx="4" class="box"/><text x="350" y="106" class="t">Next ready task</text><text x="350" y="130" class="l">from the task graph</text><text x="350" y="150" class="l">file scope and an</text><text x="350" y="170" class="l">acceptance command</text><rect x="490" y="92" width="14" height="14" class="mk-f"/></g><path d="M516,150 L534,150" class="ar " marker-end="url(#ah2)"/><g class="node  n-part" data-box="536,80,182,140"><rect x="536" y="80" width="182" height="140" rx="4" class="box"/><text x="550" y="106" class="t">Fresh worker</text><text x="550" y="130" class="l">container first;</text><text x="550" y="150" class="l">else a worktree with</text><text x="550" y="170" class="l">a command allowlist;</text><text x="550" y="190" class="l">input closed</text><rect x="692" y="92" width="14" height="14" class="mk-e"/><rect x="692" y="92" width="7" height="14" class="mk-f"/></g><path d="M718,150 L736,150" class="ar " marker-end="url(#ah2)"/><g class="gate" data-box="738,80,180,140"><rect x="738" y="80" width="180" height="140" rx="6" class="gbox"/><text x="752" y="106" class="gt">Merge gate</text><rect x="892" y="92" width="14" height="14" class="mk-e"/><rect x="892" y="92" width="7" height="14" class="mk-f"/><text x="752" y="130" class="l">the same gate as</text><text x="752" y="150" class="l">above, plus the</text><text x="752" y="170" class="l">unattended rules</text><text x="752" y="190" class="l">listed below</text></g><path d="M828,220 L828,288" class="ar " marker-end="url(#ah2)"/><text x="838" y="258" class="al" text-anchor="start">pass</text><path d="M560,220 L560,256 L426,256 L426,288" class="ar thin" marker-end="url(#ah2)"/><path d="M762,220 L762,264 L627,264 L627,288" class="ar " marker-end="url(#ah2)"/><text x="640" y="282" class="al" text-anchor="start">cap or breaker</text><g class="node  n-part" data-box="336,290,180,140"><rect x="336" y="290" width="180" height="140" rx="4" class="box"/><text x="350" y="316" class="t">A decision</text><text x="350" y="340" class="l">reversible: default,</text><text x="350" y="360" class="l">logged with an undo</text><text x="350" y="380" class="l">irreversible: parks</text><rect x="490" y="302" width="14" height="14" class="mk-e"/><rect x="490" y="302" width="7" height="14" class="mk-f"/></g><g class="node  n-part" data-box="536,290,182,140"><rect x="536" y="290" width="182" height="140" rx="4" class="box"/><text x="550" y="316" class="t">Parked task</text><text x="550" y="340" class="l">keeps a reason code;</text><text x="550" y="360" class="l">the other tasks in</text><text x="550" y="380" class="l">the graph keep going</text><text x="550" y="400" class="l">→ brief, bucket 3</text><rect x="692" y="302" width="14" height="14" class="mk-e"/><rect x="692" y="302" width="7" height="14" class="mk-f"/></g><g class="node  n-built" data-box="738,290,180,140"><rect x="738" y="290" width="180" height="140" rx="4" class="box"/><text x="752" y="316" class="t">Wave branch</text><text x="752" y="340" class="l"><tspan class="ts">wave/&lt;goal&gt;</tspan></text><text x="752" y="360" class="l">full checks,</text><text x="752" y="380" class="l">rollback on failure</text><text x="752" y="400" class="l">never main</text><rect x="892" y="302" width="14" height="14" class="mk-f"/></g><path d="M828,430 L828,466 L326,466 L326,186 L334,186" class="ar " marker-end="url(#ah2)"/><text x="340" y="492" class="al" text-anchor="start">clean up the worktree, then repeat until the graph is done or a goal limit trips</text><path d="M918,360 L940,360 L940,195 L972,195" class="ar " marker-end="url(#ah2)"/><g class="node n-part" data-box="962,62,212,420"><rect x="962" y="62" width="212" height="420" rx="4" class="box"/><text x="976" y="88" class="t">Morning brief</text><rect x="1148" y="74" width="14" height="14" class="mk-e"/><rect x="1148" y="74" width="7" height="14" class="mk-f"/><text x="976" y="112" class="l"><tspan class="ts">pitloop catchup</tspan></text><g class="node gi n-neutral" data-box="974,132,188,120"><rect x="974" y="132" width="188" height="120" rx="4" class="box"/><circle cx="993" cy="152" r="6.5" class="you"/><text x="1006" y="158" class="t">1 · Merged</text><text x="988" y="182" class="l">verified, on the</text><text x="988" y="202" class="l">wave branch; you</text><text x="988" y="222" class="l">merge once to main</text></g><g class="node gi n-neutral" data-box="974,262,188,92"><rect x="974" y="262" width="188" height="92" rx="4" class="box"/><text x="988" y="288" class="t">2 · Decided</text><text x="988" y="312" class="l">while away, each</text><text x="988" y="332" class="l">with an undo</text></g><g class="node gi n-neutral" data-box="974,364,188,110"><rect x="974" y="364" width="188" height="110" rx="4" class="box"/><text x="988" y="390" class="t">3 · Needs you</text><text x="988" y="414" class="l">irreversible choices,</text><text x="988" y="434" class="l">tripped breakers,</text><text x="988" y="454" class="l">with reason codes</text></g></g><text x="964" y="508" class="al" text-anchor="start">The run never touches main.</text></svg></figure>
+<p class="scrollhint">The diagram is wide. Scroll it sideways.</p>
+<p class="cap">A fresh worker per task: no session is resumed. Only the control plane writes task state, and done means the gate passed; a model saying “complete” is never a signal. Before approval, Pitloop refuses a goal when a task has no verifiable acceptance command, is too large to describe in a few sentences, has an invalid dependency order, or claims the same files as a parallel task.</p>
+<h3>Gate rules for unattended runs</h3>
+<div class="grules"><div><span class="gn">1</span><b>Rules come from the base commit</b>The critic loads <code>REVIEW.md</code> from the envelope’s base commit, with checks and protected paths. A task branch cannot weaken the rules that judge it.</div><div><span class="gn">2</span><b>The critic is pinned and different</b>Its profile is fixed for the run, and its vendor must differ from the author’s. If it is unavailable, the task parks; it never falls back.</div><div><span class="gn">3</span><b>Coverage is checked by machine</b>The critic lists the files it examined, and Pitloop compares that list with the diff. Output that cannot be parsed is a failed review.</div><div><span class="gn">4</span><b>Receipts follow the code</b>A receipt counts only if its commit is an ancestor of the new head. A rebase always invalidates it, and the gate runs again.</div><div><span class="gn">5</span><b>A deleted or skipped test is a hard stop</b>No approval clears it. A high test-to-code ratio is only a warning.</div></div>
+<p class="cap">Also: findings carry a severity and an action (fix, ask the human, or no action); an “ask” finding parks the task and uses no round. All open findings go to the worker in one message per round. Any override over a failing check carries a written reason in the receipt. A fast test command runs inside the fix loop; the full suite runs at the wave merge queue. These rules apply to attended runs too once built.</p>
+<h3>Circuit breakers: every one is on by default, keeps its state in the ledger, and has one reset path</h3>
+<div class="tscroll"><table class="tbl stack brk"><thead><tr><th>Breaker</th><th>Trips when</th><th>Default</th><th>Effect</th><th>Status</th></tr></thead><tbody>
+<tr><td>Fix rounds</td><td data-l="Trips when">The gate still fails after the cap</td><td data-l="Default">2 rounds</td><td data-l="Effect">Park the task</td><td><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>Built</b></span></td></tr>
+<tr><td>Task budget</td><td data-l="Trips when">A task passes its token or cost limit</td><td data-l="Default">Per task</td><td data-l="Effect">Park the task</td><td><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>Built</b></span></td></tr>
+<tr><td>Goal spend</td><td data-l="Trips when">The run passes the envelope spend cap</td><td data-l="Default">Required</td><td data-l="Effect">Stop the run</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Wall clock</td><td data-l="Trips when">The run passes its hours</td><td data-l="Default">6 hours</td><td data-l="Effect">Stop the run</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Failed tasks in a row</td><td data-l="Trips when">Consecutive tasks park or fail</td><td data-l="Default">3</td><td data-l="Effect">Pause the goal</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>No progress</td><td data-l="Trips when">The tree is unchanged against the attempt base, or the finding count did not fall</td><td data-l="Default">1 round</td><td data-l="Effect">Park the task</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Same error</td><td data-l="Trips when">The normalised error signature repeats across rounds</td><td data-l="Default">1 repeat</td><td data-l="Effect">Park the task</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Same failure across tasks</td><td data-l="Trips when">One harness, model and error code fails repeatedly; failures within 10 seconds count once</td><td data-l="Default">3</td><td data-l="Effect">Pause launches for that key</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Test integrity</td><td data-l="Trips when">The diff deletes or skips a test, or removes assertions</td><td data-l="Default">Any</td><td data-l="Effect">Hard stop for the task; cannot be approved away</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Permission denials</td><td data-l="Trips when">A worker is denied in consecutive rounds</td><td data-l="Default">2 rounds</td><td data-l="Effect">Park the task</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Crashes and timeouts</td><td data-l="Trips when">A worker crashes or times out</td><td data-l="Default">Counts toward the fix cap</td><td data-l="Effect">Park at the cap</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+<tr><td>Mass-failure check</td><td data-l="Trips when">Five or more workers and over half look dead in one pass</td><td data-l="Default">n/a</td><td data-l="Effect">Treat as a failed probe, not as death</td><td><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span></td></tr>
+</tbody></table></div>
+<h3>Never decided for you, whatever the envelope says</h3>
+<ul class="never"><li>A merge to main</li><li>A deploy</li><li>New spend</li><li>Credentials</li><li>A message to anyone outside</li><li>Any security boundary</li></ul>
+<p class="cap">Reversible choices that are not production get the recommended default on the isolated branch, with a record and a one-command undo. An irreversible choice parks that branch, and the brief shows two options and a recommendation.</p></section><section id="use"><div class="q"><div class="qn">03</div><div><h2>What does using it look like?</h2><p class="qsub">A few commands. The first run changes nothing: it only reports what it found and what it would do.</p></div></div>
+<div class="use">
+<div class="term"><div class="termbar">terminal · marks show build status where the docs state it</div>
+<pre><span class="stt none"></span><span class="c"># A. You already have a setup on this machine: adopt it</span>
+<span class="stt part"></span><span class="p">$</span> <span class="tl">pitloop</span> init                <span class="c"># detect, report, change nothing</span>
+<span class="stt part"></span><span class="p">$</span> <span class="tl">pitloop</span> init --apply        <span class="c"># write only what you approved</span>
+
+<span class="stt none"></span><span class="c"># B. New machine: bring your profile</span>
+<span class="stt new"></span><span class="p">$</span> <span class="tl">pitloop</span> init --from git@github.com:&lt;user&gt;/my-agent-profile.git
+<span class="stt part"></span><span class="p">$</span> <span class="tl">pitloop</span> doctor --fix        <span class="c"># stale locks, orphan worktrees, drifted configs</span>
+
+<span class="stt none"></span><span class="c"># C. Each week: turn repeated failures into checks</span>
+<span class="stt new"></span><span class="p">$</span> <span class="tl">pitloop</span> learn               <span class="c"># queue: [a] approve  [e] edit  [d] dismiss</span>
+<span class="stt part"></span><span class="p">$</span> <span class="tl">pitloop</span> sync                <span class="c"># user-level and git-excluded paths only</span>
+<span class="stt new"></span><span class="p">$</span> <span class="tl">pitloop</span> sync --commit       <span class="c"># the only way sync touches tracked files</span>
+
+<span class="stt none"></span><span class="c"># D. Any time, in any terminal</span>
+<span class="stt none"></span><span class="p">$</span> <span class="tl">pitloop</span> status --watch      <span class="c"># live text view of your tasks</span>
+
+<span class="stt none"></span><span class="c"># E. Unattended: approve a goal tonight, read the brief tomorrow</span>
+<span class="stt new"></span><span class="p">$</span> <span class="tl">pitloop</span> loop start --goal goal.toml --spend &lt;cap&gt; [--hours 6]
+<span class="stt new"></span><span class="p">$</span> <span class="tl">pitloop</span> loop stop           <span class="c"># stop cleanly; park what is in flight</span>
+<span class="stt part"></span><span class="p">$</span> <span class="tl">pitloop</span> catchup             <span class="c"># the morning brief</span>
+<span class="stt built"></span><span class="p">$</span> <span class="tl">pitloop</span> decision undo --id N <span class="c"># revert one decision made while away</span></pre>
+<div class="out"><div class="termbar">example report text from the docs · routing report, planned for v1.4</div>
+<pre>On api-service, codex/standard passed 9 of 10 tasks at 42% lower cost than claude/frontier.
+Sample: 10 tasks each, same risk tier. Switch the default tier? [y/N]</pre></div>
+</div>
+<div class="side">
+<h3 style="margin-top:0">What travels: the profile repo</h3>
+<pre>my-agent-profile/
+├── profile.toml    <span class="c"># harnesses, model tiers,</span>
+│                   <span class="c"># failover order, hygiene</span>
+├── topology.toml   <span class="c"># optional; absent = flat</span>
+├── worktree.toml   <span class="c"># env, deps, ports, cleanup</span>
+├── harnesses/      <span class="c"># optional manifests</span>
+├── rules/
+│   ├── global.md
+│   ├── learned.md  <span class="c"># approved via learn</span>
+│   └── projects/&lt;name&gt;.md
+├── checks/         <span class="c"># promoted by learn</span>
+└── skills/         <span class="c"># shared workflows</span></pre>
+<p class="more">Also in the docs: <code>note "..."</code> logs a correction for the miner; <code>learn --prune</code> archives idle checks; <code>sync --dry-run</code> is the default in week one; <code>sync --commit</code> changes tracked files only after a diff you approve; <code>eject</code> removes only the paths Pitloop recorded as its own. A spend cap is required for every unattended run; it has no default. Paths use tokens such as <code>${HOME}</code>, never fixed home paths. Model names in <code>profile.toml</code> are yours to set; the tool ships no fixed model list.</p>
+<p class="more"><code>pitloop status --watch</code> is the live text view in any terminal. Inside Claude Code, a mod shows a live status strip instead. Few new users have Herdr, so headless runs plus this view must work well on their own.</p>
+</div>
+</div>
+<h3>Topology is data, and optional</h3>
+<div class="topo">
+ <figure class="def"><svg viewBox="0 0 200 52" aria-hidden="true"><circle cx="30" cy="26" r="11" class="gf"/><path d="M42,26 H70" class="gs"/><rect x="74" y="8" width="14" height="14" class="gs"/><rect x="96" y="8" width="14" height="14" class="gs"/><rect x="118" y="8" width="14" height="14" class="gs"/><rect x="74" y="30" width="14" height="14" class="gs"/><rect x="96" y="30" width="14" height="14" class="gs"/></svg><figcaption><b>flat · the default</b>One session plus verified tasks. For everyone on day one.</figcaption></figure>
+ <figure><svg viewBox="0 0 200 52" aria-hidden="true"><circle cx="24" cy="26" r="9" class="gs"/><path d="M34,26 H52" class="gs"/><circle cx="64" cy="26" r="9" class="gs"/><path d="M74,26 H96" class="gs"/><rect x="100" y="8" width="14" height="14" class="gs"/><rect x="122" y="8" width="14" height="14" class="gs"/><rect x="100" y="30" width="14" height="14" class="gs"/></svg><figcaption><b>pair</b>One planner that spawns workers: one level of delegation.</figcaption></figure>
+ <figure><svg viewBox="0 0 200 52" aria-hidden="true"><rect x="10" y="8" width="150" height="36" rx="4" class="gd"/><text x="85" y="31" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#66645e">[[role]] rows</text></svg><figcaption><b>custom</b>Any roles you define in <code>topology.toml</code>. The author’s three-level fleet ships as one example profile, not a default.</figcaption></figure>
+</div></section><section id="pillars"><div class="q"><div class="qn">04</div><div><h2>What are the seven pillars, and which are built?</h2><p class="qsub">Two are built, three are part-built, two are new. Status as written in doc 01.</p></div></div>
+<div class="tally"><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>2 Built</b> <span class="stx">pillars 3, 6</span></span><span class="stl"><span class="st st-part" aria-hidden="true"></span><b>3 Part-built</b> <span class="stx">pillars 1, 4, 7</span></span><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>2 New</b> <span class="stx">pillars 2, 5</span></span></div>
+<div class="pillars"><div class="pillar s-part"><div class="n">1</div><h4>Adopt, do not replace</h4><span class="stl"><span class="st st-part" aria-hidden="true"></span><b>Part-built</b></span><p><code>pitloop init</code> reads the rules, hooks, skills and worktrees you already have. It proposes changes and writes only on approval. No hierarchy is assumed.</p><p class="stx" style="margin-top:8px">Detail: <code>--adopt</code>, dry-run and backups exist; fenced-block adoption is new. Your rule files stay the source; nothing is copied unless you ask.</p></div><div class="pillar s-new"><div class="n">2</div><h4>Portable profile</h4><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span><p>One Git repo holds your rules, model tiers, optional topology and learned checks. A new machine runs <code>init --from &lt;git-url&gt;</code>.</p></div><div class="pillar s-built"><div class="n">3</div><h4>Verified merges</h4><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>Built</b></span><p>Deterministic checks first, then a critic from a different model family, then at most two fix rounds, then a receipt pinned to the commit.</p></div><div class="pillar s-part"><div class="n">4</div><h4>Self-repair</h4><span class="stl"><span class="st st-part" aria-hidden="true"></span><b>Part-built</b></span><p>Environment files, ports, stale locks, dead panes and rate limits heal inside strict bounds.</p><p class="stx" style="margin-top:8px">Detail: autofix, doctor, container reaper exist</p></div><div class="pillar s-new"><div class="n">5</div><h4>Self-learning</h4><span class="stl"><span class="st st-new" aria-hidden="true"></span><b>New</b></span><p>Repeated failures become proposed checks or rules. You approve each one with one key.</p><p class="stx" style="margin-top:8px">Detail: the ledger that feeds it is built</p></div><div class="pillar s-built"><div class="n">6</div><h4>Measured and lean</h4><span class="stl"><span class="st st-built" aria-hidden="true"></span><b>Built</b></span><p>Specs and logs stay on disk; the agent gets a short pointer and a summary of at most ten lines. A token and cost ledger, a scored reviewer, and a public method for every number we claim.</p><p class="stx" style="margin-top:8px">Detail: pointer prompts, disk-first <code>exec</code>, <code>bulk-read</code>, ledger, <code>calibrate</code>, <code>route</code>; public benchmark is new</p></div><div class="pillar s-part p7"><div class="n">7</div><h4>Runs unattended, inside limits</h4><span class="stl"><span class="st st-part" aria-hidden="true"></span><b>Part-built</b></span><p>You approve one goal. Pitloop runs the tasks on a wave branch with a fresh worker each, behind hard limits on time, spend, retries and stuck states. It never merges to main. You read one brief in the morning.</p><p class="stx" style="margin-top:8px">Detail: goals, graph, wave merge queue, autofix, per-task budgets, decision log and <code>catchup</code> exist; the envelope, loop driver and most breakers are new.</p></div></div>
+<h3>Design principles</h3>
+<ol class="principles">
+<li><b>Adopt first.</b> The first run changes nothing. It reports what it found and what it would do.</li>
+<li><b>Flat by default.</b> One session plus verified tasks. Hierarchy is opt-in data in <code>topology.toml</code>.</li>
+<li><b>Propose, never mutate silently.</b> Learning writes to your rules only after you approve.</li>
+<li><b>Bounded automation.</b> Every automatic loop has a hard cap and a clear escalation.</li>
+<li><b>Evidence over claims.</b> Every number has a method. Every vendor fact has a dated probe.</li>
+<li><b>Zero runtime dependencies.</b> Python standard library and SQLite only.</li>
+<li><b>Local first.</b> No account, no telemetry without opt-in.</li>
+</ol></section><section id="code"><div class="q"><div class="qn">05</div><div><h2>What exists in the code today, and what will we build?</h2><p class="qsub">The core engine is real and tested. Most of what makes it a product for other people is new. Checked against the code on 2026-12-04.</p></div></div>
+<div class="stats"><div><b>30</b><span>Python modules</span></div><div><b>~18,000</b><span>lines of Python</span></div><div><b>0</b><span>runtime dependencies</span></div><div><b>708</b><span>Python tests pass on a trial merge<br>(Phase 7 and Wave 3 tips, 2026-12-05)</span></div><div><b>297</b><span>Mod format tests pass</span></div></div>
+<div class="bn">
+<div class="h">Layer</div><div class="h bt"><span class="st st-built" aria-hidden="true"></span> Built in ocx</div><div class="h nw"><span class="st st-new" aria-hidden="true"></span> New</div>
+<div class="ly">Core engine</div><div class="bt">SQLite ledger and state machine, DAG merge queue, verifier, opposite-family critic, 2-round autofix, budgets, OTLP traces, receipts</div><div class="nw">The <code>pitloop</code> CLI name with an <code>ocx2</code> alias. The 3,200-line <code>cli.py</code> is split only when a change needs it; the split blocks no session.</div><div class="ly">Token hygiene</div><div class="bt">Pointer prompts, disk-first <code>exec</code> logs, <code>bulk-read</code>, model profiles, <code>clean --merged</code></div><div class="nw">Default-on for every harness; savings report</div><div class="ly">Harnesses</div><div class="bt">Registry for Claude Code, Codex, Antigravity and Gemini CLI; <code>harness-sync</code>, <code>doctor</code>, <code>eval</code>, <code>calibrate</code>, <code>route</code></div><div class="nw">TOML manifests for any CLI; rate-limit failover</div><div class="ly">Runners</div><div class="bt">Herdr panes, plain subprocess, in-place, executor pool, container</div><div class="nw"><code>tmux</code> runner (none exists today); Windows Terminal later</div><div class="ly">Adoption and portability</div><div class="bt"><code>--adopt</code> for worktrees; sync with dry-run, backups and refuse-to-overwrite</div><div class="nw"><code>init</code> detection, fenced blocks and an ownership record, <code>profile.toml</code>, <code>topology.toml</code>, <code>init --from &lt;git&gt;</code></div><div class="ly">Self-repair</div><div class="bt"><code>autofix</code>, basic <code>doctor</code>, container reaper</div><div class="nw">Worktree provisioner, port slots, <code>doctor --fix</code>, watchdog, lockfile merge</div><div class="ly">Self-learning</div><div class="bt">Ledger tables for verifications, critic reviews, decisions and token turns</div><div class="nw"><code>learn</code> miner, approval queue, check decay, rule review</div><div class="ly">Unattended loop</div><div class="bt"><code>goal</code>, <code>graph</code>, wave merge queue with rollback, <code>autofix</code>, per-task budgets, decision log, <code>catchup</code></div><div class="nw">Goal envelope, loop driver, breakers, <code>REVIEW.md</code> from the base commit, test-integrity guard</div><div class="ly">Distribution</div><div class="bt">Local editable install</div><div class="nw">PyPI, Homebrew tap, CI on macOS and Linux, a one-screen README graphic, this vision page as the deep-dive; Windows packages in v1.3</div>
+</div>
+<p class="note">Three items in the code are personal today and must become configuration: the executor pool tab labels, the role detection in the Claude Code mod, and the rule source path. All three move into configuration in session S2.</p></section><section id="landscape"><div class="q"><div class="qn">06</div><div><h2>Where does it sit among other tools?</h2><p class="qsub">Beside them, not instead of them. The space is crowded, and we do not claim to be alone in any single row. If you already use a board or a worktree manager, the gate and the ledger still work per branch.</p></div></div>
+<p class="stamp">Stars: GitHub REST API, read 2026-12-04. Feature notes: each project’s own README, same day. No tool was installed or run.</p>
+<p class="stamp">Source reading: eight of these projects were read at source level on 2026-12-04 (ralph, ralph-claude-code, firstmate, no-mistakes, roborev, Agent Orchestrator, rulesync and worktrunk). Shallow clones only; nothing was built, installed or run. The Review loops row was corrected after that reading.</p>
+<div class="tscroll"><table class="tbl stack"><thead><tr><th>Space</th><th>Main projects · stars</th><th>What they do well</th><th>What they leave open</th></tr></thead><tbody>
+<tr><td>Orchestration and worktrees</td><td data-l="Projects"><span class="proj">vibe-kanban<i>28.9k</i></span><span class="proj">Agent Orchestrator<i>15.5k</i></span><span class="proj">Trellis<i>15.2k</i></span><span class="proj">worktrunk<i>12.9k</i></span><span class="proj">firstmate<i>9.3k</i></span><span class="proj">claude-squad<i>8.9k</i></span></td><td data-l="Do well">Run many agents, isolate work, show a board</td><td data-l="Leave open">Each brings its own workflow. Setup does not travel between tools.</td></tr>
+<tr><td>Cross-model review</td><td data-l="Projects"><span class="proj">Codex plugin for Claude Code<i>35.7k</i></span><span class="proj">PAL MCP<i>11.9k</i></span></td><td data-l="Do well">A second opinion on demand</td><td data-l="Leave open">Advisory. Nothing blocks a merge, and nobody scores the reviewer.</td></tr>
+<tr><td>Review loops</td><td data-l="Projects"><span class="proj">no-mistakes<i>9.3k</i></span><span class="proj">Agent Orchestrator</span><span class="proj">roborev<i>1.8k</i></span><span class="proj">Trellis</span></td><td data-l="Do well">Feed review findings back to the agent</td><td data-l="Leave open">Caps exist but default to unlimited, advisory or high. One records an attestation per head commit. None forces a different-vendor reviewer or scores the reviewer.</td></tr>
+<tr class="newrow"><td>Unattended loops</td><td data-l="Projects"><span class="proj">ralph<i>22.4k</i></span><span class="proj">ralph-claude-code<i>9.7k</i></span></td><td data-l="Do well">A fresh agent run per iteration; simple to start</td><td data-l="Leave open">Completion rests on the model’s own report. No wall-clock or spend cap. The same-error check is not wired in.</td></tr>
+<tr><td>Rule and config sync</td><td data-l="Projects"><span class="proj">ruler<i>3.0k</i></span><span class="proj">rulesync<i>1.7k</i></span><span class="proj">bridle<i>443</i></span></td><td data-l="Do well">Compile rules to many tools</td><td data-l="Leave open">Rules only. No runtime, no verification, no learning.</td></tr>
+<tr><td>Token ledgers</td><td data-l="Projects"><span class="proj">ccusage</span><span class="proj">tokscale</span><span class="proj">codeburn</span></td><td data-l="Do well">Report spend</td><td data-l="Leave open">Spend is not tied to outcomes.</td></tr>
+</tbody></table></div>
+<p class="agents"><b>How Claude Code treats AGENTS.md.</b> It reads <code>AGENTS.md</code> only when no <code>CLAUDE.md</code> or <code>CLAUDE.local.md</code> exists in the working folder or above it. It needs a recent version, a setting can load both, and it reads nothing under a <code>.agents/</code> folder. So when a repo already has a <code>CLAUDE.md</code>, <code>pitloop sync</code> offers a small bridge block inside it, written only with approval. <span class="stamp">Claude Code docs, memory page, read 2026-12-04. A live probe runs in S3.</span></p>
+<h3>Where we differ: not one feature, the loop that joins them</h3>
+<div class="us"><div><b>Profile</b>carries the rules</div><div><b>Gate</b>enforces them</div><div><b>Ledger</b>measures them</div><div><b>Learning</b>feeds the profile</div></div>
+<p class="cap">Vendors will not build the cross-vendor parts. <b>What we borrow:</b> one AGENTS.md as the shared base; fenced managed blocks from rulesync; safe worktree removal from worktrunk; writer discipline for SQLite from roborev; gate config from the base branch, and receipt ancestry, from no-mistakes; the three-state breaker from ralph-claude-code.</p></section><section id="ships"><div class="q"><div class="qn">07</div><div><h2>What ships when?</h2><p class="qsub">Each release is useful alone. Together, v0.9 to v1.5 make horizon H1: a personal control plane for one developer, any machine, any harness. Eighteen sessions, S0 to S17, one theme each; a session that passes five review rounds is split.</p></div></div>
+<div class="road">
+<div class="rel"><div class="dot"></div><div class="v">v0.9</div><div class="th">Public showcase</div><p class="get">A public repo to read and link to. It runs verified tasks headless. Adopt-first init is not in yet, and the README says so.</p><p class="ss">S0–S2 · then the tag</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">Merged core under the new name, clean README, baseline numbers.</p><ul><li><b>S0 · Baseline capture</b>Export ledger totals before the merge changes behaviour; freeze a small public benchmark. Exit gate: a committed baseline file with totals only and the script that made it.</li><li><b>S1 · Merge and freeze</b>Merge Phase 5, 6, 7 and Wave 3. Add the ledger concurrency test and make the busy timeout explicit. Make the test suite hermetic. Exit gate: full Python and Mod suites pass on the merged line, with counts; the concurrent-writer test passes; a suite run with a temp home leaves no file under the default data directory.</li><li><b>S2 · De-personalise and rename</b>Move personal settings into configuration; rename the package and CLI to pitloop; keep the ocx2 alias. Split cli.py only if an edit needs it. Exit gate: a scan finds no personal paths or layout names; both CLI names pass the suites.</li><li><b>v0.9 showcase tag</b>The US trademark register was read on 2026-12-05 and shows no PITLOOP mark; repeat the query on the day of the tag. Fresh repo from a clean snapshot; a README that says what works today and what is planned. Exit gate: a fresh clone passes both suites, and a scan finds no personal or employer strings in the tree or its history.</li></ul></details></div>
+<div class="rel"><div class="dot"></div><div class="v">v1.0</div><div class="th">Public launch</div><p class="get">Install, adopt your current setup, run verified tasks across Claude Code, Codex and Gemini CLI, and carry the profile to a second machine.</p><p class="ss">S3–S5 · 3 sessions</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">Adopt-first init, portable profile, headless-first first run with pitloop status --watch, packaging; macOS and Linux.</p><ul><li><b>S3 · Adopt-first init</b>Starts with a live probe of how each installed harness loads rule files; the result is committed. Then the detection report, dry-run by default, fenced blocks, backups, eject, and sync scopes. Exit gate: on a temp home with a setup, init changes nothing; --apply changes only approved items; eject restores the original bytes.</li><li><b>S4 · Portable profile</b>profile.toml, path tokens, init --from, graceful harness fallback, and status --watch for a headless first run. Exit gate: a sample profile cloned into a clean temp home yields the expected outputs with no absolute paths.</li><li><b>S5 · Package, document, launch</b>PyPI and Homebrew tap on the public repo, CI on macOS and Ubuntu, a README with a one-screen graphic, this vision page as the deep-dive. Exit gate: a clean-machine install and init complete inside the stated time.</li></ul></details></div>
+<div class="rel p7"><div class="dot"></div><div class="v">v1.1</div><div class="th">Unattended loop</div><p class="get">Approve one goal in the evening; read one brief and do one merge in the morning. Nothing reaches main without you.</p><p class="ss">S6–S8 · 3 sessions</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">Goal envelope, loop driver, circuit breakers, REVIEW.md from the base commit, test-integrity guard, morning brief.</p><ul><li><b>S6 · Envelope and breakers</b>Envelope record with pinned limits and checks; goal spend, wall clock that ignores machine sleep, failure streak, no-progress and same-error breakers. Built against a fake agent and an injected clock. Exit gate: one test trips each breaker and one proves each reset; a simulated clock run stops at the hour limit.</li><li><b>S7 · Gate rules for unattended runs</b>REVIEW.md and checks from the base commit; pinned, different-vendor critic; coverage check; finding actions; receipt ancestry; fast and full test tiers; the test-integrity guard. Exit gate: a branch that edits REVIEW.md is still judged by the base copy; a diff that deletes a test is stopped; a rebased branch loses its receipt.</li><li><b>S8 · Loop driver and morning brief</b>loop start and loop stop; a fresh worker per task, container first with the allowlist fallback; worker-id guards; the never-decided list; reason codes in catchup. Exit gate: a live run on a small public task set finishes on a wave branch, with one parked task that does not stop the others, and the brief matches the ledger. Main is untouched.</li></ul></details></div>
+<div class="rel"><div class="dot"></div><div class="v">v1.2</div><div class="th">Topology and runners</div><p class="get">Your own hierarchy if you want one; a pane runner for people without Herdr; parallel tasks stop failing on env and ports.</p><p class="ss">S9–S11 · 3 sessions</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">Topology as data, example profiles, tmux runner, worktree provisioner and port slots.</p><ul><li><b>S9 · Topology as data</b>Exit gate: the same task runs under flat and under the example fleet with no code change.</li><li><b>S10 · tmux runner and headless parity</b>Exit gate: a two-level run on tmux and headless that executes, verifies and cleans up.</li><li><b>S11 · Worktree provisioner and port slots</b>Exit gate: two worktrees run test servers at once with no port collision.</li></ul></details></div>
+<div class="rel"><div class="dot"></div><div class="v">v1.3</div><div class="th">Self-repair and Windows</div><p class="get">Tasks recover from locks, stalls and rate limits; the same experience on three systems.</p><p class="ss">S12–S14 · 3 sessions</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">doctor --fix, watchdog, headless failover, lockfile merge, Windows with WSL2.</p><ul><li><b>S12 · doctor --fix and watchdog</b>Exit gate: a simulated stale lock, orphan worktree and looping task each recover inside bounds.</li><li><b>S13 · Headless failover and lockfile merge</b>Exit gate: a simulated rate-limit exit resumes on the next harness; two manifest edits merge with a regenerated lockfile.</li><li><b>S14 · Windows</b>Exit gate: full suite passes on all three systems.</li></ul></details></div>
+<div class="rel"><div class="dot"></div><div class="v">v1.4</div><div class="th">Self-learning</div><p class="get">The setup gets measurably better each week.</p><p class="ss">S15–S16 · 2 sessions</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">learn miner, approval queue, check decay, rule review, routing report.</p><ul><li><b>S15 · Miner and approval queue</b>Exit gate: two injected matching failures produce one proposal that compiles to every harness on approval.</li><li><b>S16 · Check decay, rule review, routing report</b>Exit gate: with a simulated clock, an idle check is offered for archive, a rule reaches review with its evidence, and the report recommends the cheaper passing harness.</li></ul></details></div>
+<div class="rel"><div class="dot"></div><div class="v">v1.5</div><div class="th">Open ecosystem</div><p class="get">Any CLI agent plugs in without Python changes.</p><p class="ss">S17 · 1 session</p><details><summary>Scope and exit gates</summary><p class="get" style="margin-top:8px">TOML harness manifests, profile gallery, optional local dashboard.</p><ul><li><b>S17 · TOML manifests and profile gallery</b>Exit gate: a mock CLI added by TOML alone completes cut, run, verify and clean with no Python change.</li></ul></details></div>
+<div class="rel hz"><div class="dot"></div><div class="v">H2</div><div class="th">Team profiles</div><p class="get">A shared base profile that each engineer extends. Learned checks flow up by pull request.</p><p class="ss">Idea</p></div>
+<div class="rel hz"><div class="dot"></div><div class="v">H3</div><div class="th">Shared learning</div><p class="get">Opt-in, anonymous patterns across users: which checks catch real defects, which model wins on which task type.</p><p class="ss">Idea · needs a privacy design first</p></div>
+</div>
+<h3>Decisions</h3>
+<div class="open">
+<div><b>B · The 10x target wording</b><span class="dstate">Open</span>Proposed in doc 01. It needs the baseline first, which session S0 captures.<p class="rec">Next: decide once the baseline exists.</p></div>
+<div class="closed"><b>Unattended loop · rulings 14–19</b><span class="dstate">Closed 2026-12-04</span><ul>
+<li>A native seventh pillar, not a separate skill. Design in doc 05.</li>
+<li>Isolation: a container when a runtime is installed; otherwise a worktree with a command allowlist.</li>
+<li>Merge target: a wave branch only. Never main.</li>
+<li>Limits: six hours, two fix rounds per task, pause after three failed tasks in a row. The spend cap has no default and is set at launch.</li>
+<li>Ships in v1.1. Topology, self-repair, learning and ecosystem each move one release later.</li>
+<li>Adoption: existing rule files stay the source. Pitloop adds a fenced block and copies nothing unless asked.</li></ul></div>
+<div class="closed"><b>Launch path · rulings 10–12</b><span class="dstate">Closed 2026-12-04</span><ul>
+<li>The name is Pitloop, CLI <code>pitloop</code>. The <code>ocx2</code> alias stays until the live pilot ends.</li>
+<li>v1.0 is headless-first with <code>pitloop status --watch</code>. The <code>tmux</code> runner ships in v1.2.</li>
+<li>A public v0.9 is tagged after S2.</li></ul></div>
+</div>
+<h3>Risks</h3>
+<div class="tscroll"><table class="tbl stack"><thead><tr><th>Risk</th><th>Effect</th><th>Response</th></tr></thead><tbody>
+<tr><td>Vendors ship native worktrees, background agents and sync</td><td data-l="Effect">Parts of pillars 1 and 2 become commodity</td><td data-l="Response">Lean on the cross-vendor parts: the gate, the ledger and learning</td></tr>
+<tr><td>Harness formats change often</td><td data-l="Effect">Sync and failover signatures break</td><td data-l="Response">Dated probes per vendor fact; <code>doctor</code> reports drift</td></tr>
+<tr><td>Scope is large for one maintainer</td><td data-l="Effect">Releases slip</td><td data-l="Response">Each release is useful alone; kill signals below</td></tr>
+<tr><td>One user’s baseline is weak evidence</td><td data-l="Effect">Claims are doubted</td><td data-l="Response">Publish the method and a rerunnable benchmark</td></tr>
+<tr><td>The reviewer blocks good changes</td><td data-l="Effect">Users switch the gate off</td><td data-l="Response">Publish reviewer scores; tune or drop per the kill signals</td></tr>
+<tr><td>An unattended run loops or burns tokens</td><td data-l="Effect">Lost money and trust</td><td data-l="Response">Hard limits in code, each with a test that trips it; a required spend cap; a wave branch only</td></tr>
+<tr><td>A harness update changes its trust or permission dialogs</td><td data-l="Effect">Unattended launch stalls</td><td data-l="Response">A dated probe per harness; the container path first; a stalled launch parks, it does not wait</td></tr>
+<tr><td>A name conflict appears late</td><td data-l="Effect">A forced rename after launch</td><td data-l="Response">The US register was read on 2026-12-05 and is clear; repeat the query on the day of the v0.9 tag</td></tr>
+</tbody></table></div></section><section id="works"><div class="q"><div class="qn">08</div><div><h2>How will we know it works?</h2><p class="qsub">Every number comes from the local ledger, and every number has a published method.</p></div></div>
+<div class="north">
+ <div><div class="k">North-star metric</div><div class="m">Human interventions per merged change</div></div>
+ <div><p>An intervention is a human override, a manual message to a running task, or an escalation after the fix cap.</p><p class="tgt"><b>Target:</b> 10x lower than the baseline. <span class="tag">Proposed</span></p></div>
+</div>
+<h3>Supporting metrics</h3>
+<div class="tscroll"><table class="tbl stack"><thead><tr><th>Metric</th><th>Source in the ledger</th><th>Target</th></tr></thead><tbody>
+<tr><td>Interventions per merged change</td><td data-l="Source"><code>task_events, decisions</code></td><td data-l="Target">10x lower than the baseline <span class="tag">Proposed</span></td></tr><tr><td>Tokens per verified merge</td><td data-l="Source"><code>token_turns joined to verifications</code></td><td data-l="Target">Lower than raw CLI use on the same tasks</td></tr><tr><td>First-pass verify rate</td><td data-l="Source"><code>verifications</code></td><td data-l="Target">Rising month on month</td></tr><tr><td>Reviewer precision and false-block rate</td><td data-l="Source"><code>calibrate</code></td><td data-l="Target">Published, with the sample size</td></tr><tr><td>Leaked worktrees and stale locks after a merged wave</td><td data-l="Source"><code>doctor</code></td><td data-l="Target">0</td></tr><tr><td>Verified merges per unattended run, and breaker trips by type</td><td data-l="Source"><code>Loop records</code></td><td data-l="Target">Published per run</td></tr><tr><td>Clean-machine setup time</td><td data-l="Source"><code>Timed script</code></td><td data-l="Target">Under 2 minutes, excluding harness install and sign-in</td></tr><tr><td>Cross-platform test pass rate</td><td data-l="Source"><code>CI</code></td><td data-l="Target">100% on each supported OS</td></tr>
+</tbody></table></div>
+<p class="cap"><b>Baseline method.</b> The first baseline is the author’s own ledger from real daily use, published as totals only: no project names, paths or prompts. It is one user’s production data and is labelled that way. A small benchmark of public tasks ships beside it, so anyone can rerun the numbers.</p>
+<h3>Kill signals: we stop or change course on a pillar when</h3>
+<ol class="kills">
+ <li><span>The reviewer</span>Its false-block rate stays above its catch rate after two tuning passes.</li>
+ <li><span>Learning</span>Learned checks do not raise the first-pass verify rate after 60 days of use.</li>
+ <li><span>Adoption</span>Adoption takes a new user longer than starting from an empty profile.</li>
+</ol>
+<h3>What we measure about learning itself</h3>
+<p class="cap" style="margin-top:0">First-pass verify rate before and after each approved check. The share of proposals approved, edited and dismissed; a high dismiss rate means the miner is noisy. The prompt size of compiled rules over time; learning must not grow turn-one context without limit.</p></section></main>
+<footer><div class="wrap">Every fact on this page comes from seven documents in this folder: <code>01-product-vision-and-usp.md</code>, <code>02-portable-profile-and-topology.md</code>, <code>03-self-repair-and-learning.md</code>, <code>04-release-and-session-roadmap.md</code>, <code>05-unattended-loop.md</code>, <code>research/2026-12-04-landscape-probe.md</code> and <code>research/2026-12-04-source-study.md</code>. Redline v4, 2026-12-04. Items marked Proposed are not decided.</div></footer>
+</body></html>

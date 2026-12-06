@@ -1,0 +1,530 @@
+"""Test hook classification, handling, and persisted lifecycle transitions."""
+
+from dataclasses import FrozenInstanceError
+import json
+from pathlib import Path
+import shlex
+import sqlite3
+import sys
+import tempfile
+from types import ModuleType
+import unittest
+from unittest.mock import Mock, patch
+
+from ocx.hooks import (
+    HookAction,
+    classify_claude_hook,
+    process_hook_stdin,
+    render_claude_hook_config,
+)
+
+
+EXECUTOR_ENV = {
+    "OCX_ROLE": "executor",
+    "OCX_PROJECT": "repo-alpha",
+    "OCX_TASK_ID": "task-001",
+    "HERDR_PANE_ID": "w1:p5",
+}
+
+
+class ClassifyClaudeHookTests(unittest.TestCase):
+    def test_requires_managed_executor_before_inspecting_payload(self):
+        environments = [
+            {},
+            {**EXECUTOR_ENV, "OCX_ROLE": "planner"},
+            {**EXECUTOR_ENV, "OCX_ROLE": ""},
+            {**EXECUTOR_ENV, "OCX_ROLE": " executor "},
+            {**EXECUTOR_ENV, "OCX_PROJECT": ""},
+            {**EXECUTOR_ENV, "OCX_PROJECT": "  "},
+            {**EXECUTOR_ENV, "OCX_TASK_ID": ""},
+            {**EXECUTOR_ENV, "OCX_TASK_ID": "  "},
+        ]
+        for environment in environments:
+            with self.subTest(environment=environment):
+                payload = Mock()
+                self.assertIsNone(classify_claude_hook(payload, environment))
+                payload.get.assert_not_called()
+
+    def test_accepts_case_insensitive_role_and_captures_identity(self):
+        action = classify_claude_hook(
+            {"hook_event_name": "Stop"}, {**EXECUTOR_ENV, "OCX_ROLE": "EXECUTOR"}
+        )
+        self.assertEqual(
+            action,
+            HookAction(
+                "repo-alpha", "task-001", "ready_to_merge", "claude_hook",
+                "executor turn finished", "w1:p5", "done",
+                origin_pane_id="w1:p5",
+            ),
+        )
+
+    def test_action_is_frozen(self):
+        action = classify_claude_hook({"hook_event_name": "Stop"}, EXECUTOR_ENV)
+        with self.assertRaises(FrozenInstanceError):
+            action.reason = "changed"
+
+    def test_missing_or_empty_pane_is_optional(self):
+        for pane_id in ("", None):
+            with self.subTest(pane_id=pane_id):
+                environment = dict(EXECUTOR_ENV)
+                if pane_id is None:
+                    environment.pop("HERDR_PANE_ID")
+                else:
+                    environment["HERDR_PANE_ID"] = pane_id
+                action = classify_claude_hook({"hook_event_name": "Stop"}, environment)
+                self.assertIsNone(action.herdr_pane_id)
+
+    def test_ignores_subagent_events_for_every_supported_event(self):
+        for event_name in ("Notification", "Stop", "SessionEnd", "SubagentStop"):
+            with self.subTest(event_name=event_name):
+                self.assertIsNone(classify_claude_hook(
+                    {
+                        "hook_event_name": event_name,
+                        "agent_id": "worker-001",
+                        "notification_type": "permission_prompt",
+                    },
+                    EXECUTOR_ENV,
+                ))
+
+    def test_empty_agent_id_is_a_top_level_event(self):
+        for agent_id in ("", None, False):
+            with self.subTest(agent_id=agent_id):
+                self.assertIsNotNone(classify_claude_hook(
+                    {"hook_event_name": "Stop", "agent_id": agent_id}, EXECUTOR_ENV
+                ))
+
+    def test_notification_types_request_attention(self):
+        for notification_type, reason in (
+            ("permission_prompt", "waiting for permission"),
+            ("elicitation_dialog", "waiting for answer"),
+        ):
+            with self.subTest(notification_type=notification_type):
+                action = classify_claude_hook(
+                    {"hook_event_name": "Notification", "notification_type": notification_type},
+                    EXECUTOR_ENV,
+                )
+                self.assertEqual(action.to_state, "needs_you")
+                self.assertEqual(action.herdr_state, "blocked")
+                self.assertEqual(action.reason, reason)
+
+    def test_idle_prompt_without_attention_message_is_ignored(self):
+        for message in (None, "", "Executor is idle"):
+            with self.subTest(message=message):
+                self.assertIsNone(classify_claude_hook(
+                    {"hook_event_name": "Notification", "notification_type": "idle_prompt",
+                     "message": message},
+                    EXECUTOR_ENV,
+                ))
+
+    def test_notification_message_fallback_is_case_insensitive(self):
+        for message, reason in (
+            ("Approval required", "waiting for permission"),
+            ("PERMISSION required", "waiting for permission"),
+            ("A QUESTION needs an answer", "waiting for answer"),
+            ("Executor is BLOCKED", "executor blocked"),
+        ):
+            for notification_type in (None, "idle_prompt"):
+                with self.subTest(message=message, notification_type=notification_type):
+                    action = classify_claude_hook(
+                        {"hook_event_name": "Notification", "message": message,
+                         "notification_type": notification_type}, EXECUTOR_ENV
+                    )
+                    self.assertEqual(action.reason, reason)
+                    self.assertEqual(action.to_state, "needs_you")
+
+    def test_unrelated_and_malformed_notifications_are_ignored(self):
+        for extra_fields in (
+            {},
+            {"notification_type": "auth_success", "message": "Signed in"},
+            {"notification_type": [], "message": {}},
+            {"notification_type": {}, "message": None},
+        ):
+            with self.subTest(extra_fields=extra_fields):
+                self.assertIsNone(classify_claude_hook(
+                    {"hook_event_name": "Notification", **extra_fields}, EXECUTOR_ENV
+                ))
+
+    def test_active_stop_hook_is_ignored(self):
+        self.assertIsNone(classify_claude_hook(
+            {"hook_event_name": "Stop", "stop_hook_active": True}, EXECUTOR_ENV
+        ))
+
+    def test_normal_stop_finishes_turn(self):
+        for extra_fields in ({}, {"stop_hook_active": False}):
+            with self.subTest(extra_fields=extra_fields):
+                action = classify_claude_hook(
+                    {"hook_event_name": "Stop", **extra_fields}, EXECUTOR_ENV
+                )
+                self.assertEqual(action.to_state, "ready_to_merge")
+                self.assertEqual(action.herdr_state, "done")
+                self.assertEqual(action.reason, "executor turn finished")
+
+    def test_session_end_errors_and_crashes_fail(self):
+        for end_reason, reason in (
+            ("API ERROR", "executor session error"),
+            ("executor crashed", "executor session crashed"),
+        ):
+            with self.subTest(end_reason=end_reason):
+                action = classify_claude_hook(
+                    {"hook_event_name": "SessionEnd", "reason": end_reason}, EXECUTOR_ENV
+                )
+                self.assertEqual(action.to_state, "failed")
+                self.assertEqual(action.herdr_state, "idle")
+                self.assertEqual(action.herdr_pane_id, EXECUTOR_ENV["HERDR_PANE_ID"])
+                self.assertEqual(action.reason, reason)
+
+    def test_normal_session_end_is_ready(self):
+        for end_reason in ("prompt_input_exit", "clear", "", None, {}):
+            with self.subTest(end_reason=end_reason):
+                action = classify_claude_hook(
+                    {"hook_event_name": "SessionEnd", "reason": end_reason}, EXECUTOR_ENV
+                )
+                self.assertEqual(action.to_state, "ready_to_merge")
+                self.assertEqual(action.herdr_state, "closed")
+                self.assertIsNone(action.herdr_pane_id)
+                self.assertEqual(action.reason, "executor session ended")
+
+    def test_unknown_events_and_unscoped_subagent_stop_are_ignored(self):
+        for event_name in ("SubagentStop", "PreToolUse", "SessionStart", None, [], {}):
+            with self.subTest(event_name=event_name):
+                self.assertIsNone(classify_claude_hook(
+                    {"hook_event_name": event_name}, EXECUTOR_ENV
+                ))
+
+    def test_classification_does_not_mutate_inputs(self):
+        payload = {"hook_event_name": "Notification", "notification_type": "idle_prompt"}
+        original_payload = dict(payload)
+        environment = dict(EXECUTOR_ENV)
+        classify_claude_hook(payload, environment)
+        self.assertEqual(payload, original_payload)
+        self.assertEqual(environment, EXECUTOR_ENV)
+
+
+class ProcessHookStdinTests(unittest.TestCase):
+    def test_malformed_or_non_object_json_never_calls_action(self):
+        callback = Mock()
+        for raw_json in ("", "{", "null", "[]", '"Stop"', "true", "42", "[" * 2000):
+            with self.subTest(raw_json=raw_json[:40]):
+                self.assertIsNone(process_hook_stdin(
+                    raw_json, env=EXECUTOR_ENV, apply_action=callback
+                ))
+        callback.assert_not_called()
+
+    def test_ignored_event_never_calls_action(self):
+        callback = Mock()
+        for payload, environment in (
+            ({"hook_event_name": "Stop"}, {**EXECUTOR_ENV, "OCX_ROLE": "planner"}),
+            ({"hook_event_name": "Stop", "agent_id": "worker"}, EXECUTOR_ENV),
+            ({"hook_event_name": "Stop", "stop_hook_active": True}, EXECUTOR_ENV),
+            ({"hook_event_name": "SubagentStop"}, EXECUTOR_ENV),
+        ):
+            self.assertIsNone(process_hook_stdin(
+                json.dumps(payload), env=environment, apply_action=callback
+            ))
+        callback.assert_not_called()
+
+    def test_action_callback_runs_once_without_state_machine(self):
+        callback = Mock()
+        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+            action = process_hook_stdin(
+                '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV, apply_action=callback
+            )
+        callback.assert_called_once_with(action)
+
+    def test_transition_callback_receives_identity_reason_and_pane(self):
+        callback = Mock()
+        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+            action = process_hook_stdin(
+                '{"hook_event_name":"Notification","notification_type":"permission_prompt"}',
+                env=EXECUTOR_ENV,
+                transition_fn=callback,
+            )
+        callback.assert_called_once_with(
+            "repo-alpha", "task-001", "needs_you", source="claude_hook",
+            reason="waiting for permission", herdr_pane_id="w1:p5", herdr_state="blocked",
+        )
+        self.assertEqual(action.to_state, "needs_you")
+
+    def test_action_callback_takes_precedence(self):
+        callback = Mock()
+        transition = Mock()
+        process_hook_stdin(
+            '{"hook_event_name":"Stop"}',
+            env=EXECUTOR_ENV,
+            apply_action=callback,
+            transition_fn=transition,
+        )
+        callback.assert_called_once()
+        transition.assert_not_called()
+
+    def test_callback_failures_never_escape(self):
+        for error in (sqlite3.OperationalError("locked"), RuntimeError("unavailable")):
+            for keyword in ("apply_action", "transition_fn"):
+                with self.subTest(error=error, callback=keyword):
+                    action = process_hook_stdin(
+                        '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV,
+                        **{keyword: Mock(side_effect=error)},
+                    )
+                    self.assertEqual(action.to_state, "ready_to_merge")
+
+    def test_default_handler_lazily_uses_machine_and_paths(self):
+        module = ModuleType("ocx.state_machine")
+        factory = Mock()
+        module.TaskStateMachine = factory
+        database = Path("runtime/ocx.db")
+        snapshot = Path("runtime/state.json")
+        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+            action = process_hook_stdin(
+                '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV,
+                db_path=database, state_path=snapshot,
+            )
+        factory.assert_called_once_with(db_path=database, state_path=snapshot)
+        factory.return_value.close.assert_called_once_with()
+        factory.return_value.transition_task.assert_called_once_with(
+            "repo-alpha", "task-001", "ready_to_merge", source=action.source,
+            reason=action.reason, herdr_pane_id="w1:p5", herdr_state="done",
+            origin_pane_id="w1:p5", preserve_held=True,
+        )
+
+    def test_default_handler_tolerates_missing_machine(self):
+        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+            action = process_hook_stdin('{"hook_event_name":"Stop"}', env=EXECUTOR_ENV)
+        self.assertEqual(action.to_state, "ready_to_merge")
+
+    def test_default_handler_contains_task_and_transition_errors(self):
+        class TaskNotFoundError(Exception):
+            pass
+
+        class InvalidTransitionError(Exception):
+            pass
+
+        for error in (TaskNotFoundError("missing"), InvalidTransitionError("archived")):
+            with self.subTest(error=error):
+                module = ModuleType("ocx.state_machine")
+                factory = Mock()
+                factory.return_value.transition_task.side_effect = error
+                module.TaskStateMachine = factory
+                with patch.dict(sys.modules, {"ocx.state_machine": module}):
+                    action = process_hook_stdin(
+                        '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV
+                    )
+                self.assertEqual(action.to_state, "ready_to_merge")
+
+    def test_machine_open_failure_never_escapes(self):
+        module = ModuleType("ocx.state_machine")
+        module.TaskStateMachine = Mock(side_effect=sqlite3.OperationalError("locked"))
+        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+            action = process_hook_stdin('{"hook_event_name":"Stop"}', env=EXECUTOR_ENV)
+        self.assertEqual(action.to_state, "ready_to_merge")
+
+
+    def test_default_handler_resolves_environment_paths_and_closes_on_failure(self):
+        module = ModuleType("ocx.state_machine")
+        factory = Mock()
+        factory.return_value.transition_task.side_effect = sqlite3.OperationalError("locked")
+        module.TaskStateMachine = factory
+        environment = {
+            **EXECUTOR_ENV, "OCX_DB_PATH": "runtime/tasks.db",
+            "OCX_STATE_PATH": "runtime/tasks.json",
+        }
+        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+            process_hook_stdin('{"hook_event_name":"Stop"}', env=environment)
+        factory.assert_called_once_with(
+            db_path=Path("runtime/tasks.db"), state_path=Path("runtime/tasks.json")
+        )
+        factory.return_value.close.assert_called_once_with()
+
+    def test_default_paths_are_resolved_before_opening_the_machine(self):
+        module = ModuleType("ocx.state_machine")
+        factory = Mock()
+        module.TaskStateMachine = factory
+        with (
+            patch.dict(sys.modules, {"ocx.state_machine": module}),
+            patch("ocx.hooks.default_db_path", return_value=Path("runtime/default.db")),
+            patch("ocx.hooks.default_state_path", return_value=Path("runtime/default.json")),
+        ):
+            process_hook_stdin('{"hook_event_name":"Stop"}', env=EXECUTOR_ENV)
+        factory.assert_called_once_with(
+            db_path=Path("runtime/default.db"), state_path=Path("runtime/default.json")
+        )
+
+
+class SessionEndLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "ocx.db"
+        self.state_path = Path(directory.name) / "state.json"
+        self.machine = TaskStateMachine(self.db_path, self.state_path)
+        self.addCleanup(self.machine.close)
+        self.machine.create_task(build_contract(
+            task_id="task-001", project="repo-alpha", repo_root="repo-alpha",
+            goal="Keep lifecycle state after session closure",
+        ))
+        self.transition("running", herdr_pane_id="w1:p5", herdr_state="working")
+
+    def transition(self, state, *, source="test", **kwargs):
+        return self.machine.transition_task("repo-alpha", "task-001", state, source=source, **kwargs)
+
+    def end_session(self):
+        action = process_hook_stdin(
+            '{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}',
+            env=EXECUTOR_ENV, db_path=self.db_path, state_path=self.state_path,
+        )
+        self.assertEqual(action.to_state, "ready_to_merge")
+        current = self.machine.get_task("repo-alpha", "task-001")
+        self.assertIsNone(current.herdr_pane_id)
+        self.assertEqual(current.herdr_state, "closed")
+        snapshot = json.loads(self.state_path.read_text())
+        self.assertEqual(snapshot["tasks"][0]["state"], current.state)
+        self.assertEqual(snapshot["tasks"][0]["summary"], current.reason or current.state.replace("_", " "))
+        self.assertIsNone(snapshot["tasks"][0]["herdr_pane_id"])
+        self.assertEqual(snapshot["tasks"][0]["herdr_state"], "closed")
+        return current
+
+    def test_session_end_preserves_pipeline_escalations_and_review_cap(self):
+        for reason, rounds in (
+            ("Round 3 cap hit", 0), ("budget cap hit", 0), ("Tier C approval required", 0),
+            ("waiting for permission", 3), ("", 3), (None, 3),
+        ):
+            with self.subTest(reason=reason, rounds=rounds):
+                self.transition("running")
+                self.transition("needs_you", reason=reason, review_rounds=rounds,
+                                herdr_pane_id="w1:p5", herdr_state="blocked")
+                current = self.end_session()
+                self.assertEqual(current.state, "needs_you")
+                self.assertEqual(current.reason, reason)
+
+    def test_session_end_preserves_failed_state_and_reason(self):
+        reason = "Stage 1 failed: acceptance"
+        self.transition("failed", reason=reason)
+        current = self.end_session()
+        self.assertEqual(current.state, "failed")
+        self.assertEqual(current.reason, reason)
+
+    def test_session_end_preserves_reviewed_ready_summary(self):
+        for reason, rounds, expected in (
+            ("R1 approve", 0, "R1 approve"),
+            ("R1 approve", 1, "R1 approve"),
+            ("executor turn finished", 1, "executor turn finished"),
+            ("executor turn finished", 0, "executor session ended"),
+            ("ready to merge", 0, "executor session ended"),
+            ("ready_to_merge", 0, "executor session ended"),
+        ):
+            with self.subTest(reason=reason, rounds=rounds):
+                self.transition("running")
+                self.transition("ready_to_merge", reason=reason, review_rounds=rounds,
+                                herdr_pane_id="w1:p5", herdr_state="done")
+                current = self.end_session()
+                self.assertEqual((current.state, current.reason, current.review_rounds),
+                                 ("ready_to_merge", expected, rounds))
+
+    def test_session_end_clears_only_transient_prompts(self):
+        for reason in (
+            "waiting for permission", "waiting for answer", "waiting for your answer",
+            "executor idle", "executor blocked", "blocked in herdr",
+            "executor session ended", "session closed", "", None, "  WAITING FOR PERMISSION  ",
+        ):
+            with self.subTest(reason=reason):
+                self.transition("needs_you", reason=reason, review_rounds=2,
+                                herdr_pane_id="w1:p5", herdr_state="blocked")
+                current = self.end_session()
+                self.assertEqual(current.state, "ready_to_merge")
+                self.assertEqual(current.reason, "executor session ended")
+
+    def test_restarted_task_publishes_running_and_review_approval(self):
+        self.end_session()
+        current = self.transition("running", reason="launched on claude (subprocess)")
+        self.assertEqual(current.herdr_state, "working")
+        self.assertEqual(json.loads(self.state_path.read_text())["counts"]["running"], 1)
+        self.transition("verifying")
+        self.transition("reviewing")
+        current = self.transition("ready_to_merge", source="review", reason="R1 approve")
+        self.assertNotEqual(current.herdr_state, "closed")
+        published = json.loads(self.state_path.read_text())
+        self.assertEqual(published["counts"]["ready_to_merge"], 1)
+        self.assertEqual(published["tasks"][0]["summary"], "R1 approve")
+
+    def test_active_transitions_reset_closed_metadata_without_restart(self):
+        for state, expected in (("verifying", None), ("reviewing", None), ("ready_to_merge", "done")):
+            with self.subTest(state=state):
+                self.transition("needs_you", reason="budget cap hit", herdr_state="closed")
+                current = self.transition(state, source="review", reason="R1 approve")
+                self.assertEqual(current.herdr_state, expected)
+                self.assertEqual(json.loads(self.state_path.read_text())["tasks"][0]["herdr_state"], expected)
+
+    def test_closed_metadata_resets_on_queued_noop(self):
+        from ocx.contracts import build_contract
+
+        self.machine.create_task(build_contract(
+            task_id="task-002", project="repo-alpha", repo_root="repo-alpha", goal="Queue task",
+        ))
+        self.machine.transition_task("repo-alpha", "task-002", "queued", source="test", herdr_state="closed")
+        current = self.machine.transition_task("repo-alpha", "task-002", "queued", source="test")
+        self.assertIsNone(current.herdr_state)
+
+    def test_explicit_closure_resets_for_manual_attention_only(self):
+        for state in ("failed", "needs_you", "archived"):
+            with self.subTest(state=state):
+                self.transition("running", herdr_state="closed")
+                self.assertEqual(self.machine.get_task("repo-alpha", "task-001").herdr_state, "closed")
+                self.assertEqual(self.transition(state).herdr_state, None if state == "needs_you" else "closed")
+
+
+class RenderClaudeHookConfigTests(unittest.TestCase):
+    def test_settings_are_json_serializable_command_only_hooks(self):
+        configuration = render_claude_hook_config()
+        self.assertEqual(json.loads(json.dumps(configuration)), configuration)
+        self.assertEqual(set(configuration["hooks"]), {"Notification", "Stop", "SessionEnd"})
+        for entries in configuration["hooks"].values():
+            self.assertEqual(entries, [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "python3 -m ocx.cli hook-event",
+                    "timeout": 5,
+                }],
+            }])
+
+    def test_custom_python_executable_is_one_shell_argument(self):
+        for executable in ("/opt/python tools/python3", "/opt/python's/python3"):
+            with self.subTest(executable=executable):
+                command = render_claude_hook_config(executable)["hooks"]["Stop"][0]["hooks"][0]["command"]
+                self.assertEqual(shlex.split(command), [executable, "-m", "ocx.cli", "hook-event"])
+
+
+
+    def test_held_task_preserves_hold_across_stop_and_notification_hooks(self):
+        import tempfile
+        from pathlib import Path
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, st = root / "ocx.db", root / "state.json"
+            with TaskStateMachine(db, st) as machine:
+                c = build_contract(
+                    task_id="task-001", project="repo-alpha", repo_root="/work/repo-alpha",
+                    goal="hold test", base_ref="main", base_sha="a" * 40, branch="ocx/task-001",
+                    worktree="/work/repo-alpha/.claude/worktrees/task-001", tier=2, executor="claude",
+                )
+                machine.create_task(c)
+                machine.transition_task("repo-alpha", "task-001", "held", source="hold:cli", reason="waiting on pa-base")
+
+            for payload in (
+                {"hook_event_name": "Stop"},
+                {"hook_event_name": "SessionEnd"},
+                {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+            ):
+                process_hook_stdin(json.dumps(payload), env=EXECUTOR_ENV, db_path=db, state_path=st)
+                with TaskStateMachine(db, st) as machine:
+                    t = machine.get_task("repo-alpha", "task-001")
+                    self.assertEqual(t.state, "held")
+                    self.assertEqual(t.reason, "waiting on pa-base")
+
+
+if __name__ == "__main__":
+    unittest.main()
