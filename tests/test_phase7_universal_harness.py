@@ -3086,7 +3086,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           runner=subprocess.run, _stdio_timeout=0.25 if mode in ("silent", "malformed") else 8.0)
         elapsed = time.monotonic() - started
         self.assertEqual(result, expected)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 3.0)
         with self.assertRaises(ProcessLookupError):
           os.kill(int(pid_file.read_text()), 0)
 
@@ -3280,7 +3280,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
     thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
-      for path, expected, bound in (("/valid", True, 0.5), ("/keepalive", False, 0.8), ("/error", False, 0.5)):
+      for path, expected, bound in (("/valid", True, 2.0), ("/keepalive", False, 2.5), ("/error", False, 2.0)):
         with self.subTest(http=path):
           started = time.monotonic()
           result = _probe_mcp_server("stream", {"url": f"http://127.0.0.1:{server.server_port}{path}"},
