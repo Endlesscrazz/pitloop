@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="Pitloop Architecture: Private Profile, Zero-Dependency Control Plane, Isolated Harnesses, and Two-Stage Merge Gate">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1.2; }
+      .card-accent { fill: #161b22; stroke: #58a6ff; stroke-width: 1.4; }
+      .card-gate { fill: #161b22; stroke: #3fb950; stroke-width: 1.4; }
+      .card-warn { fill: #161b22; stroke: #d29922; stroke-width: 1.4; }
+      .pill { fill: #21262d; stroke: #30363d; stroke-width: 1; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #f0f6fc; }
+      .eyebrow { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; letter-spacing: 0.8px; fill: #8b949e; }
+      .eyebrow-blue { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; fill: #58a6ff; }
+      .eyebrow-green { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; fill: #3fb950; }
+      .eyebrow-amber { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; fill: #d29922; }
+      .body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; fill: #c9d1d9; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #e6edf3; }
+      .mono-green { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #3fb950; }
+      .mono-red { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #f85149; }
+      .muted { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 9.5px; fill: #8b949e; }
+      .arrow { stroke: #484f58; stroke-width: 1.6; fill: none; }
+      .arrow-blue { stroke: #58a6ff; stroke-width: 1.6; fill: none; }
+      .arrow-green { stroke: #3fb950; stroke-width: 1.6; fill: none; }
+      .arrow-amber { stroke: #d29922; stroke-width: 1.4; stroke-dasharray: 4 3; fill: none; }
+    </style>
+    <marker id="head-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#484f58"/>
+    </marker>
+    <marker id="head-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="head-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="head-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="956" height="416" rx="12" class="bg"/>
+
+  <!-- Top Bar Header -->
+  <text x="28" y="30" class="eyebrow">PITLOOP ARCHITECTURE</text>
+  <text x="932" y="30" text-anchor="end" class="muted">Python 3.11+ stdlib · SQLite WAL · Zero External Deps</text>
+  <line x1="24" y1="42" x2="936" y2="42" stroke="#21262d" stroke-width="1"/>
+
+  <!-- COLUMN 1: Private Profile -->
+  <rect x="24" y="62" width="206" height="192" rx="8" class="card"/>
+  <text x="40" y="84" class="eyebrow">1. PRIVATE PROFILE</text>
+  <text x="40" y="103" class="title">Your Portable Config</text>
+
+  <rect x="40" y="116" width="174" height="24" rx="5" class="pill"/>
+  <text x="50" y="132" class="mono">models.toml</text>
+  <text x="204" y="132" text-anchor="end" class="muted">hot-swap</text>
+
+  <rect x="40" y="146" width="174" height="24" rx="5" class="pill"/>
+  <text x="50" y="162" class="mono">profile.toml</text>
+  <text x="204" y="162" text-anchor="end" class="muted">fenced</text>
+
+  <rect x="40" y="176" width="174" height="24" rx="5" class="pill"/>
+  <text x="50" y="192" class="mono">contexts/*.toml</text>
+  <text x="204" y="192" text-anchor="end" class="muted">isolated</text>
+
+  <rect x="40" y="206" width="174" height="24" rx="5" class="pill"/>
+  <text x="50" y="222" class="mono">~/.agents/skills</text>
+  <text x="204" y="222" text-anchor="end" class="muted">&lt;15ms</text>
+
+  <text x="40" y="246" class="muted">Dry-run default · SHA-256 eject</text>
+
+  <!-- COLUMN 2: Core Control Plane -->
+  <rect x="266" y="62" width="256" height="266" rx="8" class="card-accent"/>
+  <text x="282" y="84" class="eyebrow-blue">2. CONTROL PLANE (ZERO TOKENS)</text>
+  <text x="282" y="103" class="title">pitloop · SQLite WAL + state.json</text>
+
+  <rect x="282" y="118" width="224" height="36" rx="6" class="pill"/>
+  <text x="294" y="134" class="mono">route + skill-match</text>
+  <text x="294" y="148" class="muted">complexity tier · &lt;=3 JIT lessons</text>
+
+  <rect x="282" y="162" width="224" height="36" rx="6" class="pill"/>
+  <text x="294" y="178" class="mono">delegate-run + shunt</text>
+  <text x="294" y="192" class="muted">cheap read-only · disk compaction</text>
+
+  <rect x="282" y="206" width="224" height="36" rx="6" class="pill"/>
+  <text x="294" y="222" class="mono">cut + worktree + container</text>
+  <text x="294" y="236" class="muted">isolated git branches · clean reap</text>
+
+  <rect x="282" y="250" width="224" height="36" rx="6" class="pill"/>
+  <text x="294" y="266" class="mono">rollover + goal + learn</text>
+  <text x="294" y="280" class="muted">subagent leeway · 2x blocker miner</text>
+
+  <text x="282" y="314" class="muted">Atomic state.json -&gt; UI strip &amp; catchup</text>
+
+  <!-- COLUMN 3 TOP: Isolated Harnesses -->
+  <rect x="558" y="62" width="174" height="148" rx="8" class="card"/>
+  <text x="574" y="84" class="eyebrow">3. HARNESSES</text>
+  <text x="574" y="103" class="title">Isolated Workers</text>
+
+  <rect x="574" y="116" width="142" height="22" rx="4" class="pill"/>
+  <text x="584" y="131" class="mono">Claude Code</text>
+  <rect x="574" y="143" width="142" height="22" rx="4" class="pill"/>
+  <text x="584" y="158" class="mono">Codex CLI</text>
+  <rect x="574" y="170" width="142" height="22" rx="4" class="pill"/>
+  <text x="584" y="185" class="mono">Antigravity · Gemini</text>
+
+  <!-- COLUMN 4 TOP: Two-Stage Gate -->
+  <rect x="758" y="62" width="178" height="192" rx="8" class="card-gate"/>
+  <text x="774" y="84" class="eyebrow-green">4. TWO-STAGE GATE</text>
+  <text x="774" y="103" class="title">Deterministic + Critic</text>
+
+  <text x="774" y="124" class="mono">Stage 1 · verify</text>
+  <text x="774" y="139" class="muted">· diff-only secret scan</text>
+  <text x="774" y="153" class="muted">· deleted-test guard</text>
+  <text x="774" y="167" class="muted">· git patch-id receipt</text>
+
+  <line x1="774" y1="178" x2="920" y2="178" stroke="#21262d" stroke-width="1"/>
+
+  <text x="774" y="196" class="mono">Stage 2 · review</text>
+  <text x="774" y="211" class="muted">· opposite-vendor critic</text>
+  <text x="774" y="225" class="muted">· base-commit REVIEW.md</text>
+  <text x="774" y="239" class="muted">· 2-round hard cap</text>
+
+  <!-- BOTTOM RIGHT: Bounded Wave Loop -->
+  <rect x="558" y="274" width="378" height="122" rx="8" class="card-warn"/>
+  <text x="574" y="296" class="eyebrow-amber">5. BOUNDED UNATTENDED WAVE LOOP (pitloop loop)</text>
+  <text x="574" y="316" class="body">7 SQLite circuit breakers: spend cap, 6h active clock, 2-round cap,</text>
+  <text x="574" y="332" class="body">3 fails, no-progress, same-error, and frozen hook-set hash.</text>
+
+  <rect x="574" y="348" width="168" height="32" rx="6" class="pill"/>
+  <text x="658" y="368" text-anchor="middle" class="mono-green">Merges -&gt; wave/* only</text>
+
+  <rect x="752" y="348" width="168" height="32" rx="6" class="pill"/>
+  <text x="836" y="368" text-anchor="middle" class="mono-red">Never touches main</text>
+
+  <!-- BOTTOM LEFT: Zero-Token Surfaces -->
+  <rect x="24" y="274" width="206" height="122" rx="8" class="card"/>
+  <text x="40" y="296" class="eyebrow">SURFACES (0 LLM TOKENS)</text>
+  <text x="40" y="318" class="mono">pitloop catchup</text>
+  <text x="40" y="333" class="muted">90s 3-bucket morning brief</text>
+  <text x="40" y="355" class="mono">mod/ocx-mod</text>
+  <text x="40" y="370" class="muted">Claude AbovePrompt strip</text>
+  <text x="40" y="385" class="muted">Goal progress · attention</text>
+
+  <!-- BOTTOM MIDDLE: Feedback Loop -->
+  <rect x="266" y="346" width="256" height="50" rx="8" class="card"/>
+  <text x="282" y="366" class="eyebrow">ANTI-BLOAT LEARNING LOOP</text>
+  <text x="282" y="383" class="muted">2x blockers -&gt; code &gt; check (&lt;=3 JIT)</text>
+
+  <!-- ARROWS -->
+  <!-- Profile -> Control Plane -->
+  <path d="M 230 156 L 262 156" class="arrow-blue" marker-end="url(#head-blue)"/>
+  <!-- Control Plane -> Harnesses -->
+  <path d="M 522 136 L 554 136" class="arrow-blue" marker-end="url(#head-blue)"/>
+  <!-- Harnesses -> Gate -->
+  <path d="M 732 136 L 754 136" class="arrow-green" marker-end="url(#head-green)"/>
+  <!-- Gate -> Wave Loop -->
+  <path d="M 847 254 L 847 270" class="arrow-green" marker-end="url(#head-green)"/>
+  <!-- Control Plane -> Surfaces -->
+  <path d="M 266 308 L 234 308" class="arrow" marker-end="url(#head-gray)"/>
+  <!-- Gate -> Learning Loop (dashed feedback) -->
+  <path d="M 758 232 L 645 232 L 645 256 L 540 256 L 540 371 L 526 371" class="arrow-amber" marker-end="url(#head-amber)"/>
+  <!-- Learning Loop -> Control Plane -->
+  <path d="M 394 346 L 394 332" class="arrow-amber" marker-end="url(#head-amber)"/>
+</svg>

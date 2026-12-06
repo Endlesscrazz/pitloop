@@ -1,102 +1,149 @@
+<div align="center">
+
 # Pitloop
 
+**One zero-dependency control plane for multi-harness coding agents.**
+
+Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini CLI** across isolated git worktrees and containers with deterministic merge gates, opposite-vendor review, hot-swappable models, and bounded unattended wave loops.
+
 [![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.0.0)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20%2B%20SQLite)-2ea043.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**One local control plane for multi-harness coding agents.**
+[Quickstart](#quickstart) · [How It Works](#how-it-works) · [What It Stops](#what-it-enforces-in-code) · [Commands](#command-reference) · [Spec](SPEC.md) · [Roadmap](PLAN.md)
 
-Pitloop coordinates Claude Code, Codex CLI, Antigravity (`agy`), and Gemini CLI across isolated git worktrees and containers. It enforces deterministic verification, tamper-proof opposite-family code review, portable user profiles, anti-bloat learning, and bounded unattended wave loops — built on **Python 3.11+ standard library and SQLite WAL with zero external runtime dependencies**.
-
----
-
-## Why Pitloop
-
-Running coding agents in parallel usually fails in four predictable ways:
-
-1. **Silent token burn:** Expensive frontier models get used for routine reads, or failed loops retry forever overnight.
-2. **Self-grading & test deletion:** The same model family grades its own work or deletes/skips failing tests to make CI green.
-3. **Config drift & context bloat:** Rules and skills get duplicated across harnesses until Turn-1 context swells past 50k+ tokens.
-4. **Unsafe automation:** Overnight scripts merge broken code to `main`, stall on permission prompts, or clobber running subagents during context rollover.
-
-Pitloop solves each of these in code, not just prompts.
+</div>
 
 ---
 
-## Architecture
+<p align="center">
+  <img src="docs/assets/pitloop-architecture.svg" alt="Pitloop Architecture" width="100%" />
+</p>
 
-- **Private Portable Profile (your repo):** Holds `profile.toml`, hot-swappable `models.toml`, personal/work context isolation (`contexts/*.toml`), and universal skills (`~/.agents/skills`). Adopted with fenced managed blocks, SHA-256 backups, and byte-exact `pitloop profile eject`.
-- **Open-Source Control Plane (`pitloop`, stdlib + SQLite WAL):**
-  - **Empirical routing & complexity scoring:** `pitloop route --with-skills` picks executor, model tier, effort, opposite-family critic, and `<15ms` zero-LLM skill pointers.
-  - **Cheap read-only delegation:** `pitloop delegate-run` dispatches bulk reads, research, and lens reviews to the cheapest allowed model in read-only mode, compacts verbose output to disk, and logs savings.
-  - **Two-stage merge gate (`verify` -> `review`):** Stage 1 runs deterministic checks (clean worktree, diff-only secret scan, allowed-path scope, **deleted/skipped-test integrity guard**, fast/full acceptance tests, and `git patch-id --stable` receipts). Stage 2 runs an **opposite-vendor critic** loading `REVIEW.md` strictly from `base_commit` with diff coverage verification.
-  - **Bounded unattended wave loop (`pitloop loop`):** A zero-token Python DAG supervisor with 7 SQLite-persisted circuit breakers (required spend cap, 6-hour active wall-clock limit excluding sleep, 2-round hard fix cap, 3 consecutive failures, no-progress, same-error, and frozen hook-set hash). Merges **only onto `wave/*` — never `main`**.
-  - **Anti-bloat self-learning (`pitloop learn`):** Mines repeated review blockers (`>= 2` distinct tasks), proposes fixes along a strongest-first ladder (`code_invariant` -> `check` -> `review` -> `repo_rule` -> `global_rule`), and injects at most 3 path/domain-matched JIT lessons per task.
-  - **Subagent-aware rollover (`pitloop rollover`):** Defers context `/clear` while planner subagents are working (up to configurable leeway / hard cap) and drains immediately once the last subagent completes.
-- **Surfaces:** 90-second 3-bucket morning brief (`pitloop catchup`), `pitloop status`, goal rollups (`pitloop goal`), and an optional zero-token Claude Code UI strip (`mod/ocx-mod`).
+> **Built on Python 3.11+ standard library and SQLite WAL.** Zero external Python runtime dependencies. Supported on **macOS and Linux** (Windows via WSL2).
 
-Open `docs/architecture-overview.html` in any browser for the full visual system blueprint.
+---
+
+## What It Enforces in Code
+
+Running parallel coding agents breaks in predictable ways. Pitloop enforces the guardrails in deterministic Python, not wishful prompts:
+
+| Failure Mode | How Pitloop Stops It |
+|---|---|
+| **Self-grading & deleted tests** | Stage 1 blocks deleted or newly skipped tests and signs diffs with `git patch-id --stable`. Stage 2 invokes an **opposite-vendor critic** reading `REVIEW.md` strictly from `base_commit` with diff-coverage verification. |
+| **Silent token burn** | `pitloop route` scores task complexity to pick the right tier; `pitloop delegate-run` and `bulk-read` offload read-only work to cheap models and compact verbose output to disk. |
+| **Runaway overnight loops** | `pitloop loop` supervises DAG waves at zero LLM token cost behind **7 SQLite-persisted circuit breakers** (required `--spend` cap, 6h active wall clock excluding sleep, 2-round fix cap, 3 failures, no-progress, same-error, frozen hook hash). Merges **only onto `wave/*`, never `main`**. |
+| **Config drift & context bloat** | Hot-swappable `models.toml`, `<15ms` deterministic `skill-match`, `<=3` JIT lessons mined from repeated blockers (`pitloop learn`), reversible `pitloop profile` (fenced blocks + SHA-256 `eject`), and subagent-aware context rollover (`pitloop rollover`). |
 
 ---
 
 ## Quickstart
 
-**Supported platforms:** macOS and Linux (Windows via WSL2).
-
-### Install with `uv` (recommended)
+### 1. Install
 
 ```bash
-uv tool install .
+uv tool install git+https://github.com/Endlesscrazz/pitloop.git
 pitloop --help
 ```
 
-Or run directly from source with Python 3.11+:
+Or run directly from a local clone:
 
 ```bash
+git clone https://github.com/Endlesscrazz/pitloop.git
+cd pitloop
 PYTHONPATH=src python3 -m pitloop --help
 ```
 
-### Core Daily Commands
+### 2. Cut, Verify & Review a Task
 
 ```bash
-# Inspect hot-swappable model tiers (or initialize ~/.config/ocx/models.toml)
-pitloop models
-pitloop models --init
-
-# Route a task with deterministic complexity scoring + <15ms skill pointers
-pitloop route --project my-app --tier 2 --packet task.md --repo . --with-skills
-
-# Run a cheap read-only subagent delegation with disk compaction
-pitloop delegate-run --class bulk-read --cwd . --prompt "Summarize architecture in 5 bullets"
-
-# Track a multi-task goal across isolated worktrees
-pitloop goal create v1-auth --title "Ship OAuth flow" --project my-app --planned 3
-pitloop cut add-pkce --repo . --project my-app --goal "Add PKCE verifier" --goal-id v1-auth --tier 2 \
+# Cut an isolated worktree with strict path scope and acceptance command
+pitloop cut add-pkce --repo . --project my-app --goal "Add PKCE verifier" --tier 2 \
   --allow src/auth/ --allow tests/test_auth.py --acceptance "python3 -m unittest"
-pitloop verify add-pkce --project my-app
-pitloop review add-pkce --project my-app --enforce-opposite-vendor --require-coverage
-pitloop clean add-pkce --project my-app --into wave/v1-auth
 
-# Validate a bounded unattended wave envelope (dry-run)
+# Stage 1: deterministic verify (clean tree, diff secret scan, deleted-test guard, tests)
+pitloop verify add-pkce --project my-app
+
+# Stage 2: opposite-vendor critic reading REVIEW.md from base_commit (hard 2-round cap)
+pitloop review add-pkce --project my-app --enforce-opposite-vendor --require-coverage
+
+# Merge onto a wave branch and remove the worktree cleanly
+pitloop clean add-pkce --project my-app --into wave/v1-auth
+```
+
+### 3. Run a Bounded Unattended Wave (Dry-Run First)
+
+```bash
+# Validate spend cap, active wall clock, and wave DAG without launching workers
 pitloop loop start --goal goal.toml --spend 15 --hours 6 --dry-run
 
-# Mine repeated review blockers and retrieve <=3 JIT lessons
-pitloop learn --mine
-pitloop learn --match --repo my-app --paths src/auth/login.py
+# Morning review in 90 seconds (3 buckets: needs you, merged to wave/*, spend)
+pitloop catchup
+```
 
-# Inspect portable profile (dry-run by default; reversible via eject)
-pitloop profile init --from /path/to/my-pitloop-profile
+---
+
+## How It Works
+
+```text
+  $ pitloop route --project my-app --tier 2 --packet task.md --repo . --with-skills
+  executor: codex (standard)  |  critic: claude (opposite-vendor)  |  skills: 2 matched (4.2ms)
+
+  $ pitloop verify add-pkce --project my-app
+  [PASS] clean worktree · diff-only secrets (0) · path scope · test-integrity guard · acceptance (42/42)
+  receipt: patch-id 9f3c1e8a... (survives clean rebases)
+
+  $ pitloop catchup
+  NEEDS YOU (0)  ·  READY ON wave/v1-auth (3)  ·  SPEND $4.12 / $15.00 cap  ·  SAVED 61% via shunt
+```
+
+| Layer | Responsibility | Cost |
+|---|---|---|
+| **Private Profile** (`profile.toml`, `models.toml`, `contexts/`) | Hot-swap model tiers, keep personal/work trees isolated, adopt safely with fenced blocks and SHA-256 `eject`. | 0 tokens |
+| **Control Plane** (`src/ocx/`, `src/pitloop/`) | SQLite WAL task state machine, atomic `state.json`, worktree/container lifecycle, routing, verification, wave breakers, JIT lessons, rollover. | 0 tokens |
+| **Harnesses** (Claude Code, Codex, `agy`, Gemini) | Execute tasks inside isolated worktrees and run read-only opposite-family diff reviews. | Pay only for work |
+| **UI Surfaces** (`pitloop catchup`, `mod/ocx-mod`) | 90-second morning brief + optional zero-token Claude Code `AbovePrompt` status strip. | 0 tokens |
+
+---
+
+## Command Reference
+
+<details>
+<summary><strong>Click to expand core CLI commands</strong></summary>
+
+```bash
+# Models & routing
+pitloop models                                          # inspect resolved tier map
+pitloop models --init                                   # create ~/.config/ocx/models.toml
+pitloop route --project app --tier 2 --packet p.md --repo . --with-skills
+
+# Cheap read-only delegation & noisy command compaction
+pitloop delegate-run --class bulk-read --cwd . --prompt "Summarize architecture in 5 bullets"
+pitloop exec -- pytest -q
+
+# Goals & portable profiles
+pitloop goal create v1-auth --title "Ship OAuth flow" --project app --planned 3
+pitloop profile init --from /path/to/my-profile         # dry-run by default
 pitloop profile status
-pitloop profile eject
+pitloop profile eject                                   # byte-exact SHA-256 restore
+
+# Self-learning & subagent-aware rollover
+pitloop learn --mine                                    # surface blockers seen >= 2 tasks
+pitloop learn --match --repo app --paths src/auth.py    # <=3 JIT lessons (<15ms)
+pitloop rollover status --session-id <id>
 
 # Optional zero-token Claude Code UI strip
 claude --plugin-dir ./mod/ocx-mod
 ```
 
----
+</details>
 
-## Running Tests (Hermetic)
+<details>
+<summary><strong>Running the hermetic test suite (822 Python + 330 Mod tests)</strong></summary>
 
-All tests run cleanly against temporary directories without touching your live SQLite ledger or home config:
+All tests run against isolated temp directories without touching your live SQLite ledger or home config:
 
 ```bash
 # Python suite (822 tests, stdlib unittest)
@@ -111,18 +158,21 @@ rm -rf "$TMPD"
 node --test mod/ocx-mod/hooks/format.test.mjs
 ```
 
+</details>
+
 ---
 
 ## Documentation
 
-- `SPEC.md` — Canonical v1.0.0 technical specification, architecture layers, CLI surface, and contracts
-- `PLAN.md` — Shipped v1.0.0 summary and v1.0.1 → v1.3 roadmap
-- `docs/architecture-overview.html` — Self-contained visual system blueprint & self-improving loop
-- `REVIEW.md` — Base-commit code review contract (loaded via `git show <base>:REVIEW.md`)
-- `docs/ARCHITECTURE.md` & `docs/CONTRACTS.md` — Layer boundaries and frozen ledger/state contracts
-- `docs/moonshot/01-product-vision-and-usp.md` through `05-unattended-loop.md` — Full design specs
-- `docs/benchmarks/s0-baseline.json` — Anonymized S0 pre-Pitloop baseline metrics
+| Doc | What's Inside |
+|---|---|
+| [`SPEC.md`](SPEC.md) | Canonical `v1.0.0` technical specification, CLI surface, and invariants |
+| [`PLAN.md`](PLAN.md) | Shipped `v1.0.0` summary and `v1.0.1` → `v1.3` roadmap |
+| [`REVIEW.md`](REVIEW.md) | Base-commit code review contract loaded via `git show <base>:REVIEW.md` |
+| [`docs/architecture-overview.html`](docs/architecture-overview.html) | Interactive standalone visual system blueprint |
+| [`docs/CONTRACTS.md`](docs/CONTRACTS.md) | Frozen SQLite & `state.json` v1 contracts |
+| [`docs/moonshot/`](docs/moonshot/) | Deep design specs (`01` vision through `05` unattended loop) |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
