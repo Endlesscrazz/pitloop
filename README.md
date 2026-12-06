@@ -1,5 +1,8 @@
 # Pitloop
 
+[![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **One local control plane for multi-harness coding agents.**
 
 Pitloop coordinates Claude Code, Codex CLI, Antigravity (`agy`), and Gemini CLI across isolated git worktrees and containers. It enforces deterministic verification, tamper-proof opposite-family code review, portable user profiles, anti-bloat learning, and bounded unattended wave loops — built on **Python 3.11+ standard library and SQLite WAL with zero external runtime dependencies**.
@@ -112,6 +115,8 @@ node --test mod/ocx-mod/hooks/format.test.mjs
 
 ## Documentation
 
+- `SPEC.md` — Canonical v1.0.0 technical specification, architecture layers, CLI surface, and contracts
+- `PLAN.md` — Shipped v1.0.0 summary and v1.0.1 → v1.3 roadmap
 - `docs/architecture-overview.html` — Self-contained visual system blueprint & self-improving loop
 - `REVIEW.md` — Base-commit code review contract (loaded via `git show <base>:REVIEW.md`)
 - `docs/ARCHITECTURE.md` & `docs/CONTRACTS.md` — Layer boundaries and frozen ledger/state contracts

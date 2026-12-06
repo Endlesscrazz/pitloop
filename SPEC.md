@@ -1,0 +1,80 @@
+# Pitloop Technical Specification (`v1.0.0`)
+
+**Status:** Canonical specification for the `pitloop` control plane (`pitloop` CLI, legacy aliases `ocx2` / `ocx`).
+
+Pitloop is a zero-dependency local control plane for multi-harness coding agents (Claude Code, Codex CLI, Antigravity `agy`, Gemini CLI). It enforces task contracts, worktree isolation, deterministic verification, tamper-proof opposite-family code review, portable user profiles, bounded unattended wave loops, anti-bloat JIT lessons, and subagent-aware context rollover.
+
+---
+
+## 1. Runtime Guarantees & Non-Goals
+
+- **Zero external Python runtime dependencies:** Python `3.11+` standard library and SQLite WAL only.
+- **Supported platforms:** macOS and Linux (Windows via WSL2). Pitloop uses POSIX process groups, `AF_UNIX` sockets, `fcntl` locks, `/bin/sh` acceptance runners, and symlinks.
+- **No hidden LLM calls in the control plane:** Routing, skill matching, verification, wave supervision, lesson retrieval, rollover decisions, and UI rendering execute deterministically in Python or TypeScript at zero token cost.
+- **Never merges to `main`:** Unattended waves merge only onto `wave/<name>` branches. Human approval owns promotion to `main`.
+- **Reversible profile adoption:** `pitloop profile init` and `sync` default to dry-run, write only inside fenced markers, store SHA-256 backups, and restore exact pre-apply bytes on `pitloop profile eject`.
+
+---
+
+## 2. Architecture Layers
+
+1. **Private Portable Profile (user-owned repo):**
+   - `profile.toml`, `models.toml`, `topology.toml`, `worktree.toml`, `guardrails.toml`, `contexts/*.toml`, and `skills/`.
+   - Path tokens (`${HOME}`, `${WORKSPACE_ROOT}`, `${CACHE_DIR}`) expand strictly against target home, never host home.
+2. **Core Control Plane (`src/ocx/`, exposed via `src/pitloop/`):**
+   - **Ledger & State Machine (`store.py`, `state_machine.py`, `schema.py`):** SQLite WAL ledger (`~/.local/share/ocx/ocx.db`, override via `OCX_DB_PATH`) and atomic UI snapshot (`~/.local/share/ocx/state.json`, override via `OCX_STATE_PATH`).
+   - **Worktrees & Backends (`worktree.py`, `backends.py`, `containers.py`, `herdr.py`, `process_utils.py`):** Isolated git worktrees, `inplace`, `pool` (Herdr panes), `subprocess`, and opt-in `container` (Docker/OrbStack) backends with process-group cleanup.
+   - **Routing & Delegation (`models_config.py`, `router.py`, `skill_match.py`, `delegate_runner.py`, `shunt.py`):** Hot-swappable `models.toml` tier map, `<15ms` deterministic skill matching with tree isolation, read-only cheap delegation (`delegate-run`), and large-read shunting (`bulk-read`, `exec`, `shunt-guard`).
+   - **Two-Stage Merge Gate (`verifier.py`, `critic.py`):**
+     - *Stage 1 (`verify`):* Clean worktree, diff-only secret scan, allowed-path scope, **deleted/skipped-test integrity guard**, fast/full acceptance checks, and `git patch-id --stable` verification receipts.
+     - *Stage 2 (`review`):* Opposite-vendor critic loading `REVIEW.md` strictly from `git show <base_commit>:REVIEW.md`, diff coverage check, strict JSON blockers/notes schema, and a hard 2-round review cap.
+   - **Bounded Unattended Wave Loop (`loop_engine.py`, `dag.py`, `autofix.py`):** Zero-token DAG supervisor with 7 SQLite-persisted circuit breakers:
+     1. Required `--spend` cap (fail-closed if omitted).
+     2. Active wall-clock cap (default `6h`, excluding host sleep gaps `>= 120s`).
+     3. Hard 2-round fix cap per task.
+     4. 3 consecutive task failures.
+     5. No-progress breaker (same failing diff hash).
+     6. Same-error breaker (repeated error signature).
+     7. Frozen hook-set hash (trips if hook files mutate mid-run).
+   - **Anti-Bloat Self-Learning (`lessons.py`):** Mines repeated review blockers (`>= 2` distinct tasks), ranks fixes along a strongest-first ladder (`code_invariant -> check -> review -> repo_rule -> global_rule`), injects at most 3 path/domain-matched JIT lessons per task (`<15ms`), and supports expiry/pruning.
+   - **Subagent-Aware Rollover (`rollover.py`):** Tracks active subagent count per planner session under an `fcntl` lock. Defers `/clear` while subagents work (up to configurable leeway and hard context cap) and drains immediately once the last subagent exits.
+   - **Observability & Governance (`tokens.py`, `budgets.py`, `otel.py`, `autonomy.py`, `arch_sync.py`, `goals.py`, `doctor.py`, `calibrate.py`, `eval.py`):** Native JSONL token telemetry, spend budgets, OTLP traces, Tier A/B/C decision ledger + 90s `catchup`, goal rollups, and critic calibration.
+3. **Zero-Token Claude Code Mod (`mod/ocx-mod/`):**
+   - TypeScript `AbovePrompt` plugin reading `state.json`. Never writes SQLite, never runs agents, and stays hidden in executor panes.
+
+---
+
+## 3. Core CLI Surface
+
+| Group | Commands |
+|---|---|
+| **Task lifecycle** | `cut`, `update`, `run`, `pool`, `status`, `list`, `event`, `hold`, `unhold`, `reopen`, `dismiss`/`clear`, `clean` |
+| **Verification & review** | `verify`, `review`, `autofix`, `graph`, `queue` |
+| **Routing & token hygiene** | `models`, `route`, `skill-match`, `delegate-route`, `delegate-run`, `bulk-read`, `exec`, `shunt-guard`, `tokens`, `budget-check` |
+| **Unattended loop & learning** | `loop` (`start`, `status`, `stop`), `learn` (`--mine`, `--match`, `--approve`, `--dismiss`, `--prune`), `rollover` |
+| **Goals & profiles** | `goal` (`create`, `list`, `status`, `update`), `profile` (`init`, `status`, `sync`, `eject`), `harness-sync`, `doctor` |
+| **Governance & telemetry** | `decision`, `catchup`, `arch-check`, `audit-rules`, `calibrate`, `eval`, `trace`, `stats`, `diagnostics`, `container-reap` |
+
+See `pitloop <command> --help` for exact flags and JSON schemas.
+
+---
+
+## 4. Storage & State Contracts
+
+- **SQLite ledger:** `$OCX_DB_PATH` (default `~/.local/share/ocx/ocx.db`), WAL mode, busy timeout enabled.
+- **Atomic UI snapshot:** `$OCX_STATE_PATH` (default `~/.local/share/ocx/state.json`), written via temp file + atomic `os.replace`. Schema details live in [docs/CONTRACTS.md](docs/CONTRACTS.md).
+- **Legal task states:** `queued`, `running`, `verifying`, `reviewing`, `ready_to_merge`, `held`, `needs_you`, `failed`, `archived`.
+- **Configuration:**
+  - Hot-swappable model map: `$OCX_MODELS_PATH` (default `~/.config/ocx/models.toml`).
+  - General config: `~/.config/ocx/config.json`.
+  - Profile ownership manifest: `~/.config/ocx/profile-ownership.json`.
+
+---
+
+## 5. Verification Bar
+
+Every release must pass hermetically without touching live user state:
+- **Python suite:** `822` `unittest` tests across Ubuntu and macOS on Python `3.11`, `3.12`, and `3.13`.
+- **Mod formatter suite:** `330` Node tests (`node --test mod/ocx-mod/hooks/format.test.mjs`) on Node `22.18+` / `24+`.
+- **Package build:** `uv build` wheel + sdist check.
+- **Leak check:** Zero hardcoded user paths, secrets, or private strings in tracked files.
