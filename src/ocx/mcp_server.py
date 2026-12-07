@@ -1,0 +1,1324 @@
+"""Zero-dependency stdio MCP server exposing Pitloop's core workflows as native tools.
+
+Tools: pitloop_delegate, pitloop_dispatch, pitloop_gate, pitloop_status.
+
+Transport: JSON-RPC 2.0 over stdio. Both newline-delimited JSON and
+"Content-Length" (LSP-style) framing are accepted. Each reply uses the
+framing of the request it answers. Only JSON-RPC frames are written to the
+protocol stream; diagnostics go to stderr. When run as a process, the protocol
+streams are private duplicates of the original stdin/stdout, and fds 0 and 1
+are re-pointed at /dev/null and stderr so child processes cannot read or write
+the protocol channel.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, BinaryIO, Callable
+
+from . import __version__ as PITLOOP_VERSION
+from .budgets import enforce_task_budget
+from .config import load_config, resolve_project_defaults
+from .contracts import build_contract, save_contract, write_prompt_file
+from .critic import (
+    CriticError,
+    RoundCapError,
+    default_max_rounds_for_tier,
+    list_critic_reviews,
+    next_state_from_critic,
+    resolve_critic_target,
+    run_critic_review,
+    save_critic_review,
+    should_run_critic,
+)
+from .delegate_runner import run_delegation
+from .harnesses import resolve_model_for_harness
+from .herdr import inspect_executor_pool, resolve_pool_tab
+from .lessons import match_lessons
+from .router import suggest_route
+from .schema import SQLITE_DDL, default_db_path, default_state_path
+from .skill_match import match_skills
+from .state_machine import TaskStateMachine
+from .verifier import (
+    DEFAULT_REVIEW_EXCLUDES,
+    format_excluded_manifest,
+    get_changed_files,
+    get_review_diff,
+    match_excluded_paths,
+    run_verification,
+    save_verification,
+)
+from .worktree import (
+    create_worktree,
+    default_worktree_path,
+    remove_worktree,
+    resolve_repo_root,
+)
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+CONTEXT_MARKER = "## Pitloop Context (auto)"
+
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_HEADER_LINES = 64
+REVIEW_LOCK_TTL_SEC = 1800.0
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+_EVIDENCE_TABLES = (
+    ("critic_reviews", "review_id"),
+    ("verifications", "verification_id"),
+    ("token_turns", "turn_key"),
+)
+_REVIEW_LOCK_DDL = (
+    "CREATE TABLE IF NOT EXISTS mcp_review_locks ("
+    "project TEXT NOT NULL, task_id TEXT NOT NULL, owner TEXT NOT NULL, "
+    "claimed_at REAL NOT NULL, PRIMARY KEY (project, task_id))"
+)
+
+
+class ToolFailure(Exception):
+    """A tool failed but has structured detail worth returning to the caller."""
+
+    def __init__(self, message: str, payload: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload or {}
+
+
+class FrameError(Exception):
+    """A frame could not be read safely; reply with this error and keep serving."""
+
+    def __init__(self, code: int, message: str, framing: str, *, fatal: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.framing = framing
+        self.fatal = fatal  # framing is lost: reply once, then stop reading this stream
+
+
+class _MethodNotFound(Exception):
+    pass
+
+
+class _InvalidParams(Exception):
+    pass
+
+
+def _log(message: str) -> None:
+    try:
+        print(f"[pitloop-mcp] {message}", file=sys.stderr, flush=True)
+    except Exception:  # logging must never break the protocol loop
+        pass
+
+
+# --------------------------------------------------------------------------- schemas
+
+_STR = {"type": "string"}
+_STR_LIST = {"type": "array", "items": {"type": "string"}}
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "pitloop_delegate",
+        "description": (
+            "Offload read-only exploration, bulk file reading (>400 lines), codebase research, "
+            "or lens review to the cheapest configured subagent model. Writes full output to disk, "
+            "logs token savings to SQLite, and returns a concise summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_class": {
+                    "type": "string",
+                    "enum": ["bulk-read", "research", "lens-review"],
+                    "description": "Kind of read-only work to delegate.",
+                },
+                "prompt": {**_STR, "description": "Self-contained instruction for the worker."},
+                "paths": {**_STR_LIST, "description": "Files or directories the worker should focus on."},
+                "project": {**_STR, "description": "Project name recorded with the delegation."},
+                "cwd": {**_STR, "description": "Working directory for the worker."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Resolve the plan without running a worker."},
+                "record": {"type": "boolean", "default": True, "description": "Record a delegation_events row."},
+                "parent_harness": {**_STR, "description": "Harness of the calling agent (for example claude, codex, agy)."},
+            },
+            "required": ["task_class", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_dispatch",
+        "description": (
+            "Cut an isolated git worktree, auto-route the optimal executor/model/skills/lessons, "
+            "record task routing in SQLite, and optionally launch the executor into a free pool pane."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {**_STR, "description": "Unique task id; becomes branch ocx/<task_id>."},
+                "repo": {**_STR, "description": "Path to the git repository."},
+                "goal": {**_STR, "description": "What the executor must achieve."},
+                "allowed_paths": {**_STR_LIST, "description": "Paths the executor may change."},
+                "acceptance_cmd": {**_STR, "description": "Command that must exit 0 when the work is done."},
+                "tier": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Risk tier (1 low, 3 high)."},
+                "executor": {"type": "string", "enum": ["auto", "claude", "codex", "agy"], "default": "auto"},
+                "model": {**_STR, "description": "Explicit model override."},
+                "launch": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When false, cut and route only. When true, also launch into a free pool pane.",
+                },
+                "dry_run": {"type": "boolean", "default": False, "description": "Plan only; create nothing."},
+            },
+            "required": ["task_id", "repo", "goal"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_gate",
+        "description": (
+            "Run deterministic Stage 1 verification (clean worktree, diff-only secret scan, path scope, "
+            "test integrity, acceptance command) and optionally Stage 2 opposite-family critic review on a task."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {**_STR, "description": "Task id created by pitloop_dispatch."},
+                "project": {**_STR, "description": "Project name when the task id is ambiguous."},
+                "run_review": {"type": "boolean", "default": False, "description": "Run Stage 2 critic review if Stage 1 passes."},
+                "reviewer": {**_STR, "description": "Critic harness override."},
+                "allow_dirty": {"type": "boolean", "default": False, "description": "Allow uncommitted changes in the worktree."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_status",
+        "description": "Inspect active Pitloop tasks, free executor pool slots, and active goals in compact JSON.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {**_STR, "description": "Filter to one project."},
+                "include_pool": {"type": "boolean", "default": True},
+                "include_goals": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+_TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
+
+
+def validate_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
+    """Validate tool arguments against the small JSON Schema subset used above.
+
+    An omitted key is fine for optional fields. An explicit null is never valid.
+    """
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments must be an object")
+    props: dict[str, Any] = schema.get("properties", {})
+    required = schema.get("required", [])
+    problems: list[str] = []
+    for name in required:
+        if name not in arguments:
+            problems.append(f"missing required argument: {name}")
+    for name, value in arguments.items():
+        spec = props.get(name)
+        if spec is None:
+            if schema.get("additionalProperties") is False:
+                problems.append(f"unknown argument: {name}")
+            continue
+        if value is None:
+            problems.append(f"{name} must not be null (omit the key to use the default)")
+            continue
+        kind = spec.get("type")
+        if kind == "string" and not isinstance(value, str):
+            problems.append(f"{name} must be a string")
+        elif kind == "boolean" and not isinstance(value, bool):
+            problems.append(f"{name} must be a boolean")
+        elif kind == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+            problems.append(f"{name} must be an integer")
+        elif kind == "array" and (
+            not isinstance(value, list) or not all(isinstance(i, str) for i in value)
+        ):
+            problems.append(f"{name} must be an array of strings")
+        if kind == "integer" and isinstance(value, int) and not isinstance(value, bool):
+            if "minimum" in spec and value < spec["minimum"]:
+                problems.append(f"{name} must be >= {spec['minimum']}")
+            if "maximum" in spec and value > spec["maximum"]:
+                problems.append(f"{name} must be <= {spec['maximum']}")
+        if "enum" in spec and value not in spec["enum"]:
+            problems.append(f"{name} must be one of {spec['enum']}")
+        if kind == "string" and name in required and isinstance(value, str) and not value.strip():
+            problems.append(f"{name} must not be empty")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return arguments
+
+
+# --------------------------------------------------------------------------- framing
+
+def read_message(stream: BinaryIO) -> tuple[bytes | None, str]:
+    """Read one frame. Returns (body, framing); body None means end of input.
+
+    Raises FrameError for frames that cannot be read safely. A fatal FrameError means the
+    framing is lost and the caller should reply once and stop reading.
+    """
+    while True:
+        line = stream.readline(MAX_FRAME_BYTES + 2)
+        if not line:
+            return None, "ndjson"
+        terminated = line.endswith(b"\n")
+        payload = line[:-1] if terminated else line
+        if payload.endswith(b"\r"):
+            payload = payload[:-1]
+        if len(payload) > MAX_FRAME_BYTES:
+            if not terminated and len(line) >= MAX_FRAME_BYTES + 2:
+                while True:  # discard the rest of the oversized line
+                    rest = stream.readline(65536)
+                    if not rest or rest.endswith(b"\n"):
+                        break
+            raise FrameError(INVALID_REQUEST, "Frame exceeds the maximum size", "ndjson")
+        stripped = payload.strip()
+        if not stripped:
+            continue
+        if not stripped.lower().startswith(b"content-length:"):
+            return stripped, "ndjson"
+        raw_length = stripped.split(b":", 1)[1].strip()
+        digits_ok = raw_length.isascii() and raw_length.isdigit()
+        # Check the digit count before int(): a huge digit string must never reach int().
+        if digits_ok and (len(raw_length) > 12 or int(raw_length) > MAX_FRAME_BYTES):
+            raise FrameError(
+                INVALID_REQUEST, "Content-Length exceeds the maximum frame size", "lsp", fatal=True)
+        saw_blank = False
+        for _ in range(MAX_HEADER_LINES):  # consume remaining headers up to the blank line
+            header = stream.readline(65536)
+            if not header:
+                raise FrameError(PARSE_ERROR, "Truncated frame headers", "lsp", fatal=True)
+            if not header.strip():
+                saw_blank = True
+                break
+        if not saw_blank:
+            raise FrameError(
+                INVALID_REQUEST, "Too many header lines without a blank separator", "lsp", fatal=True)
+        if not digits_ok:
+            raise FrameError(INVALID_REQUEST, "Invalid Content-Length header", "lsp")
+        length = int(raw_length)
+        body = stream.read(length)
+        if len(body) != length:
+            raise FrameError(
+                PARSE_ERROR,
+                f"Truncated frame: expected {length} bytes, received {len(body)}",
+                "lsp",
+                fatal=True,
+            )
+        return body, "lsp"
+
+
+def write_message(stream: BinaryIO, payload: Any, framing: str) -> None:
+    # ensure_ascii keeps the output pure ASCII, so unpaired surrogates can never break encoding.
+    body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    if framing == "lsp":
+        stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    else:
+        stream.write(body + b"\n")
+    stream.flush()
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {name}")
+
+
+def decode_frame(body: bytes) -> Any:
+    """Strict JSON decode. Raises ValueError for anything that is not valid JSON."""
+    try:
+        return json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+
+
+def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _valid_request_id(value: Any) -> bool:
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _skill_name(skill: Any) -> str:
+    return skill.name if hasattr(skill, "name") else str(skill.get("name", ""))
+
+
+def _tool_result(payload: dict[str, Any], *, is_error: bool) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=True)}],
+        "isError": is_error,
+    }
+
+
+def _insert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
+    columns = list(row)
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        [row[c] for c in columns],
+    )
+
+
+# --------------------------------------------------------------------------- server
+
+class PitloopMcpServer:
+    def __init__(
+        self,
+        *,
+        db_path: Path | None = None,
+        state_path: Path | None = None,
+        config_path: Path | None = None,
+        runner: Callable[..., Any] | None = None,
+        pool_runner: Callable[..., Any] | None = None,
+        critic_runner: Callable[..., Any] | None = None,
+        critic_available_fn: Callable[[str], bool] | None = None,
+        skills_dir: Path | None = None,
+    ) -> None:
+        self.db_path = Path(db_path) if db_path is not None else default_db_path()
+        self.state_path = Path(state_path) if state_path is not None else default_state_path()
+        self.config_path = Path(config_path) if config_path is not None else None
+        self.runner = runner or subprocess.run
+        self.pool_runner = pool_runner or subprocess.run
+        self.critic_runner = critic_runner
+        self.critic_available_fn = critic_available_fn
+        self.skills_dir = Path(skills_dir) if skills_dir is not None else None
+        self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "pitloop_delegate": self._tool_delegate,
+            "pitloop_dispatch": self._tool_dispatch,
+            "pitloop_gate": self._tool_gate,
+            "pitloop_status": self._tool_status,
+        }
+
+    # ---- JSON-RPC layer
+
+    def handle_message(self, message: Any) -> Any:
+        """Handle one decoded message (or batch). Returns a response, a list, or None."""
+        if isinstance(message, list):
+            if not message:
+                return _error(None, INVALID_REQUEST, "Invalid Request: empty batch")
+            replies = [r for r in (self._handle_one(item) for item in message) if r is not None]
+            return replies or None
+        return self._handle_one(message)
+
+    def _handle_one(self, message: Any) -> dict[str, Any] | None:
+        if not isinstance(message, dict):
+            return _error(None, INVALID_REQUEST, "Invalid Request")
+        has_id = "id" in message
+        request_id = message.get("id")
+        if has_id and not _valid_request_id(request_id):
+            return _error(None, INVALID_REQUEST, "Invalid Request: id must be a string, integer or null")
+        reply_id = request_id if has_id else None
+        if message.get("jsonrpc") != "2.0":
+            return _error(reply_id, INVALID_REQUEST, 'Invalid Request: jsonrpc must be "2.0"')
+        method = message.get("method")
+        if not isinstance(method, str):
+            if has_id and ("result" in message or "error" in message):
+                return None  # a response to a server request; we send none
+            return _error(reply_id, INVALID_REQUEST, "Invalid Request: missing method")
+        params = message.get("params")
+        if params is not None and not isinstance(params, dict):
+            return _error(request_id, INVALID_PARAMS, "params must be an object") if has_id else None
+        try:
+            result = self._dispatch(method, params or {})
+        except _MethodNotFound:
+            return _error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}") if has_id else None
+        except _InvalidParams as exc:
+            return _error(request_id, INVALID_PARAMS, str(exc)) if has_id else None
+        except Exception as exc:  # never crash the loop
+            _log(f"internal error in {method}: {traceback.format_exc()}")
+            return _error(request_id, INTERNAL_ERROR, f"Internal error: {exc}") if has_id else None
+        if not has_id:
+            return None  # notification
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+            return {
+                "protocolVersion": version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "pitloop", "version": PITLOOP_VERSION},
+            }
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": TOOL_DEFINITIONS}
+        if method == "tools/call":
+            return self._call_tool(params)
+        if method.startswith("notifications/"):
+            return {}
+        raise _MethodNotFound(method)
+
+    def _call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        handler = self._handlers.get(name) if isinstance(name, str) else None
+        if handler is None:
+            raise _InvalidParams(f"Unknown tool: {name!r}")
+        try:
+            # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
+            arguments = validate_arguments(
+                _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = handler(arguments)
+            return _tool_result(payload, is_error=False)
+        except ToolFailure as exc:
+            return _tool_result({"error": str(exc), **exc.payload}, is_error=True)
+        except Exception as exc:
+            _log(f"tool {name} failed: {type(exc).__name__}: {exc}")
+            return _tool_result({"error": f"{type(exc).__name__}: {exc}"}, is_error=True)
+
+    # ---- stdio loop
+
+    def serve(self, stdin: BinaryIO, stdout: BinaryIO) -> None:
+        while True:
+            try:
+                body, framing = read_message(stdin)
+            except FrameError as exc:
+                write_message(stdout, _error(None, exc.code, exc.message), exc.framing)
+                if exc.fatal:
+                    return
+                continue
+            if body is None:
+                return
+            try:
+                message = decode_frame(body)
+            except (ValueError, UnicodeDecodeError):
+                write_message(stdout, _error(None, PARSE_ERROR, "Parse error"), framing)
+                continue
+            try:
+                reply = self.handle_message(message)
+            except Exception:  # defensive: handle_message already guards each request
+                _log(f"unhandled error: {traceback.format_exc()}")
+                reply = _error(None, INTERNAL_ERROR, "Internal error")
+            if reply is not None:
+                write_message(stdout, reply, framing)
+
+    # ---- helpers
+
+    def _machine(self) -> TaskStateMachine:
+        return TaskStateMachine(self.db_path, self.state_path)
+
+    def _worktree_head(self, task: Any) -> str | None:
+        worktree = Path(task.worktree) if task.worktree else default_worktree_path(
+            Path(task.repo_root), task.task_id)
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def _head_drift(self, task: Any, verified_head: str) -> dict[str, str | None] | None:
+        """Return drift detail when the worktree HEAD is no longer the verified commit."""
+        current = self._worktree_head(task)
+        if current and verified_head and (
+            current.startswith(verified_head) or verified_head.startswith(current)
+        ):
+            return None
+        return {"verified_head": verified_head, "current_head": current}
+
+    # ---- tool: delegate
+
+    def _tool_delegate(self, a: dict[str, Any]) -> dict[str, Any]:
+        cfg = load_config(self.config_path)
+        cwd = Path(a["cwd"]).expanduser() if a.get("cwd") else None
+        if cwd is not None and not cwd.is_dir():
+            raise ValueError(f"cwd is not a directory: {cwd}")
+        paths = a.get("paths") or []
+        prompt = a["prompt"]
+        if paths:
+            prompt = prompt.rstrip() + "\n\nFiles in scope:\n" + "\n".join(f"- {p}" for p in paths)
+        result = run_delegation(
+            a["task_class"],
+            prompt,
+            cwd=cwd,
+            files=len(paths) or None,
+            allowed_families=cfg.allowed_subagent_families,
+            custom_harnesses=cfg.harnesses,
+            dry_run=bool(a.get("dry_run", False)),
+        )
+        payload: dict[str, Any] = {
+            "task_class": result.plan.task_class,
+            "harness": result.plan.harness,
+            "model": result.plan.model,
+            "dry_run": result.dry_run,
+            "summary": result.summary,
+            "output_path": result.output_path,
+            "est_tokens_saved": result.est_tokens_saved,
+            "duration_ms": result.duration_ms,
+        }
+        if result.dry_run:
+            payload["command"] = list(result.command)
+        if a.get("record", True) and not result.dry_run:
+            try:
+                with self._machine() as machine:
+                    payload["delegation_id"] = machine.record_delegation_event(
+                        parent_harness=a.get("parent_harness") or "unknown",
+                        task_class=result.plan.task_class,
+                        worker_harness=result.plan.harness,
+                        worker_model=result.plan.model,
+                        profile=result.plan.profile,
+                        effort=result.plan.effort,
+                        project=a.get("project"),
+                        raw_est_tokens=result.full_chars // 4,
+                        summary_tokens=result.summary_chars // 4,
+                        outcome="completed" if result.exit_code == 0 else f"exit:{result.exit_code}",
+                    )
+            except Exception as exc:
+                payload["failed_step"] = "record_delegation_event"
+                payload["record_error"] = f"{type(exc).__name__}: {exc}"
+                raise ToolFailure(
+                    "The worker finished, but recording the delegation_events row failed "
+                    f"({type(exc).__name__}: {exc}). The summary and output_path are still valid.",
+                    payload,
+                ) from exc
+        return payload
+
+    # ---- tool: dispatch
+
+    def _routing_connection(self) -> sqlite3.Connection:
+        """A connection for read-only routing (dry runs): never creates or writes the live DB."""
+        if self.db_path.exists():
+            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except BaseException:
+                conn.close()  # a broken existing DB is an error, never silently replaced by an empty one
+                raise
+            return conn
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SQLITE_DDL)
+        return conn
+
+    def _snapshot_task(self, conn: sqlite3.Connection, project: str, task_id: str) -> dict[str, Any]:
+        """Capture every row a dispatch can change for this task id, for exact rollback."""
+        key = (project, task_id)
+
+        def rows(table: str) -> list[dict[str, Any]]:
+            try:
+                return [dict(r) for r in conn.execute(
+                    f"SELECT * FROM {table} WHERE project = ? AND task_id = ?", key)]
+            except sqlite3.OperationalError:
+                return []
+
+        snap: dict[str, Any] = {
+            "tasks": rows("tasks"),
+            "task_routing": rows("task_routing"),
+            "task_goals": rows("task_goals"),
+            "max_event": conn.execute(
+                "SELECT COALESCE(MAX(event_id), 0) FROM task_events WHERE project = ? AND task_id = ?", key,
+            ).fetchone()[0],
+            "active": {},
+        }
+        for table, key_col in _EVIDENCE_TABLES:
+            try:
+                snap["active"][table] = (key_col, [r[0] for r in conn.execute(
+                    f"SELECT {key_col} FROM {table} WHERE project = ? AND task_id = ? "
+                    "AND COALESCE(superseded, 0) = 0", key)])
+            except sqlite3.OperationalError:
+                continue
+        return snap
+
+    def _restore_task(self, project: str, task_id: str, snap: dict[str, Any],
+                      owned_events: list[int], expected_row: dict[str, Any] | None) -> bool:
+        """Undo exactly this dispatch's writes in one transaction.
+
+        Only the event rows this dispatch created are deleted. If another writer has changed any
+        column of the persisted task row (even within the same second) or appended a newer event,
+        nothing is undone and False is returned.
+        """
+        key = (project, task_id)
+        try:
+            with self._machine() as machine:
+                conn = machine.connection
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        "SELECT * FROM tasks WHERE project = ? AND task_id = ?", key)
+                    row = cur.fetchone()
+                    if row is not None and expected_row is not None:
+                        cols = [c[0] for c in cur.description]
+                        if dict(zip(cols, row)) != expected_row:
+                            return False
+                    if owned_events:
+                        conn.execute(
+                            f"DELETE FROM task_events WHERE event_id IN ({', '.join('?' for _ in owned_events)})",
+                            owned_events,
+                        )
+                    for table in ("tasks", "task_routing", "task_goals"):
+                        try:
+                            conn.execute(f"DELETE FROM {table} WHERE project = ? AND task_id = ?", key)
+                        except sqlite3.OperationalError:
+                            continue
+                        for row in snap[table]:
+                            _insert_row(conn, table, row)
+                    for table, (key_col, ids) in snap["active"].items():
+                        if ids:
+                            conn.execute(
+                                f"UPDATE {table} SET superseded = 0 WHERE project = ? AND task_id = ? "
+                                f"AND {key_col} IN ({', '.join('?' for _ in ids)})",
+                                (*key, *ids),
+                            )
+                try:
+                    machine.publish_state()
+                except Exception as exc:
+                    _log(f"state republish after rollback failed: {exc}")
+                return True
+        except Exception as exc:
+            _log(f"could not roll back task {project}/{task_id}: {exc}")
+            return False
+
+    def _tool_dispatch(self, a: dict[str, Any]) -> dict[str, Any]:
+        cfg = load_config(self.config_path)
+        repo_root = resolve_repo_root(Path(a["repo"]).expanduser())
+        project = repo_root.name
+        task_id = a["task_id"]
+        goal = a["goal"].strip()
+        allowed_paths = tuple(a.get("allowed_paths") or ())
+        defaults = resolve_project_defaults(cfg, project)
+        tier = a.get("tier") if a.get("tier") is not None else int(defaults["tier"])
+        acceptance = a.get("acceptance_cmd") or defaults.get("acceptance_cmd")
+        requested = a.get("executor") or "auto"
+        dry_run = bool(a.get("dry_run", False))
+
+        route_rec = None
+        executor = requested
+        if requested == "auto":
+            if dry_run:
+                conn = self._routing_connection()
+                try:
+                    route_rec = suggest_route(conn, project=project, tier=tier, config=cfg,
+                                              packet_text=goal, repo_root=repo_root)
+                finally:
+                    conn.close()
+            else:
+                with self._machine() as machine:
+                    route_rec = suggest_route(machine.connection, project=project, tier=tier,
+                                              config=cfg, packet_text=goal, repo_root=repo_root)
+            executor = route_rec.recommended
+        model = a.get("model")
+        if model:
+            model = resolve_model_for_harness(executor, model, custom=cfg.harnesses)
+        elif route_rec is not None and route_rec.metrics.get("model"):
+            model = str(route_rec.metrics["model"])
+
+        warnings: list[str] = []
+        matched_skills: list[Any] = []
+        domain = route_rec.metrics.get("domain") if route_rec is not None else None
+        try:
+            matched_skills = match_skills(goal, cwd=repo_root, global_skills_dir=self.skills_dir, top_k=2)
+        except Exception as exc:
+            warnings.append(f"skill-match failed: {type(exc).__name__}: {exc}")
+
+        route_payload = {
+            "executor": executor,
+            "model": model,
+            "domain": domain,
+            "complexity_score": route_rec.metrics.get("complexity_score") if route_rec else None,
+            "profile": route_rec.metrics.get("profile") if route_rec else None,
+            "effort": route_rec.metrics.get("effort") if route_rec else None,
+            "reason": route_rec.reason if route_rec else f"explicit executor {executor} (pitloop_dispatch)",
+        }
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "task_id": task_id,
+                "project": project,
+                "branch": f"ocx/{task_id}",
+                "worktree": str(default_worktree_path(repo_root, task_id)),
+                "tier": tier,
+                "route": route_payload,
+                "skills": [_skill_name(s) for s in matched_skills],
+                "warnings": warnings,
+            }
+
+        with self._task_lock(project, task_id):
+            return self._dispatch_cut(
+                a, cfg, repo_root, project, task_id, goal, allowed_paths, tier, acceptance,
+                executor, model, route_rec, route_payload, domain, matched_skills, warnings,
+            )
+
+    def _dispatch_cut(
+        self, a: dict[str, Any], cfg: Any, repo_root: Path, project: str, task_id: str, goal: str,
+        allowed_paths: tuple[str, ...], tier: int, acceptance: str | None, executor: str,
+        model: str | None, route_rec: Any, route_payload: dict[str, Any], domain: str | None,
+        matched_skills: list[Any], warnings: list[str],
+    ) -> dict[str, Any]:
+        matched_lessons: list[dict[str, Any]] = []
+        contract = build_contract(
+            task_id=task_id,
+            project=project,
+            repo_root=str(repo_root),
+            goal=goal,
+            base_ref="HEAD",
+            branch=None,
+            worktree=None,
+            acceptance_cmd=acceptance,
+            allowed_paths=allowed_paths,
+            tier=tier,
+            executor=executor,
+            model=model,
+            custom_harnesses=cfg.harnesses,
+        )
+        worktree_path, branch, base_sha = create_worktree(repo_root, task_id, base_ref="HEAD")
+        snapshot: dict[str, Any] | None = None
+        task_created = False
+        owned_events: list[int] = []
+        created_row: dict[str, Any] | None = None
+        try:
+            contract = replace(contract, base_sha=base_sha, branch=branch, worktree=str(worktree_path))
+            contract_path = worktree_path.parent / f"{task_id}.ocx.json"
+            prompt_path = worktree_path.parent / f"{task_id}.prompt.md"
+            save_contract(contract, contract_path)
+            write_prompt_file(contract, prompt_path)
+            with self._machine() as machine:
+                snapshot = self._snapshot_task(machine.connection, project, task_id)
+                task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
+                task_created = True
+
+                def _capture_row() -> dict[str, Any] | None:
+                    cur = machine.connection.execute(
+                        "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (project, task_id))
+                    raw = cur.fetchone()
+                    if raw is None:
+                        return None
+                    return dict(zip((c[0] for c in cur.description), raw))
+
+                created_row = _capture_row()
+                owned_events = [r[0] for r in machine.connection.execute(
+                    "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
+                    (project, task_id, snapshot["max_event"]))]
+                # Drop any stale route left by a previous (archived) task with this id, then
+                # always record the route actually used, including explicit executor choices.
+                with machine.connection:
+                    machine.connection.execute(
+                        "DELETE FROM task_routing WHERE project = ? AND task_id = ?", (project, task_id))
+                task = machine.update_task_routing(
+                    task.project,
+                    task.task_id,
+                    domain=domain,
+                    complexity_score=route_payload["complexity_score"],
+                    profile=route_payload["profile"],
+                    effort=route_payload["effort"],
+                    routing_reason=route_payload["reason"],
+                )
+                created_row = _capture_row()
+                owned_events = [r[0] for r in machine.connection.execute(
+                    "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
+                    (project, task_id, snapshot["max_event"]))]
+                try:
+                    matched_lessons = match_lessons(
+                        machine.connection,
+                        repo=project,
+                        changed_paths=list(allowed_paths),
+                        domain=domain,
+                        top_k=3,
+                    )
+                except Exception as exc:
+                    warnings.append(f"lesson-match failed: {type(exc).__name__}: {exc}")
+                self._append_context(prompt_path, task, route_rec, matched_skills, matched_lessons)
+                machine.publish_state()
+        except BaseException as failure:
+            restored = True
+            if task_created and snapshot is not None:
+                restored = self._restore_task(project, task_id, snapshot, owned_events, created_row)
+            if not restored:
+                # Another writer changed this task after we created it: leave it and its worktree.
+                if isinstance(failure, Exception):
+                    raise ToolFailure(
+                        f"Dispatch failed ({type(failure).__name__}: {failure}), but {project}/{task_id} "
+                        "was modified concurrently, so it was left in place for manual review."
+                    ) from failure
+                raise
+            try:
+                remove_worktree(repo_root, worktree_path, branch=branch, base_ref="HEAD",
+                                force=True, delete_branch=True)
+            except Exception as exc:
+                _log(f"cleanup after failed dispatch left worktree {worktree_path}: {exc}")
+            raise
+
+        payload: dict[str, Any] = {
+            "dry_run": False,
+            "task": task.to_dict(),
+            "contract_path": str(contract_path),
+            "prompt_path": str(prompt_path),
+            "route": route_payload,
+            "skills": [_skill_name(s) for s in matched_skills],
+            "lessons": [str(entry.get("lesson_id") or "") for entry in matched_lessons],
+            "launched": False,
+            "warnings": warnings,
+        }
+        if a.get("launch", False):
+            launch = self._launch(project, task_id, executor, model)
+            payload["launch"] = launch
+            payload["launched"] = bool(launch.get("ok"))
+            fresh = self._reload_task(project, task_id)
+            if fresh is not None:
+                payload["task"] = fresh
+            elif isinstance(launch.get("task"), dict):
+                payload["task"] = launch["task"]
+            if not payload["launched"]:
+                raise ToolFailure(f"Task was cut but launch failed: {launch.get('error')}", payload)
+        return payload
+
+    def _reload_task(self, project: str, task_id: str) -> dict[str, Any] | None:
+        try:
+            with self._machine() as machine:
+                task = machine.get_task(project, task_id)
+                return task.to_dict() if task is not None else None
+        except Exception as exc:
+            _log(f"could not reload task {project}/{task_id}: {exc}")
+            return None
+
+    def _append_context(self, prompt_path: Path, task: Any, route_rec: Any,
+                        skills: list[Any], lessons: list[dict[str, Any]]) -> None:
+        lines: list[str] = []
+        if route_rec is not None:
+            lines.append(
+                f"- Route: {task.executor} ({task.model or 'default'}, "
+                f"profile={route_rec.metrics.get('profile') or 'standard'}, "
+                f"effort={route_rec.metrics.get('effort') or 'high'})"
+            )
+        lines.append(
+            "- Cheap delegation: use \x60pitloop delegate-run --class bulk-read|research\x60 "
+            "for large read-only exploration"
+        )
+        for skill in skills[:2]:
+            name = _skill_name(skill)
+            if name:
+                lines.append(f"- Skill: \x60{name}\x60 ({getattr(skill, 'path', '')})")
+        for lesson in lessons[:3]:
+            summary = str(lesson.get("summary") or "").strip()[:140]
+            if summary:
+                lines.append(f"- Lesson [{lesson.get('kind') or 'lesson'}]: {summary}")
+        text = prompt_path.read_text(encoding="utf-8")
+        if CONTEXT_MARKER not in text:
+            prompt_path.write_text(
+                text.rstrip() + f"\n\n{CONTEXT_MARKER}\n" + "\n".join(lines) + "\n", encoding="utf-8"
+            )
+
+    def _launch(self, project: str, task_id: str, executor: str, model: str | None) -> dict[str, Any]:
+        """Launch through the existing 'run --pool' path (backends.py / herdr.py)."""
+        argv = [
+            sys.executable, "-m", "ocx.cli",
+            "--db", str(self.db_path), "--state-out", str(self.state_path),
+            "run", task_id, "--project", project, "--pool", "--executor", executor, "--json",
+        ]
+        if model:
+            argv += ["--model", model]
+        if self.config_path is not None:
+            argv += ["--config-path", str(self.config_path)]
+        env = dict(os.environ)
+        package_parent = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = package_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        try:
+            proc = self.runner(argv, capture_output=True, text=True, timeout=120, env=env,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        out: dict[str, Any] = {"ok": proc.returncode == 0, "exit_code": proc.returncode}
+        stdout = (proc.stdout or "").strip()
+        if stdout:
+            try:
+                parsed = json.loads(stdout.splitlines()[-1])
+                if isinstance(parsed, dict):
+                    out["pane_id"] = parsed.get("pane_id")
+                    out["backend"] = parsed.get("backend")
+                    if isinstance(parsed.get("task"), dict):
+                        out["task"] = parsed["task"]
+            except ValueError:
+                pass
+        if proc.returncode != 0:
+            out["error"] = ((proc.stderr or "").strip() or stdout or f"exit {proc.returncode}")[-500:]
+        return out
+
+    # ---- tool: gate
+
+    def _acquire_review_lock(self, conn: sqlite3.Connection, project: str, task_id: str) -> str:
+        """Atomically claim the right to run a review round for this task."""
+        owner = uuid.uuid4().hex
+        conn.execute(_REVIEW_LOCK_DDL)
+        conn.commit()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND claimed_at < ?",
+                    (project, task_id, time.time() - REVIEW_LOCK_TTL_SEC),
+                )
+                conn.execute(
+                    "INSERT INTO mcp_review_locks (project, task_id, owner, claimed_at) VALUES (?, ?, ?, ?)",
+                    (project, task_id, owner, time.time()),
+                )
+        except sqlite3.IntegrityError:
+            raise ToolFailure(
+                f"A gate, review or dispatch for {project}/{task_id} is already in progress; "
+                "wait for it to finish."
+            ) from None
+        return owner
+
+    def _release_review_lock(self, conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> None:
+        try:
+            with conn:
+                conn.execute(
+                    "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND owner = ?",
+                    (project, task_id, owner),
+                )
+        except sqlite3.Error as exc:
+            _log(f"could not release review lock for {project}/{task_id}: {exc}")
+
+    @contextlib.contextmanager
+    def _task_lock(self, project: str, task_id: str) -> Any:
+        """Hold the per-task lock on a dedicated connection for the whole critical section."""
+        with self._machine() as lock_machine:
+            owner = self._acquire_review_lock(lock_machine.connection, project, task_id)
+            try:
+                yield
+            finally:
+                self._release_review_lock(lock_machine.connection, project, task_id, owner)
+
+    def _tool_gate(self, a: dict[str, Any]) -> dict[str, Any]:
+        from . import cli as ocx_cli  # lazy: only the gate needs receipts and transition helpers
+
+        cfg = load_config(self.config_path)
+        with self._machine() as probe:  # identity only; task state is read after the lock is held
+            identity = probe.find_task(a["task_id"], project=a.get("project"))
+        # Verify-only and full gates share one lock, so neither can mutate a task mid-review.
+        with self._task_lock(identity.project, identity.task_id):
+            with self._machine() as machine:
+                task = machine.find_task(identity.task_id, project=identity.project)
+                return self._gate_locked(machine, task, a, cfg, ocx_cli)
+
+    def _gate_locked(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
+                     cfg: Any, ocx_cli: Any) -> dict[str, Any]:
+        run_review = bool(a.get("run_review", False))
+        enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        task = ocx_cli._ensure_transition_ready(machine, task, "verifying", source="mcp:gate")
+        report = run_verification(task, allow_dirty=bool(a.get("allow_dirty", False)))
+        verification_id = save_verification(machine.connection, report)
+        machine.connection.commit()
+
+        run_critic, _skip_reason = should_run_critic(task.tier, force=run_review)
+        head_drift: dict[str, str | None] | None = None
+        if report.passed:
+            if not run_critic:
+                head_drift = self._head_drift(task, report.head_sha)
+                if head_drift is None:
+                    task = machine.transition_task(
+                        task.project, task.task_id, "ready_to_merge",
+                        source="mcp:gate:tier1", reason="Stage 1 checks passed (Tier 1 skips AI critic)",
+                    )
+                else:
+                    task = machine.transition_task(
+                        task.project, task.task_id, "needs_you", source="mcp:gate:drift",
+                        reason="HEAD moved after Stage 1 verification; re-run the gate",
+                    )
+            else:
+                task = machine.transition_task(
+                    task.project, task.task_id, "verifying",
+                    source="mcp:gate:pass",
+                    reason=f"Stage 1 passed ({len(report.checks)} checks) · ready for review",
+                )
+        else:
+            failed = ", ".join(c.name for c in report.checks if not c.passed)
+            task = machine.transition_task(
+                task.project, task.task_id, "failed",
+                source="mcp:gate:fail", reason=f"Stage 1 failed: {failed}",
+            )
+
+        receipt = ocx_cli._default_receipt_path(task)
+        ocx_cli._write_receipt_atomic(
+            receipt, project=task.project, task_id=task.task_id, tier=task.tier, section="verify",
+            section_payload={
+                "verification_id": verification_id,
+                "base_sha": report.base_sha,
+                "head_sha": report.head_sha,
+                "patch_id": report.patch_id,
+                "passed": report.passed,
+                "secret_count": len(report.secret_findings),
+                "scope_violation_count": len(report.scope_violations),
+                "checks": [c.to_dict() for c in report.checks],
+                "created_at": report.created_at,
+            },
+        )
+        payload: dict[str, Any] = {
+            "task_id": task.task_id,
+            "project": task.project,
+            "stage1": {
+                "passed": report.passed,
+                "verification_id": verification_id,
+                "base_sha": report.base_sha,
+                "head_sha": report.head_sha,
+                "checks": [{"name": c.name, "passed": c.passed, "summary": c.summary} for c in report.checks],
+            },
+            "receipt_path": str(receipt),
+            "stage2": None,
+        }
+        if head_drift is not None:
+            payload["head_drift"] = head_drift
+        if run_review:
+            if not report.passed:
+                payload["stage2"] = {"skipped": True, "reason": "Stage 1 failed"}
+            else:
+                try:
+                    payload["stage2"] = self._run_review(machine, task, a.get("reviewer"), report, cfg, ocx_cli)
+                except Exception as exc:
+                    # Keep Stage 1 results and the task's current state visible on any review failure.
+                    payload["state"] = machine.find_task(task.task_id, project=task.project).state
+                    if isinstance(exc, ToolFailure):
+                        exc.payload = {**payload, **exc.payload}
+                        raise
+                    raise ToolFailure(f"{type(exc).__name__}: {exc}", payload) from exc
+            task = machine.find_task(task.task_id, project=task.project)
+        payload["state"] = task.state
+        stage2 = payload["stage2"]
+        payload["passed"] = bool(
+            report.passed and head_drift is None
+            and (stage2 is None or (stage2.get("verdict") == "approve" and not stage2.get("head_drift")))
+        )
+        return payload
+
+    def _run_review(self, machine: TaskStateMachine, task: Any, reviewer: str | None,
+                    report: Any, cfg: Any, ocx_cli: Any) -> dict[str, Any]:
+        worktree = Path(task.worktree) if task.worktree else default_worktree_path(
+            Path(task.repo_root), task.task_id)
+        # Review exactly the commit range Stage 1 verified, never a newer HEAD.
+        base_sha, head_sha = report.base_sha, report.head_sha
+        drift = self._head_drift(task, head_sha)
+        if drift is not None:
+            raise ToolFailure(
+                "Worktree HEAD moved after Stage 1 verification; re-run the gate so the "
+                "verified commit and the reviewed commit match.",
+                {"head_drift": drift},
+            )
+        excludes = list(DEFAULT_REVIEW_EXCLUDES)
+        all_changed = get_changed_files(worktree, base_sha, head_sha)
+        excluded = match_excluded_paths(all_changed, excludes)
+        diff_text = get_review_diff(worktree, base_sha, head_sha, context_lines=3, exclude_globs=excludes)
+        if excluded:
+            manifest = format_excluded_manifest(worktree, excluded)
+            diff_text = manifest + "\n" + diff_text if diff_text.strip() else manifest
+        # Validate everything that can be rejected up front, before persisting "reviewing".
+        if not diff_text.strip():
+            raise CriticError("Empty diff: nothing to review")
+        prior = list_critic_reviews(machine.connection, task.project, task.task_id)
+        round_num = max(task.review_rounds, max((int(r.get("round_num", 0)) for r in prior), default=0)) + 1
+        max_rounds = default_max_rounds_for_tier(task.tier)
+        if round_num > max_rounds:
+            raise RoundCapError(
+                f"Review round {round_num} exceeds the automated cap ({max_rounds} for tier {task.tier}); "
+                "a human decision is required."
+            )
+        resolve_critic_target(
+            task.executor, reviewer=reviewer, custom_harnesses=cfg.harnesses,
+            available_fn=self.critic_available_fn,
+        )
+        prompt_sidecar = worktree.parent / f"{task.task_id}.prompt.md"
+        frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+
+        task = ocx_cli._ensure_transition_ready(machine, task, "reviewing", source="mcp:gate:review")
+        excluded_set = set(excluded)
+        try:
+            critic = run_critic_review(
+                task,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                diff_text=diff_text,
+                round_num=round_num,
+                max_rounds=max_rounds,
+                reviewer=reviewer,
+                verification_summary="Stage 1 verification passed=True",
+                frame_text=frame_text,
+                custom_harnesses=cfg.harnesses,
+                changed_files=[p for p in all_changed if p not in excluded_set],
+                require_coverage=True,
+                enforce_opposite_vendor=True,
+                runner=self.critic_runner,
+                available_fn=self.critic_available_fn,
+            )
+            review_id = save_critic_review(machine.connection, critic)
+            machine.connection.commit()
+        except Exception as exc:
+            try:  # clear any open transaction first so the recovery transition can BEGIN
+                machine.connection.rollback()
+            except sqlite3.Error as rollback_exc:
+                _log(f"rollback after failed review save failed: {rollback_exc}")
+            try:
+                machine.transition_task(
+                    task.project, task.task_id, "needs_you", source="mcp:gate:review-error",
+                    reason=f"Critic could not complete: {type(exc).__name__}: {exc}",
+                )
+            except Exception as recover_exc:
+                _log(f"could not move {task.project}/{task.task_id} out of reviewing: {recover_exc}")
+            raise ToolFailure(f"Critic review failed: {type(exc).__name__}: {exc}") from exc
+
+        target_state, target_reason = next_state_from_critic(critic, max_rounds=max_rounds, tier=task.tier)
+        drift_after = self._head_drift(task, head_sha)
+        if drift_after is not None and target_state == "ready_to_merge":
+            target_state = "needs_you"
+            target_reason = (
+                f"HEAD moved during review (verified {head_sha[:12]}, now "
+                f"{(drift_after['current_head'] or 'unknown')[:12]}); re-run the gate"
+            )
+        updated = machine.transition_task(
+            task.project, task.task_id, target_state,
+            source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,
+            review_rounds=max(task.review_rounds, critic.round_num),
+            last_review_lane=critic.reviewer,
+        )
+        ocx_cli._write_receipt_atomic(
+            ocx_cli._default_receipt_path(updated),
+            project=updated.project, task_id=updated.task_id, tier=updated.tier, section="review",
+            section_payload={
+                "review_id": review_id,
+                "round_num": critic.round_num,
+                "reviewer": critic.reviewer,
+                "model": critic.model,
+                "base_sha": critic.base_sha,
+                "head_sha": critic.head_sha,
+                "verdict": critic.verdict,
+                "summary": critic.summary,
+                "blocker_count": len(critic.blockers),
+                "note_count": len(critic.notes),
+                "excluded_file_count": len(excluded),
+                "excluded_paths": excluded[:50],
+                "truncated": False,
+                "override_reason": critic.override_reason,
+                "created_at": critic.created_at,
+            },
+        )
+        result: dict[str, Any] = {
+            "review_id": review_id,
+            "round_num": critic.round_num,
+            "reviewer": critic.reviewer,
+            "model": critic.model,
+            "verdict": critic.verdict,
+            "summary": critic.summary,
+            "blockers": [b.to_dict() for b in critic.blockers],
+            "notes": [n.to_dict() for n in critic.notes],
+            "state": updated.state,
+        }
+        if drift_after is not None:
+            result["head_drift"] = drift_after
+        return result
+
+    # ---- tool: status
+
+    def _pool_status(self, reserved: set[str]) -> dict[str, Any]:
+        missing = {"herdr": False}
+        base = self.pool_runner
+
+        def runner(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return base(*args, **kwargs)
+            except FileNotFoundError:
+                missing["herdr"] = True
+                raise
+
+        try:
+            slots = inspect_executor_pool(
+                tab_substr=resolve_pool_tab(None), reserved_panes=reserved, runner=runner)
+        except Exception as exc:  # Herdr erroring must not fail status
+            return {"available": False, "total": 0, "free": 0, "slots": [],
+                    "error": f"{type(exc).__name__}: {exc}"}
+        if missing["herdr"]:
+            return {"available": False, "total": 0, "free": 0, "slots": [],
+                    "error": "herdr binary not found on PATH"}
+        return {
+            "available": True,
+            "total": len(slots),
+            "free": sum(1 for s in slots if s.get("free")),
+            "slots": [
+                {"pane_id": s.get("pane_id"), "tab": s.get("tab_label"), "free": bool(s.get("free"))}
+                for s in slots
+            ],
+        }
+
+    def _tool_status(self, a: dict[str, Any]) -> dict[str, Any]:
+        project = a.get("project")
+        include_goals = a.get("include_goals", True)
+        payload: dict[str, Any] = {"tasks": [], "counts": {}}
+        if include_goals:
+            payload["goals"] = []
+        reserved: set[str] = set()
+        if self.db_path.exists():
+            with self._machine() as machine:
+                # Reservations come from every project; the project filter is display-only.
+                for t in machine.list_tasks(include_archived=False):
+                    if t.herdr_pane_id and t.state in ("running", "verifying", "reviewing"):
+                        reserved.add(t.herdr_pane_id)
+                    if project is not None and t.project != project:
+                        continue
+                    payload["tasks"].append({
+                        "project": t.project, "task_id": t.task_id, "state": t.state,
+                        "executor": t.executor, "model": t.model, "tier": t.tier,
+                        "branch": t.branch, "reason": t.reason, "pane_id": t.herdr_pane_id,
+                        "updated_at": t.updated_at,
+                    })
+                    payload["counts"][t.state] = payload["counts"].get(t.state, 0) + 1
+                if include_goals:
+                    payload["goals"] = [
+                        g.to_dict() for g in machine.list_goals()
+                        if project is None or g.project in (None, project)
+                    ]
+        if a.get("include_pool", True):
+            payload["pool"] = self._pool_status(reserved)
+        return payload
+
+
+def isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
+    """Take private copies of the protocol streams and re-point fds 0 and 1 away from them.
+
+    After this call, child processes inherit /dev/null as stdin and stderr as stdout, so
+    they cannot read client requests or write into the protocol stream.
+    """
+    proto_in = os.fdopen(os.dup(0), "rb")
+    proto_out = os.fdopen(os.dup(1), "wb")
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        os.dup2(devnull, 0)
+        try:
+            os.dup2(2, 1)
+        except OSError:  # stderr closed: fall back to /dev/null
+            os.dup2(devnull, 1)
+    finally:
+        os.close(devnull)
+    return proto_in, proto_out
+
+
+def main(argv: list[str] | None = None) -> int:
+    proto_in, proto_out = isolate_stdio()
+    server = PitloopMcpServer()
+    try:
+        server.serve(proto_in, proto_out)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
