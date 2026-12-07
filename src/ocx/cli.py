@@ -245,7 +245,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ),
         epilog=(
             "Advanced & plumbing commands (all callable directly):\n"
-            "  models, route, skill-match, delegate-run, learn, goal, profile, rollover,\n"
+            "  models, route, skill-match, delegate-run, learn, goal, profile, rollover, hook, mcp,\n"
             "  catchup, doctor, tokens, exec, bulk-read, graph, queue, autofix\n"
             "Run 'pitloop <command> --help' for command details."
             if is_pitloop
@@ -319,6 +319,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("profile", "Validate, apply (dry-run by default), sync, inspect, or eject a portable profile"),
         ("loop", "Validate, inspect, or stop bounded unattended wave loop runs"),
         ("learn", "Mine repeated review blockers, retrieve JIT lessons, approve/dismiss, or prune"),
+        ("hook", "Fail-open universal harness hook handler"),
+        ("mcp", "Serve Pitloop tools over MCP stdio"),
         ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
     ):
         add_kwargs: dict[str, Any] = {"description": help_text}
@@ -329,6 +331,15 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         if name == "init":
             command.add_argument("--dry-run", action="store_true", help="Report what would be initialized without writing files")
             command.add_argument("--force", action="store_true", help="Overwrite existing models.toml and config.json")
+            command.add_argument("--apply", action="store_true", help="Apply unified harness setup")
+            command.add_argument("--uninstall", action="store_true", help="Remove Pitloop harness integration")
+            command.add_argument("--harnesses", help="Comma-separated harnesses: claude,agy,codex")
+            command.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory")
+            command.add_argument("--bin", dest="pitloop_bin", default="pitloop", help="Pitloop executable for integrations")
+            command.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[])
+            command.add_argument("--min-lines", type=int, default=400)
+            command.add_argument("--no-hooks", action="store_true")
+            command.add_argument("--no-mcp", action="store_true")
             command.add_argument("--models-path", type=lambda value: Path(value).expanduser(), help="Custom models.toml path")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Custom config.json path")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -780,6 +791,17 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--dismiss", type=int, help="Dismiss a lesson ID permanently")
             command.add_argument("--prune", action="store_true", help="List stale 60d zero-catch checks and due 90d prose rules")
             command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "hook":
+            command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop"))
+            command.add_argument("--harness", default="auto", choices=("auto", "claude", "agy", "codex"))
+            command.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[])
+            command.add_argument("--min-lines", type=int, default=400)
+            command.add_argument("--threshold", type=int, default=48)
+            command.add_argument("--hard-cap", type=int, default=75)
+            command.add_argument("--leeway", type=float, default=600.0)
+            command.add_argument("--no-clear", action="store_true")
+            command.add_argument("--bin", dest="pitloop_bin")
+            command.add_argument("--state-dir", type=lambda v: Path(v).expanduser())
         elif name == "rollover":
             ro_sub = command.add_subparsers(dest="rollover_action", required=True)
             for sub_name, sub_help in (
@@ -4383,6 +4405,44 @@ def _rollover(arguments: argparse.Namespace) -> int:
     raise ValueError(f"Unknown rollover action: {action}")
 
 
+def _hook(arguments: argparse.Namespace) -> int:
+    resolved = arguments.harness
+    try:
+        from .universal_hook import detect_harness_from_payload, handle_universal_hook
+
+        payload = _read_rollover_stdin()
+        resolved = detect_harness_from_payload(payload, resolved)
+        resolved, result = handle_universal_hook(
+            arguments.event, payload, harness=resolved, db_path=arguments.db,
+            exclude_paths=arguments.exclude_paths, min_lines=arguments.min_lines,
+            threshold_pct=arguments.threshold, hard_cap_pct=arguments.hard_cap,
+            max_leeway_sec=arguments.leeway, spawn_clear=not arguments.no_clear,
+            pitloop_bin=arguments.pitloop_bin, state_dir=arguments.state_dir,
+        )
+        if result or resolved == "agy":
+            print(json.dumps(result, ensure_ascii=False))
+    except Exception:
+        if resolved == "agy":
+            try:
+                print("{}")
+            except Exception:
+                pass
+    return 0
+
+
+def serve_stdio(*, db_path: Path, state_out: Path) -> int:
+    """Bind the MCP server to isolated protocol streams and explicit state paths."""
+    from .mcp_server import PitloopMcpServer, isolate_stdio
+
+    proto_in, proto_out = isolate_stdio()
+    try:
+        with proto_in, proto_out:
+            PitloopMcpServer(db_path=db_path, state_path=state_out).serve(proto_in, proto_out)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    return 0
+
+
 def _init(arguments: argparse.Namespace) -> int:
     import shutil
     from .harnesses import BUILTIN_HARNESS_SPECS
@@ -4390,12 +4450,25 @@ def _init(arguments: argparse.Namespace) -> int:
     models_target = getattr(arguments, "models_path", None) or default_models_path()
     config_target = getattr(arguments, "config_path", None) or default_config_path()
     assert models_target is not None
-    dry_run = bool(getattr(arguments, "dry_run", False))
+    setup_requested = any((arguments.apply, arguments.uninstall, arguments.harnesses is not None,
+                           arguments.home_dir is not None))
+    dry_run = bool(arguments.dry_run or (setup_requested and not arguments.apply))
+    setup_result = None
+    if setup_requested:
+        from .universal_setup import setup_harnesses
+
+        setup_result = setup_harnesses(
+            home_dir=arguments.home_dir, pitloop_bin=arguments.pitloop_bin,
+            harnesses=arguments.harnesses.split(",") if arguments.harnesses is not None else None,
+            apply=arguments.apply and not arguments.dry_run, uninstall=arguments.uninstall,
+            with_hooks=not arguments.no_hooks, with_mcp=not arguments.no_mcp,
+            exclude_paths=arguments.exclude_paths, min_lines=arguments.min_lines,
+        )
     force = bool(getattr(arguments, "force", False))
 
     if models_target.exists() and not force:
         models_status = "kept_existing"
-    elif dry_run:
+    elif dry_run or arguments.uninstall:
         models_status = "would_initialize"
     else:
         models_target.parent.mkdir(parents=True, exist_ok=True)
@@ -4404,7 +4477,7 @@ def _init(arguments: argparse.Namespace) -> int:
 
     if config_target.exists() and not force:
         config_status = "kept_existing"
-    elif dry_run:
+    elif dry_run or arguments.uninstall:
         config_status = "would_initialize"
     else:
         save_default_config(config_target, overwrite=force)
@@ -4427,6 +4500,8 @@ def _init(arguments: argparse.Namespace) -> int:
         "tools": tools_found,
         "harnesses": harnesses_found,
     }
+    if setup_result is not None:
+        payload["setup"] = setup_result
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -4437,10 +4512,18 @@ def _init(arguments: argparse.Namespace) -> int:
             f"config.json={config_status} ({config_target})\n"
             f"  tools: git={tools_found['git']} python3={tools_found['python3']} · harnesses: {avail}"
         )
+        if setup_result is not None:
+            for action in setup_result["actions"]:
+                state = "changed" if action["changed"] else "unchanged"
+                print(f"  {prefix}{action['harness']} {action['kind']}: {state} ({action['path']})")
     return 0
 
 
 def _dispatch_command(arguments: argparse.Namespace) -> int:
+    if arguments.command == "hook":
+        return _hook(arguments)
+    if arguments.command == "mcp":
+        return serve_stdio(db_path=arguments.db, state_out=arguments.state_out)
     if arguments.command == "init":
         return _init(arguments)
     if arguments.command == "sync":
@@ -4554,6 +4637,9 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     """Run one OCX/Pitloop command and return its process exit code."""
     arguments = _parser(prog=prog).parse_args(argv)
+    # Hooks must remain fail-open even if unrelated local configuration is broken.
+    if arguments.command == "hook":
+        return _hook(arguments)
     try:
         active_custom = None
         cfg_override = getattr(arguments, "config_path", None)

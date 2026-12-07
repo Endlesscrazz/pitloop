@@ -334,7 +334,7 @@ def _consume_pending_handoff(
         from_sess = str(data.get("from_session") or "").strip()
         if session_id and from_sess and session_id == from_sess:
             # Never consume or inject back into the pre-clear conversation.
-            return None
+            continue
         candidate.unlink(missing_ok=True)
         age = now - float(data.get("ts") or 0.0)
         if age <= _PENDING_TTL_SEC and found is None:

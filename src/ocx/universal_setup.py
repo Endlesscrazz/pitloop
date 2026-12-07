@@ -1,0 +1,185 @@
+"""Idempotent, opt-in harness hooks and MCP setup using only the standard library."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+import copy
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+from typing import Any
+
+from .harness_hooks import _atomic_write_text
+
+_MCP_START = "# managed-by:pitloop-mcp:start"
+_MCP_END = "# managed-by:pitloop-mcp:end"
+_HARNESSES = ("claude", "agy", "codex")
+_EVENTS = {"PreToolUse": "pre-tool", "Stop": "stop", "SessionStart": "session-start",
+           "PreInvocation": "pre-invocation", "SubagentStart": "subagent-start",
+           "SubagentStop": "subagent-stop"}
+
+
+def _managed_command(value: Any, pitloop_bin: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return False
+    return (len(words) >= 3
+            and (words[0] == pitloop_bin or Path(words[0]).name in ("pitloop", "ocx2", "ocx"))
+            and (words[1:3] == ["rollover", "handle"] or words[1:3] == ["hook", "--event"]))
+
+
+def _clean_entries(entries: list[Any], pitloop_bin: str) -> list[Any]:
+    cleaned = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            if _managed_command(entry.get("command"), pitloop_bin):
+                continue
+            if isinstance(entry.get("hooks"), list):
+                nested = _clean_entries(entry["hooks"], pitloop_bin)
+                if entry["hooks"] and not nested:
+                    continue
+                entry["hooks"] = nested
+        cleaned.append(entry)
+    return cleaned
+
+
+def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
+           uninstall: bool, exclude_paths: Sequence[str], min_lines: int) -> dict[str, Any]:
+    updated = copy.deepcopy(document)
+    if harness == "agy":
+        updated.pop("pitloop-rollover", None)
+        updated.pop("pitloop", None)
+        if uninstall:
+            return updated
+        hooks: dict[str, Any] = {"enabled": True}
+        updated["pitloop"] = hooks
+        events = ("PreToolUse", "Stop", "SessionStart", "PreInvocation")
+    else:
+        hooks = updated.get("hooks", {})
+        if not isinstance(hooks, dict):
+            raise ValueError("Expected hooks to be an object")
+        # Filter individual commands so mixed user/Pitloop groups keep user hooks.
+        for event, entries in list(hooks.items()):
+            if isinstance(entries, list):
+                cleaned = _clean_entries(entries, pitloop_bin)
+                if cleaned or not entries:
+                    hooks[event] = cleaned
+                else:
+                    del hooks[event]
+        if uninstall:
+            if not hooks:
+                updated.pop("hooks", None)
+            return updated
+        updated["hooks"] = hooks
+        events = ("PreToolUse", "Stop", "SessionStart")
+        if harness == "claude":
+            events += ("SubagentStart", "SubagentStop")
+    matcher = {"claude": "Read|Bash", "agy": "read_file|view_file|run_command",
+               "codex": "Bash|shell|Read"}[harness]
+    for event in events:
+        words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
+        if event == "PreToolUse":
+            words += ["--min-lines", str(min_lines)]
+        for path in exclude_paths:
+            words += ["--exclude-path", str(path)]
+        command = {"type": "command", "command": shlex.join(words) + " || true", "timeout": 10}
+        entry = command if harness == "agy" else {"matcher": "", "hooks": [command]}
+        if event == "PreToolUse":
+            entry["matcher"] = matcher
+        entries = hooks.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Expected {event} hooks to be a list")
+        entries.append(entry)
+    return updated
+
+
+def _codex_mcp(raw: str, pitloop_bin: str, uninstall: bool) -> str:
+    # The managed block includes its separator so uninstall restores original bytes.
+    pattern = re.compile(r"(?:\n\n)?^" + re.escape(_MCP_START) + r"\n.*?^"
+                         + re.escape(_MCP_END) + r"\n?", re.MULTILINE | re.DOTALL)
+    if raw.count(_MCP_START) != raw.count(_MCP_END) or raw.count(_MCP_START) > 1:
+        raise ValueError("Invalid Pitloop MCP fence in Codex config")
+    if len(list(pattern.finditer(raw))) != raw.count(_MCP_START):
+        raise ValueError("Invalid Pitloop MCP fence in Codex config")
+    stripped = pattern.sub("", raw)
+    if uninstall:
+        return stripped
+    # Never append a duplicate unmanaged TOML table or overwrite its contents.
+    if re.search(r'^\s*\[\s*mcp_servers\s*\.\s*(?:pitloop|"pitloop"|\'pitloop\')\s*\]', stripped, re.MULTILINE):
+        raise ValueError("Unmanaged mcp_servers.pitloop table in Codex config")
+    block = (f'{_MCP_START}\n[mcp_servers.pitloop]\n'
+             f'command = {json.dumps(pitloop_bin, ensure_ascii=False)}\nargs = ["mcp"]\n'
+             f'startup_timeout_sec = 20\ntool_timeout_sec = 120\n{_MCP_END}\n')
+    return stripped + ("\n\n" if stripped else "") + block
+
+
+def setup_harnesses(*, home_dir: Path | None = None, pitloop_bin: str = "pitloop",
+                    harnesses: Sequence[str] | None = None, apply: bool = False,
+                    uninstall: bool = False, with_hooks: bool = True, with_mcp: bool = True,
+                    exclude_paths: Sequence[str] = (), min_lines: int = 400,
+                    which_fn: Callable[[str], str | None] = shutil.which) -> dict[str, Any]:
+    """Plan all edits before writing; report an action for every selected target."""
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    selected = list(dict.fromkeys(h.strip().lower() for h in harnesses)) if harnesses else [
+        h for h in _HARNESSES if which_fn(h) is not None]
+    if not selected:
+        selected = list(_HARNESSES)
+    if any(h not in _HARNESSES for h in selected):
+        raise ValueError(f"Unsupported harnesses: {selected}")
+    hook_paths = {"claude": ".claude/settings.json", "agy": ".gemini/config/hooks.json",
+                  "codex": ".codex/hooks.json"}
+    mcp_paths = {"claude": ".claude.json", "agy": ".gemini/config/mcp_config.json",
+                 "codex": ".codex/config.toml"}
+    plans = []
+    for harness in selected:
+        for kind, enabled, paths in (("hooks", with_hooks, hook_paths), ("mcp", with_mcp, mcp_paths)):
+            if not enabled:
+                continue
+            target = home / paths[harness]
+            exists = target.is_file()
+            raw = ""
+            if exists:
+                with target.open(encoding="utf-8", newline="") as source:
+                    raw = source.read()
+            if kind == "mcp" and harness == "codex":
+                rendered = _codex_mcp(raw, pitloop_bin, uninstall)
+                changed = rendered != raw
+            else:
+                document = json.loads(raw) if raw.strip() else {}
+                if not isinstance(document, dict):
+                    raise ValueError(f"Expected JSON object in {target}")
+                updated = copy.deepcopy(document)
+                if kind == "hooks":
+                    updated = _hooks(document, harness, pitloop_bin, uninstall, exclude_paths, min_lines)
+                else:
+                    servers = updated.get("mcpServers", {})
+                    if not isinstance(servers, dict):
+                        raise ValueError(f"Expected mcpServers object in {target}")
+                    if uninstall:
+                        servers.pop("pitloop", None)
+                        if not servers:
+                            updated.pop("mcpServers", None)
+                    else:
+                        servers["pitloop"] = {"type": "stdio", "command": pitloop_bin, "args": ["mcp"]}
+                        updated["mcpServers"] = servers
+                changed = document != updated
+                rendered = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
+            plans.append((target, rendered, {"harness": harness, "kind": kind, "path": str(target),
+                          "existed_before": exists, "changed": changed, "applied": bool(apply and changed),
+                          "mode": "uninstall" if uninstall else "install", "backup_path": None}))
+    for target, rendered, action in plans:
+        if apply and action["changed"]:
+            if action["existed_before"]:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                backup = target.with_name(f"{target.name}.pre-pitloop-{stamp}")
+                shutil.copy2(target, backup)
+                action["backup_path"] = str(backup)
+            _atomic_write_text(target, rendered)
+    return {"dry_run": not apply, "uninstall": uninstall, "harnesses": selected,
+            "actions": [action for _, _, action in plans]}

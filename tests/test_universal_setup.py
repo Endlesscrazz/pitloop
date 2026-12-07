@@ -1,0 +1,268 @@
+"""Hermetic installation, migration, and public CLI integration checks."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+from ocx import cli, harness_hooks
+from ocx.universal_setup import setup_harnesses
+
+
+class UniversalSetupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="universal-setup-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.harnesses = ("claude", "agy", "codex")
+        self.bin = "/opt/pit loop/pitloop"
+        self.toml = '# keep comment\nmodel = "demo"\n\n[projects."/tmp/demo"]\ntrust_level = "trusted"\n'
+        self.documents = {
+            ".claude/settings.json": {"permissions": {"allow": ["Read"]}, "hooks": {
+                "Stop": [{"matcher": "", "hooks": [
+                    {"type": "command", "command": "guard stop"},
+                    {"type": "command", "command": "pitloop rollover handle --harness claude --event stop"}]}],
+                "PreToolUse": [{"matcher": "Read", "hooks": [
+                    {"type": "command", "command": "guard read"}]}]}},
+            ".gemini/config/hooks.json": {"guardrails": {"enabled": True, "Stop": []},
+                                           "pitloop-rollover": {"enabled": True}},
+            ".codex/hooks.json": {"hooks": {"Stop": [
+                {"matcher": "", "hooks": [{"type": "command", "command": "guard stop"}]},
+                {"matcher": "", "hooks": [{"type": "command", "command": "pitloop hook --event stop || true"}]}]}},
+            ".claude.json": {"theme": "dark", "mcpServers": {"other": {"command": "other"}}},
+            ".gemini/config/mcp_config.json": {"mcpServers": {"other": {"command": "other"}}},
+        }
+
+    def setup(self, **options):
+        return setup_harnesses(home_dir=self.home, harnesses=self.harnesses,
+                               pitloop_bin=self.bin, **options)
+
+    def seed(self):
+        for name, document in self.documents.items():
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(document))
+        (self.home / ".codex/config.toml").write_text(self.toml)
+
+    def read(self, name):
+        return json.loads((self.home / name).read_text())
+
+    def test_dry_run_writes_nothing_and_missing_uninstall_is_noop(self):
+        result = self.setup()
+        self.assertEqual(len(result["actions"]), 6)
+        self.assertTrue(all(a["changed"] and not a["applied"] for a in result["actions"]))
+        self.assertEqual(list(self.home.iterdir()), [])
+        result = self.setup(apply=True, uninstall=True)
+        self.assertFalse(any(a["changed"] for a in result["actions"]))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_install_backup_migrate_reapply_and_uninstall(self):
+        self.seed()
+        originals = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        result = self.setup(apply=True, exclude_paths=["/tmp/excluded space"], min_lines=450)
+        for action in result["actions"]:
+            self.assertTrue(action["applied"])
+            self.assertEqual(Path(action["backup_path"]).read_bytes(), originals[Path(action["path"])])
+        agy = self.read(".gemini/config/hooks.json")
+        self.assertNotIn("pitloop-rollover", agy)
+        self.assertEqual(agy["guardrails"], self.documents[".gemini/config/hooks.json"]["guardrails"])
+        for harness, path, events in (
+            ("claude", ".claude/settings.json", {"PreToolUse", "Stop", "SessionStart", "SubagentStart", "SubagentStop"}),
+            ("agy", ".gemini/config/hooks.json", {"PreToolUse", "Stop", "SessionStart", "PreInvocation"}),
+            ("codex", ".codex/hooks.json", {"PreToolUse", "Stop", "SessionStart"}),
+        ):
+            hooks = self.read(path)["pitloop" if harness == "agy" else "hooks"]
+            self.assertEqual(set(hooks) - {"enabled"}, events)
+            for event in events:
+                entries = hooks[event]
+                commands = entries if harness == "agy" else [c for e in entries for c in e["hooks"]]
+                owned = [c["command"] for c in commands if " hook --event " in c["command"]]
+                self.assertEqual(len(owned), 1)
+                tokens = shlex.split(owned[0])
+                self.assertEqual(tokens[0], self.bin)
+                self.assertEqual(tokens[-4:], ["--exclude-path", "/tmp/excluded space", "||", "true"])
+                if event == "PreToolUse":
+                    self.assertIn("450", tokens)
+            if harness != "agy":
+                self.assertIn("guard stop", json.dumps(hooks))
+        for path in (".claude.json", ".gemini/config/mcp_config.json"):
+            servers = self.read(path)["mcpServers"]
+            self.assertEqual(servers["pitloop"], {"type": "stdio", "command": self.bin, "args": ["mcp"]})
+            self.assertEqual(servers["other"], {"command": "other"})
+        raw = (self.home / ".codex/config.toml").read_text()
+        self.assertTrue(raw.startswith(self.toml))
+        table = tomllib.loads(raw)["mcp_servers"]["pitloop"]
+        self.assertEqual(table, {"command": self.bin, "args": ["mcp"], "startup_timeout_sec": 20, "tool_timeout_sec": 120})
+        installed = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        again = self.setup(apply=True, exclude_paths=["/tmp/excluded space"], min_lines=450)
+        self.assertFalse(any(a["changed"] for a in again["actions"]))
+        self.assertEqual(installed, {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()})
+        self.setup(apply=True, uninstall=True)
+        expected = copy.deepcopy(self.documents)
+        expected[".claude/settings.json"]["hooks"]["Stop"][0]["hooks"].pop()
+        expected[".codex/hooks.json"]["hooks"]["Stop"].pop()
+        expected[".gemini/config/hooks.json"].pop("pitloop-rollover")
+        for name, document in expected.items():
+            self.assertEqual(self.read(name), document)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), self.toml)
+        self.assertFalse(any(a["changed"] for a in self.setup(apply=True, uninstall=True)["actions"]))
+
+    def test_component_selection_and_autodetection(self):
+        result = setup_harnesses(home_dir=self.home, which_fn=lambda h: "/bin/agy" if h == "agy" else None,
+                                 with_hooks=False, apply=True)
+        self.assertEqual(result["harnesses"], ["agy"])
+        self.assertEqual(len(result["actions"]), 1)
+        self.assertFalse((self.home / ".gemini/config/hooks.json").exists())
+        self.assertEqual(len(self.setup(with_mcp=False)["actions"]), 3)
+        self.assertEqual(self.setup(with_hooks=False, with_mcp=False)["actions"], [])
+        with self.assertRaises(ValueError):
+            setup_harnesses(home_dir=self.home, harnesses=["unknown"], apply=True)
+
+    def test_invalid_config_does_not_partially_apply(self):
+        target = self.home / ".codex/config.toml"
+        target.parent.mkdir()
+        target.write_text('[mcp_servers.pitloop]\ncommand = "custom"\n')
+        with self.assertRaisesRegex(ValueError, "Unmanaged"):
+            self.setup(apply=True)
+        self.assertEqual(list(self.home.rglob("*")), [target.parent, target])
+        target.write_text("# managed-by:pitloop-mcp:start\n")
+        with self.assertRaisesRegex(ValueError, "fence"):
+            self.setup(apply=True)
+        target.unlink()
+        (self.home / ".claude.json").write_text("[]")
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            self.setup(apply=True)
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+
+    def test_preserves_non_pitloop_hook_commands(self):
+        target = self.home / ".codex/hooks.json"
+        target.parent.mkdir()
+        hooks = {"hooks": {"Stop": [{"command": "echo 'pitloop hook --event stop'"},
+                                     {"command": "other rollover handle"}]}}
+        target.write_text(json.dumps(hooks))
+        self.setup(apply=True)
+        self.setup(apply=True, uninstall=True)
+        self.assertEqual(self.read(".codex/hooks.json"), hooks)
+
+    def test_codex_preserves_original_bytes_without_final_newline(self):
+        target = self.home / ".codex/config.toml"
+        target.parent.mkdir()
+        for original in ("", "# comment", self.toml + "\n\n", self.toml.replace("\n", "\r\n")):
+            with self.subTest(original=original):
+                target.write_bytes(original.encode())
+                self.setup(apply=True)
+                self.assertFalse(any(a["changed"] for a in self.setup(apply=True)["actions"]))
+                self.setup(apply=True, uninstall=True)
+                self.assertEqual(target.read_bytes(), original.encode())
+
+
+class UniversalCliTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="unified-cli-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OCX_", "PITLOOP_", "CLAUDE_"))}
+        self.env.update(HOME=str(self.home), PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+                        XDG_CONFIG_HOME=str(self.home / "cfg"), XDG_DATA_HOME=str(self.home / "data"))
+        self.prefix = [sys.executable, "-m", "pitloop", "--db", str(self.home / "db.sqlite"),
+                       "--state-out", str(self.home / "state.json")]
+
+    def run_cli(self, args, stdin=""):
+        result = subprocess.run(self.prefix + args, input=stdin, capture_output=True, text=True,
+                                env=self.env, cwd=self.home, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_hook_native_untargeted_targeted_excluded_and_garbage(self):
+        large = self.home / "large.txt"
+        large.write_text("line\n" * 401)
+        payload = {"workspacePaths": [str(self.home)], "toolCall": {"name": "read_file", "args": {"Path": str(large)}}}
+        args = ["hook", "--event", "pre-tool"]
+        self.assertEqual(json.loads(self.run_cli(args, json.dumps(payload)))["decision"], "deny")
+        payload["toolCall"]["args"]["StartLine"] = 1
+        self.assertEqual(json.loads(self.run_cli(args, json.dumps(payload))), {})
+        del payload["toolCall"]["args"]["StartLine"]
+        self.assertEqual(json.loads(self.run_cli(args + ["--exclude-path", str(self.home)], json.dumps(payload))), {})
+        for raw in ("garbage", "[]", "null", ""):
+            self.assertEqual(self.run_cli(args, raw), "")
+            self.assertEqual(json.loads(self.run_cli(args + ["--harness", "agy"], raw)), {})
+        self.assertFalse((self.home / "db.sqlite").exists())
+
+    def test_hook_runtime_error_is_fail_open(self):
+        args = cli._parser().parse_args(["hook", "--event", "pre-tool", "--harness", "agy"])
+        with patch("ocx.universal_hook.handle_universal_hook", side_effect=RuntimeError("broken")), \
+                patch("ocx.cli._read_rollover_stdin", return_value={}), patch("builtins.print") as emit:
+            self.assertEqual(cli._hook(args), 0)
+            emit.assert_called_once_with("{}")
+
+    def test_mcp_initialize_and_tools_list(self):
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+        output = self.run_cli(["mcp"], "".join(json.dumps(r) + "\n" for r in requests))
+        responses = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "pitloop")
+        self.assertEqual({t["name"] for t in responses[1]["result"]["tools"]},
+                         {"pitloop_delegate", "pitloop_dispatch", "pitloop_gate", "pitloop_status"})
+
+    def test_mcp_forwards_paths(self):
+        with patch("ocx.mcp_server.isolate_stdio") as streams, patch("ocx.mcp_server.PitloopMcpServer") as server:
+            streams.return_value = (unittest.mock.MagicMock(), unittest.mock.MagicMock())
+            cli.main(["mcp", "--db", str(self.home / "custom.db"), "--state-out", str(self.home / "custom.json")])
+            server.assert_called_once_with(db_path=self.home / "custom.db", state_path=self.home / "custom.json")
+
+    def test_init_dry_run_apply_and_uninstall(self):
+        args = ["init", "--home", str(self.home), "--harnesses", "claude,agy,codex", "--json",
+                "--models-path", str(self.home / "models.toml"), "--config-path", str(self.home / "config.json")]
+        result = json.loads(self.run_cli(args))
+        self.assertTrue(result["setup"]["dry_run"])
+        self.assertEqual(list(self.home.iterdir()), [])
+        result = json.loads(self.run_cli(args + ["--apply", "--dry-run"]))
+        self.assertTrue(result["setup"]["dry_run"])
+        self.assertEqual(list(self.home.iterdir()), [])
+        result = json.loads(self.run_cli(args + ["--apply"]))
+        self.assertTrue(all(a["applied"] for a in result["setup"]["actions"]))
+        result = json.loads(self.run_cli(args + ["--apply"]))
+        self.assertFalse(any(a["changed"] for a in result["setup"]["actions"]))
+        self.run_cli(args + ["--uninstall", "--apply"])
+        self.assertNotIn("pitloop", self.read_mcp())
+
+    def read_mcp(self):
+        return json.loads((self.home / ".claude.json").read_text()).get("mcpServers", {})
+
+    def test_legacy_init_does_not_setup_harnesses_and_help(self):
+        with patch("ocx.universal_setup.setup_harnesses") as setup, patch("builtins.print"):
+            self.assertEqual(cli.main(["init", "--dry-run", "--models-path", str(self.home / "models"),
+                                       "--config-path", str(self.home / "config"), "--json"]), 0)
+            setup.assert_not_called()
+        help_text = self.run_cli(["--help"])
+        self.assertIn("rollover, hook, mcp,", help_text)
+        self.assertIn("{init,cut,run,verify,review,clean,status,loop,...}", help_text)
+
+
+class PendingHandoffRegressionTests(unittest.TestCase):
+    def test_same_session_marker_does_not_hide_other_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pending = Path(temporary)
+            keys = harness_hooks._pending_keys("/demo", "pane")
+            for matching_index in (0, 1):
+                for index, key in enumerate(keys):
+                    (pending / f"{key}.json").write_text(json.dumps({
+                        "from_session": "current" if index == matching_index else "previous", "ts": 10}))
+                found = harness_hooks._consume_pending_handoff(
+                    pending_dir=pending, cwd="/demo", pane_id="pane", session_id="current", now_epoch=11)
+                self.assertEqual(found["from_session"], "previous")
+                self.assertEqual(list(pending.iterdir()), [])
+            marker = pending / f"{keys[0]}.json"
+            marker.write_text(json.dumps({"from_session": "current", "ts": 10}))
+            self.assertIsNone(harness_hooks._consume_pending_handoff(
+                pending_dir=pending, cwd="/demo", pane_id="pane", session_id="current", now_epoch=11))
+            self.assertTrue(marker.exists())
