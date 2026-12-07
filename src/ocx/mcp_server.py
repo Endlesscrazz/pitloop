@@ -102,11 +102,12 @@ class ToolFailure(Exception):
 class FrameError(Exception):
     """A frame could not be read safely; reply with this error and keep serving."""
 
-    def __init__(self, code: int, message: str, framing: str) -> None:
+    def __init__(self, code: int, message: str, framing: str, *, fatal: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.framing = framing
+        self.fatal = fatal  # framing is lost: reply once, then stop reading this stream
 
 
 class _MethodNotFound(Exception):
@@ -226,8 +227,6 @@ def validate_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]
 
     An omitted key is fine for optional fields. An explicit null is never valid.
     """
-    if arguments is None:
-        arguments = {}
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be an object")
     props: dict[str, Any] = schema.get("properties", {})
@@ -272,53 +271,59 @@ def validate_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]
 
 # --------------------------------------------------------------------------- framing
 
-def _drain(stream: BinaryIO, count: int) -> None:
-    """Discard up to count bytes in constant memory."""
-    remaining = count
-    while remaining > 0:
-        chunk = stream.read(min(remaining, 65536))
-        if not chunk:
-            return
-        remaining -= len(chunk)
-
-
 def read_message(stream: BinaryIO) -> tuple[bytes | None, str]:
     """Read one frame. Returns (body, framing); body None means end of input.
 
-    Raises FrameError for frames that cannot be read safely.
+    Raises FrameError for frames that cannot be read safely. A fatal FrameError means the
+    framing is lost and the caller should reply once and stop reading.
     """
     while True:
         line = stream.readline(MAX_FRAME_BYTES + 2)
         if not line:
             return None, "ndjson"
-        if len(line) > MAX_FRAME_BYTES and not line.endswith(b"\n"):
-            while True:  # discard the rest of the oversized line
-                rest = stream.readline(65536)
-                if not rest or rest.endswith(b"\n"):
-                    break
+        terminated = line.endswith(b"\n")
+        payload = line[:-1] if terminated else line
+        if payload.endswith(b"\r"):
+            payload = payload[:-1]
+        if len(payload) > MAX_FRAME_BYTES:
+            if not terminated and len(line) >= MAX_FRAME_BYTES + 2:
+                while True:  # discard the rest of the oversized line
+                    rest = stream.readline(65536)
+                    if not rest or rest.endswith(b"\n"):
+                        break
             raise FrameError(INVALID_REQUEST, "Frame exceeds the maximum size", "ndjson")
-        stripped = line.strip()
+        stripped = payload.strip()
         if not stripped:
             continue
         if not stripped.lower().startswith(b"content-length:"):
             return stripped, "ndjson"
         raw_length = stripped.split(b":", 1)[1].strip()
-        length = int(raw_length) if raw_length.isascii() and raw_length.isdigit() else None
+        digits_ok = raw_length.isascii() and raw_length.isdigit()
+        # Check the digit count before int(): a huge digit string must never reach int().
+        if digits_ok and (len(raw_length) > 12 or int(raw_length) > MAX_FRAME_BYTES):
+            raise FrameError(
+                INVALID_REQUEST, "Content-Length exceeds the maximum frame size", "lsp", fatal=True)
+        saw_blank = False
         for _ in range(MAX_HEADER_LINES):  # consume remaining headers up to the blank line
             header = stream.readline(65536)
-            if not header or not header.strip():
+            if not header:
+                raise FrameError(PARSE_ERROR, "Truncated frame headers", "lsp", fatal=True)
+            if not header.strip():
+                saw_blank = True
                 break
-        if length is None:
+        if not saw_blank:
+            raise FrameError(
+                INVALID_REQUEST, "Too many header lines without a blank separator", "lsp", fatal=True)
+        if not digits_ok:
             raise FrameError(INVALID_REQUEST, "Invalid Content-Length header", "lsp")
-        if length > MAX_FRAME_BYTES:
-            _drain(stream, length)
-            raise FrameError(INVALID_REQUEST, "Content-Length exceeds the maximum frame size", "lsp")
+        length = int(raw_length)
         body = stream.read(length)
         if len(body) != length:
             raise FrameError(
                 PARSE_ERROR,
                 f"Truncated frame: expected {length} bytes, received {len(body)}",
                 "lsp",
+                fatal=True,
             )
         return body, "lsp"
 
@@ -469,7 +474,9 @@ class PitloopMcpServer:
         if handler is None:
             raise _InvalidParams(f"Unknown tool: {name!r}")
         try:
-            arguments = validate_arguments(_TOOL_SCHEMAS[name], params.get("arguments"))
+            # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
+            arguments = validate_arguments(
+                _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
             with contextlib.redirect_stdout(sys.stderr):
                 payload = handler(arguments)
             return _tool_result(payload, is_error=False)
@@ -487,6 +494,8 @@ class PitloopMcpServer:
                 body, framing = read_message(stdin)
             except FrameError as exc:
                 write_message(stdout, _error(None, exc.code, exc.message), exc.framing)
+                if exc.fatal:
+                    return
                 continue
             if body is None:
                 return
@@ -591,13 +600,14 @@ class PitloopMcpServer:
     def _routing_connection(self) -> sqlite3.Connection:
         """A connection for read-only routing (dry runs): never creates or writes the live DB."""
         if self.db_path.exists():
+            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
             try:
-                conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
                 conn.row_factory = sqlite3.Row
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-                return conn
-            except sqlite3.Error:
-                pass
+            except BaseException:
+                conn.close()  # a broken existing DB is an error, never silently replaced by an empty one
+                raise
+            return conn
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         conn.executescript(SQLITE_DDL)
@@ -632,18 +642,28 @@ class PitloopMcpServer:
                 continue
         return snap
 
-    def _restore_task(self, project: str, task_id: str, snap: dict[str, Any]) -> None:
-        """Put back exactly the pre-dispatch rows (or remove a fresh task) in one transaction."""
+    def _restore_task(self, project: str, task_id: str, snap: dict[str, Any],
+                      owned_events: list[int], expected: tuple[str, str] | None) -> bool:
+        """Undo exactly this dispatch's writes in one transaction.
+
+        Only the event rows this dispatch created are deleted. If another writer has changed the
+        task row since we created it, nothing is undone and False is returned.
+        """
         key = (project, task_id)
         try:
             with self._machine() as machine:
                 conn = machine.connection
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(
-                        "DELETE FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
-                        (*key, snap["max_event"]),
-                    )
+                    current = conn.execute(
+                        "SELECT updated_at, state FROM tasks WHERE project = ? AND task_id = ?", key).fetchone()
+                    if current is not None and (current[0], current[1]) != expected:
+                        return False
+                    if owned_events:
+                        conn.execute(
+                            f"DELETE FROM task_events WHERE event_id IN ({', '.join('?' for _ in owned_events)})",
+                            owned_events,
+                        )
                     for table in ("tasks", "task_routing", "task_goals"):
                         try:
                             conn.execute(f"DELETE FROM {table} WHERE project = ? AND task_id = ?", key)
@@ -662,8 +682,10 @@ class PitloopMcpServer:
                     machine.publish_state()
                 except Exception as exc:
                     _log(f"state republish after rollback failed: {exc}")
+                return True
         except Exception as exc:
             _log(f"could not roll back task {project}/{task_id}: {exc}")
+            return False
 
     def _tool_dispatch(self, a: dict[str, Any]) -> dict[str, Any]:
         cfg = load_config(self.config_path)
@@ -701,7 +723,6 @@ class PitloopMcpServer:
 
         warnings: list[str] = []
         matched_skills: list[Any] = []
-        matched_lessons: list[dict[str, Any]] = []
         domain = route_rec.metrics.get("domain") if route_rec is not None else None
         try:
             matched_skills = match_skills(goal, cwd=repo_root, global_skills_dir=self.skills_dir, top_k=2)
@@ -731,6 +752,19 @@ class PitloopMcpServer:
                 "warnings": warnings,
             }
 
+        with self._task_lock(project, task_id):
+            return self._dispatch_cut(
+                a, cfg, repo_root, project, task_id, goal, allowed_paths, tier, acceptance,
+                executor, model, route_rec, route_payload, domain, matched_skills, warnings,
+            )
+
+    def _dispatch_cut(
+        self, a: dict[str, Any], cfg: Any, repo_root: Path, project: str, task_id: str, goal: str,
+        allowed_paths: tuple[str, ...], tier: int, acceptance: str | None, executor: str,
+        model: str | None, route_rec: Any, route_payload: dict[str, Any], domain: str | None,
+        matched_skills: list[Any], warnings: list[str],
+    ) -> dict[str, Any]:
+        matched_lessons: list[dict[str, Any]] = []
         contract = build_contract(
             task_id=task_id,
             project=project,
@@ -749,6 +783,8 @@ class PitloopMcpServer:
         worktree_path, branch, base_sha = create_worktree(repo_root, task_id, base_ref="HEAD")
         snapshot: dict[str, Any] | None = None
         task_created = False
+        owned_events: list[int] = []
+        created_marker: tuple[str, str] | None = None
         try:
             contract = replace(contract, base_sha=base_sha, branch=branch, worktree=str(worktree_path))
             contract_path = worktree_path.parent / f"{task_id}.ocx.json"
@@ -759,6 +795,10 @@ class PitloopMcpServer:
                 snapshot = self._snapshot_task(machine.connection, project, task_id)
                 task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
                 task_created = True
+                created_marker = (task.updated_at, task.state)
+                owned_events = [r[0] for r in machine.connection.execute(
+                    "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
+                    (project, task_id, snapshot["max_event"]))]
                 # Drop any stale route left by a previous (archived) task with this id, then
                 # always record the route actually used, including explicit executor choices.
                 with machine.connection:
@@ -785,9 +825,18 @@ class PitloopMcpServer:
                     warnings.append(f"lesson-match failed: {type(exc).__name__}: {exc}")
                 self._append_context(prompt_path, task, route_rec, matched_skills, matched_lessons)
                 machine.publish_state()
-        except BaseException:
+        except BaseException as failure:
+            restored = True
             if task_created and snapshot is not None:
-                self._restore_task(project, task_id, snapshot)
+                restored = self._restore_task(project, task_id, snapshot, owned_events, created_marker)
+            if not restored:
+                # Another writer changed this task after we created it: leave it and its worktree.
+                if isinstance(failure, Exception):
+                    raise ToolFailure(
+                        f"Dispatch failed ({type(failure).__name__}: {failure}), but {project}/{task_id} "
+                        "was modified concurrently, so it was left in place for manual review."
+                    ) from failure
+                raise
             try:
                 remove_worktree(repo_root, worktree_path, branch=branch, base_ref="HEAD",
                                 force=True, delete_branch=True)
@@ -910,7 +959,8 @@ class PitloopMcpServer:
                 )
         except sqlite3.IntegrityError:
             raise ToolFailure(
-                f"A review for {project}/{task_id} is already in progress; wait for it to finish."
+                f"A gate, review or dispatch for {project}/{task_id} is already in progress; "
+                "wait for it to finish."
             ) from None
         return owner
 
@@ -924,20 +974,27 @@ class PitloopMcpServer:
         except sqlite3.Error as exc:
             _log(f"could not release review lock for {project}/{task_id}: {exc}")
 
+    @contextlib.contextmanager
+    def _task_lock(self, project: str, task_id: str) -> Any:
+        """Hold the per-task lock on a dedicated connection for the whole critical section."""
+        with self._machine() as lock_machine:
+            owner = self._acquire_review_lock(lock_machine.connection, project, task_id)
+            try:
+                yield
+            finally:
+                self._release_review_lock(lock_machine.connection, project, task_id, owner)
+
     def _tool_gate(self, a: dict[str, Any]) -> dict[str, Any]:
         from . import cli as ocx_cli  # lazy: only the gate needs receipts and transition helpers
 
         cfg = load_config(self.config_path)
-        run_review = bool(a.get("run_review", False))
-        with self._machine() as machine:
-            task = machine.find_task(a["task_id"], project=a.get("project"))
-            owner = (self._acquire_review_lock(machine.connection, task.project, task.task_id)
-                     if run_review else None)
-            try:
+        with self._machine() as probe:  # identity only; task state is read after the lock is held
+            identity = probe.find_task(a["task_id"], project=a.get("project"))
+        # Verify-only and full gates share one lock, so neither can mutate a task mid-review.
+        with self._task_lock(identity.project, identity.task_id):
+            with self._machine() as machine:
+                task = machine.find_task(identity.task_id, project=identity.project)
                 return self._gate_locked(machine, task, a, cfg, ocx_cli)
-            finally:
-                if owner is not None:
-                    self._release_review_lock(machine.connection, task.project, task.task_id, owner)
 
     def _gate_locked(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
                      cfg: Any, ocx_cli: Any) -> dict[str, Any]:
@@ -1089,10 +1146,17 @@ class PitloopMcpServer:
             review_id = save_critic_review(machine.connection, critic)
             machine.connection.commit()
         except Exception as exc:
-            machine.transition_task(
-                task.project, task.task_id, "needs_you", source="mcp:gate:review-error",
-                reason=f"Critic could not complete: {type(exc).__name__}: {exc}",
-            )
+            try:  # clear any open transaction first so the recovery transition can BEGIN
+                machine.connection.rollback()
+            except sqlite3.Error as rollback_exc:
+                _log(f"rollback after failed review save failed: {rollback_exc}")
+            try:
+                machine.transition_task(
+                    task.project, task.task_id, "needs_you", source="mcp:gate:review-error",
+                    reason=f"Critic could not complete: {type(exc).__name__}: {exc}",
+                )
+            except Exception as recover_exc:
+                _log(f"could not move {task.project}/{task.task_id} out of reviewing: {recover_exc}")
             raise ToolFailure(f"Critic review failed: {type(exc).__name__}: {exc}") from exc
 
         target_state, target_reason = next_state_from_critic(critic, max_rounds=max_rounds, tier=task.tier)

@@ -24,7 +24,7 @@ from ocx.delegate_runner import DelegationRunResult
 from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
 from ocx.schema import CriticReport
-from ocx.worktree import remove_worktree
+from ocx.worktree import default_worktree_path, remove_worktree
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -1354,6 +1354,321 @@ class StatusBlockerTests(McpTestCase):
             payload, _ = self.call("pitloop_status", {})
         self.assertTrue(payload["pool"]["available"])
         self.assertEqual((payload["pool"]["total"], payload["pool"]["free"]), (1, 1))
+
+
+# --------------------------------------------------------------------------- round 2 blockers
+
+class Round2GateLockTests(McpTestCase):
+    prepared = GateBlockerTests.prepared
+
+    def test_verify_only_gate_cannot_mutate_a_task_during_an_active_review(self) -> None:
+        self.prepared()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_critic(t, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return self.critic_report(t, kwargs)
+
+        first: dict = {}
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=slow_critic):
+            worker = threading.Thread(target=lambda: first.update(
+                reply=self.server.handle_message(tool_call("pitloop_gate", {"task_id": "task-one", "run_review": True}))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(30))
+                before = self.rows("SELECT state, updated_at FROM tasks")
+                payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"}, server=self.new_server())
+                self.assertTrue(is_error)
+                self.assertIn("already in progress", payload["error"])
+                self.assertEqual(self.rows("SELECT state, updated_at FROM tasks"), before)
+                self.assertEqual(before[0][0], "reviewing")
+                self.assertEqual(self.rows("SELECT * FROM verifications WHERE passed = 1").__len__(), 1)
+            finally:
+                release.set()
+                worker.join(30)
+        self.assertFalse(first["reply"]["result"]["isError"])
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    def test_review_is_blocked_while_a_verify_only_gate_holds_the_lock(self) -> None:
+        self.prepared()
+        entered, release = threading.Event(), threading.Event()
+        real = mcp_server.run_verification
+
+        def slow_verify(t, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return real(t, **kwargs)
+
+        first: dict = {}
+        with mock.patch.object(mcp_server, "run_verification", side_effect=slow_verify):
+            worker = threading.Thread(target=lambda: first.update(
+                reply=self.server.handle_message(tool_call("pitloop_gate", {"task_id": "task-one"}))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(30))
+                runner = mock.Mock()
+                other = self.new_server()
+                other.critic_runner = runner
+                payload, is_error = self.call(
+                    "pitloop_gate", {"task_id": "task-one", "run_review": True}, server=other)
+                self.assertTrue(is_error)
+                self.assertIn("already in progress", payload["error"])
+                runner.assert_not_called()
+            finally:
+                release.set()
+                worker.join(30)
+        self.assertFalse(first["reply"]["result"]["isError"])
+
+    # ---- blocker 3: failed review insert
+
+    def test_failed_review_insert_rolls_back_and_reaches_needs_you(self) -> None:
+        self.prepared()
+
+        def broken_save(conn, report):
+            conn.execute("BEGIN IMMEDIATE")  # leaves a transaction open, as a failed write can
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=lambda t, **k: self.critic_report(t, k)), \
+                mock.patch.object(mcp_server, "save_critic_review", side_effect=broken_save):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("disk I/O error", payload["error"])
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("needs_you",)])
+        self.assertEqual(self.rows("SELECT * FROM critic_reviews"), [])
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    def test_real_sqlite_insert_failure_reaches_needs_you_and_releases_the_lock(self) -> None:
+        self.prepared()
+
+        def poisoned(t, **kwargs):
+            report = self.critic_report(t, kwargs)
+            return CriticReport(**{**report.__dict__, "summary": "bad " + chr(0xD800)})
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=poisoned):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("needs_you",)])
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+        # the task is actionable again: a later gate is not wedged by a stuck "reviewing"
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=lambda t, **k: self.critic_report(t, k)):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+
+
+class Round2DispatchTests(McpTestCase):
+    def sabotage(self, action) -> mock._patch:
+        calls = {"n": 0}
+
+        def fail_publish(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                action()
+            raise RuntimeError("publish failed")
+
+        return mock.patch.object(mcp_server.TaskStateMachine, "publish_state", side_effect=fail_publish)
+
+    def test_rollback_keeps_unrelated_concurrent_events(self) -> None:
+        repo = self.make_repo()
+        extra = {}
+
+        def concurrent_event() -> None:
+            with self.server._machine() as other:
+                other.connection.execute(
+                    "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+                    "VALUES ('demo-repo', 'task-one', NULL, 'queued', 'unrelated', 'kept', '2099-01-01T00:00:00+00:00')")
+                other.connection.commit()
+                extra["id"] = other.connection.execute("SELECT MAX(event_id) FROM task_events").fetchone()[0]
+
+        with self.sabotage(concurrent_event):
+            payload, is_error = self.call(
+                "pitloop_dispatch", {"task_id": "task-one", "repo": str(repo), "goal": "g", "executor": "claude"})
+        self.assertTrue(is_error)
+        self.assertIn("publish failed", payload["error"])
+        self.assertEqual(self.rows("SELECT * FROM tasks"), [])
+        self.assertEqual(self.rows("SELECT event_id, source FROM task_events"), [(extra["id"], "unrelated")])
+        self.assertFalse(default_worktree_path(repo, "task-one").exists())
+
+    def test_rollback_never_clobbers_a_task_another_writer_changed(self) -> None:
+        repo = self.make_repo()
+
+        def concurrent_transition() -> None:
+            with self.server._machine() as other:
+                other.transition_task("demo-repo", "task-one", "running", source="cli",
+                                      reason="started elsewhere", publish=False)
+
+        with self.sabotage(concurrent_transition):
+            payload, is_error = self.call(
+                "pitloop_dispatch", {"task_id": "task-one", "repo": str(repo), "goal": "g", "executor": "claude"})
+        self.assertTrue(is_error)
+        self.assertIn("modified concurrently", payload["error"])
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("running",)])
+        self.assertEqual(len(self.rows("SELECT * FROM task_events")), 2)
+        self.assertTrue(default_worktree_path(repo, "task-one").is_dir())
+
+    def test_concurrent_dispatch_of_the_same_task_is_blocked_by_the_task_lock(self) -> None:
+        repo = self.make_repo()
+        entered, release = threading.Event(), threading.Event()
+        original = PitloopMcpServer._append_context
+
+        def blocker(self_, *args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return original(self_, *args, **kwargs)
+
+        first: dict = {}
+        args = {"task_id": "task-one", "repo": str(repo), "goal": "g", "executor": "claude"}
+        with mock.patch.object(PitloopMcpServer, "_append_context", autospec=True, side_effect=blocker):
+            worker = threading.Thread(target=lambda: first.update(
+                reply=self.server.handle_message(tool_call("pitloop_dispatch", args))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(30))
+                payload, is_error = self.call("pitloop_dispatch", args, server=self.new_server())
+                self.assertTrue(is_error)
+                self.assertIn("already in progress", payload["error"])
+                # the half-dispatched task is not visible as launchable to another gate either
+                payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"}, server=self.new_server())
+                self.assertTrue(is_error)
+                self.assertIn("already in progress", payload["error"])
+            finally:
+                release.set()
+                worker.join(30)
+        self.assertFalse(first["reply"]["result"]["isError"])
+        self.assertEqual(len(self.rows("SELECT * FROM tasks")), 1)
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    def test_dry_run_with_a_corrupt_existing_db_is_an_error_and_never_replaced(self) -> None:
+        repo = self.make_repo()
+        self.db.write_bytes(b"this is not a sqlite database" * 50)
+        before = self.db.read_bytes()
+        payload, is_error = self.call(
+            "pitloop_dispatch", {"task_id": "dry-corrupt", "repo": str(repo), "goal": "g", "dry_run": True})
+        self.assertTrue(is_error, payload)
+        self.assertIn("database", payload["error"].lower())
+        self.assertEqual(self.db.read_bytes(), before)
+
+
+class Round2FramingTests(McpTestCase):
+    def serve(self, raw: bytes, max_frame: int | None = None) -> list[tuple[dict, str]]:
+        out = io.BytesIO()
+        limit = mock.patch.object(mcp_server, "MAX_FRAME_BYTES", max_frame) if max_frame else contextlib.nullcontext()
+        with limit:
+            self.server.serve(io.BytesIO(raw), out)
+        stream = io.BytesIO(out.getvalue())
+        frames = []
+        while True:
+            body, framing = mcp_server.read_message(stream)
+            if body is None:
+                return frames
+            frames.append((json.loads(body), framing))
+
+    def test_huge_digit_content_length_is_an_error_not_a_crash(self) -> None:
+        ping = json.dumps(rpc("ping", request_id=2)).encode()
+        for digits in (b"9" * 13, b"9" * 5000):
+            raw = b"Content-Length: " + digits + b"\r\n\r\n" + ping + b"\n"
+            frames = self.serve(raw)
+            self.assertEqual(len(frames), 1, len(digits))
+            self.assertEqual(frames[0][0]["error"]["code"], -32600)
+            self.assertEqual(frames[0][1], "lsp")
+
+    def test_oversized_content_length_on_an_open_pipe_replies_and_stops_without_waiting(self) -> None:
+        read_fd, write_fd = os.pipe()
+        reader = os.fdopen(read_fd, "rb")
+        out = io.BytesIO()
+        thread = threading.Thread(target=self.server.serve, args=(reader, out), daemon=True)
+        try:
+            os.write(write_fd, b"Content-Length: " + str(mcp_server.MAX_FRAME_BYTES + 1).encode() + b"\r\n\r\n")
+            thread.start()
+            thread.join(10)  # the write end stays open: a draining server would hang here
+            self.assertFalse(thread.is_alive(), "server waited for an oversized body on an open pipe")
+        finally:
+            os.close(write_fd)
+            thread.join(10)
+            reader.close()
+        body, framing = mcp_server.read_message(io.BytesIO(out.getvalue()))
+        self.assertEqual(framing, "lsp")
+        self.assertEqual(json.loads(body)["error"]["code"], -32600)
+
+    def test_missing_blank_header_separator_terminates_framing(self) -> None:
+        ping = json.dumps(rpc("ping", request_id=2)).encode()
+        headers = b"".join(b"X-Pad-%d: 1\r\n" % i for i in range(mcp_server.MAX_HEADER_LINES + 5))
+        raw = b"Content-Length: " + str(len(ping)).encode() + b"\r\n" + headers + ping
+        frames = self.serve(raw)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0]["error"]["code"], -32600)
+        self.assertNotIn("result", frames[0][0])
+
+    def test_headers_ending_at_eof_without_a_blank_line_are_rejected(self) -> None:
+        frames = self.serve(b"Content-Length: 10\r\nX-One: 1\r\n")
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0]["error"]["code"], -32700)
+
+    def test_ndjson_exact_limit_passes_and_limit_plus_one_is_rejected(self) -> None:
+        limit = 200
+
+        def ping_of_size(size: int, request_id: int) -> bytes:
+            base = {"jsonrpc": "2.0", "id": request_id, "method": "ping", "params": {"p": ""}}
+            pad = size - len(json.dumps(base, separators=(",", ":")))
+            base["params"]["p"] = "x" * pad
+            raw = json.dumps(base, separators=(",", ":")).encode()
+            self.assertEqual(len(raw), size)
+            return raw
+
+        follow_up = json.dumps(rpc("ping", request_id=99), separators=(",", ":")).encode()
+        for eol in (b"\n", b"\r\n"):
+            ok = self.serve(ping_of_size(limit, 1) + eol + follow_up + eol, max_frame=limit)
+            self.assertEqual([f[0].get("id") for f in ok], [1, 99], eol)
+            self.assertTrue(all("result" in f[0] for f in ok), eol)
+            over = self.serve(ping_of_size(limit + 1, 1) + eol + follow_up + eol, max_frame=limit)
+            self.assertEqual(over[0][0]["error"]["code"], -32600, eol)
+            self.assertEqual(over[1][0]["id"], 99, eol)
+
+    def test_ndjson_far_over_the_limit_is_discarded_and_the_next_frame_is_served(self) -> None:
+        follow_up = json.dumps(rpc("ping", request_id=7)).encode()
+        frames = self.serve(b"y" * 1000 + b"\n" + follow_up + b"\n", max_frame=100)
+        self.assertEqual(frames[0][0]["error"]["code"], -32600)
+        self.assertEqual(frames[1][0]["id"], 7)
+
+    def test_explicit_null_or_non_object_arguments_never_reach_a_handler(self) -> None:
+        handler = mock.Mock(return_value={"ok": True})
+        self.server._handlers["pitloop_status"] = handler
+        for bad in (None, [], "x", 5):
+            reply = self.server.handle_message(rpc("tools/call", {"name": "pitloop_status", "arguments": bad}))
+            self.assertTrue(reply["result"]["isError"], bad)
+            self.assertIn("arguments must be an object", json.loads(reply["result"]["content"][0]["text"])["error"])
+        handler.assert_not_called()
+        # an omitted key is still fine
+        reply = self.server.handle_message(rpc("tools/call", {"name": "pitloop_status"}))
+        self.assertFalse(reply["result"]["isError"])
+        handler.assert_called_once()
+
+    def test_inherited_stdout_of_a_plain_child_is_kept_off_the_protocol_stream(self) -> None:
+        script = self.tmp / "isolated.py"
+        script.write_text(
+            "import subprocess, sys\n"
+            "from ocx import mcp_server\n"
+            "proto_in, proto_out = mcp_server.isolate_stdio()\n"
+            "subprocess.run([sys.executable, '-c', \"print('NOISE')\"])\n"
+            "child = subprocess.run([sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))'],\n"
+            "                       capture_output=True, text=True)\n"
+            "mcp_server.write_message(proto_out, {'jsonrpc': '2.0', 'id': 1, 'result': {'stdin': child.stdout.strip()}}, 'ndjson')\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, PYTHONPATH=str(SRC_DIR))
+        done = subprocess.run(
+            [sys.executable, str(script)], input=b"client-bytes-the-child-must-not-see\n",
+            capture_output=True, env=env, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        self.assertIn(b"NOISE", done.stderr)
+        self.assertNotIn(b"NOISE", done.stdout)
+        frames = [json.loads(line) for line in done.stdout.decode().splitlines()]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["jsonrpc"], "2.0")
+        self.assertEqual(frames[0]["result"]["stdin"], "''")  # the child saw /dev/null, not client bytes
 
 
 if __name__ == "__main__":
