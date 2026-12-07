@@ -21,9 +21,20 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from .schema import default_db_path
 
-DEFAULT_MAX_PARALLEL_TESTS = 2
+DEFAULT_MAX_PARALLEL_TESTS = 0
+OPT_IN_MAX_PARALLEL_TESTS = 2
 DEFAULT_PORT_STEP = 100
 DEFAULT_PORT_SLOTS = 20
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV
+
+
+def is_port_offset_enabled() -> bool:
+    """Return True only when deterministic port-offset injection is opted in."""
+    return _env_flag("PITLOOP_AUTO_PORTS") or _env_flag("PITLOOP_TEST_GUARD")
 
 
 class TestSlotTimeoutError(TimeoutError):
@@ -46,16 +57,18 @@ def compute_port_offset(
 
 
 def resolve_max_parallel_tests(override: int | None = None) -> int:
-    """Resolve max concurrent test runs per repo (<= 0 disables gating)."""
+    """Resolve max concurrent test runs per repo (0/disabled by default; opt-in via env)."""
     if override is not None:
         return int(override)
     raw = os.environ.get("PITLOOP_MAX_PARALLEL_TESTS", "").strip()
-    if not raw:
-        return DEFAULT_MAX_PARALLEL_TESTS
-    try:
-        return int(raw)
-    except ValueError:
-        return DEFAULT_MAX_PARALLEL_TESTS
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            return DEFAULT_MAX_PARALLEL_TESTS
+    if _env_flag("PITLOOP_TEST_GUARD"):
+        return OPT_IN_MAX_PARALLEL_TESTS
+    return DEFAULT_MAX_PARALLEL_TESTS
 
 
 def _repo_lock_dir(repo_key: str, lock_dir: Path | None = None) -> Path:

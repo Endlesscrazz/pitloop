@@ -20,7 +20,12 @@ from typing import Any
 from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
-from .test_guard import TestSlotTimeoutError, acquire_test_slot, compute_port_offset
+from .test_guard import (
+    TestSlotTimeoutError,
+    acquire_test_slot,
+    compute_port_offset,
+    is_port_offset_enabled,
+)
 
 
 class VerificationError(RuntimeError):
@@ -569,8 +574,9 @@ def run_shell_check(
             )
             sub_env = dict(os.environ)
             if port_offset is not None:
-                sub_env["PITLOOP_PORT_OFFSET"] = str(int(port_offset))
-                sub_env["OCX_PORT_OFFSET"] = str(int(port_offset))
+                # Never overwrite a caller-leased port offset already present in the environment.
+                sub_env.setdefault("PITLOOP_PORT_OFFSET", str(int(port_offset)))
+                sub_env.setdefault("OCX_PORT_OFFSET", str(int(port_offset)))
             with slot_cm:
                 proc = subprocess.Popen(
                     argv,
@@ -717,7 +723,11 @@ def run_verification(
         else task.acceptance_cmd
     )
     task_repo_key = task.repo_root or task.project
-    task_port_offset = compute_port_offset(task.project, task.task_id)
+    task_port_offset = (
+        compute_port_offset(task.project, task.task_id)
+        if is_port_offset_enabled()
+        else None
+    )
     if effective_acceptance:
         acc_log = worktree.parent / f"{task.task_id}.verify-acceptance.log" if worktree.parent.is_dir() else None
         checks.append(run_shell_check(

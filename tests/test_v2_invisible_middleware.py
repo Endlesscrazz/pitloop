@@ -283,14 +283,48 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
                 self.assertIsNotNone(row)
                 self.assertIn("outcome=archived", str(row[0]))
 
-            self.assertIn("PITLOOP_PORT_OFFSET=", prompt_text)
+            self.assertNotIn("PITLOOP_PORT_OFFSET=", prompt_text)
             self.assertIn("pitloop delegate-run", prompt_text)
 
-    def test_parallel_test_slot_guard_port_offset_and_orphan_cleanup(self) -> None:
+    def test_parallel_test_slot_guard_is_opt_in_and_preserves_caller_ports(self) -> None:
         import time
         from ocx.shunt import run_quiet_command
-        from ocx.test_guard import TestSlotTimeoutError, acquire_test_slot, compute_port_offset
+        from ocx.test_guard import (
+            OPT_IN_MAX_PARALLEL_TESTS,
+            TestSlotTimeoutError,
+            acquire_test_slot,
+            compute_port_offset,
+            is_port_offset_enabled,
+            resolve_max_parallel_tests,
+        )
         from ocx.verifier import run_shell_check
+
+        # Default behavior: test slot gating and auto port-offset injection are OFF
+        with mock.patch.dict(
+            os.environ,
+            {"PITLOOP_TEST_GUARD": "", "PITLOOP_MAX_PARALLEL_TESTS": "", "PITLOOP_AUTO_PORTS": ""},
+            clear=False,
+        ):
+            self.assertEqual(resolve_max_parallel_tests(), 0)
+            self.assertFalse(is_port_offset_enabled())
+
+        # Opt-in via PITLOOP_TEST_GUARD=1 enables both bounded slots and port offsets
+        with mock.patch.dict(
+            os.environ,
+            {"PITLOOP_TEST_GUARD": "1", "PITLOOP_MAX_PARALLEL_TESTS": "", "PITLOOP_AUTO_PORTS": ""},
+            clear=False,
+        ):
+            self.assertEqual(resolve_max_parallel_tests(), OPT_IN_MAX_PARALLEL_TESTS)
+            self.assertTrue(is_port_offset_enabled())
+
+        # Explicit PITLOOP_MAX_PARALLEL_TESTS overrides without enabling auto ports
+        with mock.patch.dict(
+            os.environ,
+            {"PITLOOP_TEST_GUARD": "", "PITLOOP_MAX_PARALLEL_TESTS": "4", "PITLOOP_AUTO_PORTS": ""},
+            clear=False,
+        ):
+            self.assertEqual(resolve_max_parallel_tests(), 4)
+            self.assertFalse(is_port_offset_enabled())
 
         off1 = compute_port_offset("repo-a", "task-1")
         off2 = compute_port_offset("repo-a", "task-1")
@@ -300,25 +334,53 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lock_dir = root / "locks"
-            # Hold the single slot and verify a second caller times out cleanly
+            # Disabled by default: multiple concurrent acquisitions do not block
+            with mock.patch.dict(
+                os.environ,
+                {"PITLOOP_TEST_GUARD": "", "PITLOOP_MAX_PARALLEL_TESTS": ""},
+                clear=False,
+            ):
+                with acquire_test_slot("repo-a", lock_dir=lock_dir) as s1:
+                    with acquire_test_slot("repo-a", lock_dir=lock_dir) as s2:
+                        self.assertIsNone(s1)
+                        self.assertIsNone(s2)
+
+            # Hold the single slot when explicitly enabled and verify a second caller times out cleanly
             with acquire_test_slot("repo-a", max_slots=1, lock_dir=lock_dir, wait_timeout_sec=1.0) as slot:
                 self.assertEqual(slot, 0)
                 with self.assertRaises(TestSlotTimeoutError):
                     with acquire_test_slot("repo-a", max_slots=1, lock_dir=lock_dir, wait_timeout_sec=0.15, poll_interval_sec=0.02):
                         pass
 
-            # Verify PITLOOP_PORT_OFFSET is injected into acceptance subprocess
-            chk = run_shell_check(
-                "acceptance",
-                'echo "OFFSET=$PITLOOP_PORT_OFFSET"',
-                root,
-                repo_key="repo-a",
-                port_offset=300,
-                max_parallel_tests=1,
-                lock_dir=lock_dir,
-            )
-            self.assertTrue(chk.passed, chk.output_excerpt)
-            self.assertIn("OFFSET=300", chk.output_excerpt)
+            # Verify PITLOOP_PORT_OFFSET is injected when port_offset is passed and env is unset
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PITLOOP_PORT_OFFSET", None)
+                os.environ.pop("OCX_PORT_OFFSET", None)
+                chk = run_shell_check(
+                    "acceptance",
+                    'echo "OFFSET=$PITLOOP_PORT_OFFSET"',
+                    root,
+                    repo_key="repo-a",
+                    port_offset=300,
+                    max_parallel_tests=1,
+                    lock_dir=lock_dir,
+                )
+                self.assertTrue(chk.passed, chk.output_excerpt)
+                self.assertIn("OFFSET=300", chk.output_excerpt)
+
+            # Caller-leased PITLOOP_PORT_OFFSET in env is never overwritten
+            with mock.patch.dict(os.environ, {"PITLOOP_PORT_OFFSET": "5500"}, clear=False):
+                chk_keep = run_shell_check(
+                    "acceptance",
+                    'echo "OFFSET=$PITLOOP_PORT_OFFSET"',
+                    root,
+                    repo_key="repo-a",
+                    port_offset=300,
+                    max_parallel_tests=1,
+                    lock_dir=lock_dir,
+                )
+                self.assertTrue(chk_keep.passed, chk_keep.output_excerpt)
+                self.assertIn("OFFSET=5500", chk_keep.output_excerpt)
 
             # Verify timed-out test command kills spawned child process group (no orphans)
             pid_file = root / "child.pid"

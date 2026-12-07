@@ -1276,7 +1276,11 @@ def _cut(arguments: argparse.Namespace) -> int:
                 try:
                     from .lessons import match_lessons
                     from .skill_match import match_skills
-                    from .test_guard import compute_port_offset
+                    from .test_guard import (
+                        compute_port_offset,
+                        is_port_offset_enabled,
+                        resolve_max_parallel_tests,
+                    )
 
                     matched_skills = match_skills(
                         goal, cwd=repo_root, top_k=2,
@@ -1292,7 +1296,6 @@ def _cut(arguments: argparse.Namespace) -> int:
                         ),
                         top_k=3,
                     )
-                    port_offset = compute_port_offset(task.project, task.task_id)
                     lines: list[str] = []
                     if route_rec is not None:
                         lines.append(
@@ -1300,7 +1303,15 @@ def _cut(arguments: argparse.Namespace) -> int:
                             f"profile={route_rec.metrics.get('profile') or 'standard'}, "
                             f"effort={route_rec.metrics.get('effort') or 'high'})"
                         )
-                    lines.append(f"- Test isolation: PITLOOP_PORT_OFFSET={port_offset} (bounded per-repo test slots active)")
+                    slot_limit = resolve_max_parallel_tests()
+                    if is_port_offset_enabled() or slot_limit > 0:
+                        iso_parts: list[str] = []
+                        if is_port_offset_enabled():
+                            port_offset = compute_port_offset(task.project, task.task_id)
+                            iso_parts.append(f"PITLOOP_PORT_OFFSET={port_offset}")
+                        if slot_limit > 0:
+                            iso_parts.append(f"max_parallel_tests={slot_limit}")
+                        lines.append(f"- Test isolation (opt-in): {', '.join(iso_parts)}")
                     lines.append("- Cheap delegation: use `pitloop delegate-run --class bulk-read|research` for large read-only exploration")
                     for sk in matched_skills[:2]:
                         sk_name = sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
