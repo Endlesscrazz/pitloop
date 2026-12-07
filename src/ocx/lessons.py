@@ -34,9 +34,13 @@ _CODE_INVARIANT_CATEGORIES = frozenset({
     "race_condition",
     "error_handling",
     "state",
+    "runtime_defect",
+    "broken_contract",
+    "correctness",
 })
 _CHECK_CATEGORIES = frozenset({
     "test_integrity",
+    "missing_test",
     "lint",
     "scope",
     "secret",
@@ -47,6 +51,36 @@ _CHECK_CATEGORIES = frozenset({
     "static_analysis",
     "typing",
 })
+_CATEGORY_SYNONYMS: dict[str, str] = {
+    "runtime": "runtime_defect",
+    "runtime_defect": "runtime_defect",
+    "runtime_error": "runtime_defect",
+    "broken_contract": "broken_contract",
+    "contract": "broken_contract",
+    "verification_contract": "broken_contract",
+    "api_contract": "broken_contract",
+    "missing_test": "missing_test",
+    "test_coverage": "missing_test",
+    "testing": "missing_test",
+    "missing_test_coverage": "missing_test",
+    "tests": "missing_test",
+    "safety": "security",
+    "security": "security",
+}
+_CLUSTER_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "not",
+    "are", "was", "were", "has", "have", "can", "will", "does", "did", "but",
+    "all", "any", "only", "use", "used", "using", "make", "makes", "should",
+    "must", "may", "also", "still", "without", "instead", "before", "after",
+    "while", "where", "which", "there", "their", "them", "they", "been",
+    "being", "than", "then", "over", "under", "through", "between", "across",
+    "file", "code", "line", "path", "function", "method", "class", "test",
+    "tests", "check", "checks", "return", "returns", "value", "values", "data",
+    "item", "items", "field", "fields", "call", "calls", "error", "errors",
+    "missing", "broken", "invalid", "wrong", "fails", "fail", "failed",
+    "failure", "issue", "bug", "fix", "add",
+})
+_TOKEN_RE = re.compile(r"[a-z][a-z0-9_]{2,}")
 _REVIEW_CATEGORIES = frozenset({
     "review",
     "test_hygiene",
@@ -108,7 +142,24 @@ def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
 
 
 def _normalize_category(category: str) -> str:
-    return re.sub(r"[\s-]+", "_", (category or "general").strip().lower()) or "general"
+    norm = re.sub(r"[\s-]+", "_", (category or "general").strip().lower()) or "general"
+    return _CATEGORY_SYNONYMS.get(norm, norm)
+
+
+def _extract_cluster_tokens(title: str) -> set[str]:
+    norm = _normalize_title(title)
+    return {
+        tok
+        for tok in _TOKEN_RE.findall(norm)
+        if tok not in _CLUSTER_STOPWORDS and not tok.isdigit()
+    }
+
+
+def _cluster_fingerprint(category: str, tokens: Sequence[str]) -> str:
+    norm_cat = _normalize_category(category)
+    key = " ".join(sorted(set(tokens))[:8])
+    payload = f"{norm_cat}\0cluster:{key}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:24]
 
 
 def _normalize_title(title: str) -> str:
@@ -238,17 +289,25 @@ def mine_repeated_blockers(
             fp = _blocker_fingerprint(norm_cat, title)
             entry = groups.get(fp)
             if entry is None:
+                toks = _extract_cluster_tokens(title)
                 entry = {
                     "category": norm_cat,
                     "fingerprint": fp,
                     "title": title,
+                    "titles": [title],
                     "detail": str(item.get("detail") or "").strip(),
+                    "tokens": set(toks),
+                    "token_counts": {t: 1 for t in toks},
                     "tasks": set(),
                     "repos": set(),
                     "paths": [],
                     "domains": set(),
                 }
                 groups[fp] = entry
+            else:
+                for t in _extract_cluster_tokens(title):
+                    entry["tokens"].add(t)
+                    entry["token_counts"][t] = entry["token_counts"].get(t, 0) + 1
             entry["tasks"].add((project, task_id))
             if project:
                 entry["repos"].add(project)
@@ -259,9 +318,64 @@ def mine_repeated_blockers(
             if domain:
                 entry["domains"].add(domain)
 
+    # Second-pass deterministic Jaccard clustering for natural-language LLM findings
+    # within the same canonical category that share >= 2 technical tokens and >= 0.20 Jaccard.
+    exact_entries = list(groups.values())
+    merged_clusters: list[dict[str, Any]] = []
+    for entry in exact_entries:
+        if len(entry["tasks"]) >= min_occurrences:
+            merged_clusters.append(entry)
+            continue
+        best_idx = -1
+        best_sim = 0.0
+        e_toks = entry["tokens"]
+        if len(e_toks) >= 2:
+            for idx, cl in enumerate(merged_clusters):
+                if cl["category"] != entry["category"]:
+                    continue
+                c_toks = cl["tokens"]
+                inter = len(c_toks & e_toks)
+                if inter < 2:
+                    continue
+                union = len(c_toks | e_toks)
+                sim = (inter / union) if union else 0.0
+                if sim >= 0.20 and sim > best_sim:
+                    best_sim = sim
+                    best_idx = idx
+        if best_idx >= 0:
+            cl = merged_clusters[best_idx]
+            cl["tasks"].update(entry["tasks"])
+            cl["repos"].update(entry["repos"])
+            cl["paths"].extend(entry["paths"])
+            cl["domains"].update(entry["domains"])
+            cl["titles"].extend(entry["titles"])
+            for t, cnt in entry["token_counts"].items():
+                cl["tokens"].add(t)
+                cl["token_counts"][t] = cl["token_counts"].get(t, 0) + cnt
+            cl["_jaccard_merged"] = True
+        else:
+            merged_clusters.append(entry)
+
+    final_groups: dict[str, dict[str, Any]] = {}
+    for cl in merged_clusters:
+        if cl.get("_jaccard_merged"):
+            shared = sorted(
+                (t for t, c in cl["token_counts"].items() if c >= 2),
+                key=lambda t: (-cl["token_counts"][t], t),
+            )
+            if not shared:
+                shared = sorted(cl["token_counts"].keys())[:6]
+            fp = _cluster_fingerprint(cl["category"], shared)
+            cl["fingerprint"] = fp
+            top_label = ", ".join(shared[:4])
+            cl["title"] = f"{cl['title']} (cluster: {top_label})"
+        else:
+            fp = cl["fingerprint"]
+        final_groups[fp] = cl
+
     open_proposals: list[dict[str, Any]] = []
     with _write_tx(conn):
-        for fp, entry in sorted(groups.items()):
+        for fp, entry in sorted(final_groups.items()):
             distinct_task_count = len(entry["tasks"])
             if distinct_task_count < min_occurrences:
                 continue
