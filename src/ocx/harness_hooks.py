@@ -109,7 +109,8 @@ def _extract_transcript_path(payload: Mapping[str, Any]) -> str:
 
 
 def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
-    if (env.get("OCX_ROLE") or "").strip().lower() == "executor":
+    role = (env.get("OCX_ROLE") or "").strip().lower()
+    if role in ("executor", "critic"):
         return True
     if not cwd:
         return False
@@ -127,6 +128,29 @@ def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
                 return True
     except Exception:
         pass
+    return False
+
+
+def _is_excluded_cwd(
+    cwd: str,
+    exclude_paths: Sequence[str],
+    env: Mapping[str, str],
+) -> bool:
+    if not cwd:
+        return False
+    raw_entries: list[str] = [str(p).strip() for p in exclude_paths if str(p).strip()]
+    env_raw = (env.get("PITLOOP_ROLLOVER_EXCLUDE_PATHS") or "").strip()
+    if env_raw:
+        raw_entries.extend(part.strip() for part in env_raw.split(os.pathsep) if part.strip())
+    if not raw_entries:
+        return False
+    real_cwd = os.path.realpath(os.path.expanduser(cwd))
+    for entry in raw_entries:
+        real_ex = os.path.realpath(os.path.expanduser(entry)).rstrip(os.sep)
+        if not real_ex:
+            continue
+        if real_cwd == real_ex or real_cwd.startswith(real_ex + os.sep):
+            return True
     return False
 
 
@@ -181,27 +205,32 @@ def _read_context_pct(
         if pct > 0:
             return pct, meta
 
-    # 3. Transcript JSONL fallback
+    # 3. Transcript JSONL fallback (Claude assistant usage + Antigravity PLANNER_RESPONSE)
     if transcript_path and os.path.isfile(transcript_path):
         try:
             last_ctx = 0
             with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
                 for line in handle:
-                    if "usage" not in line:
+                    if "usage" not in line and "input_tokens" not in line:
                         continue
                     try:
                         obj = json.loads(line)
                     except Exception:
                         continue
-                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                    if not isinstance(obj, dict):
                         continue
-                    msg = obj.get("message") or {}
-                    usage = msg.get("usage") or {}
-                    tok = (
-                        int(usage.get("input_tokens") or 0)
-                        + int(usage.get("cache_creation_input_tokens") or 0)
-                        + int(usage.get("cache_read_input_tokens") or 0)
-                    )
+                    rec_type = obj.get("type")
+                    tok = 0
+                    if rec_type == "assistant":
+                        msg = obj.get("message") or {}
+                        usage = msg.get("usage") or {}
+                        tok = (
+                            int(usage.get("input_tokens") or 0)
+                            + int(usage.get("cache_creation_input_tokens") or 0)
+                            + int(usage.get("cache_read_input_tokens") or 0)
+                        )
+                    elif rec_type == "PLANNER_RESPONSE":
+                        tok = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
                     if tok > 0:
                         last_ctx = tok
             if last_ctx > 0:
@@ -284,6 +313,7 @@ def _consume_pending_handoff(
     pending_dir: Path,
     cwd: str,
     pane_id: str,
+    session_id: str = "",
     now_epoch: float | None = None,
 ) -> dict[str, Any] | None:
     now = time.time() if now_epoch is None else float(now_epoch)
@@ -298,9 +328,14 @@ def _consume_pending_handoff(
         except Exception:
             candidate.unlink(missing_ok=True)
             continue
-        candidate.unlink(missing_ok=True)
         if not isinstance(data, dict):
+            candidate.unlink(missing_ok=True)
             continue
+        from_sess = str(data.get("from_session") or "").strip()
+        if session_id and from_sess and session_id == from_sess:
+            # Never consume or inject back into the pre-clear conversation.
+            return None
+        candidate.unlink(missing_ok=True)
         age = now - float(data.get("ts") or 0.0)
         if age <= _PENDING_TTL_SEC and found is None:
             found = data
@@ -390,6 +425,7 @@ def handle_rollover_event(
     spawn_clear: bool = True,
     pitloop_bin: str | None = None,
     clear_spawner: Callable[..., Any] | None = None,
+    exclude_paths: Sequence[str] = (),
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
@@ -406,10 +442,18 @@ def handle_rollover_event(
     cwd = _extract_cwd(payload, eff_env)
     pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
 
-    # 1. SessionStart: inject staged handoff synchronously into fresh session
+    # Never interfere with executors, critics, or explicitly excluded workspace roots.
+    if _is_excluded_cwd(cwd, exclude_paths, eff_env):
+        return {}
+    if _is_executor_session(cwd, eff_env):
+        return {}
+
+    # 1. SessionStart / PreInvocation: inject staged handoff synchronously into fresh session
     if norm_event == "session-start":
+        current_sid = _extract_session_id(payload)
         pending = _consume_pending_handoff(
-            pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id, now_epoch=now_epoch,
+            pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id,
+            session_id=current_sid, now_epoch=now_epoch,
         )
         if not pending:
             return {}
@@ -453,9 +497,7 @@ def handle_rollover_event(
             record_subagent_stop(session_id, agent_id, state_dir=eff_state_dir, now_epoch=now_epoch)
         return {}
 
-    # 3. Stop event (planners/interactive sessions only; never interrupt executors)
-    if _is_executor_session(cwd, eff_env):
-        return {}
+    # 3. Stop event (planners/interactive sessions only; executors/critics/excluded paths already exited above)
     if norm_harness == "agy":
         term_reason = str(payload.get("terminationReason") or "").upper()
         if term_reason in ("ERROR", "USER_CANCELED"):
@@ -564,12 +606,22 @@ def _is_pitloop_hook_entry(entry: Any) -> bool:
     return False
 
 
+def _format_exclude_flags(exclude_paths: Sequence[str]) -> str:
+    parts: list[str] = []
+    for raw in exclude_paths:
+        val = str(raw).strip()
+        if val:
+            parts.append(f"--exclude-path {shlex.quote(val)}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 def _merge_claude_or_codex_hooks(
     existing: dict[str, Any],
     *,
     harness: str,
     pitloop_cmd: str,
     uninstall: bool,
+    exclude_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     updated = json.loads(json.dumps(existing)) if existing else {}
     hooks = updated.get("hooks")
@@ -588,6 +640,7 @@ def _merge_claude_or_codex_hooks(
         "SubagentStop": "subagent-stop",
         "SessionStart": "session-start",
     }
+    ex_flags = _format_exclude_flags(exclude_paths)
 
     for ev in events:
         current = hooks.get(ev)
@@ -595,7 +648,7 @@ def _merge_claude_or_codex_hooks(
         if isinstance(current, list):
             cleaned = [item for item in current if not _is_pitloop_hook_entry(item)]
         if not uninstall:
-            cmd = f"{pitloop_cmd} rollover handle --harness {harness} --event {event_flag[ev]} || true"
+            cmd = f"{pitloop_cmd} rollover handle --harness {harness} --event {event_flag[ev]}{ex_flags} || true"
             cleaned.append({
                 "matcher": "",
                 "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
@@ -612,24 +665,33 @@ def _merge_agy_hooks(
     *,
     pitloop_cmd: str,
     uninstall: bool,
+    exclude_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     updated = json.loads(json.dumps(existing)) if existing else {}
     if uninstall:
         updated.pop(_AGY_HOOK_GROUP_NAME, None)
         return updated
+    ex_flags = _format_exclude_flags(exclude_paths)
     updated[_AGY_HOOK_GROUP_NAME] = {
         "enabled": True,
         "Stop": [
             {
                 "type": "command",
-                "command": f"{pitloop_cmd} rollover handle --harness agy --event stop || true",
+                "command": f"{pitloop_cmd} rollover handle --harness agy --event stop{ex_flags} || true",
                 "timeout": 10,
             }
         ],
         "SessionStart": [
             {
                 "type": "command",
-                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start || true",
+                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start{ex_flags} || true",
+                "timeout": 10,
+            }
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start{ex_flags} || true",
                 "timeout": 10,
             }
         ],
@@ -644,6 +706,7 @@ def install_harness_hooks(
     harnesses: Sequence[str] | None = None,
     apply: bool = False,
     uninstall: bool = False,
+    exclude_paths: Sequence[str] = (),
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any]:
     """Install or uninstall native Pitloop rollover hooks across Claude, Antigravity, and Codex."""
@@ -664,7 +727,7 @@ def install_harness_hooks(
     pitloop_cmd = shlex.quote(pitloop_bin)
     targets = {
         "claude": home / ".claude" / "settings.json",
-        "agy": home / ".agents" / "hooks.json",
+        "agy": home / ".gemini" / "config" / "hooks.json",
         "codex": home / ".codex" / "hooks.json",
     }
     actions: list[dict[str, Any]] = []
@@ -680,10 +743,12 @@ def install_harness_hooks(
             if not isinstance(existing, dict):
                 raise ValueError(f"Expected JSON object in {target}")
         if harness == "agy":
-            new_doc = _merge_agy_hooks(existing, pitloop_cmd=pitloop_cmd, uninstall=uninstall)
+            new_doc = _merge_agy_hooks(
+                existing, pitloop_cmd=pitloop_cmd, uninstall=uninstall, exclude_paths=exclude_paths,
+            )
         else:
             new_doc = _merge_claude_or_codex_hooks(
-                existing, harness=harness, pitloop_cmd=pitloop_cmd, uninstall=uninstall,
+                existing, harness=harness, pitloop_cmd=pitloop_cmd, uninstall=uninstall, exclude_paths=exclude_paths,
             )
         old_json = json.dumps(existing, indent=2, sort_keys=True)
         new_json = json.dumps(new_doc, indent=2, sort_keys=True)

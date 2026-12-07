@@ -816,10 +816,12 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
                     sp.add_argument("--leeway", type=float, default=600.0, help="Max subagent leeway in seconds (default: 600)")
                     sp.add_argument("--no-clear", action="store_true", help="Stage handoff without spawning detached pane clear")
                     sp.add_argument("--bin", dest="pitloop_bin", default=None, help="Explicit pitloop binary path for detached pane-clear")
+                    sp.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[], help="Directory root to skip rollover inside (repeatable)")
                 if sub_name == "install":
                     sp.add_argument("--harnesses", help="Comma-separated harnesses (default: auto-detect claude,agy,codex)")
                     sp.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Override target $HOME (for dry-run/testing)")
                     sp.add_argument("--bin", dest="pitloop_bin", default="pitloop", help="Pitloop binary path to write in hook commands")
+                    sp.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[], help="Directory root to embed as --exclude-path in installed hooks (repeatable)")
                     sp.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
                     sp.add_argument("--uninstall", action="store_true", help="Remove only Pitloop-managed rollover hooks")
                 if sub_name == "pane-clear":
@@ -4247,6 +4249,7 @@ def _rollover(arguments: argparse.Namespace) -> int:
                 max_leeway_sec=arguments.leeway,
                 spawn_clear=not bool(getattr(arguments, "no_clear", False)),
                 pitloop_bin=getattr(arguments, "pitloop_bin", None),
+                exclude_paths=tuple(getattr(arguments, "exclude_paths", None) or ()),
             )
             if result:
                 print(json.dumps(result, ensure_ascii=False))
@@ -4273,6 +4276,7 @@ def _rollover(arguments: argparse.Namespace) -> int:
             harnesses=harnesses,
             apply=bool(arguments.apply),
             uninstall=bool(arguments.uninstall),
+            exclude_paths=tuple(getattr(arguments, "exclude_paths", None) or ()),
         )
         if arguments.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))

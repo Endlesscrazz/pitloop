@@ -73,7 +73,15 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             self.assertEqual(spawned[0]["pane_id"], "w2:p4")
             self.assertTrue(Path(spawned[0]["handoff_path"]).is_file())
 
-            # 5. SessionStart on fresh conversation -> injects via Antigravity injectSteps once!
+            # 5a. PreInvocation/SessionStart on the SAME pre-clear conversation MUST NOT consume or inject!
+            same_conv = handle_rollover_event(
+                "agy", "session-start",
+                {"conversationId": cid, "cwd": str(ws)},
+                env=env, state_dir=state_dir,
+            )
+            self.assertEqual(same_conv, {})
+
+            # 5b. SessionStart on fresh conversation -> injects via Antigravity injectSteps once!
             out4 = handle_rollover_event(
                 "agy", "session-start",
                 {"conversationId": "agy-conv-002", "cwd": str(ws)},
@@ -91,6 +99,25 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             )
             self.assertEqual(out5, {})
 
+    def test_agy_planner_response_transcript_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "planner-ws"
+            ws.mkdir()
+            state_dir = root / "rollover-state"
+            transcript = root / "transcript.jsonl"
+            transcript.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 350000, "cache_read_tokens": 200000}) + "\n",
+                encoding="utf-8",
+            )
+            out = handle_rollover_event(
+                "agy", "stop",
+                {"conversationId": "agy-tr-1", "cwd": str(ws), "transcriptPath": str(transcript), "fullyIdle": True},
+                env={}, state_dir=state_dir, spawn_clear=False,
+            )
+            self.assertEqual(out.get("decision"), "continue")
+            self.assertIn("55%", out.get("reason", ""))
+
     def test_claude_native_subagent_defer_drain_and_executor_skip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -100,13 +127,36 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             sid = "claude-sess-001"
             env = {"HERDR_PANE_ID": "w2:p1"}
 
-            # Executor session MUST be skipped completely
-            exec_out = handle_rollover_event(
-                "claude", "stop",
-                {"session_id": sid, "cwd": str(ws), "pct": 60},
-                env={**env, "OCX_ROLE": "executor"}, state_dir=state_dir, spawn_clear=False,
+            # Executor AND critic sessions MUST be skipped completely on Stop and SessionStart across harnesses
+            for role_val in ("executor", "critic"):
+                for harness_name in ("claude", "agy", "codex"):
+                    role_out = handle_rollover_event(
+                        harness_name, "stop",
+                        {"session_id": sid, "conversationId": sid, "cwd": str(ws), "pct": 65, "fullyIdle": True},
+                        env={**env, "OCX_ROLE": role_val}, state_dir=state_dir, spawn_clear=False,
+                    )
+                    self.assertEqual(role_out, {}, (harness_name, role_val))
+
+            # Excluded workspace roots (and their nested subdirectories) MUST be skipped cleanly
+            excluded_root = root / "managed-tree"
+            excluded_sub = excluded_root / "projects" / "app"
+            excluded_sub.mkdir(parents=True)
+            for harness_name in ("claude", "agy", "codex"):
+                ex_out = handle_rollover_event(
+                    harness_name, "stop",
+                    {"session_id": "ex-1", "conversationId": "ex-1", "cwd": str(excluded_sub), "pct": 65, "fullyIdle": True},
+                    env=env, state_dir=state_dir, spawn_clear=False,
+                    exclude_paths=(str(excluded_root),),
+                )
+                self.assertEqual(ex_out, {}, harness_name)
+            # Non-excluded sibling path still triggers normally
+            non_ex = handle_rollover_event(
+                "agy", "stop",
+                {"conversationId": "non-ex-1", "cwd": str(ws), "pct": 65, "fullyIdle": True},
+                env=env, state_dir=state_dir, spawn_clear=False,
+                exclude_paths=(str(excluded_root),),
             )
-            self.assertEqual(exec_out, {})
+            self.assertEqual(non_ex.get("decision"), "continue")
 
             # SubagentStart -> Stop at 55% defers
             handle_rollover_event(
@@ -185,8 +235,8 @@ class NativeHarnessRolloverTests(unittest.TestCase):
                     "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "/custom/codex-stop.sh"}]}],
                 },
             }), encoding="utf-8")
-            (home / ".agents").mkdir()
-            (home / ".agents" / "hooks.json").write_text(json.dumps({
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({
                 "custom-lint": {"PostToolUse": []},
             }), encoding="utf-8")
 
@@ -194,7 +244,7 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             dry = install_harness_hooks(home_dir=home, harnesses=("claude", "agy", "codex"), apply=False)
             self.assertTrue(dry["dry_run"])
             self.assertTrue(all(a["changed"] and not a["applied"] for a in dry["actions"]))
-            self.assertNotIn("pitloop-rollover", (home / ".agents" / "hooks.json").read_text())
+            self.assertNotIn("pitloop-rollover", (home / ".gemini" / "config" / "hooks.json").read_text())
 
             # 2. Apply installs all 3 cleanly with backups & preserves existing hooks
             applied = install_harness_hooks(home_dir=home, harnesses=("claude", "agy", "codex"), apply=True)
@@ -206,11 +256,12 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             self.assertIn("SubagentStart", claude_doc["hooks"])
             self.assertIn("SubagentStop", claude_doc["hooks"])
 
-            agy_doc = json.loads((home / ".agents" / "hooks.json").read_text())
+            agy_doc = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
             self.assertIn("custom-lint", agy_doc)
             self.assertIn("pitloop-rollover", agy_doc)
             self.assertIn("Stop", agy_doc["pitloop-rollover"])
             self.assertIn("SessionStart", agy_doc["pitloop-rollover"])
+            self.assertIn("PreInvocation", agy_doc["pitloop-rollover"])
 
             codex_doc = json.loads((home / ".codex" / "hooks.json").read_text())
             self.assertEqual(len(codex_doc["hooks"]["Stop"]), 2)
@@ -226,7 +277,7 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             claude_after = json.loads((home / ".claude" / "settings.json").read_text())
             self.assertEqual(len(claude_after["hooks"]["Stop"]), 1)
             self.assertEqual(claude_after["hooks"]["Stop"][0]["hooks"][0]["command"], "/custom/existing-stop.sh")
-            agy_after = json.loads((home / ".agents" / "hooks.json").read_text())
+            agy_after = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
             self.assertIn("custom-lint", agy_after)
             self.assertNotIn("pitloop-rollover", agy_after)
 
@@ -244,6 +295,49 @@ class NativeHarnessRolloverTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             if harness == "agy":
                 self.assertEqual(res.stdout.strip(), "{}")
+
+
+    def test_install_embed_exclude_path_and_cli_executor_critic_noop(self) -> None:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            excluded = root / "estate-tree"
+            (excluded / "projects" / "app").mkdir(parents=True)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".gemini" / "config" / "hooks.json").write_text(
+                json.dumps({"existing-rollover": {"Stop": []}}), encoding="utf-8",
+            )
+            res = install_harness_hooks(
+                home_dir=home, harnesses=("agy",), apply=True, exclude_paths=(str(excluded),),
+            )
+            self.assertTrue(res["actions"][0]["applied"])
+            agy_doc = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
+            self.assertIn("existing-rollover", agy_doc)
+            stop_cmd = agy_doc["pitloop-rollover"]["Stop"][0]["command"]
+            self.assertIn("--exclude-path", stop_cmd)
+            self.assertIn(str(excluded), stop_cmd)
+
+            # CLI subprocess proof: excluded path -> "{}" on agy; OCX_ROLE=executor|critic -> "" on codex
+            base_env = dict(os.environ, PYTHONPATH=src_dir, PYTHONDONTWRITEBYTECODE="1")
+            r_ex = subprocess.run(
+                [sys.executable, "-m", "pitloop.cli", "rollover", "handle", "--harness", "agy",
+                 "--event", "stop", "--exclude-path", str(excluded), "--state-dir", str(root / "st")],
+                input=json.dumps({"conversationId": "c-ex", "cwd": str(excluded / "projects" / "app"), "pct": 70, "fullyIdle": True}),
+                text=True, capture_output=True, env=base_env,
+            )
+            self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
+            self.assertEqual(r_ex.stdout.strip(), "{}")
+
+            for role_val in ("executor", "critic"):
+                r_role = subprocess.run(
+                    [sys.executable, "-m", "pitloop.cli", "rollover", "handle", "--harness", "codex",
+                     "--event", "stop", "--state-dir", str(root / "st")],
+                    input=json.dumps({"session_id": f"cx-{role_val}", "cwd": str(root), "pct": 70}),
+                    text=True, capture_output=True, env={**base_env, "OCX_ROLE": role_val},
+                )
+                self.assertEqual(r_role.returncode, 0, r_role.stderr)
+                self.assertEqual(r_role.stdout.strip(), "")
 
 
 if __name__ == "__main__":
