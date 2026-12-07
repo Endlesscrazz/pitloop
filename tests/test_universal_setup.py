@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,11 @@ class UniversalSetupTests(unittest.TestCase):
             self.assertEqual(set(hooks) - {"enabled"}, events)
             for event in events:
                 entries = hooks[event]
-                commands = entries if harness == "agy" else [c for e in entries for c in e["hooks"]]
+                is_flat_agy = harness == "agy" and event != "PreToolUse"
+                commands = entries if is_flat_agy else [c for e in entries for c in e["hooks"]]
+                if harness == "agy" and event == "PreToolUse":
+                    self.assertEqual(entries[0]["matcher"], "read_file|view_file|run_command")
+                    self.assertIsInstance(entries[0]["hooks"], list)
                 owned = [c["command"] for c in commands if " hook --event " in c["command"]]
                 self.assertEqual(len(owned), 1)
                 tokens = shlex.split(owned[0])
@@ -131,6 +136,9 @@ class UniversalSetupTests(unittest.TestCase):
         target.write_text('[mcp_servers.pitloop]\ncommand = "custom"\n')
         with self.assertRaisesRegex(ValueError, "Unmanaged"):
             self.setup(apply=True)
+        target.write_text('mcp_servers = {pitloop = {command = "custom"}}\n')
+        with self.assertRaisesRegex(ValueError, "Unmanaged"):
+            self.setup(apply=True)
         self.assertEqual(list(self.home.rglob("*")), [target.parent, target])
         target.write_text("# managed-by:pitloop-mcp:start\n")
         with self.assertRaisesRegex(ValueError, "fence"):
@@ -161,6 +169,29 @@ class UniversalSetupTests(unittest.TestCase):
                 self.assertFalse(any(a["changed"] for a in self.setup(apply=True)["actions"]))
                 self.setup(apply=True, uninstall=True)
                 self.assertEqual(target.read_bytes(), original.encode())
+
+    def test_preserves_0600_mode_and_symlinks(self):
+        self.seed()
+        secret_cfg = self.home / ".claude.json"
+        os.chmod(secret_cfg, 0o600)
+        managed_src = self.home / "dotfiles-codex-config.toml"
+        managed_src.write_text(self.toml, encoding="utf-8")
+        os.chmod(managed_src, 0o600)
+        codex_cfg = self.home / ".codex/config.toml"
+        codex_cfg.unlink()
+        codex_cfg.symlink_to(managed_src)
+
+        self.setup(apply=True)
+        self.assertEqual(stat.S_IMODE(os.stat(secret_cfg).st_mode), 0o600)
+        self.assertTrue(codex_cfg.is_symlink())
+        self.assertEqual(os.path.realpath(codex_cfg), str(managed_src.resolve()))
+        self.assertEqual(stat.S_IMODE(os.stat(managed_src).st_mode), 0o600)
+        self.assertIn("[mcp_servers.pitloop]", managed_src.read_text(encoding="utf-8"))
+
+        self.setup(apply=True, uninstall=True)
+        self.assertTrue(codex_cfg.is_symlink())
+        self.assertEqual(stat.S_IMODE(os.stat(secret_cfg).st_mode), 0o600)
+        self.assertEqual(managed_src.read_text(encoding="utf-8"), self.toml)
 
 
 class UniversalCliTests(unittest.TestCase):
@@ -266,3 +297,42 @@ class PendingHandoffRegressionTests(unittest.TestCase):
             self.assertIsNone(harness_hooks._consume_pending_handoff(
                 pending_dir=pending, cwd="/demo", pane_id="pane", session_id="current", now_epoch=11))
             self.assertTrue(marker.exists())
+
+    def test_cwdless_subagent_events_respect_exclude_paths_and_role(self):
+        from ocx.rollover import get_rollover_status
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            wt_dir = root / "demo-worktrees" / "pkt-1"
+            wt_dir.mkdir(parents=True)
+            state_dir = root / "state"
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(wt_dir)
+                # 1. Without OCX_ROLE and not excluded: records & clears subagent despite worktree process cwd
+                harness_hooks.handle_rollover_event(
+                    "claude", "subagent-start", {"session_id": "s-rec", "agent_id": "a1"},
+                    env={}, state_dir=state_dir,
+                )
+                self.assertEqual(len(get_rollover_status("s-rec", state_dir=state_dir)["active_subagents"]), 1)
+                harness_hooks.handle_rollover_event(
+                    "claude", "subagent-stop", {"session_id": "s-rec", "agent_id": "a1"},
+                    env={}, state_dir=state_dir,
+                )
+                self.assertEqual(len(get_rollover_status("s-rec", state_dir=state_dir)["active_subagents"]), 0)
+
+                # 2. Explicit OCX_ROLE=executor: skipped cleanly
+                harness_hooks.handle_rollover_event(
+                    "claude", "subagent-start", {"session_id": "s-exec", "agent_id": "a2"},
+                    env={"OCX_ROLE": "executor"}, state_dir=state_dir,
+                )
+                self.assertEqual(len(get_rollover_status("s-exec", state_dir=state_dir)["active_subagents"]), 0)
+
+                # 3. exclude_paths covering fallback cwd: skipped cleanly
+                harness_hooks.handle_rollover_event(
+                    "claude", "subagent-start", {"session_id": "s-excl", "agent_id": "a3"},
+                    env={}, state_dir=state_dir, exclude_paths=(str(root),),
+                )
+                self.assertEqual(len(get_rollover_status("s-excl", state_dir=state_dir)["active_subagents"]), 0)
+            finally:
+                os.chdir(prev_cwd)

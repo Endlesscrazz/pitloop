@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import tomllib
 from typing import Any
 
 from .harness_hooks import _atomic_write_text
@@ -89,9 +90,11 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
         for path in exclude_paths:
             words += ["--exclude-path", str(path)]
         command = {"type": "command", "command": shlex.join(words) + " || true", "timeout": 10}
-        entry = command if harness == "agy" else {"matcher": "", "hooks": [command]}
-        if event == "PreToolUse":
-            entry["matcher"] = matcher
+        # Antigravity PreToolUse/PostToolUse use grouped {matcher, hooks}; Stop/SessionStart/PreInvocation are flat.
+        if harness == "agy" and event != "PreToolUse":
+            entry: dict[str, Any] = command
+        else:
+            entry = {"matcher": matcher if event == "PreToolUse" else "", "hooks": [command]}
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Expected {event} hooks to be a list")
@@ -110,9 +113,15 @@ def _codex_mcp(raw: str, pitloop_bin: str, uninstall: bool) -> str:
     stripped = pattern.sub("", raw)
     if uninstall:
         return stripped
-    # Never append a duplicate unmanaged TOML table or overwrite its contents.
-    if re.search(r'^\s*\[\s*mcp_servers\s*\.\s*(?:pitloop|"pitloop"|\'pitloop\')\s*\]', stripped, re.MULTILINE):
-        raise ValueError("Unmanaged mcp_servers.pitloop table in Codex config")
+    # Never append a duplicate unmanaged TOML table or inline mcp_servers.pitloop entry.
+    if stripped.strip():
+        try:
+            parsed = tomllib.loads(stripped)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid Codex TOML config: {exc}") from exc
+        servers = parsed.get("mcp_servers")
+        if isinstance(servers, dict) and "pitloop" in servers:
+            raise ValueError("Unmanaged mcp_servers.pitloop table in Codex config")
     block = (f'{_MCP_START}\n[mcp_servers.pitloop]\n'
              f'command = {json.dumps(pitloop_bin, ensure_ascii=False)}\nargs = ["mcp"]\n'
              f'startup_timeout_sec = 20\ntool_timeout_sec = 120\n{_MCP_END}\n')

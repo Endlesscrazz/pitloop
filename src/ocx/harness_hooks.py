@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -62,10 +63,19 @@ def _safe_key(raw: str) -> str:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    prior_mode: int | None = None
+    if target.exists():
+        try:
+            prior_mode = stat.S_IMODE(os.stat(target).st_mode)
+        except OSError:
+            prior_mode = None
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}"
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    if prior_mode is not None:
+        os.chmod(tmp, prior_mode)
+    os.replace(tmp, target)
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -447,17 +457,17 @@ def handle_rollover_event(
     )
     pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
 
-    # Never interfere with executors, critics, or explicitly excluded workspace roots.
-    # For subagent-start/stop payloads that omit cwd, only check explicit OCX_ROLE so a
-    # parent planner's subagent bookkeeping isn't skipped due to an unrelated process cwd.
+    # Never interfere with explicitly excluded workspace roots, executors, or critics.
+    # For subagent-start/stop payloads that omit cwd, keep exclude_paths active against
+    # the fallback cwd and check explicit OCX_ROLE without falsely skipping on an
+    # unrelated process cwd.
+    if _is_excluded_cwd(cwd, exclude_paths, eff_env):
+        return {}
     if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
         if (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic"):
             return {}
-    else:
-        if _is_excluded_cwd(cwd, exclude_paths, eff_env):
-            return {}
-        if _is_executor_session(cwd, eff_env):
-            return {}
+    elif _is_executor_session(cwd, eff_env):
+        return {}
 
     # 1. SessionStart / PreInvocation: inject staged handoff synchronously into fresh session
     if norm_event == "session-start":
