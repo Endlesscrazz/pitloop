@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Iterator, Sequence
+import contextlib
 from datetime import datetime, timezone
 import fnmatch
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -16,7 +18,14 @@ import time
 from typing import Any
 
 from .evals import _load_task_cuts, _parse_iso_ts
+from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
+from .test_guard import (
+    TestSlotTimeoutError,
+    acquire_test_slot,
+    compute_port_offset,
+    is_port_offset_enabled,
+)
 
 
 class VerificationError(RuntimeError):
@@ -545,17 +554,70 @@ def _excerpt(text: str) -> str:
 def run_shell_check(
     name: str, command: str, cwd: Path, *, timeout_sec: float = 120.0,
     runner: CommandRunner = subprocess.run, log_path: Path | None = None,
+    repo_key: str | None = None, port_offset: int | None = None,
+    max_parallel_tests: int | None = None, lock_dir: Path | None = None,
 ) -> CheckResult:
     """Run one declared command, persist redacted full output to disk if requested, and return a concise check."""
     started = time.perf_counter()
+    argv = ["/bin/sh", "-lc", command]
     try:
-        result = runner(
-            ["/bin/sh", "-lc", command], cwd=cwd, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout_sec, check=False,
-        )
-        exit_code = result.returncode
-        output = "\n".join(filter(None, (_as_text(result.stdout), _as_text(result.stderr))))
-        summary = "Command passed." if exit_code == 0 else f"Command failed (exit {exit_code})."
+        if runner is subprocess.run:
+            slot_cm = (
+                acquire_test_slot(
+                    repo_key or str(cwd),
+                    max_slots=max_parallel_tests,
+                    lock_dir=lock_dir,
+                    wait_timeout_sec=timeout_sec,
+                )
+                if (repo_key or max_parallel_tests is not None)
+                else contextlib.nullcontext(None)
+            )
+            sub_env = dict(os.environ)
+            if port_offset is not None:
+                # Never overwrite a caller-leased port offset already present in the environment.
+                sub_env.setdefault("PITLOOP_PORT_OFFSET", str(int(port_offset)))
+                sub_env.setdefault("OCX_PORT_OFFSET", str(int(port_offset)))
+            with slot_cm:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=sub_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=True,
+                )
+                try:
+                    out_s, err_s = proc.communicate(timeout=timeout_sec)
+                    exit_code = int(proc.returncode or 0)
+                    output = "\n".join(filter(None, (_as_text(out_s), _as_text(err_s))))
+                    summary = "Command passed." if exit_code == 0 else f"Command failed (exit {exit_code})."
+                except subprocess.TimeoutExpired as error:
+                    terminate_process_group(proc)
+                    try:
+                        rem_out, rem_err = proc.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        rem_out, rem_err = "", ""
+                    exit_code = 124
+                    summary = f"Command timed out after {timeout_sec:g} seconds."
+                    output = "\n".join(filter(None, (
+                        _as_text(error.stdout), _as_text(error.stderr),
+                        _as_text(rem_out), _as_text(rem_err), summary,
+                    )))
+        else:
+            result = runner(
+                argv, cwd=cwd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=timeout_sec, check=False,
+            )
+            exit_code = result.returncode
+            output = "\n".join(filter(None, (_as_text(result.stdout), _as_text(result.stderr))))
+            summary = "Command passed." if exit_code == 0 else f"Command failed (exit {exit_code})."
+    except TestSlotTimeoutError as error:
+        exit_code = 124
+        summary = str(error)
+        output = summary
     except subprocess.TimeoutExpired as error:
         exit_code = 124
         summary = f"Command timed out after {timeout_sec:g} seconds."
@@ -660,16 +722,24 @@ def run_verification(
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
         else task.acceptance_cmd
     )
+    task_repo_key = task.repo_root or task.project
+    task_port_offset = (
+        compute_port_offset(task.project, task.task_id)
+        if is_port_offset_enabled()
+        else None
+    )
     if effective_acceptance:
         acc_log = worktree.parent / f"{task.task_id}.verify-acceptance.log" if worktree.parent.is_dir() else None
         checks.append(run_shell_check(
             "acceptance", effective_acceptance, worktree,
             timeout_sec=timeout_sec, runner=runner, log_path=acc_log,
+            repo_key=task_repo_key, port_offset=task_port_offset,
         ))
     if lint_cmd:
         lint_log = worktree.parent / f"{task.task_id}.verify-lint.log" if worktree.parent.is_dir() else None
         checks.append(run_shell_check(
             "lint", lint_cmd, worktree, timeout_sec=timeout_sec, runner=runner, log_path=lint_log,
+            repo_key=task_repo_key, port_offset=task_port_offset,
         ))
     patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
     return VerificationReport(

@@ -215,17 +215,39 @@ def process_hook_stdin(
     return action
 
 
-def render_claude_hook_config(python_bin: str = "python3") -> dict[str, Any]:
+def render_claude_hook_config(
+    python_bin: str = "python3",
+    *,
+    include_rollover: bool = False,
+    include_shunt: bool = False,
+) -> dict[str, Any]:
     """Return a settings.json snippet for command-only, zero-token hooks."""
-    command = f"{shlex.quote(python_bin)} -m ocx.cli hook-event"
-    return {
-        "hooks": {
-            event_name: [
-                {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
-            ]
-            for event_name in ("Notification", "Stop", "SessionEnd")
-        }
+    py = shlex.quote(python_bin)
+    command = f"{py} -m ocx.cli hook-event"
+    hooks: dict[str, Any] = {
+        event_name: [
+            {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+        ]
+        for event_name in ("Notification", "Stop", "SessionEnd")
     }
+    if include_rollover:
+        hooks["SubagentStart"] = [
+            {"hooks": [{"type": "command", "command": f"{py} -m pitloop.cli rollover subagent-start", "timeout": 5}]}
+        ]
+        hooks["SubagentStop"] = [
+            {"hooks": [{"type": "command", "command": f"{py} -m pitloop.cli rollover subagent-stop", "timeout": 5}]}
+        ]
+        hooks["Stop"].append(
+            {"hooks": [{"type": "command", "command": f"{py} -m pitloop.cli rollover stop-check", "timeout": 5}]}
+        )
+    if include_shunt:
+        hooks["PreToolUse"] = [
+            {
+                "matcher": "Read",
+                "hooks": [{"type": "command", "command": f"{py} -m pitloop.cli shunt-guard", "timeout": 5}],
+            }
+        ]
+    return {"hooks": hooks}
 
 
 def process_codex_notify(

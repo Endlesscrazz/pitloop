@@ -135,6 +135,89 @@ def load_base_review_rules(
     return combined
 
 
+_LOCKFILE_BASENAMES = frozenset({
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "cargo.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "bun.lock",
+    "bun.lockb",
+    "pipfile.lock",
+})
+_NON_CODE_COMPACT_SUFFIXES = (
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".svg",
+    ".lock",
+)
+_OVERSIZED_DATA_SUFFIXES = (
+    ".json",
+    ".jsonl",
+    ".csv",
+    ".tsv",
+    ".log",
+    ".txt",
+    ".xml",
+    ".html",
+)
+_DIFF_SECTION_RE = re.compile(r"(?m)^diff --git a/(.+?) b/(.+?)$")
+
+
+def _should_compact_diff_file(rel_path: str, section_len: int) -> bool:
+    norm = rel_path.strip().replace("\\", "/").lower()
+    base = posixpath.basename(norm)
+    if base in _LOCKFILE_BASENAMES:
+        return True
+    if any(norm.endswith(sfx) for sfx in _NON_CODE_COMPACT_SUFFIXES):
+        return True
+    if section_len > 25_000 and any(norm.endswith(sfx) for sfx in _OVERSIZED_DATA_SUFFIXES):
+        return True
+    return False
+
+
+def compact_non_code_diff(
+    diff_text: str,
+    *,
+    max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
+) -> tuple[str, list[str]]:
+    """Compact lockfiles and oversized non-code blobs when diff exceeds max_diff_chars.
+
+    Source code files (.py, .ts, .js, .go, .rs, .java, etc.) are never compacted,
+    so genuinely oversized code diffs still fail closed.
+    """
+    if len(diff_text) <= max_diff_chars:
+        return diff_text, []
+    matches = list(_DIFF_SECTION_RE.finditer(diff_text))
+    if not matches:
+        return diff_text, []
+    parts: list[str] = []
+    if matches[0].start() > 0:
+        parts.append(diff_text[: matches[0].start()])
+    compacted_files: list[str] = []
+    for idx, match in enumerate(matches):
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(diff_text)
+        section = diff_text[start:end]
+        rel_path = match.group(2).strip()
+        if _should_compact_diff_file(rel_path, len(section)):
+            compacted_files.append(rel_path)
+            parts.append(
+                f"diff --git a/{rel_path} b/{rel_path}\n"
+                f"[compacted non-code diff: {len(section)} chars omitted; inspect file directly if relevant]\n"
+            )
+        else:
+            parts.append(section)
+    if not compacted_files:
+        return diff_text, []
+    return "".join(parts), compacted_files
+
+
 def _normalize_review_path(path: str) -> str:
     norm = path.strip().replace("\\", "/")
     while norm.startswith("./"):
@@ -564,13 +647,16 @@ def run_critic_review(
             )
     worktree = Path(task.worktree or task.repo_root)
     expected_files = tuple(changed_files) if changed_files else ()
+    effective_diff, _compacted_non_code = compact_non_code_diff(
+        diff_text, max_diff_chars=max_diff_chars,
+    )
     review_rules = (
         load_base_review_rules(worktree, base_sha, expected_files)
         if (load_base_rules and worktree.is_dir())
         else ""
     )
     prompt = build_critic_prompt(
-        task, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
+        task, base_sha=base_sha, head_sha=head_sha, diff_text=effective_diff,
         verification_summary=verification_summary, max_diff_chars=max_diff_chars,
         frame_text=frame_text, review_rules=review_rules,
         round_num=round_num, changed_files=expected_files,
@@ -616,9 +702,9 @@ def run_critic_review(
     reviewed_files: tuple[str, ...] = ()
     verdict: Literal["approve", "changes_requested", "error"]
     try:
-        if len(diff_text) > max_diff_chars:
+        if len(effective_diff) > max_diff_chars:
             raise CriticError(
-                f"Candidate diff ({len(diff_text)} chars) exceeds max_diff_chars "
+                f"Candidate diff ({len(effective_diff)} chars) exceeds max_diff_chars "
                 f"({max_diff_chars}); refusing truncated review."
             )
         exec_runner = subprocess.run if runner is None else runner

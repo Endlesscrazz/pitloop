@@ -223,9 +223,15 @@ def run_quiet_command(
     max_lines: int = 10,
     timeout_sec: float = 300.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    repo_key: str | None = None,
+    max_parallel_tests: int | None = None,
+    lock_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run a noisy CLI/test command, write redacted full output to disk, and return a concise summary."""
+    import contextlib as _contextlib
     import tempfile as _tempfile
+    from ocx.process_utils import terminate_process_group
+    from ocx.test_guard import TestSlotTimeoutError, acquire_test_slot
     from ocx.verifier import redact_secret
 
     if isinstance(command, str):
@@ -242,14 +248,47 @@ def run_quiet_command(
         raise ValueError("timeout_sec must be a positive finite number")
 
     started = time.perf_counter()
-    exec_runner = subprocess.run if runner is None else runner
     try:
-        result = exec_runner(
-            argv, cwd=cwd, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", check=False, timeout=timeout_sec,
-        )
-        exit_code = int(result.returncode)
-        raw_output = "\n".join(filter(None, (result.stdout or "", result.stderr or "")))
+        if runner is None:
+            slot_cm = (
+                acquire_test_slot(
+                    repo_key or str(cwd or Path.cwd()),
+                    max_slots=max_parallel_tests,
+                    lock_dir=lock_dir,
+                    wait_timeout_sec=timeout_sec,
+                )
+                if (repo_key or max_parallel_tests is not None)
+                else _contextlib.nullcontext(None)
+            )
+            with slot_cm:
+                proc = subprocess.Popen(
+                    argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", start_new_session=True,
+                )
+                try:
+                    out_s, err_s = proc.communicate(timeout=timeout_sec)
+                    exit_code = int(proc.returncode or 0)
+                    raw_output = "\n".join(filter(None, (out_s or "", err_s or "")))
+                except subprocess.TimeoutExpired as error:
+                    terminate_process_group(proc)
+                    try:
+                        rem_out, rem_err = proc.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        rem_out, rem_err = "", ""
+                    exit_code = 124
+                    o1 = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+                    e1 = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+                    raw_output = "\n".join(filter(None, (o1, e1, rem_out or "", rem_err or "", f"Command timed out after {timeout_sec:g}s.")))
+        else:
+            result = runner(
+                argv, cwd=cwd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", check=False, timeout=timeout_sec,
+            )
+            exit_code = int(result.returncode)
+            raw_output = "\n".join(filter(None, (result.stdout or "", result.stderr or "")))
+    except TestSlotTimeoutError as error:
+        exit_code = 124
+        raw_output = str(error)
     except subprocess.TimeoutExpired as error:
         exit_code = 124
         out_s = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")

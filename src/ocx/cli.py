@@ -223,13 +223,49 @@ def _since_date(value: str) -> str:
     return value
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ocx", description="OCX v2 task control plane")
-    _add_paths(parser)
-    commands = parser.add_subparsers(dest="command", required=True)
+_PRIMARY_PITLOOP_COMMANDS = frozenset({
+    "init", "cut", "run", "verify", "review", "clean", "status", "loop",
+})
+_AUTO_MW_MARKER = "## Pitloop Context (auto)"
 
-    # Phase 1 observability commands
+
+def _auto_mw_enabled() -> bool:
+    return os.environ.get("PITLOOP_AUTO_MW", "").strip().lower() in ("1", "true", "yes")
+
+
+def _parser(prog: str | None = None) -> argparse.ArgumentParser:
+    effective_prog = prog or "ocx"
+    is_pitloop = effective_prog == "pitloop"
+    parser = argparse.ArgumentParser(
+        prog=effective_prog,
+        description=(
+            "Pitloop — zero-dependency control plane for multi-harness coding agents"
+            if is_pitloop
+            else "OCX v2 task control plane"
+        ),
+        epilog=(
+            "Advanced & plumbing commands (all callable directly):\n"
+            "  models, route, skill-match, delegate-run, learn, goal, profile, rollover,\n"
+            "  catchup, doctor, tokens, exec, bulk-read, graph, queue, autofix\n"
+            "Run 'pitloop <command> --help' for command details."
+            if is_pitloop
+            else None
+        ),
+        formatter_class=(
+            argparse.RawDescriptionHelpFormatter
+            if is_pitloop
+            else argparse.HelpFormatter
+        ),
+    )
+    _add_paths(parser)
+    subparser_kwargs: dict[str, Any] = {"dest": "command", "required": True}
+    if is_pitloop:
+        subparser_kwargs["metavar"] = "{init,cut,run,verify,review,clean,status,loop,...}"
+    commands = parser.add_subparsers(**subparser_kwargs)
+
+    # Phase 1+ commands (8 primary verbs shown in `pitloop --help`; all legacy/plumbing commands stay callable)
     for name, help_text in (
+        ("init", "Initialize Pitloop models.toml, config.json, and check installed harnesses"),
         ("sync", "Sync legacy logs and live Herdr state into SQLite and state.json"),
         ("status", "Show active tasks from state.json"),
         ("stats", "Show historical telemetry from SQLite"),
@@ -285,9 +321,18 @@ def _parser() -> argparse.ArgumentParser:
         ("learn", "Mine repeated review blockers, retrieve JIT lessons, approve/dismiss, or prune"),
         ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
     ):
-        command = commands.add_parser(name, help=help_text)
+        add_kwargs: dict[str, Any] = {"description": help_text}
+        if not is_pitloop or name in _PRIMARY_PITLOOP_COMMANDS:
+            add_kwargs["help"] = help_text
+        command = commands.add_parser(name, **add_kwargs)
         _add_paths(command, inherited=True)
-        if name == "sync":
+        if name == "init":
+            command.add_argument("--dry-run", action="store_true", help="Report what would be initialized without writing files")
+            command.add_argument("--force", action="store_true", help="Overwrite existing models.toml and config.json")
+            command.add_argument("--models-path", type=lambda value: Path(value).expanduser(), help="Custom models.toml path")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Custom config.json path")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "sync":
             command.add_argument("--json", action="store_true", help="Print state.json")
         elif name == "status":
             command.add_argument("--project", help="Filter tasks to one project")
@@ -377,6 +422,9 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--json", action="store_true", help="Print JSON action if matched")
         elif name == "hook-config":
             command.add_argument("--python", dest="python_bin", default="python3", help="Python binary path")
+            command.add_argument("--full", action="store_true", help="Include subagent-aware rollover (SubagentStart/SubagentStop/Stop) and PreToolUse shunt-guard hooks")
+            command.add_argument("--with-rollover", action="store_true", help="Include subagent-aware rollover hooks")
+            command.add_argument("--with-shunt", action="store_true", help="Include PreToolUse Read shunt-guard hook")
         elif name == "verify":
             command.add_argument("task_id", help="Task identifier to verify")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
@@ -507,7 +555,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--max-inline-chars", type=int, default=1800, help="Max inline characters returned before compacting to disk")
             command.add_argument("--timeout", type=_positive_interval, default=120.0, help="Worker timeout in seconds")
             command.add_argument("--dry-run", action="store_true", help="Resolve model and command without executing")
-            command.add_argument("--record", action="store_true", help="Record delegation event and token savings in SQLite")
+            command.add_argument("--record", action="store_true", default=True, help="Record delegation event and token savings in SQLite (enabled by default)")
+            command.add_argument("--no-record", dest="record", action="store_false", help="Skip recording delegation event to SQLite")
             command.add_argument("--parent-harness", default="claude", help="Parent planner harness recording the delegation")
             command.add_argument("--project", help="Optional project name for telemetry")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -1243,6 +1292,91 @@ def _cut(arguments: argparse.Namespace) -> int:
                 goal_link = machine.link_task_to_goal(
                     goal_id_arg, task.project, task.task_id, publish=False,
                 )
+            auto_mw_info: dict[str, Any] | None = None
+            if _auto_mw_enabled():
+                mw_t0 = time.perf_counter()
+                try:
+                    from .lessons import match_lessons
+                    from .skill_match import match_skills
+                    from .test_guard import (
+                        compute_port_offset,
+                        is_port_offset_enabled,
+                        resolve_max_parallel_tests,
+                    )
+
+                    matched_skills = match_skills(
+                        goal, cwd=repo_root, top_k=2,
+                    )
+                    matched_lessons = match_lessons(
+                        machine.connection,
+                        repo=task.project,
+                        changed_paths=list(contract.allowed_paths),
+                        domain=(
+                            route_rec.metrics.get("domain")
+                            if route_rec is not None
+                            else getattr(arguments, "domain", None)
+                        ),
+                        top_k=3,
+                    )
+                    lines: list[str] = []
+                    if route_rec is not None:
+                        lines.append(
+                            f"- Route: {task.executor} ({task.model or 'default'}, "
+                            f"profile={route_rec.metrics.get('profile') or 'standard'}, "
+                            f"effort={route_rec.metrics.get('effort') or 'high'})"
+                        )
+                    slot_limit = resolve_max_parallel_tests()
+                    if is_port_offset_enabled() or slot_limit > 0:
+                        iso_parts: list[str] = []
+                        if is_port_offset_enabled():
+                            port_offset = compute_port_offset(task.project, task.task_id)
+                            iso_parts.append(f"PITLOOP_PORT_OFFSET={port_offset}")
+                        if slot_limit > 0:
+                            iso_parts.append(f"max_parallel_tests={slot_limit}")
+                        lines.append(f"- Test isolation (opt-in): {', '.join(iso_parts)}")
+                    lines.append("- Cheap delegation: use `pitloop delegate-run --class bulk-read|research` for large read-only exploration")
+                    for sk in matched_skills[:2]:
+                        sk_name = sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
+                        sk_path = sk.path if hasattr(sk, "path") else str(sk.get("path", ""))
+                        if sk_name:
+                            lines.append(f"- Skill: `{sk_name}` ({sk_path})")
+                    for les in matched_lessons[:3]:
+                        l_kind = str(les.get("kind") or "lesson")
+                        l_sum = str(les.get("summary") or "").strip()[:140]
+                        if l_sum:
+                            lines.append(f"- Lesson [{l_kind}]: {l_sum}")
+                    if lines and prompt_path.is_file():
+                        cur_text = prompt_path.read_text(encoding="utf-8")
+                        if _AUTO_MW_MARKER not in cur_text:
+                            block = f"\n\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:10]) + "\n"
+                            prompt_path.write_text(cur_text.rstrip() + block, encoding="utf-8")
+                    mw_ms = round((time.perf_counter() - mw_t0) * 1000.0, 2)
+                    auto_mw_info = {
+                        "enabled": True,
+                        "elapsed_ms": mw_ms,
+                        "skills": [
+                            sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
+                            for sk in matched_skills[:2]
+                        ],
+                        "lessons": [
+                            str(les.get("lesson_id") or "")
+                            for les in matched_lessons[:3]
+                        ],
+                    }
+                except Exception as mw_err:
+                    mw_ms = round((time.perf_counter() - mw_t0) * 1000.0, 2)
+                    record_diagnostic(
+                        "auto_mw_cut_error",
+                        f"{type(mw_err).__name__}: {mw_err}",
+                        command="cut",
+                        project=task.project,
+                        task_id=task.task_id,
+                    )
+                    auto_mw_info = {
+                        "enabled": True,
+                        "elapsed_ms": mw_ms,
+                        "error": f"{type(mw_err).__name__}: {mw_err}",
+                    }
             try:
                 machine.publish_state()
             except BaseException:
@@ -1294,6 +1428,8 @@ def _cut(arguments: argparse.Namespace) -> int:
     }
     if goal_link is not None:
         payload["goal_link"] = goal_link
+    if auto_mw_info is not None:
+        payload["auto_mw"] = auto_mw_info
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -1884,7 +2020,13 @@ def _codex_notify(arguments: argparse.Namespace) -> int:
     return 0
 
 def _hook_config(arguments: argparse.Namespace) -> int:
-    print(json.dumps(render_claude_hook_config(arguments.python_bin), indent=2))
+    full = bool(getattr(arguments, "full", False))
+    cfg = render_claude_hook_config(
+        arguments.python_bin,
+        include_rollover=full or bool(getattr(arguments, "with_rollover", False)),
+        include_shunt=full or bool(getattr(arguments, "with_shunt", False)),
+    )
+    print(json.dumps(cfg, indent=2))
     return 0
 
 
@@ -2245,6 +2387,22 @@ def _review(arguments: argparse.Namespace) -> int:
         review_id = save_critic_review(machine.connection, report)
         machine.connection.commit()
 
+        auto_mined_count: int | None = None
+        if _auto_mw_enabled() and report.blockers:
+            try:
+                from .lessons import mine_repeated_blockers
+
+                mined = mine_repeated_blockers(machine.connection)
+                auto_mined_count = len(mined)
+            except Exception as mw_err:
+                record_diagnostic(
+                    "auto_mw_review_error",
+                    f"{type(mw_err).__name__}: {mw_err}",
+                    command="review",
+                    project=task.project,
+                    task_id=task.task_id,
+                )
+
         target_state, target_reason = next_state_from_critic(
             report, max_rounds=effective_max_rounds, tier=task.tier
         )
@@ -2298,6 +2456,8 @@ def _review(arguments: argparse.Namespace) -> int:
         "report": report.to_dict(),
         "task": updated.to_dict(),
     }
+    if auto_mined_count is not None:
+        payload["auto_mw"] = {"enabled": True, "mined_proposals": auto_mined_count}
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -2556,6 +2716,33 @@ def _clean(arguments: argparse.Namespace) -> int:
             source="clean",
             reason="worktree removed and archived",
         )
+        if _auto_mw_enabled():
+            try:
+                existing_r = machine.connection.execute(
+                    "SELECT domain, complexity_score, profile, effort, routing_reason "
+                    "FROM task_routing WHERE project = ? AND task_id = ?",
+                    (archived.project, archived.task_id),
+                ).fetchone()
+                outcome_note = f"outcome=archived executor={archived.executor} rounds={archived.review_rounds}"
+                prev_reason = str(existing_r["routing_reason"] or "").strip() if existing_r else ""
+                combined_reason = f"{prev_reason} | {outcome_note}" if prev_reason else outcome_note
+                machine.update_task_routing(
+                    archived.project,
+                    archived.task_id,
+                    domain=(existing_r["domain"] if existing_r else None) or "general",
+                    complexity_score=(existing_r["complexity_score"] if existing_r else None),
+                    profile=(existing_r["profile"] if existing_r else None) or "standard",
+                    effort=(existing_r["effort"] if existing_r else None) or "high",
+                    routing_reason=combined_reason,
+                )
+            except Exception as mw_err:
+                record_diagnostic(
+                    "auto_mw_clean_error",
+                    f"{type(mw_err).__name__}: {mw_err}",
+                    command="clean",
+                    project=archived.project,
+                    task_id=archived.task_id,
+                )
     payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers}
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
@@ -2896,21 +3083,29 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
         dry_run=bool(arguments.dry_run),
     )
     payload = result.to_dict()
-    if getattr(arguments, "record", False) and not result.dry_run:
-        with _open_machine(arguments.db, arguments.state_out) as machine:
-            did = machine.record_delegation_event(
-                parent_harness=arguments.parent_harness,
-                task_class=result.plan.task_class,
-                worker_harness=result.plan.harness,
-                worker_model=result.plan.model,
-                profile=result.plan.profile,
-                effort=result.plan.effort,
+    if getattr(arguments, "record", True) and not result.dry_run:
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                did = machine.record_delegation_event(
+                    parent_harness=arguments.parent_harness,
+                    task_class=result.plan.task_class,
+                    worker_harness=result.plan.harness,
+                    worker_model=result.plan.model,
+                    profile=result.plan.profile,
+                    effort=result.plan.effort,
+                    project=arguments.project,
+                    raw_est_tokens=result.full_chars // 4,
+                    summary_tokens=result.summary_chars // 4,
+                    outcome="completed" if result.exit_code == 0 else f"exit:{result.exit_code}",
+                )
+                payload["delegation_id"] = did
+        except Exception as rec_err:
+            record_diagnostic(
+                "delegate_record_error",
+                f"{type(rec_err).__name__}: {rec_err}",
+                command="delegate-run",
                 project=arguments.project,
-                raw_est_tokens=result.full_chars // 4,
-                summary_tokens=result.summary_chars // 4,
-                outcome="completed",
             )
-            payload["delegation_id"] = did
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     elif result.dry_run:
@@ -4184,7 +4379,66 @@ def _rollover(arguments: argparse.Namespace) -> int:
     raise ValueError(f"Unknown rollover action: {action}")
 
 
+def _init(arguments: argparse.Namespace) -> int:
+    import shutil
+    from .harnesses import BUILTIN_HARNESS_SPECS
+
+    models_target = getattr(arguments, "models_path", None) or default_models_path()
+    config_target = getattr(arguments, "config_path", None) or default_config_path()
+    assert models_target is not None
+    dry_run = bool(getattr(arguments, "dry_run", False))
+    force = bool(getattr(arguments, "force", False))
+
+    if models_target.exists() and not force:
+        models_status = "kept_existing"
+    elif dry_run:
+        models_status = "would_initialize"
+    else:
+        models_target.parent.mkdir(parents=True, exist_ok=True)
+        models_target.write_text(render_default_models_toml(BUILTIN_HARNESS_SPECS), encoding="utf-8")
+        models_status = "initialized"
+
+    if config_target.exists() and not force:
+        config_status = "kept_existing"
+    elif dry_run:
+        config_status = "would_initialize"
+    else:
+        save_default_config(config_target, overwrite=force)
+        config_status = "initialized"
+
+    harnesses_found = {
+        name: bool(shutil.which(name))
+        for name in ("claude", "codex", "agy", "gemini")
+    }
+    tools_found = {
+        "git": bool(shutil.which("git")),
+        "python3": bool(shutil.which("python3")),
+    }
+    payload = {
+        "dry_run": dry_run,
+        "models_path": str(models_target),
+        "models_status": models_status,
+        "config_path": str(config_target),
+        "config_status": config_status,
+        "tools": tools_found,
+        "harnesses": harnesses_found,
+    }
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        prefix = "[dry-run] " if dry_run else ""
+        avail = ", ".join(k for k, v in harnesses_found.items() if v) or "none detected"
+        print(
+            f"{prefix}Pitloop init · models.toml={models_status} ({models_target}) · "
+            f"config.json={config_status} ({config_target})\n"
+            f"  tools: git={tools_found['git']} python3={tools_found['python3']} · harnesses: {avail}"
+        )
+    return 0
+
+
 def _dispatch_command(arguments: argparse.Namespace) -> int:
+    if arguments.command == "init":
+        return _init(arguments)
     if arguments.command == "sync":
         _sync(arguments)
         return 0
@@ -4293,9 +4547,9 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
     return _list(arguments)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run one OCX command and return its process exit code."""
-    arguments = _parser().parse_args(argv)
+def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
+    """Run one OCX/Pitloop command and return its process exit code."""
+    arguments = _parser(prog=prog).parse_args(argv)
     try:
         active_custom = None
         cfg_override = getattr(arguments, "config_path", None)
