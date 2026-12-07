@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import queue
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from ocx import mcp_server
+from ocx.critic import CriticError, default_max_rounds_for_tier, save_critic_review
 from ocx.delegate_runner import DelegationRunResult
 from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
 from ocx.schema import CriticReport
+from ocx.worktree import remove_worktree
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -61,14 +67,19 @@ class McpTestCase(unittest.TestCase):
         self.addCleanup(env.stop)
         self.db = self.tmp / "ocx.db"
         self.state = self.tmp / "state.json"
-        self.server = PitloopMcpServer(
+        self.server = self.new_server()
+
+    def new_server(self) -> PitloopMcpServer:
+        return PitloopMcpServer(
             db_path=self.db,
             state_path=self.state,
             config_path=self.tmp / "missing-config.json",
+            skills_dir=self.tmp / "no-global-skills",
+            pool_runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="name status\n", stderr=""),
         )
 
-    def call(self, name: str, arguments: dict) -> tuple[dict, bool]:
-        reply = self.server.handle_message(tool_call(name, arguments))
+    def call(self, name: str, arguments: dict, server: PitloopMcpServer | None = None) -> tuple[dict, bool]:
+        reply = (server or self.server).handle_message(tool_call(name, arguments))
         self.assertIsNotNone(reply)
         self.assertNotIn("error", reply, reply)
         result = reply["result"]
@@ -86,6 +97,22 @@ class McpTestCase(unittest.TestCase):
         git(repo, "commit", "-q", "-m", "init")
         return repo
 
+    def commit_change(self, worktree: Path, rel: str, content: str = "VALUE = 1\n") -> None:
+        target = worktree / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        git(worktree, "add", "-A")
+        git(worktree, "commit", "-q", "-m", "work")
+
+    def critic_report(self, task, kwargs: dict, verdict: str = "approve", reviewer: str = "codex") -> CriticReport:
+        return CriticReport(
+            project=task.project, task_id=task.task_id, round_num=kwargs["round_num"],
+            reviewer=reviewer, model="test-model",
+            base_sha=kwargs["base_sha"], head_sha=kwargs["head_sha"],
+            verdict=verdict, blockers=(), notes=(), summary="looks fine",
+            duration_sec=0.1, created_at="2026-01-01T00:00:00Z",
+        )
+
     def rows(self, sql: str, params: tuple = ()) -> list[tuple]:
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             return conn.execute(sql, params).fetchall()
@@ -101,8 +128,7 @@ class McpTestCase(unittest.TestCase):
             "executor": "claude",
             **extra,
         }
-        with mock.patch.object(mcp_server, "match_skills", return_value=[]):
-            payload, is_error = self.call("pitloop_dispatch", args)
+        payload, is_error = self.call("pitloop_dispatch", args)
         self.assertFalse(is_error, payload)
         return payload
 
@@ -246,7 +272,7 @@ class FramingTests(McpTestCase):
         out = self.run_stream(raw)
         body, framing = mcp_server.read_message(io.BytesIO(out))
         self.assertEqual(framing, "lsp")
-        self.assertEqual(json.loads(body)["error"]["code"], -32700)
+        self.assertEqual(json.loads(body)["error"]["code"], -32600)
 
     def test_invalid_request_shapes_do_not_crash(self) -> None:
         raw = b"[1,2]\n42\n{\"jsonrpc\":\"2.0\",\"id\":5}\n" + json.dumps(rpc("ping", request_id=9)).encode() + b"\n"
@@ -442,6 +468,7 @@ class DispatchToolTests(McpTestCase):
         self.assertTrue(payload["launched"])
         self.assertEqual(payload["launch"]["pane_id"], "p-7")
         argv = fake.call_args.args[0]
+        self.assertIs(fake.call_args.kwargs["stdin"], subprocess.DEVNULL)
         self.assertIn("--pool", argv)
         self.assertEqual(argv[argv.index("run") + 1], "task-one")
         self.assertEqual(argv[argv.index("--executor") + 1], "claude")
@@ -464,13 +491,6 @@ class DispatchToolTests(McpTestCase):
 
 
 class GateToolTests(McpTestCase):
-    def commit_change(self, worktree: Path, rel: str, content: str = "VALUE = 1\n") -> None:
-        target = worktree / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        git(worktree, "add", "-A")
-        git(worktree, "commit", "-q", "-m", "work")
-
     def test_gate_stage1_pass_persists_verification(self) -> None:
         repo = self.make_repo()
         task = self.dispatch_task(repo)["task"]
@@ -532,6 +552,8 @@ class GateToolTests(McpTestCase):
         self.assertFalse(is_error, payload)
         self.assertEqual(critic.call_count, 1)
         self.assertEqual(critic.call_args.kwargs["reviewer"], "codex")
+        self.assertIs(critic.call_args.kwargs["enforce_opposite_vendor"], True)
+        self.assertIs(critic.call_args.kwargs["require_coverage"], True)
         self.assertEqual(payload["stage2"]["verdict"], "approve")
         self.assertTrue(payload["passed"])
         self.assertEqual(payload["state"], "ready_to_merge")
@@ -625,6 +647,713 @@ class LoopSurvivalTests(McpTestCase):
             reply = self.server.handle_message(tool_call("pitloop_status", {}))
         self.assertEqual(real_stdout.getvalue(), "")
         self.assertFalse(reply["result"]["isError"])
+
+
+# --------------------------------------------------------------------------- round 1 blockers
+
+def critic_json(files: list[str], verdict: str = "approve") -> str:
+    return json.dumps({
+        "verdict": verdict, "summary": "reviewed", "blockers": [], "notes": [],
+        "reviewed_files": files,
+    })
+
+
+def lsp_frame(raw: bytes) -> bytes:
+    return b"Content-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw
+
+
+class EnvelopeAndArgumentTests(McpTestCase):
+    def test_bad_envelopes_are_rejected_without_running_handlers(self) -> None:
+        handler = mock.Mock(return_value={"ok": True})
+        self.server._handlers["pitloop_status"] = handler
+        call = {"name": "pitloop_status", "arguments": {}}
+        cases = [
+            ({"jsonrpc": "1.0", "id": 1, "method": "tools/call", "params": call}, 1),
+            ({"id": 2, "method": "tools/call", "params": call}, 2),
+            ({"jsonrpc": "2.0", "id": True, "method": "tools/call", "params": call}, None),
+            ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "tools/call", "params": call}, None),
+            ({"jsonrpc": "2.0", "id": [1], "method": "tools/call", "params": call}, None),
+            ({"jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": call}, None),
+        ]
+        for message, expected_id in cases:
+            reply = self.server.handle_message(message)
+            self.assertEqual(reply["error"]["code"], -32600, message)
+            self.assertEqual(reply["id"], expected_id, message)
+        handler.assert_not_called()
+
+    def test_valid_id_types_are_accepted(self) -> None:
+        for request_id in (1, 0, "abc", None):
+            reply = self.server.handle_message({"jsonrpc": "2.0", "id": request_id, "method": "ping"})
+            self.assertEqual(reply["result"], {})
+            self.assertEqual(reply["id"], request_id)
+
+    def test_bad_envelope_over_the_wire_keeps_serving(self) -> None:
+        raw = (
+            b'{"jsonrpc":"2.0","id":true,"method":"ping"}\n'
+            + json.dumps(rpc("ping", request_id=4)).encode() + b"\n"
+        )
+        out = io.BytesIO()
+        self.server.serve(io.BytesIO(raw), out)
+        first, second = [json.loads(line) for line in out.getvalue().decode().splitlines()]
+        self.assertEqual(first["error"]["code"], -32600)
+        self.assertIsNone(first["id"])
+        self.assertEqual(second["id"], 4)
+
+    def test_explicit_null_is_rejected_before_any_handler_runs(self) -> None:
+        with mock.patch.object(mcp_server, "run_delegation") as run:
+            payload, is_error = self.call(
+                "pitloop_delegate", {"task_class": "research", "prompt": "x", "record": None}
+            )
+        self.assertTrue(is_error)
+        self.assertIn("record must not be null", payload["error"])
+        run.assert_not_called()
+        status = mock.Mock(return_value={})
+        self.server._handlers["pitloop_status"] = status
+        payload, is_error = self.call("pitloop_status", {"include_goals": None, "project": None})
+        self.assertTrue(is_error)
+        self.assertIn("include_goals must not be null", payload["error"])
+        self.assertIn("project must not be null", payload["error"])
+        status.assert_not_called()
+        payload, is_error = self.call("pitloop_gate", {"task_id": None})
+        self.assertTrue(is_error)
+
+    def test_omitted_optionals_still_use_defaults(self) -> None:
+        payload, is_error = self.call("pitloop_status", {"include_pool": False})
+        self.assertFalse(is_error, payload)
+
+
+class StrictFramingTests(McpTestCase):
+    def run_stream(self, raw: bytes, max_frame: int | None = None) -> list[tuple[dict, str]]:
+        out = io.BytesIO()
+        limit = mock.patch.object(mcp_server, "MAX_FRAME_BYTES", max_frame) if max_frame else contextlib.nullcontext()
+        with limit:
+            self.server.serve(io.BytesIO(raw), out)
+        stream = io.BytesIO(out.getvalue())
+        frames = []
+        while True:
+            body, framing = mcp_server.read_message(stream)
+            if body is None:
+                return frames
+            frames.append((json.loads(body), framing))
+
+    def test_oversized_content_length_is_rejected_safely(self) -> None:
+        header = b"Content-Length: " + str(mcp_server.MAX_FRAME_BYTES + 1).encode() + b"\r\n\r\n"
+        frames = self.run_stream(header + b"x" * 100)
+        self.assertEqual(frames[0][0]["error"]["code"], -32600)
+        self.assertEqual(frames[0][1], "lsp")
+
+    def test_negative_and_non_numeric_content_length(self) -> None:
+        for value in (b"-5", b"+7", b"1e3", b"", b"12 34"):
+            raw = b"Content-Length: " + value + b"\r\n\r\n" + json.dumps(rpc("ping", request_id=3)).encode() + b"\n"
+            frames = self.run_stream(raw)
+            self.assertEqual(frames[0][0]["error"]["code"], -32600, value)
+            self.assertEqual(frames[-1][0].get("id"), 3, value)  # the loop kept serving
+
+    def test_truncated_body_is_rejected_even_if_prefix_is_valid_json(self) -> None:
+        body = json.dumps(rpc("ping", request_id=1)).encode()
+        raw = b"Content-Length: " + str(len(body) + 50).encode() + b"\r\n\r\n" + body
+        frames = self.run_stream(raw)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0]["error"]["code"], -32700)
+        self.assertNotIn("result", frames[0][0])
+
+    def test_exact_length_frames_are_accepted_back_to_back(self) -> None:
+        body = json.dumps(rpc("ping", request_id=1)).encode()
+        frames = self.run_stream(lsp_frame(body) + lsp_frame(json.dumps(rpc("ping", request_id=2)).encode()))
+        self.assertEqual([f[0]["id"] for f in frames], [1, 2])
+
+    def test_oversized_ndjson_line_is_rejected(self) -> None:
+        raw = b"x" * 500 + b"\n" + json.dumps(rpc("ping", request_id=8)).encode() + b"\n"
+        frames = self.run_stream(raw, max_frame=120)
+        self.assertEqual(frames[0][0]["error"]["code"], -32600)
+        self.assertEqual(frames[-1][0]["id"], 8)
+
+    def test_non_standard_json_constants_are_parse_errors(self) -> None:
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            raw = (
+                b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":' + constant + b"}}\n"
+                + json.dumps(rpc("ping", request_id=2)).encode() + b"\n"
+            )
+            frames = self.run_stream(raw)
+            self.assertEqual(frames[0][0]["error"]["code"], -32700, constant)
+            self.assertEqual(frames[1][0]["id"], 2, constant)
+
+    def test_deeply_nested_json_is_a_parse_error_and_loop_survives(self) -> None:
+        deep = b"[" * 200000 + b"]" * 200000
+        ping = json.dumps(rpc("ping", request_id=5)).encode()
+        for framing in ("ndjson", "lsp"):
+            raw = (deep + b"\n" + ping + b"\n") if framing == "ndjson" else lsp_frame(deep) + lsp_frame(ping)
+            frames = self.run_stream(raw)
+            self.assertEqual(frames[0][0]["error"]["code"], -32700, framing)
+            self.assertEqual(frames[1][0]["id"], 5, framing)
+
+    def test_invalid_utf8_is_a_parse_error(self) -> None:
+        frames = self.run_stream(b'{"jsonrpc":"2.0","id":1,"method":"\xff\xfe"}\n')
+        self.assertEqual(frames[0][0]["error"]["code"], -32700)
+
+    def test_unpaired_surrogates_never_break_response_encoding(self) -> None:
+        lone = chr(0xD800)
+        plan = resolve_delegation("research", harness="claude")
+        result = DelegationRunResult(
+            plan=plan, command=("echo",), dry_run=False, exit_code=0,
+            summary=f"bad {lone} summary", output_path=None, full_chars=10, summary_chars=10,
+            est_tokens_saved=0, duration_ms=1,
+        )
+        escape = b"\\" + b"ud800"  # JSON text escape for an unpaired surrogate
+        call = (
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pitloop_delegate",'
+            b'"arguments":{"task_class":"research","prompt":"bad ' + escape + b' text","record":false}}}'
+        )
+        unknown = b'{"jsonrpc":"2.0","id":2,"method":"no/such' + escape + b'"}'
+        ping = json.dumps(rpc("ping", request_id=3)).encode()
+        for framing in ("ndjson", "lsp"):
+            wrap = (lambda b: b + b"\n") if framing == "ndjson" else lsp_frame
+            with mock.patch.object(mcp_server, "run_delegation", return_value=result):
+                frames = self.run_stream(wrap(call) + wrap(unknown) + wrap(ping))
+            self.assertEqual([f[0]["id"] for f in frames], [1, 2, 3], framing)
+            self.assertTrue(all(f[1] == framing for f in frames))
+            text = frames[0][0]["result"]["content"][0]["text"]
+            self.assertEqual(json.loads(text)["summary"], f"bad {lone} summary")
+            self.assertEqual(frames[2][0]["result"], {})
+
+    def test_child_cannot_steal_stdin_or_write_to_protocol_stdout(self) -> None:
+        repo = self.make_repo()
+        child = self.tmp / "child.py"
+        child.write_text(
+            "import os, sys\nsys.stdin.read()\nos.write(1, b'junk-from-child\\n')\n", encoding="utf-8"
+        )
+        task = self.dispatch_task(repo, acceptance_cmd=f"{sys.executable} {child}")["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        env = dict(os.environ)
+        env.update(
+            PYTHONPATH=str(SRC_DIR), OCX_DB_PATH=str(self.db), OCX_STATE_PATH=str(self.state),
+            OCX_CONFIG_PATH=str(self.tmp / "missing-config.json"), HOME=str(self.tmp),
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "ocx.mcp_server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env,
+        )
+        lines: queue.Queue = queue.Queue()
+        threading.Thread(
+            target=lambda: [lines.put(l) for l in iter(proc.stdout.readline, b"")], daemon=True
+        ).start()
+        try:
+            proc.stdin.write(json.dumps(tool_call("pitloop_gate", {"task_id": "task-one"}, 1)).encode() + b"\n")
+            proc.stdin.flush()
+            time.sleep(1.5)  # the acceptance child is now blocked reading stdin (if it could)
+            proc.stdin.write(json.dumps(rpc("ping", request_id=2)).encode() + b"\n")
+            proc.stdin.flush()
+            replies: dict[int, dict] = {}
+            deadline = time.time() + 45
+            while len(replies) < 2 and time.time() < deadline:
+                try:
+                    raw = lines.get(timeout=1)
+                except queue.Empty:
+                    continue
+                message = json.loads(raw)  # every stdout line must be JSON-RPC
+                self.assertEqual(message["jsonrpc"], "2.0")
+                replies[message["id"]] = message
+            self.assertEqual(sorted(replies), [1, 2], "gate and the follow-up ping must both be answered")
+            gate = json.loads(replies[1]["result"]["content"][0]["text"])
+            self.assertFalse(replies[1]["result"]["isError"], gate)
+            self.assertTrue(gate["stage1"]["passed"], gate)
+            self.assertEqual(replies[2]["result"], {})
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertTrue(all(json.loads(l)["jsonrpc"] == "2.0" for l in list(lines.queue)))
+
+
+class DelegateRecordFailureTests(McpTestCase):
+    def test_record_failure_is_an_error_but_keeps_the_worker_output(self) -> None:
+        plan = resolve_delegation("research", harness="claude")
+        result = DelegationRunResult(
+            plan=plan, command=("echo",), dry_run=False, exit_code=0, summary="kept summary",
+            output_path=str(self.tmp / "artifact.md"), full_chars=4000, summary_chars=200,
+            est_tokens_saved=950, duration_ms=3,
+        )
+        with mock.patch.object(mcp_server, "run_delegation", return_value=result), mock.patch.object(
+            mcp_server.TaskStateMachine, "record_delegation_event",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            payload, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x"})
+        self.assertTrue(is_error)
+        self.assertEqual(payload["failed_step"], "record_delegation_event")
+        self.assertIn("database is locked", payload["error"])
+        self.assertIn("recording the delegation_events row failed", payload["error"])
+        self.assertEqual(payload["summary"], "kept summary")
+        self.assertEqual(payload["output_path"], str(self.tmp / "artifact.md"))
+        self.assertNotIn("delegation_id", payload)
+
+
+class DispatchBlockerTests(McpTestCase):
+    def db_state(self) -> dict:
+        return {
+            "tasks": self.rows("SELECT * FROM tasks ORDER BY project, task_id"),
+            "events": self.rows("SELECT * FROM task_events ORDER BY event_id"),
+            "routing": self.rows("SELECT * FROM task_routing ORDER BY project, task_id"),
+            "goals": self.rows("SELECT * FROM task_goals ORDER BY project, task_id"),
+            "verifications": self.rows(
+                "SELECT verification_id, task_id, superseded FROM verifications ORDER BY verification_id"),
+        }
+
+    def archive_with_history(self, repo: Path, executor: str = "claude") -> None:
+        task = self.dispatch_task(repo, executor=executor)["task"]
+        worktree = Path(task["worktree"])
+        self.commit_change(worktree, "src/helper.py")
+        payload, _ = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertTrue(payload["stage1"]["passed"], payload)
+        with self.server._machine() as machine:
+            machine.create_goal(goal_id="goal-1", title="Ship it", project="demo-repo")
+            machine.link_task_to_goal("goal-1", "demo-repo", "task-one")
+            machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
+        remove_worktree(repo, worktree, branch="ocx/task-one", base_ref="HEAD",
+                        force=True, delete_branch=True)
+
+    def test_dry_run_with_auto_executor_never_creates_the_db(self) -> None:
+        repo = self.make_repo()
+        payload, is_error = self.call(
+            "pitloop_dispatch", {"task_id": "dry-auto", "repo": str(repo), "goal": "Add a helper", "dry_run": True}
+        )
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["dry_run"])
+        self.assertIn(payload["route"]["executor"], ("claude", "codex", "agy"))
+        self.assertFalse(self.db.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(Path(payload["worktree"]).exists())
+
+    def test_dry_run_with_auto_executor_leaves_an_existing_db_untouched(self) -> None:
+        repo = self.make_repo()
+        self.dispatch_task(repo)
+        before = hashlib.sha256(self.db.read_bytes()).hexdigest()
+        state_before = self.state.read_bytes()
+        payload, is_error = self.call(
+            "pitloop_dispatch", {"task_id": "dry-auto", "repo": str(repo), "goal": "Add a helper", "dry_run": True}
+        )
+        self.assertFalse(is_error, payload)
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(), before)
+        self.assertEqual(self.state.read_bytes(), state_before)
+
+    def test_explicit_executor_records_a_routing_row_and_reuse_replaces_it(self) -> None:
+        repo = self.make_repo()
+        first = self.dispatch_task(repo, executor="claude")
+        routing = self.rows("SELECT task_id, routing_reason FROM task_routing")
+        self.assertEqual(len(routing), 1)
+        self.assertIn("explicit executor claude", routing[0][1])
+        self.assertIn("explicit executor claude", first["task"]["routing_reason"])
+        # Archive the task, free the id, then reuse it with a different explicit executor.
+        with self.server._machine() as machine:
+            machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
+        remove_worktree(repo, Path(first["task"]["worktree"]), branch="ocx/task-one",
+                        base_ref="HEAD", force=True, delete_branch=True)
+        second = self.dispatch_task(repo, executor="codex")
+        routing = self.rows("SELECT task_id, domain, routing_reason FROM task_routing")
+        self.assertEqual(len(routing), 1)
+        self.assertIn("explicit executor codex", routing[0][2])
+        self.assertNotIn("claude", routing[0][2])
+        self.assertIn("explicit executor codex", second["task"]["routing_reason"])
+
+    def test_failed_reuse_restores_archived_task_and_all_its_history(self) -> None:
+        repo = self.make_repo()
+        self.archive_with_history(repo)
+        before = self.db_state()
+        self.assertEqual(len(before["tasks"]), 1)
+        self.assertEqual(len(before["routing"]), 1)
+        self.assertEqual(len(before["goals"]), 1)
+        self.assertEqual([row[2] for row in before["verifications"]], [0])
+        with mock.patch.object(
+            mcp_server.TaskStateMachine, "publish_state", side_effect=RuntimeError("publish failed")
+        ):
+            payload, is_error = self.call(
+                "pitloop_dispatch",
+                {"task_id": "task-one", "repo": str(repo), "goal": "reuse", "executor": "codex"},
+            )
+        self.assertTrue(is_error)
+        self.assertIn("publish failed", payload["error"])
+        self.assertEqual(self.db_state(), before)
+        self.assertEqual(git(repo, "branch", "--list", "ocx/task-one"), "")
+
+    def test_successful_reuse_supersedes_old_evidence(self) -> None:
+        repo = self.make_repo()
+        self.archive_with_history(repo)
+        self.dispatch_task(repo, executor="codex")
+        self.assertEqual([row[2] for row in self.db_state()["verifications"]], [1])
+
+    def test_launch_returns_the_running_task_with_its_pane(self) -> None:
+        repo = self.make_repo()
+
+        def fake_run(argv, **kwargs):
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            with self.server._machine() as machine:
+                updated = machine.transition_task(
+                    "demo-repo", "task-one", "running", source="run:pool",
+                    reason="launched on claude (pool)", herdr_pane_id="p-7", herdr_agent="claude",
+                    herdr_state="working", backend="pool",
+                )
+            body = {"task": updated.to_dict(), "backend": "pool", "pane_id": "p-7", "pid": None, "exit_code": None}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(body) + "\n", stderr="")
+
+        self.server.runner = fake_run
+        payload = self.dispatch_task(repo, launch=True)
+        self.assertTrue(payload["launched"])
+        self.assertEqual(payload["task"]["state"], "running")
+        self.assertEqual(payload["task"]["herdr_pane_id"], "p-7")
+        self.assertEqual(payload["launch"]["pane_id"], "p-7")
+
+    def test_skill_and_lesson_reach_the_metadata_and_the_prompt_file(self) -> None:
+        repo = self.make_repo()
+        skill_dir = repo / ".agents" / "skills" / "lint-fixer"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: lint-fixer\ndescription: Fix lint failures in small modules.\n---\nBody.\n",
+            encoding="utf-8",
+        )
+        with self.server._machine() as machine:
+            machine.connection.execute(
+                "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, created_at, updated_at) "
+                "VALUES ('demo-repo', 'style', 'fp-1', 'repo_rule', 'Keep helpers pure and side-effect free', "
+                "'approved', 'pinned', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+            )
+            machine.connection.commit()
+            lesson_id = machine.connection.execute("SELECT lesson_id FROM lessons").fetchone()[0]
+        payload = self.dispatch_task(repo, goal="Use lint-fixer to clean the helper module")
+        self.assertEqual(payload["skills"], ["lint-fixer"])
+        self.assertEqual(payload["lessons"], [str(lesson_id)])
+        prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
+        self.assertIn("Skill: \x60lint-fixer\x60", prompt)
+        self.assertIn("Lesson [repo_rule]: Keep helpers pure and side-effect free", prompt)
+        self.assertEqual(prompt.count("## Pitloop Context (auto)"), 1)
+
+
+class GateBlockerTests(McpTestCase):
+    def prepared(self, **extra: object) -> tuple[Path, dict]:
+        repo = self.make_repo()
+        task = self.dispatch_task(repo, **extra)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        return repo, task
+
+    # ---- blocker 1: HEAD drift
+
+    def test_head_advancing_between_stage1_and_stage2_blocks_review(self) -> None:
+        _repo, task = self.prepared()
+        worktree = Path(task["worktree"])
+        real = mcp_server.run_verification
+
+        def verify_then_advance(t, **kwargs):
+            report = real(t, **kwargs)
+            self.commit_change(worktree, "src/late.py", "LATE = 1\n")
+            return report
+
+        self.server.critic_runner = mock.Mock()
+        with mock.patch.object(mcp_server, "run_verification", side_effect=verify_then_advance):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("HEAD moved", payload["error"])
+        self.assertEqual(payload["head_drift"]["verified_head"], payload["stage1"]["head_sha"])
+        self.assertNotEqual(payload["head_drift"]["current_head"], payload["head_drift"]["verified_head"])
+        self.server.critic_runner.assert_not_called()
+        self.assertNotEqual(payload["state"], "ready_to_merge")
+        self.assertEqual(self.rows("SELECT * FROM critic_reviews"), [])
+
+    def test_head_advancing_during_review_never_reaches_ready_to_merge(self) -> None:
+        _repo, task = self.prepared()
+        worktree = Path(task["worktree"])
+
+        def critic_then_advance(t, **kwargs):
+            self.assertEqual(kwargs["head_sha"], git(worktree, "rev-parse", "HEAD"))
+            self.commit_change(worktree, "src/late.py", "LATE = 1\n")
+            return self.critic_report(t, kwargs)
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=critic_then_advance):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertIn("head_drift", payload["stage2"])
+        self.assertEqual(len(self.rows("SELECT * FROM critic_reviews")), 1)
+
+    def test_tier1_head_advancing_after_stage1_is_not_marked_ready(self) -> None:
+        _repo, task = self.prepared(tier=1)
+        worktree = Path(task["worktree"])
+        real = mcp_server.run_verification
+
+        def verify_then_advance(t, **kwargs):
+            report = real(t, **kwargs)
+            self.commit_change(worktree, "src/late.py", "LATE = 1\n")
+            return report
+
+        with mock.patch.object(mcp_server, "run_verification", side_effect=verify_then_advance):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertFalse(payload["passed"])
+        self.assertIn("head_drift", payload)
+
+    def test_review_uses_the_verified_commit_range(self) -> None:
+        self.prepared()
+        seen = {}
+
+        def capture(t, **kwargs):
+            seen.update(kwargs)
+            return self.critic_report(t, kwargs)
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=capture):
+            payload, _ = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertEqual(seen["head_sha"], payload["stage1"]["head_sha"])
+        self.assertEqual(seen["base_sha"], payload["stage1"]["base_sha"])
+
+    # ---- blocker 2: critic policy runs for real
+
+    def test_same_family_reviewer_is_refused_by_the_real_policy(self) -> None:
+        self.prepared(executor="claude")
+        runner = mock.Mock()
+        self.server.critic_runner = runner
+        payload, is_error = self.call(
+            "pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "claude"}
+        )
+        self.assertFalse(is_error, payload)
+        runner.assert_not_called()
+        self.assertEqual(payload["stage2"]["verdict"], "error")
+        self.assertIn("same-vendor critic refused", payload["stage2"]["summary"])
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(self.rows("SELECT verdict FROM critic_reviews"), [("error",)])
+
+    def test_incomplete_file_coverage_is_an_error_verdict(self) -> None:
+        self.prepared(executor="claude")
+        self.server.critic_runner = mock.Mock(
+            return_value=subprocess.CompletedProcess([], 0, stdout=critic_json(["README.md"]), stderr=""))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "error")
+        self.assertIn("Incomplete review coverage", payload["stage2"]["summary"])
+        self.assertIn("src/helper.py", payload["stage2"]["summary"])
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertFalse(payload["passed"])
+
+    def test_opposite_family_with_full_coverage_is_approved(self) -> None:
+        self.prepared(executor="claude")
+        runner = mock.Mock(
+            return_value=subprocess.CompletedProcess([], 0, stdout=critic_json(["src/helper.py"]), stderr=""))
+        self.server.critic_runner = runner
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        runner.assert_called_once()
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertNotEqual(payload["stage2"]["reviewer"], "claude")
+        self.assertEqual(payload["state"], "ready_to_merge")
+        self.assertTrue(payload["passed"])
+
+    # ---- blocker 5: concurrent rounds
+
+    def test_concurrent_reviews_cannot_run_or_persist_the_same_round(self) -> None:
+        self.prepared()
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def slow_critic(t, **kwargs):
+            calls.append(kwargs["round_num"])
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return self.critic_report(t, kwargs)
+
+        first: dict = {}
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=slow_critic):
+            worker = threading.Thread(target=lambda: first.update(
+                reply=self.server.handle_message(tool_call("pitloop_gate", {"task_id": "task-one", "run_review": True}))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(30))
+                payload, is_error = self.call(
+                    "pitloop_gate", {"task_id": "task-one", "run_review": True}, server=self.new_server())
+                self.assertTrue(is_error)
+                self.assertIn("already in progress", payload["error"])
+            finally:
+                release.set()
+                worker.join(30)
+        self.assertEqual(calls, [1])
+        self.assertFalse(first["reply"]["result"]["isError"])
+        self.assertEqual(self.rows("SELECT round_num FROM critic_reviews"), [(1,)])
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    def test_stale_review_lock_expires_and_fresh_one_blocks(self) -> None:
+        self.prepared()
+        with self.server._machine() as machine:
+            machine.connection.execute(mcp_server._REVIEW_LOCK_DDL)
+            machine.connection.execute(
+                "INSERT INTO mcp_review_locks VALUES ('demo-repo', 'task-one', 'ghost', ?)", (time.time(),))
+            machine.connection.commit()
+        runner = mock.Mock()
+        self.server.critic_runner = runner
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("already in progress", payload["error"])
+        runner.assert_not_called()
+        with self.server._machine() as machine:
+            machine.connection.execute("UPDATE mcp_review_locks SET claimed_at = 1.0")
+            machine.connection.commit()
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=lambda t, **k: self.critic_report(t, k)):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    # ---- blocker 6: no stuck "reviewing"
+
+    def test_over_cap_retry_is_rejected_before_entering_reviewing(self) -> None:
+        self.prepared()
+        cap = default_max_rounds_for_tier(2)
+        with self.server._machine() as machine:
+            task = machine.find_task("task-one")
+            for n in range(1, cap + 1):
+                save_critic_review(machine.connection, CriticReport(
+                    project=task.project, task_id=task.task_id, round_num=n, reviewer="codex",
+                    model="m", base_sha="a" * 40, head_sha="b" * 40, verdict="changes_requested",
+                    blockers=(), notes=(), summary="again", duration_sec=0.1,
+                    created_at="2026-01-01T00:00:00Z"))
+            machine.connection.commit()
+        runner = mock.Mock()
+        self.server.critic_runner = runner
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("cap", payload["error"])
+        runner.assert_not_called()
+        self.assertEqual(payload["state"], "verifying")
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("verifying",)])
+
+    def test_invalid_reviewer_is_rejected_before_entering_reviewing(self) -> None:
+        self.prepared()
+        runner = mock.Mock()
+        self.server.critic_runner = runner
+        payload, is_error = self.call(
+            "pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "no-such-harness"})
+        self.assertTrue(is_error)
+        self.assertIn("no-such-harness", payload["error"])
+        runner.assert_not_called()
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("verifying",)])
+
+    def test_critic_startup_failure_leaves_an_actionable_state(self) -> None:
+        self.prepared()
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=CriticError("critic binary missing")):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("critic binary missing", payload["error"])
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertEqual(self.rows("SELECT state FROM tasks"), [("needs_you",)])
+        self.assertEqual(self.rows("SELECT * FROM mcp_review_locks"), [])
+
+    # ---- blocker 19: allow_dirty
+
+    def test_dirty_worktree_fails_clean_check_without_allow_dirty(self) -> None:
+        _repo, task = self.prepared()
+        (Path(task["worktree"]) / "src" / "scratch.py").write_text("x = 1\n", encoding="utf-8")
+        payload, _ = self.call("pitloop_gate", {"task_id": "task-one"})
+        checks = {c["name"]: c["passed"] for c in payload["stage1"]["checks"]}
+        self.assertFalse(checks["clean_worktree"])
+        self.assertFalse(payload["stage1"]["passed"])
+
+    def test_allow_dirty_passes_the_clean_worktree_check_and_persists(self) -> None:
+        _repo, task = self.prepared()
+        (Path(task["worktree"]) / "src" / "scratch.py").write_text("x = 1\n", encoding="utf-8")
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "allow_dirty": True})
+        self.assertFalse(is_error, payload)
+        checks = {c["name"]: c["passed"] for c in payload["stage1"]["checks"]}
+        self.assertTrue(checks["clean_worktree"], payload)
+        self.assertTrue(payload["stage1"]["passed"], payload)
+        self.assertEqual(self.rows("SELECT task_id, passed FROM verifications"), [("task-one", 1)])
+
+    # ---- blocker 20: Tier 1
+
+    def test_tier1_default_gate_advances_without_the_critic(self) -> None:
+        self.prepared(tier=1)
+        runner = mock.Mock()
+        self.server.critic_runner = runner
+        with mock.patch.object(mcp_server, "run_critic_review") as critic:
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertFalse(is_error, payload)
+        critic.assert_not_called()
+        runner.assert_not_called()
+        self.assertEqual(payload["state"], "ready_to_merge")
+        self.assertTrue(payload["passed"])
+        self.assertIsNone(payload["stage2"])
+        self.assertEqual(self.rows("SELECT * FROM critic_reviews"), [])
+        self.assertEqual(self.rows("SELECT passed FROM verifications"), [(1,)])
+
+    def test_tier1_explicit_review_runs_and_persists_the_critic(self) -> None:
+        self.prepared(tier=1, executor="claude")
+        runner = mock.Mock(
+            return_value=subprocess.CompletedProcess([], 0, stdout=critic_json(["src/helper.py"]), stderr=""))
+        self.server.critic_runner = runner
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        runner.assert_called_once()
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertEqual(payload["state"], "ready_to_merge")
+        self.assertEqual(self.rows("SELECT task_id, round_num, verdict FROM critic_reviews"),
+                         [("task-one", 1, "approve")])
+
+
+class StatusBlockerTests(McpTestCase):
+    def test_pool_reservations_come_from_every_project(self) -> None:
+        repo_a = self.make_repo("demo-repo")
+        repo_b = self.make_repo("other-repo")
+        self.dispatch_task(repo_a, task_id="task-a")
+        self.dispatch_task(repo_b, task_id="task-b")
+        with self.server._machine() as machine:
+            machine.transition_task("other-repo", "task-b", "running", source="test",
+                                    reason="busy", herdr_pane_id="p2")
+        with mock.patch.object(mcp_server, "inspect_executor_pool", return_value=[]) as pool:
+            payload, is_error = self.call("pitloop_status", {"project": "demo-repo"})
+        self.assertFalse(is_error, payload)
+        self.assertEqual([t["task_id"] for t in payload["tasks"]], ["task-a"])
+        self.assertEqual(pool.call_args.kwargs["reserved_panes"], {"p2"})
+
+    def test_missing_herdr_binary_is_unavailable(self) -> None:
+        def no_herdr(argv, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "herdr")
+
+        self.server.pool_runner = no_herdr
+        payload, is_error = self.call("pitloop_status", {})
+        self.assertFalse(is_error, payload)
+        self.assertFalse(payload["pool"]["available"])
+        self.assertIn("herdr", payload["pool"]["error"])
+
+    def test_healthy_empty_pool_is_available_with_zero_slots(self) -> None:
+        seen = []
+
+        def healthy(argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="name status\n", stderr="")
+
+        self.server.pool_runner = healthy
+        payload, is_error = self.call("pitloop_status", {})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(seen[0][:3], ["herdr", "session", "list"])
+        self.assertEqual(payload["pool"], {"available": True, "total": 0, "free": 0, "slots": []})
+
+    def test_herdr_with_a_free_pane_reports_it(self) -> None:
+        def herdr(argv, **kwargs):
+            if argv[:3] == ["herdr", "session", "list"]:
+                out = "name status\nmain running\n"
+            elif argv[-2:] == ["tab", "list"]:
+                out = json.dumps({"result": {"tabs": [{"tab_id": "t1", "label": "executor-sessions"}]}})
+            elif argv[-2:] == ["pane", "list"]:
+                out = json.dumps({"result": {"panes": [{"tab_id": "t1", "pane_id": "p1"}]}})
+            else:
+                out = "user@host %\n"
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        self.server.pool_runner = herdr
+        with mock.patch.dict(os.environ, {"PITLOOP_POOL_TAB": "executor-sessions"}):
+            payload, _ = self.call("pitloop_status", {})
+        self.assertTrue(payload["pool"]["available"])
+        self.assertEqual((payload["pool"]["total"], payload["pool"]["free"]), (1, 1))
 
 
 if __name__ == "__main__":
