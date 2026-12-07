@@ -440,13 +440,24 @@ def handle_rollover_event(
     eff_state_dir = state_dir if state_dir is not None else default_rollover_state_dir()
     eff_pending_dir = pending_dir if pending_dir is not None else default_pending_rollover_dir(eff_state_dir)
     cwd = _extract_cwd(payload, eff_env)
+    has_explicit_cwd = bool(
+        (isinstance(payload.get("cwd"), str) and str(payload.get("cwd")).strip())
+        or (isinstance(payload.get("workspacePaths"), list) and payload.get("workspacePaths"))
+        or (isinstance(payload.get("workspace"), dict) and payload.get("workspace", {}).get("current_dir"))
+    )
     pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
 
     # Never interfere with executors, critics, or explicitly excluded workspace roots.
-    if _is_excluded_cwd(cwd, exclude_paths, eff_env):
-        return {}
-    if _is_executor_session(cwd, eff_env):
-        return {}
+    # For subagent-start/stop payloads that omit cwd, only check explicit OCX_ROLE so a
+    # parent planner's subagent bookkeeping isn't skipped due to an unrelated process cwd.
+    if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
+        if (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic"):
+            return {}
+    else:
+        if _is_excluded_cwd(cwd, exclude_paths, eff_env):
+            return {}
+        if _is_executor_session(cwd, eff_env):
+            return {}
 
     # 1. SessionStart / PreInvocation: inject staged handoff synchronously into fresh session
     if norm_event == "session-start":
