@@ -1,0 +1,216 @@
+"""Hermetic cross-harness read policy and rollover routing checks."""
+
+from contextlib import closing
+import os
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ocx.schema import SQLITE_DDL
+from ocx.rollover import list_active_subagents
+from ocx.shunt import evaluate_pre_tool_use
+from ocx.universal_hook import detect_harness_from_payload, handle_universal_hook
+
+
+class UniversalHookTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="universal-hook-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.large = self.root / "large source.txt"
+        self.large.write_text("line\n" * 401)
+        self.small = self.root / "small.txt"
+        self.small.write_text("line\n" * 400)
+        self.database = self.root / "ocx.db"
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.executescript(SQLITE_DDL)
+
+    def call(self, payload, event="pre-tool", **options):
+        defaults = {"cwd": self.root, "env": {}, "db_path": self.database}
+        defaults.update(options)
+        return handle_universal_hook(event, payload, **defaults)
+
+    def read(self, tool="Read", **bounds):
+        if tool in ("read_file", "view_file"):
+            key = "Path" if tool == "read_file" else "AbsolutePath"
+            return {"toolCall": {"name": tool, "args": {key: self.large.name, **bounds}}}
+        return {"tool_name": tool, "tool_input": {"file_path": self.large.name, **bounds}}
+
+    def test_detection_markers_and_explicit_override(self):
+        for marker in ("toolCall", "conversationId", "workspacePaths", "fullyIdle", "terminationReason"):
+            with self.subTest(marker=marker):
+                self.assertEqual(detect_harness_from_payload({marker: None}), "agy")
+        for payload in ({"turn-id": "turn"}, {"client": "codex"}, {"tool_name": "shell"}):
+            self.assertEqual(detect_harness_from_payload(payload), "codex")
+        self.assertEqual(detect_harness_from_payload(self.read()), "claude")
+        for explicit in (None, "", "auto", " AUTO "):
+            self.assertEqual(detect_harness_from_payload({"toolCall": {}}, explicit), "agy")
+        for explicit in ("claude", "agy", "codex"):
+            self.assertEqual(detect_harness_from_payload({"toolCall": {}}, explicit.upper()), explicit)
+
+    def test_native_read_denials(self):
+        for tool, harness in (("Read", "claude"), ("read_file", "agy"), ("view_file", "agy")):
+            with self.subTest(tool=tool):
+                resolved, response = self.call(self.read(tool))
+                self.assertEqual(resolved, harness)
+                self.assertEqual(response["decision"], "deny" if harness == "agy" else "block")
+                self.assertIn("pitloop_delegate", response["reason"])
+                self.assertIn("pitloop delegate-run --class bulk-read", response["reason"])
+                if harness != "agy":
+                    self.assertEqual(response["hookSpecificOutput"], {
+                        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                        "permissionDecisionReason": response["reason"],
+                    })
+        _, response = self.call(self.read(), harness="codex")
+        self.assertEqual(response["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_shell_denials_and_list_commands(self):
+        quoted = shlex.quote(self.large.name)
+        for command in (f"cat {quoted}", ["cat", self.large.name],
+                        ["bash", "-lc", f"cat {quoted}"], ["/bin/sh", "-c", f"cat {quoted}"]):
+            for tool in ("shell", "Bash", "Read"):
+                with self.subTest(command=command, tool=tool):
+                    _, response = self.call({"tool_name": tool, "tool_input": {"command": command}})
+                    self.assertEqual(response["decision"], "block")
+        _, response = self.call({"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {quoted}"}}})
+        self.assertEqual(response["decision"], "deny")
+
+    def test_targeted_reads_never_count_files(self):
+        with patch("ocx.shunt.count_file_lines") as counter:
+            for tool, bounds in (("Read", {"offset": 0}), ("Read", {"limit": 0}),
+                                 ("read_file", {"StartLine": 0}), ("read_file", {"EndLine": 2}),
+                                 ("read_file", {"ByteOffset": 0}), ("view_file", {"StartLine": 1, "EndLine": 4})):
+                with self.subTest(tool=tool, bounds=bounds):
+                    self.assertEqual(self.call(self.read(tool, **bounds))[1], {})
+            counter.assert_not_called()
+
+    def test_small_disabled_missing_and_non_read_tools_pass(self):
+        for payload in (
+            {"tool_name": "Read", "tool_input": {"file_path": self.small.name}},
+            {"toolCall": {"name": "read_file", "args": {"Path": self.small.name}}},
+            {"tool_name": "Read", "tool_input": {"file_path": "absent"}},
+            *(self.read(tool) for tool in ("Edit", "Write", "write_file", "edit_file")),
+            *({"toolCall": {"name": tool, "args": {"Path": self.large.name}}} for tool in ("write_file", "edit_file")),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.call(payload)[1], {})
+        self.assertEqual(self.call(self.read(), enabled=False)[1], {})
+
+    def test_compound_and_non_cat_shell_commands_pass(self):
+        quoted = shlex.quote(self.large.name)
+        for command in (f"cat {quoted} | head", f"cat {quoted} > out", f"cat {quoted} && true",
+                        f"cat {quoted}; true", f"cat {quoted} &", f"head {quoted}",
+                        ["bash", "-lc", f"cat {quoted} | head"], ["cat", None], [], "cat 'bad"):
+            with self.subTest(command=command):
+                self.assertEqual(self.call({"tool_name": "shell", "tool_input": {"command": command}})[1], {})
+
+    def test_exempt_roles_paths_and_branches(self):
+        with patch("ocx.universal_hook.evaluate_pre_tool_use") as evaluate:
+            for role in ("executor", "critic"):
+                self.assertEqual(self.call(self.read(), env={"OCX_ROLE": role})[1], {})
+            self.assertEqual(self.call(self.read(), exclude_paths=[str(self.root)])[1], {})
+            self.assertEqual(self.call(self.read(), env={"PITLOOP_ROLLOVER_EXCLUDE_PATHS": str(self.root)})[1], {})
+            for directory in (self.root / ".claude/worktrees/task", self.root / "repo-worktrees/task"):
+                self.assertEqual(self.call(self.read(), cwd=directory)[1], {})
+            for branch in ("session/task", "ocx/task"):
+                with patch("ocx.harness_hooks.subprocess.run", return_value=subprocess.CompletedProcess([], 0, branch, "")):
+                    self.assertEqual(self.call(self.read())[1], {})
+            evaluate.assert_not_called()
+
+    def test_payload_workspace_sets_read_root(self):
+        payload = self.read("read_file")
+        payload["workspacePaths"] = [str(self.root)]
+        self.assertEqual(self.call(payload, cwd=None)[1]["decision"], "deny")
+        payload = self.read()
+        payload["cwd"] = str(self.root)
+        self.assertEqual(self.call(payload, cwd=None)[1]["decision"], "block")
+
+    def test_telemetry_row_is_persisted(self):
+        self.call(self.read())
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute("SELECT action, tool_name, file_path, line_count FROM shunt_events").fetchone()
+        self.assertEqual(row, ("block_redirect", "Read", str(self.large), 401))
+
+    def test_missing_locked_and_invalid_database_still_deny(self):
+        missing = self.root / "missing.db"
+        self.assertEqual(self.call(self.read(), db_path=missing)[1]["decision"], "block")
+        self.assertFalse(missing.exists())
+        empty = self.root / "empty.db"
+        empty.touch()
+        self.assertEqual(self.call(self.read(), db_path=empty)[1]["decision"], "block")
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.call(self.read())[1]["decision"], "block")
+            connection.rollback()
+
+    def test_default_database_path_is_used(self):
+        with patch.dict(os.environ, {"OCX_DB_PATH": str(self.database)}):
+            self.assertEqual(self.call(self.read(), db_path=None)[1]["decision"], "block")
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM shunt_events").fetchone()[0], 1)
+
+    def test_rollover_forwarding_all_harnesses_and_events(self):
+        options = dict(env={}, exclude_paths=[str(self.root)], state_dir=self.root / "state",
+                       threshold_pct=51, hard_cap_pct=80, max_leeway_sec=12,
+                       spawn_clear=False, pitloop_bin="pitloop-test", now_epoch=100.0)
+        for harness in ("claude", "agy", "codex"):
+            for event in ("stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop"):
+                with self.subTest(harness=harness, event=event), patch(
+                    "ocx.harness_hooks.handle_rollover_event", return_value={"native": True},
+                ) as rollover:
+                    payload = {"session_id": "sample-session"}
+                    result = handle_universal_hook(event, payload, harness=harness, **options)
+                    self.assertEqual(result, (harness, {"native": True}))
+                    rollover.assert_called_once_with(
+                        harness, "session-start" if event == "pre-invocation" else event, payload, **options,
+                    )
+
+    def test_event_aliases(self):
+        for event in ("pre_tool_use", "PreToolUse", "pre-tool"):
+            self.assertEqual(self.call(self.read(), event=event)[1]["decision"], "block")
+        for event, expected in (("SessionStart", "session-start"), ("PreInvocation", "session-start"),
+                                ("SubagentStart", "subagent-start"), ("subagent_stop", "subagent-stop")):
+            with patch("ocx.harness_hooks.handle_rollover_event", return_value={}) as rollover:
+                self.call({}, event=event)
+                self.assertEqual(rollover.call_args.args[1], expected)
+
+    def test_real_rollover_subagent_lifecycle(self):
+        for harness in ("claude", "agy", "codex"):
+            with self.subTest(harness=harness):
+                state = self.root / harness
+                payload = {"session_id": "sample", "agent_id": "worker", "cwd": str(self.root)}
+                options = {"harness": harness, "state_dir": state, "now_epoch": 100.0, "spawn_clear": False}
+                self.assertEqual(self.call(payload, event="subagent-start", **options)[1], {})
+                active = list_active_subagents("sample", state_dir=state, now_epoch=100.0)
+                self.assertEqual([agent["agent_id"] for agent in active], ["worker"])
+                self.assertEqual(self.call(payload, event="subagent-stop", **options)[1], {})
+                self.assertEqual(list_active_subagents("sample", state_dir=state, now_epoch=100.0), [])
+
+    def test_malformed_payloads_and_unexpected_exceptions_fail_open(self):
+        for payload in (None, [], "bad", {}, {"toolCall": None}, {"toolCall": {"args": []}},
+                        {"tool_name": []}, {"tool_name": "Read", "tool_input": "bad"}):
+            self.assertEqual(self.call(payload)[1], {})
+        self.assertEqual(self.call(self.read(), event="unknown")[1], {})
+        self.assertEqual(self.call(self.read(), event=None)[1], {})
+        with patch("ocx.universal_hook.evaluate_pre_tool_use", side_effect=RuntimeError("unexpected")):
+            self.assertEqual(self.call(self.read(), harness="codex"), ("codex", {}))
+        with patch("ocx.harness_hooks.handle_rollover_event", side_effect=RuntimeError("unexpected")):
+            self.assertEqual(self.call({}, event="stop", harness="agy"), ("agy", {}))
+
+    def test_direct_shunt_keeps_legacy_redirect(self):
+        decision = evaluate_pre_tool_use(self.read(), cwd=self.root, harness="claude")
+        self.assertEqual(shlex.split(decision.redirect_command)[0:2], ["ocx2", "bulk-read"])
+
+    def test_argv_preserves_literal_shell_metacharacters(self):
+        unusual = self.root / "literal $(name) | file.txt"
+        unusual.write_text("line\n" * 401)
+        _, response = self.call({"tool_name": "shell", "tool_input": {"command": ["cat", str(unusual)]}})
+        self.assertEqual(response["decision"], "block")
+
+
+if __name__ == "__main__":
+    unittest.main()

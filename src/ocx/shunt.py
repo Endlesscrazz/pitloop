@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from html import escape
 import math
@@ -42,10 +42,13 @@ def count_file_lines(path: Path, *, max_bytes: int = 8_000_000) -> int | None:
 
 
 def evaluate_pre_tool_use(
-    hook_payload: dict[str, Any], *, min_lines: int = 400,
-    enabled: bool = True, cwd: Path | None = None,
+    hook_payload: Mapping[str, Any], *, min_lines: int = 400,
+    enabled: bool = True, cwd: Path | None = None, harness: str | None = None,
 ) -> ShuntDecision:
-    tool_name = hook_payload.get("tool_name", "") if isinstance(hook_payload, dict) else ""
+    tool_call = hook_payload.get("toolCall") if isinstance(hook_payload, Mapping) else None
+    is_agy = isinstance(tool_call, Mapping)
+    source = tool_call if is_agy else hook_payload
+    tool_name = source.get("name" if is_agy else "tool_name", "") if isinstance(source, Mapping) else ""
     if not isinstance(tool_name, str):
         tool_name = ""
 
@@ -54,26 +57,43 @@ def evaluate_pre_tool_use(
 
     if not enabled:
         return allow("read shunt disabled")
-    if not isinstance(hook_payload, dict):
+    if not isinstance(hook_payload, Mapping):
         return allow("invalid hook payload")
-    tool_input = hook_payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
+    tool_input = source.get("args" if is_agy else "tool_input") or {}
+    if not isinstance(tool_input, Mapping):
         return allow("invalid tool input")
+    if tool_name == "Read" and (tool_input.get("offset") is not None or tool_input.get("limit") is not None):
+        return allow("targeted read with offset/limit")
     candidates = []
-    if tool_name == "Read":
-        if tool_input.get("offset") is not None or tool_input.get("limit") is not None:
-            return allow("targeted read with offset/limit")
+    if is_agy and tool_name in ("read_file", "view_file"):
+        if any(key in tool_input for key in ("StartLine", "EndLine", "ByteOffset")):
+            return allow("targeted read with line/byte bounds")
+        file_path = tool_input.get("Path") or tool_input.get("AbsolutePath")
+        if not isinstance(file_path, str) or not file_path:
+            return allow("missing file path")
+        candidates = [file_path]
+    elif tool_name == "Read" and ("file_path" in tool_input or "command" not in tool_input):
         file_path = tool_input.get("file_path")
         if not isinstance(file_path, str) or not file_path:
             return allow("missing file path")
         candidates = [file_path]
-    elif tool_name == "Bash":
-        command = str(tool_input.get("command") or "").strip()
-        if any(operator in command for operator in ("|", ">", "<", "&&", ";", "\n", "`", "$(")):
-            return allow("targeted or compound shell command")
-        try:
-            arguments = shlex.split(command)
-        except ValueError:
+    elif tool_name in ("Bash", "shell", "Read") or (is_agy and tool_name == "run_command"):
+        command = tool_input.get("CommandLine" if is_agy else "command")
+        if isinstance(command, list):
+            if not all(isinstance(part, str) for part in command):
+                return allow("invalid shell command")
+            if len(command) == 3 and Path(command[0]).name in ("bash", "sh", "zsh") and command[1] in ("-lc", "-c"):
+                command = command[2]
+            else:
+                arguments = command
+        if isinstance(command, str):
+            if any(operator in command for operator in ("|", ">", "<", "&", ";", "\n", "`", "$(")):
+                return allow("targeted or compound shell command")
+            try:
+                arguments = shlex.split(command)
+            except ValueError:
+                return allow("invalid shell command")
+        elif not isinstance(command, list):
             return allow("invalid shell command")
         if not arguments or Path(arguments[0]).name != "cat":
             return allow("tool does not read a whole file")
@@ -103,6 +123,25 @@ def evaluate_pre_tool_use(
                 redirect,
             )
     return allow("whole-file read is within the threshold or cannot be counted")
+
+
+def format_shunt_denial(decision: ShuntDecision, harness: str) -> dict[str, Any]:
+    """Format a native denial while preserving the legacy decision command."""
+    reason = (
+        f"Whole-file read has {decision.line_count} lines. "
+        "Use pitloop_delegate (MCP) or "
+        "pitloop delegate-run --class bulk-read to answer a focused question. "
+        "For a specific section, pass offset/limit or StartLine/EndLine."
+    )
+    if harness == "agy":
+        return {"decision": "deny", "reason": reason}
+    return {
+        "decision": "block", "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
 
 
 def build_bulk_read_command(
