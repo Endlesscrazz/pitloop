@@ -643,11 +643,12 @@ class PitloopMcpServer:
         return snap
 
     def _restore_task(self, project: str, task_id: str, snap: dict[str, Any],
-                      owned_events: list[int], expected: tuple[str, str] | None) -> bool:
+                      owned_events: list[int], expected_row: dict[str, Any] | None) -> bool:
         """Undo exactly this dispatch's writes in one transaction.
 
-        Only the event rows this dispatch created are deleted. If another writer has changed the
-        task row since we created it, nothing is undone and False is returned.
+        Only the event rows this dispatch created are deleted. If another writer has changed any
+        column of the persisted task row (even within the same second) or appended a newer event,
+        nothing is undone and False is returned.
         """
         key = (project, task_id)
         try:
@@ -655,9 +656,19 @@ class PitloopMcpServer:
                 conn = machine.connection
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    current = conn.execute(
-                        "SELECT updated_at, state FROM tasks WHERE project = ? AND task_id = ?", key).fetchone()
-                    if current is not None and (current[0], current[1]) != expected:
+                    cur = conn.execute(
+                        "SELECT * FROM tasks WHERE project = ? AND task_id = ?", key)
+                    row = cur.fetchone()
+                    if row is not None and expected_row is not None:
+                        cols = [c[0] for c in cur.description]
+                        if dict(zip(cols, row)) != expected_row:
+                            return False
+                    max_owned = max(owned_events) if owned_events else snap["max_event"]
+                    extra = conn.execute(
+                        "SELECT 1 FROM task_events WHERE project = ? AND task_id = ? AND event_id > ? LIMIT 1",
+                        (*key, max_owned),
+                    ).fetchone()
+                    if extra is not None:
                         return False
                     if owned_events:
                         conn.execute(
@@ -784,7 +795,7 @@ class PitloopMcpServer:
         snapshot: dict[str, Any] | None = None
         task_created = False
         owned_events: list[int] = []
-        created_marker: tuple[str, str] | None = None
+        created_row: dict[str, Any] | None = None
         try:
             contract = replace(contract, base_sha=base_sha, branch=branch, worktree=str(worktree_path))
             contract_path = worktree_path.parent / f"{task_id}.ocx.json"
@@ -795,7 +806,16 @@ class PitloopMcpServer:
                 snapshot = self._snapshot_task(machine.connection, project, task_id)
                 task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
                 task_created = True
-                created_marker = (task.updated_at, task.state)
+
+                def _capture_row() -> dict[str, Any] | None:
+                    cur = machine.connection.execute(
+                        "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (project, task_id))
+                    raw = cur.fetchone()
+                    if raw is None:
+                        return None
+                    return dict(zip((c[0] for c in cur.description), raw))
+
+                created_row = _capture_row()
                 owned_events = [r[0] for r in machine.connection.execute(
                     "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
                     (project, task_id, snapshot["max_event"]))]
@@ -813,6 +833,10 @@ class PitloopMcpServer:
                     effort=route_payload["effort"],
                     routing_reason=route_payload["reason"],
                 )
+                created_row = _capture_row()
+                owned_events = [r[0] for r in machine.connection.execute(
+                    "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
+                    (project, task_id, snapshot["max_event"]))]
                 try:
                     matched_lessons = match_lessons(
                         machine.connection,
@@ -828,7 +852,7 @@ class PitloopMcpServer:
         except BaseException as failure:
             restored = True
             if task_created and snapshot is not None:
-                restored = self._restore_task(project, task_id, snapshot, owned_events, created_marker)
+                restored = self._restore_task(project, task_id, snapshot, owned_events, created_row)
             if not restored:
                 # Another writer changed this task after we created it: leave it and its worktree.
                 if isinstance(failure, Exception):

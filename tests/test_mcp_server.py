@@ -1670,6 +1670,33 @@ class Round2FramingTests(McpTestCase):
         self.assertEqual(frames[0]["jsonrpc"], "2.0")
         self.assertEqual(frames[0]["result"]["stdin"], "''")  # the child saw /dev/null, not client bytes
 
+    def test_same_second_contract_update_prevents_dispatch_rollback(self) -> None:
+        repo = self.init_repo("demo-same-sec")
+        real_publish = TaskStateMachine.publish_state
+
+        def update_then_fail(sm_self):
+            with TaskStateMachine(self.db_path, self.state_out) as other:
+                other.update_task_contract(
+                    "demo-same-sec",
+                    "task-same-sec",
+                    acceptance_cmd="echo UPDATED_SAME_SECOND",
+                    publish=False,
+                )
+            raise RuntimeError("forced publish failure")
+
+        with mock.patch.object(TaskStateMachine, "publish_state", side_effect=update_then_fail, autospec=True):
+            payload, is_error = self.call(
+                "pitloop_dispatch",
+                {"task_id": "task-same-sec", "repo": str(repo), "goal": "Test same-second rollback guard", "executor": "claude"},
+            )
+        self.assertTrue(is_error)
+        self.assertIn("modified concurrently", payload["error"])
+        rows = self.rows("SELECT acceptance_cmd, state, worktree FROM tasks WHERE project = 'demo-same-sec' AND task_id = 'task-same-sec'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "echo UPDATED_SAME_SECOND")
+        self.assertEqual(rows[0][1], "queued")
+        self.assertTrue(Path(rows[0][2]).is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
