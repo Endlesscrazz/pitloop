@@ -283,6 +283,94 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
                 self.assertIsNotNone(row)
                 self.assertIn("outcome=archived", str(row[0]))
 
+            self.assertIn("PITLOOP_PORT_OFFSET=", prompt_text)
+            self.assertIn("pitloop delegate-run", prompt_text)
+
+    def test_parallel_test_slot_guard_port_offset_and_orphan_cleanup(self) -> None:
+        import time
+        from ocx.shunt import run_quiet_command
+        from ocx.test_guard import TestSlotTimeoutError, acquire_test_slot, compute_port_offset
+        from ocx.verifier import run_shell_check
+
+        off1 = compute_port_offset("repo-a", "task-1")
+        off2 = compute_port_offset("repo-a", "task-1")
+        self.assertEqual(off1, off2)
+        self.assertEqual(off1 % 100, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_dir = root / "locks"
+            # Hold the single slot and verify a second caller times out cleanly
+            with acquire_test_slot("repo-a", max_slots=1, lock_dir=lock_dir, wait_timeout_sec=1.0) as slot:
+                self.assertEqual(slot, 0)
+                with self.assertRaises(TestSlotTimeoutError):
+                    with acquire_test_slot("repo-a", max_slots=1, lock_dir=lock_dir, wait_timeout_sec=0.15, poll_interval_sec=0.02):
+                        pass
+
+            # Verify PITLOOP_PORT_OFFSET is injected into acceptance subprocess
+            chk = run_shell_check(
+                "acceptance",
+                'echo "OFFSET=$PITLOOP_PORT_OFFSET"',
+                root,
+                repo_key="repo-a",
+                port_offset=300,
+                max_parallel_tests=1,
+                lock_dir=lock_dir,
+            )
+            self.assertTrue(chk.passed, chk.output_excerpt)
+            self.assertIn("OFFSET=300", chk.output_excerpt)
+
+            # Verify timed-out test command kills spawned child process group (no orphans)
+            pid_file = root / "child.pid"
+            cmd = f"sleep 60 & echo $! > {pid_file}; wait"
+            timed = run_quiet_command(cmd, cwd=root, timeout_sec=0.25, repo_key="repo-a", max_parallel_tests=1, lock_dir=lock_dir)
+            self.assertEqual(timed["exit_code"], 124)
+            if pid_file.is_file() and pid_file.read_text().strip().isdigit():
+                child_pid = int(pid_file.read_text().strip())
+                time.sleep(0.15)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+    def test_delegate_run_records_by_default_and_hook_config_full(self) -> None:
+        from ocx.delegate_runner import DelegationRunResult
+        from ocx.routing_policy import DelegationPlan
+
+        c_hc, o_hc, e_hc = _run_cli(pitloop_main, ["hook-config", "--full"])
+        self.assertEqual(c_hc, 0, e_hc)
+        cfg = json.loads(o_hc)["hooks"]
+        for ev in ("Notification", "Stop", "SessionEnd", "SubagentStart", "SubagentStop", "PreToolUse"):
+            self.assertIn(ev, cfg)
+        self.assertTrue(any("rollover stop-check" in str(item) for item in cfg["Stop"]))
+        self.assertTrue(any("shunt-guard" in str(item) for item in cfg["PreToolUse"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "ocx.db"
+            st = root / "state.json"
+            fake_plan = DelegationPlan(
+                task_class="bulk-read", harness="claude", family="anthropic",
+                model="claude-haiku-4-5", profile="cheap", effort="low",
+                claude_agent="haiku-reader", command_hint="pitloop delegate-run",
+                reason="test",
+            )
+            fake_res = DelegationRunResult(
+                plan=fake_plan, command=("claude", "-p"), dry_run=False, exit_code=0,
+                summary="short summary", output_path=str(root / "out.txt"),
+                full_chars=4000, summary_chars=40, est_tokens_saved=990, duration_ms=12,
+            )
+            with mock.patch("ocx.cli.run_delegation", return_value=fake_res):
+                c_dr, o_dr, e_dr = _run_cli(
+                    pitloop_main,
+                    ["--db", str(db), "--state-out", str(st), "delegate-run",
+                     "--class", "bulk-read", "--prompt", "Summarize", "--project", "demo", "--json"],
+                )
+            self.assertEqual(c_dr, 0, e_dr)
+            payload = json.loads(o_dr)
+            self.assertIn("delegation_id", payload)
+            with sqlite3.connect(db) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM delegation_events").fetchone()[0]
+                self.assertEqual(cnt, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

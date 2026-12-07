@@ -422,6 +422,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--json", action="store_true", help="Print JSON action if matched")
         elif name == "hook-config":
             command.add_argument("--python", dest="python_bin", default="python3", help="Python binary path")
+            command.add_argument("--full", action="store_true", help="Include subagent-aware rollover (SubagentStart/SubagentStop/Stop) and PreToolUse shunt-guard hooks")
+            command.add_argument("--with-rollover", action="store_true", help="Include subagent-aware rollover hooks")
+            command.add_argument("--with-shunt", action="store_true", help="Include PreToolUse Read shunt-guard hook")
         elif name == "verify":
             command.add_argument("task_id", help="Task identifier to verify")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
@@ -552,7 +555,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--max-inline-chars", type=int, default=1800, help="Max inline characters returned before compacting to disk")
             command.add_argument("--timeout", type=_positive_interval, default=120.0, help="Worker timeout in seconds")
             command.add_argument("--dry-run", action="store_true", help="Resolve model and command without executing")
-            command.add_argument("--record", action="store_true", help="Record delegation event and token savings in SQLite")
+            command.add_argument("--record", action="store_true", default=True, help="Record delegation event and token savings in SQLite (enabled by default)")
+            command.add_argument("--no-record", dest="record", action="store_false", help="Skip recording delegation event to SQLite")
             command.add_argument("--parent-harness", default="claude", help="Parent planner harness recording the delegation")
             command.add_argument("--project", help="Optional project name for telemetry")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -1272,6 +1276,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                 try:
                     from .lessons import match_lessons
                     from .skill_match import match_skills
+                    from .test_guard import compute_port_offset
 
                     matched_skills = match_skills(
                         goal, cwd=repo_root, top_k=2,
@@ -1287,6 +1292,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                         ),
                         top_k=3,
                     )
+                    port_offset = compute_port_offset(task.project, task.task_id)
                     lines: list[str] = []
                     if route_rec is not None:
                         lines.append(
@@ -1294,6 +1300,8 @@ def _cut(arguments: argparse.Namespace) -> int:
                             f"profile={route_rec.metrics.get('profile') or 'standard'}, "
                             f"effort={route_rec.metrics.get('effort') or 'high'})"
                         )
+                    lines.append(f"- Test isolation: PITLOOP_PORT_OFFSET={port_offset} (bounded per-repo test slots active)")
+                    lines.append("- Cheap delegation: use `pitloop delegate-run --class bulk-read|research` for large read-only exploration")
                     for sk in matched_skills[:2]:
                         sk_name = sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
                         sk_path = sk.path if hasattr(sk, "path") else str(sk.get("path", ""))
@@ -1979,7 +1987,13 @@ def _codex_notify(arguments: argparse.Namespace) -> int:
     return 0
 
 def _hook_config(arguments: argparse.Namespace) -> int:
-    print(json.dumps(render_claude_hook_config(arguments.python_bin), indent=2))
+    full = bool(getattr(arguments, "full", False))
+    cfg = render_claude_hook_config(
+        arguments.python_bin,
+        include_rollover=full or bool(getattr(arguments, "with_rollover", False)),
+        include_shunt=full or bool(getattr(arguments, "with_shunt", False)),
+    )
+    print(json.dumps(cfg, indent=2))
     return 0
 
 
@@ -3036,21 +3050,29 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
         dry_run=bool(arguments.dry_run),
     )
     payload = result.to_dict()
-    if getattr(arguments, "record", False) and not result.dry_run:
-        with _open_machine(arguments.db, arguments.state_out) as machine:
-            did = machine.record_delegation_event(
-                parent_harness=arguments.parent_harness,
-                task_class=result.plan.task_class,
-                worker_harness=result.plan.harness,
-                worker_model=result.plan.model,
-                profile=result.plan.profile,
-                effort=result.plan.effort,
+    if getattr(arguments, "record", True) and not result.dry_run:
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                did = machine.record_delegation_event(
+                    parent_harness=arguments.parent_harness,
+                    task_class=result.plan.task_class,
+                    worker_harness=result.plan.harness,
+                    worker_model=result.plan.model,
+                    profile=result.plan.profile,
+                    effort=result.plan.effort,
+                    project=arguments.project,
+                    raw_est_tokens=result.full_chars // 4,
+                    summary_tokens=result.summary_chars // 4,
+                    outcome="completed" if result.exit_code == 0 else f"exit:{result.exit_code}",
+                )
+                payload["delegation_id"] = did
+        except Exception as rec_err:
+            record_diagnostic(
+                "delegate_record_error",
+                f"{type(rec_err).__name__}: {rec_err}",
+                command="delegate-run",
                 project=arguments.project,
-                raw_est_tokens=result.full_chars // 4,
-                summary_tokens=result.summary_chars // 4,
-                outcome="completed",
             )
-            payload["delegation_id"] = did
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     elif result.dry_run:
