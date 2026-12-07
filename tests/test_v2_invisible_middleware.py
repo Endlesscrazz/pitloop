@@ -143,18 +143,61 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
                 "blockers": [], "notes": [], "reviewed_files": ["src/app.py"],
             })
             ok_runner = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=fake_out, stderr="")
-            rep_ok = run_critic_review(
-                task, base_sha="a" * 40, head_sha="b" * 40,
-                diff_text=mixed, round_num=1, max_diff_chars=500, runner=ok_runner,
-            )
-            self.assertEqual(rep_ok.verdict, "approve", rep_ok.summary)
 
-            rep_fail = run_critic_review(
-                task, base_sha="a" * 40, head_sha="b" * 40,
-                diff_text=huge_py, round_num=1, max_diff_chars=500, runner=ok_runner,
-            )
-            self.assertEqual(rep_fail.verdict, "error")
-            self.assertIn("exceeds max_diff_chars", rep_fail.summary)
+            # Default path (env unset): fail-closed, refuses oversized lockfile or data (.json) diff
+            huge_json = "diff --git a/data/catalogue.json b/data/catalogue.json\n" + ('+"item": 1,\n' * 2600) + code_hunk
+            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": ""}, clear=False):
+                rep_default = run_critic_review(
+                    task, base_sha="a" * 40, head_sha="b" * 40,
+                    diff_text=mixed, round_num=1, max_diff_chars=500, runner=ok_runner,
+                )
+                self.assertEqual(rep_default.verdict, "error")
+                self.assertIn("exceeds max_diff_chars", rep_default.summary)
+
+                rep_json_default = run_critic_review(
+                    task, base_sha="a" * 40, head_sha="b" * 40,
+                    diff_text=huge_json, round_num=1, max_diff_chars=500, runner=ok_runner,
+                )
+                self.assertEqual(rep_json_default.verdict, "error")
+                self.assertIn("exceeds max_diff_chars", rep_json_default.summary)
+
+            # Opt-in path (PITLOOP_COMPACT_NON_CODE_DIFF=1): compacts non-code files and reports names
+            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": "1"}, clear=False):
+                rep_ok = run_critic_review(
+                    task, base_sha="a" * 40, head_sha="b" * 40,
+                    diff_text=mixed, round_num=1, max_diff_chars=500, runner=ok_runner,
+                )
+                self.assertEqual(rep_ok.verdict, "approve", rep_ok.summary)
+                self.assertIn("package-lock.json", rep_ok.summary)
+                self.assertTrue(
+                    any(
+                        n.category == "diff_compaction" and "package-lock.json" in n.detail
+                        for n in rep_ok.notes
+                    ),
+                    rep_ok.notes,
+                )
+
+                rep_json_ok = run_critic_review(
+                    task, base_sha="a" * 40, head_sha="b" * 40,
+                    diff_text=huge_json, round_num=1, max_diff_chars=500, runner=ok_runner,
+                )
+                self.assertEqual(rep_json_ok.verdict, "approve", rep_json_ok.summary)
+                self.assertIn("data/catalogue.json", rep_json_ok.summary)
+                self.assertTrue(
+                    any(
+                        n.category == "diff_compaction" and "data/catalogue.json" in n.detail
+                        for n in rep_json_ok.notes
+                    ),
+                    rep_json_ok.notes,
+                )
+
+                # Oversized source code diff still fails closed even when opt-in is enabled
+                rep_fail = run_critic_review(
+                    task, base_sha="a" * 40, head_sha="b" * 40,
+                    diff_text=huge_py, round_num=1, max_diff_chars=500, runner=ok_runner,
+                )
+                self.assertEqual(rep_fail.verdict, "error")
+                self.assertIn("exceeds max_diff_chars", rep_fail.summary)
 
     def test_pitloop_help_8_verbs_and_init_and_legacy_aliases(self) -> None:
         code, out, err = _run_cli(pitloop_main, ["--help"])

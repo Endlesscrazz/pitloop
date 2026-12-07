@@ -167,6 +167,12 @@ _OVERSIZED_DATA_SUFFIXES = (
     ".html",
 )
 _DIFF_SECTION_RE = re.compile(r"(?m)^diff --git a/(.+?) b/(.+?)$")
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def is_non_code_diff_compaction_enabled() -> bool:
+    """Return True only when opt-in non-code diff compaction is enabled via env."""
+    return os.environ.get("PITLOOP_COMPACT_NON_CODE_DIFF", "").strip().lower() in _TRUTHY_ENV
 
 
 def _should_compact_diff_file(rel_path: str, section_len: int) -> bool:
@@ -647,9 +653,12 @@ def run_critic_review(
             )
     worktree = Path(task.worktree or task.repo_root)
     expected_files = tuple(changed_files) if changed_files else ()
-    effective_diff, _compacted_non_code = compact_non_code_diff(
-        diff_text, max_diff_chars=max_diff_chars,
-    )
+    if is_non_code_diff_compaction_enabled():
+        effective_diff, compacted_non_code = compact_non_code_diff(
+            diff_text, max_diff_chars=max_diff_chars,
+        )
+    else:
+        effective_diff, compacted_non_code = diff_text, []
     review_rules = (
         load_base_review_rules(worktree, base_sha, expected_files)
         if (load_base_rules and worktree.is_dir())
@@ -731,6 +740,21 @@ def run_critic_review(
                 raise CriticError(
                     f"Incomplete review coverage; missing files: {', '.join(missing)}"
                 )
+        if compacted_non_code:
+            omitted_list = ", ".join(compacted_non_code)
+            summary = f"{summary} [compacted non-code files omitted from diff: {omitted_list}]"
+            notes = (
+                *notes,
+                CriticFinding(
+                    severity="note",
+                    category="diff_compaction",
+                    file_path=compacted_non_code[0],
+                    line_number=None,
+                    title="Non-code diff sections omitted (opt-in compaction)",
+                    detail=f"Omitted from critic diff under PITLOOP_COMPACT_NON_CODE_DIFF: {omitted_list}",
+                    suggested_fix=None,
+                ),
+            )
     except (OSError, subprocess.SubprocessError, CriticError) as error:
         verdict = "error"
         blockers = ()
