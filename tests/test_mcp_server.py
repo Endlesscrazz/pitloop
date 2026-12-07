@@ -1497,7 +1497,7 @@ class Round2DispatchTests(McpTestCase):
         def same_second_contract_update() -> None:
             with self.server._machine() as other:
                 other.update_task_contract(
-                    "demo-repo", "task-one", acceptance_cmd="echo UPDATED_SAME_SECOND", publish=False,
+                    "demo-repo", "task-one", acceptance_cmd="echo UPDATED_SAME_SECOND",
                 )
 
         with self.sabotage(same_second_contract_update):
