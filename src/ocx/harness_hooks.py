@@ -1,0 +1,713 @@
+"""Native multi-harness rollover adapter and one-command hook installer.
+
+Translates native hook protocols for Claude Code, Antigravity (agy), and
+Codex CLI into Pitloop's single subagent-aware rollover state machine,
+stages handoffs for synchronous SessionStart injection, resets panes across
+harnesses without external glue scripts, and installs/uninstalls hooks
+safely with backups.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+from .rollover import (
+    DEFAULT_HARD_CAP_PCT,
+    DEFAULT_MAX_LEEWAY_SEC,
+    DEFAULT_THRESHOLD_PCT,
+    can_execute_clear,
+    default_rollover_state_dir,
+    evaluate_rollover_stop,
+    record_subagent_start,
+    record_subagent_stop,
+)
+
+SUPPORTED_ROLLOVER_HARNESSES: tuple[str, ...] = ("claude", "agy", "codex")
+SUPPORTED_ROLLOVER_EVENTS: tuple[str, ...] = (
+    "stop",
+    "session-start",
+    "subagent-start",
+    "subagent-stop",
+)
+HARNESS_CLEAR_COMMANDS: dict[str, str] = {
+    "claude": "/clear",
+    "agy": "/clear",
+    "codex": "/new",
+}
+_PITLOOP_HOOK_SIGNATURE = "rollover handle"
+_AGY_HOOK_GROUP_NAME = "pitloop-rollover"
+_PENDING_TTL_SEC = 1800.0
+_CTX_FILE_TTL_SEC = 3600.0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _safe_key(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip())
+    return cleaned[:96] or "unknown"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def default_pending_rollover_dir(state_dir: Path | None = None) -> Path:
+    base = state_dir if state_dir is not None else default_rollover_state_dir()
+    return base / "pending"
+
+
+def _extract_session_id(payload: Mapping[str, Any]) -> str:
+    for key in ("session_id", "conversationId", "conversation_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_cwd(payload: Mapping[str, Any], env: Mapping[str, str]) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0].strip():
+        return ws[0].strip()
+    ws_obj = payload.get("workspace")
+    if isinstance(ws_obj, dict):
+        cdir = ws_obj.get("current_dir")
+        if isinstance(cdir, str) and cdir.strip():
+            return cdir.strip()
+    return str(env.get("PWD") or os.getcwd())
+
+
+def _extract_transcript_path(payload: Mapping[str, Any]) -> str:
+    for key in ("transcript_path", "transcriptPath"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
+    if (env.get("OCX_ROLE") or "").strip().lower() == "executor":
+        return True
+    if not cwd:
+        return False
+    norm = os.path.realpath(cwd) if os.path.exists(cwd) else cwd
+    if "/.claude/worktrees/" in norm or "-worktrees/" in norm:
+        return True
+    try:
+        res = subprocess.run(
+            ["git", "-C", norm, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+        if res.returncode == 0:
+            br = res.stdout.strip()
+            if br.startswith(("session/", "ocx/")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _read_context_pct(
+    session_id: str,
+    payload: Mapping[str, Any],
+    transcript_path: str,
+    *,
+    ctx_dirs: Sequence[Path] = (),
+    now_epoch: float | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Resolve live context % from payload, telemetry JSON, or transcript fallback."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    meta: dict[str, Any] = {}
+
+    # 1. Direct payload fields
+    for direct_key in ("pct", "context_pct", "used_percentage"):
+        val = payload.get(direct_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return int(round(val)), meta
+    cw = payload.get("context_window")
+    if isinstance(cw, dict):
+        used = cw.get("used_percentage")
+        if isinstance(used, (int, float)) and not isinstance(used, bool) and used > 0:
+            return int(round(used)), meta
+
+    # 2. Live statusline telemetry files (Pitloop XDG + /tmp compatibility)
+    extra_prefix = (os.environ.get("PITLOOP_CTX_FILE_PREFIX") or "").strip()
+    prefixes = ["pitloop-ctx-", "ctx-"]
+    if extra_prefix and extra_prefix not in prefixes:
+        prefixes.append(extra_prefix)
+    candidates: list[Path] = []
+    for cdir in ctx_dirs:
+        for pfx in prefixes:
+            candidates.append(Path(cdir) / f"{pfx}{session_id}.json")
+    for pfx in prefixes:
+        candidates.append(Path("/tmp") / f"{pfx}{session_id}.json")
+    for ctx_file in candidates:
+        if not ctx_file.is_file():
+            continue
+        try:
+            data = json.loads(ctx_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ts = float(data.get("ts") or 0.0)
+        if ts > 0 and (now - ts) >= _CTX_FILE_TTL_SEC:
+            continue
+        pct = int(round(float(data.get("pct") or 0)))
+        meta = data
+        if pct > 0:
+            return pct, meta
+
+    # 3. Transcript JSONL fallback
+    if transcript_path and os.path.isfile(transcript_path):
+        try:
+            last_ctx = 0
+            with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
+                for line in handle:
+                    if "usage" not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                        continue
+                    msg = obj.get("message") or {}
+                    usage = msg.get("usage") or {}
+                    tok = (
+                        int(usage.get("input_tokens") or 0)
+                        + int(usage.get("cache_creation_input_tokens") or 0)
+                        + int(usage.get("cache_read_input_tokens") or 0)
+                    )
+                    if tok > 0:
+                        last_ctx = tok
+            if last_ctx > 0:
+                window = int(os.environ.get("PITLOOP_CONTEXT_WINDOW", "1000000") or "1000000")
+                return max(1, int(round(last_ctx * 100 / max(1, window)))), meta
+        except Exception:
+            pass
+
+    return 0, meta
+
+
+def _next_handoff_path(cwd: str, harness: str) -> Path:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    root = Path(os.path.realpath(cwd)) if cwd and os.path.exists(cwd) else Path.cwd()
+    hdir = root / ".pitloop" / "handoffs"
+    hdir.mkdir(parents=True, exist_ok=True)
+    base = f"{today}-{_safe_key(harness)}-handoff"
+    cand = hdir / f"{base}.md"
+    if not cand.exists():
+        return cand
+    idx = 2
+    while (hdir / f"{base}-{idx}.md").exists():
+        idx += 1
+    return hdir / f"{base}-{idx}.md"
+
+
+def _write_fallback_handoff(handoff_path: Path, harness: str, cwd: str) -> None:
+    lines = [
+        f"# HANDOFF (auto-fallback) - {harness} - {_utc_now_iso()}",
+        f"- CWD: `{cwd}`",
+        "",
+        "## Next three actions",
+        "1. Check `git status` and active tasks via `pitloop status`.",
+        "2. Re-attach any active background monitors or pending reviews.",
+        "3. Continue from the most recent locked decisions.",
+    ]
+    _atomic_write_text(handoff_path, "\n".join(lines) + "\n")
+
+
+def _pending_keys(cwd: str, pane_id: str) -> list[str]:
+    norm_cwd = os.path.realpath(cwd) if cwd and os.path.exists(cwd) else (cwd or "")
+    keys: list[str] = []
+    if pane_id:
+        keys.append(f"pane-{_safe_key(pane_id)}")
+    if norm_cwd:
+        cwd_hash = hashlib.sha256(norm_cwd.encode("utf-8")).hexdigest()[:12]
+        keys.append(f"cwd-{cwd_hash}")
+    return keys
+
+
+def _stage_pending_handoff(
+    *,
+    pending_dir: Path,
+    harness: str,
+    cwd: str,
+    pane_id: str,
+    handoff_path: Path,
+    session_id: str,
+    now_epoch: float | None = None,
+) -> list[Path]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    payload = {
+        "harness": harness,
+        "handoff_path": str(handoff_path),
+        "cwd": os.path.realpath(cwd) if cwd and os.path.exists(cwd) else cwd,
+        "pane_id": pane_id,
+        "from_session": session_id,
+        "ts": now,
+    }
+    written: list[Path] = []
+    for key in _pending_keys(cwd, pane_id):
+        target = pending_dir / f"{key}.json"
+        _atomic_write_json(target, payload)
+        written.append(target)
+    return written
+
+
+def _consume_pending_handoff(
+    *,
+    pending_dir: Path,
+    cwd: str,
+    pane_id: str,
+    now_epoch: float | None = None,
+) -> dict[str, Any] | None:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    keys = _pending_keys(cwd, pane_id)
+    found: dict[str, Any] | None = None
+    for key in keys:
+        candidate = pending_dir / f"{key}.json"
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            candidate.unlink(missing_ok=True)
+            continue
+        candidate.unlink(missing_ok=True)
+        if not isinstance(data, dict):
+            continue
+        age = now - float(data.get("ts") or 0.0)
+        if age <= _PENDING_TTL_SEC and found is None:
+            found = data
+    # Remove any sibling marker (pane + cwd pair) so it never injects twice
+    if found is not None:
+        for key in keys:
+            (pending_dir / f"{key}.json").unlink(missing_ok=True)
+    return found
+
+
+def run_pane_clear(
+    *,
+    harness: str,
+    pane_id: str,
+    handoff_path: str,
+    herdr_session: str = "",
+    pending_dir: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Wait for pane idle across any supported harness and send its native reset command."""
+    norm_harness = (harness or "").strip().lower()
+    if norm_harness not in SUPPORTED_ROLLOVER_HARNESSES:
+        return {"ok": False, "reason": f"unsupported_harness:{norm_harness}"}
+    if not pane_id.strip():
+        return {"ok": False, "reason": "empty_pane_id"}
+    herdr_bin = shutil.which("herdr")
+    if not herdr_bin and runner is subprocess.run:
+        return {"ok": False, "reason": "herdr_not_installed"}
+
+    prefix = [herdr_bin or "herdr"]
+    if herdr_session.strip():
+        prefix.extend(["--session", herdr_session.strip()])
+
+    sleep_fn(1.0)
+    runner(
+        [*prefix, "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "unknown", "--timeout", "60000"],
+        capture_output=True, text=True, check=False, timeout=65.0,
+    )
+
+    env_override = os.environ.get(f"PITLOOP_CLEAR_CMD_{norm_harness.upper()}", "").strip()
+    clear_cmd = env_override or HARNESS_CLEAR_COMMANDS[norm_harness]
+    sent = runner(
+        [*prefix, "pane", "run", pane_id, clear_cmd],
+        capture_output=True, text=True, check=False, timeout=10.0,
+    )
+    if sent.returncode != 0:
+        return {"ok": False, "reason": f"pane_run_failed:{sent.returncode}", "command": clear_cmd}
+
+    sleep_fn(2.0)
+    pdir = pending_dir if pending_dir is not None else default_pending_rollover_dir()
+    marker = pdir / f"pane-{_safe_key(pane_id)}.json"
+    if marker.is_file():
+        runner(
+            [*prefix, "pane", "run", pane_id, clear_cmd],
+            capture_output=True, text=True, check=False, timeout=10.0,
+        )
+        sleep_fn(2.0)
+
+    runner(
+        [*prefix, "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "unknown", "--timeout", "15000"],
+        capture_output=True, text=True, check=False, timeout=20.0,
+    )
+    nudge = (
+        f"Context rollover complete ({norm_harness}). Handoff saved at {handoff_path}; "
+        "confirm active state briefly and continue from Next three actions."
+    )
+    runner(
+        [*prefix, "agent", "prompt", pane_id, nudge],
+        capture_output=True, text=True, check=False, timeout=10.0,
+    )
+    return {"ok": True, "harness": norm_harness, "pane_id": pane_id, "command": clear_cmd}
+
+
+def handle_rollover_event(
+    harness: str,
+    event: str,
+    payload: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    state_dir: Path | None = None,
+    pending_dir: Path | None = None,
+    ctx_dirs: Sequence[Path] = (),
+    threshold_pct: int = DEFAULT_THRESHOLD_PCT,
+    hard_cap_pct: int = DEFAULT_HARD_CAP_PCT,
+    max_leeway_sec: float = DEFAULT_MAX_LEEWAY_SEC,
+    spawn_clear: bool = True,
+    pitloop_bin: str | None = None,
+    clear_spawner: Callable[..., Any] | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
+    norm_harness = (harness or "").strip().lower()
+    norm_event = (event or "").strip().lower()
+    if norm_harness not in SUPPORTED_ROLLOVER_HARNESSES:
+        return {}
+    if norm_event not in SUPPORTED_ROLLOVER_EVENTS:
+        return {}
+
+    eff_env = os.environ if env is None else env
+    eff_state_dir = state_dir if state_dir is not None else default_rollover_state_dir()
+    eff_pending_dir = pending_dir if pending_dir is not None else default_pending_rollover_dir(eff_state_dir)
+    cwd = _extract_cwd(payload, eff_env)
+    pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
+
+    # 1. SessionStart: inject staged handoff synchronously into fresh session
+    if norm_event == "session-start":
+        pending = _consume_pending_handoff(
+            pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id, now_epoch=now_epoch,
+        )
+        if not pending:
+            return {}
+        hpath = Path(str(pending.get("handoff_path") or ""))
+        if not hpath.is_file():
+            return {}
+        handoff_text = hpath.read_text(encoding="utf-8", errors="replace").strip()
+        if not handoff_text:
+            return {}
+        banner = (
+            f"Pitloop auto-rollover handoff loaded from `{hpath}`.\n\n"
+            f"{handoff_text}"
+        )
+        if norm_harness == "agy":
+            return {
+                "injectSteps": [
+                    {"systemMessage": {"systemMessage": banner}}
+                ]
+            }
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": banner,
+            }
+        }
+
+    session_id = _extract_session_id(payload)
+    if not session_id:
+        return {}
+
+    # 2. SubagentStart / SubagentStop
+    if norm_event == "subagent-start":
+        agent_id = str(payload.get("agent_id") or payload.get("subagent_id") or f"sub-{os.getpid()}").strip()
+        agent_type = str(payload.get("agent_type") or "subagent")
+        record_subagent_start(session_id, agent_id, agent_type=agent_type, state_dir=eff_state_dir, now_epoch=now_epoch)
+        return {}
+
+    if norm_event == "subagent-stop":
+        agent_id = str(payload.get("agent_id") or payload.get("subagent_id") or "").strip()
+        if agent_id:
+            record_subagent_stop(session_id, agent_id, state_dir=eff_state_dir, now_epoch=now_epoch)
+        return {}
+
+    # 3. Stop event (planners/interactive sessions only; never interrupt executors)
+    if _is_executor_session(cwd, eff_env):
+        return {}
+    if norm_harness == "agy":
+        term_reason = str(payload.get("terminationReason") or "").upper()
+        if term_reason in ("ERROR", "USER_CANCELED"):
+            return {}
+        # Antigravity natively reports fullyIdle=False while subagents/background tasks run!
+        if payload.get("fullyIdle") is False:
+            record_subagent_start(
+                session_id, "agy-background-task", agent_type="agy_background",
+                state_dir=eff_state_dir, now_epoch=now_epoch,
+            )
+        elif payload.get("fullyIdle") is True:
+            record_subagent_stop(
+                session_id, "agy-background-task",
+                state_dir=eff_state_dir, now_epoch=now_epoch,
+            )
+
+    transcript_path = _extract_transcript_path(payload)
+    pct, ctx_meta = _read_context_pct(
+        session_id, payload, transcript_path, ctx_dirs=ctx_dirs, now_epoch=now_epoch,
+    )
+    pane_id = pane_id or str(ctx_meta.get("pane_id") or "")
+    herdr_session = str(eff_env.get("HERDR_SESSION") or ctx_meta.get("herdr_session") or "")
+
+    hpath_candidate = _next_handoff_path(cwd, norm_harness)
+    decision = evaluate_rollover_stop(
+        session_id,
+        context_pct=pct,
+        threshold_pct=threshold_pct,
+        hard_cap_pct=hard_cap_pct,
+        max_leeway_sec=max_leeway_sec,
+        handoff_path=str(hpath_candidate),
+        state_dir=eff_state_dir,
+        now_epoch=now_epoch,
+    )
+
+    if decision.action in ("noop", "allow", "defer_for_subagents"):
+        return {}
+
+    if decision.action == "request_handoff":
+        target_path = decision.handoff_path or str(hpath_candidate)
+        reason = (
+            f"Context reached {pct}% ({threshold_pct}% rollover trigger). Write a concise <=400-word "
+            f"handoff to `{target_path}` with: (1) ## Intent & locked rulings, (2) ## Active work & monitors, "
+            "and (3) ## Next three actions. Do not start new work; finish writing the file and stop."
+        )
+        if norm_harness == "agy":
+            return {"decision": "continue", "reason": reason}
+        return {"decision": "block", "reason": reason}
+
+    if decision.action == "trigger_clear":
+        ok_clear, _ = can_execute_clear(session_id, state_dir=eff_state_dir, now_epoch=now_epoch)
+        if not ok_clear:
+            return {}
+        target = Path(decision.handoff_path or str(hpath_candidate))
+        if not (target.is_file() and target.stat().st_size >= 80):
+            _write_fallback_handoff(target, norm_harness, cwd)
+        _stage_pending_handoff(
+            pending_dir=eff_pending_dir,
+            harness=norm_harness,
+            cwd=cwd,
+            pane_id=pane_id,
+            handoff_path=target,
+            session_id=session_id,
+            now_epoch=now_epoch,
+        )
+        if spawn_clear and pane_id:
+            if clear_spawner is not None:
+                clear_spawner(
+                    harness=norm_harness,
+                    pane_id=pane_id,
+                    herdr_session=herdr_session,
+                    handoff_path=str(target),
+                    pending_dir=eff_pending_dir,
+                )
+            else:
+                bin_cmd = [pitloop_bin] if pitloop_bin else [sys.executable, "-m", "pitloop.cli"]
+                argv = [
+                    *bin_cmd, "rollover", "pane-clear",
+                    "--harness", norm_harness,
+                    "--pane", pane_id,
+                    "--handoff", str(target),
+                    "--state-dir", str(eff_state_dir),
+                ]
+                if herdr_session:
+                    argv.extend(["--herdr-session", herdr_session])
+                subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        return {}
+
+    return {}
+
+
+def _is_pitloop_hook_entry(entry: Any) -> bool:
+    if isinstance(entry, dict):
+        cmd = str(entry.get("command") or "")
+        if _PITLOOP_HOOK_SIGNATURE in cmd:
+            return True
+        nested = entry.get("hooks")
+        if isinstance(nested, list) and nested and all(_is_pitloop_hook_entry(h) for h in nested):
+            return True
+    return False
+
+
+def _merge_claude_or_codex_hooks(
+    existing: dict[str, Any],
+    *,
+    harness: str,
+    pitloop_cmd: str,
+    uninstall: bool,
+) -> dict[str, Any]:
+    updated = json.loads(json.dumps(existing)) if existing else {}
+    hooks = updated.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        updated["hooks"] = hooks
+
+    events = (
+        ("Stop", "SubagentStart", "SubagentStop", "SessionStart")
+        if harness == "claude"
+        else ("Stop", "SessionStart")
+    )
+    event_flag = {
+        "Stop": "stop",
+        "SubagentStart": "subagent-start",
+        "SubagentStop": "subagent-stop",
+        "SessionStart": "session-start",
+    }
+
+    for ev in events:
+        current = hooks.get(ev)
+        cleaned: list[Any] = []
+        if isinstance(current, list):
+            cleaned = [item for item in current if not _is_pitloop_hook_entry(item)]
+        if not uninstall:
+            cmd = f"{pitloop_cmd} rollover handle --harness {harness} --event {event_flag[ev]} || true"
+            cleaned.append({
+                "matcher": "",
+                "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+            })
+        if cleaned:
+            hooks[ev] = cleaned
+        elif ev in hooks:
+            del hooks[ev]
+    return updated
+
+
+def _merge_agy_hooks(
+    existing: dict[str, Any],
+    *,
+    pitloop_cmd: str,
+    uninstall: bool,
+) -> dict[str, Any]:
+    updated = json.loads(json.dumps(existing)) if existing else {}
+    if uninstall:
+        updated.pop(_AGY_HOOK_GROUP_NAME, None)
+        return updated
+    updated[_AGY_HOOK_GROUP_NAME] = {
+        "enabled": True,
+        "Stop": [
+            {
+                "type": "command",
+                "command": f"{pitloop_cmd} rollover handle --harness agy --event stop || true",
+                "timeout": 10,
+            }
+        ],
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start || true",
+                "timeout": 10,
+            }
+        ],
+    }
+    return updated
+
+
+def install_harness_hooks(
+    *,
+    home_dir: Path | None = None,
+    pitloop_bin: str = "pitloop",
+    harnesses: Sequence[str] | None = None,
+    apply: bool = False,
+    uninstall: bool = False,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, Any]:
+    """Install or uninstall native Pitloop rollover hooks across Claude, Antigravity, and Codex."""
+    home = Path.home() if home_dir is None else Path(home_dir)
+    if harnesses:
+        selected = []
+        for h in harnesses:
+            norm = h.strip().lower()
+            if norm not in SUPPORTED_ROLLOVER_HARNESSES:
+                raise ValueError(f"Unsupported harness {h!r}; expected one of {SUPPORTED_ROLLOVER_HARNESSES}")
+            if norm not in selected:
+                selected.append(norm)
+    else:
+        selected = [h for h in SUPPORTED_ROLLOVER_HARNESSES if which_fn(h) is not None]
+        if not selected:
+            selected = list(SUPPORTED_ROLLOVER_HARNESSES)
+
+    pitloop_cmd = shlex.quote(pitloop_bin)
+    targets = {
+        "claude": home / ".claude" / "settings.json",
+        "agy": home / ".agents" / "hooks.json",
+        "codex": home / ".codex" / "hooks.json",
+    }
+    actions: list[dict[str, Any]] = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    for harness in selected:
+        target = targets[harness]
+        existed = target.is_file()
+        existing: dict[str, Any] = {}
+        if existed:
+            raw = target.read_text(encoding="utf-8")
+            existing = json.loads(raw) if raw.strip() else {}
+            if not isinstance(existing, dict):
+                raise ValueError(f"Expected JSON object in {target}")
+        if harness == "agy":
+            new_doc = _merge_agy_hooks(existing, pitloop_cmd=pitloop_cmd, uninstall=uninstall)
+        else:
+            new_doc = _merge_claude_or_codex_hooks(
+                existing, harness=harness, pitloop_cmd=pitloop_cmd, uninstall=uninstall,
+            )
+        old_json = json.dumps(existing, indent=2, sort_keys=True)
+        new_json = json.dumps(new_doc, indent=2, sort_keys=True)
+        changed = old_json != new_json
+        backup_path: str | None = None
+        if apply and changed:
+            if existed:
+                bpath = target.parent / f"{target.name}.pre-pitloop-{stamp}"
+                shutil.copy2(target, bpath)
+                backup_path = str(bpath)
+            _atomic_write_json(target, new_doc)
+        actions.append({
+            "harness": harness,
+            "path": str(target),
+            "existed_before": existed,
+            "changed": changed,
+            "applied": bool(apply and changed),
+            "mode": "uninstall" if uninstall else "install",
+            "backup_path": backup_path,
+        })
+
+    return {
+        "dry_run": not apply,
+        "uninstall": uninstall,
+        "harnesses": selected,
+        "actions": actions,
+    }

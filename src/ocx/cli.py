@@ -740,10 +740,13 @@ def _parser() -> argparse.ArgumentParser:
                 ("can-clear", "Final clear-worker gate: returns exit 0 only when 0 subagents are active"),
                 ("status", "Inspect current rollover phase and active subagents for a session"),
                 ("hook-config", "Print generic SubagentStart/SubagentStop/Stop hook config JSON"),
+                ("handle", "Native multi-harness hook handler (claude, agy, codex); strictly fail-open"),
+                ("install", "Install or uninstall native Pitloop rollover hooks across Claude, Antigravity, and Codex"),
+                ("pane-clear", "Detached multi-harness pane reset worker (replaces external clear scripts)"),
             ):
                 sp = ro_sub.add_parser(sub_name, help=sub_help)
                 sp.add_argument("--state-dir", type=lambda v: Path(v).expanduser(), help="Rollover state directory override")
-                if sub_name != "hook-config":
+                if sub_name not in ("hook-config", "handle", "install", "pane-clear"):
                     sp.add_argument("--session-id", help="Session ID (defaults to stdin hook payload session_id)")
                 if sub_name in ("subagent-start", "subagent-stop"):
                     sp.add_argument("--agent-id", help="Subagent ID (defaults to stdin hook payload agent_id)")
@@ -756,6 +759,25 @@ def _parser() -> argparse.ArgumentParser:
                     sp.add_argument("--handoff-path", help="Target handoff markdown path")
                 if sub_name == "hook-config":
                     sp.add_argument("--bin", dest="pitloop_bin", default="pitloop", help="CLI binary name for hook commands")
+                if sub_name == "handle":
+                    sp.add_argument("--harness", required=True, choices=("claude", "agy", "codex"), help="Calling harness dialect")
+                    sp.add_argument("--event", required=True, choices=("stop", "session-start", "subagent-start", "subagent-stop"), help="Hook lifecycle event")
+                    sp.add_argument("--threshold", type=int, default=48, help="Rollover threshold percentage (default: 48)")
+                    sp.add_argument("--hard-cap", type=int, default=75, help="Emergency hard cap percentage (default: 75)")
+                    sp.add_argument("--leeway", type=float, default=600.0, help="Max subagent leeway in seconds (default: 600)")
+                    sp.add_argument("--no-clear", action="store_true", help="Stage handoff without spawning detached pane clear")
+                    sp.add_argument("--bin", dest="pitloop_bin", default=None, help="Explicit pitloop binary path for detached pane-clear")
+                if sub_name == "install":
+                    sp.add_argument("--harnesses", help="Comma-separated harnesses (default: auto-detect claude,agy,codex)")
+                    sp.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Override target $HOME (for dry-run/testing)")
+                    sp.add_argument("--bin", dest="pitloop_bin", default="pitloop", help="Pitloop binary path to write in hook commands")
+                    sp.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
+                    sp.add_argument("--uninstall", action="store_true", help="Remove only Pitloop-managed rollover hooks")
+                if sub_name == "pane-clear":
+                    sp.add_argument("--harness", required=True, choices=("claude", "agy", "codex"), help="Target harness")
+                    sp.add_argument("--pane", required=True, help="Target Herdr pane ID")
+                    sp.add_argument("--handoff", required=True, help="Saved handoff markdown path")
+                    sp.add_argument("--herdr-session", default="", help="Optional Herdr session name")
                 sp.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
@@ -4013,6 +4035,72 @@ def _rollover(arguments: argparse.Namespace) -> int:
     if action == "hook-config":
         cfg = render_rollover_hook_config(arguments.pitloop_bin)
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "handle":
+        from .harness_hooks import handle_rollover_event
+
+        try:
+            stdin_data = _read_rollover_stdin()
+            result = handle_rollover_event(
+                arguments.harness,
+                arguments.event,
+                stdin_data,
+                state_dir=getattr(arguments, "state_dir", None),
+                threshold_pct=arguments.threshold,
+                hard_cap_pct=arguments.hard_cap,
+                max_leeway_sec=arguments.leeway,
+                spawn_clear=not bool(getattr(arguments, "no_clear", False)),
+                pitloop_bin=getattr(arguments, "pitloop_bin", None),
+            )
+            if result:
+                print(json.dumps(result, ensure_ascii=False))
+            elif arguments.harness == "agy":
+                print("{}")
+        except Exception as err:
+            record_diagnostic(
+                "rollover_handle_error",
+                f"{type(err).__name__}: {err}",
+                command="rollover handle",
+            )
+            if getattr(arguments, "harness", "") == "agy":
+                print("{}")
+        return 0
+
+    if action == "install":
+        from .harness_hooks import install_harness_hooks
+
+        raw_h = getattr(arguments, "harnesses", None)
+        harnesses = [h.strip() for h in raw_h.split(",") if h.strip()] if raw_h else None
+        res = install_harness_hooks(
+            home_dir=getattr(arguments, "home_dir", None),
+            pitloop_bin=arguments.pitloop_bin,
+            harnesses=harnesses,
+            apply=bool(arguments.apply),
+            uninstall=bool(arguments.uninstall),
+        )
+        if arguments.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            prefix = "[dry-run] " if res["dry_run"] else ""
+            verb = "uninstall" if res["uninstall"] else "install"
+            for item in res["actions"]:
+                state = "applied" if item["applied"] else ("would_change" if item["changed"] else "unchanged")
+                print(f"{prefix}rollover {verb} [{item['harness']}] -> {state} ({item['path']})")
+        return 0
+
+    if action == "pane-clear":
+        from .harness_hooks import default_pending_rollover_dir, run_pane_clear
+
+        res = run_pane_clear(
+            harness=arguments.harness,
+            pane_id=arguments.pane,
+            handoff_path=arguments.handoff,
+            herdr_session=getattr(arguments, "herdr_session", "") or "",
+            pending_dir=default_pending_rollover_dir(getattr(arguments, "state_dir", None)),
+        )
+        if arguments.json:
+            print(json.dumps(res, ensure_ascii=False))
         return 0
 
     stdin_data: dict[str, Any] = {}
