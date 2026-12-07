@@ -663,13 +663,6 @@ class PitloopMcpServer:
                         cols = [c[0] for c in cur.description]
                         if dict(zip(cols, row)) != expected_row:
                             return False
-                    max_owned = max(owned_events) if owned_events else snap["max_event"]
-                    extra = conn.execute(
-                        "SELECT 1 FROM task_events WHERE project = ? AND task_id = ? AND event_id > ? LIMIT 1",
-                        (*key, max_owned),
-                    ).fetchone()
-                    if extra is not None:
-                        return False
                     if owned_events:
                         conn.execute(
                             f"DELETE FROM task_events WHERE event_id IN ({', '.join('?' for _ in owned_events)})",

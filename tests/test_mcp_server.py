@@ -1491,6 +1491,26 @@ class Round2DispatchTests(McpTestCase):
         self.assertEqual(self.rows("SELECT event_id, source FROM task_events"), [(extra["id"], "unrelated")])
         self.assertFalse(default_worktree_path(repo, "task-one").exists())
 
+    def test_same_second_contract_update_prevents_dispatch_rollback(self) -> None:
+        repo = self.make_repo()
+
+        def same_second_contract_update() -> None:
+            with self.server._machine() as other:
+                other.update_task_contract(
+                    "demo-repo", "task-one", acceptance_cmd="echo UPDATED_SAME_SECOND", publish=False,
+                )
+
+        with self.sabotage(same_second_contract_update):
+            payload, is_error = self.call(
+                "pitloop_dispatch", {"task_id": "task-one", "repo": str(repo), "goal": "g", "executor": "claude"})
+        self.assertTrue(is_error)
+        self.assertIn("modified concurrently", payload["error"])
+        rows = self.rows("SELECT acceptance_cmd, state, worktree FROM tasks WHERE project = 'demo-repo' AND task_id = 'task-one'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "echo UPDATED_SAME_SECOND")
+        self.assertEqual(rows[0][1], "queued")
+        self.assertTrue(Path(rows[0][2]).is_dir())
+
     def test_rollback_never_clobbers_a_task_another_writer_changed(self) -> None:
         repo = self.make_repo()
 
@@ -1669,33 +1689,6 @@ class Round2FramingTests(McpTestCase):
         self.assertEqual(len(frames), 1)
         self.assertEqual(frames[0]["jsonrpc"], "2.0")
         self.assertEqual(frames[0]["result"]["stdin"], "''")  # the child saw /dev/null, not client bytes
-
-    def test_same_second_contract_update_prevents_dispatch_rollback(self) -> None:
-        repo = self.init_repo("demo-same-sec")
-        real_publish = TaskStateMachine.publish_state
-
-        def update_then_fail(sm_self):
-            with TaskStateMachine(self.db_path, self.state_out) as other:
-                other.update_task_contract(
-                    "demo-same-sec",
-                    "task-same-sec",
-                    acceptance_cmd="echo UPDATED_SAME_SECOND",
-                    publish=False,
-                )
-            raise RuntimeError("forced publish failure")
-
-        with mock.patch.object(TaskStateMachine, "publish_state", side_effect=update_then_fail, autospec=True):
-            payload, is_error = self.call(
-                "pitloop_dispatch",
-                {"task_id": "task-same-sec", "repo": str(repo), "goal": "Test same-second rollback guard", "executor": "claude"},
-            )
-        self.assertTrue(is_error)
-        self.assertIn("modified concurrently", payload["error"])
-        rows = self.rows("SELECT acceptance_cmd, state, worktree FROM tasks WHERE project = 'demo-same-sec' AND task_id = 'task-same-sec'")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "echo UPDATED_SAME_SECOND")
-        self.assertEqual(rows[0][1], "queued")
-        self.assertTrue(Path(rows[0][2]).is_dir())
 
 
 if __name__ == "__main__":
