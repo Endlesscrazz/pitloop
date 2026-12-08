@@ -18,7 +18,8 @@ from typing import Any, Literal
 from .adapters import build_worker_env
 from .evals import _load_task_cuts, _parse_iso_ts
 from .harnesses import (
-    build_registry, is_executable_available, resolve_harness_spec, select_opposite_family_critic,
+    BUILTIN_HARNESS_SPECS, build_registry, is_executable_available,
+    resolve_harness_spec, select_opposite_family_critic,
 )
 from .schema import (
     CriticFinding, CriticReport, ExecutorKind, LifecycleState, ManagedTask,
@@ -39,10 +40,7 @@ def default_max_rounds_for_tier(tier: int) -> int:
     return MAX_ROUNDS_BY_TIER.get(int(tier), MAX_AUTO_ROUNDS)
 _INCOMPLETE_RE = re.compile(r"truncat|could not be reviewed|not fully reviewed", re.IGNORECASE)
 DEFAULT_CRITIC_MODELS: dict[ExecutorKind, str] = {
-    "claude": "claude-sonnet-5-5",
-    "codex": "gpt-6.1-sol",
-    "agy": "gemini-4-hydrogen-high",
-    "gemini": "gemini-2.5-pro",
+    name: spec.default_model for name, spec in BUILTIN_HARNESS_SPECS.items()
 }
 
 
@@ -576,6 +574,53 @@ def parse_critic_output(
     return verdict, summary, blockers, notes
 
 
+def extract_cli_review_envelope(harness: str, raw_stdout: str) -> tuple[str, str | None]:
+    """Unwrap CLI results and retain the runtime model without changing plain verdicts."""
+    if harness not in ("claude", "agy", "gemini"):
+        return raw_stdout, None
+    # Decode only outer objects, skipping warning text and braces inside JSON strings.
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_object)
+    position = 0
+    while (start := raw_stdout.find("{", position)) != -1:
+        try:
+            obj, position = decoder.raw_decode(raw_stdout, start)
+        except (json.JSONDecodeError, CriticError):
+            position = start + 1
+            continue
+        if not isinstance(obj, dict) or "verdict" in obj:
+            return raw_stdout, None
+        fields = ("result", "modelUsage") if harness == "claude" else (
+            "model", "modelVersion", "response", "result",
+        )
+        if not any(field in obj for field in fields):
+            continue
+        # Keep the verdict parser's rejection of duplicate or ambiguous JSON.
+        try:
+            obj = _extract_object(raw_stdout[start:])
+        except CriticError:
+            return raw_stdout, None
+        observed_model = None
+        usage = obj.get("modelUsage") if harness == "claude" else None
+        if isinstance(usage, dict) and usage:
+            key, entry = next(iter(usage.items()))
+            canonical = entry.get("canonicalModel") if isinstance(entry, dict) else None
+            observed_model = canonical.strip() if isinstance(canonical, str) and canonical.strip() else key
+        if not isinstance(observed_model, str) or not observed_model.strip():
+            for field in ("model", "modelVersion"):
+                value = obj.get(field)
+                if isinstance(value, str) and value.strip():
+                    observed_model = value.strip()
+                    break
+        for field in (("result",) if harness == "claude" else ("response", "result", "output", "content", "text")):
+            inner = obj.get(field)
+            if isinstance(inner, str):
+                return inner, observed_model
+            if harness != "claude" and isinstance(inner, dict):
+                return json.dumps(inner), observed_model
+        return raw_stdout, observed_model
+    return raw_stdout, None
+
+
 def build_critic_command(
     reviewer: ExecutorKind,
     model: str | None,
@@ -603,7 +648,7 @@ def build_critic_command(
     if reviewer == "claude":
         base = [
             "claude", "-p", *model_args, "--effort", "high",
-            "--permission-mode", "plan",
+            "--permission-mode", "plan", "--output-format", "json",
         ]
         return base if use_stdin else [*base, prompt]
     if reviewer == "gemini":
@@ -712,18 +757,20 @@ def resolve_executed_model_id(
     requested_model: str | None,
     *,
     cli_output: str = "",
+    observed_model: str | None = None,
     home_dir: Path | None = None,
 ) -> str:
     """Return the concrete model ID that ran, or "auto" when it cannot be determined.
 
-    Order: an explicit requested model, a `model: <id>` header in the CLI output,
-    then the model configured in the harness's own settings file.
+    Runtime evidence wins over the request, followed by harness settings.
     """
+    if isinstance(observed_model, str) and observed_model.strip() and observed_model.strip().lower() != "auto":
+        return observed_model.strip()
+    for match in _CLI_MODEL_HEADER_RE.finditer(cli_output or ""):
+        if match.group(1).strip().lower() != "auto":
+            return match.group(1).strip()
     if isinstance(requested_model, str) and requested_model.strip() and requested_model.strip().lower() != "auto":
         return requested_model.strip()
-    match = _CLI_MODEL_HEADER_RE.search(cli_output or "")
-    if match and match.group(1).strip() and match.group(1).strip().lower() != "auto":
-        return match.group(1).strip()
     try:
         from .profile_models import discover_installed_models
 
@@ -864,6 +911,7 @@ def run_critic_review(
     downgraded_count = 0
     verdict: Literal["approve", "changes_requested", "error"]
     model_for_record: str | None = chosen_model
+    observed_model: str | None = None
     cli_text = ""
     try:
         if len(effective_diff) > max_diff_chars:
@@ -893,11 +941,14 @@ def run_critic_review(
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
             model_for_record = "auto"
             fallback = result.returncode == 0
+        response_text, observed_model = extract_cli_review_envelope(
+            chosen_reviewer, result.stdout or "",
+        )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "no diagnostic output").strip()
             raise CriticError(f"Critic exited with code {result.returncode}: {detail}")
         verdict, summary, blockers, notes, reviewed_files = parse_critic_output_detailed(
-            result.stdout
+            response_text
         )
         if fallback:
             notes = (*notes, CriticFinding(
@@ -937,7 +988,9 @@ def run_critic_review(
         blockers = ()
         notes = ()
         summary = f"{type(error).__name__}: {error}"
-    recorded_model = resolve_executed_model_id(chosen_reviewer, model_for_record, cli_output=cli_text)
+    recorded_model = resolve_executed_model_id(
+        chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
+    )
     return CriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
         reviewer=chosen_reviewer, model=recorded_model, base_sha=base_sha,

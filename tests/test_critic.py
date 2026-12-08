@@ -17,6 +17,7 @@ from ocx.critic import (
     save_critic_review, select_critic_family, should_run_critic,
     AUTO_COMPACT_THRESHOLD_CHARS, extract_prior_blockers, filter_excluded_blockers,
     is_non_code_diff_compaction_enabled, latest_non_error_review, next_effective_round,
+    extract_cli_review_envelope, resolve_executed_model_id,
 )
 from ocx.schema import CriticFinding, CriticReport, ManagedTask, SQLITE_DDL
 
@@ -220,7 +221,7 @@ class PromptAndCommandTests(unittest.TestCase):
             "claude", "critic-model", Path("/work/repo-alpha"), "Review diff",
         ), [
             "claude", "-p", "--model", "critic-model", "--effort", "high", "--permission-mode",
-            "plan", "Review diff",
+            "plan", "--output-format", "json", "Review diff",
         ])
 
     def test_unknown_reviewer_is_refused(self):
@@ -234,6 +235,61 @@ class ParserTests(unittest.TestCase):
             "approve", "Candidate reviewed.", (), (),
         ))
 
+    def test_plain_verdicts_are_not_cli_envelopes(self):
+        raw = json.dumps(response_payload(model="extra-verdict-field"))
+        for harness in ("claude", "codex", "agy", "gemini"):
+            with self.subTest(harness=harness):
+                self.assertEqual(extract_cli_review_envelope(harness, raw), (raw, None))
+
+    def test_gemini_and_agy_envelopes_preserve_inner_response(self):
+        for harness in ("agy", "gemini"):
+            for field in ("model", "modelVersion"):
+                for inner in (response_payload(), json.dumps(response_payload())):
+                    with self.subTest(harness=harness, field=field, inner=inner):
+                        raw = "Warning: CLI configuration\n" + json.dumps({
+                            field: "gemini-next", "response": inner,
+                        }, indent=2)
+                        response, model = extract_cli_review_envelope(harness, raw)
+                        self.assertEqual(model, "gemini-next")
+                        self.assertEqual(parse_critic_output(response)[0], "approve")
+
+    def test_claude_envelope_model_fallbacks(self):
+        for envelope, expected in (
+            ({"modelUsage": {"usage-key": {"canonicalModel": " canonical-id "}}}, "canonical-id"),
+            ({"modelUsage": {"usage-key": {"canonicalModel": " "}}}, "usage-key"),
+            ({"modelUsage": {"usage-key": None}}, "usage-key"),
+            ({"modelUsage": {}, "model": "reported-model"}, "reported-model"),
+            ({"modelUsage": None, "model": "reported-model"}, "reported-model"),
+            ({}, None),
+        ):
+            with self.subTest(envelope=envelope):
+                raw = json.dumps({"result": json.dumps(response_payload()), **envelope})
+                response, observed = extract_cli_review_envelope("claude", raw)
+                self.assertEqual(observed, expected)
+                self.assertEqual(parse_critic_output(response)[0], "approve")
+    def test_runtime_evidence_wins_over_aliases_and_explicit_requests(self):
+        for requested in ("auto", "sonnet", "opus", "haiku", "requested-id", None):
+            with self.subTest(requested=requested):
+                self.assertEqual(resolve_executed_model_id(
+                    "claude", requested, observed_model=" claude-sonnet-5-5 ",
+                    cli_output="model: other-id",
+                ), "claude-sonnet-5-5")
+                self.assertEqual(resolve_executed_model_id(
+                    "codex", requested, cli_output="model: gpt-6.1-sol",
+                ), "gpt-6.1-sol")
+
+    def test_empty_and_auto_runtime_models_fall_back_to_request(self):
+        for observed in (None, "", " ", " AUTO "):
+            with self.subTest(observed=observed):
+                self.assertEqual(resolve_executed_model_id(
+                    "claude", " sonnet ", observed_model=observed,
+                    cli_output="model: auto",
+                ), "sonnet")
+
+    def test_concrete_header_after_auto_header_is_used(self):
+        self.assertEqual(resolve_executed_model_id(
+            "codex", "requested-id", cli_output="model: auto\nmodel: actual-id\n",
+        ), "actual-id")
     def test_fenced_and_prose_wrapped_json(self):
         raw_json = json.dumps(response_payload())
         fence = chr(96) * 3
@@ -451,6 +507,59 @@ class ReviewRunnerTests(unittest.TestCase):
         report = self.run_review(reviewer="claude", model="custom-critic")
         self.assertEqual(report.reviewer, "claude")
         self.assertEqual(report.model, "custom-critic")
+
+    def test_claude_runtime_model_overrides_alias_and_parses_findings(self):
+        self.runner.return_value.stdout = "Warning: configuration [notice]\n" + json.dumps({
+            "type": "result",
+            "result": json.dumps(response_payload(
+                verdict="changes_requested", blockers=[finding_payload()],
+                notes=[finding_payload(title="Optional follow-up")],
+            )),
+            "modelUsage": {"usage-key": {"canonicalModel": "claude-sonnet-5-5"}},
+        }, indent=2)
+        report = self.run_review(reviewer="claude", model="sonnet")
+        self.assertEqual(report.model, "claude-sonnet-5-5")
+        self.assertEqual(report.verdict, "changes_requested")
+        self.assertEqual(report.blockers[0].title, "Missing input fails")
+        self.assertEqual(report.notes[0].title, "Optional follow-up")
+
+    def test_claude_auto_records_model_usage_key(self):
+        self.runner.return_value.stdout = json.dumps({
+            "result": json.dumps(response_payload()),
+            "modelUsage": {"claude-opus-5-5": {}},
+        })
+        report = self.run_review(reviewer="claude", model="auto")
+        self.assertEqual(report.model, "claude-opus-5-5")
+        self.assertEqual(report.verdict, "approve")
+
+    def test_observed_model_is_retained_for_error_reports(self):
+        for returncode, response in ((1, json.dumps(response_payload())), (0, "invalid review")):
+            with self.subTest(returncode=returncode):
+                self.runner.return_value = subprocess.CompletedProcess([], returncode, json.dumps({
+                    "result": response, "modelUsage": {"claude-opus-5-5": {}},
+                }), "CLI failed" if returncode else "")
+                report = self.run_review(reviewer="claude", model="opus")
+                self.assertEqual(report.model, "claude-opus-5-5")
+                self.assertEqual(report.verdict, "error")
+
+    def test_multiple_envelopes_cannot_approve_a_review(self):
+        envelope = json.dumps({"result": json.dumps(response_payload()), "model": "actual-id"})
+        self.runner.return_value.stdout = envelope + "\n" + envelope
+        report = self.run_review(reviewer="claude", model="sonnet")
+        self.assertEqual(report.verdict, "error")
+
+    def test_fallback_records_model_from_final_attempt(self):
+        self.runner.side_effect = [
+            subprocess.CompletedProcess([], 1, "", "unknown model"),
+            subprocess.CompletedProcess([], 0, json.dumps({
+                "result": json.dumps(response_payload()),
+                "modelUsage": {"claude-opus-5-5": {}},
+            }), ""),
+        ]
+        report = self.run_review(reviewer="claude", model="sonnet")
+        self.assertEqual(report.model, "claude-opus-5-5")
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual(report.notes[0].category, "model_fallback")
 
     def test_empty_diff_is_rejected_before_runner(self):
         for diff_text in ("", " \t\n"):

@@ -242,7 +242,16 @@ class OverrideSafetyTests(HermeticCase):
 
 class ResolveExecutedModelTests(HermeticCase):
     def test_explicit_model_wins(self) -> None:
-        self.assertEqual(resolve_executed_model_id("codex", " gpt-x ", cli_output=f"model: {REAL_MODEL}"), "gpt-x")
+        with mock.patch("ocx.profile_models.discover_installed_models", return_value={
+            "codex": {"model": "discovered-model"},
+        }):
+            self.assertEqual(resolve_executed_model_id("codex", " gpt-x "), "gpt-x")
+        self.assertEqual(resolve_executed_model_id(
+            "codex", " gpt-x ", cli_output=f"model: {REAL_MODEL}",
+        ), REAL_MODEL)
+        self.assertEqual(resolve_executed_model_id(
+            "codex", " gpt-x ", observed_model=REAL_MODEL,
+        ), REAL_MODEL)
 
     def test_header_in_cli_output(self) -> None:
         output = f"OpenAI Codex\n--------\nmodel: {REAL_MODEL}\nsandbox: read-only\n"
