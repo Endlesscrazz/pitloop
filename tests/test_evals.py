@@ -6,23 +6,23 @@ import sqlite3
 import unittest
 
 from ocx.evals import calibrate_critic
-from ocx.schema import SQLITE_DDL
-
-FINDINGS_DDL = """CREATE TABLE critic_findings (finding_id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER, project TEXT, task_id TEXT, round_num INTEGER, reviewer TEXT, model TEXT, severity TEXT, category TEXT, canonical_category TEXT, file_path TEXT, line_number INTEGER, title TEXT, fingerprint TEXT, disposition TEXT, disposition_source TEXT, resolution_sha TEXT, created_at TEXT, resolved_at TEXT);"""
+from ocx.schema import SQLITE_DDL, ensure_telemetry_v2_schema
 
 
 def _db(with_findings: bool = True) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.executescript(SQLITE_DDL)
     if with_findings:
-        conn.executescript(FINDINGS_DDL)
+        ensure_telemetry_v2_schema(conn)
+    else:
+        conn.execute("DROP TABLE critic_findings")
     return conn
 
 
 def _finding(conn, disposition, *, reviewer="alpha", model="m1", severity="blocker", project="p"):
     conn.execute(
-        "INSERT INTO critic_findings (project, task_id, reviewer, model, severity, title, disposition) "
-        "VALUES (?, 't', ?, ?, ?, 'x', ?)", (project, reviewer, model, severity, disposition))
+        "INSERT INTO critic_findings (project, task_id, round_num, reviewer, model, severity, title, disposition, created_at) "
+        "VALUES (?, 't', 1, ?, ?, ?, 'x', ?, '2026-12-07T09:00:00Z')", (project, reviewer, model, severity, disposition))
 
 
 class FindingCalibrationTests(unittest.TestCase):
@@ -76,8 +76,8 @@ class FindingCalibrationTests(unittest.TestCase):
                 "'changes_requested','s','2026-12-07T09:00:00Z',?)", (round_num, 1 if round_num == 1 else 0))
         for review_id, disposition in ((1, "noise_excluded"), (1, "noise_excluded"), (2, "fixed_product_bug")):
             self.conn.execute(
-                "INSERT INTO critic_findings (review_id, project, task_id, reviewer, model, severity, title, disposition) "
-                "VALUES (?, 'p','t','alpha','m1','blocker','x',?)", (review_id, disposition))
+                "INSERT INTO critic_findings (review_id, project, task_id, round_num, reviewer, model, severity, title, disposition, created_at) "
+                "VALUES (?, 'p','t',1,'alpha','m1','blocker','x',?,'2026-12-07T09:00:00Z')", (review_id, disposition))
         self.conn.commit()
         alpha = calibrate_critic(self.conn)["by_reviewer"]["alpha"]
         self.assertEqual((alpha["resolved_blockers"], alpha["resolution_rate"], alpha["false_block_rate"]), (1, 1.0, 0.0))

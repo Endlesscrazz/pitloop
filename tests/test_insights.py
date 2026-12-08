@@ -9,21 +9,9 @@ import time
 import unittest
 
 from ocx.insights import build_insights_report, render_insights_text
-from ocx.schema import SQLITE_DDL
+from ocx.schema import SQLITE_DDL, ensure_telemetry_v2_schema
 
 NOW = "2026-12-08T12:00:00Z"
-
-V2_DDL = """
-ALTER TABLE critic_reviews ADD COLUMN diff_chars INTEGER;
-ALTER TABLE critic_reviews ADD COLUMN product_files INTEGER;
-ALTER TABLE critic_reviews ADD COLUMN excluded_files INTEGER;
-ALTER TABLE critic_reviews ADD COLUMN review_mode TEXT;
-ALTER TABLE critic_reviews ADD COLUMN downgraded_count INTEGER;
-CREATE TABLE critic_findings (finding_id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER, project TEXT, task_id TEXT, round_num INTEGER, reviewer TEXT, model TEXT, severity TEXT, category TEXT, canonical_category TEXT, file_path TEXT, line_number INTEGER, title TEXT, fingerprint TEXT, disposition TEXT, disposition_source TEXT, resolution_sha TEXT, created_at TEXT, resolved_at TEXT);
-CREATE TABLE tool_telemetry (tool_key TEXT PRIMARY KEY, harness TEXT, session_id TEXT, ts TEXT, project TEXT, task_id TEXT, tool_name TEXT, tool_class TEXT, call_count INTEGER, output_bytes INTEGER, duration_ms INTEGER);
-CREATE TABLE rollover_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, harness TEXT, session_id TEXT, project TEXT, task_id TEXT, context_pct REAL, action TEXT, reason TEXT);
-CREATE TABLE rule_metrics (rule_key TEXT, rule_kind TEXT, repo TEXT, invocations INTEGER, saves INTEGER, friction INTEGER, total_ms INTEGER, last_hit_at TEXT, status TEXT, updated_at TEXT);
-"""
 
 
 def _legacy_db() -> sqlite3.Connection:
@@ -34,7 +22,7 @@ def _legacy_db() -> sqlite3.Connection:
 
 def _v2_db() -> sqlite3.Connection:
     conn = _legacy_db()
-    conn.executescript(V2_DDL)
+    ensure_telemetry_v2_schema(conn)
     return conn
 
 
@@ -113,8 +101,8 @@ def _rich_db() -> sqlite3.Connection:
             "VALUES ('repo-a','runtime_defect',?, 'check', ?, 'approved','aging',?, '2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')",
             (f"fp{i}", f"lesson {i}", 1 if i == 0 else 0),
         )
-    conn.execute("INSERT INTO rule_metrics VALUES ('r1','hook','repo-a',8,1,5,0,NULL,'active',NULL)")
-    conn.execute("INSERT INTO rule_metrics VALUES ('r2','hook','repo-a',2,0,9,0,NULL,'active',NULL)")
+    conn.execute("INSERT INTO rule_metrics VALUES ('r1','hook','repo-a',8,1,5,0,NULL,'active','2026-12-08T00:00:00Z')")
+    conn.execute("INSERT INTO rule_metrics VALUES ('r2','hook','repo-a',2,0,9,0,NULL,'active','2026-12-08T00:00:00Z')")
     conn.commit()
     return conn
 
@@ -275,8 +263,8 @@ class InsightsRegressionTests(unittest.TestCase):
         conn.execute("UPDATE critic_reviews SET superseded = 1 WHERE round_num = 1")
         for review_id, disposition in ((1, "noise_excluded"), (1, "noise_excluded"), (2, "fixed_product_bug")):
             conn.execute(
-                "INSERT INTO critic_findings (review_id, project, task_id, reviewer, model, severity, title, "
-                "disposition, created_at) VALUES (?, 'proj','t','codex','family-x','blocker','x',?,'2026-12-07T09:30:00Z')",
+                "INSERT INTO critic_findings (review_id, project, task_id, round_num, reviewer, model, severity, title, "
+                "disposition, created_at) VALUES (?, 'proj','t',1,'codex','family-x','blocker','x',?,'2026-12-07T09:30:00Z')",
                 (review_id, disposition))
         review = build_insights_report(conn, now_iso=NOW)["review_health"]
         self.assertEqual(review["resolution_rate"], 1.0)

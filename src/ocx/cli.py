@@ -85,12 +85,15 @@ from .critic import (
     should_run_critic,
 )
 from .delegate_runner import DelegationRunError, run_delegation
+from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
+from .insights import build_insights_report, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, resolve_pool_tab, send_agent_prompt
 from .hooks import process_codex_notify, process_hook_stdin, render_claude_hook_config
 from .lessons import (
     LESSON_KINDS,
     LESSON_TIERS,
     approve_lesson,
+    auto_maintain_lessons,
     dismiss_lesson,
     match_lessons,
     mine_repeated_blockers,
@@ -150,7 +153,10 @@ from .shunt import (
     run_bulk_read,
     run_quiet_command,
 )
-from .tokens import get_today_telemetry, get_token_report, sync_token_logs
+from .tokens import (
+    default_claude_projects_dir, default_codex_sessions_dirs, default_gemini_dirs,
+    get_today_telemetry, get_token_report, sync_token_logs,
+)
 from .state_machine import (
     GoalNotFoundError,
     InvalidTransitionError,
@@ -258,7 +264,7 @@ def _since_date(value: str) -> str:
 
 
 _PRIMARY_PITLOOP_COMMANDS = frozenset({
-    "init", "cut", "run", "verify", "review", "accept", "clean", "status", "loop",
+    "init", "cut", "run", "verify", "review", "accept", "clean", "status", "loop", "insights",
 })
 _AUTO_MW_MARKER = "## Pitloop Context (auto)"
 
@@ -329,6 +335,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("clean", "Remove a merged worktree via git worktree remove and archive the task"),
         ("list", "List managed OCX v2 tasks from SQLite"),
         ("tokens", "Sync and report Claude Code and Codex JSONL token usage"),
+        ("insights", "Report time, tokens, review health, and cleanup opportunities"),
         ("bulk-read", "Offload large file reading to a zero-bloat cheap model and record savings"),
         ("exec", "Run a noisy command with full redacted log on disk and concise summary on stdout"),
         ("shunt-guard", "Evaluate Claude PreToolUse payload and redirect untargeted large reads"),
@@ -687,6 +694,13 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--export-jsonl", type=lambda value: Path(value).expanduser(), help="Append OTLP v1 JSON trace to file")
             command.add_argument("--otlp-endpoint", help="POST OTLP v1 JSON trace to HTTP collector URL")
             command.add_argument("--json", action="store_true", help="Print OTLP v1 JSON payload")
+        elif name == "insights":
+            command.add_argument("--since", default="7d", help="Lookback as Nd or YYYY-MM-DD (default: 7d)")
+            command.add_argument("--project", help="Filter to one project")
+            command.add_argument("--prune", action="store_true", help="Maintain lessons and show cleanup audit")
+            command.add_argument("--no-sync", action="store_true", help="Skip incremental token log sync")
+            command.add_argument("--scan-regressions", type=lambda v: Path(v).expanduser(), help="Repository to scan for post-merge fixes")
+            command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "decision":
             command.add_argument("action", choices=("record", "escalate", "resolve", "undo"), help="Decision action")
             command.add_argument("pos_id", nargs="?", type=int, help="Optional positional decision ID for resolve/undo")
@@ -2741,8 +2755,17 @@ def _review(arguments: argparse.Namespace) -> int:
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
             enforce_opposite_vendor=effective_enforce,
         )
-        review_id = save_critic_review(machine.connection, report)
+        review_id = save_critic_review(
+            machine.connection, report, diff_chars=len(diff_text),
+            product_files=len(product_files), excluded_files=len(excluded_paths),
+            excluded_paths=excluded_paths,
+        )
         machine.connection.commit()
+        if report.round_num >= 2 and prior_head_sha and prior_head_sha != head_sha:
+            _passive_telemetry(machine.connection, "review", lambda: attribute_fold_churn(
+                machine.connection, worktree_path, task.project, task.task_id,
+                prev_head_sha=prior_head_sha, curr_head_sha=head_sha, round_num=report.round_num,
+            ), task=task)
         same_family_override = False
         if override_applied and not effective_enforce:
             try:
@@ -2879,6 +2902,10 @@ def _accept(arguments: argparse.Namespace) -> int:
                     review_metadata = existing["review"]
             except ValueError:
                 pass
+        _passive_telemetry(machine.connection, "accept", lambda: attribute_task_merge(
+            machine.connection, worktree_path, task.project, task.task_id,
+            merged_sha=head_sha, accepted_on_named_checks=True,
+        ), task=task)
         if task.state == "failed":
             task = machine.transition_task(task.project, task.task_id, "running", source="accept:planner", reason="Preparing named-check acceptance")
         updated = machine.transition_task(
@@ -3044,6 +3071,7 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 })
                 continue
 
+            _clean_telemetry(machine.connection, task, worktree_path)
             removal = remove_worktree(
                 repo_root,
                 worktree_path,
@@ -3126,6 +3154,11 @@ def _clean(arguments: argparse.Namespace) -> int:
                     f"into={merge_target} (delete_branch={not arguments.keep_branch})"
                 )
             return 0
+        check_worktree_removable(
+            Path(task.repo_root), worktree_path, branch=task.branch,
+            base_ref=merge_target, force=arguments.force, strict_base_ref=bool(into_ref),
+        )
+        _clean_telemetry(machine.connection, task, worktree_path)
         removal = remove_worktree(
             Path(task.repo_root),
             worktree_path,
@@ -3284,6 +3317,78 @@ def _format_tok(count: int) -> str:
     if count >= 1_000:
         return f"{count / 1_000:.1f}k"
     return str(count)
+
+
+def _passive_telemetry(connection: sqlite3.Connection, command: str, operation: Any, *, task: Any = None) -> None:
+    """Keep optional telemetry failures outside lifecycle state changes."""
+    try:
+        operation()
+        connection.commit()
+    except Exception as error:
+        connection.rollback()
+        record_diagnostic(
+            "telemetry_v2_error", f"{type(error).__name__}: {error}", command=command,
+            project=task.project if task else None, task_id=task.task_id if task else None,
+        )
+
+
+def _auto_sync_tokens(connection: sqlite3.Connection) -> None:
+    if os.environ.get("OCX_DISABLE_AUTO_SYNC") == "1":
+        return
+    roots = [default_claude_projects_dir(), *default_codex_sessions_dirs(), *default_gemini_dirs()]
+    if any(root.is_dir() for root in roots):
+        sync_token_logs(connection)
+
+
+def _clean_telemetry(connection: sqlite3.Connection, task: Any, worktree_path: Path) -> None:
+    def attribute() -> None:
+        repo = worktree_path if worktree_path.is_dir() else Path(task.repo_root)
+        merged_sha = resolve_ref_sha(repo, "HEAD" if worktree_path.is_dir() else task.branch)
+        attribute_task_merge(connection, repo, task.project, task.task_id,
+                             merged_sha=merged_sha, accepted_on_named_checks=False)
+
+    _passive_telemetry(connection, "clean", attribute, task=task)
+    _passive_telemetry(connection, "clean", lambda: _auto_sync_tokens(connection), task=task)
+    _passive_telemetry(connection, "clean", lambda: auto_maintain_lessons(connection), task=task)
+
+
+def _insights(arguments: argparse.Namespace) -> int:
+    raw = arguments.since
+    if re.fullmatch(r"[0-9]+d", raw):
+        since_days = int(raw[:-1])
+        if since_days < 1:
+            raise ValueError("--since must be a positive Nd or YYYY-MM-DD")
+    else:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                raise ValueError(raw)
+            since_days = max(1, (datetime.now(timezone.utc).date() - date.fromisoformat(raw)).days)
+        except ValueError:
+            raise ValueError("--since must be a positive Nd or YYYY-MM-DD") from None
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        if not arguments.no_sync:
+            _passive_telemetry(machine.connection, "insights", lambda: _auto_sync_tokens(machine.connection))
+        if arguments.scan_regressions:
+            scan_post_merge_regressions(
+                machine.connection, Path(arguments.scan_regressions),
+                project=arguments.project or Path(arguments.scan_regressions).resolve().name,
+                lookback_days=since_days,
+            )
+            machine.connection.commit()
+        maintenance = auto_maintain_lessons(machine.connection) if arguments.prune else None
+        machine.connection.commit()
+        report = build_insights_report(machine.connection, since_days=since_days, project=arguments.project)
+    payload = {"report": report, **_profile_json()}
+    if maintenance is not None:
+        payload["maintenance"] = maintenance
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        active = get_active_workspace_profile()
+        if active is not None:
+            print(f"profile={active.name}")
+        print(render_insights_text(report, include_prune=arguments.prune))
+    return 0
 
 
 def _tokens(arguments: argparse.Namespace) -> int:
@@ -5148,6 +5253,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _clean(arguments)
     if arguments.command == "tokens":
         return _tokens(arguments)
+    if arguments.command == "insights":
+        return _insights(arguments)
     if arguments.command == "bulk-read":
         return _bulk_read(arguments)
     if arguments.command == "exec":

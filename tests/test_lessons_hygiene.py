@@ -16,12 +16,9 @@ from ocx.lessons import (
     match_lessons,
     mine_repeated_blockers,
 )
-from ocx.schema import SQLITE_DDL
+from ocx.schema import SQLITE_DDL, ensure_telemetry_v2_schema
 
 NOW = "2026-12-08T00:00:00Z"
-
-FINDINGS_DDL = """CREATE TABLE critic_findings (finding_id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER, project TEXT, task_id TEXT, round_num INTEGER, reviewer TEXT, model TEXT, severity TEXT, category TEXT, canonical_category TEXT, file_path TEXT, line_number INTEGER, title TEXT, fingerprint TEXT, disposition TEXT, disposition_source TEXT, resolution_sha TEXT, created_at TEXT, resolved_at TEXT);"""
-RULES_DDL = """CREATE TABLE rule_metrics (rule_key TEXT, rule_kind TEXT, repo TEXT, invocations INTEGER, saves INTEGER, friction INTEGER, total_ms INTEGER, last_hit_at TEXT, status TEXT, updated_at TEXT);"""
 
 
 class HygieneBase(unittest.TestCase):
@@ -79,6 +76,7 @@ class JitCapTests(HygieneBase):
 
 class AutoMaintainTests(HygieneBase):
     def test_ttl_retires_only_idle_unpinned_lessons(self) -> None:
+        self.conn.execute("DROP TABLE rule_metrics")  # Exercise legacy databases without rule telemetry.
         old = "2026-10-01T00:00:00Z"
         idle = self.add_lesson("idle", status="approved", created=old)
         caught = self.add_lesson("caught", status="approved", created=old, catches=2)
@@ -101,7 +99,7 @@ class AutoMaintainTests(HygieneBase):
             [r["lesson_id"] for r in auto_maintain_lessons(self.conn, now_iso=NOW, ttl_days=7)["retired_lessons"]], [lid])
 
     def test_net_negative_rules_are_paused(self) -> None:
-        self.conn.executescript(RULES_DDL)
+        ensure_telemetry_v2_schema(self.conn)
         rows = [
             ("neg", 5, 1, 4, "active"),        # paused
             ("few", 4, 0, 9, "active"),        # below min invocations
@@ -111,8 +109,8 @@ class AutoMaintainTests(HygieneBase):
         ]
         for key, inv, saves, friction, status in rows:
             self.conn.execute(
-                "INSERT INTO rule_metrics (rule_key, rule_kind, repo, invocations, saves, friction, status) "
-                "VALUES (?, 'hook', 'repo-a', ?, ?, ?, ?)", (key, inv, saves, friction, status))
+                "INSERT INTO rule_metrics (rule_key, rule_kind, repo, invocations, saves, friction, status, updated_at) "
+                "VALUES (?, 'hook', 'repo-a', ?, ?, ?, ?, '2026-12-08T00:00:00Z')", (key, inv, saves, friction, status))
         self.conn.commit()
         result = auto_maintain_lessons(self.conn, now_iso=NOW)
         self.assertEqual([r["rule_key"] for r in result["paused_rules"]], ["neg"])
@@ -179,7 +177,7 @@ class MiningTests(HygieneBase):
         self.assertEqual(len(mine_repeated_blockers(self.conn, now_iso=NOW)), 1)
 
     def test_critic_findings_drop_noise_and_prioritize_fixed_bugs(self) -> None:
-        self.conn.executescript(FINDINGS_DDL)
+        ensure_telemetry_v2_schema(self.conn)
         for task in ("t1", "t2"):
             self.add_review(task, [self.finding("Zzz real defect in parser", "runtime_defect"),
                                    self.finding("Aaa churn finding", "runtime_defect", "src/b.py")])
@@ -189,8 +187,8 @@ class MiningTests(HygieneBase):
                 ("t2", "Aaa churn finding", "noise_excluded")]
         for task, title, disp in rows:
             self.conn.execute(
-                "INSERT INTO critic_findings (project, task_id, severity, title, disposition) "
-                "VALUES ('repo-a', ?, 'blocker', ?, ?)", (task, title, disp))
+                "INSERT INTO critic_findings (project, task_id, round_num, severity, title, disposition, created_at) "
+                "VALUES ('repo-a', ?, 1, 'blocker', ?, ?, '2026-12-07T09:00:00Z')", (task, title, disp))
         self.conn.commit()
         proposals = mine_repeated_blockers(self.conn, now_iso=NOW)
         self.assertEqual(len(proposals), 1)
@@ -198,13 +196,13 @@ class MiningTests(HygieneBase):
         self.assertEqual(proposals[0]["fixed_product_bug_tasks"], 2)
 
     def test_fixed_bug_clusters_sort_first(self) -> None:
-        self.conn.executescript(FINDINGS_DDL)
+        ensure_telemetry_v2_schema(self.conn)
         for task in ("t1", "t2"):
             self.add_review(task, [self.finding("Aaa plain issue", "runtime_defect"),
                                    self.finding("Zzz fixed issue", "security")])
             self.conn.execute(
-                "INSERT INTO critic_findings (project, task_id, severity, title, disposition) "
-                "VALUES ('repo-a', ?, 'blocker', 'Zzz fixed issue', 'fixed_product_bug')", (task,))
+                "INSERT INTO critic_findings (project, task_id, round_num, severity, title, disposition, created_at) "
+                "VALUES ('repo-a', ?, 1, 'blocker', 'Zzz fixed issue', 'fixed_product_bug', '2026-12-07T09:00:00Z')", (task,))
         self.conn.commit()
         proposals = mine_repeated_blockers(self.conn, now_iso=NOW)
         self.assertEqual(proposals[0]["fixed_product_bug_tasks"], 2)

@@ -374,5 +374,95 @@ class CliTests(unittest.TestCase):
         self.assertIn("usage: ocx", completed.stdout)
 
 
+class InsightsCliTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        environment = patch.dict(os.environ, {
+            "OCX_DB_PATH": str(self.root / "tasks.db"),
+            "OCX_STATE_PATH": str(self.root / "state.json"),
+            "OCX_CLAUDE_PROJECTS_DIR": str(self.root / "claude"),
+            "OCX_CODEX_SESSIONS_DIRS": str(self.root / "codex"),
+            "OCX_GEMINI_DIRS": "", "OCX_DISABLE_AUTO_SYNC": "0",
+            "PITLOOP_PROFILES_PATH": str(self.root / "profiles.toml"),
+            "PITLOOP_PROFILE": "",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def invoke(self, *arguments):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(["insights", *arguments], prog="pitloop")
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_insights_since_windows_and_project_json(self):
+        from datetime import datetime, timedelta, timezone
+        date = (datetime.now(timezone.utc) - timedelta(days=12)).date().isoformat()
+        for value, days in (("7d", 7), ("30d", 30), (date, 12), ("2999-01-01", 1)):
+            with self.subTest(value=value):
+                code, output, error = self.invoke("--since", value, "--project", "sample", "--no-sync", "--json")
+                self.assertEqual((code, error), (0, ""))
+                payload = json.loads(output)
+                self.assertEqual(payload["report"]["since_days"], days)
+                self.assertEqual(payload["report"]["project"], "sample")
+                self.assertNotIn("maintenance", payload)
+
+    def test_insights_text_prune_and_default_window(self):
+        code, output, error = self.invoke("--no-sync")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("last 7d", output)
+        self.assertNotIn("Bloat & cleanup audit", output)
+        code, output, error = self.invoke("--prune", "--no-sync", "--json")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("retired_lessons", json.loads(output)["maintenance"])
+        code, output, error = self.invoke("--prune", "--no-sync")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("Bloat & cleanup audit", output)
+
+    def test_insights_sync_is_incremental_and_optional(self):
+        (self.root / "claude").mkdir()
+        with patch("ocx.cli.sync_token_logs") as sync:
+            self.assertEqual(self.invoke("--json")[0], 0)
+            sync.assert_called_once()
+            sync.reset_mock()
+            self.assertEqual(self.invoke("--no-sync", "--json")[0], 0)
+            sync.assert_not_called()
+            with patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"}):
+                self.assertEqual(self.invoke("--json")[0], 0)
+            sync.assert_not_called()
+        (self.root / "claude").rmdir()
+        with patch("ocx.cli.sync_token_logs") as sync:
+            self.assertEqual(self.invoke("--json")[0], 0)
+            sync.assert_not_called()
+
+    def test_insights_invalid_since(self):
+        for value in ("bad", "0d", "2026-02-30", "20261201"):
+            with self.subTest(value=value):
+                code, output, error = self.invoke("--since", value, "--no-sync")
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertIn("--since", error)
+
+    def test_insights_sync_failure_records_diagnostic(self):
+        (self.root / "claude").mkdir()
+        with patch("ocx.cli.sync_token_logs", side_effect=OSError("unavailable")), patch("ocx.cli.record_diagnostic") as diagnostic:
+            code, output, error = self.invoke("--json")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(json.loads(output)["report"]["tokens_and_cost"]["total_tokens"], 0)
+        diagnostic.assert_called_once()
+
+    def test_insights_active_profile_in_json_and_text(self):
+        from types import SimpleNamespace
+        with patch("ocx.cli.get_active_workspace_profile", return_value=SimpleNamespace(name="sandbox")):
+            code, output, error = self.invoke("--json", "--no-sync")
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(json.loads(output)["profile"], "sandbox")
+            code, output, error = self.invoke("--no-sync")
+            self.assertEqual((code, error), (0, ""))
+            self.assertTrue(output.startswith("profile=sandbox\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
