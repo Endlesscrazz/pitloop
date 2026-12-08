@@ -704,6 +704,38 @@ def resolve_critic_target(
     return chosen_reviewer, chosen_model
 
 
+_CLI_MODEL_HEADER_RE = re.compile(r"(?im)^\s*model\s*:\s*([^\s]+)\s*$")
+
+
+def resolve_executed_model_id(
+    harness: str,
+    requested_model: str | None,
+    *,
+    cli_output: str = "",
+    home_dir: Path | None = None,
+) -> str:
+    """Return the concrete model ID that ran, or "auto" when it cannot be determined.
+
+    Order: an explicit requested model, a `model: <id>` header in the CLI output,
+    then the model configured in the harness's own settings file.
+    """
+    if isinstance(requested_model, str) and requested_model.strip() and requested_model.strip().lower() != "auto":
+        return requested_model.strip()
+    match = _CLI_MODEL_HEADER_RE.search(cli_output or "")
+    if match and match.group(1).strip() and match.group(1).strip().lower() != "auto":
+        return match.group(1).strip()
+    try:
+        from .profile_models import discover_installed_models
+
+        discovered = discover_installed_models(home_dir)
+        candidate = (discovered.get(harness) or {}).get("model")
+        if isinstance(candidate, str) and candidate.strip() and candidate.strip().lower() != "auto":
+            return candidate.strip()
+    except Exception:
+        pass
+    return "auto"
+
+
 def _is_model_not_found_error(text: str) -> bool:
     return re.search(r"model.*not[_ ]found|unknown model|invalid model|deprecated model|model.*does not exist|unsupported model", text, re.IGNORECASE) is not None
 
@@ -831,6 +863,8 @@ def run_critic_review(
     reviewed_files: tuple[str, ...] = ()
     downgraded_count = 0
     verdict: Literal["approve", "changes_requested", "error"]
+    model_for_record: str | None = chosen_model
+    cli_text = ""
     try:
         if len(effective_diff) > max_diff_chars:
             raise CriticError(
@@ -849,12 +883,15 @@ def run_critic_review(
             run_kwargs["input"] = prompt
             run_kwargs["start_new_session"] = True
         result = exec_runner(command, **run_kwargs)
+        cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
         fallback = False
         if (result.returncode != 0 and chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
                 and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
             command = build_critic_command(chosen_reviewer, None, worktree, prompt,
                                            use_stdin=use_stdin, custom_harnesses=custom_harnesses)
             result = exec_runner(command, **run_kwargs)
+            cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+            model_for_record = "auto"
             fallback = result.returncode == 0
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "no diagnostic output").strip()
@@ -900,9 +937,10 @@ def run_critic_review(
         blockers = ()
         notes = ()
         summary = f"{type(error).__name__}: {error}"
+    recorded_model = resolve_executed_model_id(chosen_reviewer, model_for_record, cli_output=cli_text)
     return CriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
-        reviewer=chosen_reviewer, model=chosen_model, base_sha=base_sha,
+        reviewer=chosen_reviewer, model=recorded_model, base_sha=base_sha,
         head_sha=head_sha, verdict=verdict, blockers=blockers, notes=notes,
         summary=summary, duration_sec=time.perf_counter() - started,
         created_at=created_at, override_reason=override_reason,

@@ -28,6 +28,14 @@ SECRET_ENV_PATTERNS = (
 )
 
 
+def _restricted_planner_pane(restricted: bool, base_env: Mapping[str, str] | None) -> str | None:
+    """Return the launching pane for scrubbed (restricted) launches so they can still report back."""
+    if not restricted:
+        return None
+    source = os.environ if base_env is None else base_env
+    return (source.get("HERDR_PANE_ID") or "").strip() or None
+
+
 def build_worker_env(
     contract: TaskContract,
     *,
@@ -36,8 +44,14 @@ def build_worker_env(
     state_path: Path | None = None,
     scrub: bool = False,
     offline_packages: bool = False,
+    planner_pane_id: str | None = None,
+    planner_session: str | None = None,
 ) -> dict[str, str]:
-    """Copy the chosen environment and replace inherited OCX task markers."""
+    """Copy the chosen environment and replace inherited OCX task markers.
+
+    The launching pane becomes the executor's return address (OCX_PLANNER_PANE) so a
+    finished turn can notify the planner that owns the task.
+    """
     source = os.environ if base_env is None else base_env
     if scrub:
         worker_env = {
@@ -64,6 +78,19 @@ def build_worker_env(
         "OCX_TASK_ID": contract.task_id,
         "OCX_TIER": str(contract.tier),
     })
+    # A scrubbed environment only carries a return address that the caller names
+    # explicitly; the inherited allowlist stays exactly as it was.
+    pane = (planner_pane_id or "").strip() or ("" if scrub else (source.get("HERDR_PANE_ID") or "").strip())
+    session = (planner_session or "").strip()
+    if pane:
+        session = session or (source.get("HERDR_SESSION") or "").strip()
+    elif not scrub:
+        pane = (source.get("OCX_PLANNER_PANE") or "").strip()
+        session = session or (source.get("OCX_PLANNER_SESSION") or "").strip()
+    if pane:
+        worker_env["OCX_PLANNER_PANE"] = pane
+        if session:
+            worker_env["OCX_PLANNER_SESSION"] = session
     if db_path is not None:
         worker_env["OCX_DB_PATH"] = str(db_path)
     if state_path is not None:
@@ -143,7 +170,7 @@ class ClaudeAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted,
+                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -188,7 +215,7 @@ class CodexAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted,
+                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -238,7 +265,7 @@ class AgyAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted,
+                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -284,7 +311,7 @@ class GeminiAdapter(HarnessAdapter):
             herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
             env=build_worker_env(
                 contract, base_env=base_env, db_path=db_path, state_path=state_path,
-                scrub=restricted, offline_packages=restricted,
+                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env), offline_packages=restricted,
             ),
             cwd=contract.worktree or contract.repo_root,
             prompt_path=str(prompt_path) if prompt_path is not None else None,
@@ -357,7 +384,7 @@ class CustomHarnessAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted,
+                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,

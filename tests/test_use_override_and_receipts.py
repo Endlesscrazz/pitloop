@@ -1,0 +1,525 @@
+"""`pitloop use` override, real executed-model receipts, and planner return pings."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from ocx import cli, mcp_server
+from ocx.active_override import (
+    ActiveOverride,
+    build_override_from_args,
+    clear_active_override,
+    default_override_path,
+    load_active_override,
+    save_active_override,
+)
+from ocx.adapters import build_worker_env
+from ocx.contracts import TaskContract
+from ocx.critic import resolve_executed_model_id, run_critic_review
+from ocx.schema import CriticReport
+from ocx.hooks import HookAction, notify_planner_pane, process_codex_notify, process_hook_stdin
+from tests.test_critic import managed_task, response_payload
+from tests.test_mcp_server import McpTestCase
+from tests.test_phase3_cli import _git, _make_repo
+
+REAL_MODEL = "gpt-6.2-astra"
+APPROVE = json.dumps(response_payload())
+
+
+class HermeticCase(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.override_path = self.root / "active-override.json"
+        env = mock.patch.dict(os.environ, {
+            "HOME": str(self.root),
+            "OCX_MODELS_PATH": str(self.root / "models.toml"),
+            "OCX_CONFIG_PATH": str(self.root / "config.json"),
+            "OCX_ACTIVE_OVERRIDE_PATH": str(self.override_path),
+            "OCX_DISABLE_PLANNER_NOTIFY": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("HERDR_PANE_ID", "HERDR_SESSION", "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION"):
+            os.environ.pop(name, None)
+
+    def run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+
+class ActiveOverrideTests(HermeticCase):
+    def test_default_path_honors_env_then_home(self) -> None:
+        self.assertEqual(default_override_path(), self.override_path)
+        with mock.patch.dict(os.environ, {"OCX_ACTIVE_OVERRIDE_PATH": ""}):
+            self.assertEqual(default_override_path(), self.root / ".cache" / "ocx" / "active-override.json")
+
+    def test_model_target_infers_harness_for_both_roles(self) -> None:
+        override = build_override_from_args("gpt-6.1-sol")
+        self.assertEqual(
+            (override.executor, override.reviewer, override.executor_model, override.reviewer_model, override.allow_same_family),
+            ("codex", "codex", "gpt-6.1-sol", "gpt-6.1-sol", True),
+        )
+
+    def test_harness_target_and_split(self) -> None:
+        agy = build_override_from_args("agy")
+        self.assertEqual((agy.executor, agy.reviewer, agy.executor_model, agy.allow_same_family), ("agy", "agy", None, True))
+        split = build_override_from_args(executor="codex", reviewer="agy")
+        self.assertEqual((split.executor, split.reviewer, split.allow_same_family), ("codex", "agy", False))
+        only_model = build_override_from_args(model="opus")
+        self.assertEqual((only_model.executor, only_model.reviewer, only_model.executor_model), ("claude", "claude", "opus"))
+
+    def test_invalid_inputs_raise(self) -> None:
+        for kwargs in ({}, {"target": "mystery-model"}, {"model": "mystery-model"}, {"executor": "nope"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                build_override_from_args(**kwargs)
+
+    def test_unknown_model_with_explicit_role_is_accepted(self) -> None:
+        override = build_override_from_args("mystery-model", reviewer="codex")
+        self.assertEqual((override.executor, override.reviewer, override.reviewer_model), (None, "codex", "mystery-model"))
+
+    def test_save_load_clear_and_fail_open(self) -> None:
+        self.assertIsNone(load_active_override())
+        saved = save_active_override(build_override_from_args("codex"))
+        self.assertEqual(saved, self.override_path)
+        loaded = load_active_override()
+        self.assertEqual(loaded.executor, "codex")
+        self.assertTrue(loaded.updated_at)
+        self.assertTrue(clear_active_override())
+        self.assertFalse(clear_active_override())
+        self.override_path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(load_active_override())
+        self.override_path.write_text("[1]", encoding="utf-8")
+        self.assertIsNone(load_active_override())
+
+    def test_cli_use_set_split_status_reset(self) -> None:
+        path = str(self.override_path)
+        code, out, err = self.run_cli(["use", "gpt-6.1-sol", "--override-path", path, "--json"])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["active_override"]
+        self.assertEqual(
+            (data["executor"], data["reviewer"], data["executor_model"], data["reviewer_model"], data["allow_same_family"]),
+            ("codex", "codex", "gpt-6.1-sol", "gpt-6.1-sol", True),
+        )
+        self.assertEqual(load_active_override().executor, "codex")
+
+        self.assertEqual(self.run_cli(["use", "agy", "--override-path", path])[0], 0)
+        self.assertEqual((load_active_override().executor, load_active_override().reviewer), ("agy", "agy"))
+
+        self.assertEqual(self.run_cli(["use", "--executor", "codex", "--reviewer", "agy", "--override-path", path])[0], 0)
+        split = load_active_override()
+        self.assertEqual((split.executor, split.reviewer, split.allow_same_family), ("codex", "agy", False))
+
+        code, out, _ = self.run_cli(["use", "--status", "--override-path", path])
+        self.assertIn("executor=codex", out)
+        self.assertIn("reviewer=agy", out)
+
+        code, out, _ = self.run_cli(["use", "--reset", "--override-path", path, "--json"])
+        self.assertEqual(code, 0)
+        self.assertIsNone(json.loads(out)["active_override"])
+        self.assertIsNone(load_active_override())
+
+    def test_cli_use_rejects_bad_target(self) -> None:
+        code, _, err = self.run_cli(["use", "mystery-model", "--override-path", str(self.override_path)])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(self.override_path.exists())
+
+
+class ResolveExecutedModelTests(HermeticCase):
+    def test_explicit_model_wins(self) -> None:
+        self.assertEqual(resolve_executed_model_id("codex", " gpt-x ", cli_output=f"model: {REAL_MODEL}"), "gpt-x")
+
+    def test_header_in_cli_output(self) -> None:
+        output = f"OpenAI Codex\n--------\nmodel: {REAL_MODEL}\nsandbox: read-only\n"
+        self.assertEqual(resolve_executed_model_id("codex", "auto", cli_output=output), REAL_MODEL)
+
+    def test_discovery_from_harness_settings(self) -> None:
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex" / "config.toml").write_text(f'model = "{REAL_MODEL}"\n', encoding="utf-8")
+        self.assertEqual(resolve_executed_model_id("codex", None, home_dir=self.root), REAL_MODEL)
+        self.assertEqual(resolve_executed_model_id("claude", "auto", home_dir=self.root), "auto")
+
+    def test_discovery_failure_is_fail_open(self) -> None:
+        with mock.patch("ocx.profile_models.discover_installed_models", side_effect=RuntimeError("boom")):
+            self.assertEqual(resolve_executed_model_id("codex", "auto"), "auto")
+
+    def _review(self, runner: mock.Mock, model: str | None = "auto"):
+        return run_critic_review(
+            managed_task(), base_sha="base", head_sha="head", diff_text="+changed",
+            round_num=1, reviewer="codex", model=model, runner=runner, load_base_rules=False,
+        )
+
+    def test_auto_review_omits_model_flag_but_records_real_model(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, APPROVE, f"model: {REAL_MODEL}\n"))
+        report = self._review(runner)
+        self.assertNotIn("--model", runner.call_args[0][0])
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual(report.model, REAL_MODEL)
+
+    def test_auto_review_falls_back_to_discovery_then_auto(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, APPROVE, ""))
+        self.assertEqual(self._review(runner).model, "auto")
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex" / "config.toml").write_text(f'model = "{REAL_MODEL}"\n', encoding="utf-8")
+        self.assertEqual(self._review(runner).model, REAL_MODEL)
+
+    def test_fallback_retry_resolves_against_retry_output(self) -> None:
+        runner = mock.Mock(side_effect=[
+            subprocess.CompletedProcess([], 1, "", "unknown model gpt-next"),
+            subprocess.CompletedProcess([], 0, APPROVE, "model: native-default\n"),
+        ])
+        report = self._review(runner, model="gpt-next")
+        self.assertIn("--model", runner.call_args_list[0][0][0])
+        self.assertNotIn("--model", runner.call_args_list[1][0][0])
+        self.assertEqual(report.model, "native-default")
+
+
+class CliFlowCase(HermeticCase):
+    """Cut a Tier 2 claude task, commit a change, and pass Stage 1."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = _make_repo(self.root)
+        self.db = str(self.root / "ocx.db")
+        self.state = str(self.root / "state.json")
+        self.base = ["--db", self.db, "--state-out", self.state]
+
+    def cli(self, *argv: str) -> tuple[int, str, str]:
+        return self.run_cli([*self.base, *argv])
+
+    def cut(self, task_id: str, *extra: str) -> dict:
+        code, out, err = self.cli(
+            "cut", task_id, "--repo", str(self.repo), "--goal", "Refactor", "--base", "main",
+            "--tier", "2", "--json", *extra,
+        )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def verified_task(self, task_id: str = "feat-x") -> Path:
+        data = self.cut(task_id, "--executor", "claude")
+        wt = Path(data["task"]["worktree"])
+        (wt / "src" / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+        _git(wt, "add", "src/app.py")
+        _git(wt, "commit", "-m", "refactor")
+        code, _, err = self.cli("verify", task_id)
+        self.assertEqual(code, 0, err)
+        return wt
+
+    def review(self, *extra: str, stderr: str = "", stdout: str = APPROVE) -> tuple[int, dict, list[list[str]]]:
+        """Run `pitloop review` with only the critic CLI faked; git runs for real."""
+        real_run = subprocess.run
+        critic_commands: list[list[str]] = []
+
+        def fake_run(command, *args, **kwargs):
+            if command and command[0] == "git":
+                return real_run(command, *args, **kwargs)
+            critic_commands.append(list(command))
+            return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+        with mock.patch("ocx.critic.subprocess.run", side_effect=fake_run):
+            code, out, err = self.cli("review", "feat-x", "--json", *extra)
+        return code, json.loads(out) if out.strip() else {"stderr": err}, critic_commands
+
+    def receipt(self, data: dict) -> dict:
+        return json.loads(Path(data["receipt_path"]).read_text(encoding="utf-8"))
+
+
+class PriorityOrderTests(CliFlowCase):
+    def test_cut_prefers_flag_over_override_over_default(self) -> None:
+        save_active_override(build_override_from_args("gpt-6.1-sol"))
+        from_override = self.cut("t-override")
+        self.assertEqual(from_override["task"]["executor"], "codex")
+        self.assertEqual(from_override["task"]["model"], "gpt-6.1-sol")
+        explicit = self.cut("t-explicit", "--executor", "claude")
+        self.assertEqual(explicit["task"]["executor"], "claude")
+        explicit_model = self.cut("t-model", "--model", "opus")
+        self.assertEqual(explicit_model["task"]["executor"], "claude")
+        clear_active_override()
+        plain = self.cut("t-plain", "--executor", "codex")
+        self.assertEqual(plain["task"]["executor"], "codex")
+
+    def test_run_dry_run_prefers_flag_over_override(self) -> None:
+        self.cut("t-run", "--executor", "claude")
+        save_active_override(build_override_from_args("agy"))
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["executor"], "agy")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["executor"], "codex")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--model", "claude-sonnet-5-5")
+        self.assertEqual(json.loads(out)["executor"], "claude")
+
+    def test_review_dry_run_prefers_flag_over_override(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args(reviewer="codex", model="gpt-override"))
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertEqual((plan["reviewer"], plan["model"]), ("codex", "gpt-override"))
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--model", "gpt-explicit")
+        plan = json.loads(out)
+        self.assertEqual((plan["reviewer"], plan["model"]), ("codex", "gpt-explicit"))
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy")
+        self.assertEqual(json.loads(out)["reviewer"], "agy")
+
+    def test_status_reports_active_override(self) -> None:
+        code, out, _ = self.cli("status", "--json")
+        self.assertNotIn("active_override", json.loads(out))
+        save_active_override(build_override_from_args("codex"))
+        code, out, _ = self.cli("status", "--json")
+        self.assertEqual(json.loads(out)["active_override"]["executor"], "codex")
+        code, out, _ = self.cli("status")
+        self.assertIn("Active override: executor=codex", out)
+
+
+class ReceiptTests(CliFlowCase):
+    def test_auto_model_records_real_id_from_stdout_header(self) -> None:
+        self.verified_task()
+        code, data, run = self.review("--reviewer", "codex", "--model", "auto", stderr=f"model: {REAL_MODEL}\n")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(len(run), 1)
+        self.assertNotIn("--model", run[0])
+        self.assertEqual(data["report"]["model"], REAL_MODEL)
+        self.assertEqual(self.receipt(data)["review"]["model"], REAL_MODEL)
+
+    def test_auto_model_records_discovered_id(self) -> None:
+        self.verified_task()
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex" / "config.toml").write_text(f'model = "{REAL_MODEL}"\n', encoding="utf-8")
+        code, data, run = self.review("--reviewer", "codex", "--model", "auto")
+        self.assertNotIn("--model", run[0])
+        self.assertEqual(self.receipt(data)["review"]["model"], REAL_MODEL)
+        rows = subprocess.run(
+            ["sqlite3", self.db, "select model from critic_reviews"], capture_output=True, text=True,
+        )
+        if rows.returncode == 0:
+            self.assertEqual(rows.stdout.strip(), REAL_MODEL)
+
+    def test_same_family_override_logged_and_strict_still_refuses(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args("claude"))
+        code, data, _ = self.review(stderr="model: claude-sonnet-5-5\n")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["report"]["reviewer"], "claude")
+        self.assertIs(self.receipt(data)["review"].get("same_family_override"), True)
+
+        code, strict, run = self.review("--enforce-opposite-vendor", "--reviewer", "claude", "--round", "2",
+                                        "--override", "strict gate re-check pass")
+        self.assertEqual(code, 1)
+        self.assertEqual(strict["report"]["verdict"], "error")
+        self.assertIn("same-vendor critic refused", strict["report"]["summary"])
+        self.assertEqual(run, [])
+
+    def test_strict_refuses_when_override_supplies_the_reviewer(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args("claude"))
+        code, strict, run = self.review("--enforce-opposite-vendor")
+        self.assertEqual(code, 1)
+        self.assertIn("same-vendor critic refused", strict["report"]["summary"])
+        self.assertNotIn("same_family_override", self.receipt(strict)["review"])
+        self.assertEqual(run, [])
+
+    def test_opposite_family_review_has_no_override_flag(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args(reviewer="codex"))
+        code, data, _ = self.review()
+        self.assertEqual(code, 0, data)
+        self.assertNotIn("same_family_override", self.receipt(data)["review"])
+
+
+class McpOverrideTests(McpTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.override_path = self.tmp / "override.json"
+        env = mock.patch.dict(os.environ, {
+            "OCX_ACTIVE_OVERRIDE_PATH": str(self.override_path), "HOME": str(self.tmp),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_dispatch_dry_run_uses_override_unless_arg_given(self) -> None:
+        save_active_override(build_override_from_args("gpt-6.1-sol"))
+        repo = self.make_repo()
+        payload = self.dispatch_task(repo, "mcp-override", executor="auto", dry_run=True)
+        self.assertEqual(payload["route"]["executor"], "codex")
+        self.assertEqual(payload["route"]["model"], "gpt-6.1-sol")
+        explicit = self.dispatch_task(repo, "mcp-explicit", executor="claude", dry_run=True)
+        self.assertEqual(explicit["route"]["executor"], "claude")
+        by_model = self.dispatch_task(repo, "mcp-model", executor="auto", model="opus", dry_run=True)
+        self.assertEqual(by_model["route"]["executor"], "claude")
+
+    def test_gate_review_uses_override_reviewer_unless_arg_given(self) -> None:
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        save_active_override(build_override_from_args(reviewer="codex", model="gpt-override"))
+
+        def fake_critic(t, **kwargs):
+            return CriticReport(
+                project=t.project, task_id=t.task_id, round_num=kwargs["round_num"],
+                reviewer=kwargs["reviewer"], model=kwargs["model"] or "auto",
+                base_sha=kwargs["base_sha"], head_sha=kwargs["head_sha"],
+                verdict="approve", blockers=(), notes=(), summary="ok",
+                duration_sec=0.1, created_at="2026-01-01T00:00:00Z",
+            )
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic) as critic:
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(critic.call_args.kwargs["reviewer"], "codex")
+        self.assertEqual(critic.call_args.kwargs["model"], "gpt-override")
+        self.assertIs(critic.call_args.kwargs["enforce_opposite_vendor"], True)
+
+    def test_gate_explicit_reviewer_and_model_beat_override(self) -> None:
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        save_active_override(build_override_from_args(reviewer="codex", model="gpt-override"))
+
+        def fake_critic(t, **kwargs):
+            return CriticReport(
+                project=t.project, task_id=t.task_id, round_num=kwargs["round_num"],
+                reviewer=kwargs["reviewer"], model=kwargs["model"] or "auto",
+                base_sha=kwargs["base_sha"], head_sha=kwargs["head_sha"],
+                verdict="approve", blockers=(), notes=(), summary="ok",
+                duration_sec=0.1, created_at="2026-01-01T00:00:00Z",
+            )
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic) as critic:
+            self.call("pitloop_gate", {"task_id": "task-one", "run_review": True,
+                                       "reviewer": "agy", "model": "gemini-explicit"})
+        self.assertEqual(critic.call_args.kwargs["reviewer"], "agy")
+        self.assertEqual(critic.call_args.kwargs["model"], "gemini-explicit")
+
+    def test_status_includes_active_override(self) -> None:
+        payload, _ = self.call("pitloop_status", {"include_pool": False})
+        self.assertNotIn("active_override", payload)
+        save_active_override(build_override_from_args("agy"))
+        payload, _ = self.call("pitloop_status", {"include_pool": False})
+        self.assertEqual(payload["active_override"]["executor"], "agy")
+
+
+class PlannerReturnTests(HermeticCase):
+    ENV = {
+        "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha", "OCX_TASK_ID": "task-001",
+        "HERDR_PANE_ID": "w1:p5", "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+    }
+    STOP = json.dumps({"hook_event_name": "Stop"})
+
+    def test_build_worker_env_propagates_return_address(self) -> None:
+        contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
+        env = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side", "OCX_PLANNER_PANE": "stale"})
+        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
+        scrubbed = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HOME": "/h"}, scrub=True)
+        self.assertNotIn("OCX_PLANNER_PANE", scrubbed)
+        named = build_worker_env(contract, base_env={"HOME": "/h"}, scrub=True, planner_pane_id="w1:p2H")
+        self.assertEqual(named["OCX_PLANNER_PANE"], "w1:p2H")
+        explicit = build_worker_env(contract, base_env={}, planner_pane_id="w2:p1")
+        self.assertEqual(explicit["OCX_PLANNER_PANE"], "w2:p1")
+        self.assertNotIn("OCX_PLANNER_PANE", build_worker_env(contract, base_env={}))
+
+    def test_stop_hook_prompts_planner_pane(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+        self.assertEqual(action.to_state, "ready_to_merge")
+        runner.assert_called_once()
+        command = runner.call_args[0][0]
+        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertEqual(command[6], "[pitloop] repo-alpha/task-001 -> ready_to_merge (executor turn finished)")
+        self.assertEqual(runner.call_args[1]["timeout"], 5)
+
+    def test_no_session_flag_without_planner_session(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        env = {k: v for k, v in self.ENV.items() if k != "OCX_PLANNER_SESSION"}
+        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=runner)
+        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
+
+    def test_never_self_pings(self) -> None:
+        runner = mock.Mock()
+        env = {**self.ENV, "OCX_PLANNER_PANE": "w1:p5"}
+        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=runner)
+        runner.assert_not_called()
+
+    def test_no_ping_without_planner_pane_or_when_transition_fails(self) -> None:
+        runner = mock.Mock()
+        env = {k: v for k, v in self.ENV.items() if k != "OCX_PLANNER_PANE"}
+        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=runner)
+        failing = mock.Mock(side_effect=RuntimeError("store down"))
+        action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=failing, notify_runner=runner)
+        self.assertIsNotNone(action)
+        runner.assert_not_called()
+
+    def test_notify_failures_never_raise(self) -> None:
+        for runner in (mock.Mock(side_effect=OSError("no herdr")),
+                       mock.Mock(side_effect=subprocess.TimeoutExpired("herdr", 5)),
+                       mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "bad pane"))):
+            action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+            self.assertEqual(action.to_state, "ready_to_merge")
+        self.assertFalse(notify_planner_pane(
+            HookAction("p", "t", "ready_to_merge", "s", "r", None, None), self.ENV, runner=runner))
+
+    def test_only_terminal_states_notify(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        for state, expected in (("running", False), ("reviewing", False), ("needs_you", True), ("failed", True)):
+            runner.reset_mock()
+            sent = notify_planner_pane(HookAction("p", "t", state, "s", "why", None, None), self.ENV, runner=runner)
+            self.assertEqual(sent, expected, state)
+            self.assertEqual(runner.called, expected, state)
+
+    def test_disable_env_skips_real_subprocess(self) -> None:
+        env = {**self.ENV, "OCX_DISABLE_PLANNER_NOTIFY": "1"}
+        with mock.patch("ocx.hooks.subprocess.run") as real:
+            process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock())
+        real.assert_not_called()
+
+    def test_codex_notify_prompts_planner_pane(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        action = process_codex_notify(
+            json.dumps({"type": "agent-turn-complete"}), env=self.ENV,
+            apply_action=mock.Mock(), notify_runner=runner,
+        )
+        self.assertEqual(action.to_state, "ready_to_merge")
+        self.assertEqual(runner.call_args[0][0][5], "w1:p2H")
+        runner.reset_mock()
+        process_codex_notify("{}", env={**self.ENV, "OCX_PLANNER_PANE": "w1:p5"},
+                             apply_action=mock.Mock(), notify_runner=runner)
+        runner.assert_not_called()
+
+
+class CutPlannerPaneTests(CliFlowCase):
+    def test_cut_appends_return_pane_once(self) -> None:
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H"}):
+            data = self.cut("t-pane", "--executor", "claude")
+        prompt = Path(data["task"]["worktree"]).parent / "t-pane.prompt.md"
+        text = prompt.read_text(encoding="utf-8")
+        self.assertEqual(text.count("w1:p2H"), 1)
+        self.assertIn("pitloop:planner-pane=w1:p2H", text)
+
+    def test_cut_skips_line_when_prompt_already_names_pane(self) -> None:
+        packet = self.root / "packet.md"
+        packet.write_text("# Packet\nOwning planner pane: w1:p2H\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H"}):
+            data = self.cut("t-pane2", "--executor", "claude", "--prompt-file", str(packet))
+        prompt = Path(data["task"]["worktree"]).parent / "t-pane2.prompt.md"
+        self.assertEqual(prompt.read_text(encoding="utf-8").count("w1:p2H"), 1)
+
+    def test_cut_without_herdr_pane_adds_nothing(self) -> None:
+        data = self.cut("t-pane3", "--executor", "claude")
+        prompt = Path(data["task"]["worktree"]).parent / "t-pane3.prompt.md"
+        self.assertNotIn("planner-pane", prompt.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

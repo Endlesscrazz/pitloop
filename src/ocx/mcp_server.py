@@ -42,6 +42,7 @@ from .critic import (
     should_run_critic,
 )
 from .delegate_runner import run_delegation
+from .active_override import load_active_override
 from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
 from .lessons import match_lessons
@@ -711,6 +712,11 @@ class PitloopMcpServer:
 
         route_rec = None
         executor = (infer_harness_from_model(a.get("model")) or requested) if requested == "auto" else requested
+        override_model: str | None = None
+        active_override = load_active_override()
+        if executor == "auto" and active_override is not None and active_override.executor:
+            executor = active_override.executor
+            override_model = active_override.executor_model
         if executor == "auto":
             if dry_run:
                 conn = self._routing_connection()
@@ -727,6 +733,8 @@ class PitloopMcpServer:
         model = a.get("model")
         if model:
             model = resolve_model_for_harness(executor, model, custom=cfg.harnesses)
+        elif override_model:
+            model = resolve_model_for_harness(executor, override_model, custom=cfg.harnesses)
         elif route_rec is not None and route_rec.metrics.get("model"):
             model = str(route_rec.metrics["model"])
 
@@ -1091,8 +1099,16 @@ class PitloopMcpServer:
             else:
                 try:
                     reviewer = a.get("reviewer") or infer_harness_from_model(a.get("model"))
+                    review_model = a.get("model")
+                    gate_override = load_active_override()
+                    if not reviewer and gate_override is not None and gate_override.reviewer:
+                        reviewer = gate_override.reviewer
+                        if not review_model and gate_override.reviewer_model:
+                            review_model = resolve_model_for_harness(
+                                reviewer, gate_override.reviewer_model, custom=cfg.harnesses,
+                            )
                     payload["stage2"] = self._run_review(
-                        machine, task, reviewer, report, cfg, ocx_cli, model=a.get("model"),
+                        machine, task, reviewer, report, cfg, ocx_cli, model=review_model,
                     )
                 except Exception as exc:
                     # Keep Stage 1 results and the task's current state visible on any review failure.
@@ -1296,6 +1312,9 @@ class PitloopMcpServer:
                     ]
         if a.get("include_pool", True):
             payload["pool"] = self._pool_status(reserved)
+        status_override = load_active_override()
+        if status_override is not None:
+            payload["active_override"] = status_override.to_dict()
         return payload
 
 

@@ -16,6 +16,13 @@ import sys
 import time
 from typing import Any
 
+from .active_override import (
+    build_override_from_args,
+    clear_active_override,
+    default_override_path,
+    load_active_override,
+    save_active_override,
+)
 from .adapters import ensure_claude_worktree_trusted, get_adapter
 from .doctor import run_harness_doctor
 from .evals import calibrate_critic, evaluate_harness_suite
@@ -24,6 +31,7 @@ from .harnesses import (
     VALID_MODEL_PROFILES,
     is_canonical_harness,
     infer_harness_from_model,
+    resolve_harness_spec,
     resolve_model_for_harness,
     resolve_profile_model,
     use_custom_harnesses,
@@ -273,6 +281,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("init", "Initialize Pitloop models.toml, config.json, and check installed harnesses"),
         ("sync", "Sync legacy logs and live Herdr state into SQLite and state.json"),
         ("status", "Show active tasks from state.json"),
+        ("use", "Switch the executor/reviewer harness or model for this machine (ephemeral override)"),
         ("stats", "Show historical telemetry from SQLite"),
         ("jump", "Focus the live Herdr pane for a task"),
         ("watch", "Legacy polling loop (retired once tasks run via ocx cut/run)"),
@@ -353,6 +362,16 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--json", action="store_true", help="Print state.json")
         elif name == "status":
             command.add_argument("--project", help="Filter tasks to one project")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "use":
+            command.add_argument("target", nargs="?", default=None, help="Harness (claude, codex, agy) or model ID; sets executor and reviewer")
+            command.add_argument("--executor", help="Executor harness only")
+            command.add_argument("--reviewer", help="Reviewer harness only")
+            command.add_argument("--model", help="Model ID for the chosen harness or role(s)")
+            command.add_argument("--reset", action="store_true", help="Clear the active override")
+            command.add_argument("--status", action="store_true", help="Show the active override without changing it")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            command.add_argument("--override-path", type=lambda value: Path(value).expanduser(), help="Override file path (testing)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "stats":
             command.add_argument("--since", type=_since_date, help="Filter from YYYY-MM-DD")
@@ -998,8 +1017,58 @@ def _format_goal_line(goal: dict[str, Any]) -> str:
     return f"  {gid}: " + " · ".join(parts)
 
 
+def _print_override(override: Any, *, as_json: bool, path: Path, action: str) -> None:
+    if as_json:
+        print(json.dumps({
+            "action": action,
+            "path": str(path),
+            "active_override": override.to_dict() if override is not None else None,
+        }, ensure_ascii=False))
+    elif override is None:
+        print(f"No active override ({action}).")
+    else:
+        print(f"Active override ({action}): {override.summary()}")
+
+
+def _use(arguments: argparse.Namespace) -> int:
+    path = arguments.override_path or default_override_path()
+    if arguments.reset:
+        if any((arguments.target, arguments.executor, arguments.reviewer, arguments.model)):
+            raise ValueError("--reset cannot be combined with a target or --executor/--reviewer/--model.")
+        removed = clear_active_override(path)
+        _print_override(None, as_json=arguments.json, path=path, action="reset" if removed else "already clear")
+        return 0
+    nothing_given = not any((arguments.target, arguments.executor, arguments.reviewer, arguments.model))
+    if arguments.status or nothing_given:
+        _print_override(load_active_override(path), as_json=arguments.json, path=path, action="status")
+        return 0
+    cfg = load_config(getattr(arguments, "config_path", None))
+    override = build_override_from_args(
+        arguments.target,
+        executor=arguments.executor,
+        reviewer=arguments.reviewer,
+        model=arguments.model,
+        custom_harnesses=cfg.harnesses,
+    )
+    save_active_override(override, path)
+    _print_override(load_active_override(path) or override, as_json=arguments.json, path=path, action="set")
+    return 0
+
+
+def _planner_pane_line(prompt_path: Path) -> None:
+    """Tell the executor which pane owns it, unless the prompt already names it."""
+    pane_id = (os.environ.get("HERDR_PANE_ID") or "").strip()
+    if not pane_id or not prompt_path.is_file():
+        return
+    text = prompt_path.read_text(encoding="utf-8")
+    if pane_id in text:
+        return
+    prompt_path.write_text(text.rstrip() + f"\n\n<!-- pitloop:planner-pane={pane_id} -->\n", encoding="utf-8")
+
+
 def _status(arguments: argparse.Namespace) -> int:
     _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
+    active_override = load_active_override()
     state = _state(arguments)
     tasks = [
         task for task in _tasks(state)
@@ -1017,12 +1086,16 @@ def _status(arguments: argparse.Namespace) -> int:
             if task.get("state") in counts:
                 counts[task["state"]] += 1
         out = {**state, "tasks": tasks, "counts": counts}
+        if active_override is not None:
+            out["active_override"] = active_override.to_dict()
         if goals:
             out["goals"] = goals
         else:
             out.pop("goals", None)
         print(json.dumps(out, ensure_ascii=False))
         return 0
+    if active_override is not None:
+        print(f"Active override: {active_override.summary()}")
     if goals:
         print("Goals:")
         for g in goals:
@@ -1228,8 +1301,13 @@ def _cut(arguments: argparse.Namespace) -> int:
 
     cut_cfg = load_config(getattr(arguments, "config_path", None))
     chosen_executor = arguments.executor
+    active_override = load_active_override()
+    override_model: str | None = None
     if chosen_executor in (None, "auto"):
         chosen_executor = infer_harness_from_model(arguments.model) or "auto"
+        if chosen_executor == "auto" and active_override is not None and active_override.executor:
+            chosen_executor = active_override.executor
+            override_model = active_override.executor_model
     route_rec = None
     if chosen_executor == "auto":
         with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -1250,6 +1328,8 @@ def _cut(arguments: argparse.Namespace) -> int:
         cut_model = resolve_model_for_harness(chosen_executor, cut_model, custom=cut_cfg.harnesses)
     elif getattr(arguments, "profile", None):
         cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
+    elif override_model:
+        cut_model = resolve_model_for_harness(chosen_executor, override_model, custom=cut_cfg.harnesses)
     elif route_rec is not None and route_rec.metrics.get("model"):
         cut_model = str(route_rec.metrics["model"])
 
@@ -1296,6 +1376,7 @@ def _cut(arguments: argparse.Namespace) -> int:
             prompt_path.write_text(custom_prompt_text, encoding="utf-8")
         else:
             write_prompt_file(contract, prompt_path)
+        _planner_pane_line(prompt_path)
 
         ensure_claude_worktree_trusted(repo_root, worktree_path)
         with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -1639,6 +1720,19 @@ def _run(arguments: argparse.Namespace) -> int:
         selected_executor = arguments.executor or contract.executor
         if arguments.executor in (None, "auto") and arguments.model:
             selected_executor = infer_harness_from_model(arguments.model) or selected_executor
+        run_override = load_active_override()
+        run_override_model: str | None = None
+        contract_model = contract.model
+        if (
+            arguments.executor in (None, "auto")
+            and not infer_harness_from_model(arguments.model)
+            and run_override is not None
+            and run_override.executor
+        ):
+            if run_override.executor != contract.executor:
+                contract_model = None
+            selected_executor = run_override.executor
+            run_override_model = run_override.executor_model
         run_route_rec = None
         if selected_executor == "auto":
             probe_text = (
@@ -1671,7 +1765,15 @@ def _run(arguments: argparse.Namespace) -> int:
             else None
         )
         routed_model = str(run_route_rec.metrics["model"]) if (run_route_rec and run_route_rec.metrics.get("model")) else None
-        effective_model = validated_arg_model or profile_model or explicit_alias_model or routed_model or contract.model or adapter.default_model
+        resolved_override_model = (
+            resolve_model_for_harness(adapter.kind, run_override_model, custom=run_cfg.harnesses)
+            if run_override_model
+            else None
+        )
+        effective_model = (
+            validated_arg_model or profile_model or explicit_alias_model or resolved_override_model
+            or routed_model or contract_model or adapter.default_model
+        )
         effective_effort = (
             arguments.effort
             or (str(run_route_rec.metrics["effort"]) if (run_route_rec and run_route_rec.metrics.get("effort")) else None)
@@ -2283,6 +2385,15 @@ def _review(arguments: argparse.Namespace) -> int:
     if not arguments.reviewer and arguments.model:
         arguments.reviewer = infer_harness_from_model(arguments.model)
     cfg = load_config(getattr(arguments, "config_path", None))
+    review_override = load_active_override()
+    override_applied = False
+    if not arguments.reviewer and review_override is not None and review_override.reviewer:
+        arguments.reviewer = review_override.reviewer
+        override_applied = True
+        if not arguments.model and review_override.reviewer_model:
+            arguments.model = resolve_model_for_harness(
+                review_override.reviewer, review_override.reviewer_model, custom=cfg.harnesses,
+            )
     if arguments.override_reason is not None:
         arguments.override_reason = arguments.override_reason.strip()
         if len("".join(arguments.override_reason.split())) < 12:
@@ -2525,6 +2636,15 @@ def _review(arguments: argparse.Namespace) -> int:
         )
         review_id = save_critic_review(machine.connection, report)
         machine.connection.commit()
+        same_family_override = False
+        if override_applied and not getattr(arguments, "enforce_opposite_vendor", False):
+            try:
+                same_family_override = (
+                    resolve_harness_spec(task.executor, custom=cfg.harnesses)[0].family
+                    == resolve_harness_spec(report.reviewer, custom=cfg.harnesses)[0].family
+                )
+            except ValueError:
+                same_family_override = False
 
         auto_mined_count: int | None = None
         if _auto_mw_enabled() and report.blockers:
@@ -2586,6 +2706,7 @@ def _review(arguments: argparse.Namespace) -> int:
             "truncated": len(diff_text) > arguments.max_diff_chars,
             "override_reason": report.override_reason,
             "created_at": report.created_at,
+            **({"same_family_override": True} if same_family_override else {}),
         },
     )
     import hashlib as _hashlib
@@ -4713,6 +4834,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return 0
     if arguments.command == "status":
         return _status(arguments)
+    if arguments.command == "use":
+        return _use(arguments)
     if arguments.command == "stats":
         return _stats(arguments)
     if arguments.command == "jump":

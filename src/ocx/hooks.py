@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import shlex
+import subprocess
 from typing import Any
 
 from ocx.schema import LifecycleState, default_db_path, default_state_path
@@ -103,6 +104,41 @@ def classify_claude_hook(
     )
 
 
+_NOTIFY_STATES = frozenset({"ready_to_merge", "needs_you", "failed"})
+
+
+def notify_planner_pane(
+    action: HookAction,
+    env: Mapping[str, str],
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Ping the owning planner pane through herdr; never raises, never self-pings."""
+    try:
+        if action.to_state not in _NOTIFY_STATES:
+            return False
+        planner_pane = (env.get("OCX_PLANNER_PANE") or "").strip()
+        if not planner_pane or planner_pane == (env.get("HERDR_PANE_ID") or "").strip():
+            return False
+        if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
+            return False
+        command = ["herdr"]
+        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
+        if session:
+            command.extend(["--session", session])
+        reason = (action.reason or "").strip()
+        message = f"[pitloop] {action.project}/{action.task_id} -> {action.to_state}"
+        if reason:
+            message += f" ({reason})"
+        command.extend(["agent", "prompt", planner_pane, message])
+        result = (runner or subprocess.run)(
+            command, capture_output=True, text=True, timeout=5,
+        )
+        return getattr(result, "returncode", 1) == 0
+    except Exception:
+        return False
+
+
 def process_hook_stdin(
     raw_json: str,
     *,
@@ -111,6 +147,7 @@ def process_hook_stdin(
     state_path: Path | None = None,
     apply_action: Callable[[HookAction], Any] | None = None,
     transition_fn: Callable[..., Any] | None = None,
+    notify_runner: Callable[..., Any] | None = None,
 ) -> HookAction | None:
     """Apply a hook without letting malformed input or store errors block Claude.
 
@@ -129,9 +166,11 @@ def process_hook_stdin(
         return None
 
     machine = None
+    notify_action: HookAction | None = None
     try:
         if apply_action is not None:
             apply_action(action)
+            notify_action = action
         else:
             if transition_fn is None:
                 from ocx.state_machine import TaskStateMachine
@@ -151,6 +190,7 @@ def process_hook_stdin(
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
                 effective_to_state = action.to_state
                 effective_reason: str | None = action.reason
+                already_at_state = False
                 if action.reason == "executor session ended" and action.to_state == "ready_to_merge":
                     current = machine.get_task(action.project, action.task_id)
                     if current is not None:
@@ -172,6 +212,7 @@ def process_hook_stdin(
                         ):
                             effective_to_state = "ready_to_merge"
                             effective_reason = current.reason
+                        already_at_state = current.state == effective_to_state
                 machine.transition_task(
                     action.project,
                     action.task_id,
@@ -183,6 +224,10 @@ def process_hook_stdin(
                     origin_pane_id=action.origin_pane_id,
                     preserve_held=True,
                 )
+                if not already_at_state:
+                    notify_action = replace(
+                        action, to_state=effective_to_state, reason=effective_reason or action.reason,
+                    )
             else:
                 transition_fn(
                     action.project,
@@ -193,6 +238,7 @@ def process_hook_stdin(
                     herdr_pane_id=action.herdr_pane_id,
                     herdr_state=action.herdr_state,
                 )
+                notify_action = action
     except Exception as error:
         # Hooks must never block Claude, but log transition failures for pilot observability.
         if db_path is None and apply_action is None:
@@ -212,6 +258,8 @@ def process_hook_stdin(
                 machine.close()
             except Exception:
                 pass
+    if notify_action is not None:
+        notify_planner_pane(notify_action, env, runner=notify_runner)
     return action
 
 
@@ -257,6 +305,7 @@ def process_codex_notify(
     db_path: Path | None = None,
     state_path: Path | None = None,
     apply_action: Callable[[HookAction], Any] | None = None,
+    notify_runner: Callable[..., Any] | None = None,
 ) -> HookAction | None:
     """Translate a Codex notify JSON payload (e.g. agent-turn-complete) into an OCX transition."""
     if env.get("OCX_ROLE", "").strip().lower() != "executor":
@@ -281,4 +330,5 @@ def process_codex_notify(
         db_path=db_path,
         state_path=state_path,
         apply_action=apply_action,
+        notify_runner=notify_runner,
     )
