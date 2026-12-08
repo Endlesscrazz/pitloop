@@ -400,7 +400,10 @@ class PitloopMcpServer:
         critic_runner: Callable[..., Any] | None = None,
         critic_available_fn: Callable[[str], bool] | None = None,
         skills_dir: Path | None = None,
+        workspace_profile: str | None = None,
     ) -> None:
+        # An explicit workspace profile (pitloop -P ... mcp) beats per-call directory matching.
+        self.workspace_profile = (workspace_profile or "").strip() or None
         # Explicit paths pin the server; otherwise each call follows the active workspace profile.
         self._pinned_db_path = Path(db_path) if db_path is not None else None
         self._pinned_state_path = Path(state_path) if state_path is not None else None
@@ -503,7 +506,9 @@ class PitloopMcpServer:
             # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
             arguments = validate_arguments(
                 _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
-            profile = resolve_workspace_profile(target_path=self._profile_target(name, arguments))
+            profile = resolve_workspace_profile(
+                explicit=self.workspace_profile, target_path=self._profile_target(name, arguments),
+            )
             with activate_workspace_profile(profile), contextlib.redirect_stdout(sys.stderr):
                 self._enforce_mcp_enabled(name, profile)
                 payload = handler(arguments)

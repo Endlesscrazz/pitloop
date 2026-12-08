@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -285,6 +286,23 @@ def _write_registry(path: Path, raw: Mapping[str, Any]) -> Path | None:
     return backup
 
 
+@contextmanager
+def _registry_lock(registry: Path) -> Iterator[None]:
+    """Hold an exclusive cross-process lock for a registry read-modify-write.
+
+    The lock lives on a stable sibling file, not the registry itself, because the registry is
+    replaced atomically and a lock on a replaced inode would protect nothing.
+    """
+    lock_path = registry.with_name(registry.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def add_workspace_profile(
     name: str,
     *,
@@ -299,6 +317,24 @@ def add_workspace_profile(
     """Register a profile, create its config.json and models.toml when missing, and report an undo."""
     _validate_name(name)
     target = default_profiles_registry_path() if profiles_path is None else Path(profiles_path)
+    with _registry_lock(target):
+        return _add_locked(
+            name, target, match_paths=match_paths, is_default=is_default, config_overrides=config_overrides,
+            models_text=models_text, custom_paths=custom_paths, home_dir=home_dir,
+        )
+
+
+def _add_locked(
+    name: str,
+    target: Path,
+    *,
+    match_paths: list[str] | tuple[str, ...],
+    is_default: bool,
+    config_overrides: Mapping[str, Any] | None,
+    models_text: str | None,
+    custom_paths: Mapping[str, Path | str] | None,
+    home_dir: Path | None,
+) -> dict[str, Any]:
     raw = _read_registry_raw(target)
     tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
     if name in tables:
@@ -353,43 +389,53 @@ def add_workspace_profile(
     }
 
 
-def _purge_targets(profile: WorkspaceProfile) -> tuple[list[Path], list[Path]]:
-    """Return (directories to delete, individual files to delete) for a purge.
+def _purge_targets(profile: WorkspaceProfile, home: Path) -> tuple[list[Path], list[Path]]:
+    """Return (directories to delete recursively, individual files to delete) for a purge.
 
-    A directory is removed whole only when it follows the default layout (.../profiles/<name>),
-    so a custom path never takes a shared parent directory with it.
+    A directory is removed recursively only when it IS one of the three default profile-owned
+    directories under the given home (config, data, cache). Any other path, even one whose parent
+    happens to be named `profiles/<name>`, is deleted as individual files and its parent is never
+    touched, so a custom location can never take unrelated files with it.
     """
+    name = profile.name
+    config_root = home / ".config" / "pitloop" / "profiles" / name
+    data_root = home / ".local" / "share" / "pitloop" / "profiles" / name
+    cache_root = home / ".cache" / "pitloop" / "profiles" / name
+    entries = (
+        (profile.config_path, config_root, [profile.config_path]),
+        (profile.models_path, config_root, [profile.models_path]),
+        (profile.db_path, data_root, [profile.db_path, Path(f"{profile.db_path}-wal"), Path(f"{profile.db_path}-shm")]),
+        (profile.state_path, data_root, [profile.state_path]),
+        (profile.diagnostics_path, data_root, [profile.diagnostics_path]),
+        (profile.override_path, cache_root, [profile.override_path]),
+    )
     directories: list[Path] = []
     files: list[Path] = []
-    candidates = {
-        profile.config_path: [profile.config_path],
-        profile.models_path: [profile.models_path],
-        profile.db_path: [profile.db_path, Path(f"{profile.db_path}-wal"), Path(f"{profile.db_path}-shm")],
-        profile.state_path: [profile.state_path],
-        profile.diagnostics_path: [profile.diagnostics_path],
-        profile.override_path: [profile.override_path],
-    }
-    for anchor, owned in candidates.items():
-        parent = anchor.parent
-        if parent.name == profile.name and parent.parent.name == "profiles":
-            if parent not in directories:
-                directories.append(parent)
+    for anchor, root, owned in entries:
+        if anchor.parent.resolve() == root.resolve():
+            if root not in directories:
+                directories.append(root)
         else:
             files.extend(owned)
     return directories, files
 
 
 def remove_workspace_profile(
-    name: str, *, purge: bool = False, profiles_path: Path | None = None,
+    name: str, *, purge: bool = False, profiles_path: Path | None = None, home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Unregister a profile; delete its files only with purge=True."""
     _validate_name(name)
     target = default_profiles_registry_path() if profiles_path is None else Path(profiles_path)
+    with _registry_lock(target):
+        return _remove_locked(name, target, purge=purge, home=Path(home_dir) if home_dir is not None else Path.home())
+
+
+def _remove_locked(name: str, target: Path, *, purge: bool, home: Path) -> dict[str, Any]:
     raw = _read_registry_raw(target)
     tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
     if name not in tables:
         raise ValueError(f"Unknown workspace profile: {name!r}")
-    _, before = _profiles_from_raw(raw, Path.home())
+    _, before = _profiles_from_raw(raw, home)
     profile = before[name]
     del tables[name]
     new_raw: dict[str, Any] = {"profiles": tables}
@@ -398,7 +444,7 @@ def remove_workspace_profile(
     backup = _write_registry(target, new_raw)
     purged: list[str] = []
     if purge:
-        directories, files = _purge_targets(profile)
+        directories, files = _purge_targets(profile, home)
         for directory in directories:
             if directory.is_dir():
                 shutil.rmtree(directory)

@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -288,6 +290,45 @@ class RegistryWriterTests(ProfileCase):
         with self.assertRaisesRegex(ValueError, "Unknown workspace profile"):
             remove_workspace_profile("alpha")
 
+    def test_purge_never_removes_a_custom_directory_named_like_a_profile_dir(self) -> None:
+        custom = self.root / "mine" / "profiles" / "alpha"
+        custom.mkdir(parents=True)
+        sibling = custom / "unrelated.txt"
+        sibling.write_text("keep", encoding="utf-8")
+        db = custom / "pitloop.db"
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db}{suffix}").write_text("x", encoding="utf-8")
+        self.add("alpha", self.tree_a, custom_paths={
+            "db_path": db, "state_path": custom / "state.json", "override_path": custom / "override.json",
+            "config_path": custom / "config.json", "models_path": custom / "models.toml",
+            "diagnostics_path": custom / "diag.jsonl",
+        })
+        profile = self.profile("alpha")
+        profile.state_path.write_text("{}", encoding="utf-8")
+        result = remove_workspace_profile("alpha", purge=True)
+        self.assertTrue(sibling.is_file(), "unrelated sibling in a custom profiles/<name> dir must survive")
+        self.assertTrue(custom.is_dir())
+        for suffix in ("", "-wal", "-shm"):
+            self.assertFalse(Path(f"{db}{suffix}").exists())
+        self.assertFalse(profile.state_path.exists())
+        self.assertNotIn(str(custom), result["purged"])
+
+    def test_purge_only_recurses_into_the_three_default_dirs_under_the_given_home(self) -> None:
+        other_home = self.root / "other-home"
+        other_home.mkdir()
+        self.add("alpha", self.tree_a, home_dir=other_home)
+        profile = self.profile("alpha")
+        config_dir = other_home / ".config" / "pitloop" / "profiles" / "alpha"
+        extra = config_dir / "extra.txt"
+        extra.write_text("owned by the profile", encoding="utf-8")
+        profile.db_path.parent.mkdir(parents=True, exist_ok=True)
+        profile.db_path.write_text("", encoding="utf-8")
+        result = remove_workspace_profile("alpha", purge=True, home_dir=other_home)
+        self.assertFalse(config_dir.exists())
+        self.assertFalse(profile.db_path.parent.exists())
+        self.assertIn(str(config_dir), result["purged"])
+        self.assertTrue(other_home.is_dir())
+
     def test_purge_deletes_profile_dirs_and_only_custom_files(self) -> None:
         custom_db = self.root / "shared" / "custom.db"
         custom_db.parent.mkdir()
@@ -304,6 +345,92 @@ class RegistryWriterTests(ProfileCase):
         self.assertFalse(profile.state_path.parent.exists())
         self.assertFalse(custom_db.exists())
         self.assertTrue(keep.is_file(), "a custom path must not take its shared parent directory with it")
+
+
+class RegistryLockTests(ProfileCase):
+    def test_writers_wait_for_the_registry_lock(self) -> None:
+        from ocx.workspace_profiles import _registry_lock
+
+        finished = threading.Event()
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                self.add("alpha", self.tree_a)
+            except BaseException as error:  # surfaced below
+                errors.append(error)
+            finally:
+                finished.set()
+
+        with _registry_lock(self.registry):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertFalse(finished.wait(0.4), "add must block while another writer holds the lock")
+        thread.join(10)
+        self.assertEqual(errors, [])
+        self.assertIn("alpha", load_workspace_profiles()[1])
+        self.assertTrue(self.registry.with_name(self.registry.name + ".lock").is_file())
+
+    def test_concurrent_adds_in_threads_lose_nothing(self) -> None:
+        names = [f"p{i}" for i in range(8)]
+        trees = []
+        for name in names:
+            tree = self.root / f"tree-{name}"
+            tree.mkdir()
+            trees.append(tree)
+        threads = [threading.Thread(target=self.add, args=(name, tree)) for name, tree in zip(names, trees)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(sorted(load_workspace_profiles()[1]), sorted(names))
+
+    def test_concurrent_add_and_remove_both_apply(self) -> None:
+        self.add("old", self.tree_a)
+        gate = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def run(action) -> None:
+            try:
+                gate.wait(10)
+                action()
+            except BaseException as error:
+                errors.append(error)
+
+        new_tree = self.root / "tree-new"
+        new_tree.mkdir()
+        threads = [
+            threading.Thread(target=run, args=(lambda: self.add("new", new_tree),)),
+            threading.Thread(target=run, args=(lambda: remove_workspace_profile("old"),)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(load_workspace_profiles()[1]), ["new"])
+
+    def test_concurrent_adds_across_processes_lose_nothing(self) -> None:
+        names = [f"proc{i}" for i in range(4)]
+        script = (
+            "import sys\n"
+            "from ocx.workspace_profiles import add_workspace_profile\n"
+            "add_workspace_profile(sys.argv[1], match_paths=[sys.argv[2]])\n"
+        )
+        src_dir = str(Path(cli.__file__).resolve().parent.parent)
+        env = dict(os.environ, PYTHONPATH=src_dir)
+        children = []
+        for name in names:
+            tree = self.root / f"tree-{name}"
+            tree.mkdir()
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", script, name, str(tree)], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        for child in children:
+            _, err = child.communicate(timeout=60)
+            self.assertEqual(child.returncode, 0, err)
+        self.assertEqual(sorted(load_workspace_profiles()[1]), sorted(names))
 
 
 class PolicyConfigTests(ProfileCase):
@@ -509,6 +636,41 @@ class CliProfileTests(ProfileCase):
         self.assertIn("same-vendor critic refused", out + err)
         code, out, err = self.review("alpha", "--reviewer", "claude")
         self.assertNotIn("same-vendor critic refused", out + err)
+
+    def test_cli_error_diagnostics_land_in_the_active_profile(self) -> None:
+        self.add("alpha", self.tree_a)
+        profile = self.profile("alpha")
+        real_record = cli.record_diagnostic
+        seen: list[str | None] = []
+
+        def record(*args, **kwargs):
+            active = get_active_workspace_profile()
+            seen.append(active.name if active is not None else None)
+            with mock.patch.dict(sys.modules):  # the helper skips writes while unittest is loaded
+                sys.modules.pop("unittest", None)
+                return real_record(*args, **kwargs)
+
+        argv = ["pitloop", "-P", "alpha", "run", "missing-task"]
+        with mock.patch.object(sys, "argv", argv), mock.patch("ocx.cli.record_diagnostic", side_effect=record):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main()
+        self.assertEqual(code, 1, stderr.getvalue())
+        self.assertEqual(seen, ["alpha"])
+        rows = [json.loads(line) for line in profile.diagnostics_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["kind"] for row in rows], ["cli_error"])
+        self.assertEqual(rows[0]["command"], "run")
+
+    def test_explicit_diagnostics_env_still_wins_over_the_profile(self) -> None:
+        self.add("alpha", self.tree_a)
+        explicit = self.root / "explicit-diag.jsonl"
+        with mock.patch.dict(os.environ, {"OCX_DIAGNOSTICS_PATH": str(explicit)}), mock.patch.object(
+            sys, "argv", ["pitloop", "-P", "alpha", "run", "missing-task"],
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(), 1)
+        self.assertTrue(explicit.is_file())
+        self.assertFalse(self.profile("alpha").diagnostics_path.exists())
 
     def test_receipt_and_verification_carry_the_profile(self) -> None:
         self.add("alpha", self.tree_a)

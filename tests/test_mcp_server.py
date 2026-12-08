@@ -1692,6 +1692,81 @@ class Round2FramingTests(McpTestCase):
         self.assertEqual(frames[0]["result"]["stdin"], "''")  # the child saw /dev/null, not client bytes
 
 
+class ProfileSelectionTests(McpTestCase):
+    """-P pins one workspace profile for the whole MCP server; otherwise each call follows its directory."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from ocx.workspace_profiles import add_workspace_profile
+
+        home = self.tmp / "home"
+        home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "PITLOOP_PROFILES_PATH": str(self.tmp / "profiles.toml")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.tree_a = self.tmp / "tree-a"
+        self.tree_b = self.tmp / "tree-b"
+        self.tree_a.mkdir()
+        self.tree_b.mkdir()
+        add_workspace_profile("alpha", match_paths=[str(self.tree_a)])
+        add_workspace_profile("beta", match_paths=[str(self.tree_b)])
+
+    def unpinned_server(self, **kwargs) -> PitloopMcpServer:
+        return PitloopMcpServer(
+            skills_dir=self.tmp / "no-global-skills",
+            pool_runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""), **kwargs,
+        )
+
+    def status_from(self, server: PitloopMcpServer, cwd: Path) -> dict:
+        with mock.patch("os.getcwd", return_value=str(cwd)), mock.patch("pathlib.Path.cwd", return_value=cwd):
+            payload, is_error = self.call("pitloop_status", {"include_pool": False}, server=server)
+        self.assertFalse(is_error, payload)
+        return payload
+
+    def test_default_server_follows_each_calls_directory(self) -> None:
+        server = self.unpinned_server()
+        self.assertIsNone(server.workspace_profile)
+        self.assertEqual(self.status_from(server, self.tree_a)["profile"], "alpha")
+        self.assertEqual(self.status_from(server, self.tree_b)["profile"], "beta")
+        self.assertNotIn("profile", self.status_from(server, self.tmp))
+
+    def test_explicit_profile_beats_the_working_directory(self) -> None:
+        server = self.unpinned_server(workspace_profile="beta")
+        for cwd in (self.tree_a, self.tree_b, self.tmp):
+            self.assertEqual(self.status_from(server, cwd)["profile"], "beta")
+
+    def test_unknown_explicit_profile_is_rejected_per_call(self) -> None:
+        server = self.unpinned_server(workspace_profile="ghost")
+        with mock.patch("os.getcwd", return_value=str(self.tree_a)):
+            payload, is_error = self.call("pitloop_status", {}, server=server)
+        self.assertTrue(is_error)
+        self.assertIn("Unknown workspace profile: 'ghost'", payload["error"])
+
+    def test_cli_passes_p_to_the_server_and_fails_closed_on_unknown_names(self) -> None:
+        from ocx import cli
+
+        with mock.patch("ocx.mcp_server.isolate_stdio", return_value=(io.BytesIO(), io.BytesIO())), mock.patch(
+            "ocx.mcp_server.PitloopMcpServer"
+        ) as server_class:
+            self.assertEqual(cli.main(["-P", "beta", "mcp"]), 0)
+        self.assertEqual(server_class.call_args.kwargs["workspace_profile"], "beta")
+        self.assertIsNone(server_class.call_args.kwargs["db_path"])
+        with mock.patch("ocx.mcp_server.isolate_stdio") as isolate, mock.patch(
+            "ocx.mcp_server.PitloopMcpServer"
+        ) as server_class:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(cli.main(["-P", "ghost", "mcp"]), 1)
+        self.assertIn("Unknown workspace profile: 'ghost'", stderr.getvalue())
+        isolate.assert_not_called()
+        server_class.assert_not_called()
+        with mock.patch("ocx.mcp_server.isolate_stdio", return_value=(io.BytesIO(), io.BytesIO())), mock.patch(
+            "ocx.mcp_server.PitloopMcpServer"
+        ) as server_class:
+            self.assertEqual(cli.main(["mcp"]), 0)
+        self.assertNotIn("workspace_profile", server_class.call_args.kwargs)
+
+
 class ProfilePolicyTests(McpTestCase):
     """mcp.* policy from the config applies to every tool call, with explicit paths still pinned."""
 

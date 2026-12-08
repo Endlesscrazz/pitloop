@@ -4993,14 +4993,22 @@ def _hook(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def serve_stdio(*, db_path: Path | None = None, state_out: Path | None = None) -> int:
+def serve_stdio(
+    *, db_path: Path | None = None, state_out: Path | None = None, workspace_profile: str | None = None,
+) -> int:
     """Bind the MCP server to isolated protocol streams and explicit state paths."""
     from .mcp_server import PitloopMcpServer, isolate_stdio
+
+    if workspace_profile:  # fail closed before any protocol stream is touched
+        resolve_workspace_profile(explicit=workspace_profile)
 
     proto_in, proto_out = isolate_stdio()
     try:
         with proto_in, proto_out:
-            PitloopMcpServer(db_path=db_path, state_path=state_out).serve(proto_in, proto_out)
+            server_kwargs: dict[str, Any] = {"db_path": db_path, "state_path": state_out}
+            if workspace_profile:  # only when -P was given, so the default call shape is unchanged
+                server_kwargs["workspace_profile"] = workspace_profile
+            PitloopMcpServer(**server_kwargs).serve(proto_in, proto_out)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     return 0
@@ -5086,7 +5094,11 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "hook":
         return _hook(arguments)
     if arguments.command == "mcp":
-        return serve_stdio(db_path=arguments.db, state_out=arguments.state_out)  # None = follow the per-call profile
+        # None paths = follow the per-call profile; -P pins one profile for the whole server.
+        return serve_stdio(
+            db_path=arguments.db, state_out=arguments.state_out,
+            workspace_profile=getattr(arguments, "workspace_profile", None),
+        )
     if arguments.command == "init":
         return _init(arguments)
     if arguments.command == "sync":
@@ -5207,8 +5219,8 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     # Hooks must remain fail-open even if unrelated local configuration is broken.
     if arguments.command == "hook":
         return _hook(arguments)
+    active_wp = None
     try:
-        active_wp = None
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
             "add", "list", "which", "remove",
         )
@@ -5264,13 +5276,15 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         LoopBreakerTripped,
     ) as error:
         if argv is None:
-            record_diagnostic(
-                "cli_error",
-                f"{type(error).__name__}: {error}",
-                command=getattr(arguments, "command", None),
-                project=getattr(arguments, "project", None),
-                task_id=getattr(arguments, "task_id", None),
-            )
+            # The with-block above has exited; re-enter it so the diagnostic lands in the profile's own log.
+            with activate_workspace_profile(active_wp):
+                record_diagnostic(
+                    "cli_error",
+                    f"{type(error).__name__}: {error}",
+                    command=getattr(arguments, "command", None),
+                    project=getattr(arguments, "project", None),
+                    task_id=getattr(arguments, "task_id", None),
+                )
         print(f"OCX failed: {error}", file=sys.stderr)
         return 1
 
