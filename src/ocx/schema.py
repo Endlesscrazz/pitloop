@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 import os
+import sqlite3
 
 from .workspace_profiles import get_active_workspace_profile
 
@@ -864,7 +865,12 @@ CREATE TABLE IF NOT EXISTS critic_reviews (
     summary TEXT NOT NULL,
     duration_sec REAL NOT NULL DEFAULT 0.0,
     override_reason TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    diff_chars INTEGER DEFAULT 0,
+    product_files INTEGER DEFAULT 0,
+    excluded_files INTEGER DEFAULT 0,
+    review_mode TEXT DEFAULT 'full',
+    downgraded_count INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_critic_reviews_task ON critic_reviews(project, task_id, review_id);
 
@@ -1068,3 +1074,88 @@ def record_diagnostic(
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+TELEMETRY_V2_DDL = """
+CREATE TABLE IF NOT EXISTS critic_findings (
+    finding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id INTEGER,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    reviewer TEXT,
+    model TEXT,
+    severity TEXT NOT NULL,
+    category TEXT,
+    canonical_category TEXT,
+    file_path TEXT,
+    line_number INTEGER,
+    title TEXT,
+    fingerprint TEXT,
+    disposition TEXT NOT NULL DEFAULT 'pending',
+    disposition_source TEXT,
+    resolution_sha TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_critic_findings_task ON critic_findings (project, task_id, round_num);
+CREATE INDEX IF NOT EXISTS idx_critic_findings_disp ON critic_findings (disposition, canonical_category);
+CREATE TABLE IF NOT EXISTS tool_telemetry (
+    tool_key TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    session_id TEXT,
+    ts TEXT NOT NULL,
+    project TEXT,
+    task_id TEXT,
+    tool_name TEXT NOT NULL,
+    tool_class TEXT NOT NULL,
+    call_count INTEGER NOT NULL DEFAULT 1,
+    output_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tool_telemetry_ts ON tool_telemetry (ts, tool_class);
+CREATE TABLE IF NOT EXISTS rollover_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    session_id TEXT,
+    project TEXT,
+    task_id TEXT,
+    context_pct REAL,
+    action TEXT NOT NULL,
+    reason TEXT
+);
+CREATE TABLE IF NOT EXISTS rule_metrics (
+    rule_key TEXT PRIMARY KEY,
+    rule_kind TEXT NOT NULL,
+    repo TEXT,
+    invocations INTEGER NOT NULL DEFAULT 0,
+    saves INTEGER NOT NULL DEFAULT 0,
+    friction INTEGER NOT NULL DEFAULT 0,
+    total_ms REAL NOT NULL DEFAULT 0.0,
+    last_hit_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL
+);
+"""
+SQLITE_DDL += TELEMETRY_V2_DDL
+
+
+def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
+    """Add telemetry objects without committing the caller transaction."""
+    review_ddl = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS critic_reviews", 1)[1].split(";", 1)[0]
+    connection.execute("CREATE TABLE IF NOT EXISTS critic_reviews" + review_ddl)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_reviews)")}
+    additions = {
+        "diff_chars": "INTEGER DEFAULT 0",
+        "product_files": "INTEGER DEFAULT 0",
+        "excluded_files": "INTEGER DEFAULT 0",
+        "review_mode": "TEXT DEFAULT 'full'",
+        "downgraded_count": "INTEGER DEFAULT 0",
+    }
+    for name, definition in additions.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE critic_reviews ADD COLUMN {name} {definition}")
+    for statement in TELEMETRY_V2_DDL.split(";"):
+        if statement.strip():
+            connection.execute(statement)

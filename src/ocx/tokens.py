@@ -14,7 +14,92 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
 from ocx.herdr import extract_worktree_identity
-from ocx.schema import TokenSummary
+from ocx.schema import TokenSummary, ensure_telemetry_v2_schema
+
+def estimate_weighted_cost_usd(
+    model: str | None, *, input_tokens: int = 0, cache_create_tokens: int = 0,
+    cache_read_tokens: int = 0, output_tokens: int = 0,
+) -> float:
+    """Estimate USD using approximate family rates per million tokens.
+
+    Rates are budgeting assumptions, not a live vendor price quote.
+    Input counts exclude tokens reported in either cache bucket.
+    """
+    name = (model or "").lower()
+    input_rate, output_rate = 3.0, 15.0
+    for families, rates in (
+        (("opus", "fable"), (15.0, 75.0)),
+        (("sonnet",), (3.0, 15.0)),
+        (("haiku",), (1.0, 5.0)),
+        (("gpt", "o3", "o4", "codex"), (2.0, 8.0)),
+        (("gemini",), (1.25, 5.0)),
+    ):
+        if any(family in name for family in families):
+            input_rate, output_rate = rates
+            break
+    weighted_input = (max(0, input_tokens) + 1.25 * max(0, cache_create_tokens)
+                      + 0.1 * max(0, cache_read_tokens))
+    return round((weighted_input * input_rate + max(0, output_tokens) * output_rate) / 1_000_000, 8)
+
+
+def classify_tool_name(tool_name: str) -> str:
+    """Map native and namespaced tool names to stable telemetry classes."""
+    name = tool_name.lower().replace("::", ".").split(".")[-1].split("__")[-1]
+    for tool_class, names in (
+        ("read", ("read", "read_file", "view_file")),
+        ("edit", ("edit", "write", "apply_patch", "edit_file")),
+        ("search", ("grep", "glob", "find_by_name")),
+        ("subagent", ("agent", "invoke_subagent", "spawn_agent")),
+        ("wait_poll", ("monitor", "sleep", "schedule", "wait", "write_stdin")),
+        ("shell_test", ("bash", "run_command", "shell", "exec_command")),
+    ):
+        if name in names:
+            return tool_class
+    return "other"
+
+
+def _ingest_tool_telemetry(connection, row, harness, file_key, line_offset, observed_at, context):
+    """Store native calls and join later tool results by producer call ID."""
+    session_id = str(row.get("sessionId") or row.get("session_id")
+                     or (context or {}).get("session_id") or file_key)
+    cwd = row.get("cwd") or (context or {}).get("cwd")
+    project, task_id, _ = attribute_cwd(cwd)
+    timestamp = str(row.get("timestamp") or observed_at)
+    if harness == "claude":
+        message = row.get("message")
+        blocks = message.get("content", []) if isinstance(message, dict) else []
+    else:
+        blocks = [row.get("payload")] if row.get("type") == "response_item" else []
+    if not isinstance(blocks, list):
+        return
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind in ("tool_use", "function_call", "custom_tool_call"):
+            name = block.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            call_id = block.get("call_id") or block.get("id") or f"{file_key}:{line_offset}:{index}"
+            key = f"{harness}:{session_id}:{call_id}"
+            connection.execute(
+                """INSERT INTO tool_telemetry
+                (tool_key, harness, session_id, ts, project, task_id, tool_name, tool_class)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tool_key) DO UPDATE SET tool_name = excluded.tool_name,
+                tool_class = excluded.tool_class""",
+                (key, harness, session_id, timestamp, project, task_id, name, classify_tool_name(name)),
+            )
+        elif kind in ("tool_result", "function_call_output", "custom_tool_call_output"):
+            call_id = block.get("tool_use_id") or block.get("call_id")
+            output = block.get("content", block.get("output", ""))
+            output = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+            duration = max(0, int(block.get("duration_ms") or 0))
+            connection.execute(
+                "UPDATE tool_telemetry SET output_bytes = ?, duration_ms = ? WHERE tool_key = ?",
+                (len(output.encode()), duration, f"{harness}:{session_id}:{call_id}"),
+            )
+
 
 _TOKEN_COLUMNS = (
     "input_tokens", "cache_create_tokens", "cache_read_tokens",
@@ -1211,6 +1296,7 @@ def sync_token_logs(
     }
     seen: set[str] = set()
     with connection:
+        ensure_telemetry_v2_schema(connection)
         _ensure_agy_stream_totals(connection)
         _ensure_codex_session_totals(connection)
         # A private metadata ledger links arbitrary imported filenames to their
@@ -1278,6 +1364,12 @@ def sync_token_logs(
                         except (ValueError, TypeError, AttributeError, OverflowError):
                             summary["parse_errors"] += 1
                             continue
+                        try:
+                            _ingest_tool_telemetry(
+                                connection, row, harness, path.stem, line_offset, observed_at, context,
+                            )
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            summary["parse_errors"] += 1
                         summary["turns_upserted"] += accepted
                     if context is not None:
                         connection.execute(

@@ -863,3 +863,25 @@ class TruncationSafetyTests(unittest.TestCase):
         self.assertFalse(called)
         self.assertEqual(report.verdict, "error")
         self.assertIn("exceeds max_diff_chars", report.summary)
+
+
+class ReviewTelemetryTests(unittest.TestCase):
+    def test_save_metrics_and_findings_in_caller_transaction(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript(SQLITE_DDL)
+        report = critic_report(blockers=(CriticFinding("blocker", "contract", "module.py", 12, "Handle input", "None fails"),), review_mode="delta", downgraded_count=2)
+        review_id = save_critic_review(connection, report, diff_chars=150, product_files=2, excluded_files=1, excluded_paths=("module.py",))
+        row = connection.execute("SELECT diff_chars, product_files, excluded_files, review_mode, downgraded_count FROM critic_reviews WHERE review_id = ?", (review_id,)).fetchone()
+        self.assertEqual(row, (150, 2, 1, "delta", 2))
+        self.assertEqual(connection.execute("SELECT review_id, disposition FROM critic_findings").fetchone(), (review_id, "noise_excluded"))
+        connection.rollback()
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM critic_reviews").fetchone()[0], 0)
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM critic_findings").fetchone()[0], 0)
+
+    def test_save_tolerates_legacy_untyped_finding_fields(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript(SQLITE_DDL)
+        save_critic_review(connection, critic_report(blockers=(CriticFinding("blocker", "bug", "d", "f.py", 1, None),)))
+        self.assertEqual(connection.execute("SELECT title, line_number, disposition FROM critic_findings").fetchone(), ("1", None, "pending"))

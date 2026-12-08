@@ -23,7 +23,7 @@ from .harnesses import (
 )
 from .schema import (
     CriticFinding, CriticReport, ExecutorKind, LifecycleState, ManagedTask,
-    TaskContract,
+    TaskContract, ensure_telemetry_v2_schema,
 )
 from .verifier import match_excluded_paths
 
@@ -1003,8 +1003,15 @@ def run_critic_review(
     )
 
 
-def save_critic_review(connection: sqlite3.Connection, report: CriticReport) -> int:
+def save_critic_review(
+    connection: sqlite3.Connection, report: CriticReport, *,
+    diff_chars: int = 0, product_files: int = 0, excluded_files: int = 0,
+    excluded_paths: Sequence[str] = (),
+) -> int:
     """Insert a review in the caller's transaction and return its audit ID."""
+    from .finding_tracker import record_review_findings
+
+    ensure_telemetry_v2_schema(connection)
     findings_json = json.dumps([
         finding.to_dict() for finding in (*report.blockers, *report.notes)
     ])
@@ -1012,16 +1019,19 @@ def save_critic_review(connection: sqlite3.Connection, report: CriticReport) -> 
         """INSERT INTO critic_reviews (
             project, task_id, round_num, reviewer, model, base_sha, head_sha,
             verdict, blocker_count, note_count, findings_json, summary,
-            duration_sec, override_reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            duration_sec, override_reason, created_at,
+            diff_chars, product_files, excluded_files, review_mode, downgraded_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             report.project, report.task_id, report.round_num, report.reviewer,
             report.model, report.base_sha, report.head_sha, report.verdict,
             len(report.blockers), len(report.notes), findings_json, report.summary,
             report.duration_sec, report.override_reason, report.created_at,
+            diff_chars, product_files, excluded_files, report.review_mode, report.downgraded_count,
         ),
     )
     assert cursor.lastrowid is not None
+    record_review_findings(connection, cursor.lastrowid, report, excluded_paths=excluded_paths)
     return cursor.lastrowid
 
 

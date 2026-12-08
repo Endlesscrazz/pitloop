@@ -567,3 +567,46 @@ class TokenTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TelemetryV2Tests(unittest.TestCase):
+    setUp = TokenTests.setUp
+    write_rows = TokenTests.write_rows
+
+    def test_weighted_costs(self):
+        from ocx.tokens import estimate_weighted_cost_usd
+        for family in ("opus", "fable", "sonnet", "haiku", "gpt", "o3", "o4", "codex", "gemini", "unknown", None):
+            with self.subTest(family=family):
+                full = estimate_weighted_cost_usd(family, input_tokens=1_000_000)
+                self.assertGreater(full, 0)
+                self.assertAlmostEqual(estimate_weighted_cost_usd(family, cache_read_tokens=1_000_000), full * .1)
+                self.assertAlmostEqual(estimate_weighted_cost_usd(family, cache_create_tokens=1_000_000), full * 1.25)
+                self.assertEqual(estimate_weighted_cost_usd(family, input_tokens=-5, cache_read_tokens=-5, cache_create_tokens=-5, output_tokens=-5), 0)
+                self.assertGreater(estimate_weighted_cost_usd(family, output_tokens=1_000_000), full)
+        self.assertEqual(estimate_weighted_cost_usd("sonnet", input_tokens=1_000_000, cache_read_tokens=1_000_000, cache_create_tokens=1_000_000, output_tokens=1_000_000), 22.05)
+
+    def test_classify_tool_names(self):
+        from ocx.tokens import classify_tool_name
+        groups = {"read": ["Read", "read_file", "view_file"], "edit": ["Edit", "Write", "apply_patch", "edit_file"],
+                  "search": ["Grep", "Glob", "find_by_name"], "subagent": ["Agent", "invoke_subagent"],
+                  "wait_poll": ["Monitor", "sleep", "schedule"], "shell_test": ["Bash", "run_command", "shell"], "other": ["unknown"]}
+        for expected, names in groups.items():
+            for name in names:
+                self.assertEqual(classify_tool_name(name), expected)
+        self.assertEqual(classify_tool_name("functions.exec_command"), "shell_test")
+
+    def test_native_tool_extraction_and_replay(self):
+        row = claude_row()
+        row["message"]["content"] = [{"type": "tool_use", "id": "a", "name": "Read", "input": {}}]
+        result = {"type": "user", "sessionId": "session-001", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "héllo", "duration_ms": 5}]}}
+        self.write_rows(self.claude / "a.jsonl", [row, result, row])
+        self.write_rows(self.codex / "b.jsonl", [codex_meta(),
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "b", "name": "exec_command", "arguments": "{}"}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "b", "output": "ok"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": 42}},
+            {"type": "assistant", "message": {"content": None}}])
+        args = dict(claude_projects_dir=self.claude, codex_sessions_dirs=[self.codex], gemini_dirs=[])
+        sync_token_logs(self.connection, **args)
+        sync_token_logs(self.connection, **args)
+        rows = self.connection.execute("SELECT tool_class, output_bytes, duration_ms, project, task_id FROM tool_telemetry ORDER BY harness").fetchall()
+        self.assertEqual(rows, [("read", 6, 5, "repo-alpha", "task-001"), ("shell_test", 2, 0, "repo-alpha", "task-001")])

@@ -1,0 +1,184 @@
+"""Telemetry migrations and passive attribution using real Git history."""
+from dataclasses import replace
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from ocx.critic import save_critic_review
+from ocx.finding_tracker import (
+    CANONICAL_CATEGORIES, canonicalize_category, finding_fingerprint,
+    is_non_product_path, record_review_findings, attribute_fold_churn,
+    attribute_task_merge, scan_post_merge_regressions,
+)
+from ocx.schema import SQLITE_DDL, CriticFinding, CriticReport, ensure_telemetry_v2_schema
+
+
+def finding(path="module.py", line=20, severity="blocker", **kwargs):
+    return CriticFinding(severity, "runtime", path, line, kwargs.get("title", "Handle missing input"), kwargs.get("detail", "Raises on None"))
+
+
+def report(*findings, **kwargs):
+    return CriticReport("demo", "task", 1, "codex", "gpt", kwargs.get("base", "base"),
+                        kwargs.get("head", "head"), "changes_requested",
+                        tuple(f for f in findings if f.severity == "blocker"),
+                        tuple(f for f in findings if f.severity == "note"),
+                        "Review", 0.1, "2026-12-01T12:00:00Z")
+
+
+class SchemaTests(unittest.TestCase):
+    def test_legacy_migration_is_additive_idempotent_and_transactional(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        legacy = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS critic_reviews", 1)[1].split(";", 1)[0]
+        for column in ("diff_chars INTEGER DEFAULT 0", "product_files INTEGER DEFAULT 0",
+                       "excluded_files INTEGER DEFAULT 0", "review_mode TEXT DEFAULT 'full'",
+                       "downgraded_count INTEGER DEFAULT 0"):
+            legacy = legacy.replace(",\n    " + column, "")
+        connection.execute("CREATE TABLE IF NOT EXISTS critic_reviews" + legacy)
+        connection.execute("""INSERT INTO critic_reviews
+            (project, task_id, round_num, reviewer, model, base_sha, head_sha, verdict, summary, created_at)
+            VALUES ('demo', 'legacy', 1, 'codex', 'gpt', 'base', 'head', 'approve', 'old review', '2026-01-01')""")
+        connection.commit()
+        save_critic_review(connection, report(finding()))
+        ensure_telemetry_v2_schema(connection)
+        ensure_telemetry_v2_schema(connection)
+        self.assertEqual(connection.execute("SELECT diff_chars, review_mode FROM critic_reviews").fetchone(), (0, "full"))
+        for table in ("critic_findings", "tool_telemetry", "rollover_events", "rule_metrics"):
+            self.assertIsNotNone(connection.execute("SELECT name FROM sqlite_master WHERE name = ?", (table,)).fetchone())
+        connection.rollback()
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM critic_reviews").fetchone()[0], 1)
+
+    def test_category_and_path_normalization(self):
+        for category in CANONICAL_CATEGORIES:
+            self.assertEqual(canonicalize_category(category), category)
+        for category, expected in (("auth", "security"), ("contract", "broken_contract"),
+                                   ("coverage", "missing_test"), ("migration", "data_integrity"),
+                                   ("process", "verification"), (None, "runtime_defect")):
+            self.assertEqual(canonicalize_category(category), expected)
+        self.assertEqual(finding_fingerprint("security", "./src/../a.py", "A BUG!"),
+                         finding_fingerprint("security", "a.py", "a bug"))
+        for path in ("evidence/check.json", "docs/x.py", "x.snap", "x.junit.xml", "a.md", "a.rst", "a.txt", "CHANGELOG", "test-selection.list"):
+            self.assertTrue(is_non_product_path(path), path)
+        self.assertFalse(is_non_product_path("src/file.py"))
+        self.assertFalse(is_non_product_path(None))
+
+    def test_record_dispositions_and_idempotency(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        r = report(finding(), finding("docs/a.md"), finding("evidence/a.json", severity="note"),
+                   finding("excluded.py"), finding("x.py", severity="note", detail="[auto-downgraded: excluded path] reason"))
+        ids = record_review_findings(connection, 1, r, excluded_paths=("./excluded.py",))
+        self.assertEqual(ids, record_review_findings(connection, 1, r))
+        rows = dict(connection.execute("SELECT file_path, disposition FROM critic_findings"))
+        self.assertEqual(rows, {"module.py": "pending", "docs/a.md": "process_churn", "evidence/a.json": "pending", "excluded.py": "noise_excluded", "x.py": "noise_excluded"})
+
+
+class GitAttributionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        for name in ("module.py", "other.py", "untouched.py", "report.md"):
+            (self.root / name).write_text("".join(f"line {i}\n" for i in range(1, 81)))
+        self.base = self.commit("initial")
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.executescript(SQLITE_DDL)
+        self.addCleanup(self.connection.close)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, text=True, capture_output=True).stdout.strip()
+
+    def commit(self, subject):
+        self.git("add", ".")
+        self.git("commit", "-qm", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def change(self, path, line=20):
+        p = self.root / path
+        lines = p.read_text().splitlines()
+        lines[line - 1] += " changed"
+        p.write_text("\n".join(lines) + "\n")
+
+    def test_fold_proximity_round_scope_and_git_errors(self):
+        r = report(finding(line=25), finding(line=26), finding(line=None), head=self.base)
+        save_critic_review(self.connection, r)
+        save_critic_review(self.connection, replace(r, round_num=2))
+        self.change("module.py")
+        head = self.commit("fold")
+        args = dict(prev_head_sha=self.base, curr_head_sha=head, round_num=1)
+        self.assertEqual(attribute_fold_churn(self.connection, self.root, "demo", "task", **args), 1)
+        self.assertEqual(attribute_fold_churn(self.connection, self.root, "demo", "task", **args), 0)
+        args["prev_head_sha"] = "nonexistent"
+        self.assertEqual(attribute_fold_churn(self.connection, self.root, "demo", "task", **args), 0)
+
+    def test_merge_nearby_untouched_and_non_product(self):
+        save_critic_review(self.connection, report(finding(), finding("other.py", 70), finding("untouched.py"), finding("report.md"), head=self.base))
+        # Simulate a pending legacy documentation blocker.
+        self.connection.execute("UPDATE critic_findings SET disposition = 'pending' WHERE file_path = 'report.md'")
+        self.change("module.py")
+        self.change("other.py")
+        self.change("report.md")
+        head = self.commit("implement changes")
+        counts = attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head)
+        self.assertEqual(counts, {"fixed_product_bug": 1, "trivial_accepted": 1, "process_churn": 1})
+        self.assertEqual(self.connection.execute("SELECT disposition FROM critic_findings WHERE file_path = 'other.py'").fetchone()[0], "pending")
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {})
+
+    def test_named_checks_null_line_and_regression_scan(self):
+        save_critic_review(self.connection, report(finding("module.py", None), finding("untouched.py"), head=self.base))
+        self.change("module.py", 70)
+        head = self.commit("implementation")
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head, accepted_on_named_checks=True), {"fixed_product_bug": 1, "trivial_accepted": 1})
+        self.assertEqual(self.connection.execute("SELECT disposition_source FROM critic_findings WHERE file_path = 'untouched.py'").fetchone()[0], "accept_bypass")
+        self.change("untouched.py")
+        fix = self.commit("fix: missing guard")
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 1)
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 0)
+        self.assertEqual(self.connection.execute("SELECT resolution_sha FROM critic_findings WHERE file_path = 'untouched.py'").fetchone()[0], fix)
+
+    def test_git_errors_leave_merge_findings_pending(self):
+        save_critic_review(self.connection, report(finding(), head=self.base))
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha="invalid"), {})
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root / "missing", "demo"), 0)
+
+    def test_deleted_and_binary_files_are_modified(self):
+        (self.root / "binary.dat").write_bytes(b"\0old")
+        base = self.commit("add binary")
+        save_critic_review(self.connection, report(finding("binary.dat", None), finding("module.py", 20), head=base))
+        (self.root / "binary.dat").write_bytes(b"\0new")
+        (self.root / "module.py").unlink()
+        head = self.commit("remove obsolete code")
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {"fixed_product_bug": 2})
+
+    def test_revert_flags_dropped_validator_only_within_window(self):
+        save_critic_review(self.connection, report(finding(), finding("other.py"), head=self.base))
+        self.connection.execute("UPDATE critic_findings SET disposition = 'validator_dropped', resolved_at = datetime('now')")
+        self.connection.execute("UPDATE critic_findings SET resolved_at = '2000-01-01' WHERE file_path = 'other.py'")
+        self.change("module.py")
+        self.change("other.py")
+        self.commit("Revert failed implementation")
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 1)
+        self.assertEqual(self.connection.execute("SELECT disposition FROM critic_findings WHERE file_path = 'other.py'").fetchone()[0], "validator_dropped")
+
+    def test_merge_uses_task_base_without_review_head(self):
+        self.connection.execute("""INSERT INTO tasks
+            (project, task_id, repo_root, branch, base_ref, base_sha, goal, created_at, updated_at)
+            VALUES ('demo', 'task', '.', 'feature', 'main', ?, 'test', 'now', 'now')""", (self.base,))
+        record_review_findings(self.connection, 99, report(finding()))
+        self.change("module.py")
+        head = self.commit("implement guard")
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {"fixed_product_bug": 1})
+
+    def test_git_paths_with_spaces_and_unicode(self):
+        name = "module café.py"
+        (self.root / name).write_text("old\n")
+        base = self.commit("add module")
+        save_critic_review(self.connection, report(finding(name, 1), head=base))
+        (self.root / name).write_text("new\n")
+        head = self.commit("update module")
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {"fixed_product_bug": 1})
