@@ -16,7 +16,7 @@ from ocx.config import (
     save_config,
     save_default_config,
 )
-from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, OcxConfig, ReviewSpec
+from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, OcxConfig, OverrideSpec, ReviewSpec
 
 
 
@@ -237,6 +237,27 @@ class ConfigTests(unittest.TestCase):
         save_default_config(self.path, overwrite=True)
         self.assertEqual(load_config(self.path), OcxConfig())
 
+
+    def test_override_exclude_paths_default_roundtrip_and_validation(self):
+        self.assertEqual(OcxConfig().override, OverrideSpec())
+        self.assertNotIn("override", OcxConfig().to_dict())
+        self.write_config({"override": {"exclude_paths": [" /opt/work ", "/srv/other"]}})
+        loaded = load_config(self.path)
+        self.assertEqual(loaded.override.exclude_paths, ("/opt/work", "/srv/other"))
+        saved = save_config(loaded, self.root / "saved.json")
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["override"], {"exclude_paths": ["/opt/work", "/srv/other"]})
+        self.assertEqual(load_config(saved).override, loaded.override)
+        self.write_config({"override": {}})
+        self.assertEqual(load_config(self.path).override.exclude_paths, ())
+        for bad in ({"override": {"exclude_paths": "/opt/work"}},
+                    {"override": {"exclude_paths": [""]}},
+                    {"override": {"exclude_paths": [3]}},
+                    {"override": {"unknown": []}},
+                    {"override": []}):
+            with self.subTest(bad=bad):
+                self.write_config(bad)
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
 
     def test_zero_or_sub_minimum_container_memory_is_rejected(self):
         for bad_mem in ("0", "0b", "0m", "0g", "1024", "1b", "2k", "4m"):

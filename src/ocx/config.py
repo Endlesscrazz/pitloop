@@ -12,7 +12,7 @@ import tempfile
 from typing import Any
 
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
-from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig, ReviewSpec
+from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig, OverrideSpec, ReviewSpec
 
 _REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files"})
 _REVIEW_TIERS = (1, 2, 3)
@@ -89,6 +89,7 @@ def _parse_config(payload: Any) -> OcxConfig:
     payload = _object(payload, "configuration")
     merged = OcxConfig().to_dict()
     merged.setdefault("harnesses", {})
+    merged.setdefault("override", {"exclude_paths": []})
     merged.setdefault("routing", {
         "allowed_subagent_families": [],
         "escalate_below_pass_rate": 0.60,
@@ -178,6 +179,9 @@ def _parse_config(payload: Any) -> OcxConfig:
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
+    raw_excludes = merged["override"]["exclude_paths"]
+    if not isinstance(raw_excludes, list) or any(not isinstance(x, str) or not x.strip() for x in raw_excludes):
+        raise ValueError("override.exclude_paths must be a list of non-empty path strings")
     routing = merged["routing"]
     raw_fams = routing["allowed_subagent_families"]
     if not isinstance(raw_fams, list) or any(not isinstance(x, str) or not x.strip() for x in raw_fams):
@@ -202,6 +206,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         routing_escalate_below=float(esc_rate),
         routing_min_bucket_samples=int(routing["min_bucket_samples"]),
         review=review,
+        override=OverrideSpec(exclude_paths=tuple(x.strip() for x in raw_excludes)),
     )
 
 

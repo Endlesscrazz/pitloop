@@ -13,12 +13,15 @@ import unittest
 from unittest import mock
 
 from ocx import cli, mcp_server
+from datetime import datetime, timedelta, timezone
+
 from ocx.active_override import (
     ActiveOverride,
     build_override_from_args,
     clear_active_override,
     default_override_path,
     load_active_override,
+    parse_ttl,
     save_active_override,
 )
 from ocx.adapters import ClaudeAdapter, build_worker_env
@@ -137,6 +140,106 @@ class ActiveOverrideTests(HermeticCase):
         self.assertFalse(self.override_path.exists())
 
 
+class OverrideSafetyTests(HermeticCase):
+    NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def test_parse_ttl(self) -> None:
+        self.assertEqual(parse_ttl("30m"), timedelta(minutes=30))
+        self.assertEqual(parse_ttl("12h"), timedelta(hours=12))
+        self.assertEqual(parse_ttl(" 2D "), timedelta(days=2))
+        self.assertEqual(parse_ttl(None), timedelta(hours=12))
+        for never in ("0", "never", "NEVER", "0h"):
+            self.assertIsNone(parse_ttl(never), never)
+        for bad in ("", "5x", "abc", "-1h", "1.5h", "h"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_ttl(bad)
+
+    def test_default_ttl_is_twelve_hours_and_never_clears_expiry(self) -> None:
+        default = build_override_from_args("codex", now=self.NOW)
+        self.assertEqual(datetime.fromisoformat(default.expires_at), self.NOW + timedelta(hours=12))
+        self.assertIsNone(build_override_from_args("codex", ttl="never", now=self.NOW).expires_at)
+        self.assertIsNone(build_override_from_args("codex", ttl="0", now=self.NOW).expires_at)
+
+    def test_expired_override_loads_as_none(self) -> None:
+        save_active_override(build_override_from_args("codex", ttl="1h", now=self.NOW))
+        self.assertIsNotNone(load_active_override(now=self.NOW + timedelta(minutes=59)))
+        self.assertIsNone(load_active_override(now=self.NOW + timedelta(hours=1)))
+        self.assertIsNone(load_active_override(now=self.NOW + timedelta(days=3)))
+        save_active_override(build_override_from_args("codex", ttl="never", now=self.NOW))
+        self.assertIsNotNone(load_active_override(now=self.NOW + timedelta(days=3650)))
+        data = json.loads(self.override_path.read_text(encoding="utf-8"))
+        data["expires_at"] = "not-a-date"
+        self.override_path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIsNone(load_active_override())
+
+    def test_scope_limits_where_the_override_applies(self) -> None:
+        inside = self.root / "work" / "app"
+        inside.mkdir(parents=True)
+        outside = self.root / "other"
+        outside.mkdir()
+        save_active_override(build_override_from_args("codex", scope=str(self.root / "work")))
+        self.assertEqual(load_active_override().scope, str(self.root / "work"))
+        self.assertIsNotNone(load_active_override(for_path=inside))
+        self.assertIsNotNone(load_active_override(for_path=self.root / "work"))
+        self.assertIsNone(load_active_override(for_path=outside))
+        self.assertIsNone(load_active_override(for_path=self.root / "work-sibling"))
+        self.assertIsNotNone(load_active_override(), "no path means no filtering")
+
+    def test_exclude_paths_block_unless_all_or_scoped_inside(self) -> None:
+        blocked = self.root / "private" / "repo"
+        blocked.mkdir(parents=True)
+        free = self.root / "public"
+        free.mkdir()
+        excludes = [str(self.root / "private")]
+        save_active_override(build_override_from_args("codex"))
+        self.assertIsNone(load_active_override(for_path=blocked, exclude_paths=excludes))
+        self.assertIsNone(load_active_override(for_path=self.root / "private", exclude_paths=excludes))
+        self.assertIsNotNone(load_active_override(for_path=free, exclude_paths=excludes))
+        self.assertIsNotNone(load_active_override(for_path=blocked, exclude_paths=[" ", ""]))
+        save_active_override(build_override_from_args("codex", ignore_excludes=True))
+        self.assertIsNotNone(load_active_override(for_path=blocked, exclude_paths=excludes))
+        save_active_override(build_override_from_args("codex", scope=str(blocked)))
+        self.assertIsNotNone(load_active_override(for_path=blocked, exclude_paths=excludes))
+        save_active_override(build_override_from_args("codex", scope=str(self.root)))
+        self.assertIsNone(load_active_override(for_path=blocked, exclude_paths=excludes))
+        self.assertIsNotNone(load_active_override(for_path=free, exclude_paths=excludes))
+
+    def test_cli_use_ttl_scope_all_and_status_text(self) -> None:
+        path = str(self.override_path)
+        scope = self.root / "area"
+        scope.mkdir()
+        code, out, err = self.run_cli(["use", "codex", "--ttl", "2d", "--scope", str(scope), "--all",
+                                       "--override-path", path, "--json"])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["active_override"]
+        self.assertEqual(data["scope"], str(scope))
+        self.assertIs(data["ignore_excludes"], True)
+        self.assertGreater(datetime.fromisoformat(data["expires_at"]), datetime.now(timezone.utc) + timedelta(days=1, hours=23))
+        code, out, _ = self.run_cli(["use", "--status", "--override-path", path])
+        self.assertIn("expires: ", out)
+        self.assertNotIn("expires: never", out)
+        self.assertIn("pitloop use --reset", out)
+        self.assertEqual(self.run_cli(["use", "agy", "--ttl", "never", "--override-path", path])[0], 0)
+        code, out, _ = self.run_cli(["use", "--status", "--override-path", path])
+        self.assertIn("expires: never", out)
+        default = self.run_cli(["use", "codex", "--override-path", path, "--json"])[1]
+        stamp = datetime.fromisoformat(json.loads(default)["active_override"]["expires_at"])
+        self.assertLess(stamp, datetime.now(timezone.utc) + timedelta(hours=12, minutes=1))
+        before = self.override_path.read_text(encoding="utf-8")
+        code, _, _ = self.run_cli(["use", "agy", "--ttl", "soon", "--override-path", path])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.override_path.read_text(encoding="utf-8"), before)
+
+    def test_expired_override_hides_from_status(self) -> None:
+        path = str(self.override_path)
+        self.run_cli(["use", "codex", "--override-path", path])
+        data = json.loads(self.override_path.read_text(encoding="utf-8"))
+        data["expires_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        self.override_path.write_text(json.dumps(data), encoding="utf-8")
+        code, out, _ = self.run_cli(["use", "--status", "--override-path", path])
+        self.assertIn("No active override", out)
+
+
 class ResolveExecutedModelTests(HermeticCase):
     def test_explicit_model_wins(self) -> None:
         self.assertEqual(resolve_executed_model_id("codex", " gpt-x ", cli_output=f"model: {REAL_MODEL}"), "gpt-x")
@@ -232,8 +335,128 @@ class CliFlowCase(HermeticCase):
             code, out, err = self.cli("review", "feat-x", "--json", *extra)
         return code, json.loads(out) if out.strip() else {"stderr": err}, critic_commands
 
+    def seed_empty_state(self) -> None:
+        """Give `status` a snapshot to read so it never syncs from the host's live state."""
+        Path(self.state).write_text(json.dumps({"tasks": [], "goals": []}), encoding="utf-8")
+
     def receipt(self, data: dict) -> dict:
         return json.loads(Path(data["receipt_path"]).read_text(encoding="utf-8"))
+
+
+class OverrideScopeWiringTests(CliFlowCase):
+    def write_excludes(self, *paths: Path) -> None:
+        (self.root / "config.json").write_text(
+            json.dumps({"override": {"exclude_paths": [str(p) for p in paths]}}), encoding="utf-8")
+
+    def test_cut_honors_scope_excludes_all_and_expiry(self) -> None:
+        save_active_override(build_override_from_args("codex"))
+        self.assertEqual(self.cut("t-on")["task"]["executor"], "codex")
+        self.write_excludes(self.repo)
+        self.assertNotEqual(self.cut("t-excluded")["task"]["executor"], "codex")
+        save_active_override(build_override_from_args("codex", ignore_excludes=True))
+        self.assertEqual(self.cut("t-all")["task"]["executor"], "codex")
+        self.write_excludes()
+        save_active_override(build_override_from_args("codex", scope=str(self.root / "elsewhere")))
+        self.assertNotEqual(self.cut("t-scope-out")["task"]["executor"], "codex")
+        save_active_override(build_override_from_args("codex", scope=str(self.repo)))
+        self.assertEqual(self.cut("t-scope-in")["task"]["executor"], "codex")
+        save_active_override(build_override_from_args("codex"))
+        data = json.loads(self.override_path.read_text(encoding="utf-8"))
+        data["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        self.override_path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertNotEqual(self.cut("t-expired")["task"]["executor"], "codex")
+
+    def test_run_and_review_ignore_excluded_repo(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args("codex"))
+        self.write_excludes(self.repo)
+        code, out, err = self.cli("run", "feat-x", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["executor"], "claude")
+        self.assertNotIn("active_override", plan)
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("active_override", json.loads(out))
+
+    def test_mcp_style_load_uses_config_excludes(self) -> None:
+        from ocx.config import load_config
+
+        self.write_excludes(self.repo)
+        excludes = load_config(self.root / "config.json").override.exclude_paths
+        save_active_override(build_override_from_args("codex"))
+        self.assertIsNone(load_active_override(for_path=self.repo, exclude_paths=excludes))
+        self.assertIsNotNone(load_active_override(for_path=self.root / "free", exclude_paths=excludes))
+
+
+class OverrideVisibilityTests(CliFlowCase):
+    def human_review(self) -> tuple[int, str, str]:
+        real_run = subprocess.run
+
+        def fake_run(command, *args, **kwargs):
+            if command and command[0] == "git":
+                return real_run(command, *args, **kwargs)
+            return subprocess.CompletedProcess(command, 0, APPROVE, "")
+
+        with mock.patch("ocx.critic.subprocess.run", side_effect=fake_run):
+            return self.cli("review", "feat-x")
+
+    def test_run_prints_and_returns_override_summary(self) -> None:
+        self.cut("t-vis", "--executor", "claude")
+        save_active_override(build_override_from_args("agy"))
+        code, out, err = self.cli("run", "t-vis", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("override active: executor=agy reviewer=agy", out)
+        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--json")
+        self.assertIn("executor=agy", json.loads(out)["active_override"])
+        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--executor", "codex")
+        self.assertNotIn("override active", out)
+        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--json", "--executor", "codex")
+        self.assertNotIn("active_override", json.loads(out))
+
+    def test_review_prints_and_records_override_summary(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args("claude"))
+        code, out, err = self.human_review()
+        self.assertEqual(code, 0, err)
+        self.assertIn("override active: executor=claude reviewer=claude", out)
+        self.assertIn("Review R1 APPROVE", out)
+
+    def test_review_json_and_receipt_carry_override_summary(self) -> None:
+        self.verified_task()
+        save_active_override(build_override_from_args("claude"))
+        code, data, _ = self.review()
+        self.assertEqual(code, 0, data)
+        self.assertIn("reviewer=claude", data["active_override"])
+        self.assertEqual(self.receipt(data)["review"]["active_override"], data["active_override"])
+
+    def test_review_without_override_has_no_marker(self) -> None:
+        self.verified_task()
+        code, data, _ = self.review("--reviewer", "codex")
+        self.assertNotIn("active_override", data)
+        self.assertNotIn("active_override", self.receipt(data)["review"])
+
+    def test_list_header_keeps_json_shape(self) -> None:
+        self.cut("t-list", "--executor", "claude")
+        save_active_override(build_override_from_args("codex"))
+        code, out, _ = self.cli("list")
+        first = out.splitlines()[0]
+        self.assertTrue(first.startswith("override active: executor=codex reviewer=codex same-family-ok (expires "), first)
+        self.assertIn("t-list", out)
+        code, out, _ = self.cli("list", "--json")
+        rows = json.loads(out)
+        self.assertIsInstance(rows, list)
+        self.assertEqual(rows[0]["task_id"], "t-list")
+        (self.root / "config.json").write_text(json.dumps({"override": {"exclude_paths": [str(Path.cwd())]}}), encoding="utf-8")
+        code, out, _ = self.cli("list")
+        self.assertNotIn("override active", out)
+
+    def test_status_banner_shows_expiry(self) -> None:
+        self.seed_empty_state()
+        save_active_override(build_override_from_args("codex", ttl="never"))
+        code, out, _ = self.cli("status")
+        self.assertEqual(out.splitlines()[0], "Active override: executor=codex reviewer=codex same-family-ok (expires never)")
+        self.assertIn("No active tasks", out)
 
 
 class PriorityOrderTests(CliFlowCase):
@@ -276,6 +499,7 @@ class PriorityOrderTests(CliFlowCase):
         self.assertEqual(json.loads(out)["reviewer"], "agy")
 
     def test_status_reports_active_override(self) -> None:
+        self.seed_empty_state()
         code, out, _ = self.cli("status", "--json")
         self.assertNotIn("active_override", json.loads(out))
         save_active_override(build_override_from_args("codex"))
@@ -631,6 +855,16 @@ class CutPlannerPaneTests(CliFlowCase):
             data = self.cut("t-pane2", "--executor", "claude", "--prompt-file", str(packet))
         prompt = Path(data["task"]["worktree"]).parent / "t-pane2.prompt.md"
         self.assertEqual(prompt.read_text(encoding="utf-8").count("w1:p2H"), 1)
+
+    def test_cut_never_mutates_a_prompt_file_even_with_a_pane(self) -> None:
+        packet = self.root / "packet.md"
+        original = "# Packet\n\nExact gates:\n1. keep API stable\n"
+        packet.write_text(original, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p9"}):
+            data = self.cut("t-verbatim", "--executor", "claude", "--prompt-file", str(packet))
+        prompt = Path(data["task"]["worktree"]).parent / "t-verbatim.prompt.md"
+        self.assertEqual(prompt.read_text(encoding="utf-8"), original)
+        self.assertEqual(packet.read_text(encoding="utf-8"), original)
 
     def test_cut_without_herdr_pane_adds_nothing(self) -> None:
         data = self.cut("t-pane3", "--executor", "claude")

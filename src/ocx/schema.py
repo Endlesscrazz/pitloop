@@ -541,6 +541,16 @@ class ReviewSpec:
 
 
 @dataclass(frozen=True)
+class OverrideSpec:
+    """Paths where a `pitloop use` override never applies (unless it was created with --all)."""
+
+    exclude_paths: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"exclude_paths": list(self.exclude_paths)}
+
+
+@dataclass(frozen=True)
 class OcxConfig:
     master_always_on: bool = True
     fresh_hours: int = 24
@@ -561,6 +571,7 @@ class OcxConfig:
     routing_escalate_below: float = 0.60
     routing_min_bucket_samples: int = 5
     review: ReviewSpec = field(default_factory=ReviewSpec)
+    override: OverrideSpec = field(default_factory=OverrideSpec)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -586,6 +597,8 @@ class OcxConfig:
             "review": self.review.to_dict(),
             "projects": dict(self.projects),
         }
+        if self.override.exclude_paths:
+            payload["override"] = self.override.to_dict()
         if self.harnesses:
             payload["harnesses"] = dict(self.harnesses)
         if (

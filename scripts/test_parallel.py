@@ -18,6 +18,8 @@ def _run_module(args: tuple[str, str, str]) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="pitloop-test-") as td:
         tmp = Path(td)
         env = dict(os.environ)
+        for inherited in ("HERDR_PANE_ID", "HERDR_SESSION", "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION"):
+            env.pop(inherited, None)
         env.update({
             "PYTHONPATH": src_dir,
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -27,6 +29,8 @@ def _run_module(args: tuple[str, str, str]) -> dict[str, object]:
             "OCX_STATE_PATH": str(tmp / "state.json"),
             "OCX_DIAGNOSTICS_PATH": str(tmp / "diag.jsonl"),
             "OCX_MODELS_PATH": str(tmp / "models.toml"),
+            "OCX_CONFIG_PATH": str(tmp / "config.json"),
+            "OCX_ACTIVE_OVERRIDE_PATH": str(tmp / "active-override.json"),
             "PITLOOP_MAX_PARALLEL_TESTS": "0",
         })
         proc = subprocess.run(

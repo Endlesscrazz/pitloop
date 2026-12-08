@@ -712,7 +712,9 @@ class PitloopMcpServer:
 
         route_rec = None
         executor = (infer_harness_from_model(a.get("model")) or requested) if requested == "auto" else requested
-        active_override = load_active_override()
+        active_override = load_active_override(
+            for_path=repo_root, exclude_paths=cfg.override.exclude_paths,
+        )
         if executor == "auto" and active_override is not None and active_override.executor:
             executor = active_override.executor
         if executor == "auto":
@@ -1098,7 +1100,9 @@ class PitloopMcpServer:
                 try:
                     reviewer = a.get("reviewer") or infer_harness_from_model(a.get("model"))
                     review_model = a.get("model")
-                    gate_override = load_active_override()
+                    gate_override = load_active_override(
+                        for_path=task.repo_root, exclude_paths=cfg.override.exclude_paths,
+                    )
                     if not reviewer and gate_override is not None and gate_override.reviewer:
                         reviewer = gate_override.reviewer
                     if not review_model:
@@ -1310,7 +1314,11 @@ class PitloopMcpServer:
                     ]
         if a.get("include_pool", True):
             payload["pool"] = self._pool_status(reserved)
-        status_override = load_active_override()
+        try:
+            status_excludes = load_config(self.config_path).override.exclude_paths
+        except (ValueError, OSError):
+            status_excludes = ()
+        status_override = load_active_override(for_path=Path.cwd(), exclude_paths=status_excludes)
         if status_override is not None:
             payload["active_override"] = status_override.to_dict()
         return payload

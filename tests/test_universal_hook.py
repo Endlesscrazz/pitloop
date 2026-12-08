@@ -1,6 +1,7 @@
 """Hermetic cross-harness read policy and rollover routing checks."""
 
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import shlex
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from ocx.active_override import build_override_from_args, save_active_override
 from ocx.schema import SQLITE_DDL
 from ocx.rollover import list_active_subagents
 from ocx.shunt import evaluate_pre_tool_use
@@ -210,6 +212,103 @@ class UniversalHookTests(unittest.TestCase):
         unusual.write_text("line\n" * 401)
         _, response = self.call({"tool_name": "shell", "tool_input": {"command": ["cat", str(unusual)]}})
         self.assertEqual(response["decision"], "block")
+
+
+class SessionStartOverrideReminderTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="universal-hook-override-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.override_path = self.root / "active-override.json"
+        self.config_path = self.root / "config.json"
+        self.state = self.root / "state"
+
+    def save(self, *args, **kwargs):
+        save_active_override(build_override_from_args(*args, **kwargs), self.override_path)
+
+    def start(self, harness="claude", cwd=None, **options):
+        target = cwd or self.project
+        defaults = dict(
+            harness=harness, env={}, cwd=target, state_dir=self.state,
+            override_path=self.override_path, config_path=self.config_path,
+        )
+        defaults.update(options)
+        return handle_universal_hook("session-start", {"cwd": str(target)}, **defaults)[1]
+
+    def test_no_override_leaves_session_start_untouched(self):
+        self.assertEqual(self.start(), {})
+
+    def test_reminder_is_injected_for_claude_and_codex(self):
+        self.save("codex")
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                output = self.start(harness)["hookSpecificOutput"]
+                self.assertEqual(output["hookEventName"], "SessionStart")
+                text = output["additionalContext"]
+                self.assertIn("Pitloop override active: executor=codex reviewer=codex", text)
+                self.assertIn("expires ", text)
+                self.assertIn("clear with pitloop use --reset", text)
+                self.assertEqual(len(text.splitlines()), 1)
+
+    def test_reminder_uses_agy_system_message_shape(self):
+        self.save("agy", ttl="never")
+        steps = self.start("agy")["injectSteps"]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("expires never", steps[0]["systemMessage"]["systemMessage"])
+
+    def test_reminder_merges_with_rollover_handoff_banner(self):
+        self.save("codex")
+        handoff = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "HANDOFF BODY"}}
+        with patch("ocx.universal_hook.harness_hooks.handle_rollover_event", return_value=handoff):
+            text = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(text.startswith("Pitloop override active:"))
+        self.assertTrue(text.endswith("HANDOFF BODY"))
+        agy_handoff = {"injectSteps": [{"systemMessage": {"systemMessage": "HANDOFF BODY"}}]}
+        with patch("ocx.universal_hook.harness_hooks.handle_rollover_event", return_value=agy_handoff):
+            steps = self.start("agy")["injectSteps"]
+        self.assertEqual(len(steps), 2)
+        self.assertIn("override active", steps[0]["systemMessage"]["systemMessage"])
+        self.assertEqual(steps[1]["systemMessage"]["systemMessage"], "HANDOFF BODY")
+
+    def test_expired_override_is_not_announced(self):
+        self.save("codex", ttl="1h")
+        self.assertNotEqual(self.start(now_epoch=1.0), {})
+        far_future = 4_000_000_000.0
+        self.assertEqual(self.start(now_epoch=far_future), {})
+
+    def test_hook_exclude_paths_and_scope_suppress_reminder(self):
+        self.save("codex")
+        self.assertEqual(self.start(exclude_paths=[str(self.project)]), {})
+        self.save("codex", scope=str(self.root / "elsewhere"))
+        self.assertEqual(self.start(), {})
+        self.save("codex", scope=str(self.project))
+        self.assertNotEqual(self.start(), {})
+
+    def test_config_exclude_paths_suppress_reminder_unless_all(self):
+        self.config_path.write_text(json.dumps({"override": {"exclude_paths": [str(self.project)]}}), encoding="utf-8")
+        self.save("codex")
+        self.assertEqual(self.start(), {})
+        self.save("codex", ignore_excludes=True)
+        self.assertIn("all-paths", self.start()["hookSpecificOutput"]["additionalContext"])
+        self.save("codex", scope=str(self.project / "inner"))
+        (self.project / "inner").mkdir()
+        self.assertNotEqual(self.start(cwd=self.project / "inner"), {})
+
+    def test_other_events_never_get_a_reminder(self):
+        self.save("codex")
+        _, response = handle_universal_hook(
+            "stop", {"session_id": "s1", "cwd": str(self.project)}, harness="claude", env={},
+            cwd=self.project, state_dir=self.state, override_path=self.override_path,
+            config_path=self.config_path, spawn_clear=False,
+        )
+        self.assertNotIn("hookSpecificOutput", response)
+
+    def test_reminder_failure_never_breaks_the_hook(self):
+        self.save("codex")
+        with patch("ocx.universal_hook.load_active_override", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.start(), {})
 
 
 if __name__ == "__main__":
