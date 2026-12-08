@@ -62,9 +62,10 @@ class McpTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
-        env = mock.patch.dict(os.environ, GIT_ENV)
+        env = mock.patch.dict(os.environ, {**GIT_ENV, "PITLOOP_PROFILES_PATH": str(self.tmp / "no-profiles.toml")})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("PITLOOP_PROFILE", None)
         self.db = self.tmp / "ocx.db"
         self.state = self.tmp / "state.json"
         self.server = self.new_server()
@@ -1689,6 +1690,64 @@ class Round2FramingTests(McpTestCase):
         self.assertEqual(len(frames), 1)
         self.assertEqual(frames[0]["jsonrpc"], "2.0")
         self.assertEqual(frames[0]["result"]["stdin"], "''")  # the child saw /dev/null, not client bytes
+
+
+class ProfilePolicyTests(McpTestCase):
+    """mcp.* policy from the config applies to every tool call, with explicit paths still pinned."""
+
+    def server_with(self, payload: dict) -> PitloopMcpServer:
+        config = self.tmp / "policy.json"
+        config.write_text(json.dumps(payload), encoding="utf-8")
+        return PitloopMcpServer(
+            db_path=self.db, state_path=self.state, config_path=config,
+            skills_dir=self.tmp / "no-global-skills",
+            pool_runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+        )
+
+    def test_disabled_mcp_rejects_every_tool(self) -> None:
+        server = self.server_with({"mcp": {"enabled": False}})
+        repo = self.make_repo()
+        for name, arguments in (
+            ("pitloop_status", {}), ("pitloop_gate", {"task_id": "x"}),
+            ("pitloop_delegate", {"task_class": "research", "prompt": "p"}),
+            ("pitloop_dispatch", {"task_id": "t", "repo": str(repo), "goal": "g"}),
+        ):
+            with self.subTest(tool=name):
+                payload, is_error = self.call(name, arguments, server=server)
+                self.assertTrue(is_error)
+                self.assertIn("MCP tools are disabled", payload["error"])
+        self.assertFalse(self.db.exists())
+
+    def test_guard_requirements_reject_unguarded_dispatch(self) -> None:
+        server = self.server_with({"mcp": {"require_allowed_paths": True, "require_acceptance": True}})
+        repo = self.make_repo()
+        base = {"task_id": "guarded", "repo": str(repo), "goal": "Add a helper", "executor": "claude"}
+        payload, is_error = self.call("pitloop_dispatch", base, server=server)
+        self.assertTrue(is_error)
+        self.assertIn("allowed_paths", payload["error"])
+        payload, is_error = self.call("pitloop_dispatch", {**base, "allowed_paths": ["src/"]}, server=server)
+        self.assertTrue(is_error)
+        self.assertIn("acceptance_cmd", payload["error"])
+        payload, is_error = self.call("pitloop_dispatch", {**base, "allowed_paths": ["src/"], "acceptance_cmd": " "}, server=server)
+        self.assertTrue(is_error)
+        self.assertFalse(self.db.exists(), "a rejected dispatch must not cut anything")
+        payload, is_error = self.call(
+            "pitloop_dispatch", {**base, "allowed_paths": ["src/"], "acceptance_cmd": "true"}, server=server)
+        self.assertFalse(is_error, payload)
+
+    def test_default_config_keeps_dispatch_unguarded(self) -> None:
+        payload, is_error = self.call("pitloop_dispatch", {
+            "task_id": "free", "repo": str(self.make_repo()), "goal": "No guards needed", "executor": "claude"})
+        self.assertFalse(is_error, payload)
+
+    def test_gate_round_cap_follows_the_config(self) -> None:
+        repo = self.make_repo()
+        task = self.dispatch_task(repo, "capped")["task"]
+        self.commit_change(Path(task["worktree"]), "src/app.py")
+        server = self.server_with({"review": {"max_rounds_by_tier": {"2": 0}}})
+        payload, is_error = self.call("pitloop_gate", {"task_id": "capped", "run_review": True}, server=server)
+        self.assertTrue(is_error)
+        self.assertIn("exceeds the automated cap (0 for tier 2)", payload["error"])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import subprocess
 from typing import Any, Literal
 
 from .schema import BackendHandle, LaunchPlan
+from .workspace_profiles import worker_profile_env
 
 _HERDR_PROMPT_FLAGS = frozenset({
     "-p", "--print", "-i", "--prompt-interactive", "--prompt", "--message",
@@ -455,10 +456,13 @@ class ExecutorPoolBackend(RuntimeBackend):
             ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
             cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor, "--model", plan.model]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
-        plan_env = getattr(plan, "env", None) or {}
+        plan_env = dict(getattr(plan, "env", None) or {})
+        # The pane must write back to the same workspace profile's database.
+        for name, value in worker_profile_env().items():
+            plan_env.setdefault(name, value)
         env_prefix = " ".join(
             f"{name}={shlex.quote(str(plan_env[name]))}"
-            for name in ("OCX_PLANNER_PANE", "OCX_PLANNER_SESSION")
+            for name in ("OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH")
             if str(plan_env.get(name) or "").strip()
         )
         if env_prefix:

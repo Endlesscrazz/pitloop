@@ -47,6 +47,11 @@ def default_models_path() -> Path | None:
     configured = os.environ.get("OCX_MODELS_PATH")
     if configured is not None and configured.strip():
         return Path(configured.strip()).expanduser()
+    from .workspace_profiles import get_active_workspace_profile
+
+    active_profile = get_active_workspace_profile()
+    if active_profile is not None:
+        return active_profile.models_path
     primary = Path.home() / ".config" / "ocx" / "models.toml"
     fallback = Path.home() / ".config" / "pitloop" / "models.toml"
     if primary.is_file():

@@ -18,6 +18,15 @@ from ocx.shunt import evaluate_pre_tool_use
 from ocx.universal_hook import detect_harness_from_payload, handle_universal_hook
 
 
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory(prefix="universal-hook-profiles-")
+    unittest.addModuleCleanup(temporary.cleanup)
+    environment = patch.dict(os.environ, {"PITLOOP_PROFILES_PATH": str(Path(temporary.name) / "profiles.toml")})
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+    os.environ.pop("PITLOOP_PROFILE", None)
+
+
 class UniversalHookTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="universal-hook-")
@@ -309,6 +318,40 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
         self.save("codex")
         with patch("ocx.universal_hook.load_active_override", side_effect=RuntimeError("boom")):
             self.assertEqual(self.start(), {})
+
+
+class HookPolicyConfigTests(UniversalHookTests):
+    """The config's hooks/shunt switches gate the hook before any other work."""
+
+    def write_config(self, payload):
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_hooks_disabled_returns_nothing_for_every_event(self):
+        config = self.write_config({"hooks": {"enabled": False}})
+        self.assertTrue(self.call(self.read())[1], "control: the default config still denies")
+        self.assertEqual(self.call(self.read(), config_path=config)[1], {})
+        for event in ("session-start", "stop", "subagent-start", "subagent-stop"):
+            with self.subTest(event=event):
+                self.assertEqual(self.call({"cwd": str(self.root)}, event, config_path=config)[1], {})
+
+    def test_shunt_disabled_in_config_allows_the_read(self):
+        config = self.write_config({"shunt": {"enabled": False}})
+        self.assertEqual(self.call(self.read(), config_path=config)[1], {})
+
+    def test_rollover_disabled_skips_rollover_but_keeps_the_shunt(self):
+        config = self.write_config({"hooks": {"rollover_enabled": False}})
+        self.assertTrue(self.call(self.read(), config_path=config)[1])
+        for event in ("stop", "subagent-start", "subagent-stop", "session-start"):
+            with self.subTest(event=event), patch("ocx.universal_hook.harness_hooks.handle_rollover_event") as rollover:
+                self.assertEqual(self.call({"cwd": str(self.root)}, event, config_path=config)[1], {})
+                rollover.assert_not_called()
+
+    def test_unreadable_config_fails_open_to_defaults(self):
+        broken = self.root / "broken.json"
+        broken.write_text("{nope", encoding="utf-8")
+        self.assertTrue(self.call(self.read(), config_path=broken)[1])
 
 
 if __name__ == "__main__":

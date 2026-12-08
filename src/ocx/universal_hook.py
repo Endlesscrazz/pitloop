@@ -13,6 +13,7 @@ from . import harness_hooks
 from .active_override import load_active_override
 from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT
 from .schema import default_db_path
+from .workspace_profiles import WorkspaceProfile, activate_workspace_profile, resolve_workspace_profile
 from .shunt import evaluate_pre_tool_use, format_shunt_denial, record_shunt_event
 
 
@@ -40,6 +41,7 @@ def _override_reminder(
     config_path: Path | None,
     override_path: Path | None,
     now_epoch: float | None,
+    profile_name: str | None = None,
 ) -> dict[str, Any]:
     """Add a one-line active-override reminder to a SessionStart response."""
     if harness_hooks._is_excluded_cwd(cwd, exclude_paths, env) or harness_hooks._is_executor_session(cwd, env):
@@ -54,8 +56,9 @@ def _override_reminder(
     override = load_active_override(override_path, now=now, for_path=cwd, exclude_paths=cfg_excludes)
     if override is None:
         return response
+    profile_note = f" profile={profile_name}" if profile_name else ""
     reminder = (
-        f"Pitloop override active: {override.summary()} "
+        f"Pitloop override active{profile_note}: {override.summary()} "
         f"(expires {override.expiry_text()}; clear with pitloop use --reset)"
     )
     if harness == "agy":
@@ -103,53 +106,113 @@ def handle_universal_hook(
             "subagentstart": "subagent-start", "subagentstop": "subagent-stop",
         }.get(normalized, normalized)
         eff_env = os.environ if env is None else env
-        if normalized == "pre-tool":
-            effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
-            if harness_hooks._is_excluded_cwd(effective_cwd, exclude_paths, eff_env):
+        effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
+        profile = _resolve_hook_profile(effective_cwd, eff_env)
+        with activate_workspace_profile(profile):
+            cfg = _load_hook_config(config_path)
+            if cfg is not None and not cfg.hooks.enabled:
                 return resolved_harness, {}
-            if harness_hooks._is_executor_session(effective_cwd, eff_env):
-                return resolved_harness, {}
-            decision = evaluate_pre_tool_use(
-                payload, min_lines=min_lines, enabled=enabled,
-                cwd=Path(effective_cwd), harness=resolved_harness,
+            return resolved_harness, _handle_event(
+                normalized, payload, harness=resolved_harness, env=eff_env, effective_cwd=effective_cwd,
+                cfg=cfg, profile=profile, min_lines=min_lines, enabled=enabled, db_path=db_path,
+                exclude_paths=exclude_paths, state_dir=state_dir, threshold_pct=threshold_pct,
+                hard_cap_pct=hard_cap_pct, max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
+                pitloop_bin=pitloop_bin, now_epoch=now_epoch, config_path=config_path,
+                override_path=override_path,
             )
-            if decision.action != "block_redirect":
-                return resolved_harness, {}
-            # Do not create a missing database or delay the hook on a busy writer.
-            try:
-                database = Path(db_path) if db_path is not None else default_db_path()
-                connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
-                try:
-                    record_shunt_event(
-                        connection, action=decision.action, tool_name=decision.tool_name,
-                        file_path=decision.file_path, line_count=decision.line_count,
-                    )
-                finally:
-                    connection.close()
-            except Exception:
-                pass
-            return resolved_harness, format_shunt_denial(decision, resolved_harness)
-        if normalized == "pre-invocation":
-            normalized = "session-start"
-        if normalized in harness_hooks.SUPPORTED_ROLLOVER_EVENTS:
-            response = harness_hooks.handle_rollover_event(
-                resolved_harness, normalized, payload, env=eff_env,
-                exclude_paths=exclude_paths, state_dir=state_dir,
-                threshold_pct=threshold_pct, hard_cap_pct=hard_cap_pct,
-                max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
-                pitloop_bin=pitloop_bin, now_epoch=now_epoch,
-            )
-            if normalized == "session-start" and isinstance(response, dict):
-                try:
-                    response = _override_reminder(
-                        resolved_harness, response,
-                        cwd=str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env),
-                        exclude_paths=exclude_paths, env=eff_env,
-                        config_path=config_path, override_path=override_path, now_epoch=now_epoch,
-                    )
-                except Exception:
-                    pass
-            return resolved_harness, response
     except Exception:
         pass
     return resolved_harness, {}
+
+
+def _resolve_hook_profile(effective_cwd: str, env: Mapping[str, str]) -> WorkspaceProfile | None:
+    """Pick the workspace profile for a hook call; any failure falls back to the legacy paths."""
+    try:
+        return resolve_workspace_profile(target_path=effective_cwd, env=env)
+    except Exception:
+        return None
+
+
+def _load_hook_config(config_path: Path | None) -> Any:
+    """Load the active profile's config; None (defaults apply) when it cannot be read."""
+    try:
+        from .config import load_config
+
+        return load_config(config_path)
+    except Exception:
+        return None
+
+
+def _handle_event(
+    normalized: str,
+    payload: Mapping[str, Any],
+    *,
+    harness: str,
+    env: Mapping[str, str],
+    effective_cwd: str,
+    cfg: Any,
+    profile: WorkspaceProfile | None,
+    min_lines: int,
+    enabled: bool,
+    db_path: Path | None,
+    exclude_paths: Sequence[str],
+    state_dir: Path | None,
+    threshold_pct: int,
+    hard_cap_pct: int,
+    max_leeway_sec: float,
+    spawn_clear: bool,
+    pitloop_bin: str | None,
+    now_epoch: float | None,
+    config_path: Path | None,
+    override_path: Path | None,
+) -> dict[str, Any]:
+    if normalized == "pre-tool":
+        if harness_hooks._is_excluded_cwd(effective_cwd, exclude_paths, env):
+            return {}
+        if harness_hooks._is_executor_session(effective_cwd, env):
+            return {}
+        shunt_on = enabled and (cfg is None or cfg.shunt_enabled)
+        decision = evaluate_pre_tool_use(
+            payload, min_lines=min_lines, enabled=shunt_on,
+            cwd=Path(effective_cwd), harness=harness,
+        )
+        if decision.action != "block_redirect":
+            return {}
+        # Do not create a missing database or delay the hook on a busy writer.
+        try:
+            database = Path(db_path) if db_path is not None else default_db_path()
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+            try:
+                record_shunt_event(
+                    connection, action=decision.action, tool_name=decision.tool_name,
+                    file_path=decision.file_path, line_count=decision.line_count,
+                )
+            finally:
+                connection.close()
+        except Exception:
+            pass
+        return format_shunt_denial(decision, harness)
+    if normalized == "pre-invocation":
+        normalized = "session-start"
+    if normalized in harness_hooks.SUPPORTED_ROLLOVER_EVENTS:
+        if cfg is not None and not cfg.hooks.rollover_enabled:
+            return {}
+        response = harness_hooks.handle_rollover_event(
+            harness, normalized, payload, env=env,
+            exclude_paths=exclude_paths, state_dir=state_dir,
+            threshold_pct=threshold_pct, hard_cap_pct=hard_cap_pct,
+            max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
+            pitloop_bin=pitloop_bin, now_epoch=now_epoch,
+        )
+        if normalized == "session-start" and isinstance(response, dict):
+            try:
+                response = _override_reminder(
+                    harness, response, cwd=effective_cwd,
+                    exclude_paths=exclude_paths, env=env,
+                    config_path=config_path, override_path=override_path, now_epoch=now_epoch,
+                    profile_name=profile.name if profile is not None else None,
+                )
+            except Exception:
+                pass
+        return response
+    return {}

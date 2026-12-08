@@ -114,6 +114,14 @@ from .rollover import (
     record_subagent_stop,
     render_rollover_hook_config,
 )
+from .workspace_profiles import (
+    activate_workspace_profile,
+    add_workspace_profile,
+    get_active_workspace_profile,
+    load_workspace_profiles,
+    remove_workspace_profile,
+    resolve_workspace_profile,
+)
 from .profile_models import default_models_path, load_model_overrides, render_default_models_toml
 from .profile_manager import (
     ProfileError,
@@ -182,6 +190,17 @@ from .verifier import (
 VALID_LIFECYCLE_STATES = tuple(sorted(ALLOWED_TRANSITIONS.keys()))
 
 
+def _profile_suffix() -> str:
+    """' profile=<name>' for human output while a workspace profile is active, else ''."""
+    active = get_active_workspace_profile()
+    return f" profile={active.name}" if active is not None else ""
+
+
+def _profile_json() -> dict[str, str]:
+    active = get_active_workspace_profile()
+    return {"profile": active.name} if active is not None else {}
+
+
 def _open_store(db_path: Path) -> Any:
     # Load the parallel store implementation only when a command needs it.
     from .store import OcxStore
@@ -199,10 +218,11 @@ def _add_paths(parser: argparse.ArgumentParser, *, inherited: bool = False) -> N
         ("--db", default_db_path),
         ("--state-out", default_state_path),
     ):
+        # --db / --state-out default to None and resolve in main() once the workspace profile is active.
         parser.add_argument(
             flag,
             type=lambda value: Path(value).expanduser(),
-            default=argparse.SUPPRESS if inherited else default(),
+            default=argparse.SUPPRESS if inherited else (None if flag in ("--db", "--state-out") else default()),
             metavar="PATH",
         )
 
@@ -272,6 +292,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     _add_paths(parser)
+    parser.add_argument(
+        "-P", "--workspace-profile", "--profile", dest="workspace_profile", default=None, metavar="NAME",
+        help="Workspace profile to use (default: matched from the working directory; see 'pitloop profile list')",
+    )
     subparser_kwargs: dict[str, Any] = {"dest": "command", "required": True}
     if is_pitloop:
         subparser_kwargs["metavar"] = "{init,cut,run,verify,review,clean,status,loop,...}"
@@ -543,6 +567,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         elif name == "list":
             command.add_argument("--project", help="Filter by project")
             command.add_argument("--all", dest="include_archived", action="store_true", help="Include archived tasks")
+            command.add_argument("--all-profiles", dest="all_profiles", action="store_true", help="Read tasks from every workspace profile (read-only), labelled by profile")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "tokens":
             command.add_argument("--since", type=_since_date, help="Filter from YYYY-MM-DD")
@@ -794,6 +819,30 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             p_status = profile_sub.add_parser("status", help="Inspect installed profile source, managed paths, drift, and backups")
             p_status.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
             p_status.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_add = profile_sub.add_parser("add", help="Register a directory-selected workspace profile with its own config, models, override, and database")
+            p_add.add_argument("name", help="Profile name (a-z, 0-9, '_' or '-', up to 32 chars)")
+            p_add.add_argument("--match", dest="match_paths", action="append", default=[], metavar="PATH", help="Directory tree that selects this profile (repeatable)")
+            p_add.add_argument("--default", dest="make_default", action="store_true", help="Use this profile when no path matches")
+            p_add.add_argument("--enforce-opposite-vendor", dest="profile_enforce_opposite_vendor", action="store_true", help="Refuse same-vendor reviewers in this profile")
+            p_add.add_argument("--review-caps", dest="review_caps", metavar="1:0,2:1,3:2", help="Review round cap per tier")
+            p_add.add_argument("--disable-mcp", action="store_true", help="Reject every MCP tool call in this profile")
+            p_add.add_argument("--require-mcp-guards", action="store_true", help="Require allowed_paths and acceptance_cmd on pitloop_dispatch")
+            p_add.add_argument("--disable-hooks", action="store_true", help="Turn all universal hooks off in this profile")
+            p_add.add_argument("--db-path", dest="profile_db_path", type=lambda v: Path(v).expanduser(), help="Custom database path for this profile")
+            p_add.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_list = profile_sub.add_parser("list", help="List registered workspace profiles")
+            p_list.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_which = profile_sub.add_parser("which", help="Show which workspace profile applies to a path (default: current directory)")
+            p_which.add_argument("path", nargs="?", help="Path to resolve")
+            p_which.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_remove = profile_sub.add_parser("remove", help="Unregister a workspace profile (files are kept unless --purge)")
+            p_remove.add_argument("name", help="Profile name")
+            p_remove.add_argument("--purge", action="store_true", help="Also delete the profile's config, data, and cache files")
+            p_remove.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "loop":
             loop_sub = command.add_subparsers(dest="loop_action", required=True)
 
@@ -1035,12 +1084,13 @@ def _print_override(override: Any, *, as_json: bool, path: Path, action: str) ->
         print(json.dumps({
             "action": action,
             "path": str(path),
+            **_profile_json(),
             "active_override": override.to_dict() if override is not None else None,
         }, ensure_ascii=False))
     elif override is None:
-        print(f"No active override ({action}).")
+        print(f"No active override ({action}).{_profile_suffix()}")
     else:
-        print(f"Active override ({action}): {override.summary()}")
+        print(f"Active override ({action}): {override.summary()}{_profile_suffix()}")
         print(f"  expires: {override.expiry_text()}")
         print("  clear with: pitloop use --reset")
 
@@ -1255,6 +1305,9 @@ def _write_receipt_atomic(
         "task_id": task_id,
         "tier": tier,
     }
+    receipt_profile = get_active_workspace_profile()
+    if receipt_profile is not None:
+        body["profile"] = receipt_profile.name
     for key in ("verify", "review"):
         if key in existing and isinstance(existing[key], dict):
             body[key] = existing[key]
@@ -1867,6 +1920,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 "task_id": task.task_id,
                 "project": task.project,
                 **({"active_override": run_override_note} if run_override_note else {}),
+                **_profile_json(),
                 "executor": plan.executor,
                 "model": plan.model,
                 "effort": effective_effort,
@@ -1885,6 +1939,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     f"[dry-run] {task.project}/{task.task_id} · "
                     f"executor={plan.executor} model={plan.model} "
                     f"prompt={preview['prompt_mode']}({preview['prompt_bytes']}B) cwd={plan.cwd}"
+                    f"{_profile_suffix()}"
                 )
             return 0
 
@@ -1945,6 +2000,7 @@ def _run(arguments: argparse.Namespace) -> int:
             )
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
+                **_profile_json(),
                 "task": updated.to_dict(),
                 "backend": "pool",
                 "pane_id": handle.pane_id,
@@ -1957,6 +2013,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 print(
                     f"Running {updated.project}/{updated.task_id} via pool "
                     f"(pane {handle.pane_id}) · executor={updated.executor} model={updated.model} state={updated.state}"
+                    f"{_profile_suffix()}"
                 )
             return 0
 
@@ -2089,7 +2146,7 @@ def _run(arguments: argparse.Namespace) -> int:
         if not arguments.json:
             mode_tag = " · restricted" if effective_restricted else ""
             print(
-                f"▸ ocx2 · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}\n"
+                f"▸ ocx2 · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}{_profile_suffix()}\n"
                 f"  cwd: {plan.cwd}",
                 flush=True,
             )
@@ -2121,6 +2178,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
     payload = {
         **({"active_override": run_override_note} if run_override_note else {}),
+        **_profile_json(),
         "task": updated.to_dict(),
         "backend": handle.backend,
         "pane_id": handle.pane_id,
@@ -2139,6 +2197,7 @@ def _run(arguments: argparse.Namespace) -> int:
         print(
             f"Running {updated.project}/{updated.task_id} via {handle.backend} "
             f"({location}) · executor={updated.executor} model={updated.model} state={updated.state}"
+            f"{_profile_suffix()}"
         )
     return 0
 
@@ -2492,6 +2551,9 @@ def _review(arguments: argparse.Namespace) -> int:
             if not arguments.json:
                 print(f"override active: {review_override_note}")
         review_spec = resolve_project_review_spec(cfg, task.project)
+        effective_enforce = bool(getattr(arguments, "enforce_opposite_vendor", False)) or bool(
+            review_spec.enforce_opposite_vendor
+        )
         tier_cap = review_spec.max_rounds_by_tier.get(task.tier, default_max_rounds_for_tier(task.tier))
         run_critic, tier_note = should_run_critic(task.tier, force=arguments.force)
         if tier_cap == 0 and not arguments.force and not has_override:
@@ -2677,12 +2739,12 @@ def _review(arguments: argparse.Namespace) -> int:
             excluded_paths=excluded_paths, exclude_globs=effective_excludes,
             changed_files=reviewable_files,
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
-            enforce_opposite_vendor=bool(getattr(arguments, "enforce_opposite_vendor", False)),
+            enforce_opposite_vendor=effective_enforce,
         )
         review_id = save_critic_review(machine.connection, report)
         machine.connection.commit()
         same_family_override = False
-        if override_applied and not getattr(arguments, "enforce_opposite_vendor", False):
+        if override_applied and not effective_enforce:
             try:
                 same_family_override = (
                     resolve_harness_spec(task.executor, custom=cfg.harnesses)[0].family
@@ -3119,7 +3181,63 @@ def _clean(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _tasks_readonly(db_path: Path, *, project: str | None, include_archived: bool) -> list[Any]:
+    """Read one database without creating or migrating it; missing or unreadable means no tasks."""
+    from .state_machine import _managed_task
+
+    if not Path(db_path).is_file():
+        return []
+    try:
+        connection = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return []
+    try:
+        connection.row_factory = sqlite3.Row
+        clauses, parameters = [], []
+        if project is not None:
+            clauses.append("project = ?")
+            parameters.append(project)
+        if not include_archived:
+            clauses.append("state != 'archived'")
+        query = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(clauses) if clauses else "")
+        query += " ORDER BY updated_at DESC, project, task_id"
+        return [_managed_task(row) for row in connection.execute(query, parameters)]
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+
+
+def _list_all_profiles(arguments: argparse.Namespace, profiles: dict[str, Any]) -> int:
+    rows: list[tuple[str, Any]] = []
+    for name in sorted(profiles):
+        for task in _tasks_readonly(
+            profiles[name].db_path, project=arguments.project, include_archived=arguments.include_archived,
+        ):
+            rows.append((name, task))
+    if arguments.json:
+        print(json.dumps([{**task.to_dict(), "profile": name} for name, task in rows], ensure_ascii=False))
+        return 0
+    print(f"profiles={','.join(sorted(profiles))}")
+    if not rows:
+        print("No managed tasks" + (f" for {arguments.project}." if arguments.project else "."))
+        return 0
+    table = [("PROFILE", "STATE", "PROJECT", "TASK", "EXECUTOR", "PANE", "BRANCH")]
+    table.extend(
+        (f"[{name}]", task.state, task.project, task.task_id, task.executor, task.herdr_pane_id or "-", task.branch)
+        for name, task in rows
+    )
+    widths = [max(len(row[index]) for row in table) for index in range(6)]
+    for row in table:
+        print("  ".join(value.ljust(widths[index]) if index < 6 else value for index, value in enumerate(row)))
+    return 0
+
+
 def _list(arguments: argparse.Namespace) -> int:
+    if getattr(arguments, "all_profiles", False):
+        _, all_profiles = load_workspace_profiles()
+        if all_profiles:
+            return _list_all_profiles(arguments, all_profiles)
     _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
     with _open_machine(arguments.db, arguments.state_out) as machine:
         tasks = machine.list_tasks(
@@ -3132,6 +3250,9 @@ def _list(arguments: argparse.Namespace) -> int:
     list_override = _override_for(Path.cwd(), getattr(arguments, "config_path", None))
     if list_override is not None:
         print(f"override active: {list_override.banner()}")
+    list_profile = get_active_workspace_profile()
+    if list_profile is not None:
+        print(f"profile={list_profile.name}")
     if not tasks:
         print("No managed tasks" + (f" for {arguments.project}." if arguments.project else "."))
         return 0
@@ -4345,8 +4466,97 @@ def _goal(arguments: argparse.Namespace) -> int:
     raise ValueError(f"Unknown goal action: {action}")
 
 
+def _parse_review_caps(text: str) -> dict[str, int]:
+    caps: dict[str, int] = {}
+    for part in text.split(","):
+        tier, sep, rounds = part.strip().partition(":")
+        if not sep or not rounds.strip().isdigit():
+            raise ValueError(f"--review-caps must look like 1:0,2:1,3:2 (got {text!r})")
+        caps[tier.strip()] = int(rounds)
+    return caps
+
+
+def _workspace_profile_action(arguments: argparse.Namespace) -> int:
+    action = arguments.profile_action
+    if action == "add":
+        overrides: dict[str, Any] = {}
+        review: dict[str, Any] = {}
+        if arguments.profile_enforce_opposite_vendor:
+            review["enforce_opposite_vendor"] = True
+        if arguments.review_caps:
+            review["max_rounds_by_tier"] = _parse_review_caps(arguments.review_caps)
+        if review:
+            overrides["review"] = review
+        if arguments.disable_hooks:
+            overrides["hooks"] = {"enabled": False}
+        mcp: dict[str, Any] = {}
+        if arguments.disable_mcp:
+            mcp["enabled"] = False
+        if arguments.require_mcp_guards:
+            mcp.update({"require_allowed_paths": True, "require_acceptance": True})
+        if mcp:
+            overrides["mcp"] = mcp
+        result = add_workspace_profile(
+            arguments.name,
+            match_paths=[str(Path(item).expanduser().resolve()) for item in arguments.match_paths],
+            is_default=bool(arguments.make_default),
+            config_overrides=overrides,
+            custom_paths={"db_path": arguments.profile_db_path} if arguments.profile_db_path else None,
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            profile = result["profile"]
+            print(f"Added workspace profile '{profile['name']}' · match={', '.join(profile['match_paths']) or '-'}")
+            print(f"  [registry] {result['profiles_path']}")
+            for created in result["created_files"]:
+                print(f"  [created ] {created}")
+            print(f"  [db      ] {profile['db_path']}")
+            print(f"undo: {result['undo_command']}")
+        return 0
+    if action == "list":
+        default_name, profiles = load_workspace_profiles()
+        if arguments.json:
+            print(json.dumps({
+                "default_profile": default_name,
+                "profiles": [profiles[name].to_dict() for name in sorted(profiles)],
+            }, ensure_ascii=False))
+        elif not profiles:
+            print("No workspace profiles registered (legacy single-profile paths in use).")
+        else:
+            for name in sorted(profiles):
+                marker = " (default)" if name == default_name else ""
+                print(f"{name}{marker} · match={', '.join(profiles[name].match_paths) or '-'} · db={profiles[name].db_path}")
+        return 0
+    if action == "which":
+        target = Path(arguments.path).expanduser() if arguments.path else Path.cwd()
+        profile = resolve_workspace_profile(explicit=arguments.workspace_profile, target_path=target)
+        if arguments.json:
+            print(json.dumps({
+                "path": str(target),
+                "profile": profile.to_dict() if profile is not None else None,
+            }, ensure_ascii=False))
+        elif profile is None:
+            print(f"No workspace profile applies to {target} (legacy single-profile paths in use).")
+        else:
+            print(f"{profile.name} · db={profile.db_path} · config={profile.config_path}")
+        return 0
+    if action == "remove":
+        result = remove_workspace_profile(arguments.name, purge=bool(arguments.purge))
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            kept = "purged " + str(len(result["purged"])) + " path(s)" if arguments.purge else "files kept (use --purge to delete them)"
+            print(f"Removed workspace profile '{result['removed']}' · {kept}")
+            print(f"undo: {result['undo_command']}")
+        return 0
+    raise ProfileError(f"Unknown profile action: {action}")
+
+
 def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
+    if action in ("add", "list", "which", "remove"):
+        return _workspace_profile_action(arguments)
     if action == "init":
         result = init_profile(
             arguments.profile_dir,
@@ -4783,7 +4993,7 @@ def _hook(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def serve_stdio(*, db_path: Path, state_out: Path) -> int:
+def serve_stdio(*, db_path: Path | None = None, state_out: Path | None = None) -> int:
     """Bind the MCP server to isolated protocol streams and explicit state paths."""
     from .mcp_server import PitloopMcpServer, isolate_stdio
 
@@ -4876,7 +5086,7 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "hook":
         return _hook(arguments)
     if arguments.command == "mcp":
-        return serve_stdio(db_path=arguments.db, state_out=arguments.state_out)
+        return serve_stdio(db_path=arguments.db, state_out=arguments.state_out)  # None = follow the per-call profile
     if arguments.command == "init":
         return _init(arguments)
     if arguments.command == "sync":
@@ -4998,17 +5208,38 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     if arguments.command == "hook":
         return _hook(arguments)
     try:
-        active_custom = None
-        cfg_override = getattr(arguments, "config_path", None)
-        skip_preload = (
-            arguments.command == "config"
-            and getattr(arguments, "init", False)
-            and getattr(arguments, "overwrite", False)
+        active_wp = None
+        manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
+            "add", "list", "which", "remove",
         )
-        if not skip_preload and cfg_override is not None and Path(cfg_override).is_file():
-            active_custom = load_config(cfg_override).harnesses
-        with use_custom_harnesses(active_custom):
-            return _dispatch_command(arguments)
+        if arguments.command != "mcp" and not manages_registry:
+            if arguments.command == "cut" and getattr(arguments, "repo", None):
+                target_path: Path = Path(arguments.repo).expanduser()
+            else:
+                target_path = Path.cwd()
+            active_wp = resolve_workspace_profile(
+                explicit=getattr(arguments, "workspace_profile", None), target_path=target_path,
+            )
+        with activate_workspace_profile(active_wp):
+            if arguments.command != "mcp":
+                # Explicit --db/--state-out win; otherwise follow the active profile (or legacy paths).
+                if getattr(arguments, "db", None) is None:
+                    arguments.db = default_db_path()
+                if getattr(arguments, "state_out", None) is None:
+                    arguments.state_out = default_state_path()
+            active_custom = None
+            cfg_override = getattr(arguments, "config_path", None)
+            if cfg_override is None and active_wp is not None:
+                cfg_override = default_config_path()
+            skip_preload = (
+                arguments.command == "config"
+                and getattr(arguments, "init", False)
+                and getattr(arguments, "overwrite", False)
+            )
+            if not skip_preload and cfg_override is not None and Path(cfg_override).is_file():
+                active_custom = load_config(cfg_override).harnesses
+            with use_custom_harnesses(active_custom):
+                return _dispatch_command(arguments)
     except (
         OSError,
         subprocess.SubprocessError,

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from .schema import ExecutorKind, LaunchPlan, TaskContract
+from .workspace_profiles import worker_profile_env
 
 from .harnesses import HarnessSpec, resolve_harness_spec
 
@@ -104,6 +105,7 @@ def build_worker_env(
         worker_env["OCX_DB_PATH"] = str(db_path)
     if state_path is not None:
         worker_env["OCX_STATE_PATH"] = str(state_path)
+    worker_env.update(worker_profile_env(source))
     return worker_env
 
 

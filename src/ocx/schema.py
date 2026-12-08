@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Literal
 import os
 
+from .workspace_profiles import get_active_workspace_profile
+
 TaskState = Literal["needs_you", "ready_to_merge", "running", "failed"]
 LifecycleState = Literal[
     "queued",
@@ -53,12 +55,18 @@ DEFAULT_LOGS_DIR = Path.home() / ".claude" / "logs"
 
 def default_db_path() -> Path:
     env_val = os.environ.get("OCX_DB_PATH")
-    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "ocx.db"
+    if env_val:
+        return Path(env_val).expanduser()
+    profile = get_active_workspace_profile()
+    return profile.db_path if profile is not None else DEFAULT_DATA_DIR / "ocx.db"
 
 
 def default_state_path() -> Path:
     env_val = os.environ.get("OCX_STATE_PATH")
-    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "state.json"
+    if env_val:
+        return Path(env_val).expanduser()
+    profile = get_active_workspace_profile()
+    return profile.state_path if profile is not None else DEFAULT_DATA_DIR / "state.json"
 
 
 def default_logs_dir() -> Path:
@@ -531,13 +539,17 @@ class ReviewSpec:
     max_rounds_by_tier: dict[int, int] = field(default_factory=lambda: {1: 1, 2: 2, 3: 3})
     evidence_bloat_ratio: float = 5.0
     evidence_bloat_min_files: int = 25
+    enforce_opposite_vendor: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "max_rounds_by_tier": {str(k): int(v) for k, v in sorted(self.max_rounds_by_tier.items())},
             "evidence_bloat_ratio": float(self.evidence_bloat_ratio),
             "evidence_bloat_min_files": int(self.evidence_bloat_min_files),
         }
+        if self.enforce_opposite_vendor:  # emitted only when set, so default configs round-trip unchanged
+            payload["enforce_opposite_vendor"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -548,6 +560,33 @@ class OverrideSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return {"exclude_paths": list(self.exclude_paths)}
+
+
+@dataclass(frozen=True)
+class HooksSpec:
+    """Per-profile switches for the universal harness hooks."""
+
+    enabled: bool = True
+    rollover_enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"enabled": self.enabled, "rollover_enabled": self.rollover_enabled}
+
+
+@dataclass(frozen=True)
+class McpSpec:
+    """Per-profile policy for the MCP tool surface."""
+
+    enabled: bool = True
+    require_allowed_paths: bool = False
+    require_acceptance: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "require_allowed_paths": self.require_allowed_paths,
+            "require_acceptance": self.require_acceptance,
+        }
 
 
 @dataclass(frozen=True)
@@ -572,6 +611,8 @@ class OcxConfig:
     routing_min_bucket_samples: int = 5
     review: ReviewSpec = field(default_factory=ReviewSpec)
     override: OverrideSpec = field(default_factory=OverrideSpec)
+    hooks: HooksSpec = field(default_factory=HooksSpec)
+    mcp: McpSpec = field(default_factory=McpSpec)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -599,6 +640,10 @@ class OcxConfig:
         }
         if self.override.exclude_paths:
             payload["override"] = self.override.to_dict()
+        if self.hooks != HooksSpec():
+            payload["hooks"] = self.hooks.to_dict()
+        if self.mcp != McpSpec():
+            payload["mcp"] = self.mcp.to_dict()
         if self.harnesses:
             payload["harnesses"] = dict(self.harnesses)
         if (
@@ -983,7 +1028,10 @@ CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status, repo, domain);
 
 def default_diagnostics_path() -> Path:
     env_val = os.environ.get("OCX_DIAGNOSTICS_PATH")
-    return Path(env_val).expanduser() if env_val else DEFAULT_DATA_DIR / "diagnostics.jsonl"
+    if env_val:
+        return Path(env_val).expanduser()
+    profile = get_active_workspace_profile()
+    return profile.diagnostics_path if profile is not None else DEFAULT_DATA_DIR / "diagnostics.jsonl"
 
 
 def record_diagnostic(

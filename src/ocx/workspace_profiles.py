@@ -1,0 +1,421 @@
+"""Directory-selected workspace profiles: isolated config, models, override, and database per tree.
+
+A registry file (`profiles.toml`) maps working directories to named profiles. Each profile owns its
+own `config.json`, `models.toml`, `active-override.json`, `pitloop.db`, `state.json`, and diagnostics
+log. With no registry file, nothing here activates and the legacy single-profile paths apply.
+
+This module only uses the standard library so `schema`, `config`, and the other path getters can import
+it without creating an import cycle.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import tempfile
+import tomllib
+from typing import Any
+
+PROFILES_PATH_ENV = "PITLOOP_PROFILES_PATH"
+PROFILE_ENV = "PITLOOP_PROFILE"
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+_PATH_KEYS = ("config_path", "models_path", "db_path", "state_path", "diagnostics_path", "override_path")
+_PROFILE_KEYS = frozenset({"match_paths", *_PATH_KEYS})
+
+
+def default_profiles_registry_path() -> Path:
+    configured = (os.environ.get(PROFILES_PATH_ENV) or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".config" / "pitloop" / "profiles.toml"
+
+
+@dataclass(frozen=True)
+class WorkspaceProfile:
+    name: str
+    match_paths: tuple[str, ...]
+    config_path: Path
+    models_path: Path
+    db_path: Path
+    state_path: Path
+    diagnostics_path: Path
+    override_path: Path
+    is_default: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "match_paths": list(self.match_paths),
+            "config_path": str(self.config_path),
+            "models_path": str(self.models_path),
+            "db_path": str(self.db_path),
+            "state_path": str(self.state_path),
+            "diagnostics_path": str(self.diagnostics_path),
+            "override_path": str(self.override_path),
+            "is_default": self.is_default,
+        }
+
+
+def _validate_name(name: Any) -> str:
+    if not isinstance(name, str) or not PROFILE_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid workspace profile name {name!r}: use 1-32 chars of a-z, 0-9, '_' or '-', starting with a letter or digit"
+        )
+    return name
+
+
+def _default_paths(name: str, home: Path) -> dict[str, Path]:
+    config_dir = home / ".config" / "pitloop" / "profiles" / name
+    data_dir = home / ".local" / "share" / "pitloop" / "profiles" / name
+    cache_dir = home / ".cache" / "pitloop" / "profiles" / name
+    return {
+        "config_path": config_dir / "config.json",
+        "models_path": config_dir / "models.toml",
+        "db_path": data_dir / "pitloop.db",
+        "state_path": data_dir / "state.json",
+        "diagnostics_path": data_dir / "diagnostics.jsonl",
+        "override_path": cache_dir / "active-override.json",
+    }
+
+
+def _build_profile(name: str, table: Mapping[str, Any], *, home: Path, is_default: bool) -> WorkspaceProfile:
+    _validate_name(name)
+    if not isinstance(table, Mapping):
+        raise ValueError(f"profiles.{name} must be a table")
+    unknown = set(table) - _PROFILE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown profiles.{name} setting: {sorted(map(str, unknown))[0]}")
+    raw_matches = table.get("match_paths", [])
+    if not isinstance(raw_matches, list) or any(not isinstance(item, str) or not item.strip() for item in raw_matches):
+        raise ValueError(f"profiles.{name}.match_paths must be a list of non-empty path strings")
+    paths = _default_paths(name, home)
+    for key in _PATH_KEYS:
+        if key in table:
+            value = table[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"profiles.{name}.{key} must be a non-empty path string")
+            paths[key] = Path(value.strip()).expanduser()
+    return WorkspaceProfile(
+        name=name,
+        match_paths=tuple(item.strip() for item in raw_matches),
+        is_default=is_default,
+        **paths,
+    )
+
+
+def _read_registry_raw(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"Cannot read workspace profile registry {path}: {error}") from error
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"Invalid workspace profile registry {path}: {error}") from error
+    unknown = set(data) - {"default_profile", "profiles"}
+    if unknown:
+        raise ValueError(f"Unknown workspace profile registry key: {sorted(unknown)[0]}")
+    return data
+
+
+def _profiles_from_raw(raw: Mapping[str, Any], home: Path) -> tuple[str | None, dict[str, WorkspaceProfile]]:
+    default_name = raw.get("default_profile")
+    if default_name is not None:
+        default_name = _validate_name(default_name)
+    tables = raw.get("profiles", {})
+    if not isinstance(tables, Mapping):
+        raise ValueError("profiles must be a table of profile tables")
+    profiles = {
+        name: _build_profile(name, table, home=home, is_default=(name == default_name))
+        for name, table in tables.items()
+    }
+    if default_name is not None and default_name not in profiles:
+        raise ValueError(f"default_profile {default_name!r} is not defined under [profiles]")
+    return default_name, profiles
+
+
+def load_workspace_profiles(path: Path | None = None) -> tuple[str | None, dict[str, WorkspaceProfile]]:
+    """Return (default_profile, profiles_by_name); (None, {}) when the registry file is absent."""
+    source = default_profiles_registry_path() if path is None else Path(path)
+    if not source.is_file():
+        return None, {}
+    return _profiles_from_raw(_read_registry_raw(source), Path.home())
+
+
+def _resolved(value: Path | str) -> Path:
+    return Path(os.path.expanduser(str(value))).resolve()
+
+
+def match_workspace_profile(
+    profiles: Mapping[str, WorkspaceProfile], target_path: Path | str | None = None,
+) -> WorkspaceProfile | None:
+    """Longest resolved match_paths prefix wins; ties break on profile name ascending."""
+    candidate = _resolved(target_path if target_path is not None else Path.cwd())
+    best: tuple[int, str] | None = None
+    for name in sorted(profiles):
+        for raw_root in profiles[name].match_paths:
+            root = _resolved(raw_root)
+            if candidate == root or root in candidate.parents:
+                key = (-len(root.parts), name)
+                if best is None or key < best:
+                    best = key
+    return profiles[best[1]] if best is not None else None
+
+
+def resolve_workspace_profile(
+    *,
+    explicit: str | None = None,
+    target_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    profiles_path: Path | None = None,
+) -> WorkspaceProfile | None:
+    """Pick the workspace profile: explicit name, PITLOOP_PROFILE, path match, default, or None."""
+    source_env = os.environ if env is None else env
+    if profiles_path is None and (source_env.get(PROFILES_PATH_ENV) or "").strip():
+        profiles_path = Path(source_env[PROFILES_PATH_ENV].strip()).expanduser()
+    default_name, profiles = load_workspace_profiles(profiles_path)
+    requested = (explicit or "").strip() or (source_env.get(PROFILE_ENV) or "").strip()
+    if requested:
+        if requested not in profiles:
+            raise ValueError(f"Unknown workspace profile: {requested!r}")
+        return profiles[requested]
+    if not profiles:
+        return None
+    matched = match_workspace_profile(profiles, target_path)
+    if matched is not None:
+        return matched
+    if default_name is not None:
+        return profiles[default_name]
+    return None
+
+
+_ACTIVE_WORKSPACE_PROFILE: ContextVar[WorkspaceProfile | None] = ContextVar(
+    "_ACTIVE_WORKSPACE_PROFILE", default=None
+)
+
+
+def get_active_workspace_profile() -> WorkspaceProfile | None:
+    return _ACTIVE_WORKSPACE_PROFILE.get()
+
+
+@contextmanager
+def activate_workspace_profile(profile: WorkspaceProfile | None) -> Iterator[WorkspaceProfile | None]:
+    token = _ACTIVE_WORKSPACE_PROFILE.set(profile)
+    try:
+        yield profile
+    finally:
+        _ACTIVE_WORKSPACE_PROFILE.reset(token)
+
+
+def worker_profile_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Env entries that pin a worker process to the active (or inherited) workspace profile."""
+    env = os.environ if source is None else source
+    active = get_active_workspace_profile()
+    name = active.name if active is not None else (env.get(PROFILE_ENV) or "").strip()
+    if not name:
+        return {}
+    result = {PROFILE_ENV: name}
+    registry = (env.get(PROFILES_PATH_ENV) or os.environ.get(PROFILES_PATH_ENV) or "").strip()
+    if registry:
+        result[PROFILES_PATH_ENV] = registry
+    return result
+
+
+# ---------------------------------------------------------------- registry writers
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _render_registry(raw: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+    default_name = raw.get("default_profile")
+    if default_name:
+        lines.append(f"default_profile = {_toml_str(str(default_name))}")
+    for name in sorted(raw.get("profiles", {})):
+        table = raw["profiles"][name]
+        lines.append("")
+        lines.append(f"[profiles.{name}]")
+        matches = ", ".join(_toml_str(str(item)) for item in table.get("match_paths", []))
+        lines.append(f"match_paths = [{matches}]")
+        for key in _PATH_KEYS:
+            if key in table:
+                lines.append(f"{key} = {_toml_str(str(table[key]))}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def _atomic_write_text(destination: Path, text: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _write_registry(path: Path, raw: Mapping[str, Any]) -> Path | None:
+    """Atomically replace the registry; copy any existing file to a timestamped .bak first."""
+    backup: Path | None = None
+    if path.is_file():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = path.with_name(f"{path.name}.{stamp}.bak")
+        shutil.copy2(path, backup)
+    _atomic_write_text(path, _render_registry(raw))
+    return backup
+
+
+def add_workspace_profile(
+    name: str,
+    *,
+    match_paths: list[str] | tuple[str, ...] = (),
+    is_default: bool = False,
+    config_overrides: Mapping[str, Any] | None = None,
+    models_text: str | None = None,
+    custom_paths: Mapping[str, Path | str] | None = None,
+    profiles_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Register a profile, create its config.json and models.toml when missing, and report an undo."""
+    _validate_name(name)
+    target = default_profiles_registry_path() if profiles_path is None else Path(profiles_path)
+    raw = _read_registry_raw(target)
+    tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
+    if name in tables:
+        raise ValueError(f"Workspace profile {name!r} already exists; remove it first or choose another name")
+    matches = [str(item).strip() for item in match_paths]
+    if any(not item for item in matches):
+        raise ValueError("--match paths must be non-empty")
+    table: dict[str, Any] = {"match_paths": matches}
+    custom = dict(custom_paths or {})
+    unknown = set(custom) - set(_PATH_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown custom profile path: {sorted(unknown)[0]}")
+    if home_dir is not None:
+        for key, value in _default_paths(name, Path(home_dir)).items():
+            table[key] = str(value)
+    for key, value in custom.items():
+        table[key] = str(value)
+    tables[name] = table
+    new_raw: dict[str, Any] = {"profiles": tables}
+    default_name = raw.get("default_profile")
+    if is_default:
+        default_name = name
+    if default_name:
+        new_raw["default_profile"] = default_name
+    _, parsed = _profiles_from_raw(new_raw, Path.home())  # validate before any write
+    profile = parsed[name]
+
+    from .config import _parse_config  # lazy: config imports schema, which imports this module
+    from .harnesses import BUILTIN_HARNESS_SPECS
+    from .profile_models import render_default_models_toml
+
+    validated_config = _parse_config(dict(config_overrides or {}))
+    created: list[str] = []
+    if not profile.config_path.exists():
+        profile.config_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            profile.config_path,
+            json.dumps(validated_config.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        )
+        created.append(str(profile.config_path))
+    if not profile.models_path.exists():
+        text = models_text if models_text is not None else render_default_models_toml(BUILTIN_HARNESS_SPECS)
+        _atomic_write_text(profile.models_path, text)
+        created.append(str(profile.models_path))
+    backup = _write_registry(target, new_raw)
+    return {
+        "profile": profile.to_dict(),
+        "profiles_path": str(target),
+        "created_files": created,
+        "backup_path": str(backup) if backup is not None else None,
+        "undo_command": f"pitloop profile remove {name}",
+    }
+
+
+def _purge_targets(profile: WorkspaceProfile) -> tuple[list[Path], list[Path]]:
+    """Return (directories to delete, individual files to delete) for a purge.
+
+    A directory is removed whole only when it follows the default layout (.../profiles/<name>),
+    so a custom path never takes a shared parent directory with it.
+    """
+    directories: list[Path] = []
+    files: list[Path] = []
+    candidates = {
+        profile.config_path: [profile.config_path],
+        profile.models_path: [profile.models_path],
+        profile.db_path: [profile.db_path, Path(f"{profile.db_path}-wal"), Path(f"{profile.db_path}-shm")],
+        profile.state_path: [profile.state_path],
+        profile.diagnostics_path: [profile.diagnostics_path],
+        profile.override_path: [profile.override_path],
+    }
+    for anchor, owned in candidates.items():
+        parent = anchor.parent
+        if parent.name == profile.name and parent.parent.name == "profiles":
+            if parent not in directories:
+                directories.append(parent)
+        else:
+            files.extend(owned)
+    return directories, files
+
+
+def remove_workspace_profile(
+    name: str, *, purge: bool = False, profiles_path: Path | None = None,
+) -> dict[str, Any]:
+    """Unregister a profile; delete its files only with purge=True."""
+    _validate_name(name)
+    target = default_profiles_registry_path() if profiles_path is None else Path(profiles_path)
+    raw = _read_registry_raw(target)
+    tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
+    if name not in tables:
+        raise ValueError(f"Unknown workspace profile: {name!r}")
+    _, before = _profiles_from_raw(raw, Path.home())
+    profile = before[name]
+    del tables[name]
+    new_raw: dict[str, Any] = {"profiles": tables}
+    if raw.get("default_profile") and raw["default_profile"] != name:
+        new_raw["default_profile"] = raw["default_profile"]
+    backup = _write_registry(target, new_raw)
+    purged: list[str] = []
+    if purge:
+        directories, files = _purge_targets(profile)
+        for directory in directories:
+            if directory.is_dir():
+                shutil.rmtree(directory)
+                purged.append(str(directory))
+        for item in files:
+            if item.is_file():
+                item.unlink()
+                purged.append(str(item))
+    undo_parts = ["pitloop", "profile", "add", shlex.quote(name)]
+    for item in profile.match_paths:
+        undo_parts += ["--match", shlex.quote(item)]
+    if raw.get("default_profile") == name:
+        undo_parts.append("--default")
+    return {
+        "removed": name,
+        "purged": purged,
+        "profiles_path": str(target),
+        "backup_path": str(backup) if backup is not None else None,
+        "undo_command": " ".join(undo_parts),
+    }

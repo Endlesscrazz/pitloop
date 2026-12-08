@@ -12,16 +12,20 @@ import tempfile
 from typing import Any
 
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
-from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig, OverrideSpec, ReviewSpec
+from ocx.schema import BudgetSpec, ContainerSpec, HooksSpec, McpSpec, OcxConfig, OverrideSpec, ReviewSpec
+from ocx.workspace_profiles import get_active_workspace_profile
 
-_REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files"})
+_REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files", "enforce_opposite_vendor"})
 _REVIEW_TIERS = (1, 2, 3)
 _MAX_REVIEW_ROUNDS = 5
 
 
 def default_config_path() -> Path:
     configured = os.environ.get("OCX_CONFIG_PATH")
-    return Path(configured).expanduser() if configured else Path.home() / ".config" / "ocx" / "config.json"
+    if configured:
+        return Path(configured).expanduser()
+    profile = get_active_workspace_profile()
+    return profile.config_path if profile is not None else Path.home() / ".config" / "ocx" / "config.json"
 
 
 def _object(value: Any, label: str) -> dict[str, Any]:
@@ -73,6 +77,10 @@ def _review_overrides(value: Any, label: str) -> dict[str, Any]:
     if "evidence_bloat_min_files" in values:
         _integer(values["evidence_bloat_min_files"], f"{label}.evidence_bloat_min_files", 1)
         result["evidence_bloat_min_files"] = values["evidence_bloat_min_files"]
+    if "enforce_opposite_vendor" in values:
+        if type(values["enforce_opposite_vendor"]) is not bool:
+            raise ValueError(f"{label}.enforce_opposite_vendor must be a boolean")
+        result["enforce_opposite_vendor"] = values["enforce_opposite_vendor"]
     return result
 
 
@@ -82,6 +90,7 @@ def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
         max_rounds_by_tier=rounds,
         evidence_bloat_ratio=overrides.get("evidence_bloat_ratio", base.evidence_bloat_ratio),
         evidence_bloat_min_files=overrides.get("evidence_bloat_min_files", base.evidence_bloat_min_files),
+        enforce_opposite_vendor=overrides.get("enforce_opposite_vendor", base.enforce_opposite_vendor),
     )
 
 
@@ -90,6 +99,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged = OcxConfig().to_dict()
     merged.setdefault("harnesses", {})
     merged.setdefault("override", {"exclude_paths": []})
+    merged.setdefault("hooks", HooksSpec().to_dict())
+    merged.setdefault("mcp", McpSpec().to_dict())
     merged.setdefault("routing", {
         "allowed_subagent_families": [],
         "escalate_below_pass_rate": 0.60,
@@ -179,6 +190,10 @@ def _parse_config(payload: Any) -> OcxConfig:
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
+    for label, section_values in (("hooks", merged["hooks"]), ("mcp", merged["mcp"])):
+        for key, value in section_values.items():
+            if type(value) is not bool:
+                raise ValueError(f"{label}.{key} must be a boolean")
     raw_excludes = merged["override"]["exclude_paths"]
     if not isinstance(raw_excludes, list) or any(not isinstance(x, str) or not x.strip() for x in raw_excludes):
         raise ValueError("override.exclude_paths must be a list of non-empty path strings")
@@ -207,6 +222,8 @@ def _parse_config(payload: Any) -> OcxConfig:
         routing_min_bucket_samples=int(routing["min_bucket_samples"]),
         review=review,
         override=OverrideSpec(exclude_paths=tuple(x.strip() for x in raw_excludes)),
+        hooks=HooksSpec(**merged["hooks"]),
+        mcp=McpSpec(**merged["mcp"]),
     )
 
 
@@ -302,6 +319,7 @@ def resolve_project_review_spec(config: OcxConfig, project: str | None) -> Revie
         "max_rounds_by_tier": dict(base.max_rounds_by_tier),
         "evidence_bloat_ratio": base.evidence_bloat_ratio,
         "evidence_bloat_min_files": base.evidence_bloat_min_files,
+        "enforce_opposite_vendor": base.enforce_opposite_vendor,
     }, "review")
     # Rebuild from the validated copy so the returned spec is always normalized.
     base = _apply_review(ReviewSpec(), validated)

@@ -16,7 +16,7 @@ from ocx.config import (
     save_config,
     save_default_config,
 )
-from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, OcxConfig, OverrideSpec, ReviewSpec
+from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, HooksSpec, McpSpec, OcxConfig, OverrideSpec, ReviewSpec
 
 
 
@@ -27,9 +27,11 @@ def setUpModule():
     environment = patch.dict(os.environ, {
         "HOME": str(root), "OCX_MODELS_PATH": str(root / "models.toml"),
         "OCX_CONFIG_PATH": str(root / "config.json"),
+        "PITLOOP_PROFILES_PATH": str(root / "profiles.toml"),
     })
     environment.start()
     unittest.addModuleCleanup(environment.stop)
+    os.environ.pop("PITLOOP_PROFILE", None)
 
 
 class ConfigTests(unittest.TestCase):
@@ -346,6 +348,62 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(resolve_project_review_spec(load_config(self.path), "repo-alpha").max_rounds_by_tier,
                          {1: 0, 2: 1, 3: 2})
         self.assertIsInstance(resolve_project_review_spec(OcxConfig(), None), ReviewSpec)
+
+
+class WorkspacePolicyConfigTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="ocx-policy-")
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "config.json"
+
+    def write_config(self, payload):
+        self.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_defaults_keep_the_serialized_shape(self):
+        config = OcxConfig()
+        self.assertEqual((config.hooks, config.mcp), (HooksSpec(), McpSpec()))
+        self.assertFalse(config.review.enforce_opposite_vendor)
+        payload = config.to_dict()
+        self.assertNotIn("hooks", payload)
+        self.assertNotIn("mcp", payload)
+        self.assertNotIn("enforce_opposite_vendor", payload["review"])
+        self.assertEqual(ReviewSpec().to_dict(), {
+            "max_rounds_by_tier": {"1": 1, "2": 2, "3": 3}, "evidence_bloat_ratio": 5.0, "evidence_bloat_min_files": 25,
+        })
+
+    def test_policy_sections_parse_merge_and_round_trip(self):
+        self.write_config({
+            "review": {"enforce_opposite_vendor": True},
+            "hooks": {"rollover_enabled": False},
+            "mcp": {"require_allowed_paths": True},
+        })
+        config = load_config(self.path)
+        self.assertTrue(config.review.enforce_opposite_vendor)
+        self.assertEqual(config.hooks, HooksSpec(enabled=True, rollover_enabled=False))
+        self.assertEqual(config.mcp, McpSpec(enabled=True, require_allowed_paths=True, require_acceptance=False))
+        save_config(config, self.path)
+        self.assertEqual(load_config(self.path), config)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIs(saved["review"]["enforce_opposite_vendor"], True)
+        self.assertEqual(saved["hooks"], {"enabled": True, "rollover_enabled": False})
+
+    def test_project_review_override_can_enable_enforcement(self):
+        self.write_config({"projects": {"repo-alpha": {"review": {"enforce_opposite_vendor": True}}}})
+        config = load_config(self.path)
+        self.assertFalse(resolve_project_review_spec(config, None).enforce_opposite_vendor)
+        self.assertTrue(resolve_project_review_spec(config, "repo-alpha").enforce_opposite_vendor)
+        global_on = replace(OcxConfig(), review=ReviewSpec(enforce_opposite_vendor=True))
+        self.assertTrue(resolve_project_review_spec(global_on, "repo-alpha").enforce_opposite_vendor)
+
+    def test_invalid_policy_values_are_rejected(self):
+        for payload in ({"hooks": {"enabled": 1}}, {"hooks": {"unknown": True}}, {"mcp": {"enabled": "yes"}},
+                        {"mcp": {"require_acceptance": None}}, {"mcp": {"bogus": False}}, {"mcp": []},
+                        {"review": {"enforce_opposite_vendor": 1}},
+                        {"projects": {"repo-alpha": {"review": {"enforce_opposite_vendor": "x"}}}}):
+            with self.subTest(payload=payload):
+                self.write_config(payload)
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
 
 
 class ResolveReviewSpecValidationTests(unittest.TestCase):

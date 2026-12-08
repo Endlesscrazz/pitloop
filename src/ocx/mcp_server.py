@@ -28,7 +28,7 @@ from typing import Any, BinaryIO, Callable
 
 from . import __version__ as PITLOOP_VERSION
 from .budgets import enforce_task_budget
-from .config import load_config, resolve_project_defaults
+from .config import load_config, resolve_project_defaults, resolve_project_review_spec
 from .contracts import build_contract, save_contract, write_prompt_file
 from .critic import (
     CriticError,
@@ -50,6 +50,12 @@ from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
 from .skill_match import match_skills
 from .state_machine import TaskStateMachine
+from .workspace_profiles import (
+    activate_workspace_profile,
+    get_active_workspace_profile,
+    resolve_workspace_profile,
+    worker_profile_env,
+)
 from .verifier import (
     DEFAULT_REVIEW_EXCLUDES,
     format_excluded_manifest,
@@ -395,8 +401,9 @@ class PitloopMcpServer:
         critic_available_fn: Callable[[str], bool] | None = None,
         skills_dir: Path | None = None,
     ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else default_db_path()
-        self.state_path = Path(state_path) if state_path is not None else default_state_path()
+        # Explicit paths pin the server; otherwise each call follows the active workspace profile.
+        self._pinned_db_path = Path(db_path) if db_path is not None else None
+        self._pinned_state_path = Path(state_path) if state_path is not None else None
         self.config_path = Path(config_path) if config_path is not None else None
         self.runner = runner or subprocess.run
         self.pool_runner = pool_runner or subprocess.run
@@ -409,6 +416,22 @@ class PitloopMcpServer:
             "pitloop_gate": self._tool_gate,
             "pitloop_status": self._tool_status,
         }
+
+    @property
+    def db_path(self) -> Path:
+        return self._pinned_db_path if self._pinned_db_path is not None else default_db_path()
+
+    @db_path.setter
+    def db_path(self, value: Path) -> None:
+        self._pinned_db_path = Path(value)
+
+    @property
+    def state_path(self) -> Path:
+        return self._pinned_state_path if self._pinned_state_path is not None else default_state_path()
+
+    @state_path.setter
+    def state_path(self, value: Path) -> None:
+        self._pinned_state_path = Path(value)
 
     # ---- JSON-RPC layer
 
@@ -480,7 +503,9 @@ class PitloopMcpServer:
             # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
             arguments = validate_arguments(
                 _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
-            with contextlib.redirect_stdout(sys.stderr):
+            profile = resolve_workspace_profile(target_path=self._profile_target(name, arguments))
+            with activate_workspace_profile(profile), contextlib.redirect_stdout(sys.stderr):
+                self._enforce_mcp_enabled(name, profile)
                 payload = handler(arguments)
             return _tool_result(payload, is_error=False)
         except ToolFailure as exc:
@@ -516,6 +541,26 @@ class PitloopMcpServer:
                 write_message(stdout, reply, framing)
 
     # ---- helpers
+
+    @staticmethod
+    def _profile_target(tool: str, arguments: dict[str, Any]) -> str:
+        """The directory that selects the workspace profile for one tool call."""
+        if tool == "pitloop_dispatch" and arguments.get("repo"):
+            return str(Path(str(arguments["repo"])).expanduser())
+        if tool == "pitloop_delegate" and arguments.get("cwd"):
+            return str(Path(str(arguments["cwd"])).expanduser())
+        return os.getcwd()
+
+    def _enforce_mcp_enabled(self, tool: str, profile: Any) -> None:
+        try:
+            cfg = load_config(self.config_path)
+        except (ValueError, OSError):
+            if tool == "pitloop_status":  # status stays readable when the config is broken
+                return
+            raise
+        if not cfg.mcp.enabled:
+            where = f"profile '{profile.name}'" if profile is not None else "this configuration"
+            raise ToolFailure(f"MCP tools are disabled for {where}.")
 
     def _machine(self) -> TaskStateMachine:
         return TaskStateMachine(self.db_path, self.state_path)
@@ -699,6 +744,12 @@ class PitloopMcpServer:
 
     def _tool_dispatch(self, a: dict[str, Any]) -> dict[str, Any]:
         cfg = load_config(self.config_path)
+        profile = get_active_workspace_profile()
+        where = f" for profile '{profile.name}'" if profile is not None else ""
+        if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
+            raise ToolFailure(f"pitloop_dispatch requires allowed_paths{where} (mcp.require_allowed_paths).")
+        if cfg.mcp.require_acceptance and not (a.get("acceptance_cmd") or "").strip():
+            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where} (mcp.require_acceptance).")
         repo_root = resolve_repo_root(Path(a["repo"]).expanduser())
         project = repo_root.name
         task_id = a["task_id"]
@@ -946,6 +997,7 @@ class PitloopMcpServer:
         if self.config_path is not None:
             argv += ["--config-path", str(self.config_path)]
         env = dict(os.environ)
+        env.update(worker_profile_env(env))
         package_parent = str(Path(__file__).resolve().parent.parent)
         env["PYTHONPATH"] = package_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         try:
@@ -1024,7 +1076,11 @@ class PitloopMcpServer:
         with self._task_lock(identity.project, identity.task_id):
             with self._machine() as machine:
                 task = machine.find_task(identity.task_id, project=identity.project)
-                return self._gate_locked(machine, task, a, cfg, ocx_cli)
+                result = self._gate_locked(machine, task, a, cfg, ocx_cli)
+        gate_profile = get_active_workspace_profile()
+        if gate_profile is not None:
+            result["profile"] = gate_profile.name
+        return result
 
     def _gate_locked(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
                      cfg: Any, ocx_cli: Any) -> dict[str, Any]:
@@ -1153,7 +1209,8 @@ class PitloopMcpServer:
             raise CriticError("Empty diff: nothing to review")
         prior = list_critic_reviews(machine.connection, task.project, task.task_id)
         round_num = max(task.review_rounds, max((int(r.get("round_num", 0)) for r in prior), default=0)) + 1
-        max_rounds = default_max_rounds_for_tier(task.tier)
+        review_spec = resolve_project_review_spec(cfg, task.project)
+        max_rounds = review_spec.max_rounds_by_tier.get(task.tier, default_max_rounds_for_tier(task.tier))
         if round_num > max_rounds:
             raise RoundCapError(
                 f"Review round {round_num} exceeds the automated cap ({max_rounds} for tier {task.tier}); "
@@ -1321,6 +1378,9 @@ class PitloopMcpServer:
         status_override = load_active_override(for_path=Path.cwd(), exclude_paths=status_excludes)
         if status_override is not None:
             payload["active_override"] = status_override.to_dict()
+        status_profile = get_active_workspace_profile()
+        if status_profile is not None:
+            payload["profile"] = status_profile.name
         return payload
 
 

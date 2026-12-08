@@ -63,6 +63,11 @@ def default_override_path() -> Path:
     configured = os.environ.get(OVERRIDE_PATH_ENV, "").strip()
     if configured:
         return Path(configured).expanduser()
+    from .workspace_profiles import get_active_workspace_profile
+
+    profile = get_active_workspace_profile()
+    if profile is not None:
+        return profile.override_path
     return Path.home() / ".cache" / "ocx" / "active-override.json"
 
 
