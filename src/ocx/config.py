@@ -291,10 +291,19 @@ def save_default_config(path: Path | None = None, *, overwrite: bool = False) ->
 
 def resolve_project_review_spec(config: OcxConfig, project: str | None) -> ReviewSpec:
     """Merge config.review with any validated projects.<name>.review override."""
+    # Validate the base from raw fields (to_dict() would coerce bools/floats and hide bad values).
+    base = config.review
+    validated = _review_overrides({
+        "max_rounds_by_tier": dict(base.max_rounds_by_tier),
+        "evidence_bloat_ratio": base.evidence_bloat_ratio,
+        "evidence_bloat_min_files": base.evidence_bloat_min_files,
+    }, "review")
+    # Rebuild from the validated copy so the returned spec is always normalized.
+    base = _apply_review(ReviewSpec(), validated)
     override = config.projects.get(project, {}).get("review") if project is not None else None
     if override is None:
-        return _apply_review(config.review, {})
-    return _apply_review(config.review, _review_overrides(override, f"projects.{project}.review"))
+        return base
+    return _apply_review(base, _review_overrides(override, f"projects.{project}.review"))
 
 
 def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str, Any]:

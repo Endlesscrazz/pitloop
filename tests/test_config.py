@@ -314,6 +314,32 @@ class ConfigTests(unittest.TestCase):
         self.assertIsInstance(resolve_project_review_spec(OcxConfig(), None), ReviewSpec)
 
 
+class ResolveReviewSpecValidationTests(unittest.TestCase):
+    def test_invalid_base_review_is_rejected_with_and_without_project_override(self):
+        bad_specs = (
+            ReviewSpec(max_rounds_by_tier={1: 1, 2: 99, 3: 3}),
+            ReviewSpec(max_rounds_by_tier={1: 1, 2: 2, 3: 3, 4: 1}),
+            ReviewSpec(max_rounds_by_tier={1: True, 2: 2, 3: 3}),
+            ReviewSpec(evidence_bloat_ratio=float("nan")),
+            ReviewSpec(evidence_bloat_ratio=0.5),
+            ReviewSpec(evidence_bloat_min_files=0),
+            ReviewSpec(evidence_bloat_min_files=True),
+        )
+        projects = {"repo-alpha": {"review": {"max_rounds_by_tier": {"1": 0}}}, "repo-beta": {"tier": 1}}
+        for spec in bad_specs:
+            for project in (None, "unknown", "repo-alpha", "repo-beta"):
+                with self.subTest(spec=spec, project=project):
+                    config = OcxConfig(review=spec, projects=projects)
+                    with self.assertRaises(ValueError):
+                        resolve_project_review_spec(config, project)
+
+    def test_valid_base_review_is_returned_normalized(self):
+        config = OcxConfig(review=ReviewSpec(evidence_bloat_ratio=3), projects={"repo-alpha": {"review": {"evidence_bloat_min_files": 9}}})
+        self.assertEqual(resolve_project_review_spec(config, None), config.review)
+        merged = resolve_project_review_spec(config, "repo-alpha")
+        self.assertEqual((merged.evidence_bloat_ratio, merged.evidence_bloat_min_files), (3.0, 9))
+
+
 class CriticReportDeltaTests(unittest.TestCase):
     def make(self, **extra):
         return CriticReport(
