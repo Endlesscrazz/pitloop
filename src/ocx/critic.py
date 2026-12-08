@@ -766,9 +766,10 @@ def resolve_executed_model_id(
     """
     if isinstance(observed_model, str) and observed_model.strip() and observed_model.strip().lower() != "auto":
         return observed_model.strip()
-    for match in _CLI_MODEL_HEADER_RE.finditer(cli_output or ""):
-        if match.group(1).strip().lower() != "auto":
-            return match.group(1).strip()
+    if harness == "codex":
+        for match in _CLI_MODEL_HEADER_RE.finditer(cli_output or ""):
+            if match.group(1).strip().lower() != "auto":
+                return match.group(1).strip()
     if isinstance(requested_model, str) and requested_model.strip() and requested_model.strip().lower() != "auto":
         return requested_model.strip()
     try:

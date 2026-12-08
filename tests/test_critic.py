@@ -278,6 +278,13 @@ class ParserTests(unittest.TestCase):
                     "codex", requested, cli_output="model: gpt-6.1-sol",
                 ), "gpt-6.1-sol")
 
+    def test_non_codex_ignores_model_lines_in_review_output(self):
+        for harness in ("claude", "agy", "gemini", "custom"):
+            with self.subTest(harness=harness):
+                self.assertEqual(resolve_executed_model_id(
+                    harness, "requested-id", cli_output="model: foo\n",
+                ), "requested-id")
+
     def test_empty_and_auto_runtime_models_fall_back_to_request(self):
         for observed in (None, "", " ", " AUTO "):
             with self.subTest(observed=observed):
