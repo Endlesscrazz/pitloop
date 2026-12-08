@@ -1,4 +1,4 @@
-"""Tests for complexity routing, fail-closed model validation, review excludes, and delegate-route."""
+"""Tests for complexity routing, model validation, review excludes, and delegate-route."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from ocx.verifier import DEFAULT_REVIEW_EXCLUDES, format_excluded_manifest, matc
 
 
 class ComplexityRoutingTests(unittest.TestCase):
-    def test_resolve_model_fail_closed_and_aliases(self) -> None:
+    def test_resolve_model_aliases_malformed_ids_and_future_ids(self) -> None:
         self.assertEqual(resolve_model_for_harness("claude", "sonnet"), "claude-sonnet-5-5")
         self.assertEqual(resolve_model_for_harness("claude", "claude-sonnet-5-5"), "claude-sonnet-5-5")
         self.assertEqual(resolve_model_for_harness("claude", "frontier"), "claude-opus-5-5")
@@ -38,13 +38,19 @@ class ComplexityRoutingTests(unittest.TestCase):
         self.assertEqual(resolve_profile_effort("codex", "standard"), "medium")
         self.assertEqual(resolve_profile_effort("agy", "frontier"), "high")
 
-        for bad in ("sonnet-5.5", "opus-5.5", "claude-sonnet-5.5", "nonexistent-model"):
+        for bad in ("sonnet-5.5", "opus-5.5", "claude-sonnet-5.5"):
             with self.assertRaises(ValueError) as ctx:
                 resolve_model_for_harness("claude", bad)
             self.assertIn("claude-sonnet-5-5", str(ctx.exception))
 
         with self.assertRaises(ValueError):
             resolve_model_for_harness("codex", "sonnet-5.5")
+
+        for harness, model in (("claude", "nonexistent-model"),
+                               ("claude", "claude-sonnet-6"),
+                               ("codex", "gpt-7.5-preview")):
+            with self.subTest(harness=harness, model=model):
+                self.assertEqual(resolve_model_for_harness(harness, model), model)
 
     def test_complexity_scorer_buckets_and_speed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

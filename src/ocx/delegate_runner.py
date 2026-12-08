@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 from .critic import _is_model_not_found_error
-from .harnesses import infer_harness_from_model
+from .harnesses import infer_harness_from_model, resolve_harness_spec
 from .routing_policy import DelegationPlan, resolve_delegation
 
 SUPPORTED_DELEGATION_HARNESSES: tuple[str, ...] = ("claude", "codex", "gemini", "agy")
@@ -227,7 +227,22 @@ def run_delegation(
     ):
         raise ValueError("timeout_sec must be a positive finite number")
 
-    effective_harness = harness or infer_harness_from_model(model) or "claude"
+    inferred_harness = infer_harness_from_model(model)
+    effective_harness = harness or inferred_harness or "claude"
+    if model is not None and model.strip() and model.strip().lower() != "auto":
+        target_spec, _ = resolve_harness_spec(effective_harness, custom=custom_harnesses)
+        if inferred_harness is not None:
+            model_spec, _ = resolve_harness_spec(inferred_harness, custom=custom_harnesses)
+            if target_spec.family != model_spec.family:
+                raise ValueError(
+                    f"Explicit model {model!r} does not match harness {effective_harness!r}"
+                )
+        allowed = {family.strip().lower() for family in allowed_families if family.strip()}
+        if allowed and target_spec.family not in allowed:
+            raise ValueError(
+                f"Explicit model {model!r} requires family {target_spec.family!r}, "
+                "which is not in allowed_subagent_families; refusing harness rerouting"
+            )
     plan = resolve_delegation(
         task_class,
         harness=effective_harness,

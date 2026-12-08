@@ -158,6 +158,24 @@ class ModelContracts(unittest.TestCase):
             self.assertEqual(runner.call_count, 2)
             self.assertNotIn("--model", runner.call_args.args[0])
 
+    def test_delegation_preserves_explicit_model_family(self):
+        result = run_delegation("research", "read", model="gpt-7",
+                                allowed_families=("openai",), dry_run=True)
+        self.assertEqual(result.plan.harness, "codex")
+        self.assertEqual(result.plan.model, "gpt-7")
+        self.assertIn("gpt-7", result.command)
+        with patch("ocx.delegate_runner.resolve_delegation") as resolve:
+            with self.assertRaisesRegex(ValueError, "refusing harness rerouting"):
+                run_delegation("research", "read", model="gpt-7",
+                               allowed_families=("anthropic",), dry_run=True)
+            with self.assertRaisesRegex(ValueError, "does not match harness"):
+                run_delegation("research", "read", harness="claude", model="gpt-7", dry_run=True)
+        resolve.assert_not_called()
+        result = run_delegation("research", "read", model="auto",
+                                allowed_families=("openai",), dry_run=True)
+        self.assertEqual(result.plan.harness, "codex")
+        self.assertEqual(result.plan.model, "auto")
+
 
 class McpModelContracts(McpTestCase):
     def run_cli(self, *args):
@@ -172,10 +190,22 @@ class McpModelContracts(McpTestCase):
         repo = self.make_repo()
         with patch("ocx.cli.suggest_route", side_effect=AssertionError("should infer")):
             result = self.run_cli("cut", "cli-model", "--repo", str(repo), "--goal", "test", "--model", "gpt-7.5-preview", "--json")
+        self.assertEqual(result["task"]["executor"], "codex")
+        self.assertEqual(result["task"]["model"], "gpt-7.5-preview")
         for executor in ([], ["--executor", "auto"]):
             result = self.run_cli("run", "cli-model", "--model", "claude-sonnet-6", "--dry-run", "--json", *executor)
             self.assertEqual(result["executor"], "claude")
             self.assertEqual(result["model"], "claude-sonnet-6")
+
+    def test_cli_review_infers_reviewer_from_model(self):
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        for model, reviewer in (("gpt-7", "codex"), ("claude-sonnet-6", "claude")):
+            with self.subTest(model=model):
+                result = self.run_cli("review", "task-one", "--dry-run", "--model", model, "--json")
+                self.assertEqual(result["reviewer"], reviewer)
+                self.assertEqual(result["model"], model)
 
     def test_dispatch_infers_new_model(self):
         repo = self.make_repo()
