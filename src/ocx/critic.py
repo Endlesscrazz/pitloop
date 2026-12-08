@@ -358,7 +358,7 @@ def build_critic_prompt(
     round_section = ""
     if delta_review:
         round_section = (
-            f"Review round {round_num} (delta-only).\n"
+            f"Review round {round_num} (delta-only): suppress style and wording nits completely.\n"
             + (f"Prior head SHA: {prior_head_sha}\n" if prior_head_sha else "")
             + f"Prior blockers: {_compact_prior_blockers(prior_blockers)}\n"
             "Verify ONLY (1) whether each prior blocker is resolved and "
@@ -366,7 +366,10 @@ def build_critic_prompt(
             "NEVER invent fresh blockers against untouched code. Drop already-fixed findings.\n"
         )
     elif round_num >= 2:
-        round_section = f"Review round {round_num} (full fallback review).\n"
+        round_section = (
+            f"Review round {round_num} (full fallback review): suppress style and wording nits completely; "
+            "drop already-fixed findings.\n"
+        )
     rules_section = (
         f"Repository review policy (base commit):\n"
         f"{review_rules.strip()[:_MAX_REVIEW_RULES_CHARS]}\n"

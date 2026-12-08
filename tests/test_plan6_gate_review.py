@@ -449,6 +449,7 @@ class CriticHardeningTests(_GitRepoTestCase):
             head_sha="head2",
             diff_text="diff --git a/src/app.py b/src/app.py\n+X = 2\n",
             round_num=2,
+            review_mode="delta",
         )
         self.assertIn("Review round 2 (delta-only)", p2)
         self.assertIn("suppress style and wording nits", p2)

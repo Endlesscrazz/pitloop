@@ -144,9 +144,9 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
             })
             ok_runner = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=fake_out, stderr="")
 
-            # Default path (env unset): fail-closed, refuses oversized lockfile or data (.json) diff
+            # Explicit opt-out (PITLOOP_COMPACT_NON_CODE_DIFF=0): fail-closed on oversized lockfile or data (.json) diff
             huge_json = "diff --git a/data/catalogue.json b/data/catalogue.json\n" + ('+"item": 1,\n' * 2600) + code_hunk
-            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": ""}, clear=False):
+            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": "0"}, clear=False):
                 rep_default = run_critic_review(
                     task, base_sha="a" * 40, head_sha="b" * 40,
                     diff_text=mixed, round_num=1, max_diff_chars=500, runner=ok_runner,
@@ -161,8 +161,8 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
                 self.assertEqual(rep_json_default.verdict, "error")
                 self.assertIn("exceeds max_diff_chars", rep_json_default.summary)
 
-            # Opt-in path (PITLOOP_COMPACT_NON_CODE_DIFF=1): compacts non-code files and reports names
-            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": "1"}, clear=False):
+            # Default-on path (env unset): compacts non-code files and reports names
+            with mock.patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": ""}, clear=False):
                 rep_ok = run_critic_review(
                     task, base_sha="a" * 40, head_sha="b" * 40,
                     diff_text=mixed, round_num=1, max_diff_chars=500, runner=ok_runner,

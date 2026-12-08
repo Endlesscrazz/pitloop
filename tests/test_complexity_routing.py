@@ -116,9 +116,10 @@ class ComplexityRoutingTests(unittest.TestCase):
             f1.parent.mkdir(parents=True)
             f1.write_text("line1\nline2\n", encoding="utf-8")
             manifest = format_excluded_manifest(wt, ["evidence/run-1/log.txt", "missing.junit.xml"])
-            self.assertIn("sha256=", manifest)
-            self.assertIn("lines=2", manifest)
-            self.assertIn("missing.junit.xml | deleted", manifest)
+            self.assertIn("2 omitted from diff body", manifest)
+            self.assertIn("out of scope for blockers", manifest)
+            self.assertNotIn("evidence/run-1/log.txt", manifest)
+            self.assertNotIn("missing.junit.xml", manifest)
 
     def test_partitioned_bandit_auto_escalation_and_migration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
