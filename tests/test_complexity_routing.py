@@ -27,7 +27,7 @@ from ocx.verifier import DEFAULT_REVIEW_EXCLUDES, format_excluded_manifest, matc
 
 
 class ComplexityRoutingTests(unittest.TestCase):
-    def test_resolve_model_aliases_malformed_ids_and_future_ids(self) -> None:
+    def test_resolve_model_fail_closed_and_aliases(self) -> None:
         self.assertEqual(resolve_model_for_harness("claude", "sonnet"), "claude-sonnet-5-5")
         self.assertEqual(resolve_model_for_harness("claude", "claude-sonnet-5-5"), "claude-sonnet-5-5")
         self.assertEqual(resolve_model_for_harness("claude", "frontier"), "claude-opus-5-5")
