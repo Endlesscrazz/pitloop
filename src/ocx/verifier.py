@@ -15,7 +15,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from typing import Any
+from typing import Any, Literal
 
 from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
@@ -342,6 +342,21 @@ def resolve_diff_range(worktree: Path, base_ref: str) -> tuple[str, str]:
     return base_sha, head_sha
 
 
+def resolve_delta_diff_range(
+    worktree: Path, *, base_sha: str, prior_head_sha: str | None, head_sha: str,
+) -> tuple[str, str, Literal["delta", "full"]]:
+    """Use the previous reviewed head only when it is an ancestor of this head."""
+    prior = (prior_head_sha or "").strip()
+    if prior and prior != head_sha and re.fullmatch(r"[0-9a-fA-F]{4,64}", prior):
+        try:
+            _git(worktree, "merge-base", "--is-ancestor", prior, head_sha)
+        except VerificationError:
+            pass
+        else:
+            return prior, head_sha, "delta"
+    return base_sha, head_sha, "full"
+
+
 def resolve_task_diff_range(
     worktree: Path,
     *,
@@ -455,28 +470,13 @@ DEFAULT_REVIEW_EXCLUDES: tuple[str, ...] = (
 
 
 def format_excluded_manifest(worktree: Path, excluded_paths: Sequence[str], *, max_entries: int = 40) -> str:
-    """Build a compact SHA-256 + line-count manifest for excluded evidence/JUnit files."""
-    import hashlib as _hashlib
-
+    """Summarize excluded files without inviting inspection of their contents."""
     if not excluded_paths:
         return ""
-    lines = [f"# Excluded generated evidence/snapshot/JUnit files ({len(excluded_paths)} total; omitted from diff body):"]
-    root = Path(worktree)
-    for rel in excluded_paths[:max_entries]:
-        full = root / rel
-        if full.is_file():
-            try:
-                raw = full.read_bytes()
-                digest = _hashlib.sha256(raw).hexdigest()[:16]
-                line_cnt = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
-                lines.append(f"#   - {rel} | sha256={digest} | lines={line_cnt} | bytes={len(raw)}")
-            except OSError:
-                lines.append(f"#   - {rel} | unreadable")
-        else:
-            lines.append(f"#   - {rel} | deleted")
-    if len(excluded_paths) > max_entries:
-        lines.append(f"#   ... (+{len(excluded_paths) - max_entries} more excluded files)")
-    return "\n".join(lines) + "\n"
+    return (
+        f"# Excluded generated/evidence/snapshot files: {len(excluded_paths)} "
+        "omitted from diff body; out of scope for blockers.\n"
+    )
 
 
 def match_excluded_paths(
