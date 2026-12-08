@@ -19,6 +19,42 @@ LESSON_KINDS = ("code_invariant", "check", "review", "repo_rule", "global_rule")
 LESSON_TIERS = ("pinned", "aging", "perishable")
 LESSON_STATUSES = ("proposed", "approved", "dismissed", "retired")
 MAX_JIT_LESSONS = 3
+MAX_ACTIVE_LESSONS_PER_REPO = 10
+MAX_MANAGED_PROFILE_LINES = 15
+LESSON_TTL_DAYS = 30
+NET_NEGATIVE_MIN_INVOCATIONS = 5
+
+CANONICAL_BLOCKER_CATEGORIES = (
+    "runtime_defect",
+    "broken_contract",
+    "security",
+    "missing_test",
+    "data_integrity",
+    "verification",
+)
+_DETERMINISTIC_TARGET_BUCKETS = frozenset({"security", "data_integrity", "missing_test", "verification"})
+_CANONICAL_BUCKET_BY_CATEGORY: dict[str, str] = {
+    "security": "security", "auth": "security", "secret": "security", "secrets": "security",
+    "input_validation": "security", "safety": "security",
+    "missing_test": "missing_test", "test_integrity": "missing_test", "test_hygiene": "missing_test",
+    "test_coverage": "missing_test", "testing": "missing_test", "tests": "missing_test",
+    "data_integrity": "data_integrity", "data_loss": "data_integrity", "migration": "data_integrity",
+    "corruption": "data_integrity", "schema": "data_integrity", "persistence": "data_integrity",
+    "verification": "verification", "lint": "verification", "static_analysis": "verification",
+    "typing": "verification", "formatting": "verification", "import": "verification",
+    "imports": "verification", "scope": "verification",
+    "broken_contract": "broken_contract", "contract": "broken_contract", "api_contract": "broken_contract",
+    "verification_contract": "broken_contract", "type": "broken_contract", "interface": "broken_contract",
+    "runtime_defect": "runtime_defect", "runtime": "runtime_defect", "boundary": "runtime_defect",
+    "null_safety": "runtime_defect", "concurrency": "runtime_defect", "race_condition": "runtime_defect",
+    "error_handling": "runtime_defect", "state": "runtime_defect", "correctness": "runtime_defect",
+    "validation": "runtime_defect", "invariant": "runtime_defect",
+}
+# Paths whose findings are artefact noise (evidence dumps, snapshots, junit reports), never lesson material.
+_EXCLUDED_PATH_GLOBS = ("evidence/**", "*/evidence/**", "*.snap", "*.junit.xml")
+_NOISE_DISPOSITIONS = frozenset({
+    "noise_excluded", "process_churn", "fold_induced_churn", "trivial_accepted", "validator_dropped",
+})
 
 _CODE_INVARIANT_CATEGORIES = frozenset({
     "validation",
@@ -146,6 +182,51 @@ def _normalize_category(category: str) -> str:
     return _CATEGORY_SYNONYMS.get(norm, norm)
 
 
+def canonical_blocker_category(category: str) -> str:
+    """Map any raw critic category onto one of the six fixed blocker buckets."""
+    norm = _normalize_category(category)
+    if norm in CANONICAL_BLOCKER_CATEGORIES:
+        return norm
+    return _CANONICAL_BUCKET_BY_CATEGORY.get(norm, "runtime_defect")
+
+
+def recommended_target_for(category: str) -> str:
+    """Return the strongest durable home for a lesson of this category."""
+    bucket = canonical_blocker_category(category)
+    return "deterministic_check" if bucket in _DETERMINISTIC_TARGET_BUCKETS else "review_md_hard_line"
+
+
+def is_excluded_lesson_path(path: str) -> bool:
+    """True for evidence, snapshot and junit paths that must never feed lesson mining."""
+    norm = _normalize_rel_path(path)
+    if not norm:
+        return False
+    return any(fnmatch.fnmatchcase(norm, glob) for glob in _EXCLUDED_PATH_GLOBS) or "/evidence/" in f"/{norm}"
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _load_finding_dispositions(conn: sqlite3.Connection) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+    """Return (noise keys, fixed-product-bug keys) as (project, task_id, normalized title) from critic_findings."""
+    columns = _table_columns(conn, "critic_findings")
+    needed = {"project", "task_id", "title", "disposition"}
+    if not needed <= columns:
+        return set(), set()
+    noise: set[tuple[str, str, str]] = set()
+    fixed: set[tuple[str, str, str]] = set()
+    for project, task_id, title, disposition in conn.execute(
+        "SELECT project, task_id, title, disposition FROM critic_findings"
+    ):
+        key = (str(project or ""), str(task_id or ""), _normalize_title(str(title or "")))
+        if disposition == "fixed_product_bug":
+            fixed.add(key)
+        elif disposition in _NOISE_DISPOSITIONS:
+            noise.add(key)
+    return noise, fixed
+
+
 def _extract_cluster_tokens(title: str) -> set[str]:
     norm = _normalize_title(title)
     return {
@@ -247,12 +328,28 @@ def mine_repeated_blockers(
     conn: sqlite3.Connection,
     *,
     min_occurrences: int = 2,
+    min_distinct_tasks: int | None = None,
     now_iso: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Mine repeated critic blockers across distinct tasks and upsert ladder proposals."""
+    """Mine repeated critic blockers across distinct tasks and upsert ladder proposals.
+
+    Recurrence always counts distinct (project, task_id) pairs. `min_distinct_tasks`
+    raises the bar above `min_occurrences` (v2 callers pass 3). When `critic_findings`
+    exists, findings dispositioned as noise/churn are skipped and proposals backed by
+    `fixed_product_bug` findings are returned first. Each proposal carries a
+    `recommended_target` and `canonical_category`.
+    """
     _ensure_tables(conn)
     if min_occurrences < 1:
         raise ValueError("min_occurrences must be >= 1")
+    if min_distinct_tasks is not None:
+        if min_distinct_tasks < 1:
+            raise ValueError("min_distinct_tasks must be >= 1")
+        min_occurrences = max(min_occurrences, min_distinct_tasks)
+    has_findings = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'critic_findings'"
+    ).fetchone() is not None
+    noise_keys, fixed_keys = _load_finding_dispositions(conn) if has_findings else (set(), set())
     ts = now_iso or _utc_now_iso()
 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(critic_reviews)")}
@@ -285,6 +382,12 @@ def mine_repeated_blockers(
             title = str(item.get("title") or item.get("detail") or "").strip()
             if not title:
                 continue
+            raw_path = item.get("file_path")
+            if isinstance(raw_path, str) and is_excluded_lesson_path(raw_path):
+                continue
+            finding_key = (project, task_id, _normalize_title(title))
+            if finding_key in noise_keys:
+                continue
             norm_cat = _normalize_category(raw_cat)
             fp = _blocker_fingerprint(norm_cat, title)
             entry = groups.get(fp)
@@ -299,6 +402,7 @@ def mine_repeated_blockers(
                     "tokens": set(toks),
                     "token_counts": {t: 1 for t in toks},
                     "tasks": set(),
+                    "fixed_tasks": set(),
                     "repos": set(),
                     "paths": [],
                     "domains": set(),
@@ -309,6 +413,8 @@ def mine_repeated_blockers(
                     entry["tokens"].add(t)
                     entry["token_counts"][t] = entry["token_counts"].get(t, 0) + 1
             entry["tasks"].add((project, task_id))
+            if finding_key in fixed_keys:
+                entry["fixed_tasks"].add((project, task_id))
             if project:
                 entry["repos"].add(project)
             file_path = item.get("file_path")
@@ -345,6 +451,7 @@ def mine_repeated_blockers(
         if best_idx >= 0:
             cl = merged_clusters[best_idx]
             cl["tasks"].update(entry["tasks"])
+            cl["fixed_tasks"].update(entry["fixed_tasks"])
             cl["repos"].update(entry["repos"])
             cl["paths"].extend(entry["paths"])
             cl["domains"].update(entry["domains"])
@@ -374,8 +481,13 @@ def mine_repeated_blockers(
         final_groups[fp] = cl
 
     open_proposals: list[dict[str, Any]] = []
+    fixed_counts: dict[str, int] = {}
     with _write_tx(conn):
-        for fp, entry in sorted(final_groups.items()):
+        # Product-bug-backed clusters first (stable by fingerprint otherwise).
+        for fp, entry in sorted(
+            final_groups.items(), key=lambda kv: (-len(kv[1]["fixed_tasks"]), kv[0])
+        ):
+            fixed_counts[fp] = len(entry["fixed_tasks"])
             distinct_task_count = len(entry["tasks"])
             if distinct_task_count < min_occurrences:
                 continue
@@ -426,6 +538,7 @@ def mine_repeated_blockers(
                             (existing["lesson_id"],),
                         )
                     )[0]
+                    refreshed["_fp"] = fp
                     open_proposals.append(refreshed)
                 else:
                     # Preserve approved/dismissed/retired status; never resurface dismissed lessons.
@@ -462,8 +575,13 @@ def mine_repeated_blockers(
                         (cur_ins.lastrowid,),
                     )
                 )[0]
+                created["_fp"] = fp
                 open_proposals.append(created)
 
+    for proposal in open_proposals:
+        proposal["canonical_category"] = canonical_blocker_category(str(proposal.get("category") or ""))
+        proposal["recommended_target"] = recommended_target_for(str(proposal.get("category") or ""))
+        proposal["fixed_product_bug_tasks"] = fixed_counts.pop(proposal.pop("_fp", ""), 0)
     return open_proposals
 
 
@@ -504,6 +622,19 @@ def approve_lesson(
         if not rows:
             raise ValueError(f"Lesson {lesson_id} not found")
         current = rows[0]
+        if current["status"] != "approved":
+            peers = _fetch_dicts(conn.execute(
+                "SELECT lesson_id FROM lessons WHERE status = 'approved' AND lesson_id != ? "
+                "AND COALESCE(repo, '') = COALESCE(?, '')",
+                (lesson_id, current["repo"]),
+            ))
+            if len(peers) >= MAX_ACTIVE_LESSONS_PER_REPO:
+                scope = current["repo"] or "global scope"
+                raise ValueError(
+                    f"Cannot approve lesson {lesson_id}: {scope} already has "
+                    f"{len(peers)} active lessons (cap {MAX_ACTIVE_LESSONS_PER_REPO}). "
+                    "The cap is 1-in-1-out: retire or graduate an existing lesson first."
+                )
         next_kind = kind if kind is not None else current["kind"]
         next_summary = summary.strip() if summary is not None and summary.strip() else current["summary"]
         conn.execute(
@@ -574,7 +705,8 @@ def match_lessons(
 ) -> list[dict[str, Any]]:
     """Deterministic zero-LLM JIT retrieval capped at <= 3 relevant approved lessons."""
     _ensure_tables(conn)
-    limit = max(0, min(int(top_k), MAX_JIT_LESSONS))
+    top_k = min(int(top_k), MAX_JIT_LESSONS)
+    limit = max(0, top_k)
     if limit == 0:
         return []
 
@@ -714,3 +846,96 @@ def prune_stale_lessons(
                 candidates.append(item)
 
     return candidates
+
+
+def auto_maintain_lessons(
+    conn: sqlite3.Connection,
+    *,
+    now_iso: str | None = None,
+    ttl_days: int = LESSON_TTL_DAYS,
+) -> dict[str, Any]:
+    """Retire idle lessons and pause net-negative rules; never touches pinned lessons.
+
+    A lesson is idle when it has no catches/uses and its last activity
+    (`last_hit_at` when the column exists, else `created_at`) is older than `ttl_days`.
+    """
+    _ensure_tables(conn)
+    ts = now_iso or _utc_now_iso()
+    now_dt = _parse_iso(ts)
+    ttl = timedelta(days=int(ttl_days))
+    lesson_cols = _table_columns(conn, "lessons")
+
+    retired: list[dict[str, Any]] = []
+    paused: list[dict[str, Any]] = []
+    with _write_tx(conn):
+        rows = _fetch_dicts(conn.execute(
+            "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id"
+        ))
+        for lesson in rows:
+            if lesson.get("tier") == "pinned":
+                continue
+            uses = int(lesson.get("catch_count") or 0)
+            if "hit_count" in lesson_cols:
+                uses += int(lesson.get("hit_count") or 0)
+            if uses > 0:
+                continue
+            ref = lesson.get("last_hit_at") if "last_hit_at" in lesson_cols else None
+            ref = ref or lesson.get("created_at")
+            if not ref:
+                continue
+            try:
+                age = now_dt - _parse_iso(str(ref))
+            except ValueError:
+                continue
+            if age <= ttl:
+                continue
+            conn.execute(
+                "UPDATE lessons SET status = 'retired', updated_at = ? WHERE lesson_id = ?",
+                (ts, lesson["lesson_id"]),
+            )
+            retired.append({
+                "lesson_id": lesson["lesson_id"],
+                "repo": lesson.get("repo"),
+                "summary": lesson.get("summary"),
+                "age_days": age.days,
+                "reason": f"zero_catches_in_{int(ttl_days)}_days",
+            })
+
+        has_rules = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rule_metrics'"
+        ).fetchone() is not None
+        if has_rules:
+            rule_cols = _table_columns(conn, "rule_metrics")
+            if {"rule_key", "invocations", "saves", "friction", "status"} <= rule_cols:
+                rule_rows = _fetch_dicts(conn.execute(
+                    "SELECT * FROM rule_metrics WHERE COALESCE(status, 'active') = 'active' "
+                    "AND invocations >= ? AND friction > saves ORDER BY rule_key",
+                    (NET_NEGATIVE_MIN_INVOCATIONS,),
+                ))
+                for rule in rule_rows:
+                    sets = "status = 'paused_net_negative'"
+                    params: list[Any] = []
+                    if "updated_at" in rule_cols:
+                        sets += ", updated_at = ?"
+                        params.append(ts)
+                    where = "rule_key = ?"
+                    params.append(rule["rule_key"])
+                    if "repo" in rule_cols:
+                        where += " AND COALESCE(repo, '') = COALESCE(?, '')"
+                        params.append(rule.get("repo"))
+                    conn.execute(f"UPDATE rule_metrics SET {sets} WHERE {where}", params)
+                    paused.append({
+                        "rule_key": rule["rule_key"],
+                        "repo": rule.get("repo"),
+                        "invocations": rule["invocations"],
+                        "saves": rule["saves"],
+                        "friction": rule["friction"],
+                    })
+
+    active_by_repo = {
+        (repo if repo else "(global)"): int(count)
+        for repo, count in conn.execute(
+            "SELECT repo, COUNT(*) FROM lessons WHERE status = 'approved' GROUP BY repo ORDER BY repo"
+        )
+    }
+    return {"retired_lessons": retired, "paused_rules": paused, "active_by_repo": active_by_repo}

@@ -270,7 +270,95 @@ def _confusion_metrics(tp: int, tn: int, fp: int, fn: int) -> dict[str, Any]:
     }
 
 
+_FALSE_BLOCK_DISPOSITIONS = (
+    "trivial_accepted", "noise_excluded", "fold_induced_churn", "process_churn",
+)
+_FINDING_COLUMNS = {"reviewer", "model", "severity", "disposition", "project"}
+
+
+def _finding_metrics(rows: Sequence[tuple[str, str, str]]) -> dict[str, Any]:
+    """Finding-level counts from (severity, disposition) pairs that are already resolved."""
+    blockers = [d for sev, d in ((r[0], r[1]) for r in rows) if sev == "blocker"]
+    resolved = len(blockers)
+    fixed = blockers.count("fixed_product_bug")
+    false_blocks = sum(blockers.count(d) for d in _FALSE_BLOCK_DISPOSITIONS)
+    return {
+        "resolved_blockers": resolved,
+        "fixed_product_bug": fixed,
+        "resolution_rate": round(fixed / resolved, 4) if resolved else None,
+        "false_block_count": false_blocks,
+        "false_block_rate": round(false_blocks / resolved, 4) if resolved else None,
+        "fold_induced_churn": blockers.count("fold_induced_churn"),
+        "missed_real_defect": sum(1 for r in rows if r[1] == "missed_real_defect"),
+    }
+
+
+def _apply_finding_calibration(
+    connection: sqlite3.Connection, report: dict[str, Any], project: str | None,
+) -> None:
+    """Overlay real resolution/false-block rates from critic_findings when resolved rows exist."""
+    has_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='critic_findings'"
+    ).fetchone()
+    if has_table is None:
+        return
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_findings)")}
+    if not _FINDING_COLUMNS <= columns:
+        return
+    query = (
+        "SELECT reviewer, model, severity, disposition FROM critic_findings "
+        "WHERE COALESCE(disposition, 'pending') != 'pending'"
+    )
+    params: tuple[Any, ...] = ()
+    if project is not None:
+        query += " AND project = ?"
+        params = (project,)
+    rows = [(str(r or "unknown"), str(m or "unknown"), str(s or "").lower(), str(d))
+            for r, m, s, d in connection.execute(query, params)]
+    if not any(sev == "blocker" for _, _, sev, _ in rows):
+        return
+
+    def overlay(target: dict[str, Any], key: str, sel: Sequence[tuple[str, str, str]]) -> None:
+        entry = target.get(key)
+        if entry is None:
+            entry = _confusion_metrics(0, 0, 0, 0)
+            target[key] = entry
+        metrics = _finding_metrics(sel)
+        if "false_block_rate" in entry:
+            entry["legacy_false_block_rate"] = entry["false_block_rate"]
+        entry.update(metrics)
+
+    all_rows = [(s, d, "") for _, _, s, d in rows]
+    overlay(report, "overall", all_rows)
+    for idx, bucket in ((0, "by_reviewer"), (1, "by_model")):
+        groups: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        for row in rows:
+            groups[row[idx]].append((row[2], row[3], ""))
+        for name, sel in groups.items():
+            overlay(report[bucket], name, sel)
+        report[bucket] = dict(sorted(report[bucket].items()))
+    report["finding_level"] = True
+
+
 def calibrate_critic(
+    connection: sqlite3.Connection,
+    *,
+    project: str | None = None,
+) -> dict[str, Any]:
+    """Calibrate critics against terminal outcomes, plus finding-level rates when available.
+
+    When `critic_findings` has resolved blocker rows, overall/by_reviewer/by_model also
+    carry resolved_blockers, fixed_product_bug, resolution_rate, false_block_count,
+    false_block_rate (finding-based; the legacy verdict-based value moves to
+    `legacy_false_block_rate`), fold_induced_churn and missed_real_defect.
+    `missed_real_defect` counts rows of any severity; the other counts use blockers only.
+    """
+    report = _calibrate_from_verdicts(connection, project=project)
+    _apply_finding_calibration(connection, report, project)
+    return report
+
+
+def _calibrate_from_verdicts(
     connection: sqlite3.Connection,
     *,
     project: str | None = None,
