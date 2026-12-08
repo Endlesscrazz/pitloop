@@ -12,7 +12,11 @@ import tempfile
 from typing import Any
 
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
-from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig
+from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig, ReviewSpec
+
+_REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files"})
+_REVIEW_TIERS = (1, 2, 3)
+_MAX_REVIEW_ROUNDS = 5
 
 
 def default_config_path() -> Path:
@@ -37,6 +41,50 @@ def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = 
         raise ValueError(f"{label} must be a registered harness ('claude', 'codex', 'agy', 'gemini', or custom)")
 
 
+def _review_overrides(value: Any, label: str) -> dict[str, Any]:
+    """Validate a (possibly partial) review object; return normalized overrides."""
+    values = _object(value, label)
+    unknown = values.keys() - _REVIEW_KEYS
+    if unknown:
+        raise ValueError(f"Unknown {label} setting: {sorted(map(str, unknown))[0]}")
+    result: dict[str, Any] = {}
+    if "max_rounds_by_tier" in values:
+        rounds = _object(values["max_rounds_by_tier"], f"{label}.max_rounds_by_tier")
+        parsed: dict[int, int] = {}
+        for key, cap in rounds.items():
+            tier = int(key) if type(key) is int or (isinstance(key, str) and key in {"1", "2", "3"}) else None
+            if tier not in _REVIEW_TIERS:
+                raise ValueError(f"{label}.max_rounds_by_tier has unknown tier key: {key!r} (use 1, 2, or 3)")
+            _integer(cap, f"{label}.max_rounds_by_tier.{tier}", 0, _MAX_REVIEW_ROUNDS)
+            parsed[tier] = cap
+        result["max_rounds_by_tier"] = parsed
+    if "evidence_bloat_ratio" in values:
+        ratio = values["evidence_bloat_ratio"]
+        message = f"{label}.evidence_bloat_ratio must be a finite number of at least 1.0"
+        if type(ratio) not in (int, float):
+            raise ValueError(message)
+        try:
+            ratio = float(ratio)
+        except OverflowError as error:
+            raise ValueError(message) from error
+        if not math.isfinite(ratio) or ratio < 1.0:
+            raise ValueError(message)
+        result["evidence_bloat_ratio"] = ratio
+    if "evidence_bloat_min_files" in values:
+        _integer(values["evidence_bloat_min_files"], f"{label}.evidence_bloat_min_files", 1)
+        result["evidence_bloat_min_files"] = values["evidence_bloat_min_files"]
+    return result
+
+
+def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
+    rounds = {**base.max_rounds_by_tier, **overrides.get("max_rounds_by_tier", {})}
+    return ReviewSpec(
+        max_rounds_by_tier=rounds,
+        evidence_bloat_ratio=overrides.get("evidence_bloat_ratio", base.evidence_bloat_ratio),
+        evidence_bloat_min_files=overrides.get("evidence_bloat_min_files", base.evidence_bloat_min_files),
+    )
+
+
 def _parse_config(payload: Any) -> OcxConfig:
     payload = _object(payload, "configuration")
     merged = OcxConfig().to_dict()
@@ -46,10 +94,14 @@ def _parse_config(payload: Any) -> OcxConfig:
         "escalate_below_pass_rate": 0.60,
         "min_bucket_samples": 5,
     })
+    review = ReviewSpec()
     for section, values in payload.items():
         if section not in merged:
             raise ValueError(f"Unknown configuration section: {section}")
         values = _object(values, section)
+        if section == "review":
+            review = _apply_review(review, _review_overrides(values, "review"))
+            continue
         if section not in ("projects", "harnesses"):
             unknown = values.keys() - merged[section].keys()
             if unknown:
@@ -114,13 +166,15 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model"}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review"}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
             _executor(overrides["executor"], f"projects.{project}.executor", merged["harnesses"])
         if "tier" in overrides:
             _integer(overrides["tier"], f"projects.{project}.tier", 1, 3)
+        if "review" in overrides:
+            _review_overrides(overrides["review"], f"projects.{project}.review")
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
@@ -147,6 +201,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         allowed_subagent_families=allowed_families,
         routing_escalate_below=float(esc_rate),
         routing_min_bucket_samples=int(routing["min_bucket_samples"]),
+        review=review,
     )
 
 
@@ -232,6 +287,14 @@ def save_default_config(path: Path | None = None, *, overwrite: bool = False) ->
     if destination.exists() and not overwrite:
         return destination
     return save_config(OcxConfig(), destination)
+
+
+def resolve_project_review_spec(config: OcxConfig, project: str | None) -> ReviewSpec:
+    """Merge config.review with any validated projects.<name>.review override."""
+    override = config.projects.get(project, {}).get("review") if project is not None else None
+    if override is None:
+        return _apply_review(config.review, {})
+    return _apply_review(config.review, _review_overrides(override, f"projects.{project}.review"))
 
 
 def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str, Any]:

@@ -8,8 +8,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ocx.config import default_config_path, load_config, resolve_project_defaults, save_config, save_default_config
-from ocx.schema import BudgetSpec, ContainerSpec, OcxConfig
+from ocx.config import (
+    default_config_path,
+    load_config,
+    resolve_project_defaults,
+    resolve_project_review_spec,
+    save_config,
+    save_default_config,
+)
+from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, OcxConfig, ReviewSpec
 
 
 class ConfigTests(unittest.TestCase):
@@ -224,6 +231,109 @@ class ConfigTests(unittest.TestCase):
                 self.write_config({"container": {"memory": bad_mem}})
                 with self.assertRaises(ValueError):
                     load_config(self.path)
+
+    def test_review_defaults(self):
+        review = OcxConfig().review
+        self.assertEqual(review.max_rounds_by_tier, {1: 1, 2: 2, 3: 3})
+        self.assertEqual(review.evidence_bloat_ratio, 5.0)
+        self.assertEqual(review.evidence_bloat_min_files, 25)
+        self.assertEqual(load_config(self.path).review, review)
+
+    def test_review_overrides_merge_and_roundtrip(self):
+        cases = (
+            ({"max_rounds_by_tier": {"1": 0, "2": 1, "3": 2}}, {1: 0, 2: 1, 3: 2}),
+            ({"max_rounds_by_tier": {"2": 1}}, {1: 1, 2: 1, 3: 3}),
+            ({"max_rounds_by_tier": {"3": 5}}, {1: 1, 2: 2, 3: 5}),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.write_config({"review": {**raw, "evidence_bloat_ratio": 3, "evidence_bloat_min_files": 10}})
+                config = load_config(self.path)
+                self.assertEqual(config.review.max_rounds_by_tier, expected)
+                self.assertEqual(config.review.evidence_bloat_ratio, 3.0)
+                self.assertIs(type(config.review.evidence_bloat_ratio), float)
+                self.assertEqual(config.review.evidence_bloat_min_files, 10)
+                save_config(config, self.path)
+                self.assertEqual(load_config(self.path), config)
+                saved = json.loads(self.path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["review"], config.review.to_dict())
+
+    def test_invalid_review_values_are_rejected(self):
+        bad = (
+            {"max_rounds_by_tier": {"1": True}},
+            {"max_rounds_by_tier": {"1": -1}},
+            {"max_rounds_by_tier": {"1": 6}},
+            {"max_rounds_by_tier": {"1": 1.5}},
+            {"max_rounds_by_tier": {"4": 1}},
+            {"max_rounds_by_tier": {"0": 1}},
+            {"max_rounds_by_tier": {"x": 1}},
+            {"max_rounds_by_tier": [1, 2, 3]},
+            {"evidence_bloat_ratio": True},
+            {"evidence_bloat_ratio": "5"},
+            {"evidence_bloat_ratio": float("nan")},
+            {"evidence_bloat_ratio": float("inf")},
+            {"evidence_bloat_ratio": 0.99},
+            {"evidence_bloat_ratio": 10 ** 400},
+            {"evidence_bloat_min_files": 0},
+            {"evidence_bloat_min_files": True},
+            {"evidence_bloat_min_files": 2.5},
+            {"unknown_setting": 1},
+        )
+        for review in bad:
+            with self.subTest(review=review):
+                self.write_config({"review": review})
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
+                self.write_config({"projects": {"repo-alpha": {"review": review}}})
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
+        self.write_config({"review": "strict"})
+        with self.assertRaises(ValueError):
+            load_config(self.path)
+
+    def test_resolve_project_review_spec_merges_project_over_global(self):
+        self.write_config({
+            "review": {"max_rounds_by_tier": {"3": 4}, "evidence_bloat_ratio": 8},
+            "projects": {
+                "repo-alpha": {"review": {"max_rounds_by_tier": {"1": 0, "2": 1}, "evidence_bloat_min_files": 40}},
+                "repo-beta": {"tier": 1},
+            },
+        })
+        config = load_config(self.path)
+        alpha = resolve_project_review_spec(config, "repo-alpha")
+        self.assertEqual(alpha.max_rounds_by_tier, {1: 0, 2: 1, 3: 4})
+        self.assertEqual(alpha.evidence_bloat_ratio, 8.0)
+        self.assertEqual(alpha.evidence_bloat_min_files, 40)
+        for project in ("repo-beta", "unknown", None):
+            self.assertEqual(resolve_project_review_spec(config, project), config.review)
+        self.assertEqual(config.review.max_rounds_by_tier, {1: 1, 2: 2, 3: 4})
+        full = {"max_rounds_by_tier": {"1": 0, "2": 1, "3": 2}}
+        self.write_config({"projects": {"repo-alpha": {"review": full}}})
+        self.assertEqual(resolve_project_review_spec(load_config(self.path), "repo-alpha").max_rounds_by_tier,
+                         {1: 0, 2: 1, 3: 2})
+        self.assertIsInstance(resolve_project_review_spec(OcxConfig(), None), ReviewSpec)
+
+
+class CriticReportDeltaTests(unittest.TestCase):
+    def make(self, **extra):
+        return CriticReport(
+            project="repo-alpha", task_id="t1", round_num=1, reviewer="claude", model="m",
+            base_sha="a", head_sha="b", verdict="approve", blockers=(), notes=(),
+            summary="ok", duration_sec=1.0, created_at="2026-01-01T00:00:00Z", **extra,
+        )
+
+    def test_defaults_do_not_change_serialized_payload(self):
+        payload = self.make().to_dict()
+        for key in ("review_mode", "prior_head_sha", "downgraded_count"):
+            self.assertNotIn(key, payload)
+        self.assertEqual(payload, self.make(review_mode="full", prior_head_sha=None, downgraded_count=0).to_dict())
+
+    def test_non_default_delta_metadata_is_serialized(self):
+        payload = self.make(review_mode="delta", prior_head_sha="abc123", downgraded_count=2).to_dict()
+        self.assertEqual((payload["review_mode"], payload["prior_head_sha"], payload["downgraded_count"]),
+                         ("delta", "abc123", 2))
+        self.assertEqual(list(self.make(downgraded_count=1).to_dict())[-1], "downgraded_count")
+        self.assertNotIn("review_mode", self.make(downgraded_count=1).to_dict())
 
 
 if __name__ == "__main__":
