@@ -12,7 +12,10 @@ import tempfile
 from typing import Any
 
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
-from ocx.schema import BudgetSpec, ContainerSpec, HooksSpec, McpSpec, OcxConfig, OverrideSpec, ReviewSpec
+from ocx.schema import (
+    BudgetSpec, ContainerSpec, EscalationGateSpec, GuardrailsSpec, HooksSpec,
+    McpSpec, OcxConfig, OverrideSpec, ReviewSpec, RoleBoundariesSpec, RolloverSpec,
+)
 from ocx.workspace_profiles import get_active_workspace_profile
 
 _REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files", "enforce_opposite_vendor"})
@@ -94,6 +97,40 @@ def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
     )
 
 
+def _parse_policy(value: Any, default: Any, label: str) -> Any:
+    """Validate policy objects recursively, preserving immutable tuple fields."""
+    values = _object(value, label)
+    fields = vars(default)
+    unknown = values.keys() - fields.keys()
+    if unknown:
+        raise ValueError(f"Unknown {label} setting: {sorted(unknown)[0]}")
+    parsed = dict(fields)
+    for key, item in values.items():
+        name = f"{label}.{key}"
+        base = fields[key]
+        if isinstance(base, (RoleBoundariesSpec, EscalationGateSpec)):
+            item = _parse_policy(item, base, name)
+        elif type(base) is bool:
+            if type(item) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        elif type(base) is int:
+            _integer(item, name, 10, 95 if key == "threshold_pct" else None)
+        elif isinstance(base, tuple):
+            if not isinstance(item, list) or any(not isinstance(x, str) or not x.strip() for x in item):
+                raise ValueError(f"{name} must be a list of non-empty strings")
+            item = tuple(item)
+        elif not isinstance(item, str):
+            raise ValueError(f"{name} must be a string")
+        if key in ("target_pattern", "block_patterns"):
+            for pattern in ((item,) if isinstance(item, str) else item):
+                try:
+                    re.compile(pattern)
+                except re.error as error:
+                    raise ValueError(f"{name} contains an invalid regex") from error
+        parsed[key] = item
+    return type(default)(**parsed)
+
+
 def _parse_config(payload: Any) -> OcxConfig:
     payload = _object(payload, "configuration")
     merged = OcxConfig().to_dict()
@@ -107,7 +144,11 @@ def _parse_config(payload: Any) -> OcxConfig:
         "min_bucket_samples": 5,
     })
     review = ReviewSpec()
+    rollover = _parse_policy(payload.get("rollover", {}), RolloverSpec(), "rollover")
+    guardrails = _parse_policy(payload.get("guardrails", {}), GuardrailsSpec(), "guardrails")
     for section, values in payload.items():
+        if section in ("rollover", "guardrails"):
+            continue
         if section not in merged:
             raise ValueError(f"Unknown configuration section: {section}")
         values = _object(values, section)
@@ -224,6 +265,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         override=OverrideSpec(exclude_paths=tuple(x.strip() for x in raw_excludes)),
         hooks=HooksSpec(**merged["hooks"]),
         mcp=McpSpec(**merged["mcp"]),
+        rollover=rollover, guardrails=guardrails,
     )
 
 

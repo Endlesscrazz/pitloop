@@ -16,7 +16,9 @@ from ocx.config import (
     save_config,
     save_default_config,
 )
-from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, HooksSpec, McpSpec, OcxConfig, OverrideSpec, ReviewSpec
+from ocx.schema import (BudgetSpec, ContainerSpec, CriticReport, EscalationGateSpec,
+                        GuardrailsSpec, HooksSpec, McpSpec, OcxConfig, OverrideSpec,
+                        ReviewSpec, RoleBoundariesSpec, RolloverSpec)
 
 
 
@@ -43,6 +45,87 @@ class ConfigTests(unittest.TestCase):
 
     def write_config(self, payload):
         self.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_guardrail_and_rollover_defaults_are_omitted(self):
+        for payload in ({}, {"rollover": {}, "guardrails": {}},
+                        {"rollover": RolloverSpec().to_dict(), "guardrails": GuardrailsSpec().to_dict()}):
+            self.write_config(payload)
+            config = load_config(self.path)
+            self.assertEqual(config.rollover, RolloverSpec())
+            self.assertEqual(config.guardrails, GuardrailsSpec())
+            self.assertNotIn("rollover", config.to_dict())
+            self.assertNotIn("guardrails", config.to_dict())
+
+    def test_policy_roundtrip_and_nested_partial_defaults(self):
+        self.write_config({"rollover": {"threshold_pct": 70, "extra_context_files": ["context/notes.md"]},
+                           "guardrails": {"secrets_enabled": True, "git_enabled": True,
+                                          "protected_branches": ["stable"], "allow_push_main_repos": ["repo-alpha"],
+                                          "role_boundaries": {"enabled": True, "workspace_root": "/srv/work",
+                                                              "projects_dir": "projects", "master_dirs": ["hub"],
+                                                              "master_only_files": ["hub/state.md"]},
+                                          "escalation_gate": {"enabled": True, "target_pattern": "^planner$",
+                                                              "required_tags": ["[BLOCKER]"], "block_patterns": ["forbidden"],
+                                                              "exempt_tags": ["[STATUS]"]}}})
+        config = load_config(self.path)
+        self.assertEqual(config.rollover, RolloverSpec(70, ("context/notes.md",)))
+        self.assertEqual(config.guardrails.protected_branches, ("stable",))
+        self.assertEqual(config.guardrails.role_boundaries.master_dirs, ("hub",))
+        self.assertEqual(config.guardrails.escalation_gate.max_words, 180)
+        self.assertEqual(config.guardrails.escalation_gate.required_tags, ("[BLOCKER]",))
+        save_config(config, self.path)
+        self.assertEqual(load_config(self.path), config)
+        self.write_config({"guardrails": {"role_boundaries": {"enabled": True}}})
+        config = load_config(self.path)
+        self.assertEqual(config.guardrails.role_boundaries, RoleBoundariesSpec(enabled=True))
+        self.assertEqual(config.guardrails.escalation_gate, EscalationGateSpec())
+
+    def test_policy_integer_boundaries(self):
+        for threshold in (10, 95):
+            self.write_config({"rollover": {"threshold_pct": threshold},
+                               "guardrails": {"escalation_gate": {"max_words": 10}}})
+            config = load_config(self.path)
+            self.assertEqual(config.rollover.threshold_pct, threshold)
+            self.assertEqual(config.guardrails.escalation_gate.max_words, 10)
+
+    def test_policy_rejects_invalid_shapes_types_and_regexes(self):
+        cases = []
+        for section in ("rollover", "guardrails"):
+            cases.extend({section: value} for value in (None, [], 1, False, "bad", {"typo": 1}))
+        for value in (9, 96, True, 50.0, "50", None):
+            cases.append({"rollover": {"threshold_pct": value}})
+        for value in (9, True, 10.0, "10", None):
+            cases.append({"guardrails": {"escalation_gate": {"max_words": value}}})
+        for key in ("secrets_enabled", "git_enabled"):
+            cases.extend({"guardrails": {key: v}} for v in (0, 1, None, "true", []))
+        for nested in ("role_boundaries", "escalation_gate"):
+            cases.extend({"guardrails": {nested: v}} for v in (None, [], False, {"typo": 1}, {"enabled": 1}))
+        for key in ("workspace_root", "projects_dir"):
+            cases.extend({"guardrails": {"role_boundaries": {key: v}}} for v in (1, None, False, []))
+        for section, nested, keys in (("rollover", None, ("extra_context_files",)),
+                                     ("guardrails", None, ("protected_branches", "allow_push_main_repos")),
+                                     ("guardrails", "role_boundaries", ("master_dirs", "master_only_files")),
+                                     ("guardrails", "escalation_gate", ("required_tags", "block_patterns", "exempt_tags"))):
+            for key in keys:
+                for value in (None, "text", {}, [""], [" "], [1], [False]):
+                    entry = {key: value}
+                    cases.append({section: {nested: entry} if nested else entry})
+        cases.extend({"guardrails": {"escalation_gate": {"target_pattern": value}}}
+                     for value in (1, None, [], "["))
+        cases.append({"guardrails": {"escalation_gate": {"block_patterns": ["["]}}})
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.write_config(payload)
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
+
+    def test_invalid_policy_dataclass_does_not_replace_file(self):
+        self.write_config({})
+        for config in (replace(OcxConfig(), rollover=RolloverSpec(threshold_pct=96)),
+                       replace(OcxConfig(), guardrails=GuardrailsSpec(
+                           escalation_gate=EscalationGateSpec(target_pattern="[")))):
+            with self.assertRaises(ValueError):
+                save_config(config, self.path)
+            self.assertEqual(self.path.read_text(), "{}")
 
     def test_default_path_and_environment_override(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(Path, "home", return_value=self.root):

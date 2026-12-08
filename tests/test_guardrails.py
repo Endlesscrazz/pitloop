@@ -1,0 +1,219 @@
+"""Native payloads and real filesystem/git fixtures for guardrail decisions."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ocx.guardrails import GuardrailDecision, evaluate_guardrails, format_guardrail_response
+from ocx.schema import EscalationGateSpec, GuardrailsSpec, RoleBoundariesSpec
+
+
+class GuardrailTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def payload(self, harness, name, args):
+        if harness == "agy":
+            return {"toolCall": {"name": name, "args": args}}
+        return {"tool_name": name, "tool_input": args}
+
+    def check_all(self, args, spec, rule="", action=None, kind="shell", cwd=None):
+        names = {"shell": ("Bash", "run_command", "exec_command"),
+                 "write": ("Write", "write_to_file", "apply_patch"),
+                 "message": ("SendMessage", "send_message", "send_message")}
+        for harness, name in zip(("claude", "agy", "codex"), names[kind]):
+            native = args
+            if name == "apply_patch":
+                native = "*** Begin Patch\n*** Add File: " + args["file_path"] + "\n+x\n*** End Patch"
+            with self.subTest(harness=harness, args=args):
+                result = evaluate_guardrails(self.payload(harness, name, native), harness=harness,
+                                             cwd=str(cwd or self.root), spec=spec)
+                self.assertEqual(result.rule, rule)
+                self.assertEqual(result.action, action or ("deny" if rule else "allow"))
+        return result
+
+    def test_defaults_allow_and_do_not_probe_git(self):
+        with patch("ocx.guardrails.subprocess.run") as run:
+            self.check_all({"command": "git push origin main"}, GuardrailsSpec())
+            run.assert_not_called()
+
+    def test_secret_commands_across_harnesses(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("cat .env", "head -n 2 config/.env", "tail .env.local", "less .env",
+                        "grep TOKEN .env", "print .env", "az keyvault secret show --name sample",
+                        "op read op://vault/item/field", "op item get sample", "gcloud secrets versions access latest",
+                        "printenv API_KEY", "env", "echo $ACCESS_TOKEN", "printf '%s' ${APP_SECRET}",
+                        "cat .env.example && cat .env"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("cat .env.example", "cat .env.template", "cat .env.local.example", "echo hello",
+                        "printenv PATH", "az keyvault secret show --query name", "az keyvault secret show --query=name",
+                        "./scripts/sync_secret.sh", "env FLAG=1 python script.py"):
+            self.check_all({"command": command}, spec)
+
+    def test_secret_read_and_safe_write(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for harness in ("claude", "agy", "codex"):
+            for path, action in ((".env", "deny"), (".env.example", "allow")):
+                result = evaluate_guardrails(self.payload(harness, "Read", {"file_path": path}),
+                                             harness=harness, cwd=str(self.root), spec=spec)
+                self.assertEqual(result.action, action)
+        self.check_all({"file_path": ".env", "content": "PLACEHOLDER=value"}, spec, kind="write")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=True)
+
+    def test_secrets_redirect_requires_gitignored_destination(self):
+        self.git("init", "-b", "main")
+        (self.root / ".gitignore").write_text(".env\n")
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("op read op://vault/item/field", "op item get sample",
+                        "gcloud secrets versions access latest", "az keyvault secret show --name sample"):
+            self.check_all({"command": command + " > .env"}, spec)
+            self.check_all({"command": command + " > public.txt"}, spec, "secrets")
+            self.check_all({"command": command + " > .env > public.txt"}, spec, "secrets")
+            self.check_all({"command": command + " | cat"}, spec, "secrets")
+            self.check_all({"command": command + " > .env; cat .env"}, spec, "secrets")
+
+    def test_force_push_and_explicit_protected_targets_without_probe(self):
+        spec = GuardrailsSpec(git_enabled=True)
+        with patch("ocx.guardrails.subprocess.run") as run:
+            for command in ("git push --force origin main", "git push origin master -f",
+                            "git push --force-with-lease origin main", "git push --force",
+                            "git push origin +topic:main", "git push origin --force-with-lease=main",
+                            "git push -f origin HEAD:refs/heads/main", "git push -f origin HEAD"):
+                self.check_all({"command": command}, spec, "git_force_push")
+            for command in ("git push origin main", "git push origin HEAD:master", "git push --all origin",
+                            "git --no-pager push --repo=origin topic:main"):
+                self.check_all({"command": command}, spec, "git_push_protected")
+            for command in ("git push origin topic", "git push -f origin topic", "git status"):
+                self.check_all({"command": command}, spec)
+            run.assert_not_called()
+
+    def test_newline_separated_shell_commands(self):
+        self.check_all({"command": "git status\ngit push origin main"},
+                       GuardrailsSpec(git_enabled=True), "git_push_protected")
+        self.check_all({"command": "echo hello\nprintenv API_KEY"},
+                       GuardrailsSpec(secrets_enabled=True), "secrets")
+
+    def test_shell_wrappers_and_command_argv(self):
+        self.check_all({"command": "bash -lc 'git push origin main'"},
+                       GuardrailsSpec(git_enabled=True), "git_push_protected")
+        self.check_all({"command": ["/bin/sh", "-c", "cat .env"]},
+                       GuardrailsSpec(secrets_enabled=True), "secrets")
+        self.check_all({"command": ["git", "push", "origin", "main"]},
+                       GuardrailsSpec(git_enabled=True), "git_push_protected")
+
+    def test_git_probe_failure_and_timeout_are_bounded(self):
+        for failure in (OSError("unavailable"), subprocess.TimeoutExpired("git", 1)):
+            with patch("ocx.guardrails.subprocess.run", side_effect=failure) as run:
+                self.check_all({"command": "git push"}, GuardrailsSpec(git_enabled=True))
+                self.assertTrue(all(call.kwargs["timeout"] == 1 for call in run.call_args_list))
+
+    def test_supported_tool_aliases(self):
+        for name in ("Bash", "shell", "exec_command", "run_command"):
+            result = evaluate_guardrails({"tool_name": name, "tool_input": {"cmd": "cat .env"}},
+                                         harness="codex", cwd=str(self.root), spec=GuardrailsSpec(secrets_enabled=True))
+            self.assertEqual(result.rule, "secrets")
+        for name in ("Write", "Edit", "MultiEdit", "write_file", "edit_file", "write_to_file",
+                     "replace_file_content", "multi_replace_file_content"):
+            result = evaluate_guardrails({"tool_name": name, "tool_input": {"path": "projects/alpha/file"}},
+                                         harness="codex", cwd=str(self.root), spec=self.role_spec())
+            self.assertEqual(result.rule, "role_boundary")
+
+    def test_destructive_commands_ask(self):
+        spec = GuardrailsSpec(git_enabled=True)
+        for command in ("git reset --hard", "git clean -fd", "git clean -fdx", "git clean -f -d",
+                        "git checkout -- .", "git branch -D topic"):
+            self.check_all({"command": command}, spec, "git_destructive", "ask")
+        self.check_all({"command": "git clean -n; git reset --soft HEAD"}, spec)
+
+    def test_bare_push_uses_real_branch_and_repo_exception(self):
+        self.git("init", "-b", "main")
+        spec = GuardrailsSpec(git_enabled=True)
+        self.check_all({"command": "git push"}, spec, "git_push_protected")
+        self.check_all({"command": "git push origin"}, spec, "git_push_protected")
+        allowed = replace(spec, allow_push_main_repos=(self.root.name,))
+        self.check_all({"command": "git push"}, allowed)
+        self.check_all({"command": "git push origin main"}, allowed)
+        self.check_all({"command": "git push -f origin main"}, allowed, "git_force_push")
+        self.git("symbolic-ref", "HEAD", "refs/heads/topic")
+        self.check_all({"command": "git push"}, spec)
+
+    def test_git_c_changes_repo_for_exception_and_branch_probe(self):
+        repo = self.root / "allowed-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(repo)], capture_output=True, check=True)
+        spec = GuardrailsSpec(git_enabled=True, allow_push_main_repos=(repo.name,))
+        self.check_all({"command": f'git -C "{repo}" push origin main'}, spec)
+        self.check_all({"command": f'git -C "{repo}" push'}, spec)
+        self.check_all({"command": "git push origin main"}, spec, "git_push_protected")
+
+    def role_spec(self):
+        return GuardrailsSpec(role_boundaries=RoleBoundariesSpec(
+            enabled=True, workspace_root=str(self.root), master_dirs=(".", "hub"),
+            projects_dir="projects", master_only_files=("hub/STATE.md",)))
+
+    def test_role_boundaries_across_harnesses_and_worktree_layouts(self):
+        spec = self.role_spec()
+        self.check_all({"file_path": "projects/alpha/new.txt"}, spec, "role_boundary", kind="write")
+        for project in ("projects/alpha", "projects/alpha/.claude/worktrees/task", "projects/alpha-worktrees/task"):
+            cwd = self.root / project
+            for target in ("projects/beta/new.txt", "hub/STATE.md"):
+                self.check_all({"file_path": str(self.root / target)}, spec, "role_boundary", kind="write", cwd=cwd)
+            self.check_all({"file_path": str(self.root / "projects/alpha/new.txt")}, spec, kind="write", cwd=cwd)
+        self.check_all({"file_path": "projects/alpha/new.txt"}, spec, kind="write", cwd=self.root.parent)
+
+    def test_symlinks_traversal_and_multiple_targets(self):
+        (self.root / "projects/alpha").mkdir(parents=True)
+        (self.root / "projects/beta").mkdir()
+        (self.root / "projects/alpha/link").symlink_to(self.root / "projects/beta", target_is_directory=True)
+        spec = self.role_spec()
+        cwd = self.root / "projects/alpha"
+        for path in ("link/missing.txt", "../beta/missing.txt"):
+            self.check_all({"file_path": path}, spec, "role_boundary", kind="write", cwd=cwd)
+        for harness, name, args in (
+                ("claude", "MultiEdit", {"edits": [{"file_path": "local.txt"}, {"file_path": "../beta/x"}]}),
+                ("agy", "multi_replace_file_content", {"TargetFile": "../beta/x"}),
+                ("codex", "apply_patch", "*** Update File: local.txt\n*** Delete File: ../beta/x"),
+                ("codex", "apply_patch", {"input": "*** Update File: local.txt\n*** Move to: ../beta/x"})):
+            result = evaluate_guardrails(self.payload(harness, name, args), harness=harness, cwd=str(cwd), spec=spec)
+            self.assertEqual(result.rule, "role_boundary")
+
+    def test_escalation_tags_word_limits_block_patterns_and_exemptions(self):
+        spec = GuardrailsSpec(escalation_gate=EscalationGateSpec(
+            enabled=True, target_pattern=r"^planner$", required_tags=("[DECISION]", "[BLOCKER]"),
+            max_words=10, block_patterns=(r"(?i)forbidden",), exempt_tags=("[STATUS]",)))
+        for body, recipient, rule in (
+                ("Need input", "planner", "escalation_gate"), ("[decision] Need input", "planner", ""),
+                ("[BLOCKER] " + "word " * 10, "planner", "escalation_gate"),
+                ("[BLOCKER] " + "word " * 9, "planner", ""),
+                ("Need input", "peer", ""), ("forbidden", "peer", "escalation_gate"),
+                ("[status] forbidden " + "word " * 20, "planner", "")):
+            self.check_all({"recipient": recipient, "content": body}, spec, rule, kind="message")
+
+    def test_json_encoded_args_and_unknown_payloads(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for harness in ("claude", "agy", "codex"):
+            payload = self.payload(harness, "shell", json.dumps({"command": "cat .env"}))
+            self.assertEqual(evaluate_guardrails(payload, harness=harness, cwd=str(self.root), spec=spec).rule, "secrets")
+            self.assertEqual(evaluate_guardrails({}, harness=harness, cwd=str(self.root), spec=spec).action, "allow")
+
+    def test_rule_priority(self):
+        self.check_all({"command": "cat .env; git push -f origin main"},
+                       GuardrailsSpec(secrets_enabled=True, git_enabled=True), "secrets")
+
+    def test_response_contracts(self):
+        for action in ("deny", "ask"):
+            decision = GuardrailDecision(action, "rule", "Reason.")
+            reason = "[pitloop:rule] Reason."
+            self.assertEqual(format_guardrail_response(decision, "claude"), {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": action, "permissionDecisionReason": reason}})
+            self.assertEqual(format_guardrail_response(decision, "agy"), {"decision": action, "reason": reason})
+            self.assertEqual(format_guardrail_response(decision, "codex"), {"decision": "block", "reason": reason})
+        for harness in ("claude", "agy", "codex"):
+            self.assertEqual(format_guardrail_response(GuardrailDecision("allow", "", ""), harness), {})

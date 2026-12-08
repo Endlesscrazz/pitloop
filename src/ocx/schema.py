@@ -591,6 +591,58 @@ class McpSpec:
 
 
 @dataclass(frozen=True)
+class RolloverSpec:
+    threshold_pct: int = 50
+    extra_context_files: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"threshold_pct": self.threshold_pct, "extra_context_files": list(self.extra_context_files)}
+
+
+@dataclass(frozen=True)
+class RoleBoundariesSpec:
+    enabled: bool = False
+    workspace_root: str = ""
+    master_dirs: tuple[str, ...] = ()
+    projects_dir: str = ""
+    master_only_files: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "master_dirs": list(self.master_dirs),
+                "master_only_files": list(self.master_only_files)}
+
+
+@dataclass(frozen=True)
+class EscalationGateSpec:
+    enabled: bool = False
+    target_pattern: str = ""
+    required_tags: tuple[str, ...] = ()
+    max_words: int = 180
+    block_patterns: tuple[str, ...] = ()
+    exempt_tags: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "required_tags": list(self.required_tags),
+                "block_patterns": list(self.block_patterns), "exempt_tags": list(self.exempt_tags)}
+
+
+@dataclass(frozen=True)
+class GuardrailsSpec:
+    secrets_enabled: bool = False
+    git_enabled: bool = False
+    protected_branches: tuple[str, ...] = ("main", "master")
+    allow_push_main_repos: tuple[str, ...] = ()
+    role_boundaries: RoleBoundariesSpec = field(default_factory=RoleBoundariesSpec)
+    escalation_gate: EscalationGateSpec = field(default_factory=EscalationGateSpec)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "protected_branches": list(self.protected_branches),
+                "allow_push_main_repos": list(self.allow_push_main_repos),
+                "role_boundaries": self.role_boundaries.to_dict(),
+                "escalation_gate": self.escalation_gate.to_dict()}
+
+
+@dataclass(frozen=True)
 class OcxConfig:
     master_always_on: bool = True
     fresh_hours: int = 24
@@ -614,6 +666,8 @@ class OcxConfig:
     override: OverrideSpec = field(default_factory=OverrideSpec)
     hooks: HooksSpec = field(default_factory=HooksSpec)
     mcp: McpSpec = field(default_factory=McpSpec)
+    rollover: RolloverSpec = field(default_factory=RolloverSpec)
+    guardrails: GuardrailsSpec = field(default_factory=GuardrailsSpec)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -645,6 +699,10 @@ class OcxConfig:
             payload["hooks"] = self.hooks.to_dict()
         if self.mcp != McpSpec():
             payload["mcp"] = self.mcp.to_dict()
+        if self.rollover != RolloverSpec():
+            payload["rollover"] = self.rollover.to_dict()
+        if self.guardrails != GuardrailsSpec():
+            payload["guardrails"] = self.guardrails.to_dict()
         if self.harnesses:
             payload["harnesses"] = dict(self.harnesses)
         if (
