@@ -21,6 +21,7 @@ from .active_override import (
     clear_active_override,
     default_override_path,
     load_active_override,
+    override_role_model,
     save_active_override,
 )
 from .adapters import ensure_claude_worktree_trusted, get_adapter
@@ -1302,12 +1303,10 @@ def _cut(arguments: argparse.Namespace) -> int:
     cut_cfg = load_config(getattr(arguments, "config_path", None))
     chosen_executor = arguments.executor
     active_override = load_active_override()
-    override_model: str | None = None
     if chosen_executor in (None, "auto"):
         chosen_executor = infer_harness_from_model(arguments.model) or "auto"
         if chosen_executor == "auto" and active_override is not None and active_override.executor:
             chosen_executor = active_override.executor
-            override_model = active_override.executor_model
     route_rec = None
     if chosen_executor == "auto":
         with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -1328,7 +1327,7 @@ def _cut(arguments: argparse.Namespace) -> int:
         cut_model = resolve_model_for_harness(chosen_executor, cut_model, custom=cut_cfg.harnesses)
     elif getattr(arguments, "profile", None):
         cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
-    elif override_model:
+    elif override_model := override_role_model(active_override, "executor", chosen_executor, custom=cut_cfg.harnesses):
         cut_model = resolve_model_for_harness(chosen_executor, override_model, custom=cut_cfg.harnesses)
     elif route_rec is not None and route_rec.metrics.get("model"):
         cut_model = str(route_rec.metrics["model"])
@@ -1721,7 +1720,6 @@ def _run(arguments: argparse.Namespace) -> int:
         if arguments.executor in (None, "auto") and arguments.model:
             selected_executor = infer_harness_from_model(arguments.model) or selected_executor
         run_override = load_active_override()
-        run_override_model: str | None = None
         contract_model = contract.model
         if (
             arguments.executor in (None, "auto")
@@ -1732,7 +1730,6 @@ def _run(arguments: argparse.Namespace) -> int:
             if run_override.executor != contract.executor:
                 contract_model = None
             selected_executor = run_override.executor
-            run_override_model = run_override.executor_model
         run_route_rec = None
         if selected_executor == "auto":
             probe_text = (
@@ -1765,6 +1762,10 @@ def _run(arguments: argparse.Namespace) -> int:
             else None
         )
         routed_model = str(run_route_rec.metrics["model"]) if (run_route_rec and run_route_rec.metrics.get("model")) else None
+        run_override_model = (
+            None if arguments.model
+            else override_role_model(run_override, "executor", adapter.kind, custom=run_cfg.harnesses)
+        )
         resolved_override_model = (
             resolve_model_for_harness(adapter.kind, run_override_model, custom=run_cfg.harnesses)
             if run_override_model
@@ -2390,9 +2391,13 @@ def _review(arguments: argparse.Namespace) -> int:
     if not arguments.reviewer and review_override is not None and review_override.reviewer:
         arguments.reviewer = review_override.reviewer
         override_applied = True
-        if not arguments.model and review_override.reviewer_model:
+    if not arguments.model:
+        review_override_model = override_role_model(
+            review_override, "reviewer", arguments.reviewer, custom=cfg.harnesses,
+        )
+        if review_override_model:
             arguments.model = resolve_model_for_harness(
-                review_override.reviewer, review_override.reviewer_model, custom=cfg.harnesses,
+                arguments.reviewer, review_override_model, custom=cfg.harnesses,
             )
     if arguments.override_reason is not None:
         arguments.override_reason = arguments.override_reason.strip()

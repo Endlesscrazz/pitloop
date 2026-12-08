@@ -21,7 +21,8 @@ from ocx.active_override import (
     load_active_override,
     save_active_override,
 )
-from ocx.adapters import build_worker_env
+from ocx.adapters import ClaudeAdapter, build_worker_env
+from ocx.backends import ExecutorPoolBackend
 from ocx.contracts import TaskContract
 from ocx.critic import resolve_executed_model_id, run_critic_review
 from ocx.schema import CriticReport
@@ -339,6 +340,42 @@ class ReceiptTests(CliFlowCase):
         self.assertNotIn("same_family_override", self.receipt(data)["review"])
 
 
+class ExplicitHarnessKeepsOverrideModelTests(CliFlowCase):
+    def setUp(self) -> None:
+        super().setUp()
+        save_active_override(build_override_from_args("gpt-6.1-sol"))
+
+    def test_cut_applies_override_model_to_matching_explicit_executor(self) -> None:
+        matching = self.cut("t-match", "--executor", "codex")
+        self.assertEqual((matching["task"]["executor"], matching["task"]["model"]), ("codex", "gpt-6.1-sol"))
+        other = self.cut("t-other", "--executor", "claude")
+        self.assertNotEqual(other["task"]["model"], "gpt-6.1-sol")
+        explicit = self.cut("t-explicit", "--executor", "codex", "--model", "gpt-explicit")
+        self.assertEqual(explicit["task"]["model"], "gpt-explicit")
+
+    def test_run_applies_override_model_to_matching_explicit_executor(self) -> None:
+        self.cut("t-run", "--executor", "claude")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertEqual((plan["executor"], plan["model"]), ("codex", "gpt-6.1-sol"))
+        code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex", "--model", "gpt-explicit")
+        self.assertEqual(json.loads(out)["model"], "gpt-explicit")
+        code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "claude")
+        self.assertNotEqual(json.loads(out)["model"], "gpt-6.1-sol")
+
+    def test_review_applies_override_model_to_matching_explicit_reviewer(self) -> None:
+        self.verified_task()
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "codex")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertEqual((plan["reviewer"], plan["model"]), ("codex", "gpt-6.1-sol"))
+        code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy")
+        self.assertNotEqual(json.loads(out)["model"], "gpt-6.1-sol")
+        code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "codex", "--model", "gpt-explicit")
+        self.assertEqual(json.loads(out)["model"], "gpt-explicit")
+
+
 class McpOverrideTests(McpTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -403,6 +440,36 @@ class McpOverrideTests(McpTestCase):
         self.assertEqual(critic.call_args.kwargs["reviewer"], "agy")
         self.assertEqual(critic.call_args.kwargs["model"], "gemini-explicit")
 
+    def test_dispatch_explicit_executor_keeps_override_model(self) -> None:
+        save_active_override(build_override_from_args("gpt-6.1-sol"))
+        repo = self.make_repo()
+        real = self.dispatch_task(repo, "mcp-real", executor="codex")
+        self.assertEqual(real["task"]["model"], "gpt-6.1-sol")
+        other = self.dispatch_task(repo, "mcp-other", executor="claude")
+        self.assertNotEqual(other["task"]["model"], "gpt-6.1-sol")
+        explicit = self.dispatch_task(repo, "mcp-explicit", executor="codex", model="gpt-explicit")
+        self.assertEqual(explicit["task"]["model"], "gpt-explicit")
+
+    def test_gate_explicit_reviewer_keeps_override_model(self) -> None:
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        save_active_override(build_override_from_args(reviewer="codex", model="gpt-override"))
+
+        def fake_critic(t, **kwargs):
+            return CriticReport(
+                project=t.project, task_id=t.task_id, round_num=kwargs["round_num"],
+                reviewer=kwargs["reviewer"], model=kwargs["model"] or "auto",
+                base_sha=kwargs["base_sha"], head_sha=kwargs["head_sha"],
+                verdict="approve", blockers=(), notes=(), summary="ok",
+                duration_sec=0.1, created_at="2026-01-01T00:00:00Z",
+            )
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic) as critic:
+            self.call("pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "codex"})
+        self.assertEqual(critic.call_args.kwargs["reviewer"], "codex")
+        self.assertEqual(critic.call_args.kwargs["model"], "gpt-override")
+
     def test_status_includes_active_override(self) -> None:
         payload, _ = self.call("pitloop_status", {"include_pool": False})
         self.assertNotIn("active_override", payload)
@@ -420,7 +487,7 @@ class PlannerReturnTests(HermeticCase):
 
     def test_build_worker_env_propagates_return_address(self) -> None:
         contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
-        env = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side", "OCX_PLANNER_PANE": "stale"})
+        env = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side"})
         self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
         scrubbed = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HOME": "/h"}, scrub=True)
         self.assertNotIn("OCX_PLANNER_PANE", scrubbed)
@@ -429,6 +496,56 @@ class PlannerReturnTests(HermeticCase):
         explicit = build_worker_env(contract, base_env={}, planner_pane_id="w2:p1")
         self.assertEqual(explicit["OCX_PLANNER_PANE"], "w2:p1")
         self.assertNotIn("OCX_PLANNER_PANE", build_worker_env(contract, base_env={}))
+
+    def test_inherited_planner_address_beats_local_pane(self) -> None:
+        contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
+        pool_env = {
+            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+            "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session",
+        }
+        env = build_worker_env(contract, base_env=pool_env)
+        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
+        # Without an inherited address the local pane and session are used.
+        local = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session"})
+        self.assertEqual((local["OCX_PLANNER_PANE"], local["OCX_PLANNER_SESSION"]), ("w2:p7", "pool-session"))
+        # A pane without an inherited session never borrows the local session.
+        no_session = build_worker_env(contract, base_env={
+            "OCX_PLANNER_PANE": "w1:p2H", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session"})
+        self.assertEqual(no_session["OCX_PLANNER_PANE"], "w1:p2H")
+        self.assertNotIn("OCX_PLANNER_SESSION", no_session)
+
+    def test_restricted_launch_plan_keeps_inherited_planner(self) -> None:
+        contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
+        plan = ClaudeAdapter().build_launch_plan(contract, prompt_text="", base_env={
+            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+            "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session", "HOME": "/h",
+        }, restricted=True)
+        self.assertEqual((plan.env["OCX_PLANNER_PANE"], plan.env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
+
+    def test_pool_launch_forwards_planner_address_into_pane_command(self) -> None:
+        from types import SimpleNamespace
+
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        backend = ExecutorPoolBackend(
+            tab_substr="executor", runner=runner,
+            ocx_argv_builder=lambda pane: ["ocx2", "run", "task-1", "--executor", "claude"],
+        )
+        slot = {"session": "pool-session", "pane_id": "w2:p1", "tab_label": "6-executor-sessions"}
+        plan = SimpleNamespace(
+            executor="claude", model="m", herdr_kind="claude",
+            env={"OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side with space"},
+        )
+        with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
+            handle = backend.launch(plan, task_id="task-1")
+        self.assertEqual(handle.pane_id, "w2:p1")
+        command = runner.call_args_list[0][0][0]
+        self.assertEqual(command[:6], ["herdr", "--session", "pool-session", "pane", "run", "w2:p1"])
+        self.assertTrue(command[6].startswith("OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' ocx2 run"))
+        plain = SimpleNamespace(executor="claude", model="m", herdr_kind="claude", env={})
+        runner.reset_mock()
+        with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
+            backend.launch(plain, task_id="task-1")
+        self.assertTrue(runner.call_args_list[0][0][0][6].startswith("ocx2 run"))
 
     def test_stop_hook_prompts_planner_pane(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))

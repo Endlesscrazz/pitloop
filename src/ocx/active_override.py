@@ -119,6 +119,34 @@ def clear_active_override(path: Path | None = None) -> bool:
     return True
 
 
+def override_role_model(
+    override: ActiveOverride | None,
+    role: str,
+    harness: str | None,
+    *,
+    custom: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the override's model for `role` when `harness` is that role's harness.
+
+    This ties model choice to the chosen harness, not to how the harness was picked,
+    so an explicit harness that equals the override harness still gets the override model.
+    """
+    if override is None or role not in ("executor", "reviewer") or not harness:
+        return None
+    role_harness = override.executor if role == "executor" else override.reviewer
+    role_model = override.executor_model if role == "executor" else override.reviewer_model
+    if not role_harness or not role_model:
+        return None
+
+    def canonical(name: str) -> str:
+        try:
+            return resolve_harness_spec(name, custom=custom)[0].name
+        except ValueError:
+            return name.strip().lower()
+
+    return role_model if canonical(harness) == canonical(role_harness) else None
+
+
 def _normalize_harness(name: str, custom: Mapping[str, Any] | None) -> tuple[str, str | None]:
     """Return (canonical harness, alias model) for a harness name or alias."""
     try:

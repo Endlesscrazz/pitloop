@@ -28,12 +28,22 @@ SECRET_ENV_PATTERNS = (
 )
 
 
-def _restricted_planner_pane(restricted: bool, base_env: Mapping[str, str] | None) -> str | None:
-    """Return the launching pane for scrubbed (restricted) launches so they can still report back."""
+def _inherited_planner(source: Mapping[str, str]) -> tuple[str, str]:
+    """Return (pane, session): an inherited planner address wins over the local pane."""
+    existing = (source.get("OCX_PLANNER_PANE") or "").strip()
+    if existing:
+        return existing, (source.get("OCX_PLANNER_SESSION") or "").strip()
+    return (source.get("HERDR_PANE_ID") or "").strip(), (source.get("HERDR_SESSION") or "").strip()
+
+
+def _restricted_planner_kwargs(restricted: bool, base_env: Mapping[str, str] | None) -> dict[str, str]:
+    """Return the planner address for scrubbed (restricted) launches so they can still report back."""
     if not restricted:
-        return None
-    source = os.environ if base_env is None else base_env
-    return (source.get("HERDR_PANE_ID") or "").strip() or None
+        return {}
+    pane, session = _inherited_planner(os.environ if base_env is None else base_env)
+    if not pane:
+        return {}
+    return {"planner_pane_id": pane, "planner_session": session}
 
 
 def build_worker_env(
@@ -79,14 +89,13 @@ def build_worker_env(
         "OCX_TIER": str(contract.tier),
     })
     # A scrubbed environment only carries a return address that the caller names
-    # explicitly; the inherited allowlist stays exactly as it was.
-    pane = (planner_pane_id or "").strip() or ("" if scrub else (source.get("HERDR_PANE_ID") or "").strip())
+    # explicitly; the inherited allowlist stays exactly as it was. Otherwise an
+    # inherited OCX_PLANNER_PANE/SESSION is kept, so a pool pane never replaces the planner.
+    pane = (planner_pane_id or "").strip()
     session = (planner_session or "").strip()
-    if pane:
-        session = session or (source.get("HERDR_SESSION") or "").strip()
-    elif not scrub:
-        pane = (source.get("OCX_PLANNER_PANE") or "").strip()
-        session = session or (source.get("OCX_PLANNER_SESSION") or "").strip()
+    if not pane and not scrub:
+        pane, inherited_session = _inherited_planner(source)
+        session = session or inherited_session
     if pane:
         worker_env["OCX_PLANNER_PANE"] = pane
         if session:
@@ -170,7 +179,7 @@ class ClaudeAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
+                scrub=restricted, **_restricted_planner_kwargs(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -215,7 +224,7 @@ class CodexAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
+                scrub=restricted, **_restricted_planner_kwargs(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -265,7 +274,7 @@ class AgyAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
+                scrub=restricted, **_restricted_planner_kwargs(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,
@@ -311,7 +320,7 @@ class GeminiAdapter(HarnessAdapter):
             herdr_prompt_slot=(len(harness_args), len(harness_args) + 1) if prompt_text else None,
             env=build_worker_env(
                 contract, base_env=base_env, db_path=db_path, state_path=state_path,
-                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env), offline_packages=restricted,
+                scrub=restricted, **_restricted_planner_kwargs(restricted, base_env), offline_packages=restricted,
             ),
             cwd=contract.worktree or contract.repo_root,
             prompt_path=str(prompt_path) if prompt_path is not None else None,
@@ -384,7 +393,7 @@ class CustomHarnessAdapter(HarnessAdapter):
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
-                scrub=restricted, planner_pane_id=_restricted_planner_pane(restricted, base_env),
+                scrub=restricted, **_restricted_planner_kwargs(restricted, base_env),
                 offline_packages=restricted,
             ),
             cwd=cwd,

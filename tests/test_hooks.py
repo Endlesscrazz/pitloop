@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from types import ModuleType
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 from ocx.hooks import (
     HookAction,
     classify_claude_hook,
+    process_codex_notify,
     process_hook_stdin,
     render_claude_hook_config,
 )
@@ -524,6 +526,91 @@ class RenderClaudeHookConfigTests(unittest.TestCase):
                     t = machine.get_task("repo-alpha", "task-001")
                     self.assertEqual(t.state, "held")
                     self.assertEqual(t.reason, "waiting on pa-base")
+
+
+class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
+    """A rejected or held transition must never ping the planner."""
+
+    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+
+    def setUp(self):
+        import tempfile
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.db, self.state = root / "ocx.db", root / "state.json"
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_task(build_contract(
+                task_id="task-001", project="repo-alpha", repo_root="/work/repo-alpha",
+                goal="notify test", base_ref="main", base_sha="a" * 40, branch="ocx/task-001",
+                worktree="/work/repo-alpha/.claude/worktrees/task-001", tier=2, executor="claude",
+            ))
+
+    def machine_call(self, name, *args, **kwargs):
+        from ocx.state_machine import TaskStateMachine
+
+        with TaskStateMachine(self.db, self.state) as machine:
+            return getattr(machine, name)(*args, **kwargs)
+
+    def task(self):
+        return self.machine_call("get_task", "repo-alpha", "task-001")
+
+    def run_hook(self, env=None, raw='{"hook_event_name":"Stop"}'):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        process_hook_stdin(raw, env=env or self.ENV, db_path=self.db, state_path=self.state, notify_runner=runner)
+        return runner
+
+    def test_applied_transition_notifies_once(self):
+        self.machine_call("transition_task", "repo-alpha", "task-001", "running",
+                          source="run", herdr_pane_id="w1:p5", herdr_state="working")
+        runner = self.run_hook()
+        self.assertEqual(self.task().state, "ready_to_merge")
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args[0][0][5], "w1:p2H")
+        self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
+
+    def test_held_task_never_notifies(self):
+        self.machine_call("transition_task", "repo-alpha", "task-001", "held",
+                          source="hold:cli", reason="waiting on base")
+        for raw in ('{"hook_event_name":"Stop"}', '{"hook_event_name":"SessionEnd"}'):
+            runner = self.run_hook(raw=raw)
+            runner.assert_not_called()
+        self.assertEqual(self.task().state, "held")
+
+    def test_transition_rejected_for_wrong_pane_never_notifies(self):
+        self.machine_call("transition_task", "repo-alpha", "task-001", "running",
+                          source="run", herdr_pane_id="w1:p9", herdr_state="working")
+        runner = self.run_hook()
+        runner.assert_not_called()
+        self.assertEqual(self.task().state, "running")
+        self.assertEqual(self.task().herdr_pane_id, "w1:p9")
+
+    def test_codex_notify_rejected_never_notifies_and_applied_does(self):
+        self.machine_call("transition_task", "repo-alpha", "task-001", "running",
+                          source="run", herdr_pane_id="w1:p9", herdr_state="working")
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        process_codex_notify('{"type":"agent-turn-complete"}', env=self.ENV, db_path=self.db,
+                             state_path=self.state, notify_runner=runner)
+        runner.assert_not_called()
+        self.machine_call("transition_task", "repo-alpha", "task-001", "running",
+                          source="run", herdr_pane_id="w1:p5", herdr_state="working")
+        process_codex_notify('{"type":"agent-turn-complete"}', env=self.ENV, db_path=self.db,
+                             state_path=self.state, notify_runner=runner)
+        runner.assert_called_once()
+        self.assertEqual(self.task().state, "ready_to_merge")
+
+    def test_custom_transition_fn_that_reports_other_state_does_not_notify(self):
+        runner = Mock()
+        redirected = Mock(return_value=Mock(state="held", updated_at="2026-12-01T00:00:00+00:00"))
+        process_hook_stdin('{"hook_event_name":"Stop"}', env=self.ENV, transition_fn=redirected, notify_runner=runner)
+        runner.assert_not_called()
+        applied = Mock(return_value=Mock(state="ready_to_merge", updated_at="2026-12-01T00:00:00+00:00"))
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        process_hook_stdin('{"hook_event_name":"Stop"}', env=self.ENV, transition_fn=applied, notify_runner=sent)
+        sent.assert_called_once()
 
 
 if __name__ == "__main__":

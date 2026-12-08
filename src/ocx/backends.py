@@ -455,6 +455,14 @@ class ExecutorPoolBackend(RuntimeBackend):
             ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
             cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor, "--model", plan.model]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
+        plan_env = getattr(plan, "env", None) or {}
+        env_prefix = " ".join(
+            f"{name}={shlex.quote(str(plan_env[name]))}"
+            for name in ("OCX_PLANNER_PANE", "OCX_PLANNER_SESSION")
+            if str(plan_env.get(name) or "").strip()
+        )
+        if env_prefix:
+            shell_line = f"{env_prefix} {shell_line}"
 
         sent = self._runner(
             ["herdr", "--session", sess, "pane", "run", pane_id, shell_line],

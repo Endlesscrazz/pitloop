@@ -139,6 +139,41 @@ def notify_planner_pane(
         return False
 
 
+def _last_event_id(machine: Any, project: str, task_id: str) -> int | None:
+    """Return the newest task_events id, or None when the store cannot say."""
+    try:
+        row = machine.connection.execute(
+            "SELECT COALESCE(MAX(event_id), 0) FROM task_events WHERE project = ? AND task_id = ?",
+            (project, task_id),
+        ).fetchone()
+        value = row[0]
+        return value if type(value) is int else None
+    except Exception:
+        return None
+
+
+def _transition_applied(
+    before: Any, after: Any, to_state: str,
+    *, events_before: int | None = None, events_after: int | None = None,
+) -> bool:
+    """True when transition_task really applied the change.
+
+    transition_task returns the old row when it rejects (wrong pane, closed fence,
+    no-op) and keeps a held task held, so the result must match the target state and
+    the store must have recorded a new event.
+    """
+    after_state = getattr(after, "state", None)
+    if isinstance(after_state, str) and after_state != to_state:
+        return False  # held, or otherwise redirected to a different state
+    if events_before is not None and events_after is not None:
+        return events_after > events_before
+    after_stamp = getattr(after, "updated_at", None)
+    before_stamp = getattr(before, "updated_at", None)
+    if isinstance(after_stamp, str) and isinstance(before_stamp, str):
+        return after_stamp != before_stamp
+    return True  # custom handlers that return nothing meaningful
+
+
 def process_hook_stdin(
     raw_json: str,
     *,
@@ -188,6 +223,8 @@ def process_hook_stdin(
                         if env.get("OCX_STATE_PATH") else default_state_path()
                     )
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
+                before = machine.get_task(action.project, action.task_id)
+                events_before = _last_event_id(machine, action.project, action.task_id)
                 effective_to_state = action.to_state
                 effective_reason: str | None = action.reason
                 already_at_state = False
@@ -213,7 +250,7 @@ def process_hook_stdin(
                             effective_to_state = "ready_to_merge"
                             effective_reason = current.reason
                         already_at_state = current.state == effective_to_state
-                machine.transition_task(
+                updated = machine.transition_task(
                     action.project,
                     action.task_id,
                     effective_to_state,
@@ -224,12 +261,16 @@ def process_hook_stdin(
                     origin_pane_id=action.origin_pane_id,
                     preserve_held=True,
                 )
-                if not already_at_state:
+                if not already_at_state and _transition_applied(
+                    before, updated, effective_to_state,
+                    events_before=events_before,
+                    events_after=_last_event_id(machine, action.project, action.task_id),
+                ):
                     notify_action = replace(
                         action, to_state=effective_to_state, reason=effective_reason or action.reason,
                     )
             else:
-                transition_fn(
+                result = transition_fn(
                     action.project,
                     action.task_id,
                     action.to_state,
@@ -238,7 +279,8 @@ def process_hook_stdin(
                     herdr_pane_id=action.herdr_pane_id,
                     herdr_state=action.herdr_state,
                 )
-                notify_action = action
+                if _transition_applied(None, result, action.to_state):
+                    notify_action = action
     except Exception as error:
         # Hooks must never block Claude, but log transition failures for pilot observability.
         if db_path is None and apply_action is None:
