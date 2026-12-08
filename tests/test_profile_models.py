@@ -26,6 +26,19 @@ from ocx.profile_models import (
 )
 
 
+
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory(prefix="ocx-hermetic-")
+    unittest.addModuleCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    environment = patch.dict(os.environ, {
+        "HOME": str(root), "OCX_MODELS_PATH": str(root / "models.toml"),
+        "OCX_CONFIG_PATH": str(root / "config.json"),
+    })
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+
+
 class ProfileModelsPathTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="ocx-models-")
@@ -245,7 +258,6 @@ class LoadModelOverridesTests(unittest.TestCase):
             "sonnet-5-5",
             "opus-5-5",
             "haiku-4-5",
-            "sonnet",
         )
         for bad in malformed_models:
             with self.subTest(section="tiers.claude", model=bad):

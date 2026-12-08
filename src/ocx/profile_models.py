@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import tomllib
 from typing import Any
 
@@ -66,6 +68,7 @@ class ModelOverrides:
     allowed_subagent_families: tuple[str, ...] | None = None
     escalate_below_pass_rate: float | None = None
     min_bucket_samples: int | None = None
+    roles: dict[str, str] = field(default_factory=dict)
 
 
 def _require_table(value: Any, label: str) -> Mapping[str, Any]:
@@ -90,6 +93,10 @@ def _validate_model_id(harness: str, raw_model: Any, label: str) -> str:
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token):
         raise ValueError(f"{label} contains whitespace or control characters in model ID {raw_model!r}")
     low = token.lower()
+    if low == "auto":
+        return "auto"
+    if harness == "claude" and low in {"haiku", "sonnet", "opus"}:
+        return low
     if _MALFORMED_CLAUDE_SHORTHAND_RE.match(low):
         raise ValueError(
             f"{label} has malformed Claude model ID {raw_model!r}; "
@@ -271,7 +278,7 @@ def _parse_routing(raw: Any) -> tuple[tuple[str, ...] | None, float | None, int 
 
 def _parse_payload(payload: Any) -> ModelOverrides:
     root = _require_table(payload, "models configuration")
-    allowed_sections = {"tiers", "effort", "aliases", "critics", "routing"}
+    allowed_sections = {"tiers", "effort", "aliases", "critics", "routing", "roles"}
     unknown = set(root.keys()) - allowed_sections
     if unknown:
         raise ValueError(f"Unknown models.toml section: {sorted(unknown)[0]!r}")
@@ -289,7 +296,13 @@ def _parse_payload(payload: Any) -> ModelOverrides:
     if "routing" in root:
         allowed_families, escalate_rate, min_samples = _parse_routing(root["routing"])
 
+    roles = dict(_require_table(root.get("roles", {}), "roles"))
+    for role, profile in roles.items():
+        if not isinstance(profile, str) or profile not in VALID_MODEL_PROFILES:
+            raise ValueError(f"roles.{role} must be a valid profile tier")
+
     return ModelOverrides(
+        roles=roles,
         tiers=tiers,
         effort=effort,
         aliases=aliases,
@@ -303,6 +316,8 @@ def _parse_payload(payload: Any) -> ModelOverrides:
 
 def _validate_overrides(overrides: ModelOverrides) -> ModelOverrides:
     payload: dict[str, Any] = {}
+    if overrides.roles:
+        payload["roles"] = overrides.roles
     if overrides.tiers:
         payload["tiers"] = overrides.tiers
     if overrides.effort:
@@ -488,3 +503,46 @@ def render_default_models_toml(specs: Mapping[str, HarnessSpec]) -> str:
     )
 
     return "\n".join(lines)
+
+
+def resolve_role_profile(role: str, overrides: ModelOverrides | None = None) -> str:
+    """Return the configured role tier or a portable default."""
+    configured = load_model_overrides() if overrides is None else overrides
+    defaults = {"reader": "cheap", "executor": "standard", "lens": "standard",
+                "master_planner": "frontier", "project_planner": "frontier", "designer": "frontier"}
+    return configured.roles.get(role, defaults.get(role, "standard"))
+
+
+def discover_installed_models(home_dir: Path | None = None, *, write_cache: bool = False) -> dict[str, dict[str, Any]]:
+    """Inspect CLI settings without invoking a model or changing its configuration."""
+    home = Path.home() if home_dir is None else Path(home_dir)
+    locations = {"claude": (".claude/settings.json", "claude"),
+                 "codex": (".codex/config.toml", "codex"),
+                 "agy": (".gemini/antigravity-cli/settings.json", "agy")}
+    discovered = {}
+    for harness, (relative, executable) in locations.items():
+        model = "auto"
+        try:
+            path = home / relative
+            raw = path.read_text(encoding="utf-8")
+            data = tomllib.loads(raw) if path.suffix == ".toml" else json.loads(raw)
+            candidate = data.get("model") if isinstance(data, dict) else None
+            if isinstance(candidate, str) and candidate.strip():
+                model = candidate.strip()
+        except (OSError, ValueError, UnicodeError):
+            pass
+        discovered[harness] = {"model": model, "available": shutil.which(executable) is not None}
+    if write_cache:
+        target = home / ".cache/ocx/discovered-models.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump(discovered, handle, indent=2)
+                handle.write("\n")
+            os.replace(temporary, target)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return discovered

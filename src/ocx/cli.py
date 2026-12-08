@@ -23,6 +23,7 @@ from .harness_sync import sync_harnesses
 from .harnesses import (
     VALID_MODEL_PROFILES,
     is_canonical_harness,
+    infer_harness_from_model,
     resolve_model_for_harness,
     resolve_profile_model,
     use_custom_harnesses,
@@ -594,6 +595,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--min-score", type=float, default=0.20, help="Minimum match score threshold (default: 0.20)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "models":
+            command.add_argument("--discover", action="store_true", help="Inspect installed CLI model settings")
+            command.add_argument("--write-cache", action="store_true", help="Cache discovered model settings")
             command.add_argument("--init", action="store_true", help="Write starter hot-swappable models.toml")
             command.add_argument("--overwrite", action="store_true", help="Overwrite existing models.toml when --init is used")
             command.add_argument("--path", dest="models_path", type=lambda value: Path(value).expanduser(), help="models.toml path override")
@@ -1225,6 +1228,8 @@ def _cut(arguments: argparse.Namespace) -> int:
 
     cut_cfg = load_config(getattr(arguments, "config_path", None))
     chosen_executor = arguments.executor
+    if chosen_executor in (None, "auto"):
+        chosen_executor = infer_harness_from_model(arguments.model) or "auto"
     route_rec = None
     if chosen_executor == "auto":
         with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -1632,6 +1637,8 @@ def _run(arguments: argparse.Namespace) -> int:
             raise ValueError(f"Prompt file not found: {chosen_prompt_path}")
 
         selected_executor = arguments.executor or contract.executor
+        if arguments.executor in (None, "auto") and arguments.model:
+            selected_executor = infer_harness_from_model(arguments.model) or selected_executor
         run_route_rec = None
         if selected_executor == "auto":
             probe_text = (
@@ -2273,6 +2280,8 @@ def _verify(arguments: argparse.Namespace) -> int:
 
 
 def _review(arguments: argparse.Namespace) -> int:
+    if not arguments.reviewer and arguments.model:
+        arguments.reviewer = infer_harness_from_model(arguments.model)
     cfg = load_config(getattr(arguments, "config_path", None))
     if arguments.override_reason is not None:
         arguments.override_reason = arguments.override_reason.strip()
@@ -3337,6 +3346,15 @@ def _skill_match(arguments: argparse.Namespace) -> int:
 def _models(arguments: argparse.Namespace) -> int:
     from .harnesses import BUILTIN_HARNESS_SPECS, build_registry
 
+    if getattr(arguments, "discover", False):
+        from .profile_models import discover_installed_models
+        discovered = discover_installed_models(write_cache=getattr(arguments, "write_cache", False))
+        if arguments.json:
+            print(json.dumps(discovered))
+        else:
+            for harness, settings in discovered.items():
+                print(f"{harness}: {settings['model']} (available={settings['available']})")
+        return 0
     target = arguments.models_path or default_models_path()
     assert target is not None
     if arguments.init:

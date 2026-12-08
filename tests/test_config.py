@@ -19,6 +19,19 @@ from ocx.config import (
 from ocx.schema import BudgetSpec, ContainerSpec, CriticReport, OcxConfig, ReviewSpec
 
 
+
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory(prefix="ocx-hermetic-")
+    unittest.addModuleCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    environment = patch.dict(os.environ, {
+        "HOME": str(root), "OCX_MODELS_PATH": str(root / "models.toml"),
+        "OCX_CONFIG_PATH": str(root / "config.json"),
+    })
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+
+
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="ocx-config-")

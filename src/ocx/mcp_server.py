@@ -42,7 +42,7 @@ from .critic import (
     should_run_critic,
 )
 from .delegate_runner import run_delegation
-from .harnesses import resolve_model_for_harness
+from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
 from .lessons import match_lessons
 from .router import suggest_route
@@ -141,6 +141,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "model": {**_STR, "description": "Explicit model override (passes through verbatim; infers harness when omitted)."},
                 "task_class": {
                     "type": "string",
                     "enum": ["bulk-read", "research", "lens-review"],
@@ -199,6 +200,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "project": {**_STR, "description": "Project name when the task id is ambiguous."},
                 "run_review": {"type": "boolean", "default": False, "description": "Run Stage 2 critic review if Stage 1 passes."},
                 "reviewer": {**_STR, "description": "Critic harness override."},
+                "model": {**_STR, "description": "Explicit model override (passes through verbatim; infers harness when omitted)."},
                 "allow_dirty": {"type": "boolean", "default": False, "description": "Allow uncommitted changes in the worktree."},
             },
             "required": ["task_id"],
@@ -552,6 +554,8 @@ class PitloopMcpServer:
         result = run_delegation(
             a["task_class"],
             prompt,
+            model=a.get("model"),
+            harness=infer_harness_from_model(a.get("model")),
             cwd=cwd,
             files=len(paths) or None,
             allowed_families=cfg.allowed_subagent_families,
@@ -564,6 +568,7 @@ class PitloopMcpServer:
             "model": result.plan.model,
             "dry_run": result.dry_run,
             "summary": result.summary,
+            "notes": list(result.notes),
             "output_path": result.output_path,
             "est_tokens_saved": result.est_tokens_saved,
             "duration_ms": result.duration_ms,
@@ -705,8 +710,8 @@ class PitloopMcpServer:
         dry_run = bool(a.get("dry_run", False))
 
         route_rec = None
-        executor = requested
-        if requested == "auto":
+        executor = (infer_harness_from_model(a.get("model")) or requested) if requested == "auto" else requested
+        if executor == "auto":
             if dry_run:
                 conn = self._routing_connection()
                 try:
@@ -1085,7 +1090,10 @@ class PitloopMcpServer:
                 payload["stage2"] = {"skipped": True, "reason": "Stage 1 failed"}
             else:
                 try:
-                    payload["stage2"] = self._run_review(machine, task, a.get("reviewer"), report, cfg, ocx_cli)
+                    reviewer = a.get("reviewer") or infer_harness_from_model(a.get("model"))
+                    payload["stage2"] = self._run_review(
+                        machine, task, reviewer, report, cfg, ocx_cli, model=a.get("model"),
+                    )
                 except Exception as exc:
                     # Keep Stage 1 results and the task's current state visible on any review failure.
                     payload["state"] = machine.find_task(task.task_id, project=task.project).state
@@ -1103,7 +1111,7 @@ class PitloopMcpServer:
         return payload
 
     def _run_review(self, machine: TaskStateMachine, task: Any, reviewer: str | None,
-                    report: Any, cfg: Any, ocx_cli: Any) -> dict[str, Any]:
+                    report: Any, cfg: Any, ocx_cli: Any, model: str | None = None) -> dict[str, Any]:
         worktree = Path(task.worktree) if task.worktree else default_worktree_path(
             Path(task.repo_root), task.task_id)
         # Review exactly the commit range Stage 1 verified, never a newer HEAD.
@@ -1134,7 +1142,7 @@ class PitloopMcpServer:
                 "a human decision is required."
             )
         resolve_critic_target(
-            task.executor, reviewer=reviewer, custom_harnesses=cfg.harnesses,
+            task.executor, reviewer=reviewer, model=model, custom_harnesses=cfg.harnesses,
             available_fn=self.critic_available_fn,
         )
         prompt_sidecar = worktree.parent / f"{task.task_id}.prompt.md"
@@ -1151,6 +1159,7 @@ class PitloopMcpServer:
                 round_num=round_num,
                 max_rounds=max_rounds,
                 reviewer=reviewer,
+                model=model,
                 verification_summary="Stage 1 verification passed=True",
                 frame_text=frame_text,
                 custom_harnesses=cfg.harnesses,

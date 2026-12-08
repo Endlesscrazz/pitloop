@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -59,6 +60,19 @@ def critic_report(**changes):
         blockers=(), notes=(), summary="Candidate reviewed.",
         duration_sec=0.25, created_at=NOW,
     ), **changes)
+
+
+
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory(prefix="ocx-hermetic-")
+    unittest.addModuleCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    environment = patch.dict(os.environ, {
+        "HOME": str(root), "OCX_MODELS_PATH": str(root / "models.toml"),
+        "OCX_CONFIG_PATH": str(root / "config.json"),
+    })
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
 
 
 class SelectionAndPolicyTests(unittest.TestCase):

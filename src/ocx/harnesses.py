@@ -394,17 +394,28 @@ _BUILTIN_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
 }
 
 
+def infer_harness_from_model(model: str | None) -> str | None:
+    """Infer a harness from a model family, leaving unknown IDs unrestricted."""
+    token = (model or "").strip().lower()
+    if token.startswith("claude-") or token in {"haiku", "sonnet", "opus"}:
+        return "claude"
+    if token.startswith(("gpt-", "codex", "o1-", "o3-", "o4-")) or token in {"o1", "o3", "o4"}:
+        return "codex"
+    if token.startswith("gemini-") or token in {"flash", "hydrogen"}:
+        return "agy"
+    return None
+
+
 def resolve_model_for_harness(
     harness: str,
     raw_model: str,
     *,
     custom: Mapping[str, Any] | None = None,
 ) -> str:
-    """Validate and normalize a raw model string for a harness (fail-closed on built-ins).
+    """Resolve profiles and aliases while preserving new explicit model IDs.
 
     Accepts canonical model IDs, profile names ('cheap'|'standard'|'frontier'), or
     registered harness aliases ('sonnet', 'opus', 'haiku', 'sol', 'astra', 'mini', etc.).
-    Rejects malformed shorthand like 'sonnet-5.5' with valid suggestions.
     """
     if not isinstance(raw_model, str) or not raw_model.strip():
         raise ValueError("Model must be a non-empty string")
@@ -425,23 +436,15 @@ def resolve_model_for_harness(
     if low in known_exact:
         return known_exact[low]
 
-    if spec.name not in BUILTIN_HARNESS_SPECS:
-        return token
-
-    prefixes = _BUILTIN_MODEL_PREFIXES.get(spec.name, ())
-    if prefixes and any(low.startswith(pref) for pref in prefixes) and " " not in token:
-        # Reject dots in claude-* IDs (e.g. claude-sonnet-5.5 instead of claude-sonnet-5-5).
-        if spec.name == "claude" and "." in low:
-            pass
-        else:
-            return token
-
-    valid_ids = sorted(set(known_exact.values()))
-    valid_aliases = sorted(set(spec.alias_models.keys()) | set(VALID_MODEL_PROFILES))
-    raise ValueError(
-        f"Invalid model {raw_model!r} for harness {spec.name!r}. "
-        f"Use a canonical ID ({', '.join(valid_ids)}) or alias/profile ({', '.join(valid_aliases)})."
-    )
+    if spec.name in BUILTIN_HARNESS_SPECS and (
+        (low.startswith("claude-") and "." in low)
+        or re.match(r"^(sonnet|opus|haiku)[-_.]\d", low)
+    ):
+        raise ValueError(
+            f"Invalid model {raw_model!r} for harness {spec.name!r}. "
+            "Use versionless Claude aliases or hyphenated IDs such as claude-sonnet-5-5."
+        )
+    return "auto" if low == "auto" else token
 
 
 def is_executable_available(executable: str) -> bool:

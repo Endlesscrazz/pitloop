@@ -578,7 +578,7 @@ def parse_critic_output(
 
 def build_critic_command(
     reviewer: ExecutorKind,
-    model: str,
+    model: str | None,
     worktree: Path,
     prompt: str,
     *,
@@ -586,6 +586,7 @@ def build_critic_command(
     custom_harnesses: dict[str, Any] | None = None,
 ) -> list[str]:
     """Build non-interactive commands with read-only permissions and high effort."""
+    model_args = [] if model is None or not model.strip() or model.strip().lower() == "auto" else ["--model", model]
     registry = build_registry(custom_harnesses)
     if reviewer not in DEFAULT_CRITIC_MODELS and reviewer not in registry:
         try:
@@ -596,22 +597,22 @@ def build_critic_command(
     if reviewer == "codex":
         base = [
             "codex", "exec", "--cd", str(worktree), "-s", "read-only",
-            "--model", model, "-c", 'model_reasoning_effort="high"',
+            *model_args, "-c", 'model_reasoning_effort="high"',
         ]
         return [*base, "-"] if use_stdin else [*base, "--", prompt]
     if reviewer == "claude":
         base = [
-            "claude", "-p", "--model", model, "--effort", "high",
+            "claude", "-p", *model_args, "--effort", "high",
             "--permission-mode", "plan",
         ]
         return base if use_stdin else [*base, prompt]
     if reviewer == "gemini":
-        base = ["gemini", "--output-format", "json", "--approval-mode", "plan", "--model", model]
+        base = ["gemini", "--output-format", "json", "--approval-mode", "plan", *model_args]
         return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer == "agy":
         base = [
             "agy", "-p", "--output-format", "json", "--mode", "plan",
-            "--model", model, "--effort", "high",
+            *model_args, "--effort", "high",
         ]
         return base if use_stdin else [*base, prompt]
     if reviewer in registry:
@@ -625,8 +626,12 @@ def build_critic_command(
         for tok in spec.critic_argv_template:
             if "{prompt}" in tok:
                 used_prompt_placeholder = True
+            if not model_args and "{model}" in tok:
+                if expanded and expanded[-1] == "--model":
+                    expanded.pop()
+                continue
             expanded.append(
-                tok.replace("{model}", model)
+                tok.replace("{model}", model or "")
                 .replace("{cwd}", str(worktree))
                 .replace("{prompt}", prompt)
             )
@@ -697,6 +702,10 @@ def resolve_critic_target(
         or registry[chosen_reviewer].default_model
     )
     return chosen_reviewer, chosen_model
+
+
+def _is_model_not_found_error(text: str) -> bool:
+    return re.search(r"model.*not[_ ]found|unknown model|invalid model|deprecated model|model.*does not exist|unsupported model", text, re.IGNORECASE) is not None
 
 
 def run_critic_review(
@@ -840,12 +849,24 @@ def run_critic_review(
             run_kwargs["input"] = prompt
             run_kwargs["start_new_session"] = True
         result = exec_runner(command, **run_kwargs)
+        fallback = False
+        if (result.returncode != 0 and chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
+                and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
+            command = build_critic_command(chosen_reviewer, None, worktree, prompt,
+                                           use_stdin=use_stdin, custom_harnesses=custom_harnesses)
+            result = exec_runner(command, **run_kwargs)
+            fallback = result.returncode == 0
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "no diagnostic output").strip()
             raise CriticError(f"Critic exited with code {result.returncode}: {detail}")
         verdict, summary, blockers, notes, reviewed_files = parse_critic_output_detailed(
             result.stdout
         )
+        if fallback:
+            notes = (*notes, CriticFinding(
+                severity="note", category="model_fallback", file_path="", line_number=None,
+                title="Requested model unavailable",
+                detail=f"Model {chosen_model!r} failed; fell back to harness default.", suggested_fix=None))
         blockers, downgraded = filter_excluded_blockers(
             blockers, excluded_paths=excluded_paths, exclude_globs=exclude_globs,
         )

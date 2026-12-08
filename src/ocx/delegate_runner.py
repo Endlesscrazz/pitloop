@@ -8,7 +8,7 @@ and compacts verbose outputs to preserve caller context budgets.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import math
@@ -18,6 +18,8 @@ import tempfile
 import time
 from typing import Any
 
+from .critic import _is_model_not_found_error
+from .harnesses import infer_harness_from_model
 from .routing_policy import DelegationPlan, resolve_delegation
 
 SUPPORTED_DELEGATION_HARNESSES: tuple[str, ...] = ("claude", "codex", "gemini", "agy")
@@ -39,6 +41,7 @@ class DelegationRunResult:
     summary_chars: int
     est_tokens_saved: int
     duration_ms: int
+    notes: tuple[dict[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -57,13 +60,13 @@ def build_delegate_command(
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
 
+    model_args = [] if not plan.model or not plan.model.strip() or plan.model.strip().lower() == "auto" else ["--model", plan.model]
     harness = (plan.harness or "").strip().lower()
     if harness == "claude":
         return [
             "claude",
             "-p",
-            "--model",
-            plan.model,
+            *model_args,
             "--effort",
             plan.effort,
             "--permission-mode",
@@ -76,8 +79,7 @@ def build_delegate_command(
         argv = [
             "codex",
             "exec",
-            "--model",
-            plan.model,
+            *model_args,
             "-c",
             f'model_reasoning_effort="{plan.effort}"',
             "--sandbox",
@@ -92,8 +94,7 @@ def build_delegate_command(
             "gemini",
             "--approval-mode",
             "plan",
-            "-m",
-            plan.model,
+            *(["-m", plan.model] if model_args else []),
             f"--prompt={prompt}",
         ]
     if harness == "agy":
@@ -102,8 +103,7 @@ def build_delegate_command(
             "-p",
             "--mode",
             "plan",
-            "--model",
-            plan.model,
+            *model_args,
             "--effort",
             plan.effort,
             "--",
@@ -202,6 +202,7 @@ def run_delegation(
     prompt: str,
     *,
     harness: str | None = None,
+    model: str | None = None,
     cwd: Path | None = None,
     files: int | None = None,
     max_loc: int | None = None,
@@ -226,7 +227,7 @@ def run_delegation(
     ):
         raise ValueError("timeout_sec must be a positive finite number")
 
-    effective_harness = "claude" if harness is None else harness
+    effective_harness = harness or infer_harness_from_model(model) or "claude"
     plan = resolve_delegation(
         task_class,
         harness=effective_harness,
@@ -235,6 +236,8 @@ def run_delegation(
         allowed_families=allowed_families,
         custom_harnesses=custom_harnesses,
     )
+    if model is not None:
+        plan = replace(plan, model=model)
     argv = build_delegate_command(plan, prompt, cwd=cwd)
 
     if dry_run:
@@ -253,6 +256,7 @@ def run_delegation(
 
     exec_runner = subprocess.run if runner is None else runner
     started = time.perf_counter()
+    notes = ()
     try:
         completed = exec_runner(
             argv,
@@ -261,6 +265,15 @@ def run_delegation(
             timeout=timeout_sec,
             cwd=str(cwd) if cwd else None,
         )
+        if (completed.returncode != 0 and plan.model and plan.model.strip() and plan.model.strip().lower() != "auto"
+                and _is_model_not_found_error(f"{completed.stderr or ''}\n{completed.stdout or ''}")):
+            requested_model = plan.model
+            plan = replace(plan, model="auto")
+            argv = build_delegate_command(plan, prompt, cwd=cwd)
+            completed = exec_runner(argv, capture_output=True, text=True, timeout=timeout_sec,
+                                    cwd=str(cwd) if cwd else None)
+            if completed.returncode == 0:
+                notes = ({"category": "model_fallback", "detail": f"Model {requested_model!r} failed; fell back to harness default."},)
     except FileNotFoundError as exc:
         raise DelegationRunError(
             f"Delegation binary not found ({argv[0]}): {exc}"
@@ -325,4 +338,5 @@ def run_delegation(
         summary_chars=len(summary),
         est_tokens_saved=est_tokens_saved,
         duration_ms=duration_ms,
+        notes=notes,
     )
