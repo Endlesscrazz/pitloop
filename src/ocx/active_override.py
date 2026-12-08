@@ -236,6 +236,12 @@ def override_role_model(
     role_model = override.executor_model if role == "executor" else override.reviewer_model
     if not role_harness or not role_model:
         return None
+    try:
+        _spec, alias_model = resolve_harness_spec(harness, custom=custom)
+    except ValueError:
+        alias_model = None
+    if alias_model:
+        return None  # a model-carrying alias such as "sonnet" is an explicit model choice
 
     def canonical(name: str) -> str:
         try:

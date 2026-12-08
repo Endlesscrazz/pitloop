@@ -600,6 +600,52 @@ class ExplicitHarnessKeepsOverrideModelTests(CliFlowCase):
         self.assertEqual(json.loads(out)["model"], "gpt-explicit")
 
 
+class AliasBeatsOverrideTests(CliFlowCase):
+    """A model-carrying alias such as "sonnet" is an explicit model choice and beats `pitloop use opus`."""
+
+    OPUS = "claude-opus-5-5"
+
+    def setUp(self) -> None:
+        super().setUp()
+        save_active_override(build_override_from_args("opus"))
+
+    def test_override_role_model_skips_aliases_but_keeps_canonical_names(self) -> None:
+        from ocx.active_override import override_role_model
+
+        override = load_active_override()
+        self.assertEqual(override_role_model(override, "executor", "claude"), "opus")
+        self.assertEqual(override_role_model(override, "reviewer", "claude"), "opus")
+        for alias in ("sonnet", "opus", "haiku"):
+            self.assertIsNone(override_role_model(override, "executor", alias), alias)
+            self.assertIsNone(override_role_model(override, "reviewer", alias), alias)
+
+    def test_cut_alias_executor_wins(self) -> None:
+        alias = self.cut("t-alias", "--executor", "sonnet")["task"]
+        self.assertNotEqual(alias["model"], self.OPUS)
+        self.assertNotEqual(alias["model"], "opus")
+        canonical = self.cut("t-canonical", "--executor", "claude")["task"]
+        self.assertEqual(canonical["model"], self.OPUS)
+
+    def test_run_alias_executor_wins(self) -> None:
+        self.cut("t-run", "--executor", "claude")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "sonnet")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertNotIn("opus", plan["model"])
+        self.assertNotIn("active_override", plan)
+        code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "claude")
+        self.assertEqual(json.loads(out)["model"], self.OPUS)
+
+    def test_review_alias_reviewer_wins(self) -> None:
+        self.verified_task()
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "sonnet")
+        self.assertEqual(code, 0, err)
+        plan = json.loads(out)
+        self.assertNotIn("opus", plan["model"])
+        code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "claude")
+        self.assertEqual(json.loads(out)["model"], self.OPUS)
+
+
 class McpOverrideTests(McpTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -673,6 +719,15 @@ class McpOverrideTests(McpTestCase):
         self.assertNotEqual(other["task"]["model"], "gpt-6.1-sol")
         explicit = self.dispatch_task(repo, "mcp-explicit", executor="codex", model="gpt-explicit")
         self.assertEqual(explicit["task"]["model"], "gpt-explicit")
+
+    def test_dispatch_explicit_alias_model_beats_override_model(self) -> None:
+        save_active_override(build_override_from_args("opus"))
+        repo = self.make_repo()
+        # The MCP schema only accepts canonical executors, so the alias arrives as the model arg.
+        alias = self.dispatch_task(repo, "mcp-alias", executor="claude", model="sonnet")
+        self.assertNotIn("opus", alias["task"]["model"] or "")
+        canonical = self.dispatch_task(repo, "mcp-canonical", executor="claude")
+        self.assertEqual(canonical["task"]["model"], "claude-opus-5-5")
 
     def test_gate_explicit_reviewer_keeps_override_model(self) -> None:
         repo = self.make_repo()
