@@ -727,7 +727,7 @@ def run_critic_review(
     if round_num > round_limit and not (override_reason and override_reason.strip()):
         raise RoundCapError(
             f"Round {round_num} exceeds the automated round cap ({round_limit}). "
-            'Pass --override "<reason>" with a human reason or decide manually.'
+            'Use pitloop accept <task_id> --reason "<named checks>", git reset and redesign, or --override "<reason>".'
         )
     registry = build_registry(custom_harnesses)
     eff_avail = available_fn if available_fn is not None else (is_executable_available if runner is None else None)
@@ -754,6 +754,7 @@ def run_critic_review(
                 duration_sec=0.0,
                 created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
                 override_reason=override_reason,
+                review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
             )
     worktree = Path(task.worktree or task.repo_root)
     expected_files = tuple(changed_files) if changed_files else ()
@@ -790,6 +791,7 @@ def run_critic_review(
             summary=f"CriticError: {error}", duration_sec=0.0,
             created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
             override_reason=override_reason,
+            review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
         )
     template_has_prompt = (
         chosen_reviewer in registry
@@ -815,6 +817,7 @@ def run_critic_review(
     blockers: tuple[CriticFinding, ...] = ()
     notes: tuple[CriticFinding, ...] = ()
     reviewed_files: tuple[str, ...] = ()
+    downgraded_count = 0
     verdict: Literal["approve", "changes_requested", "error"]
     try:
         if len(effective_diff) > max_diff_chars:
@@ -843,6 +846,7 @@ def run_critic_review(
         blockers, downgraded = filter_excluded_blockers(
             blockers, excluded_paths=excluded_paths, exclude_globs=exclude_globs,
         )
+        downgraded_count = len(downgraded)
         notes = (*notes, *downgraded)
         verdict = "changes_requested" if blockers else "approve"
         if require_coverage and expected_files:
@@ -861,13 +865,14 @@ def run_critic_review(
                     category="diff_compaction",
                     file_path=compacted_non_code[0],
                     line_number=None,
-                    title="Non-code diff sections omitted",
+                    title="Non-code diff sections compacted (disable with PITLOOP_COMPACT_NON_CODE_DIFF=0)",
                     detail=f"Omitted from critic diff under PITLOOP_COMPACT_NON_CODE_DIFF: {omitted_list}",
                     suggested_fix=None,
                 ),
             )
     except (OSError, subprocess.SubprocessError, CriticError) as error:
         verdict = "error"
+        downgraded_count = 0
         blockers = ()
         notes = ()
         summary = f"{type(error).__name__}: {error}"
@@ -878,6 +883,7 @@ def run_critic_review(
         summary=summary, duration_sec=time.perf_counter() - started,
         created_at=created_at, override_reason=override_reason,
         reviewed_files=reviewed_files,
+        review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=downgraded_count,
     )
 
 

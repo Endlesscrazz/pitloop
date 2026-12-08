@@ -96,6 +96,14 @@ class CliTests(unittest.TestCase):
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
         return state
 
+    def test_accept_is_visible_in_pitloop_help(self):
+        output = cli._parser(prog="pitloop").format_help()
+        self.assertIn("Accept a task on named checks", output)
+
+    def test_accept_requires_a_named_reason(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli._parser().parse_args(["accept", "candidate"])
+
     def test_sync_uses_store_defaults_and_publishes_state(self):
         code, output, error = self.run_cli("sync")
         self.assertEqual((code, error), (0, ""))
