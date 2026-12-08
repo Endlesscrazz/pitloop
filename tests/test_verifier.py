@@ -21,6 +21,7 @@ from ocx.verifier import (
     SECRET_RULES, VerificationError, check_allowed_paths, get_changed_files,
     get_latest_verification, get_unified_diff, redact_secret, resolve_diff_range,
     run_shell_check, run_verification, save_verification, scan_diff_for_secrets,
+    resolve_delta_diff_range, format_excluded_manifest,
 )
 
 
@@ -311,6 +312,47 @@ class GitVerificationTests(unittest.TestCase):
 
     def check_named(self, report, name):
         return next(check for check in report.checks if check.name == name)
+
+    def test_delta_range_uses_ancestor_prior_head(self):
+        self.write("module.py", "initial\n")
+        self.commit("First candidate")
+        prior = self.git("rev-parse", "HEAD").stdout.strip()
+        self.write("module.py", "fixed\n")
+        self.commit("Fix candidate")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(resolve_delta_diff_range(
+            self.root, base_sha=self.initial_sha, prior_head_sha=prior, head_sha=head,
+        ), (prior, head, "delta"))
+        delta = get_unified_diff(self.root, prior, head)
+        self.assertIn("-initial", delta)
+        self.assertIn("+fixed", delta)
+
+    def test_delta_range_falls_back_for_missing_invalid_equal_or_nonancestor(self):
+        self.write("side.py", "side\n")
+        self.commit("Side commit")
+        side = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-b", "other", self.initial_sha)
+        self.write("other.py", "other\n")
+        self.commit("Other commit")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        for prior in (None, "", " ", head, side, "f" * 40, "--help", "not-a-sha"):
+            with self.subTest(prior=prior):
+                self.assertEqual(resolve_delta_diff_range(
+                    self.root, base_sha=self.initial_sha, prior_head_sha=prior, head_sha=head,
+                ), (self.initial_sha, head, "full"))
+
+    def test_delta_range_falls_back_when_git_unavailable(self):
+        with patch("ocx.verifier.subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(resolve_delta_diff_range(
+                self.root, base_sha="base", prior_head_sha="a" * 40, head_sha="b" * 40,
+            ), ("base", "b" * 40, "full"))
+
+    def test_excluded_manifest_is_one_line_without_reading_files(self):
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("Must not read excluded files")):
+            manifest = format_excluded_manifest(self.root, ["evidence/run.json", "test.snap"], max_entries=1)
+        self.assertEqual(manifest, "# Excluded generated/evidence/snapshot files: 2 omitted from diff body; out of scope for blockers.\n")
+        self.assertEqual(len(manifest.splitlines()), 1)
+        self.assertEqual(format_excluded_manifest(self.root, []), "")
 
     def test_clean_no_changes_returns_frozen_successful_report(self):
         report = run_verification(self.task, now_iso="2026-12-01T12:00:00Z")

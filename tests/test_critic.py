@@ -14,6 +14,8 @@ from ocx.critic import (
     build_critic_command, build_critic_prompt, list_critic_reviews,
     next_state_from_critic, parse_critic_output, run_critic_review,
     save_critic_review, select_critic_family, should_run_critic,
+    AUTO_COMPACT_THRESHOLD_CHARS, extract_prior_blockers, filter_excluded_blockers,
+    is_non_code_diff_compaction_enabled, latest_non_error_review, next_effective_round,
 )
 from ocx.schema import CriticFinding, CriticReport, ManagedTask, SQLITE_DDL
 
@@ -95,6 +97,50 @@ class SelectionAndPolicyTests(unittest.TestCase):
 
 
 class PromptAndCommandTests(unittest.TestCase):
+    def test_delta_prompt_limits_review_to_prior_blockers_and_new_delta_defects(self):
+        blockers = [{"title": "Missing guard", "file_path": "module.py", "detail": "Fails"}]
+        prompt = build_critic_prompt(
+            managed_task(), base_sha="base", head_sha="head", diff_text=DIFF,
+            round_num=2, review_mode="delta", prior_head_sha="prior-head",
+            prior_blockers=blockers, excluded_count=2,
+        )
+        self.assertIn("Prior head SHA: prior-head", prompt)
+        context = prompt.split("Prior blockers: ", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(context)[0]["title"], "Missing guard")
+        for phrase in (
+            "Verify ONLY (1) whether each prior blocker is resolved",
+            "(2) whether the delta diff introduced a new hard-line defect",
+            "NEVER invent fresh blockers against untouched code",
+            "Excluded generated/evidence paths are out of scope; NEVER read them or file blockers against them.",
+        ):
+            self.assertIn(phrase, prompt)
+        self.assertNotIn("full candidate diff", prompt)
+
+    def test_prior_blockers_json_is_bounded_and_valid(self):
+        prompt = build_critic_prompt(
+            managed_task(), base_sha="base", head_sha="head", diff_text=DIFF,
+            round_num=2, review_mode="delta",
+            prior_blockers=[{"title": "Issue", "detail": "α\"" * 200}] * 100,
+        )
+        context = prompt.split("Prior blockers: ", 1)[1].splitlines()[0]
+        self.assertLessEqual(len(context), 8_000)
+        self.assertTrue(json.loads(context))
+
+    def test_full_fallback_does_not_claim_delta_scope(self):
+        prompt = build_critic_prompt(
+            managed_task(), base_sha="base", head_sha="head", diff_text=DIFF, round_num=2,
+        )
+        self.assertIn("full candidate diff", prompt)
+        self.assertNotIn("delta-only", prompt)
+
+    def test_non_blocker_guidance_applies_to_round_one(self):
+        prompt = build_critic_prompt(
+            managed_task(), base_sha="base", head_sha="head", diff_text=DIFF,
+        )
+        for phrase in ("evidence/report wording", "test-selection lists", "synthetic/unreachable",
+                       "cleanup nits MUST be emitted as notes, never blockers"):
+            self.assertIn(phrase, prompt)
+
     def test_prompt_contains_review_rules_context_and_json_contract(self):
         prompt = build_critic_prompt(
             managed_task(), base_sha="base-sha", head_sha="head-sha",
@@ -285,10 +331,73 @@ class ParserTests(unittest.TestCase):
 
 class ReviewRunnerTests(unittest.TestCase):
     def setUp(self):
+        model_path_patch = patch("ocx.profile_models.default_models_path", return_value=None)
+        model_path_patch.start()
+        self.addCleanup(model_path_patch.stop)
         self.runner = Mock(return_value=subprocess.CompletedProcess(
             args=["fixture-critic"], returncode=0,
             stdout=json.dumps(response_payload()), stderr="",
         ))
+
+    def test_all_excluded_blockers_become_notes_and_approve(self):
+        self.runner.return_value.stdout = json.dumps(response_payload(
+            verdict="changes_requested", blockers=[finding_payload(file_path="./evidence/run.json")],
+            notes=[finding_payload(title="Existing note")],
+        ))
+        report = self.run_review(excluded_paths=("evidence/run.json",))
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual(report.blockers, ())
+        self.assertEqual(len(report.notes), 2)
+        self.assertEqual(report.notes[1].severity, "note")
+        self.assertTrue(report.notes[1].detail.startswith("[auto-downgraded: excluded path] "))
+
+    def test_glob_filter_preserves_real_blocker(self):
+        self.runner.return_value.stdout = json.dumps(response_payload(blockers=[
+            finding_payload(file_path="evidence/run.json"), finding_payload(),
+        ]))
+        report = self.run_review(exclude_globs=("evidence/**",))
+        self.assertEqual(report.verdict, "changes_requested")
+        self.assertEqual([b.file_path for b in report.blockers], ["module.py"])
+        self.assertEqual(len(report.notes), 1)
+
+    def test_runner_forwards_delta_context_and_excluded_count(self):
+        self.run_review(round_num=2, review_mode="delta", prior_head_sha="prior-head",
+                        prior_blockers=[{"title": "Prior issue"}], excluded_paths=("run.snap",))
+        prompt = self.runner.call_args.args[0][-1]
+        self.assertIn("Prior head SHA: prior-head", prompt)
+        self.assertIn('"title":"Prior issue"', prompt)
+        self.assertIn("NEVER read them or file blockers", prompt)
+
+    def test_default_compaction_starts_above_auto_threshold(self):
+        prefix = "diff --git a/uv.lock b/uv.lock\n"
+        for size in (AUTO_COMPACT_THRESHOLD_CHARS, AUTO_COMPACT_THRESHOLD_CHARS + 1):
+            with self.subTest(size=size), patch.dict(os.environ, {}, clear=True):
+                report = self.run_review(diff_text=prefix + "+" * (size - len(prefix)))
+                self.assertEqual(report.verdict, "approve")
+                self.assertEqual(bool(report.notes), size > AUTO_COMPACT_THRESHOLD_CHARS)
+                prompt = self.runner.call_args.args[0][-1]
+                self.assertEqual("[compacted non-code diff:" in prompt, size > AUTO_COMPACT_THRESHOLD_CHARS)
+
+    def test_explicit_opt_out_keeps_diff_and_enforces_size_limit(self):
+        diff = "diff --git a/uv.lock b/uv.lock\n" + "+" * 130_000
+        with patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": "0"}):
+            report = self.run_review(diff_text=diff)
+            self.assertEqual(report.verdict, "approve")
+            self.assertIn(diff, self.runner.call_args.args[0][-1])
+            self.runner.reset_mock()
+            report = self.run_review(diff_text=diff, max_diff_chars=100)
+        self.assertEqual(report.verdict, "error")
+        self.runner.assert_not_called()
+
+    def test_default_compaction_preserves_code_and_smaller_size_limit(self):
+        with patch.dict(os.environ, {}, clear=True):
+            report = self.run_review(diff_text=DIFF + "+" * 400_000)
+            self.assertEqual(report.verdict, "error")
+            self.runner.assert_not_called()
+            diff = "diff --git a/uv.lock b/uv.lock\n" + "+" * 1000
+            report = self.run_review(diff_text=diff, max_diff_chars=300)
+            self.assertEqual(report.verdict, "approve")
+            self.assertEqual(report.notes[0].category, "diff_compaction")
 
     def run_review(self, **changes):
         arguments = {
@@ -437,6 +546,74 @@ class ReviewRunnerTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.runner.return_value.stdout = json.dumps(payload)
                 self.assertEqual(self.run_review().verdict, expected)
+
+
+class ReviewContextTests(unittest.TestCase):
+    def test_errors_do_not_spend_rounds_or_replace_prior_review(self):
+        prior = {"verdict": "changes_requested", "round_num": 1, "head_sha": "prior"}
+        rows = [prior, {"verdict": "error", "round_num": 2}]
+        self.assertEqual(latest_non_error_review(rows), prior)
+        self.assertIsNot(latest_non_error_review(rows), prior)
+        self.assertEqual(next_effective_round(rows, fallback_rounds=99), 2)
+        self.assertEqual(next_effective_round([*rows, {"verdict": "approve", "round_num": 2}]), 3)
+
+    def test_empty_and_all_error_history(self):
+        self.assertIsNone(latest_non_error_review([]))
+        self.assertIsNone(latest_non_error_review([{"verdict": "error"}]))
+        self.assertEqual(next_effective_round([], fallback_rounds=2), 3)
+        self.assertEqual(next_effective_round([], fallback_rounds=-2), 1)
+        self.assertEqual(next_effective_round([{"verdict": "error", "round_num": 3}], fallback_rounds=3), 1)
+
+    def test_round_uses_maximum_completed_number(self):
+        self.assertEqual(next_effective_round([
+            {"verdict": "approve", "round_num": "2"},
+            {"verdict": "changes_requested", "round_num": 1},
+            {"verdict": "error", "round_num": 8},
+        ]), 3)
+        self.assertEqual(next_effective_round([{"verdict": "approve"}]), 1)
+
+    def test_extract_blockers_from_persisted_json_or_list(self):
+        finding = {"severity": "blocker", **finding_payload()}
+        findings = [finding, {**finding, "severity": "note"}, None]
+        expected = {key: finding[key] for key in ("title", "file_path", "line_number", "detail", "category")}
+        for value in (findings, json.dumps(findings)):
+            with self.subTest(value=value):
+                self.assertEqual(extract_prior_blockers({"findings_json": value}), (expected,))
+
+    def test_malformed_findings_fail_open(self):
+        self.assertEqual(extract_prior_blockers(None), ())
+        for value in ("{bad json", "null", "{}", 2, None, {}):
+            with self.subTest(value=value):
+                self.assertEqual(extract_prior_blockers({"findings_json": value}), ())
+
+    def test_excluded_path_normalization_and_globs(self):
+        paths = (".\\evidence\\run.json", "src/../evidence/other.json", "/nested/test.snap", "evidence",
+                 "src/module.py", None)
+        blockers = tuple(CriticFinding(severity="blocker", **finding_payload(file_path=p)) for p in paths)
+        kept, notes = filter_excluded_blockers(
+            blockers, excluded_paths=("/evidence/run.json",),
+            exclude_globs=("./evidence/**", "**/*.snap"),
+        )
+        self.assertEqual(kept, blockers[4:])
+        self.assertEqual(len(notes), 4)
+        for original, note in zip(blockers, notes):
+            self.assertEqual(note, replace(original, severity="note",
+                detail=f"[auto-downgraded: excluded path] {original.detail}"))
+        self.assertEqual(blockers[0].severity, "blocker")
+
+    def test_no_exclusions_preserves_findings(self):
+        blocker = CriticFinding(severity="blocker", **finding_payload())
+        self.assertEqual(filter_excluded_blockers((blocker,)), ((blocker,), ()))
+
+    def test_compaction_environment_defaults_and_explicit_opt_outs(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(is_non_code_diff_compaction_enabled())
+        for value in ("0", "false", "NO", " Off ", "FALSE"):
+            with self.subTest(value=value), patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": value}):
+                self.assertFalse(is_non_code_diff_compaction_enabled())
+        for value in ("", "1", "true", "yes", "on", "other"):
+            with self.subTest(value=value), patch.dict(os.environ, {"PITLOOP_COMPACT_NON_CODE_DIFF": value}):
+                self.assertTrue(is_non_code_diff_compaction_enabled())
 
 
 class StateDecisionTests(unittest.TestCase):
