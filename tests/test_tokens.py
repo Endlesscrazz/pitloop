@@ -565,10 +565,6 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(totals, sorted(totals, reverse=True))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TelemetryV2Tests(unittest.TestCase):
     setUp = TokenTests.setUp
     write_rows = TokenTests.write_rows
@@ -610,3 +606,7 @@ class TelemetryV2Tests(unittest.TestCase):
         sync_token_logs(self.connection, **args)
         rows = self.connection.execute("SELECT tool_class, output_bytes, duration_ms, project, task_id FROM tool_telemetry ORDER BY harness").fetchall()
         self.assertEqual(rows, [("read", 6, 5, "repo-alpha", "task-001"), ("shell_test", 2, 0, "repo-alpha", "task-001")])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,7 @@
 """Telemetry migrations and passive attribution using real Git history."""
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -93,9 +95,13 @@ class GitAttributionTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], check=True, text=True, capture_output=True).stdout.strip()
 
-    def commit(self, subject):
+    def commit(self, subject, *, timestamp=None):
         self.git("add", ".")
-        self.git("commit", "-qm", subject)
+        env = dict(os.environ)
+        if timestamp is not None:
+            env.update(GIT_AUTHOR_DATE=timestamp.isoformat(), GIT_COMMITTER_DATE=timestamp.isoformat())
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", subject],
+                       check=True, capture_output=True, env=env)
         return self.git("rev-parse", "HEAD")
 
     def change(self, path, line=20):
@@ -136,7 +142,7 @@ class GitAttributionTests(unittest.TestCase):
         self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head, accepted_on_named_checks=True), {"fixed_product_bug": 1, "trivial_accepted": 1})
         self.assertEqual(self.connection.execute("SELECT disposition_source FROM critic_findings WHERE file_path = 'untouched.py'").fetchone()[0], "accept_bypass")
         self.change("untouched.py")
-        fix = self.commit("fix: missing guard")
+        fix = self.commit("fix: missing guard", timestamp=datetime.now(timezone.utc) + timedelta(seconds=1))
         self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 1)
         self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 0)
         self.assertEqual(self.connection.execute("SELECT resolution_sha FROM critic_findings WHERE file_path = 'untouched.py'").fetchone()[0], fix)
@@ -161,7 +167,7 @@ class GitAttributionTests(unittest.TestCase):
         self.connection.execute("UPDATE critic_findings SET resolved_at = '2000-01-01' WHERE file_path = 'other.py'")
         self.change("module.py")
         self.change("other.py")
-        self.commit("Revert failed implementation")
+        self.commit("Revert failed implementation", timestamp=datetime.now(timezone.utc) + timedelta(seconds=1))
         self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 1)
         self.assertEqual(self.connection.execute("SELECT disposition FROM critic_findings WHERE file_path = 'other.py'").fetchone()[0], "validator_dropped")
 
@@ -182,3 +188,57 @@ class GitAttributionTests(unittest.TestCase):
         (self.root / name).write_text("new\n")
         head = self.commit("update module")
         self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {"fixed_product_bug": 1})
+
+    def test_pre_merge_fix_is_not_a_post_merge_regression(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.change("module.py")
+        self.commit("fix: pre-merge guard", timestamp=now - timedelta(hours=3))
+        save_critic_review(self.connection, report(finding(), head=self.base))
+        self.connection.execute(
+            "UPDATE critic_findings SET disposition = 'trivial_accepted', resolved_at = ?",
+            ((now - timedelta(hours=1)).isoformat(),),
+        )
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 0)
+        self.assertEqual(self.connection.execute("SELECT disposition FROM critic_findings").fetchone()[0], "trivial_accepted")
+
+    def test_resolution_commit_and_ancestors_are_excluded_despite_clock_skew(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.change("module.py")
+        fix = self.commit("fix: guard", timestamp=now - timedelta(hours=1))
+        self.change("other.py")
+        merged = self.commit("merge candidate", timestamp=now - timedelta(hours=2))
+        save_critic_review(self.connection, report(finding(line=20), finding(line=21), head=self.base))
+        self.connection.execute(
+            "UPDATE critic_findings SET disposition = 'trivial_accepted', resolved_at = ?, resolution_sha = ?",
+            ((now - timedelta(minutes=90)).isoformat(), merged),
+        )
+        self.connection.execute("UPDATE critic_findings SET resolution_sha = ? WHERE line_number = 20", (fix,))
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 0)
+        self.change("module.py")
+        self.commit("fix: later regression", timestamp=now + timedelta(seconds=1))
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 2)
+
+    def test_regression_commit_must_be_strictly_after_resolution(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.change("module.py")
+        self.commit("fix: same-second change", timestamp=now)
+        save_critic_review(self.connection, report(finding(), head=self.base))
+        self.connection.execute(
+            "UPDATE critic_findings SET disposition = 'trivial_accepted', resolved_at = ?",
+            (now.isoformat(),),
+        )
+        self.assertEqual(scan_post_merge_regressions(self.connection, self.root, "demo"), 0)
+
+    def test_superseded_review_is_ignored_by_fold_and_merge_attribution(self):
+        review_id = save_critic_review(self.connection, report(finding(), head=self.base))
+        self.connection.execute("UPDATE critic_reviews SET superseded = 1 WHERE review_id = ?", (review_id,))
+        self.change("module.py")
+        head = self.commit("fold guard")
+        self.assertEqual(attribute_fold_churn(
+            self.connection, self.root, "demo", "task", prev_head_sha=self.base,
+            curr_head_sha=head, round_num=1,
+        ), 0)
+        self.assertEqual(attribute_task_merge(self.connection, self.root, "demo", "task", merged_sha=head), {})
+        self.assertEqual(self.connection.execute(
+            "SELECT disposition, disposition_source, resolution_sha, resolved_at FROM critic_findings",
+        ).fetchone(), ("pending", None, None, None))

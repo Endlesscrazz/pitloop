@@ -147,7 +147,11 @@ def attribute_fold_churn(connection, worktree: Path, project: str, task_id: str,
         return 0
     count = 0
     for finding_id, path, line in connection.execute(
-        "SELECT finding_id, file_path, line_number FROM critic_findings WHERE project = ? AND task_id = ? AND round_num = ? AND severity = 'blocker' AND disposition = 'pending'",
+        """SELECT f.finding_id, f.file_path, f.line_number
+        FROM critic_findings f LEFT JOIN critic_reviews r ON r.review_id = f.review_id
+        WHERE f.project = ? AND f.task_id = ? AND f.round_num = ?
+        AND f.severity = 'blocker' AND f.disposition = 'pending'
+        AND COALESCE(r.superseded, 0) = 0""",
         (project, task_id, round_num),
     ).fetchall():
         ranges = changes.get(_path(path), [])
@@ -162,7 +166,8 @@ def attribute_task_merge(connection, worktree: Path, project: str, task_id: str,
     rows = connection.execute(
         """SELECT f.finding_id, f.file_path, f.line_number, COALESCE(NULLIF(r.head_sha, ''), r.base_sha)
         FROM critic_findings f LEFT JOIN critic_reviews r ON r.review_id = f.review_id
-        WHERE f.project = ? AND f.task_id = ? AND f.severity = 'blocker' AND f.disposition = 'pending'""",
+        WHERE f.project = ? AND f.task_id = ? AND f.severity = 'blocker' AND f.disposition = 'pending'
+        AND COALESCE(r.superseded, 0) = 0""",
         (project, task_id),
     ).fetchall()
     task_base = None
@@ -193,29 +198,69 @@ def attribute_task_merge(connection, worktree: Path, project: str, task_id: str,
     return dict(counts)
 
 
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool | None:
+    """Return None when Git cannot determine ancestry; leave findings unchanged."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(result.returncode)
+
+
 def scan_post_merge_regressions(connection, repo_root: Path, project: str, *, lookback_days: int = 7) -> int:
     ensure_telemetry_v2_schema(connection)
-    raw = _git(repo_root, "log", f"--since={lookback_days}.days", "--name-only", "--pretty=format:COMMIT:%H:%s")
+    raw = _git(repo_root, "log", f"--since={lookback_days}.days", "--name-only", "--pretty=format:COMMIT:%H:%cI:%s")
     if raw is None:
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
     rows = connection.execute(
-        """SELECT finding_id, file_path, resolved_at FROM critic_findings WHERE project = ?
+        """SELECT finding_id, file_path, resolved_at, resolution_sha FROM critic_findings WHERE project = ?
         AND disposition IN ('trivial_accepted', 'validator_dropped')
         AND julianday(resolved_at) >= julianday(?)""", (project, cutoff),
     ).fetchall()
     count, flagged = 0, set()
-    sha = None
+    sha, committed_at = None, None
+    ancestry = {}
     for line in raw.splitlines():
         if line.startswith("COMMIT:"):
-            _, candidate, subject = line.split(":", 2)
-            sha = candidate if re.search(r"\b(revert|fix|bugfix|hotfix)\b", subject, re.I) else None
+            header = re.fullmatch(
+                r"COMMIT:([^:]+):(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})):(.*)", line,
+            )
+            sha, committed_at = None, None
+            if header:
+                candidate, timestamp, subject = header.groups()
+                committed_at = _parse_timestamp(timestamp)
+                if committed_at and re.search(r"\b(revert|fix|bugfix|hotfix)\b", subject, re.I):
+                    sha = candidate
         elif sha and line.strip():
             if line.startswith('"'):
                 line = json.loads(line)
-            for finding_id, path, _ in rows:
-                if finding_id not in flagged and _path(path) == _path(line):
-                    _resolve(connection, finding_id, "missed_real_defect", "git_regression_scan", sha)
-                    flagged.add(finding_id)
-                    count += 1
+            for finding_id, path, resolved_at, resolution_sha in rows:
+                if finding_id in flagged or _path(path) != _path(line):
+                    continue
+                resolved = _parse_timestamp(resolved_at)
+                if resolved is None or committed_at <= resolved:
+                    continue
+                if resolution_sha:
+                    if sha == resolution_sha:
+                        continue
+                    key = (sha, resolution_sha)
+                    if key not in ancestry:
+                        ancestry[key] = _is_ancestor(repo_root, sha, resolution_sha)
+                    if ancestry[key] is not False:
+                        continue
+                _resolve(connection, finding_id, "missed_real_defect", "git_regression_scan", sha)
+                flagged.add(finding_id)
+                count += 1
     return count
