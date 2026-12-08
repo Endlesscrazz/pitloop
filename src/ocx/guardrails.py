@@ -25,7 +25,7 @@ _SHELL = {"Bash", "shell", "exec_command", "run_command"}
 _WRITE = {"Write", "Edit", "MultiEdit", "write_file", "edit_file", "write_to_file",
           "replace_file_content", "multi_replace_file_content", "apply_patch"}
 _MESSAGE = {"SendMessage", "send_message"}
-_SECRET_VAR = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.I)
+_SECRET_VAR = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)", re.I)
 
 
 def _normalize(payload: Mapping[str, Any]) -> tuple[str, Any]:
@@ -147,8 +147,22 @@ def _secret_command(command: str, cwd: Path) -> bool:
             if not _safe_sink(part, cwd):
                 return True
         if part and Path(part[0]).name in ("env", "printenv"):
-            args = [t for t in part[1:] if not t.startswith("-")]
-            if not args or any(_SECRET_VAR.search(t) and "=" not in t for t in args):
+            args = []
+            skip = False
+            for token in part[1:]:
+                if skip:
+                    skip = False
+                    continue
+                if token in ("-u", "--unset", "-C", "--chdir"):
+                    skip = True
+                elif not token.startswith("-"):
+                    args.append(token)
+            if Path(part[0]).name == "env":
+                # env runs a command after its options and variable assignments.
+                args = [t for t in args if not re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t)]
+                args = args[:1]
+            if not args or any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", t)
+                               and _SECRET_VAR.search(t) for t in args):
                 return True
         if re.search(r"\b(?:echo|printf|print)\b", joined):
             if any(_SECRET_VAR.search(v) for v in re.findall(r"\$\{?([A-Za-z_][A-Za-z_0-9]*)", joined)):
@@ -201,19 +215,27 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
             elif not token.startswith("-"):
                 positional.append(token)
         refs = positional if remote_option else positional[1:]
-        protected = any(ref.lstrip("+").split(":")[-1].removeprefix("refs/heads/") in spec.protected_branches for ref in refs)
+        destinations = [ref.lstrip("+").split(":")[-1] for ref in refs]
+        protected = any(dest.removeprefix("refs/heads/") in spec.protected_branches for dest in destinations)
         force = any(t in ("--force", "--force-with-lease", "--force-if-includes") or t.startswith("--force-with-lease=")
                     or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", t) or t.startswith("+") for t in args)
         unknown_target = (not refs or any(t in args for t in ("--all", "--mirror", "--delete", "--tags"))
-                          or any("*" in r or r.split(":")[-1] in ("HEAD", "") for r in refs))
+                          or any("*" in dest or dest in ("HEAD", "") for dest in destinations))
         if force and (protected or unknown_target):
             return GuardrailDecision("deny", "git_force_push", "Force push has a protected or unspecified destination.")
-        if not refs and not any(t in args for t in ("--all", "--mirror", "--tags")):
+        needs_branch = not refs or any(dest in ("HEAD", "") for dest in destinations)
+        if not protected and needs_branch and not any(t in args for t in ("--all", "--mirror", "--tags")):
             protected = _git_output(repo, "symbolic-ref", "--quiet", "--short", "HEAD") in spec.protected_branches
         if "--all" in args or "--mirror" in args or any("*" in r for r in refs):
             protected = True
-        if protected and repo.resolve().name not in spec.allow_push_main_repos:
-            return GuardrailDecision("deny", "git_push_protected", "Direct pushes to protected branches are blocked.")
+        if protected:
+            repo_name = repo.resolve().name
+            if spec.allow_push_main_repos:
+                toplevel = _git_output(repo, "rev-parse", "--show-toplevel")
+                if toplevel:
+                    repo_name = Path(toplevel).name
+            if repo_name not in spec.allow_push_main_repos:
+                return GuardrailDecision("deny", "git_push_protected", "Direct pushes to protected branches are blocked.")
     return _ALLOW
 
 
@@ -274,8 +296,9 @@ def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
             return decision
     gate = spec.escalation_gate
     if gate.enabled and name in _MESSAGE:
-        recipient = str(data.get("recipient", data.get("target", data.get("recipient_name", ""))))
-        body = str(data.get("content", data.get("message", data.get("body", ""))))
+        recipient = str(next((data[key] for key in ("to", "recipient", "Recipient", "target", "recipient_name")
+                              if key in data), ""))
+        body = str(next((data[key] for key in ("message", "Message", "content", "body") if key in data), ""))
         if any(tag.casefold() in body.casefold() for tag in gate.exempt_tags):
             return _ALLOW
         if gate.target_pattern and re.search(gate.target_pattern, recipient):

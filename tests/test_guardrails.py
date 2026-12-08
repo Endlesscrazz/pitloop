@@ -30,6 +30,10 @@ class GuardrailTests(unittest.TestCase):
             native = args
             if name == "apply_patch":
                 native = "*** Begin Patch\n*** Add File: " + args["file_path"] + "\n+x\n*** End Patch"
+            elif kind == "message":
+                recipient_key, body_key = {"claude": ("to", "message"), "agy": ("Recipient", "Message"),
+                                           "codex": ("target", "message")}[harness]
+                native = {recipient_key: args["recipient"], body_key: args["content"]}
             with self.subTest(harness=harness, args=args):
                 result = evaluate_guardrails(self.payload(harness, name, native), harness=harness,
                                              cwd=str(cwd or self.root), spec=spec)
@@ -64,6 +68,16 @@ class GuardrailTests(unittest.TestCase):
                 self.assertEqual(result.action, action)
         self.check_all({"file_path": ".env", "content": "PLACEHOLDER=value"}, spec, kind="write")
 
+    def test_secret_variable_boundaries_and_command_arguments(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("echo $MONKEY", "echo $KEYBOARD", "echo $TOKENIZER", "printenv MONKEY",
+                        "env python get_token.py", "env FLAG=1 python get_token.py",
+                        "env -u APP_SECRET python get_token.py", "printenv get_token.py"):
+            self.check_all({"command": command}, spec)
+        for command in ("echo $KEY", "echo $APP_TOKEN", "echo $SECRET_VALUE", "printenv APP_PASSWORD",
+                        "printenv PATH API_KEY", "env APP_TOKEN=placeholder", "env -u APP_TOKEN"):
+            self.check_all({"command": command}, spec, "secrets")
+
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=True)
 
@@ -85,7 +99,8 @@ class GuardrailTests(unittest.TestCase):
             for command in ("git push --force origin main", "git push origin master -f",
                             "git push --force-with-lease origin main", "git push --force",
                             "git push origin +topic:main", "git push origin --force-with-lease=main",
-                            "git push -f origin HEAD:refs/heads/main", "git push -f origin HEAD"):
+                            "git push -f origin HEAD:refs/heads/main", "git push -f origin HEAD",
+                            "git push origin +HEAD"):
                 self.check_all({"command": command}, spec, "git_force_push")
             for command in ("git push origin main", "git push origin HEAD:master", "git push --all origin",
                             "git --no-pager push --repo=origin topic:main"):
@@ -153,6 +168,31 @@ class GuardrailTests(unittest.TestCase):
         self.check_all({"command": f'git -C "{repo}" push'}, spec)
         self.check_all({"command": "git push origin main"}, spec, "git_push_protected")
 
+    def test_head_and_empty_push_destinations_check_current_branch(self):
+        self.git("init", "-b", "main")
+        spec = GuardrailsSpec(git_enabled=True)
+        commands = ("git push origin HEAD", "git push -u origin HEAD", "git push origin topic:HEAD",
+                    "git push origin topic:", "git push origin topic HEAD")
+        for command in commands:
+            self.check_all({"command": command}, spec, "git_push_protected")
+        self.git("symbolic-ref", "HEAD", "refs/heads/topic")
+        for command in commands:
+            self.check_all({"command": command}, spec)
+
+    def test_repo_allowlist_from_subdirectory_and_fallback(self):
+        self.git("init", "-b", "main")
+        subdir = self.root / "src/nested"
+        subdir.mkdir(parents=True)
+        spec = GuardrailsSpec(git_enabled=True, allow_push_main_repos=(self.root.name,))
+        for command in ("git push origin main", "git push origin HEAD", "git push"):
+            self.check_all({"command": command}, spec, cwd=subdir)
+        self.check_all({"command": f'git -C "{subdir}" push origin main'}, spec)
+        denied = replace(spec, allow_push_main_repos=(subdir.name,))
+        self.check_all({"command": "git push origin main"}, denied, "git_push_protected", cwd=subdir)
+        with patch("ocx.guardrails._git_output", return_value=""):
+            self.check_all({"command": "git push origin main"}, spec)
+            self.check_all({"command": "git push origin main"}, denied, cwd=subdir)
+
     def role_spec(self):
         return GuardrailsSpec(role_boundaries=RoleBoundariesSpec(
             enabled=True, workspace_root=str(self.root), master_dirs=(".", "hub"),
@@ -202,6 +242,22 @@ class GuardrailTests(unittest.TestCase):
             payload = self.payload(harness, "shell", json.dumps({"command": "cat .env"}))
             self.assertEqual(evaluate_guardrails(payload, harness=harness, cwd=str(self.root), spec=spec).rule, "secrets")
             self.assertEqual(evaluate_guardrails({}, harness=harness, cwd=str(self.root), spec=spec).action, "allow")
+
+    def test_message_aliases_and_native_key_priority(self):
+        spec = GuardrailsSpec(escalation_gate=EscalationGateSpec(
+            enabled=True, target_pattern="^planner$", required_tags=("[BLOCKER]",)))
+        for recipient_key in ("to", "recipient", "Recipient", "target", "recipient_name"):
+            for body_key in ("message", "Message", "content", "body"):
+                args = {recipient_key: "planner", body_key: "Need input"}
+                result = evaluate_guardrails(self.payload("claude", "SendMessage", args), harness="claude",
+                                             cwd=str(self.root), spec=spec)
+                self.assertEqual(result.rule, "escalation_gate")
+                args[body_key] = "[BLOCKER] Need input"
+                self.assertEqual(evaluate_guardrails(self.payload("claude", "SendMessage", args), harness="claude",
+                                                    cwd=str(self.root), spec=spec).action, "allow")
+        args = {"to": "planner", "recipient": "peer", "message": "Need input", "content": "[BLOCKER]"}
+        self.assertEqual(evaluate_guardrails(self.payload("claude", "SendMessage", args), harness="claude",
+                                            cwd=str(self.root), spec=spec).rule, "escalation_gate")
 
     def test_rule_priority(self):
         self.check_all({"command": "cat .env; git push -f origin main"},
