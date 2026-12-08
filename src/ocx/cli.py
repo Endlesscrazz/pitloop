@@ -387,6 +387,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--min-lines", type=int, default=400)
             command.add_argument("--no-hooks", action="store_true")
             command.add_argument("--no-mcp", action="store_true")
+            command.add_argument("--unified", action="store_true", help="Widen PreToolUse matchers and register SessionEnd/Notification hooks")
             command.add_argument("--models-path", type=lambda value: Path(value).expanduser(), help="Custom models.toml path")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Custom config.json path")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -895,7 +896,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--prune", action="store_true", help="List stale 60d zero-catch checks and due 90d prose rules")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "hook":
-            command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop"))
+            command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification"))
             command.add_argument("--harness", default="auto", choices=("auto", "claude", "agy", "codex"))
             command.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[])
             command.add_argument("--min-lines", type=int, default=400)
@@ -5139,6 +5140,7 @@ def _init(arguments: argparse.Namespace) -> int:
             apply=arguments.apply and not arguments.dry_run, uninstall=arguments.uninstall,
             with_hooks=not arguments.no_hooks, with_mcp=not arguments.no_mcp,
             exclude_paths=arguments.exclude_paths, min_lines=arguments.min_lines,
+            unified=bool(getattr(arguments, "unified", False)),
         )
     force = bool(getattr(arguments, "force", False))
 

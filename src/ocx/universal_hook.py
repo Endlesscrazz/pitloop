@@ -197,14 +197,30 @@ def _guardrail_response(
     return None
 
 
+_AGY_ERROR_REASONS = ("ERROR", "FAILED", "CRASH", "TIMEOUT")
+_AGY_CANCEL_REASONS = ("USER_CANCELED", "CANCELED", "CANCELLED", "INTERRUPTED")
+
+
 def _run_executor_lifecycle(
     normalized: str, payload: Mapping[str, Any], *, env: Mapping[str, str], db_path: Path | None,
+    harness: str = "claude",
 ) -> None:
     """Record an executor stop/session-end/notification; never raises."""
     try:
         from . import hooks
 
         hook_payload = dict(payload)
+        if harness == "agy" and normalized == "stop":
+            # Antigravity Stop carries its own idle/termination semantics; a bare
+            # Stop would otherwise be read as a clean finish (ready_to_merge).
+            if hook_payload.get("fullyIdle") is False:
+                return
+            reason = str(hook_payload.get("terminationReason") or "").upper()
+            if reason in _AGY_CANCEL_REASONS:
+                return
+            if reason in _AGY_ERROR_REASONS:
+                hook_payload["hook_event_name"] = "SessionEnd"
+                hook_payload["reason"] = "error"
         if not hook_payload.get("hook_event_name"):
             hook_payload["hook_event_name"] = _EXECUTOR_LIFECYCLE_EVENTS[normalized]
         hooks.process_hook_stdin(json.dumps(hook_payload), env=env, db_path=db_path)
@@ -269,7 +285,7 @@ def _handle_event(
         normalized = "session-start"
     if normalized in _EXECUTOR_LIFECYCLE_EVENTS and (env.get("OCX_ROLE") or "").strip().lower() == "executor":
         # Executors report lifecycle through the same entry and never trigger planner rollover.
-        _run_executor_lifecycle(normalized, payload, env=env, db_path=db_path)
+        _run_executor_lifecycle(normalized, payload, env=env, db_path=db_path, harness=harness)
         return {}
     if normalized in harness_hooks.SUPPORTED_ROLLOVER_EVENTS:
         if cfg is not None and not cfg.hooks.rollover_enabled:

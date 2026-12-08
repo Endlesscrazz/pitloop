@@ -354,6 +354,85 @@ class HookPolicyConfigTests(UniversalHookTests):
         self.assertTrue(self.call(self.read(), config_path=broken)[1])
 
 
+class ExecutorAgyStopSemanticsTests(UniversalHookTests):
+    """Native Antigravity Stop payloads through the real executor classifier."""
+
+    ENV = {"OCX_ROLE": "executor", "OCX_PROJECT": "demo", "OCX_TASK_ID": "task-1"}
+
+    def run_stop(self, **fields):
+        from ocx import hooks
+        real = hooks.process_hook_stdin
+        actions = []
+
+        def spy(raw, **kwargs):
+            actions.append(real(raw, apply_action=lambda action: None, **{
+                k: v for k, v in kwargs.items() if k != "apply_action"}))
+            return actions[-1]
+
+        payload = {"conversationId": "c1", "workspacePaths": [str(self.root)], **fields}
+        with patch("ocx.hooks.process_hook_stdin", side_effect=spy) as process:
+            result = self.call(payload, event="stop", env=dict(self.ENV))
+        self.assertEqual(result, ("agy", {}))
+        return process, actions
+
+    def test_not_fully_idle_is_skipped(self):
+        process, _ = self.run_stop(fullyIdle=False, terminationReason="NO_TOOL_CALL")
+        process.assert_not_called()
+
+    def test_error_terminations_become_failed(self):
+        for reason in ("ERROR", "failed", "Crash", "TIMEOUT"):
+            with self.subTest(reason=reason):
+                process, actions = self.run_stop(fullyIdle=True, terminationReason=reason)
+                sent = json.loads(process.call_args.args[0])
+                self.assertEqual((sent["hook_event_name"], sent["reason"]), ("SessionEnd", "error"))
+                self.assertEqual(actions[0].to_state, "failed")
+
+    def test_cancellations_are_skipped(self):
+        for reason in ("USER_CANCELED", "CANCELED", "cancelled", "INTERRUPTED"):
+            with self.subTest(reason=reason):
+                process, _ = self.run_stop(fullyIdle=True, terminationReason=reason)
+                process.assert_not_called()
+
+    def test_normal_completion_is_ready_to_merge(self):
+        for fields in ({"fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}, {"fullyIdle": True}):
+            with self.subTest(fields=fields):
+                process, actions = self.run_stop(**fields)
+                self.assertEqual(json.loads(process.call_args.args[0])["hook_event_name"], "Stop")
+                self.assertEqual(actions[0].to_state, "ready_to_merge")
+
+    def test_claude_stop_is_not_affected_by_agy_fields(self):
+        with patch("ocx.hooks.process_hook_stdin") as process:
+            self.call({"session_id": "s", "terminationReason": "ERROR"}, event="stop",
+                      harness="claude", env=dict(self.ENV))
+        self.assertEqual(json.loads(process.call_args.args[0])["hook_event_name"], "Stop")
+
+
+class HookCliDispatchTests(unittest.TestCase):
+    """cli.main must accept and dispatch the new lifecycle events end to end."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="hook-cli-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def invoke(self, event, payload):
+        from ocx import cli
+        env = {"OCX_ROLE": "executor", "OCX_PROJECT": "demo", "OCX_TASK_ID": "task-1"}
+        with patch.dict(os.environ, env), patch("ocx.cli._read_rollover_stdin", return_value=payload), \
+                patch("ocx.hooks.process_hook_stdin") as process, \
+                patch("ocx.harness_hooks.handle_rollover_event") as rollover:
+            code = cli.main(["hook", "--event", event, "--db", str(self.root / "db.sqlite")])
+        return code, process, rollover
+
+    def test_session_end_and_notification_dispatch_to_executor_lifecycle(self):
+        for event, name in (("session-end", "SessionEnd"), ("notification", "Notification")):
+            with self.subTest(event=event):
+                code, process, rollover = self.invoke(event, {"session_id": "s", "cwd": str(self.root)})
+                self.assertEqual(code, 0)
+                rollover.assert_not_called()
+                process.assert_called_once()
+                self.assertEqual(json.loads(process.call_args.args[0])["hook_event_name"], name)
+
 if __name__ == "__main__":
     unittest.main()
 

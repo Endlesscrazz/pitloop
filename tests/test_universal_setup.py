@@ -250,6 +250,21 @@ class UniversalCliTests(unittest.TestCase):
             cli.main(["mcp", "--db", str(self.home / "custom.db"), "--state-out", str(self.home / "custom.json")])
             server.assert_called_once_with(db_path=self.home / "custom.db", state_path=self.home / "custom.json")
 
+    def test_init_unified_flag_reaches_setup(self):
+        args = ["init", "--home", str(self.home), "--harnesses", "claude", "--unified", "--apply", "--no-mcp",
+                "--json", "--models-path", str(self.home / "models.toml"),
+                "--config-path", str(self.home / "config.json")]
+        self.run_cli(args)
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
+        self.assertIn("SessionEnd", hooks)
+        self.assertIn("Notification", hooks)
+        self.assertIn("MultiEdit", hooks["PreToolUse"][0]["matcher"])
+        plain = self.home / "plain"
+        plain.mkdir()
+        self.run_cli(["init", "--home", str(plain), "--harnesses", "claude", "--apply", "--no-mcp", "--json",
+                      "--models-path", str(plain / "m.toml"), "--config-path", str(plain / "c.json")])
+        self.assertNotIn("SessionEnd", json.loads((plain / ".claude/settings.json").read_text())["hooks"])
+
     def test_init_dry_run_apply_and_uninstall(self):
         args = ["init", "--home", str(self.home), "--harnesses", "claude,agy,codex", "--json",
                 "--models-path", str(self.home / "models.toml"), "--config-path", str(self.home / "config.json")]
