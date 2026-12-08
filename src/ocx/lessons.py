@@ -227,6 +227,13 @@ def _load_finding_dispositions(conn: sqlite3.Connection) -> tuple[set[tuple[str,
     return noise, fixed
 
 
+def _group_category(norm_category: str) -> str:
+    """Recurrence key: the canonical bucket for known aliases, else the raw category itself."""
+    if norm_category in CANONICAL_BLOCKER_CATEGORIES or norm_category in _CANONICAL_BUCKET_BY_CATEGORY:
+        return canonical_blocker_category(norm_category)
+    return norm_category
+
+
 def _extract_cluster_tokens(title: str) -> set[str]:
     norm = _normalize_title(title)
     return {
@@ -389,13 +396,17 @@ def mine_repeated_blockers(
             if finding_key in noise_keys:
                 continue
             norm_cat = _normalize_category(raw_cat)
-            fp = _blocker_fingerprint(norm_cat, title)
-            entry = groups.get(fp)
+            group_cat = _group_category(norm_cat)
+            alias_fp = _blocker_fingerprint(norm_cat, title)
+            group_key = f"{group_cat}\0{_normalize_title(title)}"
+            entry = groups.get(group_key)
             if entry is None:
                 toks = _extract_cluster_tokens(title)
                 entry = {
                     "category": norm_cat,
-                    "fingerprint": fp,
+                    "group_cat": group_cat,
+                    "fingerprint": alias_fp,
+                    "alias_fps": set(),
                     "title": title,
                     "titles": [title],
                     "detail": str(item.get("detail") or "").strip(),
@@ -407,11 +418,12 @@ def mine_repeated_blockers(
                     "paths": [],
                     "domains": set(),
                 }
-                groups[fp] = entry
+                groups[group_key] = entry
             else:
                 for t in _extract_cluster_tokens(title):
                     entry["tokens"].add(t)
                     entry["token_counts"][t] = entry["token_counts"].get(t, 0) + 1
+            entry["alias_fps"].add(alias_fp)
             entry["tasks"].add((project, task_id))
             if finding_key in fixed_keys:
                 entry["fixed_tasks"].add((project, task_id))
@@ -437,7 +449,7 @@ def mine_repeated_blockers(
         e_toks = entry["tokens"]
         if len(e_toks) >= 2:
             for idx, cl in enumerate(merged_clusters):
-                if cl["category"] != entry["category"]:
+                if cl["group_cat"] != entry["group_cat"]:
                     continue
                 c_toks = cl["tokens"]
                 inter = len(c_toks & e_toks)
@@ -451,6 +463,7 @@ def mine_repeated_blockers(
         if best_idx >= 0:
             cl = merged_clusters[best_idx]
             cl["tasks"].update(entry["tasks"])
+            cl["alias_fps"].update(entry["alias_fps"])
             cl["fixed_tasks"].update(entry["fixed_tasks"])
             cl["repos"].update(entry["repos"])
             cl["paths"].extend(entry["paths"])
@@ -500,11 +513,13 @@ def mine_repeated_blockers(
             kind = suggest_lesson_kind(entry["category"], repo_count)
             summary = f"[{entry['category']}] {entry['title']}"
 
-            existing_cur = conn.execute(
-                "SELECT * FROM lessons WHERE fingerprint = ?",
-                (fp,),
-            )
-            existing_rows = _fetch_dicts(existing_cur)
+            lookup = sorted({fp, *entry.get("alias_fps", ())}, key=lambda v: (v != fp, v))
+            marks = ",".join("?" for _ in lookup)
+            existing_rows = _fetch_dicts(conn.execute(
+                f"SELECT * FROM lessons WHERE fingerprint IN ({marks}) "
+                "ORDER BY CASE WHEN fingerprint = ? THEN 0 ELSE 1 END, lesson_id",
+                (*lookup, fp),
+            ))
             if existing_rows:
                 existing = existing_rows[0]
                 new_evidence = max(int(existing["evidence_count"]), distinct_task_count)

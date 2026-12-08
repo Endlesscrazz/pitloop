@@ -14,7 +14,7 @@ from statistics import median
 import sqlite3
 from typing import Any
 
-from .evals import _finding_metrics
+from .evals import _finding_metrics, active_findings_source
 from .lessons import (
     LESSON_TTL_DAYS,
     MAX_ACTIVE_LESSONS_PER_REPO,
@@ -50,7 +50,7 @@ _PHASE_BY_STATE = {
     "held": "human_wait",
 }
 _PHASES = ("coding", "verify", "review", "fold", "human_wait")
-_MERGE_SOURCES = frozenset({"queue", "merge"})
+_MERGE_SOURCES = frozenset({"queue", "merge", "clean:merged"})
 
 # Cache-weighted USD per million tokens by model family: (input, cache_create, cache_read, output).
 # A coarse estimate for ranking spend, not a billing figure. Matching is by family substring so
@@ -219,12 +219,15 @@ def _tokens_and_cost(conn: sqlite3.Connection, cutoff: str, project: str | None)
         clauses.append("project = ?")
         params.append(project)
     if _has_table(conn, "token_turns"):
+        tt_clauses = clauses + (
+            ["COALESCE(superseded, 0) = 0"] if "superseded" in _columns(conn, "token_turns") else []
+        )
         turns = _rows(
             conn,
             "SELECT harness, role, model, COALESCE(SUM(input_tokens),0) AS inp, "
             "COALESCE(SUM(cache_create_tokens),0) AS cre, COALESCE(SUM(cache_read_tokens),0) AS rd, "
             "COALESCE(SUM(output_tokens),0) AS outp, COALESCE(SUM(total_tokens),0) AS tot "
-            "FROM token_turns" + _where(clauses + ["COALESCE(superseded, 0) = 0"])
+            "FROM token_turns" + _where(tt_clauses)
             + " GROUP BY harness, role, model",
             params,
         )
@@ -314,27 +317,35 @@ def _review_health(conn: sqlite3.Connection, cutoff: str, project: str | None) -
         slot["reviews"] += 1
         slot["approvals"] += 1 if rev["verdict"] == "approve" else 0
     first_approved = round3 = 0
+    first_pass_tasks = 0
     for key, revs in by_task.items():
-        first = min(revs, key=lambda r: int(r["round_num"] or 0))
+        round3 += 1 if max(int(r["round_num"] or 0) for r in revs) >= 3 else 0
+        # First pass means a real round-1 review inside the window; a round 2+ review whose
+        # round 1 fell before the cutoff is never treated as first-pass.
+        first = next((r for r in revs if int(r["round_num"] or 0) == 1), None)
+        if first is None:
+            continue
+        first_pass_tasks += 1
         result["_first_pass"][key] = first
         first_approved += 1 if first["verdict"] == "approve" else 0
-        round3 += 1 if max(int(r["round_num"] or 0) for r in revs) >= 3 else 0
     n_tasks = len(by_task)
     result["_tasks_reviewed"] = n_tasks
-    result["first_pass_approve_rate"] = _ratio(first_approved, n_tasks)
+    result["first_pass_approve_rate"] = _ratio(first_approved, first_pass_tasks)
     result["round3_plus_rate"] = _ratio(round3, n_tasks)
 
     if _has_table(conn, "critic_findings"):
         fcols = _columns(conn, "critic_findings")
         if {"reviewer", "model", "severity", "disposition", "created_at"} <= fcols:
-            fclauses = ["created_at >= ?", "COALESCE(disposition, 'pending') != 'pending'"]
+            source, active = active_findings_source(conn)
+            fclauses = ["f.created_at >= ?", "COALESCE(f.disposition, 'pending') != 'pending'"]
             fparams: list[Any] = [cutoff]
             if project is not None and "project" in fcols:
-                fclauses.append("project = ?")
+                fclauses.append("f.project = ?")
                 fparams.append(project)
             frows = _rows(
                 conn,
-                "SELECT reviewer, model, severity, disposition FROM critic_findings" + _where(fclauses),
+                "SELECT f.reviewer AS reviewer, f.model AS model, f.severity AS severity, "
+                f"f.disposition AS disposition FROM {source}" + _where(fclauses) + active,
                 fparams,
             )
             triples = [(str(r["severity"] or "").lower(), str(r["disposition"]), "") for r in frows]

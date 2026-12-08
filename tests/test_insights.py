@@ -217,6 +217,73 @@ class InsightsV2Tests(unittest.TestCase):
         self.assertLess((time.perf_counter() - started) * 1000, 100)
 
 
+class InsightsRegressionTests(unittest.TestCase):
+    def test_legacy_token_turns_without_superseded(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(
+            "CREATE TABLE token_turns (turn_key TEXT PRIMARY KEY, harness TEXT, session_id TEXT, ts TEXT, "
+            "project TEXT, task_id TEXT, role TEXT, model TEXT, input_tokens INTEGER, cache_create_tokens INTEGER, "
+            "cache_read_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, total_tokens INTEGER);"
+            "INSERT INTO token_turns VALUES ('k','claude','s','2026-12-07T09:00:00Z','proj','t','executor','sonnet-family',10,0,5,5,0,20);"
+        )
+        report = build_insights_report(conn, now_iso=NOW)
+        self.assertEqual(report["tokens_and_cost"]["total_tokens"], 20)
+
+    def test_superseded_token_turns_are_skipped_when_column_exists(self) -> None:
+        conn = _legacy_db()
+        self.addCleanup(conn.close)
+        for key, sup in (("a", 0), ("b", 1)):
+            conn.execute(
+                "INSERT INTO token_turns (turn_key, superseded, harness, session_id, ts, role, model, total_tokens) "
+                "VALUES (?,?,'claude','s','2026-12-07T09:00:00Z','executor','m',100)", (key, sup))
+        self.assertEqual(build_insights_report(conn, now_iso=NOW)["tokens_and_cost"]["total_tokens"], 100)
+
+    def test_clean_merged_counts_as_merge_but_plain_archive_does_not(self) -> None:
+        conn = _legacy_db()
+        self.addCleanup(conn.close)
+        for tid, source in (("a", "clean:merged"), ("b", "queue"), ("c", "cli"), ("d", "clean")):
+            _task(conn, tid, transitions=[("running", "2026-12-07T08:00:00Z", "cli"),
+                                          ("archived", "2026-12-07T10:00:00Z", source)])
+        report = build_insights_report(conn, now_iso=NOW)
+        self.assertEqual((report["time_and_friction"]["tasks_total"], report["time_and_friction"]["tasks_merged"]), (4, 2))
+
+    def test_round2_in_window_is_not_first_pass(self) -> None:
+        conn = _legacy_db()
+        self.addCleanup(conn.close)
+        _task(conn, "late")
+        _review(conn, "late", 1, "changes_requested", ts="2026-11-01T09:00:00Z")   # before cutoff
+        _review(conn, "late", 2, "approve", ts="2026-12-07T09:00:00Z")
+        _task(conn, "clean")
+        _review(conn, "clean", 1, "approve", ts="2026-12-07T09:00:00Z")
+        review = build_insights_report(conn, now_iso=NOW)["review_health"]
+        self.assertEqual(review["total_reviews"], 2)
+        self.assertEqual(review["first_pass_approve_rate"], 1.0)  # only the genuine round-1 task counts
+        only_late = sqlite3.connect(":memory:")
+        self.addCleanup(only_late.close)
+        only_late.executescript(SQLITE_DDL)
+        _task(only_late, "late")
+        _review(only_late, "late", 2, "approve", ts="2026-12-07T09:00:00Z")
+        self.assertIsNone(build_insights_report(only_late, now_iso=NOW)["review_health"]["first_pass_approve_rate"])
+
+    def test_findings_of_superseded_reviews_are_excluded(self) -> None:
+        conn = _v2_db()
+        self.addCleanup(conn.close)
+        _task(conn, "t")
+        _review(conn, "t", 1, "changes_requested")
+        _review(conn, "t", 2, "changes_requested")
+        conn.execute("UPDATE critic_reviews SET superseded = 1 WHERE round_num = 1")
+        for review_id, disposition in ((1, "noise_excluded"), (1, "noise_excluded"), (2, "fixed_product_bug")):
+            conn.execute(
+                "INSERT INTO critic_findings (review_id, project, task_id, reviewer, model, severity, title, "
+                "disposition, created_at) VALUES (?, 'proj','t','codex','family-x','blocker','x',?,'2026-12-07T09:30:00Z')",
+                (review_id, disposition))
+        review = build_insights_report(conn, now_iso=NOW)["review_health"]
+        self.assertEqual(review["resolution_rate"], 1.0)
+        self.assertEqual(review["false_block_rate"], 0.0)
+        self.assertEqual(review["by_critic"]["codex/family-x"]["resolved_blockers"], 1)
+
+
 class InsightsLegacyTests(unittest.TestCase):
     def test_legacy_db_degrades_gracefully(self) -> None:
         conn = _legacy_db()

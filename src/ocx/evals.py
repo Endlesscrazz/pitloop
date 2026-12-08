@@ -276,6 +276,21 @@ _FALSE_BLOCK_DISPOSITIONS = (
 _FINDING_COLUMNS = {"reviewer", "model", "severity", "disposition", "project"}
 
 
+def active_findings_source(connection: sqlite3.Connection) -> tuple[str, str]:
+    """Return (FROM clause aliased f, extra WHERE) that drops findings of superseded reviews.
+
+    Legacy-safe: without critic_reviews.superseded or critic_findings.review_id nothing is joined.
+    """
+    findings_cols = {row[1] for row in connection.execute("PRAGMA table_info(critic_findings)")}
+    review_cols = {row[1] for row in connection.execute("PRAGMA table_info(critic_reviews)")}
+    if "review_id" in findings_cols and {"review_id", "superseded"} <= review_cols:
+        return (
+            "critic_findings f LEFT JOIN critic_reviews r ON r.review_id = f.review_id",
+            " AND COALESCE(r.superseded, 0) = 0",
+        )
+    return "critic_findings f", ""
+
+
 def _finding_metrics(rows: Sequence[tuple[str, str, str]]) -> dict[str, Any]:
     """Finding-level counts from (severity, disposition) pairs that are already resolved."""
     blockers = [d for sev, d in ((r[0], r[1]) for r in rows) if sev == "blocker"]
@@ -305,13 +320,14 @@ def _apply_finding_calibration(
     columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_findings)")}
     if not _FINDING_COLUMNS <= columns:
         return
+    source, active = active_findings_source(connection)
     query = (
-        "SELECT reviewer, model, severity, disposition FROM critic_findings "
-        "WHERE COALESCE(disposition, 'pending') != 'pending'"
+        f"SELECT f.reviewer, f.model, f.severity, f.disposition FROM {source} "
+        f"WHERE COALESCE(f.disposition, 'pending') != 'pending'{active}"
     )
     params: tuple[Any, ...] = ()
     if project is not None:
-        query += " AND project = ?"
+        query += " AND f.project = ?"
         params = (project,)
     rows = [(str(r or "unknown"), str(m or "unknown"), str(s or "").lower(), str(d))
             for r, m, s, d in connection.execute(query, params)]

@@ -68,6 +68,28 @@ class FindingCalibrationTests(unittest.TestCase):
         self.assertEqual(calibrate_critic(self.conn, project="q")["overall"]["resolved_blockers"], 1)
         self.assertEqual(calibrate_critic(self.conn, project="q")["overall"]["resolution_rate"], 0.0)
 
+    def test_findings_of_superseded_reviews_are_excluded(self) -> None:
+        for round_num in (1, 2):
+            self.conn.execute(
+                "INSERT INTO critic_reviews (project, task_id, round_num, reviewer, model, base_sha, head_sha, "
+                "verdict, summary, created_at, superseded) VALUES ('p','t',?,'alpha','m1','b','h',"
+                "'changes_requested','s','2026-12-07T09:00:00Z',?)", (round_num, 1 if round_num == 1 else 0))
+        for review_id, disposition in ((1, "noise_excluded"), (1, "noise_excluded"), (2, "fixed_product_bug")):
+            self.conn.execute(
+                "INSERT INTO critic_findings (review_id, project, task_id, reviewer, model, severity, title, disposition) "
+                "VALUES (?, 'p','t','alpha','m1','blocker','x',?)", (review_id, disposition))
+        self.conn.commit()
+        alpha = calibrate_critic(self.conn)["by_reviewer"]["alpha"]
+        self.assertEqual((alpha["resolved_blockers"], alpha["resolution_rate"], alpha["false_block_rate"]), (1, 1.0, 0.0))
+
+    def test_findings_without_review_link_columns_still_count(self) -> None:
+        legacy = sqlite3.connect(":memory:")
+        self.addCleanup(legacy.close)
+        legacy.executescript(
+            "CREATE TABLE critic_findings (project TEXT, task_id TEXT, reviewer TEXT, model TEXT, severity TEXT, disposition TEXT);"
+            "INSERT INTO critic_findings VALUES ('p','t','alpha','m1','blocker','fixed_product_bug');")
+        self.assertEqual(calibrate_critic(legacy)["overall"]["resolved_blockers"], 1)
+
     def test_legacy_fallback_without_resolved_rows(self) -> None:
         _finding(self.conn, "pending")
         self.conn.commit()

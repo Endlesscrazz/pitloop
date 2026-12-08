@@ -144,6 +144,28 @@ class MiningTests(HygieneBase):
         self.assertEqual(by_cat["runtime_defect"]["recommended_target"], "review_md_hard_line")
         self.assertEqual(by_cat["security"]["canonical_category"], "security")
 
+    def test_aliased_categories_group_before_threshold(self) -> None:
+        for task, category in (("t1", "auth"), ("t2", "security"), ("t3", "security")):
+            self.add_review(task, [self.finding("Unvalidated session token", category)])
+        proposals = mine_repeated_blockers(self.conn, min_distinct_tasks=3, now_iso=NOW)
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0]["evidence_count"], 3)
+        self.assertEqual(proposals[0]["canonical_category"], "security")
+        self.assertEqual(proposals[0]["recommended_target"], "deterministic_check")
+        # Re-mining updates the same lesson instead of creating a duplicate.
+        again = mine_repeated_blockers(self.conn, min_distinct_tasks=3, now_iso=NOW)
+        self.assertEqual([p["lesson_id"] for p in again], [proposals[0]["lesson_id"]])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0], 1)
+
+    def test_existing_alias_fingerprint_is_reused(self) -> None:
+        for task in ("t1", "t2"):
+            self.add_review(task, [self.finding("Unvalidated session token", "security")])
+        first = mine_repeated_blockers(self.conn, now_iso=NOW)[0]["lesson_id"]
+        self.add_review("t3", [self.finding("Unvalidated session token", "auth")])
+        again = mine_repeated_blockers(self.conn, now_iso=NOW)
+        self.assertEqual([p["lesson_id"] for p in again], [first])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0], 1)
+
     def test_evidence_snapshot_and_junit_paths_are_excluded(self) -> None:
         for path in ("evidence/run1/out.txt", "pkg/__snapshots__/a.snap", "reports/x.junit.xml", "a/evidence/b.log"):
             for task in ("t1", "t2"):
