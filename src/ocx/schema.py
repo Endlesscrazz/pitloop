@@ -340,6 +340,9 @@ class CriticReport:
     created_at: str
     override_reason: str | None = None
     reviewed_files: tuple[str, ...] = ()
+    review_mode: Literal["full", "delta"] = "full"
+    prior_head_sha: str | None = None
+    downgraded_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -360,6 +363,12 @@ class CriticReport:
         }
         if self.reviewed_files:
             payload["reviewed_files"] = list(self.reviewed_files)
+        if self.review_mode != "full":
+            payload["review_mode"] = self.review_mode
+        if self.prior_head_sha is not None:
+            payload["prior_head_sha"] = self.prior_head_sha
+        if self.downgraded_count > 0:
+            payload["downgraded_count"] = self.downgraded_count
         return payload
 
 
@@ -516,6 +525,22 @@ class TraceSpan:
 
 
 @dataclass(frozen=True)
+class ReviewSpec:
+    """Review policy: per-tier round caps and evidence-bloat thresholds."""
+
+    max_rounds_by_tier: dict[int, int] = field(default_factory=lambda: {1: 1, 2: 2, 3: 3})
+    evidence_bloat_ratio: float = 5.0
+    evidence_bloat_min_files: int = 25
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_rounds_by_tier": {str(k): int(v) for k, v in sorted(self.max_rounds_by_tier.items())},
+            "evidence_bloat_ratio": float(self.evidence_bloat_ratio),
+            "evidence_bloat_min_files": int(self.evidence_bloat_min_files),
+        }
+
+
+@dataclass(frozen=True)
 class OcxConfig:
     master_always_on: bool = True
     fresh_hours: int = 24
@@ -535,6 +560,7 @@ class OcxConfig:
     allowed_subagent_families: tuple[str, ...] = ()
     routing_escalate_below: float = 0.60
     routing_min_bucket_samples: int = 5
+    review: ReviewSpec = field(default_factory=ReviewSpec)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -557,6 +583,7 @@ class OcxConfig:
             },
             "container": self.container.to_dict(),
             "budgets": self.budgets.to_dict(),
+            "review": self.review.to_dict(),
             "projects": dict(self.projects),
         }
         if self.harnesses:

@@ -15,6 +15,26 @@ from typing import Any
 FENCE_START = "<!-- managed-by:pitloop:start -->"
 FENCE_END = "<!-- managed-by:pitloop:end -->"
 
+PLANNER_GUARDRAILS_HEADING = "## Pitloop planner guardrails"
+PLANNER_GUARDRAILS = "\n".join(
+    [
+        PLANNER_GUARDRAILS_HEADING,
+        "- Freeze packet scope at `cut`; send post-cut asks to the backlog or a follow-up packet.",
+        "- Use Tier 1 for small, non-risk diffs (<= 2 files, <= 40 lines).",
+        "- On review folds, fix the root-cause class, not one counterexample at a time.",
+        "- Refresh repo-wide snapshots once on the merged wave, not per executor.",
+        '- Use `pitloop accept --reason "<named checks>"` instead of routine Round 3+ `--override` loops.',
+    ]
+)
+
+
+def with_planner_guardrails(rules_text: str) -> str:
+    """Append the planner anti-loop defaults to managed rules text (idempotent)."""
+    if PLANNER_GUARDRAILS_HEADING in rules_text:
+        return rules_text
+    base = rules_text.rstrip("\n")
+    return f"{base}\n\n{PLANNER_GUARDRAILS}\n" if base else f"{PLANNER_GUARDRAILS}\n"
+
 MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_REL_PATH = Path(".config") / "ocx" / "profile-ownership.json"
 BACKUPS_REL_DIR = Path(".config") / "ocx" / "profile-backups"
@@ -530,6 +550,7 @@ def _plan_profile_operations(
             home_dir=home,
             workspace_root=workspace_root,
         )
+        expanded_rules = with_planner_guardrails(expanded_rules)
         seen_canonical_rule_targets: set[Path] = set()
         adoption = validation["adoption"]
         for flag, rel_target in RULE_TARGETS:
@@ -1094,6 +1115,8 @@ def eject_profile(home_dir: Path | str | None = None) -> dict[str, Any]:
 
 __all__ = [
     "FENCE_START",
+    "PLANNER_GUARDRAILS",
+    "with_planner_guardrails",
     "FENCE_END",
     "MANIFEST_REL_PATH",
     "BACKUPS_REL_DIR",

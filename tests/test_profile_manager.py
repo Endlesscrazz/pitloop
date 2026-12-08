@@ -17,6 +17,7 @@ from ocx.profile_manager import (
     FENCE_END,
     FENCE_START,
     MANIFEST_REL_PATH,
+    PLANNER_GUARDRAILS,
     MODELS_TARGET_REL_PATH,
     ProfileError,
     ProfileSafetyError,
@@ -29,6 +30,7 @@ from ocx.profile_manager import (
     profile_status,
     sync_profile,
     validate_profile_dir,
+    with_planner_guardrails,
 )
 
 
@@ -299,6 +301,29 @@ class ProfileManagerTests(unittest.TestCase):
             self.assertEqual(os.lstat(seeded["settings_json"]).st_mtime_ns, orig_settings_stat.st_mtime_ns)
             self.assertEqual(seeded["pinned_plugin_file"].read_bytes(), orig_pinned_bytes)
             self.assertEqual(os.lstat(seeded["pinned_plugin_file"]).st_mtime_ns, orig_pinned_stat.st_mtime_ns)
+
+    def test_managed_block_includes_planner_guardrails_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile_dir = _build_valid_profile(root / "profile")
+            fake_home = root / "home"
+            init_profile(profile_dir, home_dir=fake_home, apply=True)
+            init_profile(profile_dir, home_dir=fake_home, apply=True)
+            for rel in (Path(".agents") / "AGENTS.md", Path(".claude") / "CLAUDE.md"):
+                text = (fake_home / rel).read_text(encoding="utf-8")
+                self.assertEqual(text.count(PLANNER_GUARDRAILS), 1)
+                inner = text[text.index(FENCE_START) : text.index(FENCE_END)]
+                self.assertIn(PLANNER_GUARDRAILS, inner)
+                for needle in ("Freeze packet scope", "Tier 1", "root-cause class",
+                               "once on the merged wave", "pitloop accept --reason"):
+                    self.assertIn(needle, inner)
+
+    def test_planner_guardrails_are_tight_and_idempotent(self) -> None:
+        self.assertEqual(len(PLANNER_GUARDRAILS.splitlines()), 6)  # heading + 5 bullets
+        once = with_planner_guardrails("body\n")
+        self.assertEqual(with_planner_guardrails(once), once)
+        self.assertTrue(once.startswith("body\n\n"))
+        self.assertEqual(with_planner_guardrails(""), PLANNER_GUARDRAILS + "\n")
 
     def test_idempotent_double_apply_produces_identical_bytes_and_no_duplicate_fences(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
