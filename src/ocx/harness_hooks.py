@@ -51,6 +51,7 @@ _PITLOOP_HOOK_SIGNATURE = "rollover handle"
 _AGY_HOOK_GROUP_NAME = "pitloop-rollover"
 _PENDING_TTL_SEC = 1800.0
 _CTX_FILE_TTL_SEC = 3600.0
+_EXTRA_CONTEXT_MAX_CHARS = 12_000
 
 
 def _utc_now_iso() -> str:
@@ -318,6 +319,44 @@ def _stage_pending_handoff(
     return written
 
 
+def _load_extra_context(paths: Sequence[str], cwd: str) -> str:
+    """Render configured context files as banner sections; unreadable files are skipped."""
+    sections: list[str] = []
+    base = Path(cwd).expanduser() if cwd else Path.cwd()
+    for raw in paths:
+        try:
+            text = str(raw).strip()
+            if not text:
+                continue
+            path = Path(text).expanduser()
+            if not path.is_absolute():
+                path = base / path
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8", errors="replace") as source:
+                content = source.read(_EXTRA_CONTEXT_MAX_CHARS).strip()
+            if content:
+                sections.append(f"## Extra Context: {path.name}\n\n{content}")
+        except Exception:
+            continue
+    return "\n\n".join(sections)
+
+
+def _claim_extra_context(harness: str, session_id: str, pending_dir: Path) -> bool:
+    """Antigravity maps PreInvocation to session-start, so inject extras once per conversation."""
+    if harness != "agy" or not session_id:
+        return True
+    try:
+        marker = pending_dir / f"extra-ctx-{_safe_key(session_id)}.marker"
+        if marker.exists():
+            return False
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
 def _consume_pending_handoff(
     *,
     pending_dir: Path,
@@ -437,6 +476,7 @@ def handle_rollover_event(
     clear_spawner: Callable[..., Any] | None = None,
     exclude_paths: Sequence[str] = (),
     now_epoch: float | None = None,
+    extra_context_files: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
     norm_harness = (harness or "").strip().lower()
@@ -476,18 +516,28 @@ def handle_rollover_event(
             pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id,
             session_id=current_sid, now_epoch=now_epoch,
         )
-        if not pending:
+        banner = ""
+        if pending:
+            try:
+                hpath = Path(str(pending.get("handoff_path") or ""))
+                handoff_text = (
+                    hpath.read_text(encoding="utf-8", errors="replace").strip() if hpath.is_file() else ""
+                )
+            except OSError:
+                handoff_text = ""
+            if handoff_text:
+                banner = (
+                    f"Pitloop auto-rollover handoff loaded from `{hpath}`.\n\n"
+                    f"{handoff_text}"
+                )
+        if extra_context_files and _claim_extra_context(
+            norm_harness, current_sid, eff_pending_dir,
+        ):
+            extra = _load_extra_context(extra_context_files, cwd)
+            if extra:
+                banner = f"{banner}\n\n{extra}" if banner else extra
+        if not banner:
             return {}
-        hpath = Path(str(pending.get("handoff_path") or ""))
-        if not hpath.is_file():
-            return {}
-        handoff_text = hpath.read_text(encoding="utf-8", errors="replace").strip()
-        if not handoff_text:
-            return {}
-        banner = (
-            f"Pitloop auto-rollover handoff loaded from `{hpath}`.\n\n"
-            f"{handoff_text}"
-        )
         if norm_harness == "agy":
             return {
                 "injectSteps": [

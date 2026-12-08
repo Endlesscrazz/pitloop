@@ -336,3 +336,46 @@ class PendingHandoffRegressionTests(unittest.TestCase):
                 self.assertEqual(len(get_rollover_status("s-excl", state_dir=state_dir)["active_subagents"]), 0)
             finally:
                 os.chdir(prev_cwd)
+
+
+class UnifiedSetupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="universal-unified-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+
+    def install(self, **options):
+        setup_harnesses(home_dir=self.home, pitloop_bin="pitloop", harnesses=("claude", "agy", "codex"),
+                        with_mcp=False, apply=True, **options)
+        return {
+            "claude": json.loads((self.home / ".claude/settings.json").read_text())["hooks"],
+            "agy": json.loads((self.home / ".gemini/config/hooks.json").read_text())["pitloop"],
+            "codex": json.loads((self.home / ".codex/hooks.json").read_text())["hooks"],
+        }
+
+    def test_default_install_is_unchanged(self):
+        docs = self.install()
+        self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash")
+        self.assertNotIn("SessionEnd", docs["claude"])
+        self.assertNotIn("Notification", docs["claude"])
+        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|Read")
+
+    def test_unified_widens_matchers_and_registers_lifecycle_events(self):
+        docs = self.install(unified=True)
+        self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash|Write|Edit|MultiEdit|SendMessage")
+        self.assertIn("send_message", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
+        self.assertIn("replace_file_content", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
+        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|Read|Write|Edit|MultiEdit|apply_patch")
+        for event, flag in (("SessionEnd", "session-end"), ("Notification", "notification")):
+            command = docs["claude"][event][0]["hooks"][0]["command"]
+            self.assertEqual(shlex.split(command)[:4], ["pitloop", "hook", "--event", flag])
+        self.assertNotIn("SessionEnd", docs["codex"])
+
+    def test_unified_install_is_idempotent_and_uninstall_removes_everything(self):
+        self.install(unified=True)
+        first = (self.home / ".claude/settings.json").read_text()
+        self.install(unified=True)
+        self.assertEqual((self.home / ".claude/settings.json").read_text(), first)
+        setup_harnesses(home_dir=self.home, pitloop_bin="pitloop", harnesses=("claude",),
+                        with_mcp=False, apply=True, uninstall=True)
+        self.assertNotIn("hooks", json.loads((self.home / ".claude/settings.json").read_text()))

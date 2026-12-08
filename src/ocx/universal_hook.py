@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -104,6 +105,7 @@ def handle_universal_hook(
             "pre-tool-use": "pre-tool", "pretooluse": "pre-tool",
             "sessionstart": "session-start", "preinvocation": "pre-invocation",
             "subagentstart": "subagent-start", "subagentstop": "subagent-stop",
+            "sessionend": "session-end",
         }.get(normalized, normalized)
         eff_env = os.environ if env is None else env
         effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
@@ -143,6 +145,73 @@ def _load_hook_config(config_path: Path | None) -> Any:
         return None
 
 
+_EXECUTOR_LIFECYCLE_EVENTS = {"stop": "Stop", "session-end": "SessionEnd", "notification": "Notification"}
+
+
+def _guardrail_checks_enabled(spec: Any) -> tuple[bool, bool, bool]:
+    """Return (any_enabled, secrets_enabled, git_enabled) for a guardrails spec."""
+    secrets = bool(getattr(spec, "secrets_enabled", False))
+    git = bool(getattr(spec, "git_enabled", False))
+    roles = bool(getattr(getattr(spec, "role_boundaries", None), "enabled", False))
+    gate = bool(getattr(getattr(spec, "escalation_gate", None), "enabled", False))
+    return (secrets or git or roles or gate), secrets, git
+
+
+def _fail_closed_denial(harness: str, reason: str) -> dict[str, Any]:
+    if harness == "agy":
+        return {"decision": "deny", "reason": reason}
+    return {
+        "decision": "block", "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
+
+
+def _guardrail_response(
+    payload: Mapping[str, Any], *, cfg: Any, harness: str, effective_cwd: str,
+) -> dict[str, Any] | None:
+    """Run the optional guardrails; None means allow and continue to the other checks."""
+    spec = getattr(cfg, "guardrails", None) if cfg is not None else None
+    if spec is None:
+        return None
+    any_enabled, secrets, git = _guardrail_checks_enabled(spec)
+    if not any_enabled:
+        return None
+    try:
+        from .guardrails import evaluate_guardrails, format_guardrail_response
+    except ImportError:
+        return None  # guardrails module not merged yet: standalone mode
+    try:
+        decision = evaluate_guardrails(payload, harness=harness, cwd=effective_cwd, spec=spec)
+        if getattr(decision, "action", "allow") != "allow":
+            return format_guardrail_response(decision, harness)
+    except Exception as exc:
+        if secrets or git:
+            return _fail_closed_denial(
+                harness,
+                f"Pitloop guardrail error ({type(exc).__name__}); denying because "
+                "secrets/git guardrails fail closed.",
+            )
+    return None
+
+
+def _run_executor_lifecycle(
+    normalized: str, payload: Mapping[str, Any], *, env: Mapping[str, str], db_path: Path | None,
+) -> None:
+    """Record an executor stop/session-end/notification; never raises."""
+    try:
+        from . import hooks
+
+        hook_payload = dict(payload)
+        if not hook_payload.get("hook_event_name"):
+            hook_payload["hook_event_name"] = _EXECUTOR_LIFECYCLE_EVENTS[normalized]
+        hooks.process_hook_stdin(json.dumps(hook_payload), env=env, db_path=db_path)
+    except Exception:
+        pass
+
+
 def _handle_event(
     normalized: str,
     payload: Mapping[str, Any],
@@ -167,6 +236,10 @@ def _handle_event(
     override_path: Path | None,
 ) -> dict[str, Any]:
     if normalized == "pre-tool":
+        # Guardrails run first and apply to every role, including executors.
+        guarded = _guardrail_response(payload, cfg=cfg, harness=harness, effective_cwd=effective_cwd)
+        if guarded is not None:
+            return guarded
         if harness_hooks._is_excluded_cwd(effective_cwd, exclude_paths, env):
             return {}
         if harness_hooks._is_executor_session(effective_cwd, env):
@@ -194,15 +267,27 @@ def _handle_event(
         return format_shunt_denial(decision, harness)
     if normalized == "pre-invocation":
         normalized = "session-start"
+    if normalized in _EXECUTOR_LIFECYCLE_EVENTS and (env.get("OCX_ROLE") or "").strip().lower() == "executor":
+        # Executors report lifecycle through the same entry and never trigger planner rollover.
+        _run_executor_lifecycle(normalized, payload, env=env, db_path=db_path)
+        return {}
     if normalized in harness_hooks.SUPPORTED_ROLLOVER_EVENTS:
         if cfg is not None and not cfg.hooks.rollover_enabled:
             return {}
+        rollover_spec = getattr(cfg, "rollover", None) if cfg is not None else None
+        extra: dict[str, Any] = {}
+        if rollover_spec is not None:
+            if threshold_pct == DEFAULT_THRESHOLD_PCT:
+                threshold_pct = int(getattr(rollover_spec, "threshold_pct", threshold_pct))
+            files = tuple(getattr(rollover_spec, "extra_context_files", ()) or ())
+            if files:
+                extra["extra_context_files"] = files
         response = harness_hooks.handle_rollover_event(
             harness, normalized, payload, env=env,
             exclude_paths=exclude_paths, state_dir=state_dir,
             threshold_pct=threshold_pct, hard_cap_pct=hard_cap_pct,
             max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
-            pitloop_bin=pitloop_bin, now_epoch=now_epoch,
+            pitloop_bin=pitloop_bin, now_epoch=now_epoch, **extra,
         )
         if normalized == "session-start" and isinstance(response, dict):
             try:

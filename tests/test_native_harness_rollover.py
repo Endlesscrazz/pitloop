@@ -10,8 +10,11 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
+from ocx import harness_hooks
 from ocx.harness_hooks import (
+    default_pending_rollover_dir,
     handle_rollover_event,
     install_harness_hooks,
     run_pane_clear,
@@ -339,6 +342,70 @@ class NativeHarnessRolloverTests(unittest.TestCase):
                 self.assertEqual(r_role.returncode, 0, r_role.stderr)
                 self.assertEqual(r_role.stdout.strip(), "")
 
+
+class ExtraContextFilesTests(unittest.TestCase):
+    def start(self, root: Path, files, *, harness="claude", sid="s1", state=None):
+        return handle_rollover_event(
+            harness, "session-start", {"session_id": sid, "cwd": str(root)}, env={},
+            state_dir=state or root / "state", spawn_clear=False, extra_context_files=files,
+        )
+
+    def banner(self, out):
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def test_relative_absolute_and_home_paths_are_injected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            root.mkdir()
+            (root / "rules.md").write_text("relative rules", encoding="utf-8")
+            absolute = Path(tmp) / "abs.md"
+            absolute.write_text("absolute rules", encoding="utf-8")
+            home = Path(tmp) / "home"
+            home.mkdir()
+            (home / "h.md").write_text("home rules", encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, {"HOME": str(home)}):
+                text = self.banner(self.start(root, ["rules.md", str(absolute), "~/h.md"]))
+            self.assertIn("## Extra Context: rules.md\n\nrelative rules", text)
+            self.assertIn("## Extra Context: abs.md\n\nabsolute rules", text)
+            self.assertIn("## Extra Context: h.md\n\nhome rules", text)
+
+    def test_missing_unreadable_and_empty_files_fail_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "empty.md").write_text("  \n", encoding="utf-8")
+            (root / "dir.md").mkdir()
+            self.assertEqual(self.start(root, ["nope.md", "empty.md", "dir.md", ""]), {})
+            (root / "ok.md").write_text("ok", encoding="utf-8")
+            self.assertIn("ok", self.banner(self.start(root, ["nope.md", "ok.md"])))
+
+    def test_size_cap_and_handoff_ordering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "big.md").write_text("Z" * 20000, encoding="utf-8")
+            text = self.banner(self.start(root, ["big.md"]))
+            self.assertEqual(text.count("Z"), 12000)
+            state = root / "state"
+            pending = default_pending_rollover_dir(state)
+            handoff = root / "handoff.md"
+            handoff.write_text("HANDOFF BODY", encoding="utf-8")
+            harness_hooks._stage_pending_handoff(
+                pending_dir=pending, harness="claude", cwd=str(root), pane_id="",
+                handoff_path=handoff, session_id="old",
+            )
+            text = self.banner(self.start(root, ["big.md"], sid="new", state=state))
+            self.assertLess(text.index("HANDOFF BODY"), text.index("## Extra Context: big.md"))
+
+    def test_agy_injects_extras_once_per_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "c.md").write_text("ctx", encoding="utf-8")
+            first = self.start(root, ["c.md"], harness="agy", sid="conv")
+            self.assertIn("ctx", first["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(self.start(root, ["c.md"], harness="agy", sid="conv"), {})
+
+    def test_no_extra_files_keeps_empty_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.start(Path(tmp), []), {})
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,14 @@ _MCP_END = "# managed-by:pitloop-mcp:end"
 _HARNESSES = ("claude", "agy", "codex")
 _EVENTS = {"PreToolUse": "pre-tool", "Stop": "stop", "SessionStart": "session-start",
            "PreInvocation": "pre-invocation", "SubagentStart": "subagent-start",
-           "SubagentStop": "subagent-stop"}
+           "SubagentStop": "subagent-stop", "SessionEnd": "session-end",
+           "Notification": "notification"}
+_UNIFIED_MATCHERS = {
+    "claude": "Read|Bash|Write|Edit|MultiEdit|SendMessage",
+    "agy": "read_file|view_file|run_command|write_file|edit_file|write_to_file|"
+           "replace_file_content|multi_replace_file_content|send_message",
+    "codex": "Bash|shell|Read|Write|Edit|MultiEdit|apply_patch",
+}
 
 
 def _managed_command(value: Any, pitloop_bin: str) -> bool:
@@ -51,7 +58,8 @@ def _clean_entries(entries: list[Any], pitloop_bin: str) -> list[Any]:
 
 
 def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
-           uninstall: bool, exclude_paths: Sequence[str], min_lines: int) -> dict[str, Any]:
+           uninstall: bool, exclude_paths: Sequence[str], min_lines: int,
+           unified: bool = False) -> dict[str, Any]:
     updated = copy.deepcopy(document)
     if harness == "agy":
         updated.pop("pitloop-rollover", None)
@@ -81,8 +89,11 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
         events = ("PreToolUse", "Stop", "SessionStart")
         if harness == "claude":
             events += ("SubagentStart", "SubagentStop")
-    matcher = {"claude": "Read|Bash", "agy": "read_file|view_file|run_command",
-               "codex": "Bash|shell|Read"}[harness]
+            if unified:
+                events += ("SessionEnd", "Notification")
+    matcher = _UNIFIED_MATCHERS[harness] if unified else {
+        "claude": "Read|Bash", "agy": "read_file|view_file|run_command",
+        "codex": "Bash|shell|Read"}[harness]
     for event in events:
         words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
         if event == "PreToolUse":
@@ -132,7 +143,8 @@ def setup_harnesses(*, home_dir: Path | None = None, pitloop_bin: str = "pitloop
                     harnesses: Sequence[str] | None = None, apply: bool = False,
                     uninstall: bool = False, with_hooks: bool = True, with_mcp: bool = True,
                     exclude_paths: Sequence[str] = (), min_lines: int = 400,
-                    which_fn: Callable[[str], str | None] = shutil.which) -> dict[str, Any]:
+                    which_fn: Callable[[str], str | None] = shutil.which,
+                    unified: bool = False) -> dict[str, Any]:
     """Plan all edits before writing; report an action for every selected target."""
     home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
     selected = list(dict.fromkeys(h.strip().lower() for h in harnesses)) if harnesses else [
@@ -165,7 +177,7 @@ def setup_harnesses(*, home_dir: Path | None = None, pitloop_bin: str = "pitloop
                     raise ValueError(f"Expected JSON object in {target}")
                 updated = copy.deepcopy(document)
                 if kind == "hooks":
-                    updated = _hooks(document, harness, pitloop_bin, uninstall, exclude_paths, min_lines)
+                    updated = _hooks(document, harness, pitloop_bin, uninstall, exclude_paths, min_lines, unified)
                 else:
                     servers = updated.get("mcpServers", {})
                     if not isinstance(servers, dict):

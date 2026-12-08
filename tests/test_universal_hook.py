@@ -356,3 +356,127 @@ class HookPolicyConfigTests(UniversalHookTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
+    """Executor lifecycle routing, guardrail ordering/fail-closed, and profile rollover settings."""
+
+    def guard_cfg(self, **flags):
+        from types import SimpleNamespace as NS
+        spec = NS(secrets_enabled=False, git_enabled=False,
+                  role_boundaries=NS(enabled=False), escalation_gate=NS(enabled=False))
+        for key, value in flags.items():
+            setattr(spec, key, value)
+        return self.make_cfg(guardrails=spec)
+
+    def make_cfg(self, **extra):
+        from types import SimpleNamespace as NS
+        from ocx.config import load_config
+        base = load_config(None)
+        return NS(hooks=base.hooks, shunt_enabled=base.shunt_enabled, override=base.override, **extra)
+
+    def test_executor_lifecycle_routes_to_process_hook_stdin(self):
+        for event, name in (("stop", "Stop"), ("session-end", "SessionEnd"), ("SessionEnd", "SessionEnd"),
+                            ("notification", "Notification")):
+            with self.subTest(event=event), patch("ocx.hooks.process_hook_stdin") as process, patch(
+                "ocx.harness_hooks.handle_rollover_event",
+            ) as rollover:
+                env = {"OCX_ROLE": "executor", "OCX_PLANNER_PANE": "w1:p2"}
+                result = self.call({"session_id": "s1"}, event=event, env=env)
+                self.assertEqual(result, ("claude", {}))
+                rollover.assert_not_called()
+                raw = process.call_args.args[0]
+                self.assertEqual(json.loads(raw)["hook_event_name"], name)
+                self.assertEqual(process.call_args.kwargs["env"], env)
+                self.assertEqual(process.call_args.kwargs["db_path"], self.database)
+
+    def test_executor_lifecycle_keeps_explicit_event_name_and_fails_open(self):
+        env = {"OCX_ROLE": "executor"}
+        with patch("ocx.hooks.process_hook_stdin") as process:
+            self.call({"hook_event_name": "Stop", "x": 1}, event="notification", env=env)
+            self.assertEqual(json.loads(process.call_args.args[0])["hook_event_name"], "Stop")
+        with patch("ocx.hooks.process_hook_stdin", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.call({}, event="stop", env=env), ("claude", {}))
+
+    def test_non_executor_session_end_and_notification_do_nothing(self):
+        with patch("ocx.hooks.process_hook_stdin") as process, patch(
+            "ocx.harness_hooks.handle_rollover_event",
+        ) as rollover:
+            for event in ("session-end", "notification"):
+                self.assertEqual(self.call({"session_id": "s"}, event=event)[1], {})
+            process.assert_not_called()
+            rollover.assert_not_called()
+
+    def test_guardrail_denial_runs_first_for_executors_and_before_shunt(self):
+        import sys
+        import types
+        from types import SimpleNamespace as NS
+        module = types.ModuleType("ocx.guardrails")
+        calls = []
+
+        def evaluate(payload, *, harness, cwd, spec):
+            calls.append((harness, cwd, spec))
+            return NS(action="deny")
+
+        module.evaluate_guardrails = evaluate
+        module.format_guardrail_response = lambda decision, harness: {"decision": "block", "reason": "guard"}
+        cfg = self.guard_cfg(secrets_enabled=True)
+        with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+            "ocx.universal_hook._load_hook_config", return_value=cfg,
+        ), patch("ocx.universal_hook.evaluate_pre_tool_use") as shunt:
+            result = self.call(self.read(), env={"OCX_ROLE": "executor"})
+            self.assertEqual(result, ("claude", {"decision": "block", "reason": "guard"}))
+            shunt.assert_not_called()
+            self.assertEqual(calls[0][0], "claude")
+            self.assertIs(calls[0][2], cfg.guardrails)
+            module.evaluate_guardrails = lambda *a, **k: NS(action="allow")
+            self.assertEqual(self.call(self.read(), env={"OCX_ROLE": "executor"})[1], {})
+
+    def test_guardrail_exception_fails_closed_only_for_security_checks(self):
+        import sys
+        import types
+        module = types.ModuleType("ocx.guardrails")
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("bad rule")
+
+        module.evaluate_guardrails = explode
+        module.format_guardrail_response = lambda decision, harness: {}
+        for harness, flag in (("claude", "secrets_enabled"), ("agy", "git_enabled")):
+            cfg = self.guard_cfg(**{flag: True})
+            with self.subTest(flag=flag), patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+                "ocx.universal_hook._load_hook_config", return_value=cfg,
+            ):
+                _, response = self.call(self.read(), harness=harness)
+                self.assertIn("fail closed", response["reason"])
+                self.assertEqual(response["decision"], "block" if harness == "claude" else "deny")
+        from types import SimpleNamespace as NS
+        cfg = self.guard_cfg(role_boundaries=NS(enabled=True))
+        with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+            "ocx.universal_hook._load_hook_config", return_value=cfg,
+        ):
+            self.assertEqual(self.call(self.small_read())[1], {})
+
+    def small_read(self):
+        return {"tool_name": "Read", "tool_input": {"file_path": self.small.name}}
+
+    def test_guardrails_absent_or_all_disabled_keep_standalone_behaviour(self):
+        self.assertEqual(self.call(self.read())[1]["decision"], "block")
+        cfg = self.guard_cfg()
+        with patch("ocx.universal_hook._load_hook_config", return_value=cfg):
+            self.assertEqual(self.call(self.read())[1]["decision"], "block")
+        cfg = self.guard_cfg(secrets_enabled=True)
+        with patch("ocx.universal_hook._load_hook_config", return_value=cfg):
+            self.assertEqual(self.call(self.small_read())[1], {})  # module missing -> skipped
+
+    def test_rollover_profile_settings_are_applied(self):
+        from types import SimpleNamespace as NS
+        cfg = self.make_cfg(rollover=NS(threshold_pct=33, extra_context_files=("notes.md",)))
+        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+            "ocx.harness_hooks.handle_rollover_event", return_value={},
+        ) as rollover:
+            self.call({"session_id": "s"}, event="stop")
+            self.assertEqual(rollover.call_args.kwargs["threshold_pct"], 33)
+            self.assertEqual(rollover.call_args.kwargs["extra_context_files"], ("notes.md",))
+            self.call({"session_id": "s"}, event="stop", threshold_pct=51)
+            self.assertEqual(rollover.call_args.kwargs["threshold_pct"], 51)
