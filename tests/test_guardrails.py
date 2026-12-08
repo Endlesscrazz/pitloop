@@ -273,3 +273,10 @@ class GuardrailTests(unittest.TestCase):
             self.assertEqual(format_guardrail_response(decision, "codex"), {"decision": "block", "reason": reason})
         for harness in ("claude", "agy", "codex"):
             self.assertEqual(format_guardrail_response(GuardrailDecision("allow", "", ""), harness), {})
+
+    def test_agy_native_commandline_and_path_keys(self):
+        spec = GuardrailsSpec(secrets_enabled=True, git_enabled=True)
+        cmd_payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin main"}}}
+        self.assertEqual(evaluate_guardrails(cmd_payload, harness="agy", cwd=str(self.root), spec=spec).rule, "git_force_push")
+        read_payload = {"toolCall": {"name": "read_file", "args": {"Path": str(self.root / ".env")}}}
+        self.assertEqual(evaluate_guardrails(read_payload, harness="agy", cwd=str(self.root), spec=spec).rule, "secrets")

@@ -53,7 +53,7 @@ def _paths(name: str, args: Any) -> list[str]:
             r"^\*\*\* (?:Update|Add|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", patch, re.M)]
     if not isinstance(args, Mapping):
         return []
-    result = [args[k] for k in ("file_path", "path", "target_file", "TargetFile")
+    result = [args[k] for k in ("file_path", "path", "Path", "target_file", "TargetFile")
               if isinstance(args.get(k), str)]
     for key in ("edits", "files", "replacements"):
         if isinstance(args.get(key), list):
@@ -277,7 +277,7 @@ def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
     name, args = _normalize(payload)
     base = Path(cwd).expanduser().resolve()
     data = args if isinstance(args, Mapping) else {}
-    command = data.get("command", data.get("cmd", "")) if name in _SHELL else ""
+    command = next((data[k] for k in ("command", "cmd", "CommandLine", "commandLine") if k in data), "") if name in _SHELL else ""
     if isinstance(command, list):
         command = shlex.join(str(item) for item in command)
     paths = _paths(name, args) if name in _WRITE or name in {"Read", "read_file"} else []
