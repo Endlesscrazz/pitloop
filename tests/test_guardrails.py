@@ -493,6 +493,39 @@ class GuardrailTests(unittest.TestCase):
         self.assertTrue(lines[0].split(" | ", 2)[2].startswith("a b c"))
         self.assertLessEqual(len(lines[0].split(" | ", 2)[2]), 400)
 
+    def test_shell_herdr_redirections_do_not_hide_the_target(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        untagged = ('herdr --session work agent prompt 2>&1 w9:pA "routine status"',
+                    'herdr --session work 2>&1 agent prompt w9:pA "routine status"',
+                    'herdr --session work agent prompt >/dev/null w9:pA "routine status"',
+                    'herdr --session work agent prompt 1>&2 w9:pA "routine status"',
+                    'herdr --session work agent prompt &> /tmp/out w9:pA "routine status"',
+                    'herdr --session work agent prompt < /dev/null w9:pA "routine status"',
+                    'herdr --session work pane send-text 2>/dev/null w9:pA "routine status"',
+                    'herdr --session work agent prompt w9:pA "routine status" 2>&1',
+                    'herdr --session work agent prompt w9:pA "routine status" >> out.log 2>&1')
+        for expected, command in enumerate(untagged, 1):
+            with self.subTest(command=command):
+                self.check_all({"command": command}, spec, "escalation_gate", cwd=cwd)
+                self.assertEqual(len(self.inbox_lines(inbox)), expected * 3)
+        self.assertTrue(all(line.endswith("| routine status") for line in self.inbox_lines(inbox)))
+        for command in ('herdr agent prompt 2>&1 w9:pA "[ESCALATION: x] need ruling"',
+                        'herdr 2>&1 agent prompt w9:pOther "hello"'):
+            self.check_all({"command": command}, spec, cwd=cwd)
+        for command in ('herdr agent prompt 2>&1 w9:pEx "[ESCALATION] go"', 'herdr 2>&1 agent prompt >/dev/null w9:pEx "go"'):
+            self.check_all({"command": command}, spec, "escalation_gate", cwd=self.root)
+        self.assertEqual(len(self.inbox_lines(inbox)), len(untagged) * 3)
+
+    def test_shell_herdr_quoted_angle_brackets_stay_in_the_body(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        self.check_all({"command": 'herdr agent prompt w9:pA "[ESCALATION] a > b < c 2>&1"'}, spec, cwd=cwd)
+        self.assertEqual(self.inbox_lines(inbox), [])
+        self.check_all({"command": 'herdr agent prompt w9:pA "x > y" 2>&1'}, spec, "escalation_gate", cwd=cwd)
+        self.assertTrue(all(line.endswith("| x > y") for line in self.inbox_lines(inbox)))
+        self.assertEqual(len(self.inbox_lines(inbox)), 3)
+
     def test_shell_herdr_allowed_cases_never_write_inbox(self):
         spec, inbox = self.shell_gate()
         cwd = self.root / "projects/alpha"

@@ -550,6 +550,24 @@ _HERDR_PROMPT_VALUE = {"--pane", "--timeout", "--source", "--session", "--agent"
 _REDIRECTS = {">", ">>", ">&", "&>", "&>>", ">|", "<"}
 
 
+def _strip_redirects(tokens: list[str]) -> list[str]:
+    """Drop shell redirection operators, an fd digit before them, and one destination; keep the rest in order."""
+    kept: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token not in _REDIRECTS:
+            kept.append(token)
+            index += 1
+            continue
+        if kept and kept[-1].isdigit():
+            kept.pop()  # File descriptor prefix such as the 2 in 2>&1.
+        while index < len(tokens) and tokens[index] in _REDIRECTS:
+            index += 1
+        index += 1  # The single destination argument (file or fd).
+    return kept
+
+
 def _herdr_messages(command: str) -> list[tuple[str, str]]:
     """Return (target, body) for each herdr agent prompt or pane send-text segment."""
     found: list[tuple[str, str]] = []
@@ -557,11 +575,7 @@ def _herdr_messages(command: str) -> list[tuple[str, str]]:
         start = _cmd_index(seg.tokens)
         if start is None or Path(seg.tokens[start]).name != "herdr":
             continue
-        tokens = seg.tokens[start + 1:]
-        for index, token in enumerate(tokens):
-            if token in _REDIRECTS:
-                tokens = tokens[:index - 1] if index and tokens[index - 1].isdigit() else tokens[:index]
-                break
+        tokens = _strip_redirects(seg.tokens[start + 1:])
         pos = 0
         while pos < len(tokens) and tokens[pos].startswith("-"):
             pos += 2 if tokens[pos] in _HERDR_GLOBAL_VALUE else 1
