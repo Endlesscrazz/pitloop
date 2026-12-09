@@ -17,6 +17,17 @@ DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
 
+def model_cli_args(model: str | None) -> tuple[str, ...]:
+    """Return `--model <model>` args, or nothing when the model is empty or "auto".
+
+    "auto" means "use the harness CLI's own live default", so the flag is omitted.
+    """
+    cleaned = (model or "").strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return ()
+    return ("--model", cleaned)
+
+
 SAFE_ENV_PASSTHROUGH = frozenset({
     "PATH", "HOME", "USER", "SHELL", "TERM", "COLORTERM", "LANG", "LC_ALL",
     "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME",
@@ -167,7 +178,7 @@ class ClaudeAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = contract.model or self.default_model
         cwd = contract.worktree or contract.repo_root
-        harness_args = ("--model", model, "--effort", effort)
+        harness_args = (*model_cli_args(model), "--effort", effort)
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -212,7 +223,7 @@ class CodexAdapter(HarnessAdapter):
         cwd = contract.worktree or contract.repo_root
         sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
-        harness_args = ("--model", model, *notify_args, *sandbox_args)
+        harness_args = (*model_cli_args(model), *notify_args, *sandbox_args)
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -262,7 +273,7 @@ class AgyAdapter(HarnessAdapter):
         model = contract.model or self.default_model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = ("--sandbox", "--mode", "accept-edits") if restricted else ("--mode", "auto")
-        harness_args = ("--model", model, "--effort", effort, *sandbox_args)
+        harness_args = (*model_cli_args(model), "--effort", effort, *sandbox_args)
         prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -311,7 +322,7 @@ class GeminiAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = contract.model or self.default_model
         approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
-        harness_args = ("--model", model, *approval_args)
+        harness_args = (*model_cli_args(model), *approval_args)
         prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -367,7 +378,13 @@ class CustomHarnessAdapter(HarnessAdapter):
         chosen_template = self._spec.restricted_argv_template if restricted else self._spec.argv_template
         if chosen_template:
             expanded: list[str] = []
+            model_args = ()
+            omit_model = not model_cli_args(model)
             for tok in chosen_template:
+                if omit_model and "{model}" in tok:
+                    if expanded and expanded[-1] in ("--model", "-m"):
+                        expanded.pop()
+                    continue
                 val = (
                     tok.replace("{model}", model)
                     .replace("{cwd}", cwd)
@@ -381,13 +398,16 @@ class CustomHarnessAdapter(HarnessAdapter):
             herdr_args = tuple(expanded)
         else:
             prompt_args = (prompt_text,) if prompt_text else ()
-            herdr_args = ("--model", model, *prompt_args)
+            model_args = model_cli_args(model)
+            herdr_args = (*model_args, *prompt_args)
             argv = (self._spec.executable, *herdr_args)
         return LaunchPlan(
             executor=self.kind,
             model=model,
             argv=argv,
-            herdr_prompt_slot=(2, 3) if prompt_text and not chosen_template else None,
+            herdr_prompt_slot=(
+                (len(model_args), len(model_args) + 1) if prompt_text and not chosen_template else None
+            ),
             herdr_kind=self._spec.herdr_kind,
             herdr_args=herdr_args,
             env=build_worker_env(

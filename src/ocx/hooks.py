@@ -174,6 +174,48 @@ def _transition_applied(
     return True  # custom handlers that return nothing meaningful
 
 
+def _git_out(worktree: str, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", worktree, *args],
+            capture_output=True, text=True, timeout=3.0, check=False,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def _worktree_has_no_changes(task: Any) -> bool:
+    """True only when the worktree HEAD equals the base SHA and the tree is clean.
+
+    Fails open (returns False) on any missing data, non-git path, error or timeout.
+    """
+    try:
+        if task is None:
+            return False
+        worktree = getattr(task, "worktree", None)
+        if not worktree:
+            return False
+        root = Path(worktree)
+        if not root.is_dir() or not (root / ".git").exists():
+            return False
+        head = _git_out(str(root), "rev-parse", "HEAD")
+        status = _git_out(str(root), "status", "--porcelain")
+        if head is None or status is None:
+            return False
+        head_sha = head.strip()
+        base_sha = (getattr(task, "base_sha", None) or "").strip()
+        if not base_sha:
+            base_ref = (getattr(task, "base_ref", None) or "").strip()
+            if base_ref:
+                base_sha = (_git_out(str(root), "rev-parse", base_ref) or "").strip()
+        return bool(head_sha) and bool(base_sha) and head_sha == base_sha and status.strip() == ""
+    except Exception:
+        return False
+
+
 def process_hook_stdin(
     raw_json: str,
     *,
@@ -250,6 +292,16 @@ def process_hook_stdin(
                             effective_to_state = "ready_to_merge"
                             effective_reason = current.reason
                         already_at_state = current.state == effective_to_state
+                if (
+                    effective_to_state == "ready_to_merge"
+                    and before is not None
+                    and before.state not in (
+                        "ready_to_merge", "verifying", "reviewing", "merged", "archived",
+                    )
+                    and _worktree_has_no_changes(before)
+                ):
+                    effective_to_state = "needs_you"
+                    effective_reason = "executor turn finished with 0 commits and 0 changed files"
                 updated = machine.transition_task(
                     action.project,
                     action.task_id,

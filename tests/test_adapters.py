@@ -7,8 +7,12 @@ import unittest
 from unittest.mock import patch
 
 from ocx.adapters import (
+    AgyAdapter,
     ClaudeAdapter,
     CodexAdapter,
+    CustomHarnessAdapter,
+    GeminiAdapter,
+    model_cli_args,
     DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     HarnessAdapter,
@@ -17,6 +21,7 @@ from ocx.adapters import (
     build_worker_env,
     get_adapter,
 )
+from ocx.harnesses import HarnessSpec
 from ocx.schema import TaskContract
 
 
@@ -247,6 +252,91 @@ class HarnessAdapterTests(unittest.TestCase):
             with self.subTest(executor=executor):
                 with self.assertRaisesRegex(ValueError, "Unknown executor"):
                     get_adapter(executor)
+
+
+class AutoModelOmissionTests(unittest.TestCase):
+    PROMPT = "do the work"
+
+    def adapters(self):
+        spec = HarnessSpec(
+            name="acme", family="custom", executable="acme-cli",
+            default_model="acme-1", herdr_kind="acme",
+        )
+        return [
+            ClaudeAdapter(), CodexAdapter(), AgyAdapter(), GeminiAdapter(),
+            CustomHarnessAdapter(spec),
+        ]
+
+    def plan(self, adapter, model):
+        return adapter.build_launch_plan(
+            task_contract(model=model), prompt_text=self.PROMPT, base_env={},
+        )
+
+    def test_helper(self):
+        self.assertEqual(model_cli_args(None), ())
+        self.assertEqual(model_cli_args(""), ())
+        self.assertEqual(model_cli_args("  "), ())
+        self.assertEqual(model_cli_args("auto"), ())
+        self.assertEqual(model_cli_args(" AUTO "), ())
+        self.assertEqual(model_cli_args(" sonnet "), ("--model", "sonnet"))
+
+    def test_auto_omits_model_flag_and_keeps_prompt_slot(self):
+        for adapter in self.adapters():
+            for model in ("auto", "AUTO", " Auto "):
+                with self.subTest(adapter=adapter.kind, model=model):
+                    plan = self.plan(adapter, model)
+                    self.assertNotIn("--model", plan.argv)
+                    self.assertNotIn("--model", plan.herdr_args)
+                    self.assertEqual(plan.model, model)
+                    start, end = plan.herdr_prompt_slot
+                    self.assertEqual(end, start + 1)
+                    self.assertIn(self.PROMPT, plan.herdr_args[start])
+
+    def test_empty_model_uses_adapter_default(self):
+        # An empty contract model falls back to the adapter default, which is explicit.
+        for adapter in self.adapters():
+            with self.subTest(adapter=adapter.kind):
+                plan = self.plan(adapter, "")
+                self.assertEqual(plan.model, adapter.default_model)
+                self.assertIn("--model", plan.argv)
+
+    def test_auto_as_adapter_default_omits_flag(self):
+        for adapter in (ClaudeAdapter("auto"), AgyAdapter("auto"), GeminiAdapter("auto")):
+            with self.subTest(adapter=adapter.kind):
+                plan = self.plan(adapter, "")
+                self.assertNotIn("--model", plan.argv)
+                self.assertEqual(plan.model, "auto")
+
+    def test_explicit_models_still_emit_flag(self):
+        for adapter, model in (
+            (ClaudeAdapter(), "sonnet"), (CodexAdapter(), "gpt-6-astra"),
+            (AgyAdapter(), "sonnet"), (GeminiAdapter(), "gpt-6-astra"),
+            (self.adapters()[-1], "gpt-6-astra"),
+        ):
+            with self.subTest(adapter=adapter.kind, model=model):
+                plan = self.plan(adapter, model)
+                index = plan.argv.index("--model")
+                self.assertEqual(plan.argv[index + 1], model)
+                self.assertEqual(plan.herdr_args[plan.herdr_args.index("--model") + 1], model)
+                start, end = plan.herdr_prompt_slot
+                self.assertIn(self.PROMPT, plan.herdr_args[start])
+
+    def test_custom_template_drops_model_flag_when_auto(self):
+        for flag in ("--model", "-m"):
+            spec = HarnessSpec(
+                name="acme", family="custom", executable="acme-cli",
+                default_model="acme-1", herdr_kind="acme",
+                argv_template=("run", flag, "{model}", "--cwd", "{cwd}", "{prompt}"),
+            )
+            adapter = CustomHarnessAdapter(spec)
+            with self.subTest(flag=flag):
+                auto = self.plan(adapter, "auto")
+                self.assertEqual(auto.argv, ("acme-cli", "run", "--cwd", "/work/repo-alpha", self.PROMPT))
+                explicit = self.plan(adapter, "acme-2")
+                self.assertEqual(
+                    explicit.argv,
+                    ("acme-cli", "run", flag, "acme-2", "--cwd", "/work/repo-alpha", self.PROMPT),
+                )
 
 
 if __name__ == "__main__":

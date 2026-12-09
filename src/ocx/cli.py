@@ -25,7 +25,7 @@ from .active_override import (
     override_role_model,
     save_active_override,
 )
-from .adapters import ensure_claude_worktree_trusted, get_adapter
+from .adapters import ensure_claude_worktree_trusted, get_adapter, model_cli_args
 from .doctor import run_harness_doctor
 from .evals import calibrate_critic, evaluate_harness_suite
 from .harness_sync import sync_harnesses
@@ -4400,9 +4400,9 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 return int(handle.exit_code or 0)
 
             if adapter.kind == "codex":
-                base_tokens = ["codex", "--model", base_plan.model, "--cd", str(wt), "-"]
+                base_tokens = ["codex", *model_cli_args(base_plan.model), "--cd", str(wt), "-"]
                 if effective_restricted:
-                    base_tokens = ["codex", "--model", base_plan.model, "--sandbox", "workspace-write", "--cd", str(wt), "-"]
+                    base_tokens = ["codex", *model_cli_args(base_plan.model), "--sandbox", "workspace-write", "--cd", str(wt), "-"]
                 cmd = build_unattended_harness_argv(
                     "codex", base_tokens, workdir=str(wt), restricted=effective_restricted
                 )
@@ -4411,7 +4411,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 )
             if adapter.kind == "gemini":
                 cmd = build_unattended_harness_argv(
-                    "gemini", ["gemini", "--model", base_plan.model, f"--prompt={prompt_text}"],
+                    "gemini", ["gemini", *model_cli_args(base_plan.model), f"--prompt={prompt_text}"],
                     workdir=str(wt), restricted=effective_restricted,
                 )
                 return run_guarded_host_repair(
@@ -4420,7 +4420,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
             if adapter.kind == "agy":
                 cmd = build_unattended_harness_argv(
                     "agy",
-                    ["agy", "--model", base_plan.model, "--effort", "high", f"--prompt={prompt_text}"],
+                    ["agy", *model_cli_args(base_plan.model), "--effort", "high", f"--prompt={prompt_text}"],
                     workdir=str(wt),
                     restricted=effective_restricted,
                 )
@@ -4433,7 +4433,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 )
             cmd = build_unattended_harness_argv(
                 "claude",
-                ["claude", "--model", base_plan.model, "--effort", "high", prompt_text],
+                ["claude", *model_cli_args(base_plan.model), "--effort", "high", prompt_text],
                 workdir=str(wt),
                 restricted=effective_restricted,
             )

@@ -613,5 +613,118 @@ class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
         sent.assert_called_once()
 
 
+class EmptyTurnGuardTests(unittest.TestCase):
+    """A turn that ends with 0 commits and a clean tree must not become ready_to_merge."""
+
+    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def setUp(self):
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.repo = root / "worktree"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        self.git("config", "commit.gpgsign", "false")
+        (self.repo / "seed.txt").write_text("seed\n")
+        self.git("add", "seed.txt")
+        self.git("commit", "-q", "-m", "seed")
+        self.base_sha = self.git("rev-parse", "HEAD")
+        self.db, self.state = root / "ocx.db", root / "state.json"
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_task(build_contract(
+                task_id="task-001", project="repo-alpha", repo_root=str(self.repo),
+                goal="empty turn guard", base_ref="main", base_sha=self.base_sha,
+                branch="ocx/task-001", worktree=str(self.repo), tier=2, executor="claude",
+            ))
+            machine.transition_task(
+                "repo-alpha", "task-001", "running",
+                source="run", herdr_pane_id="w1:p5", herdr_state="working",
+            )
+
+    def task(self):
+        from ocx.state_machine import TaskStateMachine
+
+        with TaskStateMachine(self.db, self.state) as machine:
+            return machine.get_task("repo-alpha", "task-001")
+
+    def finish(self, how):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        if how == "stop":
+            process_hook_stdin(
+                '{"hook_event_name":"Stop"}', env=self.ENV,
+                db_path=self.db, state_path=self.state, notify_runner=runner,
+            )
+        else:
+            process_codex_notify(
+                '{"type":"agent-turn-complete"}', env=self.ENV,
+                db_path=self.db, state_path=self.state, notify_runner=runner,
+            )
+        return runner
+
+    def test_zero_commits_clean_tree_needs_you(self):
+        for how in ("stop", "codex"):
+            with self.subTest(how=how):
+                self.setUp()
+                runner = self.finish(how)
+                current = self.task()
+                self.assertEqual(current.state, "needs_you")
+                self.assertIn("0 commits", current.reason)
+                runner.assert_called_once()
+                self.assertIn("-> needs_you", runner.call_args[0][0][6])
+
+    def test_one_commit_ahead_is_ready_to_merge(self):
+        for how in ("stop", "codex"):
+            with self.subTest(how=how):
+                self.setUp()
+                (self.repo / "work.txt").write_text("work\n")
+                self.git("add", "work.txt")
+                self.git("commit", "-q", "-m", "work")
+                runner = self.finish(how)
+                self.assertEqual(self.task().state, "ready_to_merge")
+                self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
+
+    def test_dirty_tree_at_base_is_ready_to_merge(self):
+        (self.repo / "seed.txt").write_text("edited\n")
+        self.finish("stop")
+        self.assertEqual(self.task().state, "ready_to_merge")
+
+    def test_untracked_file_at_base_is_ready_to_merge(self):
+        (self.repo / "new.txt").write_text("new\n")
+        self.finish("stop")
+        self.assertEqual(self.task().state, "ready_to_merge")
+
+    def test_base_ref_used_when_base_sha_is_empty(self):
+        from ocx.hooks import _worktree_has_no_changes
+
+        self.git("branch", "-M", "main")
+        task = Mock(worktree=str(self.repo), base_sha="", base_ref="main")
+        self.assertTrue(_worktree_has_no_changes(task))
+        (self.repo / "new.txt").write_text("new\n")
+        self.assertFalse(_worktree_has_no_changes(task))
+
+    def test_helper_fails_open(self):
+        from ocx.hooks import _worktree_has_no_changes
+
+        self.assertFalse(_worktree_has_no_changes(None))
+        self.assertFalse(_worktree_has_no_changes(Mock(worktree="", base_sha="a")))
+        self.assertFalse(_worktree_has_no_changes(Mock(worktree="/nonexistent/path", base_sha="a")))
+        with tempfile.TemporaryDirectory() as plain:
+            self.assertFalse(_worktree_has_no_changes(Mock(worktree=plain, base_sha="a")))
+        self.assertFalse(_worktree_has_no_changes(Mock(worktree=str(self.repo), base_sha="", base_ref="")))
+        with patch("ocx.hooks.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 3.0)):
+            self.assertFalse(_worktree_has_no_changes(Mock(worktree=str(self.repo), base_sha=self.base_sha)))
+
+
 if __name__ == "__main__":
     unittest.main()
