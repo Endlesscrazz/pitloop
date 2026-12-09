@@ -298,6 +298,15 @@ def _handle_event(
             files = tuple(getattr(rollover_spec, "extra_context_files", ()) or ())
             if files:
                 extra["extra_context_files"] = files
+            prefixes = tuple(getattr(rollover_spec, "ctx_file_prefixes", ()) or ())
+            if prefixes:
+                extra["ctx_file_prefixes"] = prefixes
+            hdirs = tuple(getattr(rollover_spec, "handoff_dirs", ()) or ())
+            if hdirs:
+                extra["handoff_dirs"] = hdirs
+            window_tokens = int(getattr(rollover_spec, "context_window_tokens", 0) or 0)
+            if window_tokens > 0:
+                extra["context_window_tokens"] = window_tokens
         response = harness_hooks.handle_rollover_event(
             harness, normalized, payload, env=env,
             exclude_paths=exclude_paths, state_dir=state_dir,

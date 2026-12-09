@@ -559,3 +559,24 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
             self.assertEqual(rollover.call_args.kwargs["extra_context_files"], ("notes.md",))
             self.call({"session_id": "s"}, event="stop", threshold_pct=51)
             self.assertEqual(rollover.call_args.kwargs["threshold_pct"], 51)
+
+    def test_rollover_profile_forwards_telemetry_and_handoff_settings(self):
+        from types import SimpleNamespace as NS
+        spec = NS(threshold_pct=40, extra_context_files=(), ctx_file_prefixes=("custom-ctx-",),
+                  handoff_dirs=("docs/handoffs",), context_window_tokens=620000)
+        with patch("ocx.universal_hook._load_hook_config", return_value=self.make_cfg(rollover=spec)), patch(
+            "ocx.harness_hooks.handle_rollover_event", return_value={},
+        ) as rollover:
+            self.call({"session_id": "s"}, event="stop")
+            kwargs = rollover.call_args.kwargs
+            self.assertEqual(kwargs["ctx_file_prefixes"], ("custom-ctx-",))
+            self.assertEqual(kwargs["handoff_dirs"], ("docs/handoffs",))
+            self.assertEqual(kwargs["context_window_tokens"], 620000)
+        bare = NS(threshold_pct=40, extra_context_files=(), ctx_file_prefixes=(),
+                  handoff_dirs=(), context_window_tokens=0)
+        with patch("ocx.universal_hook._load_hook_config", return_value=self.make_cfg(rollover=bare)), patch(
+            "ocx.harness_hooks.handle_rollover_event", return_value={},
+        ) as rollover:
+            self.call({"session_id": "s"}, event="stop")
+            for key in ("ctx_file_prefixes", "handoff_dirs", "context_window_tokens"):
+                self.assertNotIn(key, rollover.call_args.kwargs)

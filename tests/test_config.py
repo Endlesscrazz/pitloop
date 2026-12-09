@@ -79,6 +79,34 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.guardrails.role_boundaries, RoleBoundariesSpec(enabled=True))
         self.assertEqual(config.guardrails.escalation_gate, EscalationGateSpec())
 
+    def test_rollover_telemetry_and_handoff_settings_roundtrip(self):
+        self.write_config({"rollover": {"ctx_file_prefixes": ["custom-ctx-"],
+                                        "handoff_dirs": ["docs/handoffs", "/srv/work/handoffs"],
+                                        "context_window_tokens": 620000}})
+        config = load_config(self.path)
+        self.assertEqual(config.rollover.ctx_file_prefixes, ("custom-ctx-",))
+        self.assertEqual(config.rollover.handoff_dirs, ("docs/handoffs", "/srv/work/handoffs"))
+        self.assertEqual(config.rollover.context_window_tokens, 620000)
+        self.assertEqual(config.to_dict()["rollover"], {
+            "threshold_pct": 50, "extra_context_files": [], "ctx_file_prefixes": ["custom-ctx-"],
+            "handoff_dirs": ["docs/handoffs", "/srv/work/handoffs"], "context_window_tokens": 620000,
+        })
+        save_config(config, self.path)
+        self.assertEqual(load_config(self.path), config)
+        self.write_config({"rollover": {"context_window_tokens": 0}})
+        self.assertEqual(load_config(self.path).rollover, RolloverSpec())
+        self.assertEqual(RolloverSpec(70, ("a.md",)).extra_context_files, ("a.md",))
+
+    def test_rollover_telemetry_and_handoff_settings_reject_invalid_values(self):
+        cases = [{"rollover": {"context_window_tokens": v}} for v in (-1, True, False, 1.5, 100.0, "1000", None)]
+        for key in ("ctx_file_prefixes", "handoff_dirs"):
+            cases.extend({"rollover": {key: v}} for v in (None, "text", {}, [""], [" "], [1], [False]))
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.write_config(payload)
+                with self.assertRaises(ValueError):
+                    load_config(self.path)
+
     def test_policy_integer_boundaries(self):
         for threshold in (10, 95):
             self.write_config({"rollover": {"threshold_pct": threshold},

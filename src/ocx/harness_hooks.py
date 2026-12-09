@@ -165,6 +165,41 @@ def _is_excluded_cwd(
     return False
 
 
+_DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+
+def _resolve_context_window(
+    context_window_tokens: int,
+    model: str,
+    claude_settings_path: Path | None,
+) -> int:
+    """Pick the context-window denominator: explicit config > env > model settings > default."""
+    if isinstance(context_window_tokens, int) and not isinstance(context_window_tokens, bool) \
+            and context_window_tokens > 0:
+        return int(context_window_tokens)
+    try:
+        env_window = int((os.environ.get("PITLOOP_CONTEXT_WINDOW") or "").strip())
+    except ValueError:
+        env_window = 0
+    if env_window > 0:
+        return env_window
+    if model:
+        settings_path = (
+            Path(claude_settings_path) if claude_settings_path is not None
+            else Path.home() / ".claude" / "settings.json"
+        )
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            model_settings = data.get("modelSettings") if isinstance(data, dict) else None
+            entry = model_settings.get(model) if isinstance(model_settings, dict) else None
+            window = entry.get("autoCompactWindow") if isinstance(entry, dict) else None
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+                return window
+        except (OSError, ValueError, AttributeError):
+            pass
+    return _DEFAULT_CONTEXT_WINDOW
+
+
 def _read_context_pct(
     session_id: str,
     payload: Mapping[str, Any],
@@ -172,6 +207,9 @@ def _read_context_pct(
     *,
     ctx_dirs: Sequence[Path] = (),
     now_epoch: float | None = None,
+    ctx_file_prefixes: Sequence[str] = (),
+    context_window_tokens: int = 0,
+    claude_settings_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Resolve live context % from payload, telemetry JSON, or transcript fallback."""
     now = time.time() if now_epoch is None else float(now_epoch)
@@ -189,10 +227,14 @@ def _read_context_pct(
             return int(round(used)), meta
 
     # 2. Live statusline telemetry files (Pitloop XDG + /tmp compatibility)
-    extra_prefix = (os.environ.get("PITLOOP_CTX_FILE_PREFIX") or "").strip()
-    prefixes = ["pitloop-ctx-", "ctx-"]
-    if extra_prefix and extra_prefix not in prefixes:
-        prefixes.append(extra_prefix)
+    prefixes: list[str] = []
+    for raw_pfx in (
+        *ctx_file_prefixes, "pitloop-ctx-", "ctx-",
+        os.environ.get("PITLOOP_CTX_FILE_PREFIX") or "",
+    ):
+        pfx_clean = str(raw_pfx).strip()
+        if pfx_clean and pfx_clean not in prefixes:
+            prefixes.append(pfx_clean)
     candidates: list[Path] = []
     for cdir in ctx_dirs:
         for pfx in prefixes:
@@ -220,6 +262,7 @@ def _read_context_pct(
     if transcript_path and os.path.isfile(transcript_path):
         try:
             last_ctx = 0
+            last_model = ""
             with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
                 for line in handle:
                     if "usage" not in line and "input_tokens" not in line:
@@ -234,7 +277,12 @@ def _read_context_pct(
                     tok = 0
                     if rec_type == "assistant":
                         msg = obj.get("message") or {}
+                        if not isinstance(msg, dict):
+                            continue
                         usage = msg.get("usage") or {}
+                        model_name = str(msg.get("model") or "").strip()
+                        if model_name:
+                            last_model = model_name
                         tok = (
                             int(usage.get("input_tokens") or 0)
                             + int(usage.get("cache_creation_input_tokens") or 0)
@@ -245,7 +293,9 @@ def _read_context_pct(
                     if tok > 0:
                         last_ctx = tok
             if last_ctx > 0:
-                window = int(os.environ.get("PITLOOP_CONTEXT_WINDOW", "1000000") or "1000000")
+                window = _resolve_context_window(
+                    context_window_tokens, last_model, claude_settings_path,
+                )
                 return max(1, int(round(last_ctx * 100 / max(1, window)))), meta
         except Exception:
             pass
@@ -253,12 +303,44 @@ def _read_context_pct(
     return 0, meta
 
 
-def _next_handoff_path(cwd: str, harness: str) -> Path:
+_GENERIC_ROLE_TOKENS = frozenset({"work", "side", "claude", "codex", "agy", "session"})
+_MIN_HANDOFF_BYTES = 80
+_HANDOFF_MTIME_SLACK_SEC = 5.0
+_FALLBACK_MARKER = "(auto-fallback)"
+
+
+def _handoff_root(cwd: str) -> Path:
+    return Path(os.path.realpath(cwd)) if cwd and os.path.exists(cwd) else Path.cwd()
+
+
+def _resolve_handoff_dirs(root: Path, handoff_dirs: Sequence[str]) -> list[Path]:
+    resolved: list[Path] = []
+    for raw in handoff_dirs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        cand = Path(text).expanduser()
+        if not cand.is_absolute():
+            cand = root / cand
+        resolved.append(cand)
+    return resolved
+
+
+def _next_handoff_path(
+    cwd: str,
+    harness: str,
+    *,
+    handoff_dirs: Sequence[str] = (),
+    role_hint: str = "",
+) -> Path:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    root = Path(os.path.realpath(cwd)) if cwd and os.path.exists(cwd) else Path.cwd()
-    hdir = root / ".pitloop" / "handoffs"
-    hdir.mkdir(parents=True, exist_ok=True)
-    base = f"{today}-{_safe_key(harness)}-handoff"
+    root = _handoff_root(cwd)
+    hdir = next((c for c in _resolve_handoff_dirs(root, handoff_dirs) if c.is_dir()), None)
+    if hdir is None:
+        hdir = root / ".pitloop" / "handoffs"
+        hdir.mkdir(parents=True, exist_ok=True)
+    slug = _safe_key(role_hint).strip("_").lower()[:40] if role_hint.strip() else ""
+    base = f"{today}-{slug or _safe_key(harness)}-handoff"
     cand = hdir / f"{base}.md"
     if not cand.exists():
         return cand
@@ -268,7 +350,111 @@ def _next_handoff_path(cwd: str, harness: str) -> Path:
     return hdir / f"{base}-{idx}.md"
 
 
-def _write_fallback_handoff(handoff_path: Path, harness: str, cwd: str) -> None:
+def _is_real_handoff(path: Path, since_epoch: float | None) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        info = path.stat()
+        if info.st_size < _MIN_HANDOFF_BYTES:
+            return False
+        if since_epoch is not None and info.st_mtime < since_epoch - _HANDOFF_MTIME_SLACK_SEC:
+            return False
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            head = handle.read(200)
+    except OSError:
+        return False
+    return _FALLBACK_MARKER not in head.lower()
+
+
+def _role_tokens(role_hint: str) -> set[str]:
+    return {
+        tok for tok in re.split(r"[^a-z0-9]+", role_hint.lower())
+        if len(tok) >= 3 and tok not in _GENERIC_ROLE_TOKENS
+    }
+
+
+def _find_recent_handoff(
+    *,
+    cwd: str,
+    target_path: Path,
+    handoff_dirs: Sequence[str] = (),
+    since_epoch: float | None = None,
+    role_hint: str = "",
+) -> Path | None:
+    """Return the newest real handoff the session wrote, preferring the requested target path."""
+    if _is_real_handoff(target_path, since_epoch):
+        return target_path
+    root = _handoff_root(cwd)
+    dirs: list[Path] = []
+    for d in (*_resolve_handoff_dirs(root, handoff_dirs), target_path.parent):
+        if d.is_dir() and d not in dirs:
+            dirs.append(d)
+    tokens = _role_tokens(role_hint)
+    ranked: list[tuple[tuple[int, int, float], Path]] = []
+    seen: set[Path] = set()
+    for d in dirs:
+        try:
+            entries = sorted(d.glob("*.md"))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry in seen or not _is_real_handoff(entry, since_epoch):
+                continue
+            seen.add(entry)
+            stem = entry.stem.lower()
+            score = (
+                sum(1 for tok in tokens if tok in stem),
+                1 if "handoff" in stem else 0,
+                entry.stat().st_mtime,
+            )
+            ranked.append((score, entry))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked[0][1]
+
+
+_TRANSCRIPT_SKIP_PREFIXES = ("<command-", "<local-command-", "<task-notification", "<system-reminder")
+
+
+def _recent_user_messages(transcript_path: str, limit: int = 6) -> list[str]:
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return []
+    messages: list[str] = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "user":
+                    continue
+                msg = obj.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(b.get("text") or "") for b in content
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                if not isinstance(content, str):
+                    continue
+                text = content.strip()
+                if not text or text.startswith(_TRANSCRIPT_SKIP_PREFIXES):
+                    continue
+                messages.append(" ".join(text.split())[:200])
+    except OSError:
+        return []
+    return messages[-limit:]
+
+
+def _write_fallback_handoff(
+    handoff_path: Path,
+    harness: str,
+    cwd: str,
+    *,
+    transcript_path: str = "",
+) -> None:
     lines = [
         f"# HANDOFF (auto-fallback) - {harness} - {_utc_now_iso()}",
         f"- CWD: `{cwd}`",
@@ -278,6 +464,10 @@ def _write_fallback_handoff(handoff_path: Path, harness: str, cwd: str) -> None:
         "2. Re-attach any active background monitors or pending reviews.",
         "3. Continue from the most recent locked decisions.",
     ]
+    recent = _recent_user_messages(transcript_path)
+    if recent:
+        lines.extend(["", "## Recent user context (extracted from transcript)"])
+        lines.extend(f"- {msg}" for msg in recent)
     _atomic_write_text(handoff_path, "\n".join(lines) + "\n")
 
 
@@ -301,6 +491,7 @@ def _stage_pending_handoff(
     handoff_path: Path,
     session_id: str,
     now_epoch: float | None = None,
+    is_fallback: bool = False,
 ) -> list[Path]:
     now = time.time() if now_epoch is None else float(now_epoch)
     payload = {
@@ -309,6 +500,7 @@ def _stage_pending_handoff(
         "cwd": os.path.realpath(cwd) if cwd and os.path.exists(cwd) else cwd,
         "pane_id": pane_id,
         "from_session": session_id,
+        "is_fallback": bool(is_fallback),
         "ts": now,
     }
     written: list[Path] = []
@@ -477,6 +669,10 @@ def handle_rollover_event(
     exclude_paths: Sequence[str] = (),
     now_epoch: float | None = None,
     extra_context_files: Sequence[str] = (),
+    ctx_file_prefixes: Sequence[str] = (),
+    handoff_dirs: Sequence[str] = (),
+    context_window_tokens: int = 0,
+    claude_settings_path: Path | None = None,
 ) -> dict[str, Any]:
     """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
     norm_harness = (harness or "").strip().lower()
@@ -530,6 +726,13 @@ def handle_rollover_event(
                     f"Pitloop auto-rollover handoff loaded from `{hpath}`.\n\n"
                     f"{handoff_text}"
                 )
+                if pending.get("is_fallback") is True or _FALLBACK_MARKER in handoff_text[:200].lower():
+                    banner = (
+                        "WARNING: Pitloop auto-rollover fell back to an auto-generated stub "
+                        f"(no handoff file was found at `{hpath}`). Recover locked rulings from "
+                        "your handoff directory or STATUS.md before acting.\n\n"
+                        f"{banner}"
+                    )
         if extra_context_files and _claim_extra_context(
             norm_harness, current_sid, eff_pending_dir,
         ):
@@ -588,11 +791,17 @@ def handle_rollover_event(
     transcript_path = _extract_transcript_path(payload)
     pct, ctx_meta = _read_context_pct(
         session_id, payload, transcript_path, ctx_dirs=ctx_dirs, now_epoch=now_epoch,
+        ctx_file_prefixes=ctx_file_prefixes,
+        context_window_tokens=context_window_tokens,
+        claude_settings_path=claude_settings_path,
     )
+    role_hint = str(eff_env.get("PITLOOP_SESSION_ROLE") or ctx_meta.get("session_name") or "").strip()
     pane_id = pane_id or str(ctx_meta.get("pane_id") or "")
     herdr_session = str(eff_env.get("HERDR_SESSION") or ctx_meta.get("herdr_session") or "")
 
-    hpath_candidate = _next_handoff_path(cwd, norm_harness)
+    hpath_candidate = _next_handoff_path(
+        cwd, norm_harness, handoff_dirs=handoff_dirs, role_hint=role_hint,
+    )
     decision = evaluate_rollover_stop(
         session_id,
         context_pct=pct,
@@ -623,8 +832,17 @@ def handle_rollover_event(
         if not ok_clear:
             return {}
         target = Path(decision.handoff_path or str(hpath_candidate))
-        if not (target.is_file() and target.stat().st_size >= 80):
-            _write_fallback_handoff(target, norm_harness, cwd)
+        found = _find_recent_handoff(
+            cwd=cwd, target_path=target, handoff_dirs=handoff_dirs,
+            since_epoch=decision.requested_at, role_hint=role_hint,
+        )
+        is_fallback = found is None
+        if found is not None:
+            target = found
+        else:
+            if target.is_file() and target.stat().st_size >= _MIN_HANDOFF_BYTES:
+                target = hpath_candidate  # never overwrite an existing stale handoff
+            _write_fallback_handoff(target, norm_harness, cwd, transcript_path=transcript_path)
         _stage_pending_handoff(
             pending_dir=eff_pending_dir,
             harness=norm_harness,
@@ -633,6 +851,7 @@ def handle_rollover_event(
             handoff_path=target,
             session_id=session_id,
             now_epoch=now_epoch,
+            is_fallback=is_fallback,
         )
         if spawn_clear and pane_id:
             if clear_spawner is not None:

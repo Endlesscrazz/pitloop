@@ -116,6 +116,7 @@ class RolloverDecision:
     active_subagents: tuple[str, ...]
     deferred_elapsed_sec: float = 0.0
     handoff_path: str | None = None
+    requested_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -360,6 +361,7 @@ def _evaluate_rollover_stop_locked(
             "phase": "HANDOFF_REQUESTED",
             "deferred_since": 0.0,
             "handoff_path": saved_handoff,
+            "requested_at": now,
             "pct": context_pct,
             "ts": now,
         }
@@ -372,6 +374,7 @@ def _evaluate_rollover_stop_locked(
             context_pct=context_pct,
             active_subagents=active_ids,
             handoff_path=saved_handoff,
+            requested_at=now,
         )
 
     # 3. DEFERRED_SUBAGENT -> stay deferred while subagents work inside leeway; drain IMMEDIATELY once done!
@@ -403,6 +406,7 @@ def _evaluate_rollover_stop_locked(
             "phase": "HANDOFF_REQUESTED",
             "drain_ready": False,
             "handoff_path": saved_handoff,
+            "requested_at": now,
             "pct": context_pct,
             "ts": now,
         })
@@ -416,6 +420,7 @@ def _evaluate_rollover_stop_locked(
             active_subagents=active_ids,
             deferred_elapsed_sec=deferred_elapsed,
             handoff_path=saved_handoff,
+            requested_at=now,
         )
 
     # 4. HANDOFF_REQUESTED -> if new subagent started, defer; else trigger /clear!
@@ -440,9 +445,11 @@ def _evaluate_rollover_stop_locked(
             handoff_path=saved_handoff,
         )
 
+    req_at = float(st.get("requested_at") or st.get("ts") or 0.0) or None
     st.update({
         "phase": "ROLLING_OVER",
         "handoff_path": saved_handoff,
+        "requested_at": req_at,
         "pct": context_pct,
         "ts": now,
     })
@@ -456,6 +463,7 @@ def _evaluate_rollover_stop_locked(
         active_subagents=active_ids,
         deferred_elapsed_sec=deferred_elapsed,
         handoff_path=saved_handoff,
+        requested_at=req_at,
     )
 
 

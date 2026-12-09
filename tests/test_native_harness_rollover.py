@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -406,6 +407,309 @@ class ExtraContextFilesTests(unittest.TestCase):
     def test_no_extra_files_keeps_empty_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.start(Path(tmp), []), {})
+
+def _write_transcript(path: Path, *, model: str, tokens: int, users: tuple[str, ...] = ()) -> None:
+    rows = []
+    for text in users:
+        rows.append({"type": "user", "message": {"role": "user", "content": text}})
+    rows.append({"type": "assistant", "message": {
+        "role": "assistant", "model": model, "usage": {"input_tokens": tokens},
+    }})
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+class ContextWindowAndTelemetryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        patcher = unittest.mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("PITLOOP_CONTEXT_WINDOW", "PITLOOP_CTX_FILE_PREFIX"):
+            os.environ.pop(key, None)
+        self.transcript = self.root / "t.jsonl"
+        self.settings = self.root / "settings.json"
+
+    def pct(self, **kwargs):
+        return harness_hooks._read_context_pct(
+            "sid", {}, str(self.transcript), claude_settings_path=self.settings, **kwargs,
+        )[0]
+
+    def test_custom_prefix_telemetry_file_is_used(self):
+        ctx = self.root / "ctx"
+        ctx.mkdir()
+        (ctx / "custom-ctx-sid.json").write_text(
+            json.dumps({"pct": 61, "ts": time.time(), "session_name": "lead-planner"}), encoding="utf-8")
+        self.assertEqual(self.pct(ctx_dirs=(ctx,)), 0)
+        self.assertEqual(self.pct(ctx_dirs=(ctx,), ctx_file_prefixes=("custom-ctx-",)), 61)
+        # duplicates and the built-in prefixes still work
+        (ctx / "pitloop-ctx-sid.json").write_text(json.dumps({"pct": 33, "ts": time.time()}), encoding="utf-8")
+        self.assertEqual(self.pct(ctx_dirs=(ctx,), ctx_file_prefixes=("pitloop-ctx-", "pitloop-ctx-")), 33)
+
+    def test_stop_with_custom_prefix_requests_handoff(self):
+        ctx = self.root / "ctx"
+        ctx.mkdir()
+        ws = self.root / "ws"
+        ws.mkdir()
+        (ctx / "custom-ctx-s9.json").write_text(json.dumps({"pct": 60, "ts": time.time()}), encoding="utf-8")
+        out = handle_rollover_event(
+            "claude", "stop", {"session_id": "s9", "cwd": str(ws)}, env={},
+            state_dir=self.root / "st", ctx_dirs=(ctx,), spawn_clear=False,
+            ctx_file_prefixes=("custom-ctx-",),
+        )
+        self.assertEqual(out.get("decision"), "block")
+
+    def test_window_resolution_order(self):
+        _write_transcript(self.transcript, model="model-x", tokens=360_000)
+        self.assertEqual(self.pct(), 36)  # default 1_000_000
+        self.settings.write_text(json.dumps({"modelSettings": {"model-x": {"autoCompactWindow": 620_000}}}))
+        self.assertEqual(self.pct(), 58)  # model settings
+        os.environ["PITLOOP_CONTEXT_WINDOW"] = "720000"
+        self.assertEqual(self.pct(), 50)  # env beats settings
+        self.assertEqual(self.pct(context_window_tokens=900_000), 40)  # explicit beats env
+        os.environ["PITLOOP_CONTEXT_WINDOW"] = "not-a-number"
+        self.assertEqual(self.pct(), 58)  # bad env falls through
+        os.environ["PITLOOP_CONTEXT_WINDOW"] = "0"
+        self.assertEqual(self.pct(), 58)
+
+    def test_bad_settings_fail_open_to_default(self):
+        _write_transcript(self.transcript, model="model-x", tokens=360_000)
+        for body in ("{not json", json.dumps([]), json.dumps({"modelSettings": []}),
+                     json.dumps({"modelSettings": {"model-x": {"autoCompactWindow": True}}}),
+                     json.dumps({"modelSettings": {"model-x": {"autoCompactWindow": -5}}}),
+                     json.dumps({"modelSettings": {"model-x": {"autoCompactWindow": "620000"}}}),
+                     json.dumps({"modelSettings": {"other": {"autoCompactWindow": 620_000}}})):
+            with self.subTest(body=body):
+                self.settings.write_text(body)
+                self.assertEqual(self.pct(), 36)
+        self.settings.unlink()
+        self.assertEqual(self.pct(), 36)
+
+    def test_stop_uses_model_window_to_trigger_at_48_percent(self):
+        _write_transcript(self.transcript, model="model-x", tokens=360_000)
+        ws = self.root / "ws"
+        ws.mkdir()
+        self.settings.write_text(json.dumps({"modelSettings": {"model-x": {"autoCompactWindow": 620_000}}}))
+        payload = {"session_id": "s1", "cwd": str(ws), "transcript_path": str(self.transcript)}
+        common = dict(env={}, threshold_pct=48, spawn_clear=False)
+        with_settings = handle_rollover_event(
+            "claude", "stop", payload, state_dir=self.root / "a", claude_settings_path=self.settings, **common)
+        self.assertEqual(with_settings.get("decision"), "block")
+        without = handle_rollover_event(
+            "claude", "stop", payload, state_dir=self.root / "b",
+            claude_settings_path=self.root / "missing.json", **common)
+        self.assertEqual(without, {})
+        configured = handle_rollover_event(
+            "claude", "stop", payload, state_dir=self.root / "c", context_window_tokens=620_000,
+            claude_settings_path=self.root / "missing.json", **common)
+        self.assertEqual(configured.get("decision"), "block")
+
+
+class HandoffDiscoveryTests(unittest.TestCase):
+    ROLE = "lead-planner"
+    BODY = "# Handoff\n" + "Locked ruling and next actions. " * 6
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.ws = self.root / "ws"
+        self.hdir = self.ws / "docs" / "handoffs"
+        self.hdir.mkdir(parents=True)
+        self.state = self.root / "state"
+        self.transcript = self.root / "t.jsonl"
+        self.env = {"PITLOOP_SESSION_ROLE": self.ROLE}
+
+    def stop(self, sid="s1", pct=55, **kwargs):
+        payload = {"session_id": sid, "cwd": str(self.ws), "pct": pct, "transcript_path": str(self.transcript)}
+        return handle_rollover_event(
+            "claude", "stop", payload, env=self.env, state_dir=self.state, spawn_clear=False,
+            handoff_dirs=("docs/handoffs", "missing/dir"), **kwargs,
+        )
+
+    def start(self, sid="s2"):
+        return handle_rollover_event(
+            "claude", "session-start", {"session_id": sid, "cwd": str(self.ws)},
+            env=self.env, state_dir=self.state, handoff_dirs=("docs/handoffs",),
+        )
+
+    def write(self, name, body=None, *, age=0.0, directory=None):
+        path = (directory or self.hdir) / name
+        path.write_text(body if body is not None else self.BODY, encoding="utf-8")
+        if age:
+            stamp = time.time() - age
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def pending(self):
+        files = sorted(default_pending_rollover_dir(self.state).glob("cwd-*.json"))
+        self.assertEqual(len(files), 1)
+        return json.loads(files[0].read_text(encoding="utf-8"))
+
+    def test_existing_configured_dir_and_role_slug_win_over_default(self):
+        out = self.stop()
+        self.assertEqual(out["decision"], "block")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.assertIn(f"{self.hdir}/{today}-lead-planner-handoff.md", out["reason"])
+        self.assertFalse((self.ws / ".pitloop").exists())
+
+    def test_default_dir_and_harness_slug_without_config_or_role(self):
+        path = harness_hooks._next_handoff_path(str(self.ws), "codex", handoff_dirs=("nope",), role_hint="")
+        self.assertEqual(path.parent, Path(os.path.realpath(self.ws)) / ".pitloop" / "handoffs")
+        self.assertTrue(path.name.endswith("-codex-handoff.md"))
+        sanitized = harness_hooks._next_handoff_path(
+            str(self.ws), "codex", handoff_dirs=("docs/handoffs",), role_hint="Lead Planner/../x")
+        self.assertEqual(sanitized.parent, Path(os.path.realpath(self.ws)) / "docs" / "handoffs")
+        self.assertNotIn("/", sanitized.name.replace(str(sanitized.parent), ""))
+        self.assertIn("lead_planner", sanitized.name)
+        self.write(sanitized.name)
+        again = harness_hooks._next_handoff_path(
+            str(self.ws), "codex", handoff_dirs=("docs/handoffs",), role_hint="Lead Planner/../x")
+        self.assertTrue(again.name.endswith("-2-handoff.md") or again.name.endswith("-handoff-2.md"))
+
+    def test_role_hint_falls_back_to_telemetry_session_name(self):
+        ctx = self.root / "ctx"
+        ctx.mkdir()
+        (ctx / "pitloop-ctx-s1.json").write_text(
+            json.dumps({"pct": 70, "ts": time.time(), "session_name": "Night Planner"}), encoding="utf-8")
+        self.env = {}
+        out = self.stop(pct=0, ctx_dirs=(ctx,))
+        self.assertIn("night_planner-handoff", out["reason"])
+
+    def test_trigger_clear_stages_real_role_matching_handoff_written_after_request(self):
+        stale = self.write("stale-lead-planner-handoff.md", age=3600)
+        old_fallback = self.write("lead-planner-old.md", "# HANDOFF (auto-fallback) - claude - x\n" + "x" * 100)
+        self.assertEqual(self.stop()["decision"], "block")
+        short = self.write("tiny.md", "too short")
+        unrelated = self.write("notes.md")
+        wanted = self.write("lead-planner-session-final.md")
+        self.assertEqual(self.stop(), {})
+        data = self.pending()
+        self.assertEqual(data["handoff_path"], str(wanted))
+        self.assertFalse(data["is_fallback"])
+        for other in (stale, old_fallback, short, unrelated):
+            self.assertNotEqual(data["handoff_path"], str(other))
+        banner = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(banner.startswith("Pitloop auto-rollover handoff loaded"))
+        self.assertNotIn("WARNING", banner)
+        self.assertIn("Locked ruling", banner)
+
+    def test_prefers_handoff_word_then_newest_when_no_role_match(self):
+        self.env = {}
+        self.assertEqual(self.stop()["decision"], "block")
+        self.write("alpha.md", age=2)
+        newer_plain = self.write("beta.md")
+        with_word = self.write("gamma-handoff.md", age=1)
+        self.stop()
+        self.assertEqual(self.pending()["handoff_path"], str(with_word))
+        self.assertTrue(newer_plain.exists())
+
+    def test_requested_target_path_is_used_when_written(self):
+        out = self.stop()
+        target = Path(out["reason"].split("`")[1])
+        self.write(target.name, directory=target.parent)
+        self.write("lead-planner-other.md")
+        self.stop()
+        self.assertEqual(self.pending()["handoff_path"], str(target))
+
+    def test_find_recent_handoff_requires_since_window_and_ignores_missing(self):
+        target = self.hdir / "missing.md"
+        self.assertIsNone(harness_hooks._find_recent_handoff(
+            cwd=str(self.ws), target_path=target, handoff_dirs=("docs/handoffs", "absent")))
+        self.write("old.md", age=600)
+        self.assertIsNone(harness_hooks._find_recent_handoff(
+            cwd=str(self.ws), target_path=target, handoff_dirs=("docs/handoffs",), since_epoch=time.time()))
+        self.assertIsNotNone(harness_hooks._find_recent_handoff(
+            cwd=str(self.ws), target_path=target, handoff_dirs=("docs/handoffs",), since_epoch=time.time() - 598))
+
+    def test_fallback_extracts_transcript_context_and_warns_on_session_start(self):
+        rows = [
+            {"type": "user", "message": {"content": "<system-reminder>skip me</system-reminder>"}},
+            {"type": "user", "message": {"content": "<command-name>/x</command-name>"}},
+            {"type": "user", "message": {"content": "<local-command-stdout>x</local-command-stdout>"}},
+            {"type": "user", "message": {"content": "<task-notification>done</task-notification>"}},
+        ] + [
+            {"type": "user", "message": {"content": f"real request number {i}"}} for i in range(8)
+        ] + [
+            {"type": "user", "message": {"content": [{"type": "text", "text": "block text " + "z" * 300}]}},
+            {"type": "assistant", "message": {"content": "reply"}},
+        ]
+        self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+        self.assertEqual(self.stop()["decision"], "block")
+        self.assertEqual(self.stop(), {})
+        data = self.pending()
+        self.assertTrue(data["is_fallback"])
+        text = Path(data["handoff_path"]).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# HANDOFF (auto-fallback)"))
+        self.assertIn("## Recent user context (extracted from transcript)", text)
+        self.assertEqual(text.count("- real request number") + text.count("- block text"), 6)
+        self.assertNotIn("real request number 0", text)
+        self.assertIn("real request number 7", text)
+        for skipped in ("skip me", "<command-", "<local-command-", "<task-notification"):
+            self.assertNotIn(skipped, text)
+        self.assertLessEqual(max(len(l) for l in text.splitlines() if l.startswith("- block")), 202)
+        banner = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(banner.startswith(
+            "WARNING: Pitloop auto-rollover fell back to an auto-generated stub (no handoff file was found at `"))
+        self.assertIn("Recover locked rulings from your handoff directory or STATUS.md before acting.", banner)
+        self.assertIn("real request number 7", banner)
+
+    def test_fallback_without_transcript_still_warns(self):
+        self.stop()
+        self.stop()
+        self.assertTrue(self.pending()["is_fallback"])
+        text = Path(self.pending()["handoff_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("Recent user context", text)
+        self.assertIn("WARNING: Pitloop auto-rollover fell back", self.start()["hookSpecificOutput"]["additionalContext"])
+
+    def test_legacy_pending_with_fallback_header_also_warns(self):
+        stub = self.write("legacy.md", "# HANDOFF (auto-fallback) - claude - now\n" + "body " * 30)
+        harness_hooks._stage_pending_handoff(
+            pending_dir=default_pending_rollover_dir(self.state), harness="claude", cwd=str(self.ws),
+            pane_id="", handoff_path=stub, session_id="old",
+        )
+        self.assertIn("WARNING", self.start()["hookSpecificOutput"]["additionalContext"])
+
+
+class RequestedAtStateTests(unittest.TestCase):
+    def test_requested_at_is_recorded_and_preserved_through_trigger_clear(self):
+        from ocx.rollover import (
+            evaluate_rollover_stop, record_subagent_start, record_subagent_stop, get_rollover_status,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            first = evaluate_rollover_stop("a", context_pct=60, state_dir=state, now_epoch=1000.0)
+            self.assertEqual((first.action, first.requested_at), ("request_handoff", 1000.0))
+            self.assertEqual(json.loads((state / "sessions" / "a.json").read_text())["requested_at"], 1000.0)
+            second = evaluate_rollover_stop("a", context_pct=60, state_dir=state, now_epoch=1030.0)
+            self.assertEqual((second.action, second.requested_at), ("trigger_clear", 1000.0))
+            self.assertEqual(json.loads((state / "sessions" / "a.json").read_text())["requested_at"], 1000.0)
+            noop = evaluate_rollover_stop("b", context_pct=5, state_dir=state, now_epoch=1.0)
+            self.assertIsNone(noop.requested_at)
+            self.assertIn("requested_at", noop.to_dict())
+
+            # Deferred path: requested_at is the moment the handoff is finally requested.
+            record_subagent_start("c", "sub", state_dir=state, now_epoch=2000.0)
+            deferred = evaluate_rollover_stop("c", context_pct=60, state_dir=state, now_epoch=2001.0)
+            self.assertEqual(deferred.action, "defer_for_subagents")
+            record_subagent_stop("c", "sub", state_dir=state, now_epoch=2100.0)
+            req = evaluate_rollover_stop("c", context_pct=60, state_dir=state, now_epoch=2101.0)
+            self.assertEqual((req.action, req.requested_at), ("request_handoff", 2101.0))
+            clear = evaluate_rollover_stop("c", context_pct=60, state_dir=state, now_epoch=2102.0)
+            self.assertEqual((clear.action, clear.requested_at), ("trigger_clear", 2101.0))
+            self.assertEqual(get_rollover_status("c", state_dir=state)["phase"], "ROLLING_OVER")
+
+    def test_legacy_state_without_requested_at_falls_back_to_ts(self):
+        from ocx.rollover import evaluate_rollover_stop
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "sessions").mkdir()
+            (state / "sessions" / "old.json").write_text(
+                json.dumps({"phase": "HANDOFF_REQUESTED", "ts": 500.0}), encoding="utf-8")
+            decision = evaluate_rollover_stop("old", context_pct=60, state_dir=state, now_epoch=520.0)
+            self.assertEqual((decision.action, decision.requested_at), ("trigger_clear", 500.0))
+
 
 if __name__ == "__main__":
     unittest.main()

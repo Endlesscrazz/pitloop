@@ -594,9 +594,18 @@ class McpSpec:
 class RolloverSpec:
     threshold_pct: int = 50
     extra_context_files: tuple[str, ...] = ()
+    ctx_file_prefixes: tuple[str, ...] = ()
+    handoff_dirs: tuple[str, ...] = ()
+    context_window_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {"threshold_pct": self.threshold_pct, "extra_context_files": list(self.extra_context_files)}
+        return {
+            "threshold_pct": int(self.threshold_pct),
+            "extra_context_files": list(self.extra_context_files),
+            "ctx_file_prefixes": list(self.ctx_file_prefixes),
+            "handoff_dirs": list(self.handoff_dirs),
+            "context_window_tokens": int(self.context_window_tokens),
+        }
 
 
 @dataclass(frozen=True)

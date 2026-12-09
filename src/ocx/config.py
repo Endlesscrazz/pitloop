@@ -114,7 +114,8 @@ def _parse_policy(value: Any, default: Any, label: str) -> Any:
             if type(item) is not bool:
                 raise ValueError(f"{name} must be a boolean")
         elif type(base) is int:
-            _integer(item, name, 10, 95 if key == "threshold_pct" else None)
+            _integer(item, name, 0 if key == "context_window_tokens" else 10,
+                     95 if key == "threshold_pct" else None)
         elif isinstance(base, dict):
             if (not isinstance(item, dict)
                     or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
