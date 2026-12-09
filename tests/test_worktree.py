@@ -306,6 +306,16 @@ class RemoteBranchDeleteTests(unittest.TestCase):
         self.assertFalse(report["remote_branch_deleted"])
         self.assertEqual(report["remote_skipped_reason"], "remote_not_found")
 
+    def test_unreachable_origin_is_an_error_when_strict_and_a_skip_otherwise(self):
+        self.git("remote", "set-url", "origin", str(self.root.parent / "no-such-origin.git"))
+        verdict = check_remote_branch_deletable(self.root, "ocx/task-h", merge_target="main")
+        self.assertEqual(verdict["reason"], "remote_unreachable")
+        with self.assertRaisesRegex(WorktreeError, "remote_unreachable"):
+            delete_remote_branch(self.root, "ocx/task-h", merge_target="main")
+        report = delete_remote_branch(self.root, "ocx/task-h", merge_target="main", strict=False)
+        self.assertEqual(report["remote_skipped_reason"], "remote_unreachable")
+        self.assertFalse(report["remote_branch_deleted"])
+
     def test_protected_branches_and_patterns_are_never_deleted(self):
         for branch in ("master", "wave/r1-hotfix", "release/v1", "stage/x", "integ/x", "team/frozen"):
             self.git("branch", "-f", branch, "main")

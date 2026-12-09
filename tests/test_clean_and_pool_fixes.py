@@ -389,6 +389,38 @@ class CleanDeleteRemoteTests(_RepoWithOriginCase):
             self.assertIn(name, self.remote_branches())
             self.assertTrue(worktree.is_dir())
 
+    def test_unreachable_origin_leaves_single_task_untouched(self) -> None:
+        for task_id, pushed in (("pkt-unreach-a", False), ("pkt-unreach-b", True)):
+            with self.subTest(task_id=task_id, pushed=pushed):
+                worktree, branch = self.cut(task_id)
+                self.commit_in(worktree, f"{task_id}.txt")
+                if pushed:
+                    _git(worktree, "push", "origin", branch)
+                _git(self.repo, "merge", "--no-ff", branch, "-m", f"merge {task_id}")
+                _git(self.repo, "remote", "set-url", "origin", str(self.root / "no-such-origin.git"))
+                if not pushed:
+                    # Without a tracking ref nothing can be verified, so the preview refuses too.
+                    code, _, err = self.run_cli("clean", task_id, "--into", "main", "--delete-remote", "--dry-run")
+                    self.assertEqual(code, 1, err)
+                # With a stale tracking ref the preview may pass, but the real push must fail cleanly.
+                code, _, err = self.run_cli("clean", task_id, "--into", "main", "--delete-remote")
+                self.assertEqual(code, 1, err)
+                self.assertTrue(worktree.is_dir())
+                self.assertTrue(_git(self.repo, "rev-parse", "--verify", branch))
+                self.assertNotEqual(self.task_state(task_id), "archived")
+                _git(self.repo, "remote", "set-url", "origin", str(self.origin))
+
+    def test_sweep_skips_remote_when_origin_unreachable_but_cleans_locally(self) -> None:
+        worktree, branch = self.cut("pkt-sweep-unreach")
+        self.commit_in(worktree, "x.txt")
+        _git(self.repo, "merge", "--no-ff", branch, "-m", "merge")
+        _git(self.repo, "remote", "set-url", "origin", str(self.root / "no-such-origin.git"))
+        code, out, err = self.run_cli("clean", "--merged", "--into", "main", "--delete-remote", "--json")
+        self.assertEqual(code, 0, err)
+        remote = json.loads(out)["cleaned"][0]["remote"]
+        self.assertEqual(remote["remote_skipped_reason"], "remote_unreachable")
+        self.assertEqual(self.task_state("pkt-sweep-unreach"), "archived")
+
     def test_missing_remote_branch_is_reported_without_error(self) -> None:
         worktree, branch = self.cut("pkt-local-only")
         _git(self.repo, "merge", "--no-ff", branch, "-m", "merge", "--allow-unrelated-histories")
@@ -498,6 +530,49 @@ class CleanMissingBranchTests(_RepoWithOriginCase):
         self.assertTrue(worktrees["gone-dirty"].is_dir())
         self.assertEqual((worktrees["gone-dirty"] / "scratch.txt").read_text(encoding="utf-8"), "uncommitted")
         self.assertEqual(self.rows("--check-missing").keys(), {"gone-remote", "gone-dirty", "gone-running"})
+
+    def dump_database(self) -> list[str]:
+        connection = sqlite3.connect(str(self.db))
+        try:
+            return list(connection.iterdump())
+        finally:
+            connection.close()
+
+    def test_check_and_dry_run_never_create_a_missing_database(self) -> None:
+        for argv in (("--check-missing",), ("--prune-missing", "--dry-run")):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli("clean", *argv, "--json")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["missing"], [])
+                self.assertFalse(self.db.exists())
+                self.assertFalse(self.state.exists())
+
+    def test_check_and_dry_run_never_alter_or_migrate_an_existing_database(self) -> None:
+        self.build_scenarios()
+        connection = sqlite3.connect(str(self.db))
+        try:
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(verifications)")]
+            self.assertIn("superseded", columns)
+            connection.execute(
+                "INSERT INTO verifications (project, task_id, base_sha, head_sha, passed, checks_json, "
+                "secret_count, scope_violation_count, changed_files_json, duration_sec, created_at, superseded) "
+                "VALUES ('demo', 'gone-ok', 'a', 'b', 1, '[]', 0, 0, '[]', 0.1, '2026-01-01T00:00:00Z', 0)")
+            connection.commit()
+        finally:
+            connection.close()
+        before = self.dump_database()
+        state_before = self.state.read_bytes()
+        for argv in (("--check-missing",), ("--prune-missing", "--dry-run")):
+            with self.subTest(argv=argv):
+                rows = self.rows(*argv)
+                self.assertTrue(rows["gone-ok"]["eligible_to_prune"])
+                self.assertEqual(self.dump_database(), before)
+                self.assertEqual(self.state.read_bytes(), state_before)
+        connection = sqlite3.connect(str(self.db))
+        try:
+            self.assertEqual(connection.execute("SELECT superseded FROM verifications").fetchone()[0], 0)
+        finally:
+            connection.close()
 
     def test_missing_flags_are_mutually_exclusive_with_other_modes(self) -> None:
         self.cut("some-task")

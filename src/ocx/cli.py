@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import replace
 from datetime import date, datetime, timezone
 import json
@@ -3182,8 +3183,15 @@ def _clean_missing(arguments: argparse.Namespace) -> int:
     prune = bool(getattr(arguments, "prune_missing", False))
     dry_run = bool(getattr(arguments, "dry_run", False))
     rows: list[dict[str, Any]] = []
-    with _open_machine(arguments.db, arguments.state_out) as machine:
-        for task in machine.list_tasks(project=arguments.project, include_archived=False):
+    mutating = prune and not dry_run
+    # Inspection and dry-run must never create or migrate the database: read it with mode=ro.
+    machine_context = _open_machine(arguments.db, arguments.state_out) if mutating else contextlib.nullcontext()
+    with machine_context as machine:
+        tasks = (
+            machine.list_tasks(project=arguments.project, include_archived=False) if mutating
+            else _tasks_readonly(arguments.db, project=arguments.project, include_archived=False)
+        )
+        for task in tasks:
             repo_root = Path(task.repo_root)
             worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(repo_root, task.task_id)
             info = inspect_task_branch(repo_root, task.branch, worktree_path)
@@ -3196,7 +3204,7 @@ def _clean_missing(arguments: argparse.Namespace) -> int:
                 "worktree_exists": info["worktree_exists"], "worktree_dirty": info["worktree_dirty"],
                 "eligible_to_prune": not blockers, "blockers": blockers, "pruned": False,
             }
-            if prune and not blockers and not dry_run:
+            if mutating and not blockers:
                 try:
                     row["worktree_removed"] = remove_clean_worktree(repo_root, worktree_path) if info["worktree_exists"] else False
                 except WorktreeError as error:
@@ -3293,11 +3301,14 @@ def _clean(arguments: argparse.Namespace) -> int:
             Path(task.repo_root), worktree_path, branch=task.branch,
             base_ref=merge_target, force=arguments.force, strict_base_ref=bool(into_ref),
         )
-        if delete_remote:
-            # Fail before touching anything local when the remote branch may not be deleted.
+        # Delete the remote branch first: a refusal or an unreachable origin (strict) then leaves
+        # the worktree, local branch and task state untouched, and a rerun stays safe.
+        remote_report = (
             _remote_delete_report(
                 Path(task.repo_root), task.branch, merge_target, protected_branches,
-                protected_patterns, dry_run=True, strict=True)
+                protected_patterns, dry_run=False, strict=True)
+            if delete_remote else None
+        )
         _clean_telemetry(machine.connection, task, worktree_path)
         removal = remove_worktree(
             Path(task.repo_root),
@@ -3307,12 +3318,6 @@ def _clean(arguments: argparse.Namespace) -> int:
             force=arguments.force,
             delete_branch=not arguments.keep_branch,
             strict_base_ref=bool(into_ref),
-        )
-        remote_report = (
-            _remote_delete_report(
-                Path(task.repo_root), task.branch, merge_target, protected_branches,
-                protected_patterns, dry_run=False, strict=True)
-            if delete_remote else None
         )
         stopped_containers = stop_task_containers(task.project, task.task_id)
         archived = machine.transition_task(

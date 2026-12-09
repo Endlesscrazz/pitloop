@@ -342,8 +342,9 @@ def delete_remote_branch(
 ) -> dict[str, Any]:
     """Delete one remote branch after strict proof.
 
-    With ``strict`` a refusal (other than a branch already absent) raises WorktreeError;
-    otherwise the refusal is reported as ``remote_skipped_reason``. The push is pinned to the
+    With ``strict`` any refusal other than a confirmed-absent branch (``remote_not_found``)
+    raises WorktreeError, so an unreachable origin is an error; otherwise the refusal is
+    reported as ``remote_skipped_reason``. The push is pinned to the
     verified SHA, so a branch that moved since the check is not deleted.
     """
     verdict = check_remote_branch_deletable(
@@ -357,7 +358,7 @@ def delete_remote_branch(
     }
     if not verdict["deletable"]:
         report["remote_skipped_reason"] = verdict["reason"]
-        if strict and verdict["reason"] not in ("remote_not_found", "remote_unreachable"):
+        if strict and verdict["reason"] != "remote_not_found":
             raise WorktreeError(
                 ["git", "push", remote, "--delete", branch],
                 f"Refusing to delete remote branch {branch}: {verdict['reason']}",
