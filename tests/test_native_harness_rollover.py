@@ -476,7 +476,7 @@ class ContextWindowAndTelemetryTests(unittest.TestCase):
     def test_model_only_assistant_record_updates_window_model(self):
         rows = [
             {"type": "assistant", "message": {"model": "model-a", "usage": {"input_tokens": 360_000}}},
-            {"type": "assistant", "message": {"model": "model-b", "content": "no usage here"}},
+            {"type": "assistant", "message": {"model": "model-b", "content": "plain response"}},
         ]
         self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
         self.settings.write_text(json.dumps({"modelSettings": {
