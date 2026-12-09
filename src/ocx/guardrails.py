@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -25,7 +26,16 @@ _SHELL = {"Bash", "shell", "exec_command", "run_command"}
 _WRITE = {"Write", "Edit", "MultiEdit", "write_file", "edit_file", "write_to_file",
           "replace_file_content", "multi_replace_file_content", "apply_patch"}
 _MESSAGE = {"SendMessage", "send_message"}
-_SECRET_VAR = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)", re.I)
+_SECRET_VAR = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)|(API|SECRET|PRIVATE|ACCESS)KEY$"
+                         r"|(AUTH|GH|ACCESS|API)TOKEN$", re.I)
+_SHELLS = {"sh", "bash", "zsh", "dash"}
+_PRINTERS = {"echo", "printf", "print", "cat", "tee"}
+_WRAPPERS = {"command", "exec", "time", "sudo", "nohup", "builtin"}
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*=")
+_PUNCT = re.compile(r"&&|\|\||>>|&>>|&>|>&|[;&|<>()\n]")
+_READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "print", "sed", "awk",
+            "source", "bat", "nl", "tac", "cut", "sort", "strings", "xxd", "od"}
+_PG_CLIENTS = {"psql", "pg_dump", "pg_restore", "pg_dumpall", "pgcli"}
 
 
 def _normalize(payload: Mapping[str, Any]) -> tuple[str, Any]:
@@ -73,40 +83,124 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-def _segments(tokens: list[str]) -> list[list[str]]:
-    parts: list[list[str]] = [[]]
-    for token in tokens:
-        if token in (";", "&&", "||", "|", "&", "(", ")") or token.isspace():
-            parts.append([])
-        else:
-            parts[-1].append(token)
-    result = []
-    for part in parts:
-        if not part:
+@dataclass
+class _Seg:
+    """One simple command; safe means its output is captured by an enclosing $(...)."""
+    tokens: list[str]
+    safe: bool = False
+    substs: list["_Seg"] = field(default_factory=list)
+
+
+def _cmd_index(tokens: list[str]) -> int | None:
+    for index, token in enumerate(tokens):
+        if _ASSIGN.match(token) or Path(token).name in _WRAPPERS:
             continue
-        if Path(part[0]).name in {"sh", "bash", "zsh", "dash"}:
-            command_index = next((i + 1 for i, t in enumerate(part)
+        return index
+    return None
+
+
+def _printing(seg: _Seg) -> bool:
+    index = _cmd_index(seg.tokens)
+    return index is not None and Path(seg.tokens[index]).name in _PRINTERS
+
+
+def _embedded(token: str) -> list[str]:
+    """Return the bodies of $(...) substitutions that sit inside one (quoted) token."""
+    found, start = [], 0
+    while (index := token.find("$(", start)) >= 0:
+        depth, end = 1, index + 2
+        while end < len(token) and depth:
+            depth += token[end] == "("
+            depth -= token[end] == ")"
+            end += 1
+        found.append(token[index + 2:end - 1 if depth == 0 else end])
+        start = end
+    return found
+
+
+def _strip_embedded(token: str) -> str:
+    for body in _embedded(token):
+        token = token.replace("$(" + body + ")", "").replace("$(" + body, "")
+    return token
+
+
+def _build(tokens: list[str], inherited: bool = False) -> list[_Seg]:
+    """Split tokens into simple commands, tracking which ones run inside a $(...) capture."""
+    tokens = [piece for token in tokens
+              for piece in (_PUNCT.findall(token) if token and not token.strip(";&|<>()\n") else [token])]
+    segs = [_Seg([], inherited)]
+    current = segs[0]
+    frames: list[tuple[_Seg | None, bool, int]] = []
+    previous = ""
+
+    def flag() -> bool:
+        return frames[-1][1] if frames else inherited
+
+    for token in tokens:
+        if token == "(":
+            if previous.endswith("$"):
+                safe = not _printing(current)
+                frames.append((current, safe, len(segs)))
+                current = _Seg([], safe)
+            else:
+                frames.append((None, flag(), len(segs)))
+                current = _Seg([], flag())
+            segs.append(current)
+        elif token == ")":
+            outer, _, start = frames.pop() if frames else (None, inherited, len(segs))
+            if outer is not None:
+                outer.substs.extend(s for s in segs[start:] if s.tokens)
+                current = outer
+            else:
+                current = _Seg([], flag())
+                segs.append(current)
+        elif token in (";", "&&", "||", "|", "&") or token.isspace():
+            current = _Seg([], flag())
+            segs.append(current)
+        else:
+            current.tokens.append(token)
+        previous = token
+    result: list[_Seg] = []
+    for seg in segs:
+        if not seg.tokens:
+            continue
+        if Path(seg.tokens[0]).name in _SHELLS:
+            command_index = next((i + 1 for i, t in enumerate(seg.tokens)
                                   if t.startswith("-") and "c" in t), None)
-            if command_index is not None and command_index < len(part):
-                result.extend(_segments(_tokens(part[command_index])))
+            if command_index is not None and command_index < len(seg.tokens):
+                result.extend(_build(_tokens(seg.tokens[command_index]), seg.safe))
                 continue
-        result.append(part)
+        result.append(seg)
+        for token in seg.tokens:
+            for body in _embedded(token):
+                children = _build(_tokens(body), not _printing(seg))
+                seg.substs.extend(children)
+                result.extend(children)
     return result
 
 
-def _git_output(cwd: Path, *args: str) -> str:
+def _segments(tokens: list[str]) -> list[list[str]]:
+    return [seg.tokens for seg in _build(tokens)]
+
+
+def _git_try(cwd: Path, *args: str) -> str | None:
+    """Run one bounded git probe; None means it failed (fail open)."""
     try:
         result = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True,
                                 text=True, timeout=1, check=False)
-        return result.stdout.strip() if result.returncode == 0 else ""
+        return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return None
+
+
+def _git_output(cwd: Path, *args: str) -> str:
+    return _git_try(cwd, *args) or ""
 
 
 def _env_path(value: str) -> bool:
     name = Path(value).name
     return name == ".env" or (name.startswith(".env.") and not
-                              name.endswith((".example", ".template")))
+                              name.endswith((".example", ".template", ".sample")))
 
 
 def _safe_sink(tokens: list[str], cwd: Path) -> bool:
@@ -129,45 +223,122 @@ def _safe_sink(tokens: list[str], cwd: Path) -> bool:
     return destination is not None and bool(_git_output(cwd, "check-ignore", "--", str(destination)))
 
 
-def _secret_command(command: str, cwd: Path) -> bool:
-    for part in _segments(_tokens(command)):
-        if part and Path(part[0]).stem == "sync_secret":
-            continue
-        readers = {"cat", "head", "tail", "less", "more", "grep", "rg", "print", "sed", "awk"}
-        if any(Path(t).name in readers for t in part) and any(_env_path(t) for t in part):
-            return True
-        joined = " ".join(part)
-        if re.search(r"\baz\s+keyvault\s+secret\s+show\b", joined):
-            name_only = any((t == "--query" and i + 1 < len(part) and part[i + 1] == "name")
-                            or t == "--query=name" for i, t in enumerate(part))
-            if not name_only and not _safe_sink(part, cwd):
-                return True
-        if (re.search(r"\bop\s+(?:read|item\s+get)\b", joined)
-                or re.search(r"\bgcloud\s+secrets\s+versions\s+access\b", joined)):
-            if not _safe_sink(part, cwd):
-                return True
-        if part and Path(part[0]).name in ("env", "printenv"):
-            args = []
+def _env_wrapped(args: list[str]) -> list[str] | None:
+    """Return the command that env runs, or None when env only prints the environment."""
+    skip = False
+    for index, token in enumerate(args):
+        if skip:
             skip = False
-            for token in part[1:]:
-                if skip:
-                    skip = False
-                    continue
-                if token in ("-u", "--unset", "-C", "--chdir"):
-                    skip = True
-                elif not token.startswith("-"):
-                    args.append(token)
-            if Path(part[0]).name == "env":
-                # env runs a command after its options and variable assignments.
-                args = [t for t in args if not re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t)]
-                args = args[:1]
-            if not args or any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", t)
-                               and _SECRET_VAR.search(t) for t in args):
-                return True
-        if re.search(r"\b(?:echo|printf|print)\b", joined):
-            if any(_SECRET_VAR.search(v) for v in re.findall(r"\$\{?([A-Za-z_][A-Za-z_0-9]*)", joined)):
-                return True
+        elif token in ("-u", "--unset", "-C", "--chdir"):
+            skip = True
+        elif token in ("-S", "--split-string"):
+            return _tokens(args[index + 1]) + args[index + 2:] if index + 1 < len(args) else None
+        elif token.startswith("--split-string="):
+            return _tokens(token.split("=", 1)[1]) + args[index + 1:]
+        elif token.startswith("-S") and len(token) > 2:
+            return _tokens(token[2:]) + args[index + 1:]
+        elif token.startswith("-") or _ASSIGN.match(token):
+            continue
+        else:
+            return args[index:]
+    return None
+
+
+def _flag_value(tokens: list[str], short: str, long: str, value: str) -> bool:
+    return any((t in (short, long) and i + 1 < len(tokens) and tokens[i + 1] == value)
+               or t in (f"{long}={value}", f"{short}={value}") for i, t in enumerate(tokens))
+
+
+def _is_op_read(tokens: list[str]) -> bool:
+    index = _cmd_index(tokens)
+    return index is not None and Path(tokens[index]).name == "op" and tokens[index + 1:index + 2] == ["read"]
+
+
+def _secret_seg(seg: _Seg, cwd: Path) -> bool:
+    part = seg.tokens
+    index = _cmd_index(part)
+    if index is None or Path(part[index]).stem == "sync_secret":
+        return False
+    name, sub = Path(part[index]).name, part[index + 1:]
+    joined = " ".join(_strip_embedded(t) for t in part)
+    if (any(Path(t).name in _READERS for t in part) or part[index] == ".") and any(_env_path(t) for t in part):
+        return True
+    az = re.search(r"\baz\s+keyvault\b", joined)
+    gcloud = re.search(r"\bgcloud\s+secrets\b", joined)
+    op_family = name == "op" and sub[:1] and sub[0] in ("read", "item", "run", "signin")
+    if name == "op" and sub[:1] == ["signin"]:
+        return True  # Desktop integration authenticates directly.
+    if (az or gcloud or op_family) and re.search("[—–]", joined):
+        return True  # Typographic dashes silently change what the CLI parses.
+    if re.search(r"\baz\s+keyvault\s+secret\s+(?:set|import)\b", joined):
+        if (any(_is_op_read(s.tokens) for s in seg.substs) or re.search(r"\$\(\s*op\s+read\b", joined)
+                or not _flag_value(part, "-o", "--output", "none")):
+            return True
+    if re.search(r"\baz\s+keyvault\s+secret\s+(?:show|list|download|backup)\b", joined):
+        name_only = any((t == "--query" and i + 1 < len(part) and part[i + 1] == "name")
+                        or t == "--query=name" for i, t in enumerate(part))
+        has_query = any(t == "--query" or t.startswith("--query=") for t in part)
+        captured = (name == "az" and seg.safe and has_query
+                    and _flag_value(part, "-o", "--output", "tsv"))
+        if not (name_only or captured or _safe_sink(part, cwd)):
+            return True
+    if re.search(r"\bop\s+(?:read|item\s+get)\b", joined):
+        if not ((name == "op" and seg.safe) or _safe_sink(part, cwd)):
+            return True
+    if re.search(r"\bgcloud\s+secrets\s+versions\s+access\b", joined):
+        if not ((name == "gcloud" and seg.safe) or _safe_sink(part, cwd)):
+            return True
+    if name in _PG_CLIENTS and (re.search(r"postgres(?:ql)?://|password=", joined, re.I)
+                                or re.search(r"\$\{?(?:DSN|DATABASE_URL|CONN)\b", joined)):
+        return True
+    if name == "printenv":
+        args = []
+        for token in sub:
+            if not token.startswith("-"):
+                args.append(token)
+        if not args or any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", t) and _SECRET_VAR.search(t) for t in args):
+            return True
+    if name == "env":
+        wrapped = _env_wrapped(sub)
+        if wrapped is None:
+            return True  # Bare env prints every variable.
+        if _secret_seg(_Seg(wrapped, seg.safe), cwd):
+            return True
+    if re.search(r"\b(?:echo|printf|print)\b", joined):
+        if any(_SECRET_VAR.search(v) for v in re.findall(r"\$\{?([A-Za-z_][A-Za-z_0-9]*)", joined)):
+            return True
     return False
+
+
+def _secret_command(command: str, cwd: Path) -> bool:
+    # Backtick capture is not parsed; fail closed and ask for $(...).
+    if re.search(r"\x60\s*(?:op\s+(?:read|item\s+get|signin)|az\s+keyvault\s+secret"
+                 r"|gcloud\s+secrets\s+versions\s+access)", command):
+        return True
+    return any(_secret_seg(seg, cwd) for seg in _build(_tokens(command)))
+
+
+def _destructive_reason(repo: Path) -> str:
+    reason = "This git command discards local work."
+    unpushed = _git_try(repo, "rev-list", "--count", "@{u}..HEAD")
+    if unpushed is None:
+        unpushed = _git_try(repo, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    status = _git_try(repo, "status", "--porcelain")
+    context = ([f"unpushed={unpushed}"] if unpushed is not None else []) + (
+        [f"dirty={'yes' if status else 'no'}"] if status is not None else [])
+    return f"{reason} Context: {' '.join(context)}." if context else reason
+
+
+def _commit_identity(repo: Path, inline_email: str, repo_args: list[str], domain: str) -> GuardrailDecision | None:
+    if not inline_email and any("$" in arg for arg in repo_args):
+        return GuardrailDecision("deny", "git_commit_identity",
+                                 "The git -C path contains a shell variable; write the path literally "
+                                 "so the commit identity can be checked.")
+    email = inline_email or _git_output(repo, "config", "user.email")
+    if not email.lower().endswith(domain.lower()):
+        return GuardrailDecision("ask", "git_commit_identity",
+                                 f"The commit email is {email or 'unset'}; the required domain is {domain}.")
+    return None
 
 
 def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDecision:
@@ -177,25 +348,36 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
         except StopIteration:
             continue
         repo = cwd
+        inline_email, repo_args = "", []
         while index < len(part) and part[index].startswith("-"):
             option = part[index]
             if option in ("-C", "-c", "--git-dir", "--work-tree") and index + 1 < len(part):
                 if option in ("-C", "--work-tree"):
                     repo = (repo / part[index + 1]).resolve()
+                if option == "-C":
+                    repo_args.append(part[index + 1])
+                if option == "-c" and part[index + 1].lower().startswith("user.email="):
+                    inline_email = part[index + 1].split("=", 1)[1]
                 index += 2
             else:
                 if option.startswith("-C") and len(option) > 2:
                     repo = (repo / option[2:]).resolve()
+                    repo_args.append(option[2:])
                 index += 1
         if index >= len(part):
             continue
         subcommand, args = part[index], part[index + 1:]
         if ((subcommand == "reset" and "--hard" in args)
-                or (subcommand == "clean" and any(t.startswith("-") and "f" in t for t in args)
-                    and any(t.startswith("-") and "d" in t for t in args))
+                or (subcommand == "clean" and any(
+                    t == "--force" or (t.startswith("-") and not t.startswith("--") and set(t[1:]) & set("fdx"))
+                    for t in args))
                 or (subcommand == "checkout" and "--" in args and "." in args)
                 or (subcommand == "branch" and "-D" in args)):
-            return GuardrailDecision("ask", "git_destructive", "This git command discards local work.")
+            return GuardrailDecision("ask", "git_destructive", _destructive_reason(repo))
+        if subcommand == "commit" and spec.required_commit_email_domain:
+            decision = _commit_identity(repo, inline_email, repo_args, spec.required_commit_email_domain)
+            if decision is not None:
+                return decision
         if subcommand != "push":
             continue
         positional = []
@@ -223,6 +405,10 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
                           or any("*" in dest or dest in ("HEAD", "") for dest in destinations))
         if force and (protected or unknown_target):
             return GuardrailDecision("deny", "git_force_push", "Force push has a protected or unspecified destination.")
+        if force and spec.deny_all_force_push:
+            return GuardrailDecision("deny", "git_force_push", "Force push is denied on every branch.")
+        if force:
+            return GuardrailDecision("ask", "git_force_push", "Force push rewrites remote history on this branch.")
         needs_branch = not refs or any(dest in ("HEAD", "") for dest in destinations)
         if not protected and needs_branch and not any(t in args for t in ("--all", "--mirror", "--tags")):
             protected = _git_output(repo, "symbolic-ref", "--quiet", "--short", "HEAD") in spec.protected_branches
@@ -271,8 +457,42 @@ def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec) -> Gua
     return _ALLOW
 
 
+def _sender_role(cwd: Path, spec: RoleBoundariesSpec) -> str:
+    """Return project, master or other; other also covers disabled or unmatched boundaries."""
+    if not spec.enabled or not spec.workspace_root:
+        return "other"
+    root = Path(spec.workspace_root).expanduser().resolve()
+    if not cwd.is_relative_to(root):
+        return "other"
+    projects = _resolve(spec.projects_dir, root) if spec.projects_dir else None
+    if projects is not None and cwd.is_relative_to(projects) and cwd != projects:
+        return "project"
+    if any(cwd.is_relative_to(_resolve(d, root)) for d in spec.master_dirs):
+        return "master"
+    return "other"
+
+
+def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
+    try:
+        line = (f"{datetime.now(timezone.utc).date().isoformat()} "
+                f"{spec.rule_id_map.get(decision.rule, decision.rule)} pitloop-guardrails\n")
+        with Path(spec.fire_log_path).expanduser().open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except OSError:
+        pass  # Logging must never break or slow a guardrail decision.
+
+
 def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
                         spec: GuardrailsSpec) -> GuardrailDecision:
+    """Evaluate the rules, then append deny and ask decisions to the optional fire log."""
+    decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec)
+    if decision.action != "allow" and spec.fire_log_path:
+        _fire_log(spec, decision)
+    return decision
+
+
+def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
+              spec: GuardrailsSpec) -> GuardrailDecision:
     """Evaluate enabled rules in secrets, git, role, escalation order."""
     name, args = _normalize(payload)
     base = Path(cwd).expanduser().resolve()
@@ -299,14 +519,18 @@ def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
         recipient = str(next((data[key] for key in ("to", "recipient", "Recipient", "target", "recipient_name")
                               if key in data), ""))
         body = str(next((data[key] for key in ("message", "Message", "content", "body") if key in data), ""))
+        role = _sender_role(base, spec.role_boundaries)
+        if (role == "master" and gate.master_blocked_target_pattern
+                and re.search(gate.master_blocked_target_pattern, recipient)):
+            return GuardrailDecision("deny", "escalation_gate", "The master role may not message this recipient directly.")
         if any(tag.casefold() in body.casefold() for tag in gate.exempt_tags):
             return _ALLOW
-        if gate.target_pattern and re.search(gate.target_pattern, recipient):
+        if role != "master" and gate.target_pattern and re.search(gate.target_pattern, recipient):
             if gate.required_tags and not any(tag.casefold() in body.casefold() for tag in gate.required_tags):
                 return GuardrailDecision("deny", "escalation_gate", "The message needs a required escalation tag.")
             if len(body.split()) > gate.max_words:
                 return GuardrailDecision("deny", "escalation_gate", "The message exceeds the escalation word limit.")
-        if any(re.search(pattern, body) for pattern in gate.block_patterns):
+        if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
             return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
     return _ALLOW
 

@@ -1,5 +1,6 @@
 """Native payloads and real filesystem/git fixtures for guardrail decisions."""
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -105,8 +106,9 @@ class GuardrailTests(unittest.TestCase):
             for command in ("git push origin main", "git push origin HEAD:master", "git push --all origin",
                             "git --no-pager push --repo=origin topic:main"):
                 self.check_all({"command": command}, spec, "git_push_protected")
-            for command in ("git push origin topic", "git push -f origin topic", "git status"):
+            for command in ("git push origin topic", "git status"):
                 self.check_all({"command": command}, spec)
+            self.check_all({"command": "git push -f origin topic"}, spec, "git_force_push", "ask")
             run.assert_not_called()
 
     def test_newline_separated_shell_commands(self):
@@ -280,3 +282,193 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(evaluate_guardrails(cmd_payload, harness="agy", cwd=str(self.root), spec=spec).rule, "git_force_push")
         read_payload = {"toolCall": {"name": "read_file", "args": {"Path": str(self.root / ".env")}}}
         self.assertEqual(evaluate_guardrails(read_payload, harness="agy", cwd=str(self.root), spec=spec).rule, "secrets")
+
+    def commit_repo(self, email=None):
+        self.git("init", "-b", "main")
+        if email:
+            self.git("config", "user.email", email)
+        self.git("config", "user.name", "Test User")
+        (self.root / "a.txt").write_text("a")
+        self.git("add", "a.txt")
+        self.git("-c", "user.email=seed@example.com", "commit", "-m", "seed")
+
+    def test_commit_identity_domain(self):
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        self.commit_repo("dev@other.org")
+        result = self.check_all({"command": "git commit -m x"}, spec, "git_commit_identity", "ask")
+        self.assertIn("dev@other.org", result.reason)
+        self.assertIn("@example.com", result.reason)
+        self.check_all({"command": "git -c user.email=a@example.com commit -m x"}, spec)
+        self.check_all({"command": "git -c user.email=a@Example.COM commit -m x"}, spec)
+        self.check_all({"command": "git -c user.email=a@other.org commit -m x"}, spec, "git_commit_identity", "ask")
+        self.git("config", "user.email", "dev@example.com")
+        self.check_all({"command": "git commit -m x"}, spec)
+        self.check_all({"command": "git status"}, spec)
+        self.check_all({"command": "git commit -m x"}, GuardrailsSpec(git_enabled=True))
+
+    def test_commit_identity_shell_variable_in_repo_path(self):
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        self.check_all({"command": "git -C $REPO commit -m x"}, spec, "git_commit_identity", "deny")
+        self.check_all({"command": 'git -C "$REPO/sub" commit -m x'}, spec, "git_commit_identity", "deny")
+        self.check_all({"command": "git -C $REPO -c user.email=a@example.com commit -m x"}, spec)
+        with patch("ocx.guardrails._git_output", return_value=""):
+            result = self.check_all({"command": "git commit -m x"}, spec, "git_commit_identity", "ask")
+        self.assertIn("unset", result.reason)
+
+    def test_deny_all_force_push_covers_feature_branches(self):
+        strict = GuardrailsSpec(git_enabled=True, deny_all_force_push=True)
+        for command in ("git push --force origin feature-x", "git push -f origin feature-x",
+                        "git push --force-with-lease origin feature-x", "git push origin +feature-x"):
+            self.check_all({"command": command}, strict, "git_force_push", "deny")
+        self.check_all({"command": "git push origin feature-x"}, strict)
+        relaxed = GuardrailsSpec(git_enabled=True)
+        self.check_all({"command": "git push --force origin feature-x"}, relaxed, "git_force_push", "ask")
+        self.check_all({"command": "git push --force origin main"}, relaxed, "git_force_push", "deny")
+
+    def test_git_clean_flags_ask_with_push_and_dirty_context(self):
+        self.commit_repo("dev@example.com")
+        (self.root / "scratch.txt").write_text("dirty")
+        spec = GuardrailsSpec(git_enabled=True)
+        for command in ("git clean -f", "git clean -d", "git clean -x", "git clean -fd", "git clean -fdx",
+                        "git clean --force", "git reset --hard", "git branch -D topic"):
+            result = self.check_all({"command": command}, spec, "git_destructive", "ask")
+            self.assertIn("unpushed=1", result.reason)
+            self.assertIn("dirty=yes", result.reason)
+        self.git("add", "-A")
+        self.git("commit", "-m", "clean")
+        result = self.check_all({"command": "git clean -f"}, spec, "git_destructive", "ask")
+        self.assertIn("dirty=no", result.reason)
+        self.check_all({"command": "git clean -n"}, spec)
+        self.check_all({"command": "git clean --dry-run"}, spec)
+
+    def test_destructive_context_fails_open(self):
+        for failure in (OSError("unavailable"), subprocess.TimeoutExpired("git", 1)):
+            with patch("ocx.guardrails.subprocess.run", side_effect=failure):
+                result = self.check_all({"command": "git clean -f"}, GuardrailsSpec(git_enabled=True),
+                                        "git_destructive", "ask")
+            self.assertNotIn("unpushed", result.reason)
+            self.assertNotIn("dirty", result.reason)
+
+    def test_secret_op_signin_and_typographic_dashes(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("op signin", "op signin --account example", "sudo op signin",
+                        "az keyvault secret show —name sample", "gcloud secrets versions access latest –secret x",
+                        "op run —env-file=x -- ls", "op item list —vault x"):
+            self.check_all({"command": command}, spec, "secrets")
+        self.check_all({"command": "op run --env-file=x -- ls"}, spec)
+        self.check_all({"command": "echo —hello"}, spec)
+
+    def test_secret_az_keyvault_set_requires_silent_output(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("az keyvault secret set --vault-name v --name n --value x",
+                        "az keyvault secret set --vault-name v --name n --value x -o json",
+                        "az keyvault secret import --vault-name v --name n --file f",
+                        "az keyvault secret set --name n --value $(op read op://v/i/f) -o none",
+                        'az keyvault secret set --name n --value "$(op read op://v/i/f)" --output none'):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("az keyvault secret set --name n --value x -o none",
+                        "az keyvault secret set --name n --value x --output none",
+                        "az keyvault secret set --name n --value x --output=none"):
+            self.check_all({"command": command}, spec)
+
+    def test_secret_safe_capture_versus_bare_stdout(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("VAR=$(op read op://v/i/f)", 'VAR="$(op read op://v/i/f)"',
+                        "export VAR=$(op item get sample --fields password)",
+                        "VAR=$(gcloud secrets versions access latest --secret s)",
+                        "VAR=$(az keyvault secret show --name n --query value -o tsv)",
+                        "VAR=$(az keyvault secret show --name n --query value --output tsv)",
+                        "VAR=$(az keyvault secret show --name n --query value --output=tsv)",
+                        "op run --env-file=x -- ls"):
+            self.check_all({"command": command}, spec)
+        for command in ("op read op://v/i/f", "op item get sample", "echo $(op read op://v/i/f)",
+                        'echo "$(op read op://v/i/f)"', "VAR=\x60op read op://v/i/f\x60",
+                        "az keyvault secret show --name n --query value -o tsv",
+                        "az keyvault secret show --name n",
+                        "VAR=$(az keyvault secret show --name n -o tsv)",
+                        "VAR=$(az keyvault secret show --name n --query value -o json)",
+                        "az keyvault secret list --vault-name v",
+                        "gcloud secrets versions access latest --secret s",
+                        "VAR=$(op signin)"):
+            self.check_all({"command": command}, spec, "secrets")
+
+    def test_secret_env_file_print_class_reads(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("source .env", ". .env.production", "sed -n 1p .env.staging", "awk 1 .env",
+                        "rg KEY .env", "tail -f .env.local"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("cat .env.sample", "cat .env.example", "docker run --env-file=.env img",
+                        "bash env_keys.sh", "git add . .env.example"):
+            self.check_all({"command": command}, spec)
+
+    def test_secret_postgres_clients_reject_credentials_in_argv(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("psql postgres://user:pw@host/db", "pg_dump postgresql://host/db", "pgcli password=x host=h",
+                        "pg_restore $DSN", 'psql "$DATABASE_URL"', "pg_dumpall $\x7bCONN}"):
+            self.check_all({"command": command}, spec, "secrets")
+        self.check_all({"command": "psql -h localhost -d app"}, spec)
+        self.check_all({"command": "echo postgres://host/db"}, spec)
+
+    def test_secret_variable_suffixes_and_env_wrappers(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("echo $APIKEY", "echo $GHTOKEN", "echo $ACCESSKEY", "echo $\x7bPRIVATEKEY:-x}",
+                        "echo $AUTHTOKEN", "env printenv API_KEY", 'env -S "printenv API_KEY"',
+                        "env FLAG=1 printenv APP_TOKEN", "env sh -c 'echo $APP_TOKEN'"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("echo $MONKEY", "echo $KEYBOARD_LAYOUT", "echo $TOKENIZER", "env printenv HOME",
+                        'env -S "printenv HOME"'):
+            self.check_all({"command": command}, spec)
+
+    def test_embedded_substitution_and_semicolons_after_parentheses(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        self.check_all({"command": "VAR=$(op read op://v/i/f); cat .env"}, spec, "secrets")
+        self.check_all({"command": "VAR=$(op read op://v/i/f);echo done"}, spec)
+        self.check_all({"command": "(op read op://v/i/f)"}, spec, "secrets")
+
+    def gate_spec(self):
+        return replace(self.role_spec(), escalation_gate=EscalationGateSpec(
+            enabled=True, target_pattern=r"^master$", required_tags=("[ESCALATION]",), max_words=40,
+            block_patterns=(r"(?i)\b(?:approved|go ahead)\b",), exempt_tags=("[ESCALATION-RULING]",),
+            master_blocked_target_pattern=r"^executor"))
+
+    def test_role_aware_escalation_gate_matrix(self):
+        spec = self.gate_spec()
+        project, master = self.root / "projects/alpha", self.root
+        cases = (
+            (project, "master", "need a decision", "escalation_gate"),
+            (project, "master", "[ESCALATION] need a decision", ""),
+            (project, "executor-1", "approved, go ahead", ""),
+            (master, "executor-1", "do the task", "escalation_gate"),
+            (master, "planner-alpha", "approved, go ahead", "escalation_gate"),
+            (master, "planner-alpha", "[ESCALATION-RULING] approved, go ahead", ""),
+            (master, "executor-1", "[ESCALATION-RULING] approved", "escalation_gate"),
+            (master, "master", "need a decision", ""),
+            (project, "master", "[ESCALATION] " + "word " * 40, "escalation_gate"),
+            (self.root.parent, "master", "need a decision", "escalation_gate"),
+        )
+        for cwd, recipient, body, rule in cases:
+            with self.subTest(cwd=cwd, recipient=recipient, body=body[:30]):
+                self.check_all({"recipient": recipient, "content": body}, spec, rule, kind="message", cwd=cwd)
+
+    def test_fire_log_appends_on_deny_and_ask_only(self):
+        log = self.root / "logs" / "fired.log"
+        log.parent.mkdir()
+        spec = GuardrailsSpec(git_enabled=True, secrets_enabled=True, fire_log_path=str(log),
+                              rule_id_map={"git_push_protected": "RULE-0004"})
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.check_all({"command": "git status"}, spec)
+        self.assertFalse(log.exists())
+        self.check_all({"command": "git push origin main"}, spec, "git_push_protected")
+        self.assertEqual(log.read_text().splitlines(), [f"{today} RULE-0004 pitloop-guardrails"] * 3)
+        self.check_all({"command": "git push -f origin topic"}, spec, "git_force_push", "ask")
+        self.check_all({"command": "cat .env"}, spec, "secrets")
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 9)
+        self.assertEqual(lines[3], f"{today} git_force_push pitloop-guardrails")
+        self.assertEqual(lines[6], f"{today} secrets pitloop-guardrails")
+
+    def test_fire_log_fails_open(self):
+        spec = GuardrailsSpec(secrets_enabled=True, fire_log_path=str(self.root / "missing" / "dir" / "x.log"))
+        self.check_all({"command": "cat .env"}, spec, "secrets")
+        with patch("ocx.guardrails.Path.open", side_effect=PermissionError("denied")):
+            self.check_all({"command": "cat .env"}, replace(spec, fire_log_path=str(self.root / "x.log")), "secrets")

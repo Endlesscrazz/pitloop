@@ -115,13 +115,19 @@ def _parse_policy(value: Any, default: Any, label: str) -> Any:
                 raise ValueError(f"{name} must be a boolean")
         elif type(base) is int:
             _integer(item, name, 10, 95 if key == "threshold_pct" else None)
+        elif isinstance(base, dict):
+            if (not isinstance(item, dict)
+                    or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+                           for k, v in item.items())):
+                raise ValueError(f"{name} must be an object of non-empty strings")
+            item = dict(item)
         elif isinstance(base, tuple):
             if not isinstance(item, list) or any(not isinstance(x, str) or not x.strip() for x in item):
                 raise ValueError(f"{name} must be a list of non-empty strings")
             item = tuple(item)
         elif not isinstance(item, str):
             raise ValueError(f"{name} must be a string")
-        if key in ("target_pattern", "block_patterns"):
+        if key in ("target_pattern", "block_patterns", "master_blocked_target_pattern"):
             for pattern in ((item,) if isinstance(item, str) else item):
                 try:
                     re.compile(pattern)

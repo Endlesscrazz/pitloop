@@ -620,6 +620,7 @@ class EscalationGateSpec:
     max_words: int = 180
     block_patterns: tuple[str, ...] = ()
     exempt_tags: tuple[str, ...] = ()
+    master_blocked_target_pattern: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "required_tags": list(self.required_tags),
@@ -634,10 +635,15 @@ class GuardrailsSpec:
     allow_push_main_repos: tuple[str, ...] = ()
     role_boundaries: RoleBoundariesSpec = field(default_factory=RoleBoundariesSpec)
     escalation_gate: EscalationGateSpec = field(default_factory=EscalationGateSpec)
+    required_commit_email_domain: str = ""
+    deny_all_force_push: bool = False
+    fire_log_path: str = ""
+    rule_id_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "protected_branches": list(self.protected_branches),
                 "allow_push_main_repos": list(self.allow_push_main_repos),
+                "rule_id_map": dict(self.rule_id_map),
                 "role_boundaries": self.role_boundaries.to_dict(),
                 "escalation_gate": self.escalation_gate.to_dict()}
 

@@ -112,11 +112,38 @@ class ConfigTests(unittest.TestCase):
         cases.extend({"guardrails": {"escalation_gate": {"target_pattern": value}}}
                      for value in (1, None, [], "["))
         cases.append({"guardrails": {"escalation_gate": {"block_patterns": ["["]}}})
+        cases.extend({"guardrails": {key: value}} for key, values in (
+            ("required_commit_email_domain", (1, None, [], False)), ("fire_log_path", (1, None, [], False)),
+            ("deny_all_force_push", (0, 1, None, "true", [])),
+            ("rule_id_map", (None, [], "x", 1, {"": "RULE-1"}, {"secrets": ""}, {"secrets": 1}, {"secrets": None})))
+            for value in values)
+        cases.extend({"guardrails": {"escalation_gate": {"master_blocked_target_pattern": value}}}
+                     for value in (1, None, [], "["))
         for payload in cases:
             with self.subTest(payload=payload):
                 self.write_config(payload)
                 with self.assertRaises(ValueError):
                     load_config(self.path)
+
+    def test_parity_fields_roundtrip_and_default_to_omitted(self):
+        self.write_config({"guardrails": {
+            "required_commit_email_domain": "@example.com", "deny_all_force_push": True,
+            "fire_log_path": "~/fired.log", "rule_id_map": {"secrets": "RULE-0001", "git_force_push": "RULE-0002"},
+            "escalation_gate": {"master_blocked_target_pattern": "^executor"}}})
+        config = load_config(self.path)
+        guardrails = config.guardrails
+        self.assertEqual(guardrails.required_commit_email_domain, "@example.com")
+        self.assertTrue(guardrails.deny_all_force_push)
+        self.assertEqual(guardrails.fire_log_path, "~/fired.log")
+        self.assertEqual(guardrails.rule_id_map, {"secrets": "RULE-0001", "git_force_push": "RULE-0002"})
+        self.assertEqual(guardrails.escalation_gate.master_blocked_target_pattern, "^executor")
+        save_config(config, self.path)
+        self.assertEqual(load_config(self.path), config)
+        defaults = GuardrailsSpec()
+        self.assertEqual((defaults.required_commit_email_domain, defaults.deny_all_force_push,
+                          defaults.fire_log_path, defaults.rule_id_map), ("", False, "", {}))
+        self.assertEqual(EscalationGateSpec().master_blocked_target_pattern, "")
+        self.assertNotIn("guardrails", OcxConfig().to_dict())
 
     def test_invalid_policy_dataclass_does_not_replace_file(self):
         self.write_config({})
