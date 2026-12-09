@@ -36,6 +36,21 @@ HARNESS_SPECIFIC_SKILL_EXCLUDES = frozenset({
 })
 
 
+def _has_import_ref(existing_md: str, target: Path, home: Path, *, markdown_link: bool = False) -> bool:
+    """Return True when `existing_md` already imports `target` (absolute or tilde form)."""
+    candidates = [str(target)]
+    try:
+        rel = target.relative_to(home)
+    except ValueError:
+        pass
+    else:
+        candidates.append(f"~/{rel.as_posix()}")
+    if markdown_link:
+        return any(f"]({cand})" in existing_md for cand in candidates)
+    lines = {line.strip() for line in existing_md.splitlines()}
+    return any(f"@{cand}" in lines for cand in candidates)
+
+
 _GEMINI_HOOK_SCRIPT = '''#!/usr/bin/env python3
 """Bridge stock Gemini CLI hooks to canonical guardrails and OCX events."""
 import argparse
@@ -613,12 +628,11 @@ def sync_harnesses(
         claude_md = claude_dir / "CLAUDE.md"
         ref_line = f"@{agents_md}"
         existing_md = claude_md.read_text(encoding="utf-8") if claude_md.is_file() else ""
-        if ref_line not in existing_md:
+        if not _has_import_ref(existing_md, agents_md, home):
             extra_refs: list[str] = []
-            staff_files = sorted(claude_dir.glob("*staff.md")) if claude_dir.is_dir() else []
-            for candidate in (*staff_files, claude_dir / "context" / "friction-rules.md"):
-                if candidate.is_file() and f"@{candidate}" not in existing_md:
-                    extra_refs.append(f"@{candidate}")
+            friction = claude_dir / "context" / "friction-rules.md"
+            if friction.is_file() and not _has_import_ref(existing_md, friction, home):
+                extra_refs.append(f"@{friction}")
             lines = ["# Global Instructions (Unified Contract)", ref_line, *extra_refs]
             new_md = "\n".join(lines)
             if existing_md.strip():
@@ -767,15 +781,13 @@ def sync_harnesses(
         gem_md = gemini_cfg_dir / "GEMINI.md"
         gem_ref = f"@[Global Agent Contract]({agents_md})"
         existing_gem = gem_md.read_text(encoding="utf-8") if gem_md.is_file() else ""
-        if gem_ref not in existing_gem:
+        if not _has_import_ref(existing_gem, agents_md, home, markdown_link=True):
             gem_lines = ["# Global Instructions", "", gem_ref]
-            staff_files = sorted(claude_dir.glob("*staff.md")) if claude_dir.is_dir() else []
-            extra_pairs = [(f"Staff Rules ({sf.name})", sf) for sf in staff_files] + [
-                ("Friction Rules", claude_dir / "context" / "friction-rules.md"),
-            ]
-            for label, extra in extra_pairs:
-                if extra.is_file() and str(extra) not in existing_gem:
-                    gem_lines.append(f"@[{label}]({extra})")
+            friction = claude_dir / "context" / "friction-rules.md"
+            friction_present = (_has_import_ref(existing_gem, friction, home, markdown_link=True)
+                                or _has_import_ref(existing_gem, friction, home))
+            if friction.is_file() and not friction_present:
+                gem_lines.append(f"@[Friction Rules]({friction})")
             new_gem = "\n".join(gem_lines)
             if existing_gem.strip():
                 new_gem += "\n\n" + existing_gem.lstrip("\n")
@@ -865,9 +877,8 @@ def sync_harnesses(
         gemini_dir = home / ".gemini"
         gem_md = gemini_dir / "GEMINI.md"
         existing_md = gem_md.read_text(encoding="utf-8") if gem_md.is_file() else ""
-        staff_files = sorted(claude_dir.glob("*staff.md")) if claude_dir.is_dir() else []
-        refs = [f"@{path}" for path in (agents_md, *staff_files, claude_dir / "context" / "friction-rules.md")
-                if path.is_file() and f"@{path}" not in existing_md]
+        refs = [f"@{path}" for path in (agents_md, claude_dir / "context" / "friction-rules.md")
+                if path.is_file() and not _has_import_ref(existing_md, path, home)]
         new_md = ("\n".join(refs) + "\n\n" + existing_md.lstrip("\n")) if refs else existing_md
         plan_write("gemini", gem_md, new_md if new_md.endswith("\n") else new_md + "\n", "instructions")
 

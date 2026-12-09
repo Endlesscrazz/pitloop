@@ -3451,7 +3451,9 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
     sync_harnesses(**opts)
     self.assertFalse((gem_dir / "config").exists())
     self.assertFalse((home / ".claude/settings.json").exists())
-    self.assertEqual(md.read_text(), f"@{agents / 'AGENTS.md'}\n@{staff}\n@{friction}\n\nMy existing instructions\n")
+    self.assertEqual(md.read_text(), f"@{agents / 'AGENTS.md'}\n@{friction}\n\nMy existing instructions\n")
+    self.assertNotIn("Staff rules", md.read_text())
+    self.assertNotIn("general-staff.md", md.read_text())
     self.assertEqual((gem_dir / "skills/portable").resolve(), (agents / "skills/portable").resolve())
     self.assertEqual((gem_dir / "skills/extra").resolve(), (home / ".claude/skills/extra").resolve())
     for name in ("ocx-mod", ".hidden", "synced"):
@@ -3941,6 +3943,62 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
       self.assertFalse((wt / CONTAINER_RUNTIME_HOME_REL).exists())
     with TaskStateMachine(db, state) as sm:
       self.assertGreater(sm.connection.execute("SELECT COUNT(*) FROM token_turns").fetchone()[0], 0)
+
+  def _instruction_home(self, *, staff: bool = True) -> tuple[Path, Path]:
+    home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    agents = home / ".agents"
+    agents.mkdir()
+    (agents / "AGENTS.md").write_text("# Shared contract\n")
+    friction = home / ".claude/context/friction-rules.md"
+    friction.parent.mkdir(parents=True)
+    friction.write_text("Friction rules\n")
+    if staff:
+      (home / ".claude/team-staff.md").write_text("Team staff rules\n")
+    return home, agents
+
+  @staticmethod
+  def _instruction_change(result: dict, harness: str) -> dict:
+    return next(c for c in result["changes"] if c["harness"] == harness and c["kind"] == "instructions")
+
+  def test_harness_sync_claude_tilde_imports_are_ok_and_staff_not_injected(self) -> None:
+    home, agents = self._instruction_home()
+    claude_md = home / ".claude/CLAUDE.md"
+    original = "# Global\n@~/.agents/AGENTS.md\n@~/.claude/context/friction-rules.md\n\nMine\n"
+    claude_md.write_text(original)
+    result = sync_harnesses(home_dir=home, agents_dir=agents, harnesses=("claude",), dry_run=True)
+    self.assertFalse(self._instruction_change(result, "claude")["changed"])
+    result = sync_harnesses(home_dir=home, agents_dir=agents, harnesses=("claude",))
+    self.assertFalse(self._instruction_change(result, "claude")["changed"])
+    self.assertEqual(claude_md.read_text(), original)
+    self.assertNotIn("team-staff.md", claude_md.read_text())
+
+  def test_harness_sync_bootstrap_never_injects_staff_files(self) -> None:
+    home, agents = self._instruction_home()
+    for harnesses, path in ((("claude",), home / ".claude/CLAUDE.md"),
+                            (("agy",), home / ".gemini/config/GEMINI.md"),
+                            (("gemini",), home / ".gemini/GEMINI.md")):
+      sync_harnesses(home_dir=home, agents_dir=agents, harnesses=harnesses)
+      text = path.read_text()
+      self.assertNotIn("staff", text, path)
+      self.assertIn(str(agents / "AGENTS.md"), text, path)
+      self.assertIn(str(home / ".claude/context/friction-rules.md"), text, path)
+
+  def test_harness_sync_tilde_imports_recognized_for_gemini_and_agy(self) -> None:
+    home, agents = self._instruction_home()
+    gemini_md = home / ".gemini/GEMINI.md"
+    gemini_md.parent.mkdir()
+    gemini_text = "@~/.agents/AGENTS.md\n@~/.claude/context/friction-rules.md\n\nMine\n"
+    gemini_md.write_text(gemini_text)
+    agy_md = home / ".gemini/config/GEMINI.md"
+    agy_md.parent.mkdir()
+    agy_text = ("# Global\n@[Global Agent Contract](~/.agents/AGENTS.md)\n"
+                "@[Friction Rules](~/.claude/context/friction-rules.md)\n")
+    agy_md.write_text(agy_text)
+    result = sync_harnesses(home_dir=home, agents_dir=agents, harnesses=("gemini", "agy"))
+    self.assertFalse(self._instruction_change(result, "gemini")["changed"])
+    self.assertFalse(self._instruction_change(result, "agy")["changed"])
+    self.assertEqual(gemini_md.read_text(), gemini_text)
+    self.assertEqual(agy_md.read_text(), agy_text)
 
 if __name__ == "__main__":
   unittest.main()
