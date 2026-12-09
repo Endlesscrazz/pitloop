@@ -538,12 +538,12 @@ class GuardrailTests(unittest.TestCase):
             repos[name] = path
         return repos
 
-    def test_git_dir_and_work_tree_selectors_choose_the_probed_repo(self):
+    def test_git_dir_selector_chooses_the_probed_repo(self):
         repos = self.two_repos()
         spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
         a, b = repos["a"], repos["b"]
         for selector in (f"--git-dir={b}/.git --work-tree={b}", f"--git-dir {b}/.git --work-tree {b}",
-                         f"--git-dir={b}/.git", f"--work-tree={b}", f"--git-dir {b}/.git"):
+                         f"--git-dir={b}/.git", f"--git-dir {b}/.git", f"--work-tree={b} --git-dir={b}/.git"):
             with self.subTest(selector=selector):
                 result = self.check_all({"command": f"git {selector} commit -m x"}, spec,
                                         "git_commit_identity", "ask", cwd=a)
@@ -555,6 +555,44 @@ class GuardrailTests(unittest.TestCase):
         self.check_all({"command": "git commit -m x"}, spec, "git_commit_identity", "ask", cwd=b)
         self.check_all({"command": "git commit -m x"}, spec, cwd=a)
         self.check_all({"command": f"git -C {a} commit -m x"}, spec, cwd=b)
+
+    def test_work_tree_alone_does_not_select_another_repository(self):
+        repos = self.two_repos()
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        a, b = repos["a"], repos["b"]
+        # Git still discovers the repository from cwd; --work-tree only moves the checkout.
+        self.check_all({"command": f"git --work-tree={b} commit -m x"}, spec, cwd=a)
+        self.check_all({"command": f"git --work-tree {a} commit -m x"}, spec, "git_commit_identity", "ask", cwd=b)
+        self.check_all({"command": f"git --work-tree={self.root / 'elsewhere'} push"}, GuardrailsSpec(git_enabled=True),
+                       "git_push_protected", cwd=a)
+
+    def test_relative_git_dir_before_c_is_resolved_by_git(self):
+        repos = self.two_repos()
+        a, b = repos["a"], repos["b"]
+        subprocess.run(["git", "-C", str(b), "symbolic-ref", "HEAD", "refs/heads/topic"], check=True)
+        spec = GuardrailsSpec(git_enabled=True)
+        self.check_all({"command": "git --git-dir=.git -C a push"}, spec, "git_push_protected", cwd=self.root)
+        self.check_all({"command": "git --git-dir .git -C a push"}, spec, "git_push_protected", cwd=self.root)
+        self.check_all({"command": "git --git-dir=.git -C b push"}, spec, cwd=self.root)
+        self.check_all({"command": "git -C b --git-dir=.git push"}, spec, cwd=self.root)
+        email = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        self.check_all({"command": "git --git-dir=.git -C b commit -m x"}, email, "git_commit_identity", "ask",
+                       cwd=self.root)
+        self.check_all({"command": "git --git-dir=.git -C a commit -m x"}, email, cwd=self.root)
+
+    def test_dynamic_selectors_cannot_be_verified(self):
+        repos = self.two_repos()
+        spec = GuardrailsSpec(git_enabled=True)
+        for selector in ("-C $REPO", "--git-dir=$REPO/.git", "--work-tree \x60pwd\x60", "-C \"$(pwd)\""):
+            with self.subTest(selector=selector):
+                self.check_all({"command": f"git {selector} push"}, spec, "git_push_protected", cwd=repos["b"])
+                self.check_all({"command": f"git {selector} push origin topic"}, spec, cwd=repos["b"])
+                result = self.check_all({"command": f"git {selector} clean -f"}, spec, "git_destructive", "ask",
+                                        cwd=repos["b"])
+                self.assertNotIn("dirty", result.reason)
+        email = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        self.check_all({"command": "git --work-tree \x60pwd\x60 commit -m x"}, email, "git_commit_identity", "deny",
+                       cwd=repos["a"])
 
     def test_git_dir_and_work_tree_selectors_with_shell_variables_are_denied(self):
         repos = self.two_repos()
@@ -571,3 +609,38 @@ class GuardrailTests(unittest.TestCase):
         spec = GuardrailsSpec(git_enabled=True)
         self.check_all({"command": f"git --git-dir={repos['b']}/.git push"}, spec, cwd=repos["a"])
         self.check_all({"command": f"git --git-dir={repos['a']}/.git push"}, spec, "git_push_protected", cwd=repos["b"])
+
+    def test_shell_wrapper_keeps_redirection_and_pipeline_context(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ('VALUE=$(sh -c "op read op://vault/item/password" >&2)',
+                        "VALUE=$(sh -c 'op read op://vault/item/password' | tee /dev/stderr)",
+                        "VALUE=$(bash -c 'op read op://vault/item/password' 1>&2)",
+                        "VALUE=$(zsh -c 'op read op://vault/item/password' > out.txt)",
+                        "VALUE=$(env sh -c 'op read op://vault/item/password' >&2)",
+                        "VALUE=$(sh -c 'op read op://vault/item/password' | cat)",
+                        "sh -c 'op read op://vault/item/password'",
+                        'VALUE=$(sh -c "az keyvault secret show --name n --query value -o tsv" >&2)'):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("VALUE=$(sh -c 'op read op://vault/item/password')",
+                        "VALUE=$(bash -c 'op read op://vault/item/password' 2>/dev/null)",
+                        "VALUE=$(env sh -c 'op read op://vault/item/password' 2>&1)"):
+            self.check_all({"command": command}, spec)
+
+    def test_env_wrapped_printers_and_assignments_keep_substitution_context(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("env echo $(op read op://vault/item/password)",
+                        "env printf %s $(op read op://vault/item/password)",
+                        'env echo "$(op read op://vault/item/password)"',
+                        'env FLAG=1 printf %s "$(op read op://vault/item/password)"',
+                        "env -i env echo $(op read op://vault/item/password)",
+                        "env -S 'echo $(op read op://vault/item/password)'",
+                        'env VALUE="$(printenv API_KEY >&2)" true',
+                        'env VALUE="$(op read op://vault/item/password >&2)" true',
+                        "env VALUE=$(op read op://vault/item/password >&2) true",
+                        'FLAG=1 env VALUE="$(printenv API_KEY)" true',
+                        'env -C "$(op read op://vault/item/password)" true'):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ('env VALUE="$(op read op://vault/item/password)" true',
+                        "env VALUE=$(op read op://vault/item/password) python script.py",
+                        'env -u HOME FLAG="$(echo ok)" echo done'):
+            self.check_all({"command": command}, spec)

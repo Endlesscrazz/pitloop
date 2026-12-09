@@ -101,9 +101,36 @@ def _cmd_index(tokens: list[str]) -> int | None:
     return None
 
 
+def _printing_tokens(tokens: list[str]) -> bool:
+    index = _cmd_index(tokens)
+    return index is not None and Path(tokens[index]).name in _PRINTERS
+
+
+def _effective(tokens: list[str]) -> tuple[list[str], int, bool]:
+    """Peel env wrappers: (command tokens, size of the untouched original tail, parsed from -S text)."""
+    tail, is_text = len(tokens), False
+    while True:
+        index = _cmd_index(tokens)
+        if index is None or Path(tokens[index]).name != "env":
+            return tokens, tail, is_text
+        args = tokens[index + 1:]
+        wrapped = _env_wrapped(args)
+        if wrapped is None:
+            return tokens, tail, is_text
+        consumed, text, from_text = wrapped
+        tokens = text + args[consumed:]
+        tail = min(tail, len(args) - consumed)
+        is_text = is_text or from_text
+
+
 def _printing(seg: _Seg) -> bool:
-    index = _cmd_index(seg.tokens)
-    return index is not None and Path(seg.tokens[index]).name in _PRINTERS
+    return _printing_tokens(_effective(seg.tokens)[0])
+
+
+def _redirected(tokens: list[str]) -> bool:
+    """True when output goes anywhere but /dev/null or the captured stdout."""
+    return any(t in (">", ">>", ">&", "&>", "&>>", ">|") and (tokens[i + 1:i + 2] or [""])[0] not in ("/dev/null", "1")
+               for i, t in enumerate(tokens))
 
 
 def _embedded(token: str) -> list[str]:
@@ -127,31 +154,36 @@ def _strip_embedded(token: str) -> str:
 
 
 def _finish(seg: _Seg) -> list[_Seg]:
-    """Unwrap env and shell -c wrappers, then expand quoted $(...) bodies, keeping context."""
-    index = _cmd_index(seg.tokens)
-    if index is not None:
-        name = Path(seg.tokens[index]).name
-        if name == "env":
-            wrapped = _env_wrapped(seg.tokens[index + 1:])
-            if wrapped is not None:
-                tokens, from_text = wrapped
-                if from_text:
-                    return _build(tokens, seg.safe, seg.ok)
-                seg.tokens = tokens
-                return _finish(seg)
-        elif name in _SHELLS:
-            command_index = next((i + 1 for i, t in enumerate(seg.tokens) if i > index
-                                  and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
-            if command_index is not None and command_index < len(seg.tokens):
-                return _build(_tokens(seg.tokens[command_index]), seg.safe, seg.ok)
-    result = [seg]
-    safe = seg.ok and not _printing(seg)
-    for token in seg.tokens:
+    """Peel env and shell -c wrappers; every original token's $(...) bodies are still inspected."""
+    originals = seg.tokens
+    effective, tail, is_text = _effective(originals)
+    start = len(originals) - tail
+    clean = seg.safe and not seg.piped and not _redirected(originals)
+    printing = _printing_tokens(effective)
+    index = _cmd_index(effective)
+    children: list[_Seg] = []
+    body_pos = None
+    if is_text:
+        children = _build(effective, clean, seg.ok)
+    elif index is not None and Path(effective[index]).name in _SHELLS:
+        found = next((i + 1 for i, t in enumerate(effective)
+                      if i > index and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
+        if found is not None and found < len(effective):
+            body_pos = start + found
+            children = _build(_tokens(effective[found]), clean, seg.ok)
+    extras: list[_Seg] = []
+    for pos, token in enumerate(originals):
+        if pos == body_pos or (is_text and pos >= start):
+            continue  # Already parsed as a wrapped command body.
+        # Arguments of a printing command expose a capture; env options and VAR=... assignments do not.
+        safe = seg.ok and not printing if pos >= start else seg.ok and bool(_ASSIGN.match(token))
         for body in _embedded(token):
-            children = _build(_tokens(body), safe, safe)
-            seg.substs.extend(children)
-            result.extend(children)
-    return result
+            extras.extend(_build(_tokens(body), safe, safe))
+    if is_text or body_pos is not None:
+        return children + extras
+    seg.tokens = effective
+    seg.substs.extend(extras)
+    return [seg] + extras
 
 
 def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True) -> list[_Seg]:
@@ -208,9 +240,9 @@ def _segments(tokens: list[str]) -> list[list[str]]:
 
 
 def _git_try(cwd: Path, *args: str, selectors: tuple[str, ...] = ()) -> str | None:
-    """Run one bounded git probe; None means it failed (fail open)."""
+    """Run one bounded git probe from cwd, replaying the original selectors; None means failure."""
     try:
-        result = subprocess.run(["git", "-C", str(cwd), *selectors, *args], capture_output=True,
+        result = subprocess.run(["git", *selectors, *args], cwd=str(cwd), capture_output=True,
                                 text=True, timeout=1, check=False)
         return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
@@ -247,8 +279,8 @@ def _safe_sink(tokens: list[str], cwd: Path) -> bool:
     return destination is not None and bool(_git_output(cwd, "check-ignore", "--", str(destination)))
 
 
-def _env_wrapped(args: list[str]) -> tuple[list[str], bool] | None:
-    """Return (command, came_from_-S_text) that env runs, or None when env only prints the environment."""
+def _env_wrapped(args: list[str]) -> tuple[int, list[str], bool] | None:
+    """Return (tokens consumed by env, tokens parsed from -S text, came from -S); None when env runs nothing."""
     skip = False
     for index, token in enumerate(args):
         if skip:
@@ -256,15 +288,15 @@ def _env_wrapped(args: list[str]) -> tuple[list[str], bool] | None:
         elif token in ("-u", "--unset", "-C", "--chdir"):
             skip = True
         elif token in ("-S", "--split-string"):
-            return (_tokens(args[index + 1]) + args[index + 2:], True) if index + 1 < len(args) else None
+            return (index + 2, _tokens(args[index + 1]), True) if index + 1 < len(args) else None
         elif token.startswith("--split-string="):
-            return _tokens(token.split("=", 1)[1]) + args[index + 1:], True
+            return index + 1, _tokens(token.split("=", 1)[1]), True
         elif token.startswith("-S") and len(token) > 2:
-            return _tokens(token[2:]) + args[index + 1:], True
+            return index + 1, _tokens(token[2:]), True
         elif token.startswith("-") or _ASSIGN.match(token):
             continue
         else:
-            return args[index:], False
+            return index, [], False
     return None
 
 
@@ -284,9 +316,7 @@ def _secret_seg(seg: _Seg, cwd: Path) -> bool:
     if index is None or Path(part[index]).stem == "sync_secret":
         return False
     name, sub = Path(part[index]).name, part[index + 1:]
-    redirected = any(t in (">", ">>", ">&", "&>", "&>>", ">|")
-                     and (part[i + 1:i + 2] or [""])[0] not in ("/dev/null", "1") for i, t in enumerate(part))
-    capture = seg.safe and not seg.piped and not redirected  # Only a plain $(...) capture is safe.
+    capture = seg.safe and not seg.piped and not _redirected(part)  # Only a plain $(...) capture is safe.
     joined = " ".join(_strip_embedded(t) for t in part)
     if (any(Path(t).name in _READERS for t in part) or part[index] == ".") and any(_env_path(t) for t in part):
         return True
@@ -341,24 +371,26 @@ def _secret_command(command: str, cwd: Path) -> bool:
     return any(_secret_seg(seg, cwd) for seg in _build(_tokens(command)))
 
 
-def _destructive_reason(repo: Path, selectors: tuple[str, ...] = ()) -> str:
+def _destructive_reason(cwd: Path, selectors: tuple[str, ...] = (), dynamic: bool = False) -> str:
     reason = "This git command discards local work."
-    unpushed = _git_try(repo, "rev-list", "--count", "@{u}..HEAD", selectors=selectors)
+    if dynamic:
+        return reason  # The repository cannot be probed from an unexpanded shell value.
+    unpushed = _git_try(cwd, "rev-list", "--count", "@{u}..HEAD", selectors=selectors)
     if unpushed is None:
-        unpushed = _git_try(repo, "rev-list", "--count", "HEAD", "--not", "--remotes", selectors=selectors)
-    status = _git_try(repo, "status", "--porcelain", selectors=selectors)
+        unpushed = _git_try(cwd, "rev-list", "--count", "HEAD", "--not", "--remotes", selectors=selectors)
+    status = _git_try(cwd, "status", "--porcelain", selectors=selectors)
     context = ([f"unpushed={unpushed}"] if unpushed is not None else []) + (
         [f"dirty={'yes' if status else 'no'}"] if status is not None else [])
     return f"{reason} Context: {' '.join(context)}." if context else reason
 
 
-def _commit_identity(repo: Path, inline_email: str, repo_args: list[str], domain: str,
+def _commit_identity(cwd: Path, inline_email: str, dynamic: bool, domain: str,
                      selectors: tuple[str, ...] = ()) -> GuardrailDecision | None:
-    if not inline_email and any("$" in arg for arg in repo_args):
+    if not inline_email and dynamic:
         return GuardrailDecision("deny", "git_commit_identity",
-                                 "A git -C, --git-dir or --work-tree path contains a shell variable; "
-                                 "write the path literally so the commit identity can be checked.")
-    email = inline_email or _git_output(repo, "config", "user.email", selectors=selectors)
+                                 "A git -C, --git-dir or --work-tree value contains a shell expansion; "
+                                 "write it literally so the commit identity can be checked.")
+    email = inline_email or _git_output(cwd, "config", "user.email", selectors=selectors)
     if not email.lower().endswith(domain.lower()):
         return GuardrailDecision("ask", "git_commit_identity",
                                  f"The commit email is {email or 'unset'}; the required domain is {domain}.")
@@ -374,30 +406,32 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
         except StopIteration:
             continue
         repo = cwd
-        inline_email, repo_args, selector_map = "", [], {}
+        inline_email, selector_args, selector_values = "", [], []
         while index < len(part) and part[index].startswith("-"):
-            option, key, value, step = part[index], None, "", 1
+            option, step = part[index], 1
             if option in ("-C", "-c", "--git-dir", "--work-tree") and index + 1 < len(part):
-                key, value, step = option, part[index + 1], 2
-            elif option.startswith(("--git-dir=", "--work-tree=")):
-                key, value = option.split("=", 1)
-            elif option.startswith("-C") and len(option) > 2:
-                key, value = "-C", option[2:]
-            if key in ("-C", "--git-dir", "--work-tree"):
-                repo_args.append(value)
-                path = (repo / value).resolve()
-                if key == "--git-dir":
-                    selector_map[key] = str(path)
+                value, step = part[index + 1], 2
+                if option == "-c":
+                    if value.lower().startswith("user.email="):
+                        inline_email = value.split("=", 1)[1]
                 else:
-                    repo = path
-                    if key == "--work-tree":
-                        selector_map[key] = str(path)
-            elif key == "-c" and value.lower().startswith("user.email="):
-                inline_email = value.split("=", 1)[1]
+                    selector_args += [option, value]
+                    selector_values.append(value)
+                    if option == "-C":
+                        repo = (repo / value).resolve()
+            elif option.startswith(("--git-dir=", "--work-tree=")):
+                selector_args.append(option)
+                selector_values.append(option.split("=", 1)[1])
+            elif option.startswith("-C") and len(option) > 2:
+                selector_args.append(option)
+                selector_values.append(option[2:])
+                repo = (repo / option[2:]).resolve()
             index += step
         if index >= len(part):
             continue
-        selectors = tuple(f"{key}={value}" for key, value in selector_map.items())
+        # Git resolves -C, --git-dir and --work-tree itself when the probes replay them in order.
+        selectors = tuple(selector_args)
+        dynamic = any("$" in value or "\x60" in value for value in selector_values)
         subcommand, args = part[index], part[index + 1:]
         if ((subcommand == "reset" and "--hard" in args)
                 or (subcommand == "clean" and any(
@@ -405,10 +439,10 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
                     for t in args))
                 or (subcommand == "checkout" and "--" in args and "." in args)
                 or (subcommand == "branch" and "-D" in args)):
-            pending = pending or GuardrailDecision("ask", "git_destructive", _destructive_reason(repo, selectors))
+            pending = pending or GuardrailDecision("ask", "git_destructive", _destructive_reason(cwd, selectors, dynamic))
             continue
         if subcommand == "commit" and spec.required_commit_email_domain:
-            decision = _commit_identity(repo, inline_email, repo_args, spec.required_commit_email_domain, selectors)
+            decision = _commit_identity(cwd, inline_email, dynamic, spec.required_commit_email_domain, selectors)
             if decision is not None and decision.action == "deny":
                 return decision
             pending = pending or decision
@@ -447,14 +481,15 @@ def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDec
             continue
         needs_branch = not refs or any(dest in ("HEAD", "") for dest in destinations)
         if not protected and needs_branch and not any(t in args for t in ("--all", "--mirror", "--tags")):
-            protected = _git_output(repo, "symbolic-ref", "--quiet", "--short", "HEAD",
-                                    selectors=selectors) in spec.protected_branches
+            # An unexpanded shell value cannot be probed, so a bare push is treated as protected.
+            protected = dynamic or _git_output(cwd, "symbolic-ref", "--quiet", "--short", "HEAD",
+                                               selectors=selectors) in spec.protected_branches
         if "--all" in args or "--mirror" in args or any("*" in r for r in refs):
             protected = True
         if protected:
             repo_name = repo.resolve().name
-            if spec.allow_push_main_repos:
-                toplevel = _git_output(repo, "rev-parse", "--show-toplevel", selectors=selectors)
+            if spec.allow_push_main_repos and not dynamic:
+                toplevel = _git_output(cwd, "rev-parse", "--show-toplevel", selectors=selectors)
                 if toplevel:
                     repo_name = Path(toplevel).name
             if repo_name not in spec.allow_push_main_repos:
