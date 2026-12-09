@@ -265,7 +265,7 @@ def _read_context_pct(
             last_model = ""
             with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
                 for line in handle:
-                    if "usage" not in line and "input_tokens" not in line:
+                    if "usage" not in line and "input_tokens" not in line and '"model"' not in line:
                         continue
                     try:
                         obj = json.loads(line)
@@ -417,6 +417,27 @@ def _find_recent_handoff(
 _TRANSCRIPT_SKIP_PREFIXES = ("<command-", "<local-command-", "<task-notification", "<system-reminder")
 
 
+def _user_record_text(obj: Any) -> str:
+    """Return the user text of one transcript record (Claude `user` or Codex `response_item`)."""
+    if not isinstance(obj, dict):
+        return ""
+    rec_type = obj.get("type")
+    content: Any = None
+    if rec_type == "user":
+        msg = obj.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+    elif rec_type == "response_item":
+        payload = obj.get("payload")
+        if isinstance(payload, dict) and payload.get("role") == "user":
+            content = payload.get("content")
+    if isinstance(content, list):
+        content = "\n".join(
+            str(block.get("text") or "") for block in content
+            if isinstance(block, dict) and block.get("type") in ("text", "input_text")
+        )
+    return content if isinstance(content, str) else ""
+
+
 def _recent_user_messages(transcript_path: str, limit: int = 6) -> list[str]:
     if not transcript_path or not os.path.isfile(transcript_path):
         return []
@@ -428,18 +449,7 @@ def _recent_user_messages(transcript_path: str, limit: int = 6) -> list[str]:
                     obj = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(obj, dict) or obj.get("type") != "user":
-                    continue
-                msg = obj.get("message")
-                content = msg.get("content") if isinstance(msg, dict) else None
-                if isinstance(content, list):
-                    content = "\n".join(
-                        str(b.get("text") or "") for b in content
-                        if isinstance(b, dict) and b.get("type") == "text"
-                    )
-                if not isinstance(content, str):
-                    continue
-                text = content.strip()
+                text = _user_record_text(obj).strip()
                 if not text or text.startswith(_TRANSCRIPT_SKIP_PREFIXES):
                     continue
                 messages.append(" ".join(text.split())[:200])

@@ -473,6 +473,19 @@ class ContextWindowAndTelemetryTests(unittest.TestCase):
         os.environ["PITLOOP_CONTEXT_WINDOW"] = "0"
         self.assertEqual(self.pct(), 58)
 
+    def test_model_only_assistant_record_updates_window_model(self):
+        rows = [
+            {"type": "assistant", "message": {"model": "model-a", "usage": {"input_tokens": 360_000}}},
+            {"type": "assistant", "message": {"model": "model-b", "content": "no usage here"}},
+        ]
+        self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        self.settings.write_text(json.dumps({"modelSettings": {
+            "model-a": {"autoCompactWindow": 900_000}, "model-b": {"autoCompactWindow": 620_000}}}))
+        self.assertEqual(self.pct(), 58)  # window of the latest model (b), tokens of the last usage record
+        rows[1]["message"]["model"] = "model-a"
+        self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        self.assertEqual(self.pct(), 40)
+
     def test_bad_settings_fail_open_to_default(self):
         _write_transcript(self.transcript, model="model-x", tokens=360_000)
         for body in ("{not json", json.dumps([]), json.dumps({"modelSettings": []}),
@@ -654,6 +667,36 @@ class HandoffDiscoveryTests(unittest.TestCase):
             "WARNING: Pitloop auto-rollover fell back to an auto-generated stub (no handoff file was found at `"))
         self.assertIn("Recover locked rulings from your handoff directory or STATUS.md before acting.", banner)
         self.assertIn("real request number 7", banner)
+
+    def test_codex_transcript_user_text_reaches_fallback_and_restored_context(self):
+        def item(role, content):
+            return {"type": "response_item", "payload": {"type": "message", "role": role, "content": content}}
+
+        rows = [
+            {"type": "session_meta", "payload": {"id": "x"}},
+            item("user", [{"type": "input_text", "text": "<system-reminder>skip</system-reminder>"}]),
+            item("user", [{"type": "input_text", "text": "codex request alpha"}]),
+            item("assistant", [{"type": "output_text", "text": "assistant reply must not appear"}]),
+            item("user", [{"type": "text", "text": "codex request beta " + "q" * 300}]),
+            item("user", "codex string request gamma"),
+            {"type": "response_item", "payload": {"type": "function_call", "role": "user", "content": 5}},
+        ]
+        self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        self.assertEqual(self.stop()["decision"], "block")
+        self.assertEqual(self.stop(), {})
+        data = self.pending()
+        self.assertTrue(data["is_fallback"])
+        text = Path(data["handoff_path"]).read_text(encoding="utf-8")
+        for expected in ("codex request alpha", "codex request beta", "codex string request gamma"):
+            self.assertIn(expected, text)
+        for unwanted in ("skip", "assistant reply must not appear"):
+            self.assertNotIn(unwanted, text)
+        beta = next(l for l in text.splitlines() if "codex request beta" in l)
+        self.assertLessEqual(len(beta), 202)
+        banner = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(banner.startswith("WARNING: Pitloop auto-rollover fell back"))
+        self.assertIn("codex request alpha", banner)
+        self.assertIn("codex string request gamma", banner)
 
     def test_fallback_without_transcript_still_warns(self):
         self.stop()
