@@ -176,7 +176,7 @@ class ClaudeAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
     ) -> LaunchPlan:
-        model = contract.model or self.default_model
+        model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         harness_args = (*model_cli_args(model), "--effort", effort)
         prompt_args = (prompt_text,) if prompt_text else ()
@@ -219,7 +219,7 @@ class CodexAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
     ) -> LaunchPlan:
-        model = contract.model or self.default_model
+        model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
@@ -270,7 +270,7 @@ class AgyAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
     ) -> LaunchPlan:
-        model = contract.model or self.default_model
+        model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = ("--sandbox", "--mode", "accept-edits") if restricted else ("--mode", "auto")
         harness_args = (*model_cli_args(model), "--effort", effort, *sandbox_args)
@@ -320,7 +320,7 @@ class GeminiAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
     ) -> LaunchPlan:
-        model = contract.model or self.default_model
+        model = self.default_model if contract.model is None else contract.model
         approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
         harness_args = (*model_cli_args(model), *approval_args)
         prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
@@ -368,7 +368,7 @@ class CustomHarnessAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
     ) -> LaunchPlan:
-        model = contract.model or self.default_model
+        model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         if restricted and not self._spec.restricted_argv_template:
             raise ValueError(

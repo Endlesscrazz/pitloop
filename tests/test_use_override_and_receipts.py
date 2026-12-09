@@ -936,5 +936,64 @@ class CutPlannerPaneTests(CliFlowCase):
         self.assertNotIn("planner-pane", prompt.read_text(encoding="utf-8"))
 
 
+class AutofixRepairModelArgsTests(unittest.TestCase):
+    """The unattended repair dispatcher must never pass `--model auto` to a harness CLI."""
+
+    PROMPT = "repair the failing check"
+
+    def dispatch(self, executor, model, *, restricted):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        wt = Path(tmp.name) / "wt"
+        wt.mkdir()
+        task = mock.Mock(
+            project="repo-alpha", task_id="task-001", repo_root=tmp.name, goal="repair",
+            base_ref="main", base_sha="a" * 40, branch="ocx/task-001", worktree=str(wt),
+            acceptance_cmd=None, allowed_paths=(), tier=2, executor=executor, model=model,
+        )
+        machine = mock.MagicMock()
+        machine.__enter__.return_value = machine
+        machine.find_task.return_value = task
+        captured = {}
+
+        def fake_loop(_machine, current, *, repair_dispatcher, **_kwargs):
+            captured["code"] = repair_dispatcher(current, self.PROMPT, 1)
+            return mock.Mock(passed=True, to_dict=lambda: {}, project="repo-alpha",
+                             task_id="task-001", rounds_used=1, final_state="x", summary="")
+
+        arguments = mock.Mock(
+            db=Path(tmp.name) / "ocx.db", state_out=Path(tmp.name) / "state.json",
+            task_id="task-001", project="repo-alpha", restricted=restricted,
+            max_rounds=1, timeout=5, json=True, override_reason=None, config_path=None,
+        )
+        with mock.patch.object(cli, "load_config", return_value=mock.Mock(harnesses={})), \
+             mock.patch.object(cli, "_open_machine", return_value=machine), \
+             mock.patch.object(cli, "run_autofix_loop", side_effect=fake_loop), \
+             mock.patch.object(cli, "run_guarded_host_repair", return_value=0) as repair, \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli._autofix(arguments)
+        self.assertEqual(captured["code"], 0)
+        repair.assert_called_once()
+        return list(repair.call_args[0][0]), repair.call_args
+
+    def test_auto_omits_model_and_explicit_keeps_it_for_all_harnesses(self):
+        for executor in ("codex", "gemini", "agy", "claude"):
+            for restricted in (False, True):
+                with self.subTest(executor=executor, restricted=restricted):
+                    auto_cmd, _ = self.dispatch(executor, "auto", restricted=restricted)
+                    self.assertNotIn("--model", auto_cmd)
+                    self.assertTrue(any(self.PROMPT in tok for tok in auto_cmd) or executor == "codex")
+                    explicit_cmd, call = self.dispatch(executor, "gpt-6-astra", restricted=restricted)
+                    index = explicit_cmd.index("--model")
+                    self.assertEqual(explicit_cmd[index + 1], "gpt-6-astra")
+                    if executor == "codex":
+                        self.assertEqual(call.kwargs["stdin_text"], self.PROMPT)
+                    else:
+                        self.assertTrue(any(self.PROMPT in tok for tok in explicit_cmd))
+                    if restricted and executor == "codex":
+                        self.assertIn("workspace-write", explicit_cmd)
+                        self.assertIn("workspace-write", auto_cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

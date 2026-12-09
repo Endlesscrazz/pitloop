@@ -292,18 +292,29 @@ class AutoModelOmissionTests(unittest.TestCase):
                     self.assertEqual(end, start + 1)
                     self.assertIn(self.PROMPT, plan.herdr_args[start])
 
-    def test_empty_model_uses_adapter_default(self):
-        # An empty contract model falls back to the adapter default, which is explicit.
+    def test_empty_model_omits_flag_and_keeps_prompt_slot(self):
+        for adapter in self.adapters():
+            for model in ("", "  "):
+                with self.subTest(adapter=adapter.kind, model=model):
+                    plan = self.plan(adapter, model)
+                    self.assertNotIn("--model", plan.argv)
+                    self.assertNotIn("--model", plan.herdr_args)
+                    start, end = plan.herdr_prompt_slot
+                    self.assertEqual(end, start + 1)
+                    self.assertIn(self.PROMPT, plan.herdr_args[start])
+
+    def test_none_model_uses_adapter_default(self):
         for adapter in self.adapters():
             with self.subTest(adapter=adapter.kind):
-                plan = self.plan(adapter, "")
+                plan = self.plan(adapter, None)
                 self.assertEqual(plan.model, adapter.default_model)
-                self.assertIn("--model", plan.argv)
+                index = plan.argv.index("--model")
+                self.assertEqual(plan.argv[index + 1], adapter.default_model)
 
     def test_auto_as_adapter_default_omits_flag(self):
         for adapter in (ClaudeAdapter("auto"), AgyAdapter("auto"), GeminiAdapter("auto")):
             with self.subTest(adapter=adapter.kind):
-                plan = self.plan(adapter, "")
+                plan = self.plan(adapter, None)
                 self.assertNotIn("--model", plan.argv)
                 self.assertEqual(plan.model, "auto")
 
