@@ -12,6 +12,7 @@ from ocx.config import (
     default_config_path,
     load_config,
     resolve_project_defaults,
+    resolve_project_receipts_dir,
     resolve_project_review_spec,
     save_config,
     save_default_config,
@@ -331,14 +332,56 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "projects.repo-alpha"):
                     load_config(self.path)
 
+    def test_project_verify_timeout_and_receipts_dir_are_accepted(self):
+        for overrides in ({"verify_timeout_sec": 600, "receipts_dir": "artifacts/receipts"},
+                          {"verify_timeout_sec": 0.5, "receipts_dir": "~/receipts"},
+                          {"verify_timeout_sec": None, "receipts_dir": None}):
+            with self.subTest(overrides=overrides):
+                self.write_config({"projects": {"repo-alpha": overrides}})
+                config = load_config(self.path)
+                resolved = resolve_project_defaults(config, "repo-alpha")
+                self.assertEqual(resolved["verify_timeout_sec"], overrides["verify_timeout_sec"])
+                self.assertEqual(resolved["receipts_dir"], overrides["receipts_dir"])
+
+    def test_invalid_project_verify_timeout_and_receipts_dir(self):
+        for setting, values in (("verify_timeout_sec", [0, -1, -0.5, True, False, "60", [], float("inf"), float("nan")]),
+                                ("receipts_dir", ["", "   ", 3, True, [], {}])):
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    self.path.write_text(json.dumps({"projects": {"repo-alpha": {setting: value}}}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"projects.repo-alpha.{setting}"):
+                        load_config(self.path)
+
+    def test_resolve_project_receipts_dir_expands_home_and_anchors_relative_paths(self):
+        config = OcxConfig(projects={
+            "rel": {"receipts_dir": "artifacts/receipts"}, "abs": {"receipts_dir": "/var/receipts"},
+            "home": {"receipts_dir": "~/receipts"}, "none": {}})
+        self.assertEqual(resolve_project_receipts_dir(config, "rel", "/work/repo-alpha"),
+                         Path("/work/repo-alpha/artifacts/receipts"))
+        self.assertEqual(resolve_project_receipts_dir(config, "abs", "/work/repo-alpha"), Path("/var/receipts"))
+        self.assertEqual(resolve_project_receipts_dir(config, "home", "/work/repo-alpha"),
+                         Path(os.path.expanduser("~/receipts")))
+        self.assertIsNone(resolve_project_receipts_dir(config, "none", "/work/repo-alpha"))
+        self.assertIsNone(resolve_project_receipts_dir(config, None, "/work/repo-alpha"))
+
+    def test_protected_remote_patterns_default_and_override(self):
+        self.assertEqual(GuardrailsSpec().protected_remote_patterns, ("wave/*", "release/*", "stage/*", "integ/*"))
+        self.write_config({"guardrails": {"protected_remote_patterns": ["hotfix/*"]}})
+        self.assertEqual(load_config(self.path).guardrails.protected_remote_patterns, ("hotfix/*",))
+        self.write_config({"guardrails": {"protected_remote_patterns": "wave/*"}})
+        with self.assertRaises(ValueError):
+            load_config(self.path)
+
     def test_resolve_project_defaults_does_not_mutate_configuration(self):
         config = OcxConfig(default_executor="codex", default_tier=1, projects={
             "repo-alpha": {"executor": "claude", "model": "worker-model", "acceptance_cmd": "python3 -m unittest"}})
         self.assertEqual(resolve_project_defaults(config, None), {
-            "executor": "codex", "tier": 1, "model": None, "acceptance_cmd": None})
+            "executor": "codex", "tier": 1, "model": None, "acceptance_cmd": None,
+            "verify_timeout_sec": None, "receipts_dir": None})
         self.assertEqual(resolve_project_defaults(config, "missing"), resolve_project_defaults(config, None))
         resolved = resolve_project_defaults(config, "repo-alpha")
-        self.assertEqual(resolved, {"executor": "claude", "tier": 1, "model": "worker-model", "acceptance_cmd": "python3 -m unittest"})
+        self.assertEqual(resolved, {"executor": "claude", "tier": 1, "model": "worker-model", "acceptance_cmd": "python3 -m unittest",
+                                    "verify_timeout_sec": None, "receipts_dir": None})
         resolved["executor"] = "codex"
         self.assertEqual(config.projects["repo-alpha"]["executor"], "claude")
 

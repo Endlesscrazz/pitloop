@@ -226,7 +226,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review"}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir"}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
@@ -235,6 +235,20 @@ def _parse_config(payload: Any) -> OcxConfig:
             _integer(overrides["tier"], f"projects.{project}.tier", 1, 3)
         if "review" in overrides:
             _review_overrides(overrides["review"], f"projects.{project}.review")
+        timeout = overrides.get("verify_timeout_sec")
+        if timeout is not None:
+            timeout_message = f"projects.{project}.verify_timeout_sec must be a positive finite number or null"
+            if type(timeout) not in (int, float):
+                raise ValueError(timeout_message)
+            try:
+                finite = math.isfinite(float(timeout))
+            except OverflowError:
+                finite = False
+            if not finite or timeout <= 0:
+                raise ValueError(timeout_message)
+        receipts_dir = overrides.get("receipts_dir")
+        if receipts_dir is not None and (not isinstance(receipts_dir, str) or not receipts_dir.strip()):
+            raise ValueError(f"projects.{project}.receipts_dir must be a non-empty string or null")
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
@@ -380,7 +394,22 @@ def resolve_project_review_spec(config: OcxConfig, project: str | None) -> Revie
 
 def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str, Any]:
     resolved = {"executor": config.default_executor, "tier": config.default_tier,
-                "acceptance_cmd": None, "model": None}
+                "acceptance_cmd": None, "model": None,
+                "verify_timeout_sec": None, "receipts_dir": None}
     if project is not None:
         resolved.update(deepcopy(config.projects.get(project, {})))
     return resolved
+
+
+def resolve_project_receipts_dir(config: OcxConfig, project: str | None, repo_root: str | Path) -> Path | None:
+    """Return the configured per-project receipts directory as an absolute path, or None.
+
+    ``~`` is expanded; a relative path is resolved against the task's repository root.
+    """
+    raw = resolve_project_defaults(config, project).get("receipts_dir")
+    if raw is None:
+        return None
+    path = Path(str(raw).strip()).expanduser()
+    if not path.is_absolute():
+        path = Path(repo_root) / path
+    return Path(os.path.abspath(path))

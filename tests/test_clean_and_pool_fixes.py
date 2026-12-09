@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -274,6 +275,300 @@ class PoolPaneMappingTests(unittest.TestCase):
             self.assertEqual(by_id["w1:p31"]["ocx_state"], "running")
             self.assertNotIn("ocx_task_id", by_id["w1:p3E"])
             self.assertNotIn("ocx_task_id", by_id["w1:p3F"])
+
+
+class _RepoWithOriginCase(unittest.TestCase):
+    """Real repository plus a local bare origin; hermetic config via OCX_CONFIG_PATH."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = _make_repo(self.root)
+        self.origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(self.origin)], capture_output=True, check=True)
+        _git(self.repo, "remote", "add", "origin", str(self.origin))
+        _git(self.repo, "push", "origin", "main")
+        self.db = self.root / "ocx.db"
+        self.state = self.root / "state.json"
+        self.config_path = self.root / "config.json"
+        self.config_path.write_text("{}", encoding="utf-8")
+        patcher = patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.config_path), "OCX_DISABLE_AUTO_SYNC": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["--db", str(self.db), "--state-out", str(self.state), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def cut(self, task_id: str, *extra: str) -> tuple[Path, str]:
+        code, out, err = self.run_cli("cut", task_id, "--repo", str(self.repo), "--goal", task_id, "--json", *extra)
+        self.assertEqual(code, 0, err)
+        task = json.loads(out)["task"]
+        return Path(task["worktree"]), task["branch"]
+
+    def commit_in(self, worktree: Path, name: str) -> None:
+        (worktree / name).write_text(name, encoding="utf-8")
+        _git(worktree, "add", name)
+        _git(worktree, "commit", "-m", f"add {name}")
+
+    def remote_branches(self) -> set[str]:
+        out = _git(self.repo, "ls-remote", "--heads", "origin")
+        return {line.split("\t")[1].removeprefix("refs/heads/") for line in out.splitlines()}
+
+    def task_state(self, task_id: str) -> str:
+        with TaskStateMachine(self.db, self.state) as sm:
+            return sm.find_task(task_id).state
+
+
+class CleanDeleteRemoteTests(_RepoWithOriginCase):
+    def push_and_merge(self, task_id: str, *extra: str) -> tuple[Path, str]:
+        worktree, branch = self.cut(task_id, *extra)
+        self.commit_in(worktree, f"{task_id}.txt")
+        _git(worktree, "push", "origin", branch)
+        _git(self.repo, "merge", "--no-ff", branch, "-m", f"merge {task_id}")
+        return worktree, branch
+
+    def test_delete_remote_removes_merged_branch_and_dry_run_does_not(self) -> None:
+        worktree, branch = self.push_and_merge("pkt-merged")
+        code, out, err = self.run_cli("clean", "pkt-merged", "--into", "main", "--delete-remote", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        preview = json.loads(out)
+        self.assertTrue(preview["remote"]["would_delete_remote"])
+        self.assertIn(branch, self.remote_branches())
+        self.assertTrue(worktree.is_dir())
+        code, out, err = self.run_cli("clean", "pkt-merged", "--into", "main", "--delete-remote", "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["remote"]["remote_branch_deleted"])
+        self.assertEqual(payload["remote"]["remote_proof"], "merged")
+        self.assertNotIn(branch, self.remote_branches())
+        self.assertIn("main", self.remote_branches())
+        self.assertEqual(self.task_state("pkt-merged"), "archived")
+
+    def test_without_flag_remote_branch_is_left_alone(self) -> None:
+        _, branch = self.push_and_merge("pkt-optin")
+        code, _, err = self.run_cli("clean", "pkt-optin", "--into", "main", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertIn(branch, self.remote_branches())
+
+    def test_force_does_not_bypass_missing_proof(self) -> None:
+        worktree, branch = self.cut("pkt-unproven")
+        self.commit_in(worktree, "unmerged.txt")
+        _git(worktree, "push", "origin", branch)
+        for flags in (("--dry-run",), ()):
+            code, _, err = self.run_cli("clean", "pkt-unproven", "--into", "main", "--force", "--delete-remote", *flags)
+            self.assertEqual(code, 1)
+            self.assertIn("no_merge_or_tag_proof", err)
+        self.assertIn(branch, self.remote_branches())
+        self.assertTrue(worktree.is_dir())
+        self.assertEqual(_git(self.repo, "rev-parse", "--verify", branch), _git(worktree, "rev-parse", "HEAD"))
+        self.assertNotEqual(self.task_state("pkt-unproven"), "archived")
+
+    def test_tag_on_remote_sha_allows_deleting_unmerged_branch(self) -> None:
+        worktree, branch = self.cut("pkt-tagged")
+        self.commit_in(worktree, "tagged.txt")
+        _git(worktree, "push", "origin", branch)
+        _git(worktree, "tag", "archive-pkt-tagged")
+        code, out, err = self.run_cli("clean", "pkt-tagged", "--into", "main", "--force", "--delete-remote", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["remote"]["remote_proof"], "tagged")
+        self.assertNotIn(branch, self.remote_branches())
+
+    def test_protected_branches_survive_even_with_force(self) -> None:
+        self.config_path.write_text(json.dumps({"guardrails": {"protected_branches": ["team/frozen"]}}), encoding="utf-8")
+        for index, name in enumerate(("wave/r1-hotfix", "release/v1", "stage/x", "integ/x", "team/frozen")):
+            task_id = f"pkt-prot-{index}"
+            worktree, branch = self.push_and_merge(task_id, "--branch", name)
+            self.assertEqual(branch, name)
+            code, _, err = self.run_cli("clean", task_id, "--into", "main", "--force", "--delete-remote")
+            self.assertEqual(code, 1, name)
+            self.assertIn("protected_", err)
+            self.assertIn(name, self.remote_branches())
+            self.assertTrue(worktree.is_dir())
+
+    def test_missing_remote_branch_is_reported_without_error(self) -> None:
+        worktree, branch = self.cut("pkt-local-only")
+        _git(self.repo, "merge", "--no-ff", branch, "-m", "merge", "--allow-unrelated-histories")
+        code, out, err = self.run_cli("clean", "pkt-local-only", "--into", "main", "--delete-remote", "--json")
+        self.assertEqual(code, 0, err)
+        remote = json.loads(out)["remote"]
+        self.assertFalse(remote["remote_branch_deleted"])
+        self.assertEqual(remote["remote_skipped_reason"], "remote_not_found")
+
+    def test_sweep_deletes_proven_remote_and_skips_unproven_with_reason(self) -> None:
+        _, good_branch = self.push_and_merge("pkt-sweep-good")
+        worktree, ahead_branch = self.push_and_merge("pkt-sweep-ahead")
+        self.commit_in(worktree, "remote-extra.txt")
+        _git(worktree, "push", "origin", ahead_branch)
+        _git(worktree, "reset", "--hard", "HEAD~1")
+        code, out, err = self.run_cli("clean", "--merged", "--into", "main", "--delete-remote", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        preview = {item["task_id"]: item["remote"] for item in json.loads(out)["cleaned"]}
+        self.assertTrue(preview["pkt-sweep-good"]["would_delete_remote"])
+        self.assertEqual(preview["pkt-sweep-ahead"]["remote_skipped_reason"], "no_merge_or_tag_proof")
+        self.assertTrue({good_branch, ahead_branch} <= self.remote_branches())
+        code, out, err = self.run_cli("clean", "--merged", "--into", "main", "--delete-remote", "--json")
+        self.assertEqual(code, 0, err)
+        result = {item["task_id"]: item["remote"] for item in json.loads(out)["cleaned"]}
+        self.assertTrue(result["pkt-sweep-good"]["remote_branch_deleted"])
+        self.assertFalse(result["pkt-sweep-ahead"]["remote_branch_deleted"])
+        self.assertEqual(result["pkt-sweep-ahead"]["remote_skipped_reason"], "no_merge_or_tag_proof")
+        self.assertEqual(self.remote_branches() & {good_branch, ahead_branch}, {ahead_branch})
+
+
+class CleanMissingBranchTests(_RepoWithOriginCase):
+    def drop_local_branch(self, task_id: str, *, keep_worktree: bool, push: bool = False) -> Path:
+        worktree, branch = self.cut(task_id)
+        if push:
+            _git(worktree, "push", "origin", branch)
+        if keep_worktree:
+            _git(worktree, "checkout", "--detach")
+        else:
+            _git(self.repo, "worktree", "remove", "--force", str(worktree))
+        _git(self.repo, "branch", "-D", branch)
+        return worktree
+
+    def rows(self, *argv: str) -> dict[str, dict]:
+        code, out, err = self.run_cli("clean", *argv, "--json")
+        self.assertEqual(code, 0, err)
+        return {row["task_id"]: row for row in json.loads(out)["missing"]}
+
+    def build_scenarios(self) -> dict[str, Path]:
+        worktrees = {
+            "gone-ok": self.drop_local_branch("gone-ok", keep_worktree=False),
+            "gone-remote": self.drop_local_branch("gone-remote", keep_worktree=False, push=True),
+            "gone-dirty": self.drop_local_branch("gone-dirty", keep_worktree=True),
+            "gone-clean-wt": self.drop_local_branch("gone-clean-wt", keep_worktree=True),
+            "gone-running": self.drop_local_branch("gone-running", keep_worktree=False),
+        }
+        (worktrees["gone-dirty"] / "scratch.txt").write_text("uncommitted", encoding="utf-8")
+        with TaskStateMachine(self.db, self.state) as sm:
+            sm.transition_task("demo", "gone-running", "running", source="test")
+        self.cut("still-here")
+        return worktrees
+
+    def test_check_missing_reports_only_rows_without_local_branch(self) -> None:
+        self.build_scenarios()
+        rows = self.rows("--check-missing")
+        self.assertEqual(set(rows), {"gone-ok", "gone-remote", "gone-dirty", "gone-clean-wt", "gone-running"})
+        self.assertTrue(rows["gone-ok"]["eligible_to_prune"])
+        self.assertFalse(rows["gone-ok"]["worktree_exists"])
+        self.assertFalse(rows["gone-ok"]["remote_branch_exists"])
+        self.assertFalse(rows["gone-remote"]["eligible_to_prune"])
+        self.assertTrue(rows["gone-remote"]["remote_branch_exists"])
+        self.assertFalse(rows["gone-dirty"]["eligible_to_prune"])
+        self.assertTrue(rows["gone-dirty"]["worktree_dirty"])
+        self.assertTrue(rows["gone-clean-wt"]["eligible_to_prune"])
+        self.assertTrue(rows["gone-clean-wt"]["worktree_exists"])
+        self.assertFalse(rows["gone-running"]["eligible_to_prune"])
+        self.assertEqual(rows["gone-running"]["state"], "running")
+        for task_id in rows:
+            self.assertNotEqual(self.task_state(task_id), "archived")
+
+    def test_check_missing_text_output_lists_rows(self) -> None:
+        self.build_scenarios()
+        code, out, err = self.run_cli("clean", "--check-missing", "--project", "demo")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Missing-branch rows: 5 · eligible: 2", out)
+        code, out, _ = self.run_cli("clean", "--check-missing", "--project", "other-project")
+        self.assertIn("Missing-branch rows: 0", out)
+
+    def test_prune_missing_dry_run_does_not_mutate(self) -> None:
+        worktrees = self.build_scenarios()
+        rows = self.rows("--prune-missing", "--dry-run")
+        self.assertTrue(rows["gone-ok"]["eligible_to_prune"])
+        self.assertFalse(any(row["pruned"] for row in rows.values()))
+        for task_id in rows:
+            self.assertNotEqual(self.task_state(task_id), "archived")
+        self.assertTrue(worktrees["gone-clean-wt"].is_dir())
+
+    def test_prune_missing_archives_only_eligible_rows(self) -> None:
+        worktrees = self.build_scenarios()
+        rows = self.rows("--prune-missing")
+        self.assertEqual({tid for tid, row in rows.items() if row["pruned"]}, {"gone-ok", "gone-clean-wt"})
+        self.assertEqual(self.task_state("gone-ok"), "archived")
+        self.assertEqual(self.task_state("gone-clean-wt"), "archived")
+        self.assertFalse(worktrees["gone-clean-wt"].exists())
+        self.assertTrue(rows["gone-clean-wt"]["worktree_removed"])
+        for task_id in ("gone-remote", "gone-dirty", "gone-running", "still-here"):
+            self.assertNotEqual(self.task_state(task_id), "archived", task_id)
+        self.assertTrue(worktrees["gone-dirty"].is_dir())
+        self.assertEqual((worktrees["gone-dirty"] / "scratch.txt").read_text(encoding="utf-8"), "uncommitted")
+        self.assertEqual(self.rows("--check-missing").keys(), {"gone-remote", "gone-dirty", "gone-running"})
+
+    def test_missing_flags_are_mutually_exclusive_with_other_modes(self) -> None:
+        self.cut("some-task")
+        for argv in (("some-task", "--check-missing"), ("--merged", "--prune-missing"),
+                     ("--check-missing", "--prune-missing"), ("--check-missing", "--delete-remote")):
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_cli("clean", *argv)
+                self.assertEqual(code, 1)
+
+
+class ProjectVerifyConfigTests(_RepoWithOriginCase):
+    def configure(self, **project_settings: object) -> None:
+        self.config_path.write_text(json.dumps({"projects": {"demo": project_settings}}), encoding="utf-8")
+
+    def cut_committed(self, task_id: str) -> Path:
+        worktree, _ = self.cut(task_id, "--acceptance", "printf acceptance-output")
+        self.commit_in(worktree, "feature.txt")
+        return worktree
+
+    def verify_timeout_used(self, *extra: str) -> float:
+        from ocx import cli as cli_module
+
+        real = cli_module.run_verification
+        with patch.object(cli_module, "run_verification", wraps=real) as spy:
+            code, _, err = self.run_cli("verify", "pkt-v", "--json", *extra)
+        self.assertEqual(code, 0, err)
+        return spy.call_args.kwargs["timeout_sec"]
+
+    def test_project_timeout_is_used_unless_cli_flag_is_given(self) -> None:
+        self.cut_committed("pkt-v")
+        self.assertEqual(self.verify_timeout_used(), 120.0)
+        self.configure(verify_timeout_sec=600)
+        self.assertEqual(self.verify_timeout_used(), 600)
+        self.assertEqual(self.verify_timeout_used("--timeout", "45"), 45.0)
+
+    def test_receipts_dir_holds_receipt_sidecar_and_logs_and_survives_clean(self) -> None:
+        self.configure(receipts_dir="artifacts/receipts")
+        worktree = self.cut_committed("pkt-r")
+        relative = self.repo / "artifacts" / "receipts"
+        code, out, err = self.run_cli("verify", "pkt-r", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["receipt_path"], str(relative / "pkt-r.receipt.json"))
+        self.assertTrue((relative / "pkt-r.receipt.json").is_file())
+        self.assertTrue((relative / "pkt-r.receipt.json.sha256").is_file())
+        self.assertIn("acceptance-output", (relative / "pkt-r.verify-acceptance.log").read_text(encoding="utf-8"))
+        self.assertFalse((worktree.parent / "pkt-r.receipt.json").exists())
+        self.assertFalse((worktree.parent / "pkt-r.verify-acceptance.log").exists())
+        code, out, err = self.run_cli("accept", "pkt-r", "--reason", "named checks passed", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["receipt_path"], str(relative / "pkt-r.receipt.json"))
+        receipt = json.loads((relative / "pkt-r.receipt.json").read_text(encoding="utf-8"))
+        self.assertIn("verify", receipt)
+        self.assertTrue(receipt["review"]["accepted_on_named_checks"])
+        _git(self.repo, "merge", "--no-ff", "ocx/pkt-r", "-m", "merge")
+        code, _, err = self.run_cli("clean", "pkt-r", "--into", "main", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(worktree.exists())
+        for name in ("pkt-r.receipt.json", "pkt-r.receipt.json.sha256", "pkt-r.verify-acceptance.log"):
+            self.assertTrue((relative / name).is_file(), name)
+
+    def test_absolute_receipts_dir_and_explicit_receipt_out_precedence(self) -> None:
+        absolute = self.root / "elsewhere"
+        self.configure(receipts_dir=str(absolute))
+        self.cut_committed("pkt-a")
+        code, _, err = self.run_cli("verify", "pkt-a", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertTrue((absolute / "pkt-a.receipt.json").is_file())
+        explicit = self.root / "explicit.receipt.json"
+        code, _, err = self.run_cli("verify", "pkt-a", "--json", "--receipt-out", str(explicit))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(explicit.is_file())
 
 
 if __name__ == "__main__":

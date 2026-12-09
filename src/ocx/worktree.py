@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import fnmatch
 import os
 from pathlib import Path
 import shlex
@@ -226,6 +227,216 @@ def remove_worktree(
         deleted_branch = True
     _git(repo_root, "worktree", "prune")
     return {"removed_worktree": path_exists, "deleted_branch": deleted_branch, "branch": branch}
+
+
+DEFAULT_PROTECTED_REMOTE_PATTERNS = ("wave/*", "release/*", "stage/*", "integ/*")
+ALWAYS_PROTECTED_BRANCHES = ("main", "master")
+ACTIVE_TASK_STATES = frozenset({"running", "verifying", "reviewing"})
+
+
+def _normalize_branch(branch: str) -> str:
+    return branch.removeprefix("refs/heads/")
+
+
+def remote_branch_protection(
+    branch: str,
+    protected_branches: Sequence[str] = (),
+    protected_patterns: Sequence[str] = DEFAULT_PROTECTED_REMOTE_PATTERNS,
+) -> str | None:
+    """Return a refusal reason when a branch must never be deleted on the remote."""
+    name = _normalize_branch(branch)
+    protected = {*ALWAYS_PROTECTED_BRANCHES, *(_normalize_branch(item) for item in protected_branches)}
+    if name in protected:
+        return "protected_branch"
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in protected_patterns):
+        return "protected_pattern"
+    return None
+
+
+def resolve_remote_branch_sha(
+    repo_root: Path, branch: str, remote: str = "origin",
+) -> tuple[str | None, str]:
+    """Resolve a remote branch tip; returns (sha or None, source).
+
+    Source is "ls-remote" when the remote answered, "tracking-ref" when only the local
+    remote-tracking ref was available, and "unavailable" when neither could answer.
+    """
+    ref = f"refs/heads/{_normalize_branch(branch)}"
+    listing = _git(repo_root, "ls-remote", "--heads", remote, ref, allowed_codes=(0, 1, 2, 128))
+    if listing.returncode == 0:
+        for line in listing.stdout.splitlines():
+            sha, _, name = line.partition("\t")
+            if name.strip() == ref and sha.strip():
+                return sha.strip(), "ls-remote"
+        return None, "ls-remote"
+    tracking = _git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{_normalize_branch(branch)}",
+        allowed_codes=(0, 1),
+    )
+    if tracking.returncode == 0 and tracking.stdout.strip():
+        return tracking.stdout.strip(), "tracking-ref"
+    return None, "unavailable"
+
+
+def check_remote_branch_deletable(
+    repo_root: Path,
+    branch: str,
+    *,
+    merge_target: str,
+    protected_branches: Sequence[str] = (),
+    protected_patterns: Sequence[str] = DEFAULT_PROTECTED_REMOTE_PATTERNS,
+    remote: str = "origin",
+) -> dict[str, Any]:
+    """Decide whether a remote branch may be deleted. Never raises for a refusal.
+
+    The result always carries ``deletable``, ``reason`` (None when deletable), ``remote_sha``
+    and ``proof`` ("merged" or "tagged" when proven). Force never changes this verdict.
+    """
+    repo_root = resolve_repo_root(repo_root)
+    result: dict[str, Any] = {
+        "remote": remote, "branch": branch, "deletable": False, "reason": None,
+        "remote_sha": None, "proof": None, "merge_target": merge_target,
+    }
+    protection = remote_branch_protection(branch, protected_branches, protected_patterns)
+    if protection is not None:
+        result["reason"] = protection
+        return result
+    _validate_branch(repo_root, branch)
+    remote_sha, source = resolve_remote_branch_sha(repo_root, branch, remote)
+    if remote_sha is None:
+        result["reason"] = "remote_not_found" if source == "ls-remote" else "remote_unreachable"
+        return result
+    result["remote_sha"] = remote_sha
+    present = _git(
+        repo_root, "cat-file", "-e", f"{remote_sha}^{{commit}}", allowed_codes=(0, 1, 128),
+    ).returncode == 0
+    if not present:
+        result["reason"] = "remote_sha_unverified"
+        return result
+    try:
+        target_sha = resolve_ref_sha(repo_root, merge_target)
+    except WorktreeError:
+        target_sha = None
+    if target_sha is not None and _git(
+        repo_root, "merge-base", "--is-ancestor", remote_sha, target_sha, allowed_codes=(0, 1),
+    ).returncode == 0:
+        result.update(deletable=True, proof="merged")
+        return result
+    if _git(repo_root, "tag", "--points-at", remote_sha).stdout.strip():
+        result.update(deletable=True, proof="tagged")
+        return result
+    result["reason"] = "no_merge_or_tag_proof"
+    return result
+
+
+def delete_remote_branch(
+    repo_root: Path,
+    branch: str,
+    *,
+    merge_target: str,
+    protected_branches: Sequence[str] = (),
+    protected_patterns: Sequence[str] = DEFAULT_PROTECTED_REMOTE_PATTERNS,
+    remote: str = "origin",
+    dry_run: bool = False,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Delete one remote branch after strict proof.
+
+    With ``strict`` a refusal (other than a branch already absent) raises WorktreeError;
+    otherwise the refusal is reported as ``remote_skipped_reason``. The push is pinned to the
+    verified SHA, so a branch that moved since the check is not deleted.
+    """
+    verdict = check_remote_branch_deletable(
+        repo_root, branch, merge_target=merge_target, protected_branches=protected_branches,
+        protected_patterns=protected_patterns, remote=remote,
+    )
+    report: dict[str, Any] = {
+        "remote_branch_deleted": False, "remote_skipped_reason": None,
+        "remote_sha": verdict["remote_sha"], "remote_proof": verdict["proof"],
+        "remote_dry_run": dry_run,
+    }
+    if not verdict["deletable"]:
+        report["remote_skipped_reason"] = verdict["reason"]
+        if strict and verdict["reason"] not in ("remote_not_found", "remote_unreachable"):
+            raise WorktreeError(
+                ["git", "push", remote, "--delete", branch],
+                f"Refusing to delete remote branch {branch}: {verdict['reason']}",
+            )
+        return report
+    if dry_run:
+        report["would_delete_remote"] = True
+        return report
+    name = _normalize_branch(branch)
+    _git(
+        repo_root, "push", f"--force-with-lease=refs/heads/{name}:{verdict['remote_sha']}",
+        remote, "--delete", name,
+    )
+    report["remote_branch_deleted"] = True
+    return report
+
+
+def _ref_exists(repo_root: Path, ref: str) -> bool:
+    return _git(
+        repo_root, "show-ref", "--verify", "--quiet", ref, allowed_codes=(0, 1),
+    ).returncode == 0
+
+
+def inspect_task_branch(
+    repo_root: Path, branch: str, worktree_path: Path, *, remote: str = "origin",
+) -> dict[str, Any]:
+    """Read-only facts about a task's branch and worktree for missing-branch detection."""
+    name = _normalize_branch(branch)
+    info: dict[str, Any] = {
+        "local_branch_exists": False, "remote_branch_exists": False,
+        "worktree_exists": Path(worktree_path).exists(), "worktree_dirty": False,
+        "worktree_head_reachable": True, "inspect_error": None,
+    }
+    repo_root = Path(repo_root)
+    if not repo_root.is_dir():
+        info["inspect_error"] = "missing_repo"
+        return info
+    try:
+        info["local_branch_exists"] = _ref_exists(repo_root, f"refs/heads/{name}")
+        info["remote_branch_exists"] = _ref_exists(repo_root, f"refs/remotes/{remote}/{name}")
+        if info["worktree_exists"]:
+            info["worktree_dirty"] = is_worktree_dirty(Path(worktree_path))
+            head = _git(Path(worktree_path), "rev-parse", "--verify", "HEAD").stdout.strip()
+            info["worktree_head_reachable"] = bool(_git(
+                repo_root, "for-each-ref", "--count=1", "--contains", head,
+                "refs/heads", "refs/remotes", "refs/tags",
+            ).stdout.strip())
+    except WorktreeError:
+        info["inspect_error"] = "git_inspect_failed"
+    return info
+
+
+def missing_branch_blockers(task_state: str, branch: str, info: dict[str, Any]) -> list[str]:
+    """Reasons a row whose local branch is gone must NOT be pruned (empty means eligible)."""
+    blockers: list[str] = []
+    if info.get("inspect_error"):
+        blockers.append(str(info["inspect_error"]))
+    if info["remote_branch_exists"]:
+        blockers.append("remote_branch_exists")
+    if task_state in ACTIVE_TASK_STATES:
+        blockers.append(f"active_state:{task_state}")
+    if info["worktree_dirty"]:
+        blockers.append("dirty_worktree")
+    if branch.startswith("detached-"):
+        blockers.append("detached_branch")
+    if info["worktree_exists"] and not info["worktree_head_reachable"]:
+        blockers.append("unreachable_worktree_head")
+    return blockers
+
+
+def remove_clean_worktree(repo_root: Path, worktree_path: Path) -> bool:
+    """Remove a registered, clean worktree without force; returns whether one was removed."""
+    worktree_path = Path(os.path.abspath(worktree_path))
+    if not (worktree_path.exists() or worktree_path.is_symlink()):
+        _git(repo_root, "worktree", "prune")
+        return False
+    _git(repo_root, "worktree", "remove", str(worktree_path))
+    _git(repo_root, "worktree", "prune")
+    return True
 
 
 def list_worktrees(repo_root: Path) -> list[dict[str, str]]:

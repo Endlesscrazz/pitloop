@@ -8,8 +8,9 @@ import unittest
 from unittest.mock import patch
 
 from ocx.worktree import (
-    WorktreeError, create_worktree, default_worktree_path, is_branch_merged,
-    is_worktree_dirty, list_worktrees, remove_worktree, resolve_ref_sha, resolve_repo_root,
+    WorktreeError, check_remote_branch_deletable, create_worktree, default_worktree_path,
+    delete_remote_branch, is_branch_merged, is_worktree_dirty, list_worktrees,
+    remove_worktree, resolve_ref_sha, resolve_repo_root,
 )
 
 
@@ -212,6 +213,150 @@ class WorktreeTests(unittest.TestCase):
         summary = remove_worktree(self.root, worktree)
         self.assertEqual(summary, {"removed_worktree": True, "deleted_branch": False, "branch": None})
         self.assertEqual(resolve_ref_sha(self.root, branch), resolve_ref_sha(self.root))
+
+
+class RemoteBranchDeleteTests(unittest.TestCase):
+    """Real Git repositories with a local bare repository standing in for origin."""
+
+    git = WorktreeTests.git
+    commit_work = WorktreeTests.commit_work
+
+    def setUp(self):  # noqa: F811 - extend the shared repository fixture with a bare origin
+        WorktreeTests.setUp(self)
+        self.origin = self.root.parent / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(self.origin)],
+                       capture_output=True, check=True, env=self.environment)
+        self.git("remote", "add", "origin", str(self.origin))
+        self.git("push", "origin", "main")
+
+    def remote_branches(self):
+        output = self.git("ls-remote", "--heads", "origin").stdout
+        return {line.split("\t")[1].removeprefix("refs/heads/") for line in output.splitlines()}
+
+    def push_feature_branch(self, branch, *, merge=False):
+        self.git("checkout", "-b", branch)
+        (self.root / f"{branch.replace('/', '-')}.txt").write_text(branch, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", f"Work on {branch}")
+        self.git("push", "origin", branch)
+        self.git("checkout", "main")
+        if merge:
+            self.git("merge", "--no-ff", branch, "-m", f"Merge {branch}")
+        return self.git("rev-parse", branch).stdout.strip()
+
+    def test_deletes_remote_branch_merged_into_target(self):
+        self.push_feature_branch("ocx/task-a", merge=True)
+        report = delete_remote_branch(self.root, "ocx/task-a", merge_target="main")
+        self.assertTrue(report["remote_branch_deleted"])
+        self.assertEqual(report["remote_proof"], "merged")
+        self.assertNotIn("ocx/task-a", self.remote_branches())
+        self.assertIn("main", self.remote_branches())
+
+    def test_unmerged_untagged_remote_branch_is_refused_and_kept(self):
+        self.push_feature_branch("ocx/task-b")
+        with self.assertRaisesRegex(WorktreeError, "no_merge_or_tag_proof"):
+            delete_remote_branch(self.root, "ocx/task-b", merge_target="main")
+        report = delete_remote_branch(self.root, "ocx/task-b", merge_target="main", strict=False)
+        self.assertFalse(report["remote_branch_deleted"])
+        self.assertEqual(report["remote_skipped_reason"], "no_merge_or_tag_proof")
+        self.assertIn("ocx/task-b", self.remote_branches())
+
+    def test_tag_on_remote_sha_proves_unmerged_branch(self):
+        sha = self.push_feature_branch("ocx/task-c")
+        self.git("tag", "keep-c", sha)
+        report = delete_remote_branch(self.root, "ocx/task-c", merge_target="main")
+        self.assertTrue(report["remote_branch_deleted"])
+        self.assertEqual(report["remote_proof"], "tagged")
+        self.assertNotIn("ocx/task-c", self.remote_branches())
+
+    def test_remote_ahead_of_merged_local_branch_is_refused(self):
+        merged_sha = self.push_feature_branch("ocx/task-d", merge=True)
+        self.git("checkout", "ocx/task-d")
+        (self.root / "extra.txt").write_text("unmerged extra\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "Extra commit only on remote")
+        self.git("push", "origin", "ocx/task-d")
+        self.git("checkout", "main")
+        self.git("branch", "-f", "ocx/task-d", merged_sha)
+        self.assertTrue(is_branch_merged(self.root, "ocx/task-d", "main"))
+        verdict = check_remote_branch_deletable(self.root, "ocx/task-d", merge_target="main")
+        self.assertFalse(verdict["deletable"])
+        self.assertEqual(verdict["reason"], "no_merge_or_tag_proof")
+        with self.assertRaises(WorktreeError):
+            delete_remote_branch(self.root, "ocx/task-d", merge_target="main")
+        self.assertIn("ocx/task-d", self.remote_branches())
+
+    def test_remote_sha_missing_locally_is_unverified(self):
+        other = self.root.parent / "other-clone"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)],
+                       capture_output=True, check=True, env=self.environment)
+        self.git("checkout", "-b", "ocx/task-e", cwd=other)
+        (other / "remote-only.txt").write_text("x\n", encoding="utf-8")
+        self.git("add", ".", cwd=other)
+        self.git("commit", "-m", "Remote only", cwd=other)
+        self.git("push", "origin", "ocx/task-e", cwd=other)
+        report = delete_remote_branch(self.root, "ocx/task-e", merge_target="main", strict=False)
+        self.assertEqual(report["remote_skipped_reason"], "remote_sha_unverified")
+        with self.assertRaisesRegex(WorktreeError, "remote_sha_unverified"):
+            delete_remote_branch(self.root, "ocx/task-e", merge_target="main")
+        self.assertIn("ocx/task-e", self.remote_branches())
+
+    def test_branch_missing_on_origin_is_reported_not_an_error(self):
+        report = delete_remote_branch(self.root, "ocx/never-pushed", merge_target="main")
+        self.assertFalse(report["remote_branch_deleted"])
+        self.assertEqual(report["remote_skipped_reason"], "remote_not_found")
+
+    def test_protected_branches_and_patterns_are_never_deleted(self):
+        for branch in ("master", "wave/r1-hotfix", "release/v1", "stage/x", "integ/x", "team/frozen"):
+            self.git("branch", "-f", branch, "main")
+            self.git("push", "origin", branch)
+        cases = [("main", "protected_branch"), ("master", "protected_branch"),
+                 ("wave/r1-hotfix", "protected_pattern"), ("release/v1", "protected_pattern"),
+                 ("stage/x", "protected_pattern"), ("integ/x", "protected_pattern"),
+                 ("team/frozen", "protected_branch")]
+        for branch, reason in cases:
+            with self.subTest(branch=branch):
+                with self.assertRaisesRegex(WorktreeError, reason):
+                    delete_remote_branch(self.root, branch, merge_target="main",
+                                         protected_branches=("team/frozen",))
+        self.assertTrue({"main", "master", "wave/r1-hotfix", "release/v1", "stage/x", "integ/x",
+                         "team/frozen"} <= self.remote_branches())
+
+    def test_dry_run_previews_without_touching_origin(self):
+        self.push_feature_branch("ocx/task-f", merge=True)
+        report = delete_remote_branch(self.root, "ocx/task-f", merge_target="main", dry_run=True)
+        self.assertTrue(report["would_delete_remote"])
+        self.assertFalse(report["remote_branch_deleted"])
+        self.assertIn("ocx/task-f", self.remote_branches())
+
+    def test_remote_that_moved_after_the_check_is_not_deleted(self):
+        self.push_feature_branch("ocx/task-g", merge=True)
+        verdict = check_remote_branch_deletable(self.root, "ocx/task-g", merge_target="main")
+        self.assertTrue(verdict["deletable"])
+        self.git("checkout", "ocx/task-g")
+        (self.root / "late.txt").write_text("late\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "Late push")
+        self.git("push", "origin", "ocx/task-g")
+        self.git("checkout", "main")
+        with patch("ocx.worktree.check_remote_branch_deletable", return_value=verdict):
+            with self.assertRaises(WorktreeError):
+                delete_remote_branch(self.root, "ocx/task-g", merge_target="main")
+        self.assertIn("ocx/task-g", self.remote_branches())
+
+    def test_remove_worktree_keeps_receipts_in_an_external_directory(self):
+        path, branch, _ = create_worktree(self.root, "keep-receipts")
+        external = self.root.parent / "artifacts" / "receipts"
+        external.mkdir(parents=True)
+        kept = [external / "keep-receipts.receipt.json", external / "keep-receipts.receipt.json.sha256",
+                external / "keep-receipts.verify-acceptance.log"]
+        for item in kept:
+            item.write_text("evidence\n", encoding="utf-8")
+        adjacent = path.parent / "keep-receipts.receipt.json"
+        adjacent.write_text("adjacent\n", encoding="utf-8")
+        remove_worktree(self.root, path, branch=branch, base_ref="main")
+        self.assertFalse(adjacent.exists())
+        self.assertTrue(all(item.is_file() for item in kept))
 
 
 if __name__ == "__main__":

@@ -641,6 +641,7 @@ class GuardrailsSpec:
     secrets_enabled: bool = False
     git_enabled: bool = False
     protected_branches: tuple[str, ...] = ("main", "master")
+    protected_remote_patterns: tuple[str, ...] = ("wave/*", "release/*", "stage/*", "integ/*")
     allow_push_main_repos: tuple[str, ...] = ()
     role_boundaries: RoleBoundariesSpec = field(default_factory=RoleBoundariesSpec)
     escalation_gate: EscalationGateSpec = field(default_factory=EscalationGateSpec)
@@ -651,6 +652,7 @@ class GuardrailsSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "protected_branches": list(self.protected_branches),
+                "protected_remote_patterns": list(self.protected_remote_patterns),
                 "allow_push_main_repos": list(self.allow_push_main_repos),
                 "rule_id_map": dict(self.rule_id_map),
                 "role_boundaries": self.role_boundaries.to_dict(),

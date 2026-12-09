@@ -60,7 +60,10 @@ from .otel import (
     export_otlp_jsonl,
     render_ascii_waterfall,
 )
-from .config import default_config_path, load_config, resolve_project_defaults, resolve_project_review_spec, save_default_config
+from .config import (
+    default_config_path, load_config, resolve_project_defaults, resolve_project_receipts_dir,
+    resolve_project_review_spec, save_default_config,
+)
 from .contracts import (
     build_contract,
     load_contract,
@@ -170,9 +173,13 @@ from .worktree import (
     adopt_worktree,
     check_worktree_removable,
     create_worktree,
+    delete_remote_branch,
     default_worktree_path,
+    inspect_task_branch,
     is_branch_merged,
     is_worktree_dirty,
+    missing_branch_blockers,
+    remove_clean_worktree,
     remove_worktree,
     resolve_ref_sha,
     resolve_repo_root,
@@ -507,7 +514,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--allow-dirty", action="store_true", help="Allow uncommitted changes")
             command.add_argument("--allow-test-deletion", action="store_true", help="Explicitly override the deleted/skipped-test integrity guard")
             command.add_argument("--fast-acceptance", dest="fast_acceptance_cmd", help="Optional fast-tier acceptance command for inner fix loops")
-            command.add_argument("--timeout", type=_positive_interval, default=120.0)
+            command.add_argument("--timeout", type=_positive_interval, default=None, help="Per-check timeout in seconds (default: projects.<name>.verify_timeout_sec, else 120)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "review":
             command.add_argument("task_id", help="Task identifier to review")
@@ -571,6 +578,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--force", action="store_true", help="Remove even if dirty or unmerged")
             command.add_argument("--keep-branch", action="store_true", help="Do not delete the task git branch")
             command.add_argument("--dry-run", action="store_true", help="Preview worktree/branch cleanup without removing anything")
+            command.add_argument("--delete-remote", action="store_true", help="Also delete the branch on origin after strict merge/tag proof (protected branches are never deleted, even with --force)")
+            command.add_argument("--check-missing", action="store_true", help="Read-only: list non-archived tasks whose local branch no longer exists")
+            command.add_argument("--prune-missing", action="store_true", help="Archive tasks whose branch is gone locally and on origin (supports --dry-run and --project)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "list":
             command.add_argument("--project", help="Filter by project")
@@ -1353,7 +1363,11 @@ def _write_receipt_atomic(
     return receipt_path
 
 
-def _default_receipt_path(task: Any) -> Path:
+def _default_receipt_path(task: Any, config: Any = None) -> Path:
+    if config is not None:
+        receipts_dir = resolve_project_receipts_dir(config, task.project, task.repo_root)
+        if receipts_dir is not None:
+            return receipts_dir / f"{task.task_id}.receipt.json"
     wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
     return wt.parent / f"{task.task_id}.receipt.json"
 
@@ -2369,14 +2383,18 @@ def _verify(arguments: argparse.Namespace) -> int:
         task = machine.find_task(arguments.task_id, project=arguments.project)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         task = _ensure_transition_ready(machine, task, "verifying", source="verify")
+        verify_timeout = arguments.timeout
+        if verify_timeout is None:
+            verify_timeout = resolve_project_defaults(cfg, task.project).get("verify_timeout_sec") or 120.0
         report = run_verification(
             task,
             lint_cmd=arguments.lint_cmd,
             allow_dirty=arguments.allow_dirty,
             base_override=getattr(arguments, "base", None),
-            timeout_sec=arguments.timeout,
+            timeout_sec=verify_timeout,
             allow_test_deletion=bool(getattr(arguments, "allow_test_deletion", False)),
             fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
+            log_dir=resolve_project_receipts_dir(cfg, task.project, task.repo_root),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
         excluded_paths = match_excluded_paths(report.changed_files, DEFAULT_REVIEW_EXCLUDES)
@@ -2433,7 +2451,7 @@ def _verify(arguments: argparse.Namespace) -> int:
                 reason=f"Stage 1 failed: {failed_names}",
             )
 
-    receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+    receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
     _write_receipt_atomic(
         receipt_target,
         project=updated.project,
@@ -2505,7 +2523,7 @@ def _review(arguments: argparse.Namespace) -> int:
         with _open_machine(arguments.db, arguments.state_out) as machine:
             task = machine.find_task(arguments.task_id, project=arguments.project)
             wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
-            receipt_target = arguments.receipt_out or _default_receipt_path(task)
+            receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
         log_path = wt.parent / f"{task.task_id}.review.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         child_argv = [sys.executable, "-m", "ocx.cli"]
@@ -2589,7 +2607,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 source="review:tier1-skip",
                 reason=tier_note,
             )
-            receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+            receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
             _write_receipt_atomic(
                 receipt_target,
                 project=updated.project,
@@ -2806,7 +2824,7 @@ def _review(arguments: argparse.Namespace) -> int:
             last_review_lane=report.reviewer,
         )
 
-    receipt_target = arguments.receipt_out or _default_receipt_path(updated)
+    receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
     _write_receipt_atomic(
         receipt_target,
         project=updated.project,
@@ -2882,6 +2900,7 @@ def _accept(arguments: argparse.Namespace) -> int:
     reason = arguments.reason.strip()
     if len(reason) < 8:
         raise ValueError("--reason must be at least 8 characters naming the checks supporting acceptance")
+    cfg = load_config(getattr(arguments, "config_path", None))
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
         worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
@@ -2893,7 +2912,7 @@ def _accept(arguments: argparse.Namespace) -> int:
             raise VerificationError("No passing Stage 1 verification for current HEAD; run 'pitloop verify' first or pass --allow-unverified.")
         latest = latest_non_error_review(list_critic_reviews(machine.connection, task.project, task.task_id))
         downgraded_blockers = int(latest.get("blocker_count", 0)) if latest and latest.get("verdict") == "changes_requested" else 0
-        receipt_target = arguments.receipt_out or _default_receipt_path(task)
+        receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
         review_metadata = {}
         if receipt_target.is_file():
             try:
@@ -3014,6 +3033,8 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
     """Sweep all non-archived managed tasks that are clean, non-running, and merged into base_ref."""
     dry_run = bool(getattr(arguments, "dry_run", False))
     keep_branch = bool(getattr(arguments, "keep_branch", False))
+    delete_remote = bool(getattr(arguments, "delete_remote", False))
+    protected_branches, protected_patterns = _remote_protection(arguments) if delete_remote else ((), ())
     cleaned: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     active_states = {"running", "verifying", "reviewing"}
@@ -3061,7 +3082,7 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 continue
 
             if dry_run:
-                cleaned.append({
+                preview_item = {
                     "project": task.project,
                     "task_id": task.task_id,
                     "branch": task.branch,
@@ -3069,7 +3090,12 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                     "worktree": str(worktree_path),
                     "worktree_exists": worktree_path.exists(),
                     "dry_run": True,
-                })
+                }
+                if delete_remote:
+                    preview_item["remote"] = _remote_delete_report(
+                        repo_root, task.branch, merge_target, protected_branches, protected_patterns,
+                        dry_run=True, strict=False)
+                cleaned.append(preview_item)
                 continue
 
             _clean_telemetry(machine.connection, task, worktree_path)
@@ -3083,6 +3109,12 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 strict_base_ref=bool(into_ref),
             )
             stopped = stop_task_containers(task.project, task.task_id)
+            remote_report = (
+                _remote_delete_report(
+                    repo_root, task.branch, merge_target, protected_branches, protected_patterns,
+                    dry_run=False, strict=False)
+                if delete_remote else None
+            )
             machine.transition_task(
                 task.project,
                 task.task_id,
@@ -3090,13 +3122,16 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 source="clean:merged",
                 reason="merged worktree removed and archived",
             )
-            cleaned.append({
+            cleaned_item = {
                 "project": task.project,
                 "task_id": task.task_id,
                 "branch": task.branch,
                 "removal": removal,
                 "stopped_containers": stopped,
-            })
+            }
+            if remote_report is not None:
+                cleaned_item["remote"] = remote_report
+            cleaned.append(cleaned_item)
 
     payload = {"dry_run": dry_run, "cleaned": cleaned, "skipped": skipped}
     if arguments.json:
@@ -3106,12 +3141,104 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
         print(f"{prefix}Cleaned {len(cleaned)} merged task(s) · skipped {len(skipped)}")
         for item in cleaned:
             print(f"  [clean] {item['project']}/{item['task_id']} ({item['branch']})")
+            if "remote" in item:
+                print(f"          {_remote_summary(item['remote'])}")
         for item in skipped:
             print(f"  [skip]  {item['project']}/{item['task_id']} ({item['reason']})")
     return 0
 
 
+def _remote_protection(arguments: argparse.Namespace) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    guardrails = load_config(getattr(arguments, "config_path", None)).guardrails
+    return tuple(guardrails.protected_branches), tuple(guardrails.protected_remote_patterns)
+
+
+def _remote_delete_report(
+    repo_root: Path, branch: str, merge_target: str, protected_branches: tuple[str, ...],
+    protected_patterns: tuple[str, ...], *, dry_run: bool, strict: bool,
+) -> dict[str, Any]:
+    """Delete (or preview deleting) one origin branch; sweeps pass strict=False and record the reason."""
+    try:
+        return delete_remote_branch(
+            repo_root, branch, merge_target=merge_target, protected_branches=protected_branches,
+            protected_patterns=protected_patterns, dry_run=dry_run, strict=strict,
+        )
+    except WorktreeError:
+        if strict:
+            raise
+        return {"remote_branch_deleted": False, "remote_skipped_reason": "push_failed", "remote_dry_run": dry_run}
+
+
+def _remote_summary(report: dict[str, Any]) -> str:
+    if report.get("remote_branch_deleted"):
+        return f"[remote] deleted origin branch (proof={report.get('remote_proof')})"
+    if report.get("would_delete_remote"):
+        return f"[remote] would delete origin branch (proof={report.get('remote_proof')})"
+    return f"[remote] kept origin branch ({report.get('remote_skipped_reason')})"
+
+
+def _clean_missing(arguments: argparse.Namespace) -> int:
+    """Report (and optionally archive) tasks whose local branch is gone."""
+    prune = bool(getattr(arguments, "prune_missing", False))
+    dry_run = bool(getattr(arguments, "dry_run", False))
+    rows: list[dict[str, Any]] = []
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        for task in machine.list_tasks(project=arguments.project, include_archived=False):
+            repo_root = Path(task.repo_root)
+            worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(repo_root, task.task_id)
+            info = inspect_task_branch(repo_root, task.branch, worktree_path)
+            if info["local_branch_exists"]:
+                continue
+            blockers = missing_branch_blockers(task.state, task.branch, info)
+            row = {
+                "project": task.project, "task_id": task.task_id, "state": task.state,
+                "branch": task.branch, "remote_branch_exists": info["remote_branch_exists"],
+                "worktree_exists": info["worktree_exists"], "worktree_dirty": info["worktree_dirty"],
+                "eligible_to_prune": not blockers, "blockers": blockers, "pruned": False,
+            }
+            if prune and not blockers and not dry_run:
+                try:
+                    row["worktree_removed"] = remove_clean_worktree(repo_root, worktree_path) if info["worktree_exists"] else False
+                except WorktreeError as error:
+                    row["eligible_to_prune"] = False
+                    row["blockers"] = ["worktree_remove_failed"]
+                    row["error"] = str(error)
+                    rows.append(row)
+                    continue
+                machine.transition_task(
+                    task.project, task.task_id, "archived", source="clean:missing",
+                    reason="branch missing locally and on remote; archived",
+                )
+                row["pruned"] = True
+            rows.append(row)
+    pruned = sum(1 for row in rows if row["pruned"])
+    eligible = sum(1 for row in rows if row["eligible_to_prune"])
+    payload = {"mode": "prune-missing" if prune else "check-missing", "dry_run": dry_run,
+               "missing": rows, "eligible": eligible, "pruned": pruned}
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    prefix = "[dry-run] " if dry_run else ""
+    print(f"{prefix}Missing-branch rows: {len(rows)} · eligible: {eligible}" + (f" · pruned: {pruned}" if prune else ""))
+    for row in rows:
+        status = "pruned" if row["pruned"] else ("eligible" if row["eligible_to_prune"] else "kept: " + ",".join(row["blockers"]))
+        print(f"  [{status}] {row['project']}/{row['task_id']} state={row['state']} branch={row['branch']} "
+              f"remote={row['remote_branch_exists']} worktree={row['worktree_exists']} dirty={row['worktree_dirty']}")
+    return 0
+
+
 def _clean(arguments: argparse.Namespace) -> int:
+    check_missing = bool(getattr(arguments, "check_missing", False))
+    prune_missing = bool(getattr(arguments, "prune_missing", False))
+    delete_remote = bool(getattr(arguments, "delete_remote", False))
+    if check_missing or prune_missing:
+        if arguments.task_id or getattr(arguments, "merged", False):
+            raise ValueError("--check-missing/--prune-missing cannot be combined with a task_id or --merged.")
+        if check_missing and prune_missing:
+            raise ValueError("Pass only one of --check-missing and --prune-missing.")
+        if delete_remote:
+            raise ValueError("--delete-remote cannot be combined with --check-missing/--prune-missing.")
+        return _clean_missing(arguments)
     if getattr(arguments, "merged", False):
         if arguments.task_id:
             raise ValueError("Do not pass task_id together with --merged.")
@@ -3119,6 +3246,7 @@ def _clean(arguments: argparse.Namespace) -> int:
     if not arguments.task_id:
         raise ValueError("Provide a task_id or pass --merged to clean merged tasks.")
     into_ref = getattr(arguments, "into", None)
+    protected_branches, protected_patterns = _remote_protection(arguments) if delete_remote else ((), ())
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
         worktree_path = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
@@ -3146,6 +3274,10 @@ def _clean(arguments: argparse.Namespace) -> int:
                 "keep_branch": bool(arguments.keep_branch),
                 "force": bool(arguments.force),
             }
+            if delete_remote:
+                preview["remote"] = _remote_delete_report(
+                    Path(task.repo_root), task.branch, merge_target, protected_branches,
+                    protected_patterns, dry_run=True, strict=True)
             if arguments.json:
                 print(json.dumps(preview, ensure_ascii=False))
             else:
@@ -3154,11 +3286,18 @@ def _clean(arguments: argparse.Namespace) -> int:
                     f"worktree={worktree_path} (exists={exists}) · branch={task.branch} "
                     f"into={merge_target} (delete_branch={not arguments.keep_branch})"
                 )
+                if delete_remote:
+                    print(f"  {_remote_summary(preview['remote'])}")
             return 0
         check_worktree_removable(
             Path(task.repo_root), worktree_path, branch=task.branch,
             base_ref=merge_target, force=arguments.force, strict_base_ref=bool(into_ref),
         )
+        if delete_remote:
+            # Fail before touching anything local when the remote branch may not be deleted.
+            _remote_delete_report(
+                Path(task.repo_root), task.branch, merge_target, protected_branches,
+                protected_patterns, dry_run=True, strict=True)
         _clean_telemetry(machine.connection, task, worktree_path)
         removal = remove_worktree(
             Path(task.repo_root),
@@ -3168,6 +3307,12 @@ def _clean(arguments: argparse.Namespace) -> int:
             force=arguments.force,
             delete_branch=not arguments.keep_branch,
             strict_base_ref=bool(into_ref),
+        )
+        remote_report = (
+            _remote_delete_report(
+                Path(task.repo_root), task.branch, merge_target, protected_branches,
+                protected_patterns, dry_run=False, strict=True)
+            if delete_remote else None
         )
         stopped_containers = stop_task_containers(task.project, task.task_id)
         archived = machine.transition_task(
@@ -3205,6 +3350,8 @@ def _clean(arguments: argparse.Namespace) -> int:
                     task_id=archived.task_id,
                 )
     payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers}
+    if remote_report is not None:
+        payload["remote"] = remote_report
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -3212,6 +3359,8 @@ def _clean(arguments: argparse.Namespace) -> int:
             f"Cleaned {archived.project}/{archived.task_id} · "
             f"worktree_removed={removal['removed_worktree']} branch_deleted={removal['deleted_branch']}"
         )
+        if remote_report is not None:
+            print(f"  {_remote_summary(remote_report)}")
     return 0
 
 

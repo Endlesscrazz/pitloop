@@ -469,6 +469,21 @@ class GitVerificationTests(unittest.TestCase):
                 self.assertFalse(self.check_named(report, failed_name).passed)
                 self.assertEqual(len(report.checks), 5)
 
+    def test_log_dir_receives_check_logs_instead_of_worktree_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = Path(directory) / "artifacts" / "receipts"
+            task = replace(self.task, acceptance_cmd="printf 'acceptance output'")
+            report = run_verification(task, lint_cmd="printf 'lint output'", log_dir=log_dir)
+            self.assertTrue(report.passed)
+            acceptance_log = log_dir / f"{task.task_id}.verify-acceptance.log"
+            lint_log = log_dir / f"{task.task_id}.verify-lint.log"
+            self.assertIn("acceptance output", acceptance_log.read_text(encoding="utf-8"))
+            self.assertIn("lint output", lint_log.read_text(encoding="utf-8"))
+            self.assertEqual(self.check_named(report, "acceptance").log_path, str(acceptance_log))
+            self.assertEqual(self.check_named(report, "lint").log_path, str(lint_log))
+            beside_worktree = Path(task.worktree).parent / f"{task.task_id}.verify-acceptance.log"
+            self.assertFalse(beside_worktree.exists())
+
     def test_real_acceptance_timeout(self):
         command = f"exec {shlex.quote(sys.executable)} -c 'import time; time.sleep(5)'"
         report = run_verification(replace(self.task, acceptance_cmd=command), timeout_sec=0.05)

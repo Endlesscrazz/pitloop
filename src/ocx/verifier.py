@@ -644,6 +644,12 @@ def run_shell_check(
     )
 
 
+def _check_log_path(log_dir: Path | None, worktree: Path, task_id: str, kind: str) -> Path | None:
+    if log_dir is not None:
+        return Path(log_dir) / f"{task_id}.{kind}.log"
+    return worktree.parent / f"{task_id}.{kind}.log" if worktree.parent.is_dir() else None
+
+
 def run_verification(
     task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
     base_override: str | None = None,
@@ -652,8 +658,12 @@ def run_verification(
     allow_test_deletion: bool = False,
     fast_acceptance_cmd: str | None = None,
     include_patch_id: bool = True,
+    log_dir: Path | None = None,
 ) -> VerificationReport:
-    """Check the committed task diff and fail if any required check fails."""
+    """Check the committed task diff and fail if any required check fails.
+
+    Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
+    """
     started = time.perf_counter()
     if not task.worktree:
         raise VerificationError("Task has no worktree")
@@ -729,14 +739,14 @@ def run_verification(
         else None
     )
     if effective_acceptance:
-        acc_log = worktree.parent / f"{task.task_id}.verify-acceptance.log" if worktree.parent.is_dir() else None
+        acc_log = _check_log_path(log_dir, worktree, task.task_id, "verify-acceptance")
         checks.append(run_shell_check(
             "acceptance", effective_acceptance, worktree,
             timeout_sec=timeout_sec, runner=runner, log_path=acc_log,
             repo_key=task_repo_key, port_offset=task_port_offset,
         ))
     if lint_cmd:
-        lint_log = worktree.parent / f"{task.task_id}.verify-lint.log" if worktree.parent.is_dir() else None
+        lint_log = _check_log_path(log_dir, worktree, task.task_id, "verify-lint")
         checks.append(run_shell_check(
             "lint", lint_cmd, worktree, timeout_sec=timeout_sec, runner=runner, log_path=lint_log,
             repo_key=task_repo_key, port_offset=task_port_offset,
