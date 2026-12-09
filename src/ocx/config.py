@@ -128,7 +128,7 @@ def _parse_policy(value: Any, default: Any, label: str) -> Any:
             item = tuple(item)
         elif not isinstance(item, str):
             raise ValueError(f"{name} must be a string")
-        if key in ("target_pattern", "block_patterns", "master_blocked_target_pattern"):
+        if key in ("target_pattern", "block_patterns", "master_blocked_target_pattern", "shell_target_pattern"):
             for pattern in ((item,) if isinstance(item, str) else item):
                 try:
                     re.compile(pattern)

@@ -545,6 +545,58 @@ def _sender_role(cwd: Path, spec: RoleBoundariesSpec) -> str:
     return "other"
 
 
+_HERDR_GLOBAL_VALUE = {"--session", "-s", "--format"}
+_HERDR_PROMPT_VALUE = {"--pane", "--timeout", "--source", "--session", "--agent"}
+_REDIRECTS = {">", ">>", ">&", "&>", "&>>", ">|", "<"}
+
+
+def _herdr_messages(command: str) -> list[tuple[str, str]]:
+    """Return (target, body) for each herdr agent prompt or pane send-text segment."""
+    found: list[tuple[str, str]] = []
+    for seg in _build(_tokens(command)):
+        start = _cmd_index(seg.tokens)
+        if start is None or Path(seg.tokens[start]).name != "herdr":
+            continue
+        tokens = seg.tokens[start + 1:]
+        for index, token in enumerate(tokens):
+            if token in _REDIRECTS:
+                tokens = tokens[:index - 1] if index and tokens[index - 1].isdigit() else tokens[:index]
+                break
+        pos = 0
+        while pos < len(tokens) and tokens[pos].startswith("-"):
+            pos += 2 if tokens[pos] in _HERDR_GLOBAL_VALUE else 1
+        words = tokens[pos:]
+        if len(words) < 2 or (words[0], words[1]) not in (("agent", "prompt"), ("pane", "send-text")):
+            continue
+        prompt = words[0] == "agent"
+        rest, pos = words[2:], 0
+        while pos < len(rest) and rest[pos].startswith("-"):
+            pos += 2 if prompt and rest[pos] in _HERDR_PROMPT_VALUE else 1
+        rest = rest[pos:]
+        if rest:
+            found.append((rest[0], " ".join(rest[1:])))
+    return found
+
+
+def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallback: str) -> GuardrailDecision:
+    """Append one untagged notice line to the inbox, then deny; a failed write still denies."""
+    inbox = Path(gate.inbox_path).expanduser()
+    if not inbox.is_absolute():
+        root = spec.role_boundaries.workspace_root
+        inbox = (Path(root).expanduser() if root else base) / inbox
+    line = " ".join(body.split())[:400]
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        inbox.parent.mkdir(parents=True, exist_ok=True)
+        with inbox.open("a", encoding="utf-8") as handle:
+            handle.write(f"- {stamp} | {base.name} | {line}\n")
+    except OSError:
+        return GuardrailDecision("deny", "escalation_gate", f"{fallback} The inbox write failed.")
+    return GuardrailDecision("deny", "escalation_gate",
+                             f"Untagged notice appended to {inbox} (pane not prompted). "
+                             "Use a required escalation tag only for genuine escalations.")
+
+
 def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
     try:
         line = (f"{datetime.now(timezone.utc).date().isoformat()} "
@@ -600,11 +652,30 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             return _ALLOW
         if role != "master" and gate.target_pattern and re.search(gate.target_pattern, recipient):
             if gate.required_tags and not any(tag.casefold() in body.casefold() for tag in gate.required_tags):
+                if gate.inbox_path:
+                    return _inbox_notice(gate, spec, base, body, "The message needs a required escalation tag.")
                 return GuardrailDecision("deny", "escalation_gate", "The message needs a required escalation tag.")
             if len(body.split()) > gate.max_words:
                 return GuardrailDecision("deny", "escalation_gate", "The message exceeds the escalation word limit.")
         if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
             return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
+    if gate.enabled and command and (gate.shell_target_pattern or gate.master_blocked_target_pattern):
+        role = _sender_role(base, spec.role_boundaries)
+        for target, body in _herdr_messages(str(command)):
+            if (role == "master" and gate.master_blocked_target_pattern
+                    and re.search(gate.master_blocked_target_pattern, target)):
+                return GuardrailDecision("deny", "escalation_gate", "The master role may not message this recipient directly.")
+            if any(tag.casefold() in body.casefold() for tag in gate.exempt_tags):
+                continue
+            if role != "master" and gate.shell_target_pattern and re.search(gate.shell_target_pattern, target):
+                if gate.required_tags and not any(tag.casefold() in body.casefold() for tag in gate.required_tags):
+                    if gate.inbox_path:
+                        return _inbox_notice(gate, spec, base, body, "The message needs a required escalation tag.")
+                    return GuardrailDecision("deny", "escalation_gate", "The message needs a required escalation tag.")
+                if len(body.split()) > gate.max_words:
+                    return GuardrailDecision("deny", "escalation_gate", "The message exceeds the escalation word limit.")
+            if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
+                return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
     return _ALLOW
 
 

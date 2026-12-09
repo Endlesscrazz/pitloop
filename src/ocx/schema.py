@@ -630,6 +630,8 @@ class EscalationGateSpec:
     block_patterns: tuple[str, ...] = ()
     exempt_tags: tuple[str, ...] = ()
     master_blocked_target_pattern: str = ""
+    shell_target_pattern: str = ""
+    inbox_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "required_tags": list(self.required_tags),

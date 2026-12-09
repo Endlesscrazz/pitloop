@@ -450,6 +450,90 @@ class GuardrailTests(unittest.TestCase):
             with self.subTest(cwd=cwd, recipient=recipient, body=body[:30]):
                 self.check_all({"recipient": recipient, "content": body}, spec, rule, kind="message", cwd=cwd)
 
+    def shell_gate(self, **extra):
+        inbox = self.root / "inbox" / "INBOX.md"
+        gate = EscalationGateSpec(
+            enabled=True, target_pattern=r"^chief-planner$", shell_target_pattern=r"^w9:pA$",
+            required_tags=("[ESCALATION",), max_words=10, exempt_tags=("[REPLY]",),
+            master_blocked_target_pattern=r"^w9:pE", inbox_path=str(inbox), **extra)
+        return replace(self.role_spec(), escalation_gate=gate), inbox
+
+    def inbox_lines(self, inbox):
+        return inbox.read_text().splitlines() if inbox.exists() else []
+
+    def test_shell_herdr_untagged_denied_and_appended_to_inbox(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        commands = ('herdr --session work agent prompt w9:pA "routine status"',
+                    'herdr --session work pane send-text w9:pA "routine status"',
+                    'git status && herdr --session work agent prompt w9:pA "routine"',
+                    'FOO=1 env herdr -s work --json agent prompt --timeout 5 --pane=x w9:pA "routine"',
+                    "sh -c 'herdr agent prompt w9:pA routine'")
+        expected = 0
+        for command in commands:
+            for harness, name, key in (("claude", "Bash", "command"), ("agy", "run_command", "CommandLine"),
+                                       ("codex", "shell", "command")):
+                with self.subTest(command=command, harness=harness):
+                    result = evaluate_guardrails(self.payload(harness, name, {key: command}), harness=harness,
+                                                 cwd=str(cwd), spec=spec)
+                    expected += 1
+                    self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                    self.assertIn("Untagged notice appended", result.reason)
+                    self.assertEqual(len(self.inbox_lines(inbox)), expected)
+        line = self.inbox_lines(inbox)[0]
+        self.assertRegex(line, r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \| alpha \| routine status$")
+
+    def test_shell_herdr_list_form_and_newlines_collapse(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        payload = self.payload("codex", "shell", {"command": ["herdr", "agent", "prompt", "w9:pA", "a\n\n  b", "c" * 500]})
+        self.assertEqual(evaluate_guardrails(payload, harness="codex", cwd=str(cwd), spec=spec).action, "deny")
+        lines = self.inbox_lines(inbox)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].split(" | ", 2)[2].startswith("a b c"))
+        self.assertLessEqual(len(lines[0].split(" | ", 2)[2]), 400)
+
+    def test_shell_herdr_allowed_cases_never_write_inbox(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        for command in ('herdr --session work agent prompt w9:pA "[ESCALATION: architecture] Need seam ruling."',
+                        'herdr --session work agent prompt w9:pA "[REPLY] Here is the diff you asked for."',
+                        'herdr --session work agent prompt w9:pOther "hello"',
+                        'herdr --session work pane list', "echo herdr agent prompt w9:pA hi"):
+            self.check_all({"command": command}, spec, cwd=cwd)
+        self.check_all({"command": 'herdr agent prompt w9:pA "[ESCALATION] ' + "word " * 10 + '"'}, spec,
+                       "escalation_gate", cwd=cwd)
+        self.assertEqual(self.inbox_lines(inbox), [])
+
+    def test_shell_herdr_without_inbox_and_master_block_and_secrets_order(self):
+        spec, inbox = self.shell_gate()
+        plain = replace(spec, escalation_gate=replace(spec.escalation_gate, inbox_path=""))
+        cwd = self.root / "projects/alpha"
+        result = evaluate_guardrails(self.payload("claude", "Bash", {"command": 'herdr agent prompt w9:pA "hi"'}),
+                                     harness="claude", cwd=str(cwd), spec=plain)
+        self.assertEqual(result.reason, "The message needs a required escalation tag.")
+        self.check_all({"command": 'herdr agent prompt w9:pEx "[ESCALATION] go"'}, spec, "escalation_gate", cwd=self.root)
+        self.check_all({"command": 'herdr agent prompt w9:pA "routine"'}, spec, cwd=self.root)
+        secret = replace(spec, secrets_enabled=True)
+        self.check_all({"command": 'echo $OPENAI_API_KEY && herdr agent prompt w9:pA "routine"'}, secret,
+                       "secrets", cwd=cwd)
+        self.assertEqual(self.inbox_lines(inbox), [])
+
+    def test_shell_herdr_inbox_failure_still_denies_and_message_inbox(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        inbox.parent.write_text("file blocks directory")
+        result = evaluate_guardrails(self.payload("claude", "Bash", {"command": 'herdr agent prompt w9:pA "hi"'}),
+                                     harness="claude", cwd=str(cwd), spec=spec)
+        self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+        self.assertIn("inbox write failed", result.reason)
+        inbox.parent.unlink()
+        relative = replace(spec, escalation_gate=replace(spec.escalation_gate, inbox_path="rel/INBOX.md",
+                                                         target_pattern=r"^master$"))
+        self.check_all({"recipient": "master", "content": "need a decision"}, relative, "escalation_gate",
+                       kind="message", cwd=cwd)
+        self.assertEqual(len(self.inbox_lines(self.root / "rel/INBOX.md")), 3)
+
     def test_fire_log_appends_on_deny_and_ask_only(self):
         log = self.root / "logs" / "fired.log"
         log.parent.mkdir()
