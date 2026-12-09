@@ -472,3 +472,102 @@ class GuardrailTests(unittest.TestCase):
         self.check_all({"command": "cat .env"}, spec, "secrets")
         with patch("ocx.guardrails.Path.open", side_effect=PermissionError("denied")):
             self.check_all({"command": "cat .env"}, replace(spec, fire_log_path=str(self.root / "x.log")), "secrets")
+
+    def test_capture_rejects_redirections_pipelines_and_unsafe_enclosing_context(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("VALUE=$(op read op://vault/item/password >&2)",
+                        "VALUE=$(op read op://vault/item/password 1>&2)",
+                        "VALUE=$(op read op://vault/item/password > out.txt)",
+                        "VALUE=$(op read op://vault/item/password &> out.txt)",
+                        "VALUE=$(op read op://vault/item/password | tee /dev/stderr)",
+                        "VALUE=$(gcloud secrets versions access latest --secret s >&2)",
+                        "VALUE=$(az keyvault secret show --name n --query value -o tsv >&2)",
+                        "VALUE=$(az keyvault secret show --name n --query value -o tsv | cat)",
+                        'echo "$(VAR=$(op read op://vault/item/password); echo $VAR)"',
+                        'echo "$(op read op://vault/item/password)"',
+                        "echo $(VAR=$(op read op://vault/item/password); echo done)"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("VALUE=$(op read op://vault/item/password)",
+                        'VALUE="$(VAR=$(op read op://vault/item/password); echo done)"',
+                        "VALUE=$(op read op://vault/item/password 2>/dev/null)",
+                        "VALUE=$(op read op://vault/item/password 2>&1)"):
+            self.check_all({"command": command}, spec)
+
+    def test_env_wrappers_are_unwrapped_before_classification(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("env sh -c 'printenv API_KEY'", "env bash -c 'cat .env'", "env zsh -c 'op read op://v/i/f'",
+                        'env echo "$(op read op://vault/item/password)"', "env FLAG=1 sh -lc 'echo $APP_TOKEN'",
+                        "env -S 'sh -c \"printenv API_KEY\"'", "env -u HOME env printenv API_KEY",
+                        "sudo env bash -c 'printenv APP_SECRET'"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in ("env sh -c 'echo hello'", "env FLAG=1 bash -c 'ls'", "VALUE=$(env op read op://v/i/f)",
+                        'VALUE="$(env op read op://v/i/f)"', "env python script.py"):
+            self.check_all({"command": command}, spec)
+        for harness_command in ("env git push origin main",):
+            self.check_all({"command": harness_command}, GuardrailsSpec(git_enabled=True), "git_push_protected")
+
+    def test_git_ask_does_not_hide_a_later_deny(self):
+        spec = GuardrailsSpec(git_enabled=True)
+        for command, rule in (
+                ("git push -f origin feature-x; git push -f origin main", "git_force_push"),
+                ("git clean -f && git push origin main", "git_push_protected"),
+                ("git reset --hard; git push -f origin main", "git_force_push"),
+                ("git push -f origin feature-x\ngit push --force", "git_force_push"),
+                ("git branch -D topic; git push origin master", "git_push_protected")):
+            self.check_all({"command": command}, spec, rule, "deny")
+        self.check_all({"command": "git push -f origin a; git push -f origin b"}, spec, "git_force_push", "ask")
+        self.check_all({"command": "git push -f origin a; git clean -f"}, spec, "git_force_push", "ask")
+        self.check_all({"command": "git clean -f; git status"}, spec, "git_destructive", "ask")
+
+    def test_commit_identity_ask_does_not_hide_a_later_deny(self):
+        self.commit_repo("dev@other.org")
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        self.check_all({"command": "git commit -m x; git push -f origin main"}, spec, "git_force_push", "deny")
+        self.check_all({"command": "git commit -m x && git push origin main"}, spec, "git_push_protected", "deny")
+        self.check_all({"command": "git commit -m x; git -C $REPO commit -m y"}, spec, "git_commit_identity", "deny")
+        self.check_all({"command": "git commit -m x; git status"}, spec, "git_commit_identity", "ask")
+        self.check_all({"command": "git push -f origin a; git commit -m x"}, spec, "git_force_push", "ask")
+
+    def two_repos(self):
+        repos = {}
+        for name, email in (("a", "dev@example.com"), ("b", "dev@other.org")):
+            path = self.root / name
+            path.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "config", "user.email", email], check=True, capture_output=True)
+            repos[name] = path
+        return repos
+
+    def test_git_dir_and_work_tree_selectors_choose_the_probed_repo(self):
+        repos = self.two_repos()
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        a, b = repos["a"], repos["b"]
+        for selector in (f"--git-dir={b}/.git --work-tree={b}", f"--git-dir {b}/.git --work-tree {b}",
+                         f"--git-dir={b}/.git", f"--work-tree={b}", f"--git-dir {b}/.git"):
+            with self.subTest(selector=selector):
+                result = self.check_all({"command": f"git {selector} commit -m x"}, spec,
+                                        "git_commit_identity", "ask", cwd=a)
+                self.assertIn("dev@other.org", result.reason)
+        for selector in (f"--git-dir={a}/.git --work-tree={a}", f"--git-dir {a}/.git --work-tree {a}",
+                         f"--git-dir={a}/.git"):
+            with self.subTest(selector=selector):
+                self.check_all({"command": f"git {selector} commit -m x"}, spec, cwd=b)
+        self.check_all({"command": "git commit -m x"}, spec, "git_commit_identity", "ask", cwd=b)
+        self.check_all({"command": "git commit -m x"}, spec, cwd=a)
+        self.check_all({"command": f"git -C {a} commit -m x"}, spec, cwd=b)
+
+    def test_git_dir_and_work_tree_selectors_with_shell_variables_are_denied(self):
+        repos = self.two_repos()
+        spec = GuardrailsSpec(git_enabled=True, required_commit_email_domain="@example.com")
+        for selector in ("--git-dir=$REPO/.git", "--work-tree=$REPO", "--git-dir $REPO/.git", "--work-tree $REPO"):
+            self.check_all({"command": f"git {selector} commit -m x"}, spec, "git_commit_identity", "deny",
+                           cwd=repos["a"])
+        self.check_all({"command": "git --git-dir=$REPO/.git -c user.email=a@example.com commit -m x"}, spec,
+                       cwd=repos["b"])
+
+    def test_git_dir_selector_chooses_branch_for_bare_push(self):
+        repos = self.two_repos()
+        subprocess.run(["git", "-C", str(repos["b"]), "symbolic-ref", "HEAD", "refs/heads/topic"], check=True)
+        spec = GuardrailsSpec(git_enabled=True)
+        self.check_all({"command": f"git --git-dir={repos['b']}/.git push"}, spec, cwd=repos["a"])
+        self.check_all({"command": f"git --git-dir={repos['a']}/.git push"}, spec, "git_push_protected", cwd=repos["b"])
