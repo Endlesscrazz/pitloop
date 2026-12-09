@@ -644,3 +644,15 @@ class GuardrailTests(unittest.TestCase):
                         "env VALUE=$(op read op://vault/item/password) python script.py",
                         'env -u HOME FLAG="$(echo ok)" echo done'):
             self.check_all({"command": command}, spec)
+
+    def test_wrapped_shell_body_cannot_grant_nested_captures_when_output_is_exposed(self):
+        spec = GuardrailsSpec(secrets_enabled=True)
+        body = "'VALUE=$(op read op://vault/item/password); echo \"$VALUE\"'"
+        for command in (f"VALUE=$(sh -c {body} >&2)", f"VALUE=$(sh -c {body} | tee /dev/stderr)",
+                        f"VALUE=$(bash -c {body} 1>&2)", f"VALUE=$(zsh -c {body} > out.txt)",
+                        f"VALUE=$(env sh -c {body} >&2)", f"sh -c {body} >&2", f"sh -c {body} | cat",
+                        "VALUE=$(env -S \"sh -c 'VAR=$(op read op://vault/item/password)'\" >&2)"):
+            self.check_all({"command": command}, spec, "secrets")
+        for command in (f"VALUE=$(sh -c {body})", f"VALUE=$(sh -c {body} 2>/dev/null)",
+                        "sh -c 'VAR=$(op read op://vault/item/password); use \"$VAR\"'"):
+            self.check_all({"command": command}, spec)

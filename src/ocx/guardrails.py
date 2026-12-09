@@ -158,19 +158,20 @@ def _finish(seg: _Seg) -> list[_Seg]:
     originals = seg.tokens
     effective, tail, is_text = _effective(originals)
     start = len(originals) - tail
-    clean = seg.safe and not seg.piped and not _redirected(originals)
+    flows = not seg.piped and not _redirected(originals)  # stdout stays inside the wrapper's context
+    clean, nested_ok = seg.safe and flows, seg.ok and flows
     printing = _printing_tokens(effective)
     index = _cmd_index(effective)
     children: list[_Seg] = []
     body_pos = None
     if is_text:
-        children = _build(effective, clean, seg.ok)
+        children = _build(effective, clean, nested_ok)
     elif index is not None and Path(effective[index]).name in _SHELLS:
         found = next((i + 1 for i, t in enumerate(effective)
                       if i > index and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
         if found is not None and found < len(effective):
             body_pos = start + found
-            children = _build(_tokens(effective[found]), clean, seg.ok)
+            children = _build(_tokens(effective[found]), clean, nested_ok)
     extras: list[_Seg] = []
     for pos, token in enumerate(originals):
         if pos == body_pos or (is_text and pos >= start):
