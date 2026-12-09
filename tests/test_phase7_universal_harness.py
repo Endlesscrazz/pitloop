@@ -1386,7 +1386,8 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
         wrapper.chmod(0o755)
         gemini.chmod(0o755)
         for prompt in ("--mode=auto", "--model=wrong", "Fix bug"):
-          contract = build_contract(task_id="t-flags", project="demo", repo_root=str(root), executor="agy", goal="Fix")
+          contract = build_contract(task_id="t-flags", project="demo", repo_root=str(root), executor="agy", goal="Fix",
+                                    model="gemini-4-hydrogen-high")
           plan = get_adapter("agy").build_launch_plan(contract, prompt_text=prompt, restricted=True)
           argv = translate_container_argv(plan)
           result = subprocess.run([str(wrapper), *argv[1:]], capture_output=True, text=True, timeout=10,
