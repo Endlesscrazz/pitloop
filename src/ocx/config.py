@@ -14,7 +14,7 @@ from typing import Any
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
 from ocx.schema import (
     BudgetSpec, ContainerSpec, EscalationGateSpec, GuardrailsSpec, HooksSpec,
-    McpSpec, OcxConfig, OverrideSpec, ReviewSpec, RoleBoundariesSpec, RolloverSpec,
+    McpSpec, OcxConfig, OverrideSpec, ProjectConfig, ReviewSpec, RoleBoundariesSpec, RolloverSpec,
 )
 from ocx.workspace_profiles import get_active_workspace_profile
 
@@ -62,6 +62,36 @@ def _validate_project_port_settings(project: str, overrides: dict[str, Any]) -> 
         or any(not isinstance(part, str) or not part.strip() for part in teardown)
     ):
         raise ValueError(f"projects.{project}.compose_teardown_cmd must be a non-empty list of non-empty strings or null")
+
+
+_PROJECT_RUNTIME_KEYS = ("executor_mcp_allowlist", "verify_load_threshold", "verify_load_workers")
+
+
+def _mcp_allowlist(value: Any, label: str) -> tuple[str, ...]:
+    """Validate a list of MCP server names; return stripped names without duplicates."""
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+        raise ValueError(f"{label} must be a list of non-empty strings")
+    return tuple(dict.fromkeys(x.strip() for x in value))
+
+
+def _validate_project_runtime_settings(project: str, overrides: dict[str, Any]) -> None:
+    """Validate the optional MCP allowlist and load-aware verify keys (null means unset)."""
+    if "executor_mcp_allowlist" in overrides:
+        _mcp_allowlist(overrides["executor_mcp_allowlist"], f"projects.{project}.executor_mcp_allowlist")
+    threshold = overrides.get("verify_load_threshold")
+    if threshold is not None:
+        message = f"projects.{project}.verify_load_threshold must be a positive finite number or null"
+        if type(threshold) not in (int, float):
+            raise ValueError(message)
+        try:
+            finite = math.isfinite(float(threshold))
+        except OverflowError:
+            finite = False
+        if not finite or threshold <= 0:
+            raise ValueError(message)
+    workers = overrides.get("verify_load_workers")
+    if workers is not None:
+        _integer(workers, f"projects.{project}.verify_load_workers", 1)
 
 
 def _object(value: Any, label: str) -> dict[str, Any]:
@@ -177,6 +207,7 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged.setdefault("harnesses", {})
     merged["defaults"].setdefault("pool_session", "")
     merged["defaults"].setdefault("pool_tab", "")
+    merged["defaults"].setdefault("executor_mcp_allowlist", [])
     merged.setdefault("override", {"exclude_paths": []})
     merged.setdefault("hooks", HooksSpec().to_dict())
     merged.setdefault("mcp", McpSpec().to_dict())
@@ -231,6 +262,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(defaults[pool_key], str):
             raise ValueError(f"defaults.{pool_key} must be a string")
         defaults[pool_key] = defaults[pool_key].strip()
+    default_mcp_allowlist = _mcp_allowlist(defaults["executor_mcp_allowlist"], "defaults.executor_mcp_allowlist")
     for setting in ("image", "memory", "cpus", "network"):
         value = container[setting]
         if not isinstance(value, str) or not value.strip():
@@ -265,7 +297,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", "scope_mode", "hard_wall_paths", *_PROJECT_PORT_KEYS}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", "scope_mode", "hard_wall_paths", *_PROJECT_PORT_KEYS, *_PROJECT_RUNTIME_KEYS}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
@@ -298,6 +330,7 @@ def _parse_config(payload: Any) -> OcxConfig:
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
         _validate_project_port_settings(project, overrides)
+        _validate_project_runtime_settings(project, overrides)
     for label, section_values in (("hooks", merged["hooks"]), ("mcp", merged["mcp"])):
         for key, value in section_values.items():
             if type(value) is not bool:
@@ -325,6 +358,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         default_executor=defaults["executor"],
         default_tier=defaults["tier"],
         default_pool_session=defaults["pool_session"], default_pool_tab=defaults["pool_tab"],
+        default_executor_mcp_allowlist=default_mcp_allowlist,
         projects=merged["projects"],
         container=ContainerSpec(**container), budgets=BudgetSpec(**budgets), harnesses=merged["harnesses"],
         allowed_subagent_families=allowed_families,
@@ -479,3 +513,22 @@ def resolve_project_receipts_dir(config: OcxConfig, project: str | None, repo_ro
     if not path.is_absolute():
         path = Path(repo_root) / path
     return Path(os.path.abspath(path))
+
+
+def resolve_project_config(config: OcxConfig, project: str | None) -> ProjectConfig:
+    """Return the opt-in runtime knobs for a project.
+
+    A non-empty `projects.<name>.executor_mcp_allowlist` overrides
+    `defaults.executor_mcp_allowlist`; an empty or missing one inherits the default.
+    """
+    settings = config.projects.get(project, {}) if project is not None else {}
+    _validate_project_runtime_settings(str(project), settings)
+    raw_allowlist = settings.get("executor_mcp_allowlist") or []
+    allowlist = _mcp_allowlist(raw_allowlist, f"projects.{project}.executor_mcp_allowlist")
+    threshold = settings.get("verify_load_threshold")
+    workers = settings.get("verify_load_workers")
+    return ProjectConfig(
+        executor_mcp_allowlist=allowlist or tuple(config.default_executor_mcp_allowlist),
+        verify_load_threshold=None if threshold is None else float(threshold),
+        verify_load_workers=None if workers is None else int(workers),
+    )

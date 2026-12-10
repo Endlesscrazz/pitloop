@@ -5,6 +5,9 @@ port range, a simulator). It relies only on the kernel: the lock dies with the h
 process, even after ``SIGKILL``. There is no PID file and no liveness probe. The lock file
 is never unlinked, so every contender locks the same inode.
 
+Optional load-aware throttling lowers a pytest-xdist worker count (`-n N`) when the host's
+1-minute load average is above a threshold. It is opt-in and needs no daemon.
+
 The sleep guard compares wall-clock elapsed time with monotonic elapsed time. The monotonic
 clock does not advance while the host sleeps, so a large gap means the run was suspended and
 its result must not certify anything.
@@ -16,6 +19,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -34,6 +38,8 @@ SLEEP_DRIFT_ENV = "PITLOOP_SLEEP_DRIFT_SEC"
 DISABLE_VERIFY_SLOT_ENV = "OCX_DISABLE_VERIFY_SLOT"
 INTERRUPTED_BY_SLEEP = "INTERRUPTED_BY_SLEEP"
 TIMEOUT_EXIT_CODE = 124
+DEFAULT_LOAD_THRESHOLD = 6.0
+DEFAULT_SCALED_WORKERS = 4
 
 
 class VerifySlotTimeoutError(TimeoutError):
@@ -109,6 +115,117 @@ def acquire_verify_slot(
         os.close(descriptor)  # closing the descriptor releases the flock
 
 
+def compute_load_aware_workers(
+    requested_workers: int,
+    *,
+    load_1m: float | None = None,
+    load_threshold: float = DEFAULT_LOAD_THRESHOLD,
+    scaled_workers: int = DEFAULT_SCALED_WORKERS,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
+) -> tuple[int, float | None, bool]:
+    """Return ``(effective_workers, observed_load_1m, throttled)``.
+
+    Never raises the worker count. A non-positive threshold or one requested worker disables
+    throttling. An unreadable load average fails open (no throttle).
+    """
+    if load_threshold <= 0 or requested_workers <= 1:
+        return requested_workers, None, False
+    observed = load_1m
+    if observed is None:
+        reader = loadavg_fn if loadavg_fn is not None else getattr(os, "getloadavg", None)
+        if reader is None:
+            return requested_workers, None, False
+        try:
+            observed = float(reader()[0])
+        except OSError:
+            return requested_workers, None, False
+    if not math.isfinite(observed) or observed <= load_threshold:
+        return requested_workers, observed, False
+    effective = max(1, min(requested_workers, scaled_workers))
+    return effective, observed, effective < requested_workers
+
+
+def _is_pytest_token(token: str) -> bool:
+    name = Path(token).name
+    return "pytest" in name or name == "py.test"
+
+
+def _positive_int(text: str) -> int | None:
+    return int(text) if text.isdigit() and int(text) > 0 else None
+
+
+def _find_worker_flag(command: Sequence[str]) -> tuple[int, int, str, int] | None:
+    """Locate the last numeric xdist worker flag after a pytest token.
+
+    Returns ``(start_index, token_count, style, workers)``; style is ``"split"`` (``-n N``),
+    ``"eq"`` (``-n=N``), or ``"joined"`` (``-nN``). A later non-numeric flag such as ``-n auto``
+    wins, as it does in pytest, so the command is left alone.
+    """
+    found: tuple[int, int, str, int] | None = None
+    seen_pytest = False
+    index = 0
+    while index < len(command):
+        token = command[index]
+        if not seen_pytest:
+            seen_pytest = _is_pytest_token(token)
+            index += 1
+            continue
+        if token == "--":
+            break
+        nxt = command[index + 1] if index + 1 < len(command) else None
+        if token in ("-n", "--numprocesses"):
+            value = _positive_int(nxt) if nxt is not None else None
+            found = (index, 2, "split", value) if value is not None else None
+            index += 2
+            continue
+        for prefix in ("-n=", "--numprocesses="):
+            if token.startswith(prefix):
+                value = _positive_int(token[len(prefix):])
+                found = (index, 1, "eq", value) if value is not None else None
+                break
+        else:
+            if token.startswith("-n") and not token.startswith("--") and len(token) > 2:
+                value = _positive_int(token[2:])
+                found = (index, 1, "joined", value) if value is not None else None
+        index += 1
+    return found
+
+
+def rewrite_worker_flag(
+    command: Sequence[str],
+    *,
+    load_threshold: float = DEFAULT_LOAD_THRESHOLD,
+    scaled_workers: int = DEFAULT_SCALED_WORKERS,
+    load_1m: float | None = None,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
+) -> tuple[list[str], int | None, float | None, bool]:
+    """Return ``(command, effective_workers, observed_load_1m, throttled)``.
+
+    Only a positive integer pytest-xdist flag (``-n N``, ``-n=N``, ``-nN``,
+    ``--numprocesses N``, ``--numprocesses=N``) after a pytest token is rewritten, and only
+    when throttled. With no such flag the command comes back unchanged with ``None`` workers.
+    """
+    argv = list(command)
+    located = _find_worker_flag(argv)
+    if located is None:
+        return argv, None, None, False
+    start, count, style, requested = located
+    effective, observed, throttled = compute_load_aware_workers(
+        requested, load_1m=load_1m, load_threshold=load_threshold,
+        scaled_workers=scaled_workers, loadavg_fn=loadavg_fn,
+    )
+    if not throttled:
+        return argv, requested, observed, False
+    flag = argv[start]
+    if style == "split":
+        argv[start + 1] = str(effective)
+    elif style == "eq":
+        argv[start] = f"{flag.split('=', 1)[0]}={effective}"
+    else:
+        argv[start] = f"-n{effective}"
+    return argv, effective, observed, True
+
+
 def run_with_verify_slot(
     slot_name: str,
     command: Sequence[str],
@@ -116,10 +233,29 @@ def run_with_verify_slot(
     timeout_sec: float | None = None,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    load_threshold: float | None = None,
+    scaled_workers: int | None = None,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
 ) -> int:
-    """Run ``command`` while holding the slot; return its exit code, or 124 on slot timeout."""
+    """Run ``command`` while holding the slot; return its exit code, or 124 on slot timeout.
+
+    With ``load_threshold`` set, the host load is read after the slot is taken, and a pytest-xdist
+    worker count above ``scaled_workers`` (default 4) is lowered when the load exceeds it.
+    """
     try:
         with acquire_verify_slot(slot_name, timeout_sec=timeout_sec):
+            if load_threshold is not None:
+                requested = _find_worker_flag(list(command))
+                cap = DEFAULT_SCALED_WORKERS if scaled_workers is None else scaled_workers
+                command, effective, observed, throttled = rewrite_worker_flag(
+                    command, load_threshold=load_threshold, scaled_workers=cap, loadavg_fn=loadavg_fn,
+                )
+                if throttled and requested is not None:
+                    print(
+                        f"[verify-slot] load {observed:.2f} > {load_threshold:g} -> scaling workers "
+                        f"{requested[3]} -> {effective}",
+                        file=sys.stderr, flush=True,
+                    )
             result = subprocess.run(
                 list(command), cwd=str(cwd) if cwd is not None else None,
                 env=dict(env) if env is not None else None, check=False,
@@ -127,6 +263,9 @@ def run_with_verify_slot(
             return result.returncode
     except VerifySlotTimeoutError:
         return TIMEOUT_EXIT_CODE
+
+
+run_in_verify_slot = run_with_verify_slot
 
 
 @dataclass(frozen=True)

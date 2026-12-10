@@ -15,7 +15,7 @@ import subprocess
 import time
 from typing import Any, Literal
 
-from .adapters import build_worker_env
+from .adapters import build_worker_env, codex_mcp_disable_args
 from .evals import _load_task_cuts, _parse_iso_ts
 from .harness_manifests import render_argv_template
 from .harnesses import (
@@ -630,8 +630,13 @@ def build_critic_command(
     *,
     use_stdin: bool = False,
     custom_harnesses: dict[str, Any] | None = None,
+    mcp_allowlist: Sequence[str] = (),
+    codex_config_path: Path | None = None,
 ) -> list[str]:
-    """Build non-interactive commands with read-only permissions and high effort."""
+    """Build non-interactive commands with read-only permissions and high effort.
+
+    `mcp_allowlist` applies to Codex critics only: other configured MCP servers are disabled.
+    """
     model_args = [] if model is None or not model.strip() or model.strip().lower() == "auto" else ["--model", model]
     registry = build_registry(custom_harnesses)
     if reviewer not in DEFAULT_CRITIC_MODELS and reviewer not in registry:
@@ -644,6 +649,7 @@ def build_critic_command(
         base = [
             "codex", "exec", "--cd", str(worktree), "-s", "read-only",
             *model_args, "-c", 'model_reasoning_effort="high"',
+            *codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path),
         ]
         return [*base, "-"] if use_stdin else [*base, "--", prompt]
     if reviewer == "claude":

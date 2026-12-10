@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
+import re
+import tomllib
 
 from .schema import ExecutorKind, LaunchPlan, TaskContract
 from .workspace_profiles import worker_profile_env
@@ -17,6 +19,42 @@ DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+
+_MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def codex_config_toml_path() -> Path:
+    """Return `$CODEX_HOME/config.toml` when set, else `~/.codex/config.toml`."""
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    base = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
+    return base / "config.toml"
+
+
+def codex_mcp_disable_args(allowlist: Sequence[str], *, codex_config_path: Path | None = None) -> list[str]:
+    """Return `-c mcp_servers.<name>.enabled=false` pairs for Codex MCP servers not in `allowlist`.
+
+    An empty allowlist returns nothing, so existing launches are unchanged. A missing, unreadable,
+    or invalid Codex config also returns nothing (fail open). Names outside `[A-Za-z0-9_-]+`
+    are skipped because they cannot form a safe dotted `-c` key.
+    """
+    allowed = {name.strip() for name in allowlist if isinstance(name, str) and name.strip()}
+    if not allowed:
+        return []
+    path = codex_config_path if codex_config_path is not None else codex_config_toml_path()
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+    servers = data.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        return []
+    args: list[str] = []
+    for name in sorted(str(key) for key in servers):
+        if name in allowed or _MCP_SERVER_NAME.fullmatch(name) is None:
+            continue
+        args.extend(("-c", f"mcp_servers.{name}.enabled=false"))
+    return args
+
 
 def model_cli_args(model: str | None) -> tuple[str, ...]:
     """Return `--model <model>` args, or nothing when the model is empty or "auto".
@@ -219,12 +257,15 @@ class CodexAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        mcp_allowlist: Sequence[str] = (),
+        codex_config_path: Path | None = None,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
-        harness_args = (*model_cli_args(model), *notify_args, *sandbox_args)
+        mcp_args = tuple(codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path))
+        harness_args = (*model_cli_args(model), *notify_args, *mcp_args, *sandbox_args)
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
