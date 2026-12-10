@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -331,6 +331,9 @@ def set_task_planner_owner(
         return False
 
 
+_MANAGED_TASK_FIELDS = frozenset(f.name for f in fields(ManagedTask))
+
+
 def _managed_task(row: sqlite3.Row, routing_row: sqlite3.Row | None = None) -> ManagedTask:
     payload = dict(row)
     payload["allowed_paths"] = tuple(json.loads(payload.pop("allowed_paths_json")))
@@ -339,7 +342,8 @@ def _managed_task(row: sqlite3.Row, routing_row: sqlite3.Row | None = None) -> M
             payload[rf] = routing_row[rf]
         else:
             payload.setdefault(rf, None)
-    return ManagedTask(**payload)
+    # Ignore any additive columns from newer schemas so long-lived MCP sidecars never crash.
+    return ManagedTask(**{k: v for k, v in payload.items() if k in _MANAGED_TASK_FIELDS})
 
 
 def _summary(task: ManagedTask) -> str:
