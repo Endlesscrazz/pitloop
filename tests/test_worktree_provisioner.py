@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ocx import worktree_provisioner as provisioner
+from ocx.dag import MergeQueueError, run_wave_merge_queue
 from ocx.worktree import create_worktree, provision_existing_worktree, remove_worktree
 from ocx.worktree_provisioner import (
     WorktreeProvisionConfig, allocate_port_offset, load_worktree_config, provision_worktree,
@@ -89,6 +90,57 @@ class LoaderTests(ProvisionerTestCase):
         self.assertEqual((config.port_base, config.port_stride), (8000, 5))
         self.assertEqual(config.port_env_file, "ports/p.env")
         self.assertEqual(WorktreeProvisionConfig().port_stride, 10)
+        self.assertFalse(config.copy_env_example)
+        self.assertTrue(config.clean_requires_merged)
+
+    def test_portable_profile_aliases_provision_env_and_ports(self):
+        self.write_file(".env", "LOCAL=1\n")
+        self.write_file(".env.example", "EXAMPLE=1\n")
+        self.write_config(
+            'link_local_env = [".env"]\nport_slot_base = 8000\nport_slot_stride = 7\n'
+            'copy_env_example = true\nclean_requires_merged = false\n'
+        )
+        config = load_worktree_config(self.root)
+        self.assertEqual(config.env_links, (".env",))
+        self.assertEqual((config.port_base, config.port_stride), (8000, 7))
+        self.assertTrue(config.copy_env_example)
+        self.assertFalse(config.clean_requires_merged)
+        first, _, _ = create_worktree(self.root, "task-a")
+        second, _, _ = create_worktree(self.root, "task-b")
+        self.assertTrue((first / ".env").is_symlink())
+        self.assertEqual((first / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+        self.assertEqual([self.port_offset(p) for p in (first, second)], [0, 7])
+
+    def test_alias_and_canonical_duplicates_are_rejected(self):
+        for alias, canonical, value in (
+            ("link_local_env", "env_links", '[".env"]'),
+            ("port_slot_base", "port_base", "8000"),
+            ("port_slot_stride", "port_stride", "7"),
+        ):
+            with self.subTest(alias=alias):
+                self.write_config(f"{alias} = {value}\n{canonical} = {value}\n")
+                with self.assertRaisesRegex(ValueError, f"{alias} and {canonical}"):
+                    load_worktree_config(self.root)
+
+    def test_optional_flags_require_booleans(self):
+        for field in ("copy_env_example", "clean_requires_merged"):
+            for value in (0, 1, "true", None, []):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, f"{field}: expected a boolean"):
+                        WorktreeProvisionConfig(**{field: value})
+
+    def test_unknown_key_with_aliases_is_still_rejected(self):
+        self.write_config('link_local_env = [".env"]\ncopy_env_examples = true\n')
+        with self.assertRaisesRegex(ValueError, "unknown worktree.toml keys: copy_env_examples"):
+            load_worktree_config(self.root)
+
+    def test_alias_values_keep_canonical_validation(self):
+        for text in ('link_local_env = ["../secret.env"]', 'link_local_env = [".git/config"]',
+                     'port_slot_base = true', 'port_slot_base = 65536', 'port_slot_stride = 0'):
+            with self.subTest(text=text):
+                self.write_config(text + "\n")
+                with self.assertRaises(ValueError):
+                    load_worktree_config(self.root)
 
     def test_invalid_values_raise(self):
         for text in ('port_stride = 0', 'port_base = -1', 'port_base = "8000"',
@@ -188,6 +240,96 @@ class CreateWorktreeTests(ProvisionerTestCase):
         })
 
 
+class EnvExampleTests(ProvisionerTestCase):
+    def test_copy_and_reprovision_preserve_existing_env(self):
+        self.write_file(".env.example", "EXAMPLE=1\n")
+        self.write_config('copy_env_example = true\n')
+        path, _, _ = create_worktree(self.root, "task-a", provision=False)
+        receipt = provision_existing_worktree(self.root, path, "task-a")
+        self.assertTrue(receipt["copied_env_example"])
+        self.assertFalse((path / ".env").is_symlink())
+        self.assertEqual((path / ".env").read_text(encoding="utf-8"), "EXAMPLE=1\n")
+        (path / ".env").write_text("KEEP=1\n", encoding="utf-8")
+        receipt = provision_existing_worktree(self.root, path, "task-a")
+        self.assertFalse(receipt["copied_env_example"])
+        self.assertEqual((path / ".env").read_text(encoding="utf-8"), "KEEP=1\n")
+        self.assertEqual((self.root / ".env.example").read_text(encoding="utf-8"), "EXAMPLE=1\n")
+
+    def test_existing_env_link_is_preserved(self):
+        self.write_file(".env", "LOCAL=1\n")
+        self.write_file(".env.example", "EXAMPLE=1\n")
+        self.write_config('env_links = [".env"]\ncopy_env_example = true\n')
+        path, _, _ = create_worktree(self.root, "task-a", provision=False)
+        receipt = provision_existing_worktree(self.root, path, "task-a")
+        self.assertEqual(receipt["linked_env"], [".env"])
+        self.assertFalse(receipt["copied_env_example"])
+        self.assertTrue((path / ".env").is_symlink())
+        self.assertEqual((path / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+
+    def test_missing_env_link_falls_back_to_example(self):
+        self.write_file(".env.example", "EXAMPLE=1\n")
+        self.write_config('env_links = [".env"]\ncopy_env_example = true\n')
+        path, _, _ = create_worktree(self.root, "task-a")
+        self.assertEqual((path / ".env").read_text(encoding="utf-8"), "EXAMPLE=1\n")
+
+    def test_missing_example_and_disabled_copy_create_no_env(self):
+        self.write_config('copy_env_example = true\n')
+        first, _, _ = create_worktree(self.root, "task-a")
+        self.assertFalse((first / ".env").exists())
+        self.write_file(".env.example")
+        self.write_config('copy_env_example = false\n')
+        second, _, _ = create_worktree(self.root, "task-b")
+        self.assertFalse((second / ".env").exists())
+
+    def test_dangling_target_symlink_is_preserved(self):
+        self.write_file(".env.example", "EXAMPLE=1\n")
+        path, _, _ = create_worktree(self.root, "task-a", provision=False)
+        missing = self.root.parent / "missing.env"
+        os.symlink(missing, path / ".env")
+        receipt = provision_worktree(
+            self.root, path, "task-a", config=WorktreeProvisionConfig(copy_env_example=True))
+        self.assertFalse(receipt["copied_env_example"])
+        self.assertEqual(Path(os.readlink(path / ".env")), missing)
+        self.assertFalse(missing.exists())
+
+
+class MergeQueueProvisionTests(ProvisionerTestCase):
+    def test_two_queue_runs_provision_links_without_port_file_or_false_dirty(self):
+        self.write_file(".gitignore", ".claude/worktrees/\n.env\n.venv\n")
+        self.write_config('env_links = [".env"]\ncache_links = [".venv"]\nport_base = 8000\n')
+        self.git("add", ".gitignore", "worktree.toml")
+        self.git("commit", "-m", "configure provisioning")
+        base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.write_file(".env", "LOCAL=1\n")
+        self.write_file(".venv/bin/tool", "tool\n")
+        check = "test -L .env && test -L .venv && test ! -e .pitloop-ports.env"
+
+        for task_id in ("task-a", "task-b"):
+            with self.subTest(task_id=task_id):
+                self.write_file(f"{task_id}.txt", task_id)
+                self.git("add", f"{task_id}.txt")
+                self.git("commit", "-m", f"add {task_id}")
+                candidate = self.git("rev-parse", "HEAD").stdout.strip()
+                report = run_wave_merge_queue(
+                    self.root, wave_branch="wave/links", base_ref=base,
+                    task_candidates=[(task_id, candidate, check)],
+                )
+                self.assertEqual(report.merged_tasks, (task_id,))
+                queue = Path(report.worktree_path)
+                self.assertEqual(queue.name, "_queue-wave-links")
+                self.assertTrue((queue / ".env").is_symlink())
+                self.assertTrue((queue / ".venv").is_symlink())
+                self.assertFalse((queue / ".pitloop-ports.env").exists())
+                self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all",
+                                          cwd=queue).stdout, "")
+        self.assertTrue((queue / "task-a.txt").is_file())
+        self.assertTrue((queue / "task-b.txt").is_file())
+        (queue / "unexpected.txt").write_text("untracked\n", encoding="utf-8")
+        with self.assertRaisesRegex(MergeQueueError, "uncommitted changes"):
+            run_wave_merge_queue(self.root, wave_branch="wave/links", base_ref=base,
+                                 task_candidates=[])
+
+
 class CacheTests(ProvisionerTestCase):
     def test_cache_links_and_copies(self):
         self.write_file(".venv/bin/tool", "tool\n")
@@ -277,6 +419,20 @@ class CacheTests(ProvisionerTestCase):
 
 
 class PortTests(ProvisionerTestCase):
+    def test_port_allocation_can_be_disabled_without_disabling_links(self):
+        self.write_file(".env", "LOCAL=1\n")
+        worktree = self.root.parent / "wt"
+        worktree.mkdir()
+        with patch.object(provisioner, "allocate_port_offset") as allocate:
+            receipt = provision_worktree(
+                self.root, worktree, "queue", allocate_ports=False,
+                config=WorktreeProvisionConfig(env_links=(".env",), port_base=8000),
+            )
+        allocate.assert_not_called()
+        self.assertEqual(receipt["linked_env"], [".env"])
+        self.assertIsNone(receipt["ports"])
+        self.assertFalse((worktree / ".pitloop-ports.env").exists())
+
     def test_three_worktrees_get_distinct_offsets_and_slots_are_reused(self):
         self.write_config('port_base = 8000\nport_stride = 10\n')
         first, _, _ = create_worktree(self.root, "task-a")
@@ -425,6 +581,25 @@ class ResolvedPathSafetyTests(ProvisionerTestCase):
         os.symlink(self.outside / "secret", self.root / ".env")
         self.write_file("ok.env")
         self.assert_rejected(WorktreeProvisionConfig(env_links=("ok.env", ".env")))
+
+    def test_example_source_escape_rejected_before_links_are_created(self):
+        self.write_file("ok.env")
+        os.symlink(self.outside / "secret", self.root / ".env.example")
+        self.assert_rejected(WorktreeProvisionConfig(env_links=("ok.env",), copy_env_example=True))
+
+    def test_example_source_into_git_rejected_before_links_are_created(self):
+        self.write_file("ok.env")
+        os.symlink(self.root / ".git/config", self.root / ".env.example")
+        self.assert_rejected(WorktreeProvisionConfig(env_links=("ok.env",), copy_env_example=True))
+
+    def test_example_symlink_inside_root_is_copied(self):
+        self.write_file("templates/example.env", "EXAMPLE=1\n")
+        os.symlink(self.root / "templates/example.env", self.root / ".env.example")
+        receipt = provision_worktree(
+            self.root, self.worktree, "task-a", config=WorktreeProvisionConfig(copy_env_example=True))
+        self.assertTrue(receipt["copied_env_example"])
+        self.assertFalse((self.worktree / ".env").is_symlink())
+        self.assertEqual((self.worktree / ".env").read_text(encoding="utf-8"), "EXAMPLE=1\n")
 
     def test_source_symlink_to_outside_directory_rejected_for_every_kind(self):
         os.symlink(self.outside, self.root / "cache")

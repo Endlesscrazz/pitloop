@@ -35,10 +35,16 @@ FALLBACK_CONFIG = Path(".pitloop") / CONFIG_NAME
 MAX_PORT = 65535
 _OUTPUT_LIMIT = 4000
 _PORT_OFFSET_LINE = re.compile(r"^PORT_OFFSET=(\d+)[ \t]*$", re.MULTILINE)
+_KEY_ALIASES = {
+    "link_local_env": "env_links",
+    "port_slot_base": "port_base",
+    "port_slot_stride": "port_stride",
+}
 _KNOWN_KEYS = frozenset({
     "env_links", "cache_links", "cache_copies", "port_base", "port_stride",
-    "port_env_file", "lockfiles", "regenerate_cmd",
-})
+    "port_env_file", "lockfiles", "regenerate_cmd", "copy_env_example",
+    "clean_requires_merged",
+}) | _KEY_ALIASES.keys()
 
 
 def validate_relative_path(value: object, field: str = "path") -> str:
@@ -76,6 +82,8 @@ class WorktreeProvisionConfig:
     port_env_file: str = ".pitloop-ports.env"
     lockfiles: tuple[str, ...] = ()
     regenerate_cmd: str = ""
+    copy_env_example: bool = False
+    clean_requires_merged: bool = True
 
     def __post_init__(self) -> None:
         for field in ("env_links", "cache_links", "cache_copies", "lockfiles"):
@@ -95,13 +103,22 @@ class WorktreeProvisionConfig:
         )
         if not isinstance(self.regenerate_cmd, str):
             raise ValueError("regenerate_cmd: expected a string")
+        for field in ("copy_env_example", "clean_requires_merged"):
+            if not isinstance(getattr(self, field), bool):
+                raise ValueError(f"{field}: expected a boolean")
 
 
 def config_from_mapping(data: dict[str, Any]) -> WorktreeProvisionConfig:
     unknown = sorted(set(data) - _KNOWN_KEYS)
     if unknown:
         raise ValueError(f"unknown worktree.toml keys: {', '.join(unknown)}")
-    return WorktreeProvisionConfig(**data)
+    normalized = dict(data)
+    for alias, canonical in _KEY_ALIASES.items():
+        if alias in normalized:
+            if canonical in normalized:
+                raise ValueError(f"worktree.toml: {alias} and {canonical} cannot both be set")
+            normalized[canonical] = normalized.pop(alias)
+    return WorktreeProvisionConfig(**normalized)
 
 
 def load_worktree_config(repo_root: Path) -> WorktreeProvisionConfig | None:
@@ -327,8 +344,9 @@ def provision_worktree(
     *,
     config: WorktreeProvisionConfig | None = None,
     active_worktrees: Sequence[Path] | None = None,
+    allocate_ports: bool = True,
 ) -> dict[str, Any]:
-    """Apply ``worktree.toml`` to a worktree and return a JSON-serializable receipt."""
+    """Apply ``worktree.toml``; merge queues can disable port allocation and its env file."""
     repo_root = Path(repo_root)
     worktree_path = Path(worktree_path)
     if config is None:
@@ -346,12 +364,17 @@ def provision_worktree(
             source = _resolve_inside(repo_root, relative, kind)
             target = _resolve_inside(worktree_path, relative, kind, follow_final=False)
             plan.append((kind, relative, source, target))
+    if config.copy_env_example:
+        source = _resolve_inside(repo_root, ".env.example", "env_example")
+        target = _resolve_inside(worktree_path, ".env", "env_example", follow_final=False)
+        plan.append(("env_example", ".env", source, target))
     if config.port_base > 0:
         _resolve_inside(worktree_path, config.port_env_file, "port_env_file", follow_final=False)
 
     receipt: dict[str, Any] = {
         "configured": True, "task_id": task_id, "linked_env": [], "linked_caches": [],
         "copied_caches": [], "skipped": [], "ports": None, "lockfiles": list(config.lockfiles),
+        "copied_env_example": False,
     }
     skipped: list[dict[str, str]] = receipt["skipped"]
     worktree_real = worktree_path.resolve()
@@ -365,7 +388,13 @@ def provision_worktree(
             skipped.append(_skip(kind, relative, "target_exists"))
             continue
         try:
-            if kind == "cache_copy":
+            if kind == "env_example":
+                if not source.is_file():
+                    skipped.append(_skip(kind, relative, "source_not_file"))
+                    continue
+                shutil.copy2(source, target)
+                receipt["copied_env_example"] = True
+            elif kind == "cache_copy":
                 if source.is_dir() and (worktree_real == source.resolve()
                                         or source.resolve() in worktree_real.parents):
                     skipped.append(_skip(kind, relative, "worktree_inside_source"))
@@ -381,7 +410,7 @@ def provision_worktree(
         except OSError as error:
             skipped.append(_skip(kind, relative, f"os_error: {error.strerror or error}"))
 
-    if config.port_base > 0:
+    if allocate_ports and config.port_base > 0:
         receipt["ports"] = allocate_port_offset(
             repo_root, worktree_path, config, active_worktrees=active_worktrees,
         )

@@ -18,6 +18,7 @@ from ocx.adapters import (
     HarnessAdapter,
     SAFE_ENV_PASSTHROUGH,
     SECRET_ENV_PATTERNS,
+    build_headless_argv,
     build_worker_env,
     get_adapter,
 )
@@ -30,6 +31,79 @@ def task_contract(**changes):
         task_id="task-001", project="repo-alpha", repo_root="/work/repo-alpha",
         goal="Implement the requested task.",
     ), **changes)
+
+
+class HeadlessArgvTests(unittest.TestCase):
+    def claude_plan(self):
+        return ClaudeAdapter().build_launch_plan(task_contract(), prompt_text="Do the task.", effort="high")
+
+    def codex_plan(self):
+        return CodexAdapter().build_launch_plan(task_contract(), prompt_text="Do the task.")
+
+    def test_claude_headless_adds_print_and_permission_mode(self):
+        plan = self.claude_plan()
+        argv = build_headless_argv(plan)
+        self.assertEqual(argv[:4], ("claude", "-p", "--permission-mode", "bypassPermissions"))
+        self.assertIn("--model", argv)
+        self.assertIn(DEFAULT_CLAUDE_MODEL, argv)
+        self.assertIn("--effort", argv)
+        self.assertEqual(argv[-1], "Do the task.")
+
+    def test_claude_headless_is_idempotent_and_leaves_interactive_argv(self):
+        plan = self.claude_plan()
+        interactive = plan.argv
+        once = build_headless_argv(plan)
+        twice = build_headless_argv(replace(plan, argv=once))
+        self.assertEqual(once, twice)
+        self.assertEqual(once.count("-p"), 1)
+        self.assertEqual(plan.argv, interactive)
+        self.assertNotIn("-p", interactive)
+        self.assertNotIn("--permission-mode", interactive)
+        self.assertEqual(interactive[0], "claude")
+        self.assertEqual(interactive[-1], "Do the task.")
+
+    def test_claude_headless_respects_existing_flags(self):
+        plan = replace(self.claude_plan(), argv=("claude", "--print", "--permission-mode", "plan", "hi"))
+        self.assertEqual(build_headless_argv(plan), plan.argv)
+
+    def test_claude_headless_guards_dash_prompt(self):
+        plan = replace(self.claude_plan(), argv=("claude", "--effort", "high", "-x"))
+        argv = build_headless_argv(plan)
+        self.assertEqual(argv[-2:], ("--", "-x"))
+
+    def test_codex_headless_uses_exec_sandbox_and_approve_for_me(self):
+        plan = self.codex_plan()
+        argv = build_headless_argv(plan)
+        self.assertEqual(argv[:5], ("codex", "exec", "--sandbox", "workspace-write", "--approve-for-me"))
+        self.assertNotIn("--full-auto", argv)
+        self.assertIn("--cd", argv)
+        self.assertEqual(argv[-1], "Do the task.")
+        self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
+        self.assertEqual(argv.count("exec"), 1)
+        self.assertEqual(argv.count("--sandbox"), 1)
+        self.assertEqual(argv.count("--approve-for-me"), 1)
+        self.assertEqual(plan.argv[:2], ("codex", "--model"))
+        self.assertNotIn("exec", plan.argv)
+
+    def test_codex_headless_keeps_existing_sandbox_and_drops_full_auto(self):
+        base = self.codex_plan()
+        restricted = replace(base, argv=("codex", "--sandbox", "read-only", "--full-auto", "Do the task."))
+        argv = build_headless_argv(restricted)
+        self.assertEqual(argv, ("codex", "exec", "--approve-for-me", "--sandbox", "read-only", "Do the task."))
+        short = replace(base, argv=("codex", "-s", "read-only", "Do the task."))
+        self.assertEqual(build_headless_argv(short).count("--sandbox"), 0)
+        self.assertEqual(build_headless_argv(short).count("-s"), 1)
+
+    def test_other_commands_pass_through(self):
+        base = self.claude_plan()
+        for argv in (("python3", "-c", "print(1)"), ("echo", "hi"), ("agy", "--mode", "auto", "x"), ()):
+            with self.subTest(argv=argv):
+                self.assertEqual(build_headless_argv(replace(base, argv=argv)), argv)
+        # executor label alone never rewrites a synthetic command
+        self.assertEqual(
+            build_headless_argv(replace(base, executor="claude", argv=("python3", "-c", "pass"))),
+            ("python3", "-c", "pass"),
+        )
 
 
 class WorkerEnvironmentTests(unittest.TestCase):

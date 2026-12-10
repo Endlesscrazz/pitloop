@@ -424,6 +424,64 @@ class CustomHarnessAdapter(HarnessAdapter):
         )
 
 
+def _prompt_separator(rest: list[str], value_opts: frozenset[str]) -> list[str]:
+    """Insert `--` before a final prompt that starts with a dash so it is not read as a flag."""
+    if (
+        rest and rest[-1] != "-" and rest[-1].startswith("-") and "--" not in rest
+        and (len(rest) < 2 or rest[-2] not in value_opts)
+    ):
+        rest.insert(len(rest) - 1, "--")
+    return rest
+
+
+_CLAUDE_VALUE_OPTS = frozenset({
+    "--model", "--effort", "--permission-mode", "--permission-prompts", "--allowedTools",
+})
+_CODEX_VALUE_OPTS = frozenset({
+    "-m", "--model", "-s", "--sandbox", "-C", "--cd", "-c", "--config", "-p", "--profile",
+})
+
+
+def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
+    """Return the non-interactive argv for a plan (used by the subprocess backend only).
+
+    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --sandbox workspace-write --approve-for-me`.
+    Any other command (agy, gemini, custom, synthetic) is returned unchanged. The call is
+    idempotent and never mutates `plan.argv`, which interactive backends keep using.
+    """
+    argv = tuple(plan.argv)
+    if not argv:
+        return argv
+    exe = os.path.basename(argv[0])
+    rest = list(argv[1:])
+    if exe == "claude":
+        prefix: list[str] = [argv[0]]
+        if "-p" not in rest and "--print" not in rest:
+            prefix.append("-p")
+        if "--permission-mode" not in rest and not any(t.startswith("--permission-mode=") for t in rest):
+            prefix.extend(["--permission-mode", "bypassPermissions"])
+        if len(prefix) == 1:
+            return argv
+        return (*prefix, *_prompt_separator(rest, _CLAUDE_VALUE_OPTS))
+    if exe == "codex":
+        if rest[:1] == ["exec"]:
+            rest = rest[1:]
+        # codex-cli rejects --full-auto (exit 2); drop a stray one and never add it.
+        rest = [tok for tok in rest if tok != "--full-auto"]
+        bypass = "--dangerously-bypass-approvals-and-sandbox" in rest
+        has_sandbox = bypass or any(
+            tok in ("-s", "--sandbox") or tok.startswith("--sandbox=") for tok in rest
+        )
+        has_approve = bypass or "--approve-for-me" in rest
+        prefix = [argv[0], "exec"]
+        if not has_sandbox:
+            prefix.extend(["--sandbox", "workspace-write"])
+        if not has_approve:
+            prefix.append("--approve-for-me")
+        return (*prefix, *_prompt_separator(rest, _CODEX_VALUE_OPTS))
+    return argv
+
+
 def get_adapter(executor: str, *, custom_harnesses: Mapping[str, Any] | None = None) -> HarnessAdapter:
     """Return the adapter for any built-in or user-registered harness name or alias."""
     spec, alias_model = resolve_harness_spec(executor, custom=custom_harnesses)

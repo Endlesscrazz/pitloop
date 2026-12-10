@@ -15,6 +15,7 @@ from typing import Any
 
 from .autofix import run_process_group_bounded
 from .autonomy import record_autonomous_decision
+from .worktree_provisioner import provision_worktree
 
 _BASE_CHARS = frozenset(string.ascii_letters + string.digits + "/._-@+ ")
 
@@ -471,6 +472,8 @@ def run_wave_merge_queue(
         _git(repo, "worktree", "add", "-b", wave_branch, str(queue_wt), base_sha)
         accumulated_checks = []
         _write_checks_atomic(checks_sidecar, accumulated_checks)
+
+    provision_worktree(repo, queue_wt, f"_queue-{safe_slug}", allocate_ports=False)
 
     merged_ids: list[str] = []
     skipped_ids: list[str] = []
