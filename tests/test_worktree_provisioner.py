@@ -406,5 +406,250 @@ class RegenerateTests(ProvisionerTestCase):
         self.assertEqual((result["ok"], result["stdout"].strip()), (True, "true"))
 
 
+class ResolvedPathSafetyTests(ProvisionerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.outside = self.root.parent / "outside"
+        self.outside.mkdir()
+        (self.outside / "secret").write_text("SECRET\n", encoding="utf-8")
+        self.worktree = self.root.parent / "wt"
+        self.worktree.mkdir()
+
+    def assert_rejected(self, config):
+        with self.assertRaises(ValueError):
+            provision_worktree(self.root, self.worktree, "task-a", config=config,
+                               active_worktrees=[])
+        self.assertEqual(list(self.worktree.iterdir()), [])
+
+    def test_source_symlink_to_outside_file_rejected(self):
+        os.symlink(self.outside / "secret", self.root / ".env")
+        self.write_file("ok.env")
+        self.assert_rejected(WorktreeProvisionConfig(env_links=("ok.env", ".env")))
+
+    def test_source_symlink_to_outside_directory_rejected_for_every_kind(self):
+        os.symlink(self.outside, self.root / "cache")
+        for field in ("env_links", "cache_links", "cache_copies"):
+            with self.subTest(field=field):
+                self.assert_rejected(WorktreeProvisionConfig(**{field: ("cache",)}))
+
+    def test_source_symlink_to_root_itself_rejected(self):
+        os.symlink(self.root, self.root / "self")
+        self.assert_rejected(WorktreeProvisionConfig(cache_links=("self",)))
+
+    def test_source_symlink_inside_root_is_linked_to_real_path(self):
+        self.write_file("real/.env", "R\n")
+        os.symlink(self.root / "real" / ".env", self.root / ".env")
+        receipt = provision_worktree(
+            self.root, self.worktree, "task-a",
+            config=WorktreeProvisionConfig(env_links=(".env",)), active_worktrees=[])
+        self.assertEqual(receipt["linked_env"], [".env"])
+        self.assertEqual((self.worktree / ".env").read_text(encoding="utf-8"), "R\n")
+
+    def test_symlinked_parent_into_git_dir_rejected(self):
+        os.symlink(self.root / ".git", self.root / "gitlink")
+        self.assertTrue((self.root / "gitlink" / "config").exists())
+        self.write_file("ok.env")
+        self.assert_rejected(WorktreeProvisionConfig(env_links=("ok.env", "gitlink/config")))
+        self.assert_rejected(WorktreeProvisionConfig(cache_copies=("gitlink/hooks",)))
+
+    def test_symlinked_parent_into_git_dir_rejected_on_target_side(self):
+        self.write_file("d/x.env")
+        (self.worktree / ".git").mkdir()
+        os.symlink(self.worktree / ".git", self.worktree / "d")
+        with self.assertRaises(ValueError):
+            provision_worktree(self.root, self.worktree, "task-a",
+                               config=WorktreeProvisionConfig(env_links=("d/x.env",)),
+                               active_worktrees=[])
+        self.assertEqual(list((self.worktree / ".git").iterdir()), [])
+
+    def test_existing_target_symlink_is_skipped_never_written_through(self):
+        self.write_file(".env")
+        os.symlink(self.outside / "secret", self.worktree / ".env")
+        receipt = provision_worktree(
+            self.root, self.worktree, "task-a",
+            config=WorktreeProvisionConfig(env_links=(".env",)), active_worktrees=[])
+        self.assertEqual(receipt["skipped"][0]["reason"], "target_exists")
+        self.assertEqual(Path(os.readlink(self.worktree / ".env")), self.outside / "secret")
+        self.assertEqual((self.outside / "secret").read_text(encoding="utf-8"), "SECRET\n")
+
+    def test_reprovisioning_is_idempotent_after_links_exist(self):
+        self.write_file(".env")
+        config = WorktreeProvisionConfig(env_links=(".env",), cache_links=("missing",))
+        first = provision_worktree(self.root, self.worktree, "task-a", config=config,
+                                   active_worktrees=[])
+        second = provision_worktree(self.root, self.worktree, "task-a", config=config,
+                                    active_worktrees=[])
+        self.assertEqual(first["linked_env"], [".env"])
+        self.assertEqual(second["linked_env"], [])
+        self.assertEqual(second["skipped"][0]["reason"], "target_exists")
+
+    def test_port_env_file_symlinked_parent_escape_rejected(self):
+        os.symlink(self.outside, self.worktree / "ports")
+        config = WorktreeProvisionConfig(port_base=8000, port_env_file="ports/p.env")
+        with self.assertRaises(ValueError):
+            provision_worktree(self.root, self.worktree, "task-a", config=config,
+                               active_worktrees=[])
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["secret"])
+
+    def test_create_worktree_with_escaping_symlink_leaves_nothing(self):
+        os.symlink(self.outside / "secret", self.root / ".env")
+        self.write_config('env_links = [".env"]\n')
+        with self.assertRaises(ValueError):
+            create_worktree(self.root, "task-a")
+        self.assertFalse((self.root / ".claude" / "worktrees" / "task-a").exists())
+        self.assertEqual(self.git("branch", "--list", "ocx/task-a").stdout.strip(), "")
+
+
+class PortFailClosedTests(ProvisionerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.worktree = self.root.parent / "wt"
+        self.worktree.mkdir()
+        self.config = WorktreeProvisionConfig(port_base=8000)
+
+    def assert_no_port_file(self):
+        self.assertFalse((self.worktree / ".pitloop-ports.env").exists())
+
+    def test_git_worktree_list_failure_raises(self):
+        failed = subprocess.CompletedProcess(["git"], 128, "", "fatal: broken")
+        real_run = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if "list" in command:
+                return failed
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(provisioner.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(RuntimeError, "cannot list worktrees"):
+                allocate_port_offset(self.root, self.worktree, self.config)
+        self.assert_no_port_file()
+
+    def test_git_worktree_list_oserror_raises(self):
+        real_run = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if "list" in command:
+                raise FileNotFoundError("git")
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(provisioner.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(RuntimeError, "cannot list worktrees"):
+                allocate_port_offset(self.root, self.worktree, self.config)
+        self.assert_no_port_file()
+
+    def test_non_git_repo_root_raises(self):
+        not_a_repo = self.root.parent / "plain"
+        not_a_repo.mkdir()
+        with self.assertRaises(RuntimeError):
+            allocate_port_offset(not_a_repo, self.worktree, self.config)
+        self.assert_no_port_file()
+
+    def test_flock_failure_raises_even_with_explicit_worktrees(self):
+        with patch.object(provisioner.fcntl, "flock", side_effect=OSError("no locks")):
+            with self.assertRaisesRegex(RuntimeError, "port allocation lock"):
+                allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[])
+        self.assert_no_port_file()
+
+    def test_lock_file_open_failure_raises(self):
+        with patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(RuntimeError, "port allocation lock"):
+                allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[])
+        self.assert_no_port_file()
+
+    def test_missing_fcntl_raises(self):
+        with patch.object(provisioner, "fcntl", None):
+            with self.assertRaisesRegex(RuntimeError, "fcntl"):
+                allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[])
+        self.assert_no_port_file()
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores file modes")
+    def test_unreadable_peer_port_file_raises(self):
+        peer = self.root.parent / "peer"
+        peer.mkdir()
+        peer_file = peer / ".pitloop-ports.env"
+        peer_file.write_text("PORT_OFFSET=0\n", encoding="utf-8")
+        peer_file.chmod(0)
+        self.addCleanup(peer_file.chmod, 0o644)
+        with self.assertRaisesRegex(RuntimeError, "cannot read port file"):
+            allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[peer])
+        self.assert_no_port_file()
+
+    def test_peer_without_port_file_is_not_an_error(self):
+        peer = self.root.parent / "peer"
+        peer.mkdir()
+        result = allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[peer])
+        self.assertEqual(result["port_offset"], 0)
+
+    def test_discovery_failure_in_create_worktree_leaves_nothing(self):
+        self.write_config('port_base = 8000\n')
+        with patch.object(provisioner, "_discover_worktrees", side_effect=RuntimeError("git down")):
+            with self.assertRaisesRegex(RuntimeError, "git down"):
+                create_worktree(self.root, "task-a")
+        self.assertFalse((self.root / ".claude" / "worktrees" / "task-a").exists())
+
+
+class RollbackTests(ProvisionerTestCase):
+    def assert_clean(self, task_id="task-a", worktrees=1):
+        self.assertFalse((self.root / ".claude" / "worktrees" / task_id).exists())
+        self.assertEqual(self.git("branch", "--list", f"ocx/{task_id}").stdout.strip(), "")
+        listed = self.git("worktree", "list", "--porcelain").stdout
+        self.assertEqual(listed.count("worktree "), worktrees)
+        self.assertNotIn(task_id, listed)
+
+    def test_provision_failure_removes_worktree_and_branch(self):
+        self.write_config('env_links = [".env"]\n')
+        with patch("ocx.worktree.provision_worktree", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                create_worktree(self.root, "task-a")
+        self.assert_clean()
+
+    def test_late_failure_after_links_and_copies_rolls_back_without_touching_sources(self):
+        self.write_file(".env", "A=1\n")
+        self.write_file(".venv/bin/tool", "tool\n")
+        self.write_file("cache/blob", "blob\n")
+        self.write_config(
+            'env_links = [".env"]\ncache_links = [".venv"]\ncache_copies = ["cache"]\n'
+            'port_base = 8000\n'
+        )
+        with patch.object(provisioner, "_discover_worktrees", side_effect=RuntimeError("late")):
+            with self.assertRaisesRegex(RuntimeError, "late"):
+                create_worktree(self.root, "task-a")
+        self.assert_clean()
+        self.assertEqual((self.root / ".env").read_text(encoding="utf-8"), "A=1\n")
+        self.assertEqual((self.root / ".venv/bin/tool").read_text(encoding="utf-8"), "tool\n")
+        self.assertEqual((self.root / "cache/blob").read_text(encoding="utf-8"), "blob\n")
+
+    def test_failure_leaves_other_worktrees_alone_and_name_is_reusable(self):
+        self.write_config('port_base = 8000\n')
+        keeper, keeper_branch, _ = create_worktree(self.root, "task-keep")
+        with patch("ocx.worktree.provision_worktree", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                create_worktree(self.root, "task-a")
+        self.assert_clean(worktrees=2)
+        self.assertTrue(keeper.is_dir())
+        self.assertEqual(self.git("branch", "--list", keeper_branch).stdout.strip().lstrip("+* "),
+                         keeper_branch)
+        again, _, _ = create_worktree(self.root, "task-a")
+        self.assertEqual(self.port_offset(again), 10)
+
+    def test_rollback_failure_is_noted_and_original_error_kept(self):
+        self.write_config('env_links = [".env"]\n')
+        real_git = __import__("ocx.worktree", fromlist=["_git"])._git
+
+        def flaky_git(repo_root, *arguments, **kwargs):
+            if arguments[:2] == ("worktree", "remove"):
+                from ocx.worktree import WorktreeError
+                raise WorktreeError(["git", *arguments], "locked")
+            return real_git(repo_root, *arguments, **kwargs)
+
+        with patch("ocx.worktree.provision_worktree", side_effect=RuntimeError("boom")), \
+                patch("ocx.worktree._git", side_effect=flaky_git):
+            with self.assertRaises(RuntimeError) as caught:
+                create_worktree(self.root, "task-a")
+        self.assertEqual(str(caught.exception), "boom")
+        self.assertTrue(any("locked" in note for note in caught.exception.__notes__))
+        self.assert_clean()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import fnmatch
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 from typing import Any
 
@@ -98,8 +99,35 @@ def create_worktree(
         raise WorktreeError(command, str(error)) from error
     _git(repo_root, "worktree", "add", "-b", branch, str(worktree_path), base_sha)
     if provision_config is not None:
-        provision_worktree(repo_root, worktree_path, task_id, config=provision_config)
+        try:
+            provision_worktree(repo_root, worktree_path, task_id, config=provision_config)
+        except BaseException as error:
+            _rollback_created_worktree(repo_root, worktree_path, branch, error)
+            raise
     return worktree_path, branch, base_sha
+
+
+def _rollback_created_worktree(
+    repo_root: Path, worktree_path: Path, branch: str, cause: BaseException,
+) -> None:
+    """Undo a worktree and branch this call just created; never raises.
+
+    The caller checked that neither existed before, so both are ours to remove. Cleanup
+    failures are attached to the original error as notes.
+    """
+    try:
+        _git(repo_root, "worktree", "remove", "--force", str(worktree_path))
+    except WorktreeError as error:
+        cause.add_note(f"rollback: {error}")
+        try:  # rmtree unlinks symlinks without following them
+            shutil.rmtree(worktree_path)
+        except OSError as remove_error:
+            cause.add_note(f"rollback: cannot delete {worktree_path}: {remove_error}")
+    try:
+        _git(repo_root, "worktree", "prune")
+        _git(repo_root, "branch", "-D", branch)
+    except WorktreeError as error:
+        cause.add_note(f"rollback: {error}")
 
 
 def provision_existing_worktree(

@@ -118,16 +118,34 @@ def load_worktree_config(repo_root: Path) -> WorktreeProvisionConfig | None:
     return None
 
 
-def _resolve_inside(root: Path, relative: str, field: str) -> Path:
-    """Join root and relative; the parent must resolve inside root (symlink escapes fail)."""
+def _resolve_inside(root: Path, relative: str, field: str, *, follow_final: bool = True) -> Path:
+    """Resolve root/relative and require the result strictly inside root.
+
+    Symlinks are followed at every component. The logical path and the resolved path (relative
+    to root) must both avoid ``.git``, so a symlinked parent that points into ``.git`` is
+    rejected. Sources and new targets use the default and resolve in full. With
+    ``follow_final=False`` a symlink in the last component is kept as is: callers use it for
+    targets, which are skipped or replaced but never written through, so a link left by an
+    earlier provisioning run (pointing at the repo root) stays valid. Returns the resolved path.
+    """
+    relative = validate_relative_path(relative, field)
     resolved_root = root.resolve()
-    candidate = resolved_root / relative
-    parent = candidate.parent.resolve()
     try:
-        parent.relative_to(resolved_root)
+        joined = resolved_root / relative
+        resolved = joined.resolve() if follow_final else joined.parent.resolve() / joined.name
+    except (OSError, RuntimeError) as error:  # symlink loops and unreadable components
+        raise ValueError(f"{field}: cannot resolve {relative!r}: {error}") from None
+    try:
+        inner = resolved.relative_to(resolved_root)
     except ValueError:
-        raise ValueError(f"{field}: {relative!r} resolves outside {resolved_root}") from None
-    return parent / candidate.name
+        raise ValueError(
+            f"{field}: {relative!r} resolves outside {resolved_root} (to {resolved})"
+        ) from None
+    if not inner.parts:
+        raise ValueError(f"{field}: {relative!r} resolves to the root itself")
+    if any(part.lower() == ".git" for part in inner.parts):
+        raise ValueError(f"{field}: {relative!r} resolves into .git ({inner})")
+    return resolved
 
 
 def _exists(path: Path) -> bool:
@@ -140,49 +158,64 @@ def _read_port_offset(env_file: Path) -> int | None:
             return None
         with env_file.open("r", encoding="utf-8", errors="replace") as handle:
             text = handle.read(65536)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as error:  # an unreadable peer could hide a used slot: fail closed
+        raise RuntimeError(f"cannot read port file {env_file}: {error}") from error
     match = _PORT_OFFSET_LINE.search(text)
     return int(match.group(1)) if match else None
 
 
 def _discover_worktrees(repo_root: Path) -> list[Path]:
+    """List active worktrees; raises RuntimeError rather than guess when git fails."""
+    command = ["git", "-C", str(repo_root), "worktree", "list", "--porcelain", "-z"]
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain", "-z"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False,
         )
-    except OSError:
-        return []
+    except OSError as error:
+        raise RuntimeError(f"cannot list worktrees for port allocation: {error}") from error
     if result.returncode != 0:
-        return []
+        raise RuntimeError(
+            "cannot list worktrees for port allocation: "
+            f"{(result.stderr or result.stdout).strip() or 'git failed'}"
+        )
     return [Path(field[len("worktree "):]) for field in result.stdout.split("\0")
             if field.startswith("worktree ")]
 
 
 @contextmanager
 def _port_lock(repo_root: Path) -> Iterator[None]:
-    """Serialize allocation across processes; best effort when the lock cannot be taken."""
+    """Serialize allocation across processes; raises RuntimeError when the lock is unavailable.
+
+    Allocation fails closed: without the lock two creations could pick the same slot.
+    """
+    if fcntl is None:
+        raise RuntimeError("port allocation needs fcntl file locking, which is unavailable here")
     handle = None
-    if fcntl is not None:
-        try:
-            common = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--path-format=absolute",
-                 "--git-common-dir"],
-                capture_output=True, text=True, check=False,
-            ).stdout.strip()
-            if common and Path(common).is_dir():
-                handle = open(Path(common) / "pitloop-ports.lock", "a+")
-                fcntl.flock(handle, fcntl.LOCK_EX)
-        except OSError:
-            if handle is not None:
-                handle.close()
-            handle = None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--path-format=absolute",
+             "--git-common-dir"],
+            capture_output=True, text=True, check=False,
+        )
+        common = result.stdout.strip()
+        if result.returncode != 0 or not common or not Path(common).is_dir():
+            raise RuntimeError(
+                "cannot locate the git common dir for the port lock: "
+                f"{result.stderr.strip() or common or 'git failed'}"
+            )
+        handle = open(Path(common) / "pitloop-ports.lock", "a+")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    except OSError as error:
+        if handle is not None:
+            handle.close()
+        raise RuntimeError(f"cannot take the port allocation lock: {error}") from error
     try:
         yield
     finally:
-        if handle is not None:
-            handle.close()  # closing the descriptor releases the lock
+        handle.close()  # closing the descriptor releases the lock
 
 
 def _atomic_write(target: Path, text: str) -> None:
@@ -213,7 +246,7 @@ def allocate_port_offset(
         raise ValueError("port_base must be > 0 to allocate ports")
     repo_root = Path(repo_root)
     worktree_path = Path(worktree_path)
-    target = _resolve_inside(worktree_path, config.port_env_file, "port_env_file")
+    target = _resolve_inside(worktree_path, config.port_env_file, "port_env_file", follow_final=False)
     own = Path(os.path.realpath(worktree_path))
     with _port_lock(repo_root):
         peers = _discover_worktrees(repo_root) if active_worktrees is None else list(active_worktrees)
@@ -311,10 +344,10 @@ def provision_worktree(
     for kind, paths in groups:
         for relative in paths:
             source = _resolve_inside(repo_root, relative, kind)
-            target = _resolve_inside(worktree_path, relative, kind)
+            target = _resolve_inside(worktree_path, relative, kind, follow_final=False)
             plan.append((kind, relative, source, target))
     if config.port_base > 0:
-        _resolve_inside(worktree_path, config.port_env_file, "port_env_file")
+        _resolve_inside(worktree_path, config.port_env_file, "port_env_file", follow_final=False)
 
     receipt: dict[str, Any] = {
         "configured": True, "task_id": task_id, "linked_env": [], "linked_caches": [],
@@ -333,9 +366,6 @@ def provision_worktree(
             continue
         try:
             if kind == "cache_copy":
-                if source.is_symlink():
-                    skipped.append(_skip(kind, relative, "source_is_symlink"))
-                    continue
                 if source.is_dir() and (worktree_real == source.resolve()
                                         or source.resolve() in worktree_real.parents):
                     skipped.append(_skip(kind, relative, "worktree_inside_source"))
