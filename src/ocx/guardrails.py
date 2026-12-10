@@ -72,7 +72,41 @@ def _paths(name: str, args: Any) -> list[str]:
     return result
 
 
+def _blank_fd_prefixes(command: str) -> str:
+    """Blank unquoted fd digits written directly against < or > (the 2 in 2>&1); a spaced "30 >" stays."""
+    out: list[str] = []
+    quote, index = "", 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                out.append(command[index:index + 2])
+                index += 2
+                continue
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "\\" and index + 1 < len(command):
+            out.append(command[index:index + 2])
+            index += 2
+            continue
+        elif char.isdigit() and (index == 0 or command[index - 1].isspace() or command[index - 1] in ";&|()"):
+            end = index
+            while end < len(command) and command[end].isdigit():
+                end += 1
+            if end < len(command) and command[end] in "<>":
+                out.append(" " * (end - index))
+            else:
+                out.append(command[index:end])
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _tokens(command: str) -> list[str]:
+    command = _blank_fd_prefixes(command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()\n")
         lexer.whitespace = " \t\r"
@@ -551,7 +585,7 @@ _REDIRECTS = {">", ">>", ">&", "&>", "&>>", ">|", "<"}
 
 
 def _strip_redirects(tokens: list[str]) -> list[str]:
-    """Drop shell redirection operators, an fd digit before them, and one destination; keep the rest in order."""
+    """Drop shell redirection operators and one destination each; keep the rest in order."""
     kept: list[str] = []
     index = 0
     while index < len(tokens):
@@ -560,8 +594,6 @@ def _strip_redirects(tokens: list[str]) -> list[str]:
             kept.append(token)
             index += 1
             continue
-        if kept and kept[-1].isdigit():
-            kept.pop()  # File descriptor prefix such as the 2 in 2>&1.
         while index < len(tokens) and tokens[index] in _REDIRECTS:
             index += 1
         index += 1  # The single destination argument (file or fd).

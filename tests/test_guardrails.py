@@ -517,6 +517,20 @@ class GuardrailTests(unittest.TestCase):
             self.check_all({"command": command}, spec, "escalation_gate", cwd=self.root)
         self.assertEqual(len(self.inbox_lines(inbox)), len(untagged) * 3)
 
+    def test_shell_herdr_spaced_number_before_redirect_is_not_an_fd(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        commands = ('herdr --session work agent prompt --timeout 30 >/dev/null w9:pA "routine status"',
+                    'herdr --session work agent prompt --timeout 30 2>&1 w9:pA "routine status"',
+                    "sh -c 'herdr agent prompt --timeout 30 > /dev/null 2>&1 w9:pA \"routine status\"'")
+        for number, command in enumerate(commands, 1):
+            with self.subTest(command=command):
+                self.check_all({"command": command}, spec, "escalation_gate", cwd=cwd)
+                self.assertEqual(len(self.inbox_lines(inbox)), number * 3)
+        self.assertTrue(all(line.endswith("| routine status") for line in self.inbox_lines(inbox)))
+        self.check_all({"command": 'herdr agent prompt w9:pA "routine 5" 5 > out.log'}, spec, "escalation_gate", cwd=cwd)
+        self.assertTrue(self.inbox_lines(inbox)[-1].endswith("| routine 5 5"))
+
     def test_shell_herdr_quoted_angle_brackets_stay_in_the_body(self):
         spec, inbox = self.shell_gate()
         cwd = self.root / "projects/alpha"
