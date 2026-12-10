@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -150,7 +151,59 @@ class LoopStartFailoverCliTests(unittest.TestCase):
         self.assertNotIn('"validated": true', out)
 
 
-class LoopStartExecuteCliTests(unittest.TestCase):
+def commit_file(cwd, rel, text, message="work"):
+    work = Path(cwd)
+    target = work / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    for args in (("add", rel), ("commit", "-q", "-m", message)):
+        subprocess.run(
+            ["git", "-C", str(work), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            check=True, capture_output=True,
+        )
+
+
+def make_worker_backend(script, *, cost=None):
+    """Return a stand-in for SubprocessBackend; script(plan, task_id, call_index) does the worker's edits."""
+
+    class Handle:
+        def __init__(self, exit_code):
+            self.exit_code = exit_code
+            self.pid = None
+
+    class FakeWorkerBackend:
+        calls = []
+
+        def __init__(self, *, popen=subprocess.Popen):
+            self._popen = popen
+
+        def launch(self, plan, *, task_id, wait=False):
+            index = sum(1 for call in self.calls if call["task_id"] == task_id)
+            self.calls.append({
+                "task_id": task_id, "cwd": plan.cwd, "prompt": plan.prompt_text or "",
+                "executor": plan.executor, "wait": wait, "argv": plan.argv,
+            })
+            script(plan, task_id, index)
+            if cost is None:
+                return Handle(0)
+            payload = "import json; print(json.dumps({'total_cost_usd': %r, 'result': 'ok'}))" % cost
+            self._popen([sys.executable, "-c", payload], cwd=plan.cwd, env=plan.env)
+            return Handle(None)
+
+    return FakeWorkerBackend
+
+
+def make_report(task, round_num, verdict, *, reviewer="codex", blockers=(), notes=()):
+    from ocx.schema import CriticReport
+
+    return CriticReport(
+        project=task.project, task_id=task.task_id, round_num=round_num, reviewer=reviewer, model="m",
+        base_sha="a" * 40, head_sha="b" * 40, verdict=verdict, blockers=tuple(blockers), notes=tuple(notes),
+        summary=f"{verdict} in round {round_num}", duration_sec=0.1, created_at="2026-12-10T00:00:00+00:00",
+    )
+
+
+class ExecuteHarness(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -161,31 +214,80 @@ class LoopStartExecuteCliTests(unittest.TestCase):
         self.git("config", "user.name", "Test")
         self.git("config", "commit.gpgsign", "false")
         self.goal = self.root / "goal.toml"
-        self.goal.write_text(
-            'goal_id = "test-exec"\n'
-            'wave_branch = "wave/test-exec"\n'
-            f'repo_root = "{self.repo}"\n'
-            "\n[[tasks]]\n"
-            'task_id = "t1"\n'
-            'goal = "Create src/a.py"\n'
-            'tier = 1\n'
-            'executor = "claude"\n'
-            'allowed_paths = ["src/a.py"]\n'
-            'acceptance_cmd = "test -f src/a.py"\n',
-            encoding="utf-8",
-        )
         self.db = self.root / "ocx.db"
         self.state = self.root / "state.json"
+        self.write_goal([self.task("t1", "src/a.py")])
 
     def git(self, *args):
         return subprocess.run(
             ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
         ).stdout.strip()
 
+    @staticmethod
+    def task(task_id, path, *, tier=1, depends_on=(), acceptance=None):
+        lines = [
+            "[[tasks]]", f'task_id = "{task_id}"', f'goal = "Create {path}"', f"tier = {tier}",
+            'executor = "claude"', f'allowed_paths = ["{path}"]',
+            f'acceptance_cmd = "{acceptance or "test -f " + path}"',
+        ]
+        if depends_on:
+            lines.append("depends_on = [" + ", ".join(f'"{d}"' for d in depends_on) + "]")
+        return "\n".join(lines) + "\n"
+
+    def write_goal(self, tasks):
+        self.goal.write_text(
+            'goal_id = "test-exec"\n'
+            'wave_branch = "wave/test-exec"\n'
+            f'repo_root = "{self.repo}"\n\n' + "\n".join(tasks),
+            encoding="utf-8",
+        )
+
     def start(self, *extra):
         return run_cli(["loop", "start", "--goal", str(self.goal), "--spend", "5", *extra,
                         "--json", "--db", str(self.db), "--state-out", str(self.state)])
 
+    def execute(self, backend, *, report_fn=None):
+        import ocx.cli as cli_module
+
+        patches = [
+            patch.object(cli_module, "SubprocessBackend", backend),
+            patch.object(cli_module, "ensure_claude_worktree_trusted"),
+        ]
+        spy = None
+        if report_fn is not None:
+            spy = patch.object(cli_module, "run_critic_review", side_effect=report_fn)
+            patches.append(spy)
+        with contextlib.ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in patches]
+            code, out, err = self.start("--execute")
+        return code, json.loads(out) if out.strip().startswith("{") else out, err, (mocks[-1] if report_fn else None)
+
+    def task_state(self, task_id, project="repo"):
+        from ocx.state_machine import TaskStateMachine
+
+        with TaskStateMachine(self.db, self.state) as machine:
+            return machine.get_task(project, task_id)
+
+    def callbacks(self, **envelope_changes):
+        from argparse import Namespace
+        from dataclasses import replace as dc_replace
+
+        import ocx.cli as cli_module
+        from ocx.loop_engine import compute_hook_set_hash, load_goal_envelope_toml
+        from ocx.state_machine import TaskStateMachine
+
+        envelope = load_goal_envelope_toml(
+            self.goal, spend_cap_usd=5.0, base_sha=self.git("rev-parse", "HEAD"),
+            hook_set_hash=compute_hook_set_hash(()),
+        )
+        envelope = dc_replace(envelope, **envelope_changes)
+        machine = TaskStateMachine(self.db, self.state)
+        self.addCleanup(machine.close)
+        args = Namespace(db=self.db, state_out=self.state, config_path=None)
+        return machine, envelope, cli_module._build_loop_callbacks(machine, envelope, args)
+
+
+class LoopStartExecuteCliTests(ExecuteHarness):
     def test_dry_run_and_execute_are_mutually_exclusive(self):
         code, out, _ = self.start("--dry-run", "--execute")
         self.assertNotEqual(code, 0)
@@ -197,31 +299,12 @@ class LoopStartExecuteCliTests(unittest.TestCase):
 
         main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
         main_before = self.git("rev-parse", main_branch)
-        launched = []
-
-        class CommittingBackend:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def launch(self, plan, *, task_id, wait=False):
-                launched.append((task_id, plan.cwd, wait))
-                work = Path(plan.cwd)
-                (work / "src").mkdir(exist_ok=True)
-                (work / "src" / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
-                for args in (("add", "src/a.py"), ("commit", "-q", "-m", "add a.py")):
-                    subprocess.run(
-                        ["git", "-C", str(work), "-c", "user.name=Test",
-                         "-c", "user.email=test@example.invalid", *args],
-                        check=True, capture_output=True,
-                    )
-                return type("Handle", (), {"exit_code": 0})()
-
-        with patch.object(cli_module, "SubprocessBackend", CommittingBackend), \
-                patch.object(cli_module, "ensure_claude_worktree_trusted"), \
-                patch.object(cli_module, "run_unattended_loop", wraps=cli_module.run_unattended_loop) as loop_spy:
-            code, out, err = self.start("--execute")
-        self.assertEqual(code, 0, err + out)
-        payload = json.loads(out)
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, "src/a.py", "VALUE = 1\n"),
+        )
+        with patch.object(cli_module, "run_unattended_loop", wraps=cli_module.run_unattended_loop) as loop_spy:
+            code, payload, err, _ = self.execute(backend)
+        self.assertEqual(code, 0, err + str(payload))
         self.assertEqual(payload["status"], "completed")
         self.assertEqual(payload["merged_tasks"], ["t1"])
         self.assertEqual(payload["parked_tasks"], {})
@@ -229,34 +312,257 @@ class LoopStartExecuteCliTests(unittest.TestCase):
         self.assertEqual(
             sorted(loop_spy.call_args.kwargs), ["critic_fn", "merge_fn", "verify_fn", "worker_fn"],
         )
-        self.assertEqual(len(launched), 1)
-        self.assertEqual(launched[0][0], "t1")
-        self.assertTrue(launched[0][2], "worker must run synchronously (wait=True)")
+        self.assertEqual([call["task_id"] for call in backend.calls], ["t1"])
         self.assertEqual(self.git("show", "wave/test-exec:src/a.py"), "VALUE = 1")
         self.assertEqual(self.git("rev-parse", main_branch), main_before, "main must stay untouched")
 
     def test_execute_parks_task_when_worker_makes_no_commit(self):
-        import ocx.cli as cli_module
-
-        class IdleBackend:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def launch(self, plan, *, task_id, wait=False):
-                return type("Handle", (), {"exit_code": 0})()
-
-        with patch.object(cli_module, "SubprocessBackend", IdleBackend), \
-                patch.object(cli_module, "ensure_claude_worktree_trusted"):
-            code, out, err = self.start("--execute")
+        code, payload, err, _ = self.execute(make_worker_backend(lambda plan, task_id, index: None))
         # Exit code follows the loop status ("completed"), not whether every task merged.
-        self.assertEqual(code, 0, err + out)
-        payload = json.loads(out)
+        self.assertEqual(code, 0, err + str(payload))
         self.assertEqual(payload["merged_tasks"], [])
-        self.assertIn("t1", payload["parked_tasks"])
         self.assertRegex(
             payload["parked_tasks"]["t1"], r"same_error|no_progress|fix_rounds_cap:verification_failed",
         )
         self.assertEqual(self.git("branch", "--list", "wave/test-exec"), "")
+
+
+class LoopExecuteTier2CriticTests(ExecuteHarness):
+    def setUp(self):
+        super().setUp()
+        self.write_goal([self.task("t1", "src/a.py", tier=2)])
+
+    def test_changes_requested_feeds_back_then_approves_and_persists_reviews(self):
+        from ocx.critic import resolve_critic_target
+        from ocx.loop_engine import executor_vendor_family
+        from ocx.schema import CriticFinding
+        from ocx.state_machine import TaskStateMachine
+
+        seen = []
+
+        def fake_review(task, **kwargs):
+            seen.append((task.executor, kwargs))
+            reviewer, _ = resolve_critic_target(task.executor)
+            if kwargs["round_num"] == 1:
+                blocker = CriticFinding(
+                    severity="blocker", category="correctness", file_path="src/a.py", line_number=1,
+                    title="Wrong constant", detail="VALUE must be 2 for the acceptance rule",
+                )
+                return make_report(task, 1, "changes_requested", reviewer=reviewer, blockers=[blocker])
+            return make_report(task, kwargs["round_num"], "approve", reviewer=reviewer)
+
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, "src/a.py", f"VALUE = {index + 1}\n", f"round {index}"),
+        )
+        code, payload, err, _ = self.execute(backend, report_fn=fake_review)
+        self.assertEqual(code, 0, err + str(payload))
+        self.assertEqual(payload["merged_tasks"], ["t1"], payload)
+        self.assertEqual(len(backend.calls), 2)
+        self.assertNotIn("Feedback for round", backend.calls[0]["prompt"])
+        self.assertIn("Wrong constant", backend.calls[1]["prompt"])
+        self.assertIn("VALUE must be 2", backend.calls[1]["prompt"])
+        # Opposite vendor: the critic is asked for opposite-vendor enforcement against the actual worker.
+        for worker_executor, kwargs in seen:
+            self.assertEqual(worker_executor, "claude")
+            self.assertTrue(kwargs["enforce_opposite_vendor"])
+        reviewer, _ = resolve_critic_target("claude")
+        self.assertNotEqual(executor_vendor_family(reviewer), executor_vendor_family("claude"))
+        with TaskStateMachine(self.db, self.state) as machine:
+            rows = machine.connection.execute(
+                "SELECT round_num, verdict, reviewer FROM critic_reviews WHERE task_id = 't1' ORDER BY round_num",
+            ).fetchall()
+        self.assertEqual([(r[0], r[1]) for r in rows], [(1, "changes_requested"), (2, "approve")])
+        self.assertEqual({r[2] for r in rows}, {reviewer})
+        self.assertGreater(payload["spent_usd"], 0, "worker and critic cost must be reported")
+
+    def test_ask_finding_parks_task_in_needs_you_without_merging(self):
+        from ocx.schema import CriticFinding
+
+        def fake_review(task, **kwargs):
+            ask = CriticFinding(
+                severity="blocker", category="design", file_path=None, line_number=None,
+                title="Which storage?", detail="Spec is ambiguous", action="ask",
+            )
+            return make_report(task, kwargs["round_num"], "changes_requested", blockers=[ask])
+
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, "src/a.py", "VALUE = 1\n"),
+        )
+        code, payload, err, _ = self.execute(backend, report_fn=fake_review)
+        self.assertEqual(code, 0, err + str(payload))
+        self.assertEqual(payload["merged_tasks"], [])
+        self.assertEqual(payload["parked_tasks"]["t1"], "critic_ask_human")
+        self.assertEqual(self.task_state("t1").state, "needs_you")
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(self.git("branch", "--list", "wave/test-exec"), "")
+
+    def test_stored_tier1_row_cannot_skip_tier2_review(self):
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, "src/a.py", "VALUE = 1\n"),
+        )
+        self.write_goal([self.task("t1", "src/a.py", tier=1)])
+        machine, envelope, callbacks = self.callbacks()
+        import ocx.cli as cli_module
+
+        with patch.object(cli_module, "SubprocessBackend", backend), \
+                patch.object(cli_module, "ensure_claude_worktree_trusted"):
+            first = callbacks["worker_fn"](envelope.tasks[0], 1, None)
+            self.assertEqual(first["exit_code"], 0)
+            from dataclasses import replace as dc_replace
+
+            tier2 = dc_replace(envelope.tasks[0], tier=2)
+            second = callbacks["worker_fn"](tier2, 2, None)
+        self.assertEqual(second["exit_code"], 1)
+        self.assertIn("contract_mismatch", second["stderr"])
+        self.assertIn("tier 1 != 2", second["stderr"])
+        self.assertEqual(self.task_state("t1").state, "needs_you")
+        self.assertEqual(len(backend.calls), 1, "a mismatched row must never launch a worker")
+
+
+class LoopExecuteWaveAndSpendTests(ExecuteHarness):
+    def test_dependent_task_worktree_inherits_wave_branch_commits(self):
+        self.write_goal([
+            self.task("t1", "src/a.py"),
+            self.task("t2", "src/b.py", depends_on=["t1"], acceptance="test -f src/a.py && test -f src/b.py"),
+        ])
+        saw_prerequisite = {}
+
+        def script(plan, task_id, index):
+            saw_prerequisite[task_id] = (Path(plan.cwd) / "src" / "a.py").exists()
+            commit_file(plan.cwd, "src/a.py" if task_id == "t1" else "src/b.py", f"{task_id}\n")
+
+        code, payload, err, _ = self.execute(make_worker_backend(script))
+        self.assertEqual(code, 0, err + str(payload))
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2"], payload)
+        self.assertEqual(saw_prerequisite, {"t1": False, "t2": True})
+        tip_files = self.git("ls-tree", "-r", "--name-only", "wave/test-exec").splitlines()
+        self.assertIn("src/a.py", tip_files)
+        self.assertIn("src/b.py", tip_files)
+
+    def test_worker_cost_reaches_loop_and_trips_spend_cap(self):
+        self.write_goal([
+            self.task("t1", "src/a.py"), self.task("t2", "src/b.py"), self.task("t3", "src/c.py"),
+        ])
+        paths = {"t1": "src/a.py", "t2": "src/b.py", "t3": "src/c.py"}
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, paths[task_id], "x\n"), cost=3.0,
+        )
+        code, payload, err, _ = self.execute(backend)
+        self.assertEqual(code, 1, err + str(payload))
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        # t2's own cost crosses the cap, so the pre-merge guard halts the loop before t2 merges.
+        self.assertEqual(payload["merged_tasks"], ["t1"])
+        self.assertEqual(payload["spent_usd"], 6.0)
+        self.assertEqual([c["task_id"] for c in backend.calls], ["t1", "t2"])
+
+
+class LoopExecuteHelperTests(unittest.TestCase):
+    def plan(self, argv):
+        from ocx.schema import LaunchPlan
+
+        return LaunchPlan(executor="claude", model="m", argv=tuple(argv), env={}, cwd="/tmp/x")
+
+    def test_headless_argv_is_non_interactive_for_every_harness(self):
+        from ocx.cli import _headless_loop_argv
+
+        claude = _headless_loop_argv(self.plan(["claude", "--model", "m", "--effort", "high", "do it"]), Path("/tmp/x"))
+        self.assertIn("-p", claude)
+        self.assertIn("--permission-mode", claude)
+        self.assertEqual(claude[claude.index("--output-format") + 1], "json")
+        codex = _headless_loop_argv(self.plan(["codex", "--model", "m", "do it"]), Path("/tmp/x"))
+        self.assertEqual(codex[:2], ("codex", "exec"))
+        for exe in ("gemini", "agy"):
+            argv = _headless_loop_argv(
+                self.plan([exe, "--approval-mode", "yolo", "--prompt-interactive=do it"]), Path("/tmp/x"),
+            )
+            self.assertEqual(argv[0], exe)
+            self.assertFalse([t for t in argv if "prompt-interactive" in t or t in ("-i",)], argv)
+            self.assertIn("--prompt=do it", argv)
+
+    def test_cost_is_parsed_from_json_then_tokens_then_size(self):
+        from ocx.cli import _estimate_worker_cost_usd
+
+        self.assertEqual(
+            _estimate_worker_cost_usd('{"total_cost_usd": 1.25, "result": "x"}', model="m", prompt_text="p"), 1.25,
+        )
+        self.assertEqual(
+            _estimate_worker_cost_usd('noise\n{"type":"x","cost_usd": 0.5}\n', model="m", prompt_text="p"), 0.5,
+        )
+        by_tokens = _estimate_worker_cost_usd(
+            '{"usage": {"input_tokens": 1000000, "output_tokens": 0}}', model="sonnet", prompt_text="p",
+        )
+        self.assertAlmostEqual(by_tokens, 3.0)
+        self.assertGreater(_estimate_worker_cost_usd("plain text output", model="sonnet", prompt_text="x" * 4000), 0)
+
+
+class LoopExecuteSupervisionTests(ExecuteHarness):
+    """Workers are polled in bounded steps and stopped by watchdog, wall clock, or the stop flag."""
+
+    def run_sleeper(self, **envelope_changes):
+        from dataclasses import replace as dc_replace
+
+        import ocx.cli as cli_module
+        from ocx.adapters import get_adapter as real_get_adapter
+
+        class SleepAdapter:
+            def __init__(self, real):
+                self.real, self.kind, self.default_model = real, real.kind, real.default_model
+
+            def build_launch_plan(self, contract, **kwargs):
+                plan = self.real.build_launch_plan(contract, **kwargs)
+                return dc_replace(plan, argv=(sys.executable, "-c", "import time; time.sleep(120)"))
+
+        machine, envelope, callbacks = self.callbacks(**envelope_changes)
+        self.machine, self.envelope = machine, envelope
+        with patch.object(cli_module, "get_adapter", side_effect=lambda ex, **kw: SleepAdapter(real_get_adapter(ex, **kw))), \
+                patch.object(cli_module, "ensure_claude_worktree_trusted"):
+            started = time.monotonic()
+            result = callbacks["worker_fn"](envelope.tasks[0], 1, None)
+        return result, time.monotonic() - started
+
+    def assertDead(self, pid):
+        from ocx.process_utils import process_group_alive
+
+        self.assertIsNotNone(pid)
+        for _ in range(20):
+            if not process_group_alive(pid):
+                return
+            time.sleep(0.1)
+        self.fail(f"worker process group {pid} is still alive")
+
+    def test_watchdog_terminates_silent_worker(self):
+        result, elapsed = self.run_sleeper(worker_watchdog_sec=1.0)
+        self.assertEqual(result["exit_code"], 124)
+        self.assertTrue(result["stalled"])
+        self.assertIn("watchdog_timeout", result["stderr"])
+        self.assertLess(elapsed, 30)
+        self.assertDead(result["pid"])
+
+    def test_wall_clock_limit_terminates_worker(self):
+        result, elapsed = self.run_sleeper(wall_clock_sec=1.0)
+        self.assertEqual(result["exit_code"], 124)
+        self.assertIn("wall_clock_cap", result["stderr"])
+        self.assertLess(elapsed, 30)
+        self.assertDead(result["pid"])
+
+    def test_stop_request_terminates_worker(self):
+        from ocx.loop_engine import create_loop_run, stop_loop_run
+        from dataclasses import replace as dc_replace
+        from ocx.loop_engine import compute_hook_set_hash, load_goal_envelope_toml
+        from ocx.state_machine import TaskStateMachine
+
+        envelope = load_goal_envelope_toml(
+            self.goal, spend_cap_usd=5.0, base_sha=self.git("rev-parse", "HEAD"),
+            hook_set_hash=compute_hook_set_hash(()),
+        )
+        with TaskStateMachine(self.db, self.state) as seed:
+            run_id = create_loop_run(seed.connection, envelope)
+            stop_loop_run(seed.connection, run_id, "operator requested stop")
+        result, elapsed = self.run_sleeper()
+        self.assertEqual(result["exit_code"], 130)
+        self.assertIn("loop_stop_requested", result["stderr"])
+        self.assertLess(elapsed, 30)
+        self.assertDead(result["pid"])
 
 
 class CodexExecCommandTests(unittest.TestCase):

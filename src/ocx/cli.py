@@ -26,7 +26,7 @@ from .active_override import (
     override_role_model,
     save_active_override,
 )
-from .adapters import ensure_claude_worktree_trusted, get_adapter, model_cli_args
+from .adapters import build_headless_argv, ensure_claude_worktree_trusted, get_adapter, model_cli_args
 from .doctor import run_harness_doctor
 from .evals import calibrate_critic, evaluate_harness_suite
 from .harness_sync import sync_harnesses
@@ -161,8 +161,9 @@ from .shunt import (
 )
 from .tokens import (
     default_claude_projects_dir, default_codex_sessions_dirs, default_gemini_dirs,
-    get_today_telemetry, get_token_report, sync_token_logs,
+    estimate_weighted_cost_usd, get_today_telemetry, get_token_report, sync_token_logs,
 )
+from .process_utils import terminate_process_group
 from .state_machine import (
     GoalNotFoundError,
     InvalidTransitionError,
@@ -5014,6 +5015,129 @@ def _quota(arguments: argparse.Namespace) -> int:
     return 1 if error else 0
 
 
+class _LoopContractMismatch(ValueError):
+    """A stored task row no longer matches the goal envelope task it would serve."""
+
+
+_LOOP_POLL_SEC = 0.25
+_LOOP_HEARTBEAT_SAMPLE_SEC = 2.0
+
+
+def _headless_loop_argv(plan: Any, workdir: Path) -> tuple[str, ...]:
+    """Return a non-interactive argv for any harness so unattended workers never open a TUI."""
+    argv = tuple(plan.argv)
+    if not argv:
+        return argv
+    exe = os.path.basename(argv[0])
+    if exe in ("gemini", "agy"):
+        converted = build_unattended_harness_argv(exe, list(argv), workdir=str(workdir), restricted=False)
+        return tuple(
+            "--prompt=" + tok.split("=", 1)[1] if tok.startswith("--prompt-interactive=") else tok
+            for tok in converted if tok not in ("-i", "--prompt-interactive")
+        )
+    headless = tuple(build_headless_argv(replace(plan, argv=argv)))
+    if exe == "claude" and "--output-format" not in headless:
+        # JSON output carries total_cost_usd, which the spend cap needs.
+        headless = (headless[0], "--output-format", "json", *headless[1:])
+    return headless
+
+
+def _find_cost_value(node: Any, depth: int = 0) -> float | None:
+    if depth > 4:
+        return None
+    if isinstance(node, dict):
+        for key in ("total_cost_usd", "cost_usd", "costUSD"):
+            value = node.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                return float(value)
+        for value in node.values():
+            found = _find_cost_value(value, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_cost_value(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _find_usage_tokens(node: Any, depth: int = 0) -> dict[str, int] | None:
+    if depth > 4:
+        return None
+    if isinstance(node, dict):
+        if isinstance(node.get("input_tokens"), int) or isinstance(node.get("output_tokens"), int):
+            return {
+                "input_tokens": int(node.get("input_tokens") or 0),
+                "cache_create_tokens": int(node.get("cache_creation_input_tokens") or 0),
+                "cache_read_tokens": int(node.get("cache_read_input_tokens") or node.get("cached_input_tokens") or 0),
+                "output_tokens": int(node.get("output_tokens") or 0),
+            }
+        for value in node.values():
+            found = _find_usage_tokens(value, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_usage_tokens(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str) -> float:
+    """Report a worker's USD cost: harness JSON cost, else token usage, else a size-based estimate."""
+    documents: list[Any] = []
+    text = (stdout or "").strip()
+    if text:
+        try:
+            documents.append(json.loads(text))
+        except ValueError:
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        documents.append(json.loads(line))
+                    except ValueError:
+                        continue
+    for doc in reversed(documents):
+        cost = _find_cost_value(doc)
+        if cost is not None:
+            return cost
+    totals = {"input_tokens": 0, "cache_create_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+    seen = False
+    for doc in documents:
+        usage = _find_usage_tokens(doc)
+        if usage is not None:
+            seen = True
+            for key, value in usage.items():
+                totals[key] += value
+    if not seen:
+        totals["input_tokens"] = max(1, len(prompt_text) // 4)
+        totals["output_tokens"] = len(stdout or "") // 4
+    return estimate_weighted_cost_usd(model, **totals)
+
+
+def _git_ok(cwd: Path, *args: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=30.0,
+    ).returncode == 0
+
+
+def _worktree_fingerprint(worktree: Path) -> str:
+    """HEAD plus porcelain status: changes whenever the worker edits or commits."""
+    parts = []
+    for args in (("rev-parse", "HEAD"), ("status", "--porcelain")):
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(worktree), *args], capture_output=True, text=True, timeout=5.0,
+            )
+            parts.append(res.stdout)
+        except (OSError, subprocess.SubprocessError):
+            parts.append("")
+    return "\n".join(parts)
+
+
 def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Namespace) -> dict[str, Any]:
     """Build the worker, verify, critic, and merge callbacks for run_unattended_loop.
 
@@ -5025,6 +5149,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
     project = envelope.project or repo_root.name
     base_prompts: dict[str, str] = {}
     resolved_auto: dict[str, str] = {}
+    loop_started = time.monotonic()
 
     def _set_state(row: Any, target: str, source: str, reason: str) -> Any:
         try:
@@ -5046,20 +5171,71 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 resolved_auto[spec.task_id] = "claude"
         return resolved_auto[spec.task_id]
 
+    def _wave_tip() -> str | None:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet",
+             f"refs/heads/{envelope.wave_branch}^{{commit}}"],
+            capture_output=True, text=True, timeout=30.0,
+        )
+        return res.stdout.strip() or None if res.returncode == 0 else None
+
+    def _check_contract(row: Any, spec: Any) -> None:
+        """Fail closed when a stored row differs from the envelope task it would serve."""
+        problems: list[str] = []
+        try:
+            if Path(row.repo_root).resolve() != repo_root.resolve():
+                problems.append(f"repo_root {row.repo_root!r} != {str(repo_root)!r}")
+        except OSError:
+            problems.append("repo_root unresolvable")
+        if (row.goal or "").strip() != (spec.goal or "").strip():
+            problems.append("goal differs")
+        if tuple(sorted(row.allowed_paths)) != tuple(sorted(spec.allowed_paths)):
+            problems.append("allowed_paths differ")
+        if (row.acceptance_cmd or "").strip() != (spec.acceptance_cmd or "").strip():
+            problems.append("acceptance_cmd differs")
+        if row.tier != spec.tier:
+            problems.append(f"tier {row.tier} != {spec.tier}")
+        stored_base = (row.base_sha or "").strip()
+        if not stored_base:
+            problems.append("base_sha missing")
+        elif stored_base != envelope.base_sha and not _git_ok(
+            repo_root, "merge-base", "--is-ancestor", envelope.base_sha, stored_base,
+        ):
+            problems.append(f"base_sha {stored_base[:12]} does not descend from envelope base {envelope.base_sha[:12]}")
+        if problems:
+            raise _LoopContractMismatch("; ".join(problems))
+
+    def _sync_with_wave(spec: Any, worktree: Path) -> None:
+        """Bring an existing dependent worktree up to the wave tip so it sees prerequisite commits."""
+        tip = _wave_tip() if spec.depends_on else None
+        if tip is None or _git_ok(worktree, "merge-base", "--is-ancestor", tip, "HEAD"):
+            return
+        merged = subprocess.run(
+            ["git", "-C", str(worktree), "-c", "user.name=pitloop-loop",
+             "-c", "user.email=loop@pitloop.invalid", "merge", "--no-edit", tip],
+            capture_output=True, text=True, timeout=60.0,
+        )
+        if merged.returncode != 0:
+            subprocess.run(["git", "-C", str(worktree), "merge", "--abort"], capture_output=True, timeout=30.0)
+            raise _LoopContractMismatch(f"cannot merge wave tip {tip[:12]} into {spec.task_id}: {merged.stderr.strip()[-200:]}")
+
     def _cut_or_reuse(spec: Any, executor: str) -> Any:
         row = machine.get_task(project, spec.task_id)
-        if row is not None and row.worktree and Path(row.worktree).is_dir():
-            return row
+        if row is not None:
+            _check_contract(row, spec)
+            if row.worktree and Path(row.worktree).is_dir():
+                _sync_with_wave(spec, Path(row.worktree))
+                return row
         adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
-        worktree_path, branch, base_sha = create_worktree(
-            repo_root, spec.task_id, base_ref=envelope.base_sha,
-        )
+        tip = _wave_tip() if spec.depends_on else None
+        cut_base = tip or envelope.base_sha
+        worktree_path, branch, base_sha = create_worktree(repo_root, spec.task_id, base_ref=cut_base)
         contract = build_contract(
             task_id=spec.task_id,
             project=project,
             repo_root=str(repo_root),
             goal=spec.goal,
-            base_ref=envelope.base_sha,
+            base_ref=cut_base,
             base_sha=base_sha,
             branch=branch,
             worktree=str(worktree_path),
@@ -5087,10 +5263,86 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         )
         return res.stdout.strip() or None if res.returncode == 0 else None
 
+    def _loop_stop_reason() -> str | None:
+        try:
+            row = machine.connection.execute(
+                "SELECT status, stop_reason FROM loop_runs WHERE goal_id = ? "
+                "ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                (envelope.goal_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None or row[0] == "running":
+            return None
+        return f"{row[0]}:{row[1] or 'stopped'}"
+
+    def _supervise(proc: Any, out_stream: Any, err_stream: Any, worktree: Path) -> dict[str, Any]:
+        """Poll the worker in short intervals; stop it on loop stop, wall clock, or watchdog."""
+        started = time.monotonic()
+        last_heartbeat = started
+        next_sample = started
+        last_sizes: tuple[int, int] = (-1, -1)
+        last_fingerprint: str | None = None
+        wall_deadline = loop_started + float(envelope.wall_clock_sec)
+        watchdog = float(envelope.worker_watchdog_sec or 0.0)
+        verdict: dict[str, Any] = {}
+        while True:
+            code = proc.poll()
+            if code is not None:
+                verdict["exit_code"] = code
+                break
+            now = time.monotonic()
+            sizes = (os.fstat(out_stream.fileno()).st_size, os.fstat(err_stream.fileno()).st_size)
+            if sizes != last_sizes:
+                last_sizes, last_heartbeat = sizes, now
+            if now >= next_sample:
+                fingerprint = _worktree_fingerprint(worktree)
+                if fingerprint != last_fingerprint:
+                    last_fingerprint, last_heartbeat = fingerprint, now
+                next_sample = now + _LOOP_HEARTBEAT_SAMPLE_SEC
+            stop_reason = _loop_stop_reason()
+            if stop_reason is not None:
+                verdict = {"exit_code": 130, "note": f"loop_stop_requested: {stop_reason}"}
+            elif now >= wall_deadline:
+                verdict = {"exit_code": 124, "note": "wall_clock_cap: loop wall-clock limit reached while worker ran"}
+            elif watchdog > 0 and now - last_heartbeat > watchdog:
+                verdict = {
+                    "exit_code": 124, "stalled": True,
+                    "note": f"watchdog_timeout: worker silent for {now - last_heartbeat:.1f}s (limit {watchdog:g}s)",
+                }
+            if verdict:
+                terminate_process_group(proc)
+                break
+            time.sleep(_LOOP_POLL_SEC)
+        verdict["last_heartbeat_epoch"] = time.time() - (time.monotonic() - last_heartbeat)
+        return verdict
+
     def worker_fn(spec: Any, round_num: int, feedback: str | None) -> dict[str, Any]:
         executor = _resolve_executor(spec)
         try:
             row = _cut_or_reuse(spec, executor)
+        except _LoopContractMismatch as error:
+            existing = machine.get_task(project, spec.task_id)
+            if existing is not None:
+                try:
+                    machine.transition_task(
+                        existing.project, existing.task_id, "needs_you",
+                        source="loop:contract", reason=f"contract_mismatch: {error}"[:300],
+                    )
+                except Exception:
+                    pass
+            return {
+                "exit_code": 1, "stdout": "", "stderr": f"contract_mismatch: {error}",
+                "tree_hash": None, "executor": executor, "cost_usd": 0.0,
+            }
+        except Exception as error:  # a worker setup failure is a retryable crash, not a loop abort
+            return {
+                "exit_code": 1, "stdout": "",
+                "stderr": f"worker_setup_error: {type(error).__name__}: {error}",
+                "tree_hash": None, "executor": executor, "cost_usd": 0.0,
+            }
+        captured: dict[str, Any] = {}
+        try:
             row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             worktree = Path(row.worktree or default_worktree_path(repo_root, spec.task_id))
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
@@ -5125,37 +5377,50 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 db_path=arguments.db,
                 state_path=arguments.state_out,
             )
-            if adapter.kind == "claude":
-                plan = replace(plan, argv=tuple(build_unattended_harness_argv(
-                    "claude", list(plan.argv), workdir=str(worktree), restricted=False,
-                )))
-            captured: dict[str, Any] = {}
+            plan = replace(plan, argv=_headless_loop_argv(plan, worktree))
 
             def _capturing_popen(argv: Any, **kwargs: Any) -> Any:
                 captured["out"], captured["err"] = tempfile.TemporaryFile(), tempfile.TemporaryFile()
-                return subprocess.Popen(
-                    argv, stdin=subprocess.DEVNULL, stdout=captured["out"], stderr=captured["err"], **kwargs,
+                kwargs.setdefault("stdin", subprocess.DEVNULL)
+                kwargs["start_new_session"] = True
+                captured["proc"] = subprocess.Popen(
+                    argv, stdout=captured["out"], stderr=captured["err"], **kwargs,
                 )
+                return captured["proc"]
 
-            try:
-                handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=True)
-                texts = []
-                for key in ("out", "err"):
-                    stream = captured.get(key)
-                    if stream is None:
-                        texts.append("")
-                        continue
-                    stream.seek(0)
-                    texts.append(stream.read().decode("utf-8", errors="replace")[-20000:])
-            finally:
-                for stream in captured.values():
-                    stream.close()
+            # wait=False: the backend returns right after spawn, so supervision below stays bounded.
+            handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=False)
+            proc = captured.get("proc")
+            note = ""
+            extra: dict[str, Any] = {}
+            if proc is not None:
+                verdict = _supervise(proc, captured["out"], captured["err"], worktree)
+                exit_code = verdict.pop("exit_code")
+                note = verdict.pop("note", "")
+                extra = verdict
+            else:
+                exit_code = handle.exit_code
+            texts = []
+            for key in ("out", "err"):
+                stream = captured.get(key)
+                if stream is None:
+                    texts.append("")
+                    continue
+                stream.seek(0)
+                texts.append(stream.read().decode("utf-8", errors="replace"))
+            stdout_full = texts[0]
+            stderr_text = (texts[1][-20000:] + ("\n" if texts[1] and note else "") + note).strip()
             return {
-                "exit_code": handle.exit_code,
-                "stdout": texts[0],
-                "stderr": texts[1],
+                "exit_code": exit_code,
+                "stdout": stdout_full[-20000:],
+                "stderr": stderr_text,
                 "tree_hash": _git_tree_hash(str(worktree)),
                 "executor": adapter.kind,
+                "cost_usd": _estimate_worker_cost_usd(
+                    stdout_full, model=plan.model, prompt_text=prompt_text,
+                ),
+                "pid": getattr(proc, "pid", None),
+                **extra,
             }
         except Exception as error:  # a worker setup failure is a retryable crash, not a loop abort
             return {
@@ -5164,12 +5429,18 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 "stderr": f"worker_setup_error: {type(error).__name__}: {error}",
                 "tree_hash": None,
                 "executor": executor,
+                "cost_usd": 0.0,
             }
+        finally:
+            for key in ("out", "err"):
+                if captured.get(key) is not None:
+                    captured[key].close()
 
     def verify_fn(spec: Any) -> dict[str, Any]:
         row = machine.get_task(project, spec.task_id)
         if row is None:
             return {"passed": False, "summary": "task row missing", "checks": []}
+        row = replace(row, tier=spec.tier)  # the envelope, not a stored row, decides critic policy
         row = _set_state(row, "verifying", "loop:verify", "loop verification")
         try:
             timeout = resolve_project_defaults(cfg, row.project).get("verify_timeout_sec") or 120.0
@@ -5196,7 +5467,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         if passed:
             target, source, reason = (
                 ("ready_to_merge", "loop:verify:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)")
-                if not should_run_critic(row.tier)[0]
+                if not should_run_critic(spec.tier)[0]
                 else ("verifying", "loop:verify:pass", "Stage 1 passed - ready for review")
             )
         else:
@@ -5220,6 +5491,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         row = machine.get_task(project, spec.task_id)
         if row is None:
             return {"verdict": "error", "summary": "task row missing", "findings": []}
+        row = replace(row, tier=spec.tier)
         needs_critic, note = should_run_critic(row.tier)
         if not needs_critic:
             return {"verdict": "approve", "summary": note, "findings": []}
@@ -5266,7 +5538,10 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 excluded_files=len(excluded), excluded_paths=excluded,
             )
             machine.connection.commit()
+            ask_items = [item for item in (*report.blockers, *report.notes) if item.action == "ask"]
             target_state, target_reason = next_state_from_critic(report, max_rounds=tier_cap, tier=row.tier)
+            if ask_items:
+                target_state, target_reason = "needs_you", f"critic needs a human answer: {ask_items[0].title}"[:300]
             try:
                 machine.transition_task(
                     row.project, row.task_id, target_state,
@@ -5279,12 +5554,19 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         except Exception as error:
             return {"verdict": "error", "summary": f"{type(error).__name__}: {error}", "findings": []}
         findings = [item.to_dict() for item in (*report.blockers, *report.notes)]
+        critic_text = report.summary + "".join(f"{i.title}{i.detail}" for i in (*report.blockers, *report.notes))
+        cost = estimate_weighted_cost_usd(
+            report.model,
+            input_tokens=(len(diff_text) + len(frame_text)) // 4 + 1500,
+            output_tokens=len(critic_text) // 4 + 200,
+        )
         return {
             "verdict": report.verdict,
             "summary": report.summary,
             "findings": findings,
             "blockers": [item.to_dict() for item in report.blockers],
-            "ask_findings": [item.to_dict() for item in report.blockers if item.action == "ask"],
+            "ask_findings": [item.to_dict() for item in ask_items],
+            "cost_usd": cost,
         }
 
     def merge_fn(spec: Any, wave_branch: str) -> tuple[bool, str]:
@@ -5391,7 +5673,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                 key: loop_report.get(key)
                 for key in (
                     "run_id", "status", "merged_tasks", "parked_tasks", "skipped_tasks",
-                    "failovers", "stop_reason",
+                    "failovers", "stop_reason", "spent_usd",
                 )
             }
             if arguments.json:
