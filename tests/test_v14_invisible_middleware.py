@@ -1,0 +1,352 @@
+"""v1.4 tests: Invisible Middleware graduates to default-on with a kill switch and a cut budget."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from ocx import cli as ocx_cli
+from ocx.critic import CriticFinding, CriticReport, run_critic_review, save_critic_review
+from ocx.lessons import approve_lesson, mine_repeated_blockers
+from ocx.state_machine import TaskStateMachine
+from pitloop.cli import main as pitloop_main
+
+MARKER = "## Pitloop Context (auto)"
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def _init_repo(root: Path, name: str) -> Path:
+    repo = root / name
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    skill_dir = repo / ".agents" / "skills" / "auth-guard"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: auth-guard\ndescription: Auth token validation and OAuth PKCE security checks.\n---\nCheck PKCE.\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    return repo
+
+
+@contextlib.contextmanager
+def _env_without_auto_mw(extra: dict[str, str] | None = None):
+    """Patch os.environ so PITLOOP_AUTO_MW is truly unset (not just empty)."""
+    with mock.patch.dict(os.environ, extra or {}, clear=False):
+        os.environ.pop("PITLOOP_AUTO_MW", None)
+        yield
+
+
+def _run_cli(argv: list[str], env: dict[str, str] | None = None, *, unset_auto_mw: bool = False) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    ctx = _env_without_auto_mw(env) if unset_auto_mw else mock.patch.dict(os.environ, env or {}, clear=False)
+    with ctx, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = pitloop_main(argv)
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+    return code, out.getvalue(), err.getvalue()
+
+
+def _blocker_report(project: str, task_id: str, head: str, created_at: str) -> CriticReport:
+    return CriticReport(
+        project, task_id, 1, "codex", "critic-model", "a" * 40, head,
+        "changes_requested",
+        (CriticFinding(
+            severity="blocker", category="security",
+            file_path="src/app.py", line_number=1,
+            title="Validate OAuth state nonce before redirect",
+            detail="d", suggested_fix=None,
+        ),),
+        (), "r1", 1.0, created_at,
+    )
+
+
+class _Clock:
+    """Deterministic clock: each call advances by `step` seconds."""
+
+    def __init__(self, step: float) -> None:
+        self.now = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        value = self.now
+        self.now += self.step
+        return value
+
+
+class AutoMwEnabledFlagTests(unittest.TestCase):
+    def test_unset_and_empty_default_on(self) -> None:
+        with _env_without_auto_mw():
+            self.assertTrue(ocx_cli._auto_mw_enabled())
+        for value in ("", "   "):
+            with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": value}, clear=False):
+                self.assertTrue(ocx_cli._auto_mw_enabled(), repr(value))
+
+    def test_kill_switch_values_disable(self) -> None:
+        for value in ("0", "false", "no", "off", "OFF", " False ", "No"):
+            with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": value}, clear=False):
+                self.assertFalse(ocx_cli._auto_mw_enabled(), repr(value))
+
+    def test_explicit_on_values_enable(self) -> None:
+        for value in ("1", "true", "yes", "on", "TRUE", " On "):
+            with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": value}, clear=False):
+                self.assertTrue(ocx_cli._auto_mw_enabled(), repr(value))
+
+    def test_budget_env_parsing(self) -> None:
+        cases = {"": 50.0, "abc": 50.0, "-5": 50.0, "nan": 50.0, "0": 0.0, "12.5": 12.5}
+        for raw, expected in cases.items():
+            with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW_BUDGET_MS": raw}, clear=False):
+                self.assertEqual(ocx_cli._auto_mw_budget_ms(), expected, repr(raw))
+
+
+class AutoMwCutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = _init_repo(self.root, "mw14-repo")
+        self.db = self.root / "ocx.db"
+        self.st = self.root / "state.json"
+        with TaskStateMachine(self.db, self.st) as sm:
+            save_critic_review(sm.connection, _blocker_report("mw14-repo", "old-1", "b" * 40, "2026-12-06T00:00:00Z"))
+            save_critic_review(sm.connection, _blocker_report("mw14-repo", "old-2", "c" * 40, "2026-12-06T00:01:00Z"))
+            sm.connection.commit()
+            mined = mine_repeated_blockers(sm.connection)
+            approve_lesson(sm.connection, mined[0]["lesson_id"])
+
+    def cut(self, task_id: str, env: dict[str, str] | None = None, *, unset_auto_mw: bool = False) -> dict:
+        code, out, err = _run_cli(
+            ["--db", str(self.db), "--state-out", str(self.st), "cut", task_id, "--repo", str(self.repo),
+             "--goal", "Fix OAuth PKCE token validation", "--allow", "src/app.py", "--json"],
+            env, unset_auto_mw=unset_auto_mw,
+        )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_default_on_when_unset(self) -> None:
+        payload = self.cut("t-unset", unset_auto_mw=True)
+        self.assertIn("auto_mw", payload)
+        info = payload["auto_mw"]
+        self.assertTrue(info["enabled"])
+        self.assertEqual(info["budget_ms"], 50.0)
+        self.assertIn("auth-guard", info["skills"])
+        self.assertLessEqual(len(info["skills"]), 2)
+        self.assertLessEqual(len(info["lessons"]), 3)
+        self.assertTrue(info["prompt_injected"])
+        prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
+        self.assertEqual(prompt.count(MARKER), 1)
+        section = prompt.split(MARKER, 1)[1].strip().splitlines()
+        self.assertLessEqual(len(section), 15)
+        self.assertIn("Validate OAuth state nonce", prompt)
+
+    def test_prompt_file_stays_verbatim_by_default(self) -> None:
+        packet = self.root / "packet.md"
+        original = "# Fix OAuth PKCE token validation\n\nExact gates:\n1. keep API stable\n"
+        packet.write_text(original, encoding="utf-8")
+        code, out, err = _run_cli(
+            ["--db", str(self.db), "--state-out", str(self.st), "cut", "t-verbatim", "--repo", str(self.repo),
+             "--prompt-file", str(packet), "--allow", "src/app.py", "--json"],
+            unset_auto_mw=True,
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        info = payload["auto_mw"]
+        self.assertFalse(info["prompt_injected"])
+        self.assertEqual(info["prompt_skip_reason"], "verbatim_prompt_file")
+        self.assertIn("auth-guard", info["skills"])
+        self.assertEqual(Path(payload["prompt_path"]).read_text(encoding="utf-8"), original)
+        self.assertEqual(packet.read_text(encoding="utf-8"), original)
+
+    def test_kill_switch_values_skip_injection(self) -> None:
+        for i, value in enumerate(("0", "false", "no", "off")):
+            payload = self.cut(f"t-off-{i}", {"PITLOOP_AUTO_MW": value})
+            self.assertNotIn("auto_mw", payload, value)
+            self.assertNotIn(MARKER, Path(payload["prompt_path"]).read_text(encoding="utf-8"))
+
+    def test_zero_budget_skips_extra_sections_and_logs_latency(self) -> None:
+        with mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            payload = self.cut("t-budget0", {"PITLOOP_AUTO_MW_BUDGET_MS": "0"}, unset_auto_mw=True)
+        info = payload["auto_mw"]
+        self.assertTrue(info["budget_exceeded"])
+        self.assertEqual(info["skipped"], ["skills", "lessons"])
+        self.assertEqual(info["skills"], [])
+        self.assertEqual(info["lessons"], [])
+        self.assertNotIn("error", info)
+        prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
+        self.assertIn(MARKER, prompt)
+        self.assertIn("pitloop delegate-run", prompt)
+        self.assertNotIn("Skill:", prompt)
+        self.assertNotIn("Lesson [", prompt)
+        kinds = [c.args[0] for c in diag.call_args_list]
+        self.assertIn("auto_mw_cut_budget_exceeded", kinds)
+        call = diag.call_args_list[kinds.index("auto_mw_cut_budget_exceeded")]
+        self.assertEqual(call.kwargs["command"], "cut")
+        self.assertIn("elapsed_ms", call.kwargs["extra"])
+
+    def test_injected_clock_exceeds_budget_after_skills(self) -> None:
+        # Each clock read advances 30 ms: t0=0, check before skills=30 ms (within 50),
+        # check before lessons=60 ms (over 50), so skills inject and lessons are skipped.
+        clock = _Clock(0.030)
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", clock), \
+                mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            payload = self.cut("t-clock", unset_auto_mw=True)
+        info = payload["auto_mw"]
+        self.assertIn("auth-guard", info["skills"])
+        self.assertEqual(info["skipped"], ["lessons"])
+        self.assertEqual(info["lessons"], [])
+        self.assertTrue(info["budget_exceeded"])
+        self.assertGreater(info["elapsed_ms"], 50.0)
+        prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
+        self.assertIn("Skill: `auth-guard`", prompt)
+        self.assertNotIn("Lesson [", prompt)
+        self.assertIn("auto_mw_cut_budget_exceeded", [c.args[0] for c in diag.call_args_list])
+
+    def test_fast_clock_stays_within_budget_and_logs_nothing(self) -> None:
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            payload = self.cut("t-fast", unset_auto_mw=True)
+        info = payload["auto_mw"]
+        self.assertFalse(info["budget_exceeded"])
+        self.assertNotIn("skipped", info)
+        self.assertEqual(info["elapsed_ms"], 0.0)
+        self.assertNotIn("auto_mw_cut_budget_exceeded", [c.args[0] for c in diag.call_args_list])
+
+    def test_skill_matcher_failure_fails_open(self) -> None:
+        with mock.patch("ocx.skill_match.match_skills", side_effect=RuntimeError("skill index broken")), \
+                mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            payload = self.cut("t-skill-err", unset_auto_mw=True)
+        self.assertEqual(payload["task"]["state"], "queued")
+        self.assertIn("skill index broken", payload["auto_mw"]["error"])
+        self.assertIn("auto_mw_cut_error", [c.args[0] for c in diag.call_args_list])
+        self.assertTrue(Path(payload["task"]["worktree"]).is_dir())
+
+    def test_lesson_matcher_failure_fails_open(self) -> None:
+        with mock.patch("ocx.lessons.match_lessons", side_effect=sqlite3.OperationalError("locked")), \
+                mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            payload = self.cut("t-lesson-err", unset_auto_mw=True)
+        self.assertIn("locked", payload["auto_mw"]["error"])
+        self.assertIn("auto_mw_cut_error", [c.args[0] for c in diag.call_args_list])
+
+    def test_diagnostic_failure_still_fails_open(self) -> None:
+        with mock.patch("ocx.lessons.match_lessons", side_effect=RuntimeError("boom")), \
+                mock.patch.object(ocx_cli, "record_diagnostic", side_effect=RuntimeError("diag down")):
+            payload = self.cut("t-diag-err", unset_auto_mw=True)
+        self.assertIn("boom", payload["auto_mw"]["error"])
+
+
+class AutoMwReviewCleanHelperTests(unittest.TestCase):
+    def test_review_helper_fails_open_and_skips_without_blockers(self) -> None:
+        task = mock.Mock(project="p", task_id="t")
+        no_blockers = mock.Mock(blockers=())
+        self.assertIsNone(ocx_cli._apply_auto_mw_on_review(mock.Mock(), task, no_blockers))
+        report = mock.Mock(blockers=("x",))
+        with mock.patch("ocx.lessons.mine_repeated_blockers", side_effect=RuntimeError("mine fail")), \
+                mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            self.assertIsNone(ocx_cli._apply_auto_mw_on_review(mock.Mock(), task, report))
+        self.assertEqual(diag.call_args.args[0], "auto_mw_review_error")
+
+    def test_clean_helper_fails_open(self) -> None:
+        machine = mock.Mock()
+        machine.connection.execute.side_effect = sqlite3.OperationalError("no table")
+        archived = mock.Mock(project="p", task_id="t", executor="claude", review_rounds=0)
+        with mock.patch.object(ocx_cli, "record_diagnostic") as diag:
+            self.assertFalse(ocx_cli._apply_auto_mw_on_clean(machine, archived))
+        self.assertEqual(diag.call_args.args[0], "auto_mw_clean_error")
+
+
+class AutoMwClosedLoopTests(unittest.TestCase):
+    def test_cut_review_clean_closed_loop_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_repo(root, "loop-repo")
+            db, st = root / "ocx.db", root / "state.json"
+            config = root / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            # One prior task already hit the same blocker; the new review makes it repeat.
+            with TaskStateMachine(db, st) as sm:
+                save_critic_review(sm.connection, _blocker_report("loop-repo", "prior", "b" * 40, "2026-12-06T00:00:00Z"))
+                sm.connection.commit()
+
+            code, out, err = _run_cli(
+                ["--db", str(db), "--state-out", str(st), "cut", "t-loop", "--repo", str(repo),
+                 "--goal", "Fix OAuth PKCE token validation", "--allow", "src/app.py", "--json"],
+                unset_auto_mw=True,
+            )
+            self.assertEqual(code, 0, err)
+            cut_payload = json.loads(out)
+            self.assertIn("auto_mw", cut_payload)
+            worktree = Path(cut_payload["task"]["worktree"])
+            (worktree / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(worktree, "add", ".")
+            _git(worktree, "commit", "-m", "change")
+            with TaskStateMachine(db, st) as sm:
+                sm.transition_task("loop-repo", "t-loop", "running", source="test")
+
+            response = {
+                "verdict": "changes_requested", "summary": "Checked", "notes": [],
+                "blockers": [{
+                    "category": "security", "file_path": "src/app.py", "line_number": 1,
+                    "title": "Validate OAuth state nonce before redirect",
+                    "detail": "d", "suggested_fix": "Check the nonce.",
+                }],
+            }
+
+            def fake_critic(task, **kwargs):
+                def runner(command, **_run_kwargs):
+                    return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+                return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)
+
+            with mock.patch("ocx.cli.run_critic_review", side_effect=fake_critic):
+                code, out, err = _run_cli(
+                    ["--db", str(db), "--state-out", str(st), "review", "t-loop", "--project", "loop-repo",
+                     "--config-path", str(config), "--json"],
+                    unset_auto_mw=True,
+                )
+            review_payload = json.loads(out)
+            self.assertEqual(review_payload["report"]["verdict"], "changes_requested", err)
+            self.assertEqual(review_payload["auto_mw"], {"enabled": True, "mined_proposals": 1})
+            with sqlite3.connect(db) as conn:
+                statuses = [r[0] for r in conn.execute("SELECT status FROM lessons").fetchall()]
+            self.assertEqual(statuses, ["proposed"])
+
+            code, out, err = _run_cli(
+                ["--db", str(db), "--state-out", str(st), "clean", "t-loop", "--project", "loop-repo",
+                 "--force", "--json"],
+                unset_auto_mw=True,
+            )
+            self.assertEqual(code, 0, err)
+            with TaskStateMachine(db, st) as sm:
+                row = sm.connection.execute(
+                    "SELECT routing_reason FROM task_routing WHERE project = 'loop-repo' AND task_id = 't-loop'"
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(str(row[0]).count("outcome=archived"), 1)
+                archived = sm.get_task("loop-repo", "t-loop")
+                # Idempotent: a second recording does not duplicate the outcome note.
+                self.assertTrue(ocx_cli._apply_auto_mw_on_clean(sm, archived))
+                row2 = sm.connection.execute(
+                    "SELECT routing_reason FROM task_routing WHERE project = 'loop-repo' AND task_id = 't-loop'"
+                ).fetchone()
+                self.assertEqual(str(row2[0]).count("outcome=archived"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
