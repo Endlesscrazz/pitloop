@@ -64,7 +64,7 @@ from .otel import (
 )
 from .config import (
     default_config_path, load_config, resolve_project_defaults, resolve_project_receipts_dir,
-    resolve_project_review_spec, save_default_config,
+    resolve_project_port_config, resolve_project_review_spec, save_default_config,
 )
 from .contracts import (
     build_contract,
@@ -300,7 +300,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         epilog=(
             "Advanced & plumbing commands (all callable directly):\n"
             "  models, route, skill-match, delegate-run, learn, goal, profile, rollover, hook, mcp,\n"
-            "  catchup, doctor, tokens, exec, bulk-read, graph, queue, autofix\n"
+            "  catchup, doctor, tokens, exec, lock, bulk-read, graph, queue, autofix\n"
             "Run 'pitloop <command> --help' for command details."
             if is_pitloop
             else None
@@ -353,6 +353,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("insights", "Report time, tokens, review health, and cleanup opportunities"),
         ("bulk-read", "Offload large file reading to a zero-bloat cheap model and record savings"),
         ("exec", "Run a noisy command with full redacted log on disk and concise summary on stdout"),
+        ("lock", "Run a command while holding a named kernel verify-slot lock (exit 124 on slot timeout)"),
         ("shunt-guard", "Evaluate Claude PreToolUse payload and redirect untargeted large reads"),
         ("route", "Recommend executor, model profile, effort, and critic from packet complexity and SQLite history"),
         ("delegate-route", "Select canonical subagent harness, model, and effort for a planner task class"),
@@ -633,6 +634,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--timeout", type=_positive_interval, default=300.0)
             command.add_argument("--json", action="store_true", help="Print JSON summary")
             command.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+        elif name == "lock":
+            command.add_argument("--slot", required=True, help="Verify slot name shared by contending runs")
+            command.add_argument("--timeout", type=_positive_interval, default=None, help="Seconds to wait for the slot (default: wait without limit)")
+            command.add_argument("--json", action="store_true", help="Print a JSON result line to stderr after the command ends")
+            command.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --)")
         elif name == "shunt-guard":
             command.add_argument("--min-lines", type=int, help="Override shunt min_lines threshold")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -1461,6 +1467,76 @@ def _default_receipt_path(task: Any, config: Any = None) -> Path:
     return wt.parent / f"{task.task_id}.receipt.json"
 
 
+PORT_ENV_FILE = ".pitloop-ports.env"
+
+
+def _write_port_env_file(worktree_path: Path, exports: dict[str, str]) -> dict[str, Any]:
+    """Merge `KEY=value` exports into the worktree's port env file and exclude it from git."""
+    from .worktree_provisioner import _update_info_exclude
+
+    target = Path(worktree_path) / PORT_ENV_FILE
+    lines: list[str] = []
+    if target.is_file() and not target.is_symlink():
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    for key, value in exports.items():
+        prefix = f"{key}="
+        lines = [line for line in lines if not line.startswith(prefix)]
+        lines.append(f"{key}={value}")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    report: dict[str, Any] = {"env_file": str(target)}
+    try:
+        _update_info_exclude(Path(worktree_path), [PORT_ENV_FILE])
+    except Exception as error:  # an exclude failure must not undo a good lease
+        report["exclude_error"] = f"{type(error).__name__}: {error}"
+    return report
+
+
+def _allocate_project_port_lease(
+    connection: sqlite3.Connection, config: Any, project: str, task_id: str,
+) -> tuple[Any, bool] | None:
+    """Lease a loopback port when the project sets port_range; return (lease, newly_created)."""
+    from .port_lease import allocate_port_lease, get_port_lease
+
+    port_cfg = resolve_project_port_config(config, project)
+    if port_cfg is None:
+        return None
+    if connection.in_transaction:
+        connection.commit()
+    created = get_port_lease(connection, project, task_id) is None
+    lease = allocate_port_lease(
+        connection, project, task_id,
+        port_range=tuple(port_cfg["port_range"]), env_var=port_cfg["env_var"],
+    )
+    return lease, created
+
+
+def _port_lease_payload(lease: Any, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "port": lease.port, "env_var": lease.env_var, "compose_project": lease.compose_project,
+        "env_exports": dict(lease.env_exports),
+    }
+    if env_report:
+        payload.update(env_report)
+    return payload
+
+
+def _release_task_port_lease(machine: Any, config: Any, task: Any) -> dict[str, Any]:
+    """Release a task's lease after its state change is committed; never raise into clean."""
+    from .port_lease import release_port_lease
+
+    try:
+        if machine.connection.in_transaction:
+            machine.connection.commit()
+        port_cfg = resolve_project_port_config(config, task.project)
+        return release_port_lease(
+            machine.connection, task.project, task.task_id,
+            teardown_cmd=port_cfg["teardown_cmd"] if port_cfg else None,
+        )
+    except Exception as error:
+        return {"released": False, "compose_project": None, "port": None,
+                "error": f"{type(error).__name__}: {error}"}
+
+
 def _cut(arguments: argparse.Namespace) -> int:
     custom_prompt_text: str | None = None
     if arguments.prompt_file is not None:
@@ -1553,6 +1629,9 @@ def _cut(arguments: argparse.Namespace) -> int:
             branch=arguments.branch, worktree_path=arguments.worktree,
         )
 
+    port_lease = None
+    port_lease_new = False
+    port_lease_report: dict[str, Any] = {}
     try:
         contract = replace(contract, base_sha=base_sha, branch=branch, worktree=str(worktree_path))
         contract_path = worktree_path.parent / f"{contract.task_id}.ocx.json"
@@ -1587,6 +1666,11 @@ def _cut(arguments: argparse.Namespace) -> int:
                 "SELECT turn_key FROM token_turns WHERE project = ? AND task_id = ? "
                 "AND COALESCE(superseded, 0) = 0", task_key,
             ).fetchall()]
+            leased = _allocate_project_port_lease(
+                machine.connection, cut_cfg, contract.project, contract.task_id)
+            if leased is not None:
+                port_lease, port_lease_new = leased
+                port_lease_report = _write_port_env_file(worktree_path, port_lease.env_exports)
             task = machine.create_task(contract, publish=False, custom_harnesses=cut_cfg.harnesses)
             if route_rec is not None:
                 task = machine.update_task_routing(
@@ -1730,6 +1814,15 @@ def _cut(arguments: argparse.Namespace) -> int:
                 )
             except WorktreeError:
                 pass
+        if port_lease is not None and port_lease_new:
+            try:
+                from .port_lease import release_port_lease
+                with _open_machine(arguments.db, arguments.state_out) as lease_machine:
+                    release_port_lease(
+                        lease_machine.connection, port_lease.project, port_lease.task_id,
+                        run_compose_down=False, expected_lease=port_lease)
+            except Exception:
+                pass
         raise
     payload = {
         "task": task.to_dict(),
@@ -1737,6 +1830,8 @@ def _cut(arguments: argparse.Namespace) -> int:
         "contract_path": str(contract_path),
         "prompt_path": str(prompt_path),
     }
+    if port_lease is not None:
+        payload["port_lease"] = _port_lease_payload(port_lease, port_lease_report)
     if goal_link is not None:
         payload["goal_link"] = goal_link
     if auto_mw_info is not None:
@@ -1749,6 +1844,8 @@ def _cut(arguments: argparse.Namespace) -> int:
             f"{verb} {task.project}/{task.task_id} on {task.branch} "
             f"({task.worktree}) · state={task.state}"
         )
+        if port_lease is not None:
+            print(f"  port lease: {port_lease.env_var}={port_lease.port} ({port_lease.compose_project})")
     return 0
 
 
@@ -3293,6 +3390,8 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 "branch": task.branch,
                 "removal": removal,
                 "stopped_containers": stopped,
+                "port_lease": _release_task_port_lease(
+                    machine, load_config(getattr(arguments, "config_path", None)), task),
             }
             if remote_report is not None:
                 cleaned_item["remote"] = remote_report
@@ -3546,7 +3645,10 @@ def _clean(arguments: argparse.Namespace) -> int:
                     project=archived.project,
                     task_id=archived.task_id,
                 )
-    payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers}
+        lease_report = _release_task_port_lease(
+            machine, load_config(getattr(arguments, "config_path", None)), archived)
+    payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers,
+               "port_lease": lease_report}
     if remote_report is not None:
         payload["remote"] = remote_report
     if pane_report is not None:
@@ -3860,6 +3962,26 @@ def _exec(arguments: argparse.Namespace) -> int:
         for line in result["summary_lines"]:
             print(line)
     return int(result["exit_code"])
+
+
+def _lock(arguments: argparse.Namespace) -> int:
+    from .verify_slot import run_with_verify_slot
+
+    cmd = list(arguments.cmd or ())
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("error: provide a command to run after '--' (e.g. pitloop lock --slot db -- pytest -q).", file=sys.stderr)
+        return 2
+    slot = (arguments.slot or "").strip()
+    if not slot:
+        print("error: --slot must be a non-empty name.", file=sys.stderr)
+        return 2
+    code = run_with_verify_slot(slot, cmd, timeout_sec=arguments.timeout)
+    if arguments.json:
+        print(json.dumps({"slot": slot, "exit_code": code, "timed_out": code == 124 and arguments.timeout is not None},
+                         ensure_ascii=False), file=sys.stderr)
+    return int(code)
 
 
 def _shunt_guard(arguments: argparse.Namespace) -> int:
@@ -6466,6 +6588,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _bulk_read(arguments)
     if arguments.command == "exec":
         return _exec(arguments)
+    if arguments.command == "lock":
+        return _lock(arguments)
     if arguments.command == "shunt-guard":
         return _shunt_guard(arguments)
     if arguments.command == "route":

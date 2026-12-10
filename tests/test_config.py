@@ -12,6 +12,7 @@ from ocx.config import (
     default_config_path,
     load_config,
     resolve_project_defaults,
+    resolve_project_port_config,
     resolve_project_receipts_dir,
     resolve_project_review_spec,
     save_config,
@@ -385,6 +386,31 @@ class ConfigTests(unittest.TestCase):
                 resolved = resolve_project_defaults(config, "repo-alpha")
                 self.assertEqual(resolved["verify_timeout_sec"], overrides["verify_timeout_sec"])
                 self.assertEqual(resolved["receipts_dir"], overrides["receipts_dir"])
+
+    def test_project_port_settings_are_accepted_and_resolved(self):
+        self.write_config({"projects": {"repo-alpha": {
+            "port_range": [41000, 41999], "port_env_var": "APP_PORT", "compose_teardown_cmd": ["guard", "down"]}}})
+        config = load_config(self.path)
+        self.assertEqual(resolve_project_port_config(config, "repo-alpha"), {
+            "port_range": (41000, 41999), "env_var": "APP_PORT", "teardown_cmd": ["guard", "down"]})
+        self.assertIsNone(resolve_project_port_config(config, "other"))
+        self.write_config({"projects": {"repo-alpha": {"port_range": [2000, 2000]}}})
+        self.assertEqual(resolve_project_port_config(load_config(self.path), "repo-alpha"),
+                         {"port_range": (2000, 2000), "env_var": "TEST_DB_PORT", "teardown_cmd": None})
+
+    def test_invalid_project_port_settings_fail_closed(self):
+        cases = (
+            ("port_range", [[1], [1, 2, 3], "41000-41999", [1023, 2000], [3000, 2000], [1024, 65536],
+                            [True, 2000], [1024.0, 2000], {}, 41000]),
+            ("port_env_var", ["", "1BAD", "BAD-NAME", "has space", 3, True, "COMPOSE_PROJECT_NAME"]),
+            ("compose_teardown_cmd", [[], "docker down", [""], [" "], ["ok", 3], {}]),
+        )
+        for setting, values in cases:
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    self.write_config({"projects": {"repo-alpha": {setting: value}}})
+                    with self.assertRaisesRegex(ValueError, f"projects.repo-alpha.{setting}"):
+                        load_config(self.path)
 
     def test_invalid_project_verify_timeout_and_receipts_dir(self):
         for setting, values in (("verify_timeout_sec", [0, -1, -0.5, True, False, "60", [], float("inf"), float("nan")]),

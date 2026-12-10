@@ -874,6 +874,9 @@ class PitloopMcpServer:
         )
         worktree_path, branch, base_sha = create_worktree(repo_root, task_id, base_ref="HEAD")
         snapshot: dict[str, Any] | None = None
+        port_lease: Any = None
+        port_lease_new = False
+        port_lease_report: dict[str, Any] = {}
         task_created = False
         owned_events: list[int] = []
         created_row: dict[str, Any] | None = None
@@ -885,6 +888,11 @@ class PitloopMcpServer:
             write_prompt_file(contract, prompt_path)
             with self._machine() as machine:
                 snapshot = self._snapshot_task(machine.connection, project, task_id)
+                from . import cli as ocx_cli  # lazy: shared lease helpers
+                leased = ocx_cli._allocate_project_port_lease(machine.connection, cfg, project, task_id)
+                if leased is not None:
+                    port_lease, port_lease_new = leased
+                    port_lease_report = ocx_cli._write_port_env_file(worktree_path, port_lease.env_exports)
                 task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
                 task_created = True
 
@@ -947,6 +955,15 @@ class PitloopMcpServer:
                                 force=True, delete_branch=True)
             except Exception as exc:
                 _log(f"cleanup after failed dispatch left worktree {worktree_path}: {exc}")
+            if port_lease is not None and port_lease_new:
+                try:
+                    from .port_lease import release_port_lease
+                    with self._machine() as lease_machine:
+                        release_port_lease(
+                            lease_machine.connection, project, task_id,
+                            run_compose_down=False, expected_lease=port_lease)
+                except Exception as exc:
+                    _log(f"could not release port lease after failed dispatch: {exc}")
             raise
 
         payload: dict[str, Any] = {
@@ -960,6 +977,9 @@ class PitloopMcpServer:
             "launched": False,
             "warnings": warnings,
         }
+        if port_lease is not None:
+            from . import cli as ocx_cli
+            payload["port_lease"] = ocx_cli._port_lease_payload(port_lease, port_lease_report)
         if a.get("launch", False):
             launch = self._launch(project, task_id, executor, model)
             payload["launch"] = launch

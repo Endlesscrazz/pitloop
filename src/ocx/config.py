@@ -31,6 +31,39 @@ def default_config_path() -> Path:
     return profile.config_path if profile is not None else Path.home() / ".config" / "ocx" / "config.json"
 
 
+_PROJECT_PORT_KEYS = ("port_range", "port_env_var", "compose_teardown_cmd")
+_DEFAULT_PORT_ENV_VAR = "TEST_DB_PORT"
+_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_RESERVED_PORT_ENV_VARS = frozenset({"COMPOSE_PROJECT_NAME"})
+
+
+def _validate_project_port_settings(project: str, overrides: dict[str, Any]) -> None:
+    """Validate the optional per-project loopback port lease keys (null means unset)."""
+    port_range = overrides.get("port_range")
+    if port_range is not None:
+        message = f"projects.{project}.port_range must be [start, end] with 1024 <= start <= end <= 65535"
+        if not isinstance(port_range, list) or len(port_range) != 2:
+            raise ValueError(message)
+        if any(type(port) is not int for port in port_range):
+            raise ValueError(message)
+        start, end = port_range
+        if not 1024 <= start <= end <= 65535:
+            raise ValueError(message)
+    env_var = overrides.get("port_env_var")
+    if env_var is not None:
+        message = f"projects.{project}.port_env_var must be a valid environment variable name"
+        if not isinstance(env_var, str) or _ENV_VAR_NAME.fullmatch(env_var) is None:
+            raise ValueError(message)
+        if env_var in _RESERVED_PORT_ENV_VARS:
+            raise ValueError(f"projects.{project}.port_env_var cannot be {env_var}")
+    teardown = overrides.get("compose_teardown_cmd")
+    if teardown is not None and (
+        not isinstance(teardown, list) or not teardown
+        or any(not isinstance(part, str) or not part.strip() for part in teardown)
+    ):
+        raise ValueError(f"projects.{project}.compose_teardown_cmd must be a non-empty list of non-empty strings or null")
+
+
 def _object(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a JSON object")
@@ -232,7 +265,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir"}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", *_PROJECT_PORT_KEYS}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
@@ -258,6 +291,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")
+        _validate_project_port_settings(project, overrides)
     for label, section_values in (("hooks", merged["hooks"]), ("mcp", merged["mcp"])):
         for key, value in section_values.items():
             if type(value) is not bool:
@@ -407,6 +441,24 @@ def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str
     if project is not None:
         resolved.update(deepcopy(config.projects.get(project, {})))
     return resolved
+
+
+def resolve_project_port_config(config: OcxConfig, project: str | None) -> dict[str, Any] | None:
+    """Return the validated port lease settings for a project, or None when it has no port_range.
+
+    Keys: `port_range` (tuple), `env_var` (default TEST_DB_PORT), `teardown_cmd` (list or None).
+    """
+    settings = config.projects.get(project, {}) if project is not None else {}
+    port_range = settings.get("port_range")
+    if port_range is None:
+        return None
+    _validate_project_port_settings(str(project), settings)
+    teardown = settings.get("compose_teardown_cmd")
+    return {
+        "port_range": (int(port_range[0]), int(port_range[1])),
+        "env_var": settings.get("port_env_var") or _DEFAULT_PORT_ENV_VAR,
+        "teardown_cmd": list(teardown) if teardown else None,
+    }
 
 
 def resolve_project_receipts_dir(config: OcxConfig, project: str | None, repo_root: str | Path) -> Path | None:

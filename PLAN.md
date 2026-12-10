@@ -1,6 +1,6 @@
 # Pitloop Roadmap & Delivery Plan
 
-**Current Release:** `v1.1.0` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
+**Current Release:** `v1.1.2` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
 
 This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
 
@@ -31,10 +31,26 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ---
 
+## Shipped (`v1.1.1` – `v1.1.2`)
+
+- **Overnight Loop Execution:** `loop start --execute` runs headless subprocess argv per task, enforces CodexBar subscription quota caps, and frames the Master-planner Mod with `planner_waits` alerts (Option 4).
+- **Wave 1 Verification Control Plane:**
+  - `pitloop lock --slot <name> [--timeout SEC] -- <cmd>`: kernel `flock(2)` verify slot, no PID files; exits `124` on slot timeout.
+  - Wall-vs-monotonic host sleep guard marks runs `INTERRUPTED_BY_SLEEP`, so a suspended run never certifies.
+  - Per-project `port_range` / `port_env_var` / `compose_teardown_cmd`: `cut` and `pitloop_dispatch` lease a loopback port and write `.pitloop-ports.env`; `clean` releases it with a scoped compose teardown.
+  - Provisioner adds generated files to `.git/info/exclude`.
+- **Gate & Fleet Reliability:**
+  - `pitloop accept` feeds `queue`; `queue` stamps `task_goals.merged_at`; `clean --into` deletes the merged branch.
+  - `pitloop amend` edits a packet in flight; `tell` returns a task to `running`.
+  - Review gets `--max-rounds` and `300s`/`600s` timeouts that do not burn rounds; `pitloop_gate --parallel-review` runs reviewers together.
+  - Idle pool slots are reclaimed automatically; stale `status` entries are compacted.
+
+---
+
 ## Next Milestones
 
 ### Release & Distribution
-- [ ] Cut GitHub Release `v1.1.0` from green `main` and fill the Homebrew `sha256`.
+- [ ] Cut GitHub Release `v1.1.2` from green `main` and fill the Homebrew `sha256`.
 - [ ] Publish PyPI package (`uv tool install pitloop`) and Homebrew formula tap (`brew install Endlesscrazz/tap/pitloop`).
 - [ ] Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo as the single canonical source once active sessions are idle.
 - [ ] Wire optional Claude Code `SubagentStart` / `SubagentStop` / `Stop` rollover hooks into starter profile templates.
