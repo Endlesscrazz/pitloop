@@ -176,7 +176,7 @@ def check_test_integrity(
         """Removed names left after same-name, explicit-rename, and same-file rename pairing."""
         pool = list(added)
         remaining: list[str] = []
-        for name in dict.fromkeys(removed):
+        for name in removed:  # a multiset: same names in different classes each count
             if name in pool:
                 pool.remove(name)  # still present (moved or edited)
             else:
@@ -746,6 +746,28 @@ def _check_log_path(log_dir: Path | None, worktree: Path, task_id: str, kind: st
     return worktree.parent / f"{task_id}.{kind}.log" if worktree.parent.is_dir() else None
 
 
+def _resolve_project_scope(
+    project: str, scope_mode: str | None, hard_wall_paths: Sequence[str] | None,
+) -> tuple[str, Sequence[str]]:
+    """Fill omitted scope settings from the project config; fall back to allowlist / ()."""
+    if scope_mode is not None and hard_wall_paths is not None:
+        return scope_mode, hard_wall_paths
+    settings: Mapping[str, Any] = {}
+    try:
+        from .config import load_config
+
+        entry = load_config().projects.get(project)
+        if isinstance(entry, Mapping):
+            settings = entry
+    except Exception:
+        settings = {}
+    mode = scope_mode if scope_mode is not None else settings.get("scope_mode", "allowlist")
+    walls = hard_wall_paths if hard_wall_paths is not None else settings.get("hard_wall_paths", ())
+    if mode not in ("allowlist", "denylist") or isinstance(walls, (str, bytes)):
+        mode, walls = "allowlist", ()
+    return mode, tuple(walls)
+
+
 def run_verification(
     task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
     base_override: str | None = None,
@@ -760,14 +782,15 @@ def run_verification(
     sleep_drift_threshold_sec: float | None = None,
     use_verify_slot: bool = True,
     verify_slot_timeout_sec: float | None = None,
-    scope_mode: str = "allowlist",
-    hard_wall_paths: Sequence[str] = (),
+    scope_mode: str | None = None,
+    hard_wall_paths: Sequence[str] | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
     Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
     """
     started = time.perf_counter()
+    scope_mode, hard_wall_paths = _resolve_project_scope(task.project, scope_mode, hard_wall_paths)
     if not task.worktree:
         raise VerificationError("Task has no worktree")
     worktree = Path(task.worktree)

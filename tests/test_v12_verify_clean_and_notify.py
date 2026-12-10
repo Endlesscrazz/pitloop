@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -132,6 +133,19 @@ class TestIntegrityRenameTests(unittest.TestCase):
             [],
         )
 
+    def test_same_name_in_two_classes_is_counted_per_occurrence(self):
+        diff = "\n".join([
+            "diff --git a/tests/test_a.py b/tests/test_a.py",
+            "--- a/tests/test_a.py", "+++ b/tests/test_a.py",
+            "@@ -1,2 +1,1 @@",
+            "-    def test_common(self):",
+            "-    def test_common(self):",
+            "+    def test_renamed(self):",
+        ]) + "\n"
+        out = check_test_integrity(diff)
+        self.assertEqual(len(out), 1)
+        self.assertIn("test_common", out[0])
+
     def test_skip_marker_still_fails_with_rename(self):
         diff = self.diff(["test_one"], ["test_uno"]).rstrip("\n").replace(
             "+    def test_uno", "+    @unittest.skip('x')\n+    def test_uno") + "\n"
@@ -158,6 +172,37 @@ class ScopeWindowTests(GitFixture):
             self.commit_file(f"outside/f{index}.txt", str(index), f"target {index}")
         self.git("checkout", "task")
         self.git("merge", "--no-ff", "-m", "merge target", "main")
+
+    def setUp(self):
+        super().setUp()
+        missing = str(self.root.parent / "no-such-config.json")
+        patcher = patch.dict(os.environ, {"OCX_CONFIG_PATH": missing})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_project_config_scope_is_applied_without_explicit_args(self):
+        config = self.root.parent / "config.json"
+        config.write_text(json.dumps({"projects": {"repo-alpha": {
+            "scope_mode": "denylist", "hard_wall_paths": ["infra"],
+        }}}), encoding="utf-8")
+        self.git("checkout", "-b", "task")
+        self.commit_file("docs/extra.md", "x", "extra")
+        with patch.dict(os.environ, {"OCX_CONFIG_PATH": str(config)}):
+            report = run_verification(self.make_task(), include_patch_id=False, use_verify_slot=False)
+            self.assertTrue(self.scope_check(report).passed, report.scope_violations)
+            self.commit_file("infra/x.tf", "x", "wall")
+            report = run_verification(self.make_task(), include_patch_id=False, use_verify_slot=False)
+        self.assertFalse(self.scope_check(report).passed)
+        self.assertEqual(report.scope_violations, ("infra/x.tf",))
+
+    def test_unreadable_config_falls_back_to_allowlist(self):
+        config = self.root.parent / "bad.json"
+        config.write_text("{not json", encoding="utf-8")
+        self.git("checkout", "-b", "task")
+        self.commit_file("docs/extra.md", "x", "extra")
+        with patch.dict(os.environ, {"OCX_CONFIG_PATH": str(config)}):
+            report = run_verification(self.make_task(), include_patch_id=False, use_verify_slot=False)
+        self.assertFalse(self.scope_check(report).passed)
 
     def verify(self, task=None):
         return run_verification(
@@ -260,6 +305,13 @@ class StaleBaseCleanTests(GitFixture):
         self.assertFalse(result["deleted_branch"])
         self.assertIn("ocx/t1", self.branches())
         self.assertFalse(self.worktree.exists())
+
+    def test_local_branch_named_like_remote_ref_cannot_shadow_it(self):
+        self.git("branch", "origin/main", "ocx/t1")
+        self.assertEqual(resolve_remote_default_refs(self.root, "main"), [])
+        with self.assertRaises(WorktreeError):
+            remove_worktree(self.root, self.worktree, branch="ocx/t1", base_ref="main")
+        self.assertIn("ocx/t1", self.branches())
 
     def test_dirty_worktree_still_refuses(self):
         self.fetch_origin_merged()

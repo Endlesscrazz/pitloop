@@ -195,6 +195,7 @@ def is_branch_merged(repo_root: Path, branch: str, base_ref: str = "main") -> bo
 
 
 def _commit_ref_exists(repo_root: Path, ref: str) -> bool:
+    """Check a fully qualified ref so a local branch named like a remote ref cannot shadow it."""
     return _git(
         repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", allowed_codes=(0, 1, 128),
     ).returncode == 0
@@ -213,7 +214,7 @@ def resolve_remote_default_refs(repo_root: Path, base_ref: str | None = None) ->
     candidates.extend(("origin/main", "origin/master"))
     resolved: list[str] = []
     for ref in candidates:
-        if ref not in resolved and _commit_ref_exists(repo_root, ref):
+        if ref not in resolved and _commit_ref_exists(repo_root, f"refs/remotes/{ref}"):
             resolved.append(ref)
     return resolved
 
@@ -222,7 +223,10 @@ def _merged_into_fetched_default(repo_root: Path, branch: str, base_ref: str) ->
     """True when ``branch`` is an ancestor of a fetched origin default ref."""
     branch_sha = resolve_ref_sha(repo_root, branch)
     return any(
-        _git(repo_root, "merge-base", "--is-ancestor", branch_sha, ref, allowed_codes=(0, 1, 128)).returncode == 0
+        _git(
+            repo_root, "merge-base", "--is-ancestor", branch_sha, f"refs/remotes/{ref}",
+            allowed_codes=(0, 1, 128),
+        ).returncode == 0
         for ref in resolve_remote_default_refs(repo_root, base_ref)
     )
 
