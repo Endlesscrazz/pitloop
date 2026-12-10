@@ -106,7 +106,12 @@ def _printing_tokens(tokens: list[str]) -> bool:
     return index is not None and Path(tokens[index]).name in _PRINTERS
 
 
-def _effective(tokens: list[str]) -> tuple[list[str], int, bool]:
+def _toks(text: str, strip_fd: bool) -> list[str]:
+    """Tokenize nested text; strip_fd also removes whitespace-free fd prefixes such as the 2 in 2>&1."""
+    return _tokens(_blank_fd_prefixes(text) if strip_fd else text)
+
+
+def _effective(tokens: list[str], strip_fd: bool = False) -> tuple[list[str], int, bool]:
     """Peel env wrappers: (command tokens, size of the untouched original tail, parsed from -S text)."""
     tail, is_text = len(tokens), False
     while True:
@@ -114,7 +119,7 @@ def _effective(tokens: list[str]) -> tuple[list[str], int, bool]:
         if index is None or Path(tokens[index]).name != "env":
             return tokens, tail, is_text
         args = tokens[index + 1:]
-        wrapped = _env_wrapped(args)
+        wrapped = _env_wrapped(args, strip_fd)
         if wrapped is None:
             return tokens, tail, is_text
         consumed, text, from_text = wrapped
@@ -153,10 +158,10 @@ def _strip_embedded(token: str) -> str:
     return token
 
 
-def _finish(seg: _Seg) -> list[_Seg]:
+def _finish(seg: _Seg, strip_fd: bool = False) -> list[_Seg]:
     """Peel env and shell -c wrappers; every original token's $(...) bodies are still inspected."""
     originals = seg.tokens
-    effective, tail, is_text = _effective(originals)
+    effective, tail, is_text = _effective(originals, strip_fd)
     start = len(originals) - tail
     flows = not seg.piped and not _redirected(originals)  # stdout stays inside the wrapper's context
     clean, nested_ok = seg.safe and flows, seg.ok and flows
@@ -165,13 +170,13 @@ def _finish(seg: _Seg) -> list[_Seg]:
     children: list[_Seg] = []
     body_pos = None
     if is_text:
-        children = _build(effective, clean, nested_ok)
+        children = _build(effective, clean, nested_ok, strip_fd)
     elif index is not None and Path(effective[index]).name in _SHELLS:
         found = next((i + 1 for i, t in enumerate(effective)
                       if i > index and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
         if found is not None and found < len(effective):
             body_pos = start + found
-            children = _build(_tokens(effective[found]), clean, nested_ok)
+            children = _build(_toks(effective[found], strip_fd), clean, nested_ok, strip_fd)
     extras: list[_Seg] = []
     for pos, token in enumerate(originals):
         if pos == body_pos or (is_text and pos >= start):
@@ -179,7 +184,7 @@ def _finish(seg: _Seg) -> list[_Seg]:
         # Arguments of a printing command expose a capture; env options and VAR=... assignments do not.
         safe = seg.ok and not printing if pos >= start else seg.ok and bool(_ASSIGN.match(token))
         for body in _embedded(token):
-            extras.extend(_build(_tokens(body), safe, safe))
+            extras.extend(_build(_toks(body, strip_fd), safe, safe, strip_fd))
     if is_text or body_pos is not None:
         return children + extras
     seg.tokens = effective
@@ -187,7 +192,8 @@ def _finish(seg: _Seg) -> list[_Seg]:
     return [seg] + extras
 
 
-def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True) -> list[_Seg]:
+def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True,
+           strip_fd: bool = False) -> list[_Seg]:
     """Split tokens into simple commands; safe marks commands whose output a $(...) captures.
 
     capture_ok is False inside an enclosing context that prints, so nested captures stay unsafe.
@@ -233,11 +239,11 @@ def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True) 
         else:
             current.tokens.append(token)
         previous = token
-    return [out for seg in segs if seg.tokens for out in _finish(seg)]
+    return [out for seg in segs if seg.tokens for out in _finish(seg, strip_fd)]
 
 
-def _segments(tokens: list[str]) -> list[list[str]]:
-    return [seg.tokens for seg in _build(tokens)]
+def _segments(tokens: list[str], strip_fd: bool = False) -> list[list[str]]:
+    return [seg.tokens for seg in _build(tokens, strip_fd=strip_fd)]
 
 
 def _git_try(cwd: Path, *args: str, selectors: tuple[str, ...] = ()) -> str | None:
@@ -280,7 +286,7 @@ def _safe_sink(tokens: list[str], cwd: Path) -> bool:
     return destination is not None and bool(_git_output(cwd, "check-ignore", "--", str(destination)))
 
 
-def _env_wrapped(args: list[str]) -> tuple[int, list[str], bool] | None:
+def _env_wrapped(args: list[str], strip_fd: bool = False) -> tuple[int, list[str], bool] | None:
     """Return (tokens consumed by env, tokens parsed from -S text, came from -S); None when env runs nothing."""
     skip = False
     for index, token in enumerate(args):
@@ -289,11 +295,11 @@ def _env_wrapped(args: list[str]) -> tuple[int, list[str], bool] | None:
         elif token in ("-u", "--unset", "-C", "--chdir"):
             skip = True
         elif token in ("-S", "--split-string"):
-            return (index + 2, _tokens(args[index + 1]), True) if index + 1 < len(args) else None
+            return (index + 2, _toks(args[index + 1], strip_fd), True) if index + 1 < len(args) else None
         elif token.startswith("--split-string="):
-            return index + 1, _tokens(token.split("=", 1)[1]), True
+            return index + 1, _toks(token.split("=", 1)[1], strip_fd), True
         elif token.startswith("-S") and len(token) > 2:
-            return index + 1, _tokens(token[2:]), True
+            return index + 1, _toks(token[2:], strip_fd), True
         elif token.startswith("-") or _ASSIGN.match(token):
             continue
         else:
@@ -589,16 +595,6 @@ def _blank_fd_prefixes(command: str) -> str:
     return "".join(out)
 
 
-_BODY_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*|-S|--split-string")
-
-
-def _herdr_tokens(command: str) -> list[str]:
-    """Tokenize for the herdr scan only: fd prefixes are removed from the command and from sh -c bodies."""
-    tokens = _tokens(_blank_fd_prefixes(command))
-    return [_blank_fd_prefixes(token) if pos and _BODY_FLAG.fullmatch(tokens[pos - 1]) else token
-            for pos, token in enumerate(tokens)]
-
-
 def _strip_redirects(tokens: list[str]) -> list[str]:
     """Drop shell redirection operators and one destination each; keep the rest in order."""
     kept: list[str] = []
@@ -618,11 +614,11 @@ def _strip_redirects(tokens: list[str]) -> list[str]:
 def _herdr_messages(command: str) -> list[tuple[str, str]]:
     """Return (target, body) for each herdr agent prompt or pane send-text segment."""
     found: list[tuple[str, str]] = []
-    for seg in _build(_herdr_tokens(command)):
-        start = _cmd_index(seg.tokens)
-        if start is None or Path(seg.tokens[start]).name != "herdr":
+    for seg_tokens in _segments(_toks(command, True), strip_fd=True):
+        start = _cmd_index(seg_tokens)
+        if start is None or Path(seg_tokens[start]).name != "herdr":
             continue
-        tokens = _strip_redirects(seg.tokens[start + 1:])
+        tokens = _strip_redirects(seg_tokens[start + 1:])
         pos = 0
         while pos < len(tokens) and tokens[pos].startswith("-"):
             pos += 2 if tokens[pos] in _HERDR_GLOBAL_VALUE else 1

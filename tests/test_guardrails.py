@@ -539,6 +539,19 @@ class GuardrailTests(unittest.TestCase):
         self.check_all({"command": 'herdr agent prompt w9:pA "routine 5" 5 > out.log'}, spec, "escalation_gate", cwd=cwd)
         self.assertTrue(self.inbox_lines(inbox)[-1].endswith("| routine 5 5"))
 
+    def test_shell_herdr_fd_prefix_inside_substitutions_and_nested_shells(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        commands = ('echo "$(herdr agent prompt 2>/dev/null w9:pA routine)"',
+                    "sh -c 'sh -c \"herdr agent prompt 2>/dev/null w9:pA routine\"'",
+                    'env -S "herdr agent prompt 2>&1 w9:pA routine"',
+                    'VAR=$(herdr agent prompt 2>/dev/null w9:pA routine)')
+        for number, command in enumerate(commands, 1):
+            with self.subTest(command=command):
+                self.check_all({"command": command}, spec, "escalation_gate", cwd=cwd)
+                self.assertEqual(len(self.inbox_lines(inbox)), number * 3)
+        self.assertTrue(all(line.endswith("| routine") for line in self.inbox_lines(inbox)))
+
     def test_shell_herdr_comment_quotes_do_not_open_quote_mode(self):
         spec, inbox = self.shell_gate()
         cwd = self.root / "projects/alpha"
