@@ -472,7 +472,8 @@ def annotate_reclaimable(
 
 def reclaim_idle_pool_slots(
     *,
-    pane_task_states: Mapping[str, Sequence[str]] | None,
+    pane_task_states: Mapping[str, Sequence[str]] | None = None,
+    pane_task_states_fn: Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
     tab_substr: str | None = None,
     session_filter: str | None = None,
     reserved_panes: set[str] | None = None,
@@ -485,11 +486,22 @@ def reclaim_idle_pool_slots(
 ) -> list[dict[str, Any]]:
     """Send /exit to up to `limit` idle, unowned pool panes and wait briefly for a shell prompt.
 
-    Never closes a pane. The slot is inspected again right before /exit, so a pane that
-    started working in the meantime is left alone.
+    Never closes a pane. Right before /exit the slot is inspected again and, when
+    `pane_task_states_fn` is given, the task bindings are re-read from the database. A pane that
+    started working, or whose task moved into a live state, is left alone. Unreadable
+    bindings (None or an error) always mean "do not reclaim".
     """
     from .herdr import inspect_executor_pool
 
+    def read_states() -> Mapping[str, Sequence[str]] | None:
+        if pane_task_states_fn is None:
+            return pane_task_states
+        try:
+            return pane_task_states_fn()
+        except Exception:
+            return None
+
+    pane_task_states = read_states()
     if pane_task_states is None or limit <= 0:
         return []
     reserved = set(reserved_panes or ())
@@ -510,7 +522,8 @@ def reclaim_idle_pool_slots(
         fresh = next(
             (s for s in inspect() if s.get("pane_id") == pane_id and s.get("session") == session), None,
         )
-        if fresh is None or not is_slot_reclaimable(fresh, pane_task_states, reserved):
+        latest_states = read_states()  # a task may have moved to needs_you/running since the scan
+        if fresh is None or not is_slot_reclaimable(fresh, latest_states, reserved):
             results.append({"pane_id": pane_id, "session": session, "reclaimed": False,
                             "reason": "no_longer_reclaimable"})
             continue
@@ -560,6 +573,7 @@ class ExecutorPoolBackend(RuntimeBackend):
         auto_split: bool = True,
         reclaim: bool = True,
         pane_task_states_fn: Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
+        db_path: Path | str | None = None,
     ) -> None:
         from .herdr import resolve_pool_session, resolve_pool_tab
 
@@ -572,21 +586,38 @@ class ExecutorPoolBackend(RuntimeBackend):
         self.max_panes_per_tab = max_panes_per_tab
         self.auto_split = auto_split
         self.reclaim = reclaim
-        # Real runs read task bindings from the profile database; injected runners opt in explicitly.
-        if pane_task_states_fn is None and runner is subprocess.run:
-            pane_task_states_fn = load_pane_task_states
+        self.db_path = Path(db_path) if db_path is not None else None
         self._pane_task_states_fn = pane_task_states_fn
 
-    def reclaim_idle_slots(self, *, limit: int = 1) -> list[dict[str, Any]]:
+    def _resolve_db_path(self, plan: LaunchPlan | None) -> Path:
+        """Pick the task database: explicit path, the worker's OCX_DB_PATH, ambient env, then default."""
+        if self.db_path is not None:
+            return self.db_path
+        for source in (dict(getattr(plan, "env", None) or {}), os.environ):
+            value = str(source.get("OCX_DB_PATH") or "").strip()
+            if value:
+                return Path(value).expanduser()
+        from .schema import default_db_path
+
+        return default_db_path()
+
+    def _states_loader(self, plan: LaunchPlan | None) -> Callable[[], Mapping[str, Sequence[str]] | None] | None:
+        if self._pane_task_states_fn is not None:
+            return self._pane_task_states_fn
+        # Real runs and explicit db_path read the bindings from SQLite; other injected runners opt in.
+        plan_db = str((getattr(plan, "env", None) or {}).get("OCX_DB_PATH") or "").strip()
+        if self.db_path is None and not plan_db and self._runner is not subprocess.run:
+            return None
+        path = self._resolve_db_path(plan)
+        return lambda: load_pane_task_states(path)  # None when missing/unreadable => fail closed
+
+    def reclaim_idle_slots(self, *, limit: int = 1, plan: LaunchPlan | None = None) -> list[dict[str, Any]]:
         """Release idle, unowned pool panes via /exit; returns one result per attempt."""
-        if not self.reclaim or self._pane_task_states_fn is None:
-            return []
-        try:
-            states = self._pane_task_states_fn()
-        except Exception:  # unreadable bindings must never trigger a reclaim
+        loader = self._states_loader(plan)
+        if not self.reclaim or loader is None:
             return []
         return reclaim_idle_pool_slots(
-            pane_task_states=states, tab_substr=self.tab_substr, session_filter=self.session_filter,
+            pane_task_states_fn=loader, tab_substr=self.tab_substr, session_filter=self.session_filter,
             reserved_panes=self.reserved_panes, limit=limit, runner=self._runner,
             wait_sec=5.0 if self._runner is subprocess.run else 0.0,
         )
@@ -610,7 +641,7 @@ class ExecutorPoolBackend(RuntimeBackend):
             reserved_panes=self.reserved_panes,
             runner=self._runner,
         )
-        if slot is None and total > 0 and any(r.get("reclaimed") for r in self.reclaim_idle_slots()):
+        if slot is None and total > 0 and any(r.get("reclaimed") for r in self.reclaim_idle_slots(plan=plan)):
             slot, total = find_free_executor_pool_pane(
                 tab_substr=self.tab_substr,
                 session_filter=self.session_filter,

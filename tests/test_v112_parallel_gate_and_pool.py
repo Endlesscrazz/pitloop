@@ -398,5 +398,105 @@ class ReclaimBehaviourTests(unittest.TestCase):
         self.assertEqual(pool.exits(), [])
 
 
+class ReclaimDatabaseResolutionTests(unittest.TestCase):
+    """The pane bindings must come from the right database, and unreadable means hands off."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def _db(self, name: str, rows: list[tuple[str, str]]) -> Path:
+        path = self.tmp / name
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE tasks (herdr_pane_id TEXT, state TEXT)")
+            conn.executemany("INSERT INTO tasks VALUES (?, ?)", rows)
+        return path
+
+    def _plan(self, **env: str) -> LaunchPlan:
+        return LaunchPlan(executor="claude", model="m", argv=("claude",), env=dict(env), cwd="/w",
+                          herdr_kind="claude", herdr_args=())
+
+    def _launch(self, pool: FakePool, plan: LaunchPlan, **kw):
+        backend = ExecutorPoolBackend(
+            tab_substr="executor-sessions", runner=pool.runner, auto_split=False,
+            ocx_argv_builder=lambda pane: ["ocx2", "run", "task-001"], **kw,
+        )
+        with mock.patch("ocx.herdr.inspect_executor_pool", side_effect=pool.inspect):
+            return backend.launch(plan, task_id="task-001")
+
+    def test_explicit_db_path_protects_needs_you_task(self) -> None:
+        db = self._db("custom.db", [("p1", "needs_you")])
+        pool = FakePool([slot("p1")])
+        with self.assertRaises(BackendError):
+            self._launch(pool, self._plan(), db_path=db)
+        self.assertEqual(pool.exits(), [])
+
+    def test_plan_env_db_path_protects_needs_you_task(self) -> None:
+        db = self._db("worker.db", [("p1", "needs_you")])
+        pool = FakePool([slot("p1")])
+        with self.assertRaises(BackendError):
+            self._launch(pool, self._plan(OCX_DB_PATH=str(db)))
+        self.assertEqual(pool.exits(), [])
+
+    def test_plan_env_db_path_allows_reclaim_when_task_is_done(self) -> None:
+        db = self._db("worker.db", [("p1", "ready_to_merge")])
+        pool = FakePool([slot("p1")])
+        handle = self._launch(pool, self._plan(OCX_DB_PATH=str(db)))
+        self.assertEqual(handle.pane_id, "p1")
+        self.assertEqual(pool.exits(), ["p1"])
+
+    def test_explicit_db_path_wins_over_plan_env(self) -> None:
+        protected = self._db("explicit.db", [("p1", "running")])
+        permissive = self._db("env.db", [])
+        pool = FakePool([slot("p1")])
+        with self.assertRaises(BackendError):
+            self._launch(pool, self._plan(OCX_DB_PATH=str(permissive)), db_path=protected)
+        self.assertEqual(pool.exits(), [])
+
+    def test_missing_db_fails_closed(self) -> None:
+        pool = FakePool([slot("p1")])
+        with self.assertRaises(BackendError):
+            self._launch(pool, self._plan(), db_path=self.tmp / "absent.db")
+        self.assertEqual(pool.exits(), [])
+
+    def test_unreadable_db_fails_closed(self) -> None:
+        bad = self.tmp / "bad.db"
+        bad.write_text("not sqlite", encoding="utf-8")
+        pool = FakePool([slot("p1")])
+        with self.assertRaises(BackendError):
+            self._launch(pool, self._plan(OCX_DB_PATH=str(bad)))
+        self.assertEqual(pool.exits(), [])
+
+    def test_task_moving_to_needs_you_before_exit_aborts_reclaim(self) -> None:
+        pool = FakePool([slot("p1")])
+        reads = {"n": 0}
+
+        def states():
+            reads["n"] += 1
+            # First read (the scan) sees a finished task; the final pre-/exit read sees needs_you.
+            return {"p1": ["ready_to_merge" if reads["n"] == 1 else "needs_you"]}
+
+        with mock.patch("ocx.herdr.inspect_executor_pool", side_effect=pool.inspect):
+            results = reclaim_idle_pool_slots(
+                pane_task_states_fn=states, runner=pool.runner, wait_sec=0,
+            )
+        self.assertGreaterEqual(reads["n"], 2)
+        self.assertEqual(pool.exits(), [])
+        self.assertEqual(results[0]["reason"], "no_longer_reclaimable")
+
+    def test_bindings_becoming_unreadable_before_exit_aborts_reclaim(self) -> None:
+        pool = FakePool([slot("p1")])
+        reads = {"n": 0}
+
+        def states():
+            reads["n"] += 1
+            return {} if reads["n"] == 1 else None
+
+        with mock.patch("ocx.herdr.inspect_executor_pool", side_effect=pool.inspect):
+            reclaim_idle_pool_slots(pane_task_states_fn=states, runner=pool.runner, wait_sec=0)
+        self.assertEqual(pool.exits(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
