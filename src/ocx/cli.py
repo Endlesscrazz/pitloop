@@ -434,6 +434,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("delegate-run", "Run a read-only subagent delegation on the cheapest allowed model and save verbose output to disk"),
         ("skill-match", "Deterministically match universal skills from ~/.agents/skills and active repo for a task"),
         ("models", "Inspect active resolved model tiers or initialize a hot-swappable models.toml"),
+        ("harnesses", "List built-in and TOML-manifest harnesses with family, executable, model, aliases, and source"),
         ("audit-rules", "Audit verification gates, critic loops, and shunt efficiency"),
         ("config", "Inspect or initialize ~/.config/ocx/config.json"),
         ("tell", "Send a prompt or reply directly to a task's live Herdr pane"),
@@ -771,6 +772,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--init", action="store_true", help="Write starter hot-swappable models.toml")
             command.add_argument("--overwrite", action="store_true", help="Overwrite existing models.toml when --init is used")
             command.add_argument("--path", dest="models_path", type=lambda value: Path(value).expanduser(), help="models.toml path override")
+            command.add_argument("--include-bundled-manifests", action="store_true", help="Also list bundled TOML harness manifests (aider, opencode, goose, ollama)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "harnesses":
+            command.add_argument("--include-bundled", action="store_true", help="Include bundled TOML harness manifests (aider, opencode, goose, ollama)")
+            command.add_argument("--manifest-dir", dest="manifest_dir", action="append", type=lambda value: Path(value).expanduser(), help="Extra directory of harness TOML manifests (repeatable)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "audit-rules":
             command.add_argument("--min-samples", type=int, default=5, help="Minimum samples before pruning check")
@@ -944,10 +950,18 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             profile_sub = command.add_subparsers(dest="profile_action", required=True)
 
             p_init = profile_sub.add_parser("init", help="Validate and apply (or dry-run) a portable profile directory")
-            p_init.add_argument("--from", dest="profile_dir", required=True, type=lambda v: Path(v).expanduser(), help="Source profile directory")
+            p_init.add_argument("profile_dir_pos", nargs="?", metavar="DIR", type=lambda v: Path(v).expanduser(), help="Source profile directory (same as --from)")
+            p_init.add_argument("--from", dest="profile_dir", type=lambda v: Path(v).expanduser(), help="Source profile directory")
             p_init.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
             p_init.add_argument("--apply", action="store_true", help="Apply profile changes (default is dry-run)")
+            p_init.add_argument("--preset", choices=("solo", "team", "fleet"), default=None, help="Write starter topology.toml and worktree.toml from a community preset on --apply")
+            p_init.add_argument("--runtime", choices=("tmux", "herdr", "headless"), default=None, help="Runtime for the preset topology (requires --preset)")
+            p_init.add_argument("--rollover-hooks", dest="rollover_hooks", action="store_true", default=None, help="Write the starter Claude rollover hook template (default with --preset)")
+            p_init.add_argument("--no-rollover-hooks", dest="no_rollover_hooks", action="store_true", default=False, help="Skip the starter Claude rollover hook template")
             p_init.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_presets = profile_sub.add_parser("presets", help="List community topology presets (solo, team, fleet)")
+            p_presets.add_argument("--json", action="store_true", help="Print JSON")
 
             p_sync = profile_sub.add_parser("sync", help="Re-sync installed profile from its recorded source (dry-run by default)")
             p_sync.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
@@ -4357,9 +4371,15 @@ def _models(arguments: argparse.Namespace) -> int:
         overrides = load_model_overrides(arguments.models_path)
         from .profile_models import apply_model_overrides
 
-        specs = apply_model_overrides(BUILTIN_HARNESS_SPECS, overrides)
+        if getattr(arguments, "include_bundled_manifests", False):
+            from .harnesses import use_model_overrides
+
+            with use_model_overrides(overrides):
+                specs = build_registry(include_bundled_manifests=True)
+        else:
+            specs = apply_model_overrides(BUILTIN_HARNESS_SPECS, overrides)
     else:
-        specs = build_registry()
+        specs = build_registry(include_bundled_manifests=bool(getattr(arguments, "include_bundled_manifests", False)))
     payload = {
         "models_path": str(target),
         "models_file_active": target.is_file(),
@@ -4384,6 +4404,48 @@ def _models(arguments: argparse.Namespace) -> int:
             print(
                 f"  {name:<8} [{info['family']:<9}] default={info['default_model']} · "
                 f"cheap={pm.get('cheap')} · std={pm.get('standard')} · frontier={pm.get('frontier')}"
+            )
+    return 0
+
+
+def _harnesses(arguments: argparse.Namespace) -> int:
+    from .harness_manifests import default_manifest_dirs, discover_manifest_specs
+    from .harnesses import BUILTIN_HARNESS_SPECS, _ambient_custom_harnesses, build_registry
+
+    include_bundled = bool(arguments.include_bundled)
+    manifest_dirs = default_manifest_dirs(extra_dirs=list(arguments.manifest_dir or []))
+    registry = build_registry(
+        manifest_dirs=manifest_dirs,
+        include_bundled_manifests=include_bundled,
+    )
+    manifests = discover_manifest_specs(dirs=manifest_dirs, include_bundled=include_bundled, strict=False)
+    custom_names = set(_ambient_custom_harnesses() or {})
+    rows: list[dict[str, Any]] = []
+    for name, spec in sorted(registry.items()):
+        if name in BUILTIN_HARNESS_SPECS:
+            source = "builtin"
+        elif name in custom_names:
+            source = "custom"
+        elif name in manifests:
+            source = "manifest"
+        else:
+            source = "custom"
+        rows.append({
+            "name": name,
+            "family": spec.family,
+            "executable": spec.executable,
+            "default_model": spec.default_model,
+            "aliases": sorted(spec.aliases),
+            "source": source,
+        })
+    if arguments.json:
+        print(json.dumps({"harnesses": rows}, ensure_ascii=False))
+    else:
+        print(f"{'NAME':<12} {'FAMILY':<11} {'EXECUTABLE':<12} {'SOURCE':<9} {'MODEL':<28} ALIASES")
+        for row in rows:
+            print(
+                f"{row['name']:<12} {row['family']:<11} {row['executable']:<12} {row['source']:<9} "
+                f"{row['default_model']:<28} {', '.join(row['aliases']) or '-'}"
             )
     return 0
 
@@ -5381,11 +5443,41 @@ def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
     if action in ("add", "list", "which", "remove"):
         return _workspace_profile_action(arguments)
+    if action == "presets":
+        from .topology_presets import list_topology_presets
+
+        presets = list_topology_presets()
+        if arguments.json:
+            print(json.dumps(presets, ensure_ascii=False))
+        else:
+            print(f"{'PRESET':<8} {'RUNTIME':<9} {'PLANNERS':<9} {'EXECUTORS':<10} {'REVIEW':<10} SUMMARY")
+            for item in presets:
+                print(
+                    f"{item['name']:<8} {item['default_runtime']:<9} {item['planners']!s:<9} "
+                    f"{item['max_executors']!s:<10} {item['review_mode']!s:<10} {item['summary']}"
+                )
+            print(f"runtimes: {', '.join(presets[0]['supported_runtimes'])}" if presets else "")
+        return 0
     if action == "init":
+        if arguments.rollover_hooks and arguments.no_rollover_hooks:
+            raise ProfileError("--rollover-hooks and --no-rollover-hooks are mutually exclusive")
+        source_dir = arguments.profile_dir or arguments.profile_dir_pos
+        if source_dir is None:
+            raise ProfileError("profile init needs a source directory (positional DIR or --from)")
+        if arguments.profile_dir and arguments.profile_dir_pos and arguments.profile_dir != arguments.profile_dir_pos:
+            raise ProfileError("profile init got two different source directories (DIR and --from)")
+        include_hooks: bool | None = None
+        if arguments.no_rollover_hooks:
+            include_hooks = False
+        elif arguments.rollover_hooks:
+            include_hooks = True
         result = init_profile(
-            arguments.profile_dir,
+            source_dir,
             home_dir=arguments.home_dir,
             apply=bool(arguments.apply),
+            preset=arguments.preset,
+            runtime=arguments.runtime,
+            include_rollover_hooks=include_hooks,
         )
         if arguments.json:
             print(json.dumps(result, ensure_ascii=False))
@@ -6774,6 +6866,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _skill_match(arguments)
     if arguments.command == "models":
         return _models(arguments)
+    if arguments.command == "harnesses":
+        return _harnesses(arguments)
     if arguments.command == "audit-rules":
         return _audit_rules(arguments)
     if arguments.command == "config":
@@ -6834,7 +6928,7 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     active_wp = None
     try:
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
-            "add", "list", "which", "remove",
+            "add", "list", "which", "remove", "presets",
         )
         if arguments.command != "mcp" and not manages_registry:
             if arguments.command == "cut" and getattr(arguments, "repo", None):

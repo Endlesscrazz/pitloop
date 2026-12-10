@@ -1,6 +1,6 @@
 # Pitloop Roadmap & Delivery Plan
 
-**Current Release:** `v1.2.0` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
+**Current Release:** `v1.3.0` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
 
 This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
 
@@ -55,15 +55,19 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ---
 
+## Shipped (`v1.3.0`)
+
+- **Declarative TOML Harness Manifests (`harnesses/*.toml`):** Plug in third-party CLIs (Aider, OpenCode, Goose, local Ollama) with a short manifest and zero Python code changes. `pitloop harnesses [--include-bundled] [--manifest-dir PATH] [--json]` lists built-in and manifest harnesses with family, executable, default model, aliases, and source. `pitloop models --include-bundled-manifests` adds the bundled manifests to the model table.
+- **Community Topology Presets:** `solo`, `team`, and `fleet` starter profiles for `tmux`, `herdr`, or `headless` runtimes. `pitloop profile presets [--json]` lists them. `pitloop profile init <dir> --preset <name> [--runtime <rt>] [--rollover-hooks|--no-rollover-hooks]` writes `topology.toml`, `worktree.toml`, and starter Claude `SubagentStart` / `SubagentStop` / `Stop` rollover hook templates on `--apply`.
+- **Planner-Wait Detection:** The `Stop` hook detects plain-text planner waits, and `user-prompt-submit` clears them.
+
+---
+
 ## Next Milestones
 
 ### Release & Distribution
-- [ ] Cut GitHub Release `v1.2.0` from green `main` and fill the Homebrew `sha256`.
+- [ ] Cut GitHub Release `v1.3.0` from green `main` and fill the Homebrew `sha256`.
 - [ ] Publish PyPI package (`uv tool install pitloop`) and Homebrew formula tap (`brew install Endlesscrazz/tap/pitloop`).
 - [ ] Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo as the single canonical source once active sessions are idle.
-- [ ] Wire optional Claude Code `SubagentStart` / `SubagentStop` / `Stop` rollover hooks into starter profile templates.
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
 
-### `v1.3` — Open Harness Ecosystem
-- [ ] **Declarative TOML harness manifests (`harnesses/*.toml`):** Plug in third-party CLIs (Aider, OpenCode, Goose, local Ollama) with a 15-line manifest and zero Python code changes.
-- [ ] **Community topology presets:** Ready-to-use `solo`, `team`, and `fleet` starter profiles (`tmux`, Ghostty/Herdr, headless).
