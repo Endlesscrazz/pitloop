@@ -401,18 +401,34 @@ describe('ocx-mod Master Planner strip', () => {
     expect(await ui.findAll({ type: 'Text' })).toHaveLength(0)
   })
 
-  for (const columns of [91, 92]) {
-    test(`urgent strip never shows telemetry (${columns} columns)`, async ($, on) => {
+  // Option A: the urgent strip no longer trades room for telemetry. Token counts stay hidden at every width,
+  // and the urgent task plus the goal rail render cleanly (the old 91/92 column boundary no longer matters).
+  for (const columns of [60, 91, 92, 120]) {
+    test(`urgent strip shows telemetry only with enough room (${columns} columns)`, async ($, on) => {
       const { state } = fixture(on, {}, GLOBAL_CWD)
-      state.raw = JSON.stringify({ ...JSON.parse(state.raw), telemetry: TELEMETRY })
+      const goal = (goal_id: string, project: string, planned: number, merged: number) => ({
+        goal_id, title: goal_id, project, wave_branch: null,
+        planned, running: 0, ready: 0, merged, needs_you: 0, failed: 0,
+      })
+      state.raw = JSON.stringify({
+        ...JSON.parse(state.raw), telemetry: TELEMETRY,
+        goals: [goal('plan-3', 'repo-alpha', 5, 2), goal('plan-4', 'repo-beta', 3, 1)],
+      })
       await $.session.start({ ...START, cwd: GLOBAL_CWD })
       const ui = await $.ui.mount({
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt',
         props: { ...PROMPT_PROPS, bodyColumns: columns },
       })
       expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-      expect(await ui.find({ key: 'ocx-top-jump' })).not.toBeUndefined()
+      expect(await ui.find({ text: 'task-001' })).not.toBeUndefined()
+      const jump = await ui.find({ key: 'ocx-top-jump' })
+      expect(jump).not.toBeUndefined()
+      expect(jump?.props.hotkey).toBe('1')
+      expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5)' })).not.toBeUndefined()
+      expect((await ui.find({ key: 'ocx-goal-next' }))?.props.hotkey).toBe('g')
+      expect((await ui.find({ key: 'ocx-expand' }))?.props.hotkey).toBe('o')
       expect(await ui.findAll({ type: 'Text', text: TOKEN_TEXT })).toHaveLength(0)
+      expect(await ui.findAll({ type: 'Text', text: `│ ${TOKEN_TEXT}` })).toHaveLength(0)
     })
   }
 })
