@@ -26,6 +26,13 @@ import {
   sortGoalsForRail,
   formatBrandBadge,
   formatFleetStatus,
+  formatThinRail,
+  selectActiveGoals,
+  formatOption4GoalRows,
+  selectPlannerWaits,
+  formatPlannerWaitRow,
+  formatOption4Status,
+  formatOption4GoalDetail,
 } from './format.ts'
 
 const GLOBAL = { role: 'global', project: null }
@@ -1370,5 +1377,121 @@ describe('Option A mission strip helpers', () => {
     test('formatTokenCompact stays available for the expanded card', () => {
       assert.equal(formatTokenCompact({ today_total_tokens: 142_300, cache_hit_ratio: 0.76 }), '142k tok · 76% cache')
     })
+  })
+})
+
+describe('Option 4 planner waits and compact goal card', () => {
+  const goal = (goal_id, planned, merged, extra = {}) => ({
+    goal_id, title: goal_id, project: 'repo-alpha', planned, merged,
+    running: 0, ready: 0, needs_you: 0, failed: 0, ...extra,
+  })
+  const wait = (pane_id, updated_at, extra = {}) => ({
+    pane_id, session: null, planner_name: `${pane_id}-planner`, project: null, harness: 'claude',
+    reason: 'waiting for your answer', updated_at, ...extra,
+  })
+  const base = { version: 1, counts: {}, tasks: [] }
+
+  test('parseStateJson keeps planner_waits absent when absent and drops malformed entries', () => {
+    assert.equal(parseStateJson(JSON.stringify(base)).planner_waits, undefined)
+    const parsed = parseStateJson(JSON.stringify({
+      ...base, planner_waits: [wait('w1:p1', '2026-12-10T10:00:00Z'), { pane_id: 3 }, null],
+    }))
+    assert.deepEqual(parsed.planner_waits.map(item => item.pane_id), ['w1:p1'])
+    assert.deepEqual(parseStateJson(JSON.stringify({ ...base, planner_waits: 'nope' })).planner_waits, [])
+  })
+
+  test('formatThinRail uses hairline glyphs and never fills a partial goal', () => {
+    assert.deepEqual(formatThinRail(1, 3), { filled: '━━', empty: '────' })
+    assert.deepEqual(formatThinRail(0, 3), { filled: '', empty: '──────' })
+    assert.deepEqual(formatThinRail(3, 3), { filled: '━━━━━━', empty: '' })
+    assert.deepEqual(formatThinRail(2, 0), { filled: '━━━━━━', empty: '' })
+    const partial = formatThinRail(99, 100)
+    assert.equal(partial.empty, '─')
+    assert.doesNotMatch(formatThinRail(1, 3).filled + formatThinRail(1, 3).empty, /[░▓█]/)
+  })
+
+  test('selectActiveGoals hides only fully merged, quiet goals', () => {
+    const goals = [
+      goal('done', 3, 3), goal('open', 3, 1), goal('done-but-running', 3, 3, { running: 1 }),
+      goal('done-but-blocked', 3, 3, { needs_you: 1 }), goal('done-but-failed', 3, 3, { failed: 1 }),
+      goal('empty', 0, 0),
+    ]
+    assert.deepEqual(selectActiveGoals(goals).map(item => item.goal_id),
+      ['open', 'done-but-running', 'done-but-blocked', 'done-but-failed', 'empty'])
+    assert.deepEqual(selectActiveGoals(null), [])
+  })
+
+  test('formatOption4GoalRows aligns rows, focuses with a marker, and shows owner', () => {
+    const rows = formatOption4GoalRows([
+      goal('plan-3', 5, 2, { owner_planner: 'app-planner' }),
+      goal('plan-40', 3, 1),
+      goal('plan-5', 4, 0),
+    ], 1)
+    assert.deepEqual(rows.map(row => row.focused), [false, true, false])
+    assert.deepEqual(rows.map(row => row.marker), ['  ', '▸', '  '])
+    assert.equal(rows[0].text, '  repo-alpha · plan-3   ━━────  40% (2/5) · app-planner')
+    assert.equal(rows[1].text, '▸ repo-alpha · plan-40  ━━────  33% (1/3)')
+    assert.equal(rows[2].text, '  repo-alpha · plan-5   ──────  0% (0/4)')
+    assert.equal(rows[1].label, '▸ repo-alpha · plan-40')
+    assert.equal(rows[0].label, '  repo-alpha · plan-3 ')
+    assert.equal(rows[1].stats, '33% (1/3)')
+    assert.equal(rows[1].percent, 33)
+    assert.equal(rows[1].fraction, '1/3')
+    assert.equal(rows[0].owner, 'app-planner')
+  })
+
+  test('formatOption4GoalRows pages by three, wraps focus, and respects width', () => {
+    const goals = ['a', 'b', 'c', 'd', 'e'].map(id => goal(id, 4, 1))
+    assert.equal(formatOption4GoalRows(goals, 0).length, 3)
+    const second = formatOption4GoalRows(goals, 4)
+    assert.deepEqual(second.map(row => row.name), ['repo-alpha · d', 'repo-alpha · e'])
+    assert.equal(second[1].focused, true)
+    assert.equal(formatOption4GoalRows(goals, -1)[1].focused, true)
+    assert.deepEqual(formatOption4GoalRows([], 0), [])
+    const long = formatOption4GoalRows([goal('x'.repeat(80), 4, 1)], 0, 3, 50)
+    assert.ok(Array.from(long[0].text).length <= 50)
+    assert.match(long[0].name, /\.\.\.$/)
+  })
+
+  test('formatOption4GoalDetail shows title, wave and merge breakdown only', () => {
+    assert.equal(
+      formatOption4GoalDetail(goal('plan-3', 5, 2, { title: 'Goals UI', wave_branch: 'wave/plan-3', running: 2, ready: 1 })),
+      '  Goals UI · wave/plan-3 · 2/5 merged',
+    )
+    assert.equal(
+      formatOption4GoalDetail(goal('p', 3, 1, { title: 'T', needs_you: 1, failed: 2 })),
+      '  T · 1/3 merged · 1 needs you · 2 failed',
+    )
+  })
+
+  test('selectPlannerWaits excludes own pane, drops stale rows, and sorts newest first', () => {
+    const now = Date.parse('2026-12-10T12:00:00Z')
+    const snap = { planner_waits: [
+      wait('w1:p1', '2026-12-10T11:00:00Z'), wait('w2:p2', '2026-12-10T11:58:00Z'),
+      wait('self', '2026-12-10T11:59:00Z'), wait('old', '2026-12-01T00:00:00Z'),
+      wait('bad', 'not-a-date'),
+    ] }
+    assert.deepEqual(selectPlannerWaits(snap, { excludePaneId: 'self', nowMs: now }).map(item => item.pane_id),
+      ['w2:p2', 'w1:p1'])
+    assert.deepEqual(selectPlannerWaits(null), [])
+    assert.deepEqual(selectPlannerWaits({}), [])
+    const many = { planner_waits: ['a', 'b', 'c', 'd'].map((id, n) => wait(id, `2026-12-10T11:0${n}:00Z`)) }
+    assert.equal(selectPlannerWaits(many, { nowMs: now }).length, 3)
+  })
+
+  test('formatPlannerWaitRow and header status carry no executor or token clutter', () => {
+    const now = Date.parse('2026-12-10T12:00:00Z')
+    assert.equal(
+      formatPlannerWaitRow(wait('w2:p2', '2026-12-10T11:58:00Z', { planner_name: 'Clarity-AI-planner' }), now),
+      '▸ Clarity-AI-planner (w2:p2) · waiting for your answer · 2m',
+    )
+    assert.equal(formatOption4Status(1, 3), '▲ 1 planner waiting')
+    assert.equal(formatOption4Status(2, 0), '▲ 2 planners waiting')
+    assert.equal(formatOption4Status(0, 2), '2 active goals')
+    assert.equal(formatOption4Status(0, 1), '1 active goal')
+    assert.equal(formatOption4Status(0, 0), 'all planners clear')
+    for (const text of [formatOption4Status(0, 2), formatOption4Status(1, 2)]) {
+      assert.doesNotMatch(text, /live|ready|needs-you|tokens/)
+    }
   })
 })

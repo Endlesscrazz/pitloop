@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
 import type { OcxTask } from '../types/index.d.ts'
-import type { OcxModViewState as OcxModState, PaneOwnerRecord } from './format'
+import type { OcxModViewState as OcxModState, OcxPlannerWait, PaneOwnerRecord } from './format'
 import {
   detectScope,
   diffToasts,
@@ -10,15 +10,20 @@ import {
   filterTasksForScope,
   formatAge,
   formatBrandBadge,
-  formatFleetStatus,
   formatGoalRail,
   formatGoalRows,
   formatMasterCalmStrip,
+  formatOption4GoalDetail,
+  formatOption4GoalRows,
+  formatOption4Status,
+  formatPlannerWaitRow,
   sortGoalsForRail,
   parseEpochMs,
   parseStateJson,
+  selectActiveGoals,
   selectAttentionTasks,
   selectFreshTasks,
+  selectPlannerWaits,
   updatePaneOwners,
   whyAttention,
 } from './format'
@@ -400,6 +405,21 @@ async function jumpToTask($: Api, task: OcxTask): Promise<string> {
   return fallback
 }
 
+/** Focus a waiting planner's pane through herdr; toasts a hint when neither herdr verb works. */
+async function focusPlannerPane($: Api, wait: OcxPlannerWait): Promise<string> {
+  for (const verb of ['agent', 'pane']) {
+    try {
+      const res = await $.process.run(['herdr', verb, 'focus', wait.pane_id], { timeoutMs: 1500 })
+      if (res.exitCode === 0) return `Focused ${wait.planner_name} (${wait.pane_id}).`
+    } catch {
+      // Try the next herdr verb.
+    }
+  }
+  const fallback = `Could not focus ${wait.pane_id}. Run: herdr pane focus ${wait.pane_id}`
+  await toastPlanner($, fallback)
+  return fallback
+}
+
 async function dismissTask($: Api, task: OcxTask): Promise<string> {
   const key = `${task.project}:${task.task_id}`
   const stamp = task.last_event_at || task.state
@@ -607,6 +627,100 @@ export const register: Register = on => {
       void refresh($)
     }
 
+    // Option 4 compact framed card (Master Planner): planner waits plus active goals only.
+    if (current.scope.role === 'global') {
+      const { Box, Text, Button } = $.ui.resolve(event)
+      const columns = event.props?.bodyColumns ?? event.viewport?.columns ?? 100
+      const ownPane = ((await $.env.get('HERDR_PANE_ID')) ?? '').trim()
+      const nowMs = Date.now()
+      const waiting = selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs, max: 3 })
+      const goals = selectActiveGoals(sortGoalsForRail(filterGoalsForScope(current.snapshot, current.scope)))
+      const profileLabel = current.profileName ? `· ${current.profileName}` : null
+
+      if (waiting.length === 0 && goals.length === 0) {
+        return (
+          <Box flexDirection="row" paddingX={1} gap={1}>
+            <Text color={PALETTE.ink} weight="bold">PITLOOP</Text>
+            {profileLabel && <Text color={PALETTE.muted}>{profileLabel}</Text>}
+            <Text color={PALETTE.muted}>all clear · no active goals</Text>
+          </Box>
+        )
+      }
+
+      const width = Math.min(100, Math.max(40, columns - 6))
+      const focus = goals.length > 0
+        ? ((Math.trunc(current.goalIndex ?? 0) % goals.length) + goals.length) % goals.length
+        : 0
+      const rows = formatOption4GoalRows(goals, focus, 3, width)
+      const focusedGoal = goals[focus]
+      const status = formatOption4Status(waiting.length, goals.length)
+
+      return (
+        <Box
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={waiting.length > 0 ? PALETTE.warn : PALETTE.border}
+          paddingX={1}
+          gap={0}
+        >
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+              <Text color={PALETTE.ink} weight="bold">PITLOOP</Text>
+              {profileLabel && <Text color={PALETTE.muted}>{profileLabel}</Text>}
+              <Text color={waiting.length > 0 ? PALETTE.warn : PALETTE.muted} weight={waiting.length > 0 ? 'medium' : undefined}>
+                {status}
+              </Text>
+            </Box>
+            <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+              {goals.length > 1 && (
+                <Button key="ocx-goal-next" plain dimColor hotkey="g" label="Next goal" onPress={() => cycleGoal($, goals.length)}>
+                  <Text color={PALETTE.muted}>next</Text>
+                </Button>
+              )}
+              {goals.length > 0 && (
+                <Button key="ocx-open" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+                  <Text color={PALETTE.muted}>{current.expanded ? 'collapse' : 'details'}</Text>
+                </Button>
+              )}
+            </Box>
+          </Box>
+          {waiting.map((wait, idx) => (
+            <Button
+              key={`planner-wait-${wait.pane_id}`}
+              plain
+              hotkey={String(idx + 1)}
+              label={`Focus ${wait.planner_name}`}
+              onPress={() => focusPlannerPane($, wait)}
+            >
+              <Text color={PALETTE.warn} wrap="truncate-end" maxLines={1}>
+                {formatPlannerWaitRow(wait, nowMs, width)}
+              </Text>
+            </Button>
+          ))}
+          {rows.map((row, idx) => (
+            <Box key={`goal-row-${idx}`} flexDirection="column" gap={0}>
+              <Box flexDirection="row" gap={0}>
+                <Text color={row.focused ? PALETTE.ink : PALETTE.muted} weight={row.focused ? 'medium' : undefined} wrap="truncate-end" maxLines={1}>
+                  {row.label}
+                </Text>
+                <Text color={PALETTE.dim}>{'  '}</Text>
+                {row.filled && <Text color={PALETTE.live}>{row.filled}</Text>}
+                {row.empty && <Text color={PALETTE.dim}>{row.empty}</Text>}
+                <Text color={PALETTE.dim}>{'  '}</Text>
+                <Text color={PALETTE.ink}>{row.stats}</Text>
+                {row.owner && <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{` · ${row.owner}`}</Text>}
+              </Box>
+              {row.focused && current.expanded && focusedGoal && (
+                <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>
+                  {formatOption4GoalDetail(focusedGoal, width)}
+                </Text>
+              )}
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+
     const scoped = current.snapshot
       ? filterTasksForScope(current.snapshot, current.scope)
       : []
@@ -638,36 +752,9 @@ export const register: Register = on => {
         label="Next goal"
         onPress={() => cycleGoal($, scopedGoals.length)}
       >
-        <Text color={PALETTE.muted}>g:goal</Text>
+        <Text color={PALETTE.muted}>goal</Text>
       </Button>
     ) : null
-
-    if (!current.expanded && urgent.length === 0) {
-      return (
-        <Box flexDirection="column" paddingX={1} gap={0}>
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
-              <Text backgroundColor={PALETTE.brandBg} color={PALETTE.brandFg} weight="semibold">
-                {` ${brandBadge} `}
-              </Text>
-              <Text color={liveRunning > 0 ? PALETTE.live : PALETTE.ready} wrap="truncate-end" maxLines={1}>
-                {formatFleetStatus(liveRunning, readyCount, 0)}
-              </Text>
-            </Box>
-            <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
-              <Text color={PALETTE.dim}>/ocx hide</Text>
-              {goalButton}
-              <Button key="ocx-open" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-                <Text color={PALETTE.muted}>o:card</Text>
-              </Button>
-            </Box>
-          </Box>
-          {goalRail && (
-            <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{goalRail}</Text>
-          )}
-        </Box>
-      )
-    }
 
     const needsCount = urgent.filter(task => task.state === 'needs_you').length
     const failCount = urgent.filter(task => task.state === 'failed').length
@@ -705,7 +792,7 @@ export const register: Register = on => {
               {extraCount > 0 && <Text color={PALETTE.muted}>{`+${extraCount} more`}</Text>}
               {goalButton}
               <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-                <Text color={PALETTE.muted}>o:card</Text>
+                <Text color={PALETTE.muted}>card</Text>
               </Button>
             </Box>
           </Box>
@@ -803,16 +890,16 @@ export const register: Register = on => {
             <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
               {top.herdr_pane_id ? (
                 <Button key="ocx-top-jump" plain hotkey="1" label={`Jump ${top.herdr_pane_id}`} onPress={() => jumpToTask($, top)}>
-                  <Text color={PALETTE.pane}>{`1:↗ ${top.herdr_pane_id}`}</Text>
+                  <Text color={PALETTE.pane}>{`↗ ${top.herdr_pane_id}`}</Text>
                 </Button>
               ) : (
                 <Button key="ocx-top-clear" plain dimColor hotkey="c" label={`Clear ${top.task_id}`} onPress={() => dismissTask($, top)}>
-                  <Text color={PALETTE.muted}>c:clear</Text>
+                  <Text color={PALETTE.muted}>clear</Text>
                 </Button>
               )}
               {goalButton}
               <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-                <Text color={PALETTE.muted}>o:card</Text>
+                <Text color={PALETTE.muted}>card</Text>
               </Button>
             </Box>
           </Box>

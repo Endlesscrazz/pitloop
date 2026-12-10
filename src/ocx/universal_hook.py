@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import tempfile
 from typing import Any
 
 from . import harness_hooks
@@ -163,6 +165,133 @@ def _load_hook_config(config_path: Path | None) -> Any:
         return None
 
 
+_PLANNER_WAIT_TYPES = {
+    "permission_prompt": "permission prompt",
+    "elicitation_dialog": "waiting for your answer",
+    "idle_prompt": "waiting for input",
+}
+_PLANNER_WAIT_MESSAGE_RE = re.compile(
+    r"(?i)\b(permission|approval|waiting for (your )?(input|answer|response)|question|elicitation)\b"
+)
+
+
+def _planner_pane_id(effective_cwd: str, env: Mapping[str, str]) -> str:
+    """Pane id for a planner session, or "" for executors and sessions outside a herdr pane."""
+    pane_id = (env.get("HERDR_PANE_ID") or "").strip()
+    if not pane_id or (env.get("OCX_ROLE") or "").strip().lower() == "executor":
+        return ""
+    if harness_hooks._is_executor_session(effective_cwd, env):
+        return ""
+    return pane_id
+
+
+def _planner_wait_reason(payload: Mapping[str, Any]) -> str | None:
+    """Map a Notification payload to a wait reason, or None when it is not an input request."""
+    kind = payload.get("notification_type")
+    if isinstance(kind, str) and kind in _PLANNER_WAIT_TYPES:
+        return _PLANNER_WAIT_TYPES[kind]
+    message = payload.get("message")
+    if not isinstance(message, str):
+        return None
+    match = _PLANNER_WAIT_MESSAGE_RE.search(message)
+    if match is None:
+        return None
+    word = match.group(1).lower()
+    if word in ("permission", "approval"):
+        return "permission prompt"
+    if word in ("question", "elicitation") or "answer" in word:
+        return "waiting for your answer"
+    return "waiting for input"
+
+
+def _open_existing_db(db_path: Path | None) -> sqlite3.Connection:
+    """Open the profile database read-write without creating it or waiting on a busy writer."""
+    database = Path(db_path) if db_path is not None else default_db_path()
+    return sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+
+
+def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[str, str]) -> None:
+    """Patch planner_waits into the existing state.json; a missing file waits for the next full publish."""
+    from .state_machine import list_planner_waits_from_connection
+
+    state_path = Path(env["OCX_STATE_PATH"]).expanduser() if env.get("OCX_STATE_PATH") else None
+    if state_path is None:
+        from .schema import default_state_path
+
+        state_path = default_state_path()
+    if not state_path.is_file():
+        return
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        return
+    waits = list_planner_waits_from_connection(connection)
+    if waits:
+        state["planner_waits"] = waits
+    elif "planner_waits" in state:
+        del state["planner_waits"]
+    else:
+        return
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=state_path.parent, prefix=f".{state_path.name}.", delete=False,
+    ) as handle:
+        json.dump(state, handle, indent=2)
+        handle.write("\n")
+        temporary = Path(handle.name)
+    os.replace(temporary, state_path)
+
+
+def _record_planner_wait(
+    payload: Mapping[str, Any], *, pane_id: str, harness: str, env: Mapping[str, str],
+    effective_cwd: str, db_path: Path | None, now_epoch: float | None,
+) -> None:
+    """Upsert this planner's wait row when a Notification asks for input; never raises."""
+    try:
+        reason = _planner_wait_reason(payload)
+        if reason is None:
+            return
+        from .state_machine import set_planner_wait
+
+        planner_name = (
+            (env.get("PITLOOP_SESSION_ROLE") or "").strip()
+            or str(payload.get("session_name") or "").strip()
+            or Path(effective_cwd).name
+            or "planner"
+        )
+        session = payload.get("session_id")
+        now_iso = (
+            datetime.fromtimestamp(now_epoch, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            if now_epoch is not None else None
+        )
+        connection = _open_existing_db(db_path)
+        try:
+            set_planner_wait(
+                connection, pane_id=pane_id, planner_name=planner_name, reason=reason,
+                session=session if isinstance(session, str) else None,
+                project=(env.get("OCX_PROJECT") or "").strip() or None,
+                harness=harness, now_iso=now_iso,
+            )
+            _refresh_state_planner_waits(connection, env)
+        finally:
+            connection.close()
+    except Exception:
+        pass
+
+
+def _clear_planner_wait_for_pane(pane_id: str, *, env: Mapping[str, str], db_path: Path | None) -> None:
+    """Drop this pane's wait row once the planner resumes or exits; never raises, never blocks."""
+    try:
+        from .state_machine import clear_planner_wait
+
+        connection = _open_existing_db(db_path)
+        try:
+            if clear_planner_wait(connection, pane_id):
+                _refresh_state_planner_waits(connection, env)
+        finally:
+            connection.close()
+    except Exception:
+        pass
+
+
 _EXECUTOR_LIFECYCLE_EVENTS = {"stop": "Stop", "session-end": "SessionEnd", "notification": "Notification"}
 
 
@@ -283,6 +412,10 @@ def _handle_event(
             return {}
         if harness_hooks._is_executor_session(effective_cwd, env):
             return {}
+        planner_pane = (env.get("HERDR_PANE_ID") or "").strip()
+        if planner_pane:
+            # The planner is running tools again, so any pending input alert is stale.
+            _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
         shunt_on = enabled and (cfg is None or cfg.shunt_enabled)
         decision = evaluate_pre_tool_use(
             payload, min_lines=min_lines, enabled=shunt_on,
@@ -306,6 +439,16 @@ def _handle_event(
         return format_shunt_denial(decision, harness)
     if normalized == "pre-invocation":
         normalized = "session-start"
+    if normalized in ("notification", "session-end"):
+        planner_pane = _planner_pane_id(effective_cwd, env)
+        if planner_pane:
+            if normalized == "notification":
+                _record_planner_wait(
+                    payload, pane_id=planner_pane, harness=harness, env=env,
+                    effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
+                )
+            else:
+                _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
     if normalized in _EXECUTOR_LIFECYCLE_EVENTS and (env.get("OCX_ROLE") or "").strip().lower() == "executor":
         # Executors report lifecycle through the same entry and never trigger planner rollover.
         _run_executor_lifecycle(normalized, payload, env=env, db_path=db_path, harness=harness)
