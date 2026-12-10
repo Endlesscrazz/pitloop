@@ -265,7 +265,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", *_PROJECT_PORT_KEYS}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", "scope_mode", "hard_wall_paths", *_PROJECT_PORT_KEYS}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
@@ -288,6 +288,12 @@ def _parse_config(payload: Any) -> OcxConfig:
         receipts_dir = overrides.get("receipts_dir")
         if receipts_dir is not None and (not isinstance(receipts_dir, str) or not receipts_dir.strip()):
             raise ValueError(f"projects.{project}.receipts_dir must be a non-empty string or null")
+        scope_mode = overrides.get("scope_mode", "allowlist")
+        if scope_mode not in ("allowlist", "denylist"):
+            raise ValueError(f"projects.{project}.scope_mode must be 'allowlist' or 'denylist'")
+        hard_wall = overrides.get("hard_wall_paths", [])
+        if not isinstance(hard_wall, list) or any(not isinstance(x, str) or not x.strip() for x in hard_wall):
+            raise ValueError(f"projects.{project}.hard_wall_paths must be a list of non-empty path strings")
         for setting in ("acceptance_cmd", "model"):
             if setting in overrides and overrides[setting] is not None and not isinstance(overrides[setting], str):
                 raise ValueError(f"projects.{project}.{setting} must be a string or null")

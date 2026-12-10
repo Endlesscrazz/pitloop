@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -134,6 +135,44 @@ def notify_planner_pane(
         result = (runner or subprocess.run)(
             command, capture_output=True, text=True, timeout=5,
         )
+        return getattr(result, "returncode", 1) == 0
+    except Exception:
+        return False
+
+
+def notify_planner_review_verdict(
+    *,
+    project: str,
+    task_id: str,
+    round_num: int,
+    verdict: str,
+    blockers: int,
+    notes: int,
+    to_state: str,
+    planner_pane: str,
+    planner_session: str = "",
+    current_pane: str = "",
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Send the review verdict to the owning planner pane; never raises, never self-pings."""
+    try:
+        pane = (planner_pane or "").strip()
+        if not pane or pane == (current_pane or "").strip():
+            return False
+        environment = os.environ if env is None else env
+        if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
+            return False
+        command = ["herdr"]
+        session = (planner_session or "").strip()
+        if session:
+            command.extend(["--session", session])
+        message = (
+            f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
+            f"(blockers={blockers} notes={notes}) -> {to_state}"
+        )
+        command.extend(["agent", "prompt", pane, message])
+        result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
         return getattr(result, "returncode", 1) == 0
     except Exception:
         return False
