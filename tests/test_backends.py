@@ -457,7 +457,7 @@ class ExecutorPoolAutoSplitTests(unittest.TestCase):
 
 
 class CleanReleasesPoolPaneTests(unittest.TestCase):
-    def _clean(self, extra):
+    def _clean(self, extra, other_task=None):
         import io
         import tempfile
         from contextlib import redirect_stdout
@@ -485,6 +485,17 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
             conn.execute("UPDATE tasks SET herdr_pane_id = ? WHERE task_id = ?", ("w1:p2", "pkt-1"))
             conn.commit()
             conn.close()
+            if other_task is not None:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(main([*base, "cut", "pkt-2", "--repo", str(repo), "--goal", "g2", "--json"]), 0)
+                conn = sqlite3.connect(str(root / "ocx.db"))
+                conn.execute(
+                    "UPDATE tasks SET state = ?, herdr_pane_id = ? WHERE task_id = ?",
+                    (other_task, "w1:p2", "pkt-2"),
+                )
+                conn.execute("UPDATE tasks SET state = 'ready_to_merge' WHERE task_id = 'pkt-1'")
+                conn.commit()
+                conn.close()
             out = io.StringIO()
             with patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as rel, \
                  redirect_stdout(out):
@@ -501,3 +512,11 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
         payload, rel = self._clean(["--keep-pane"])
         rel.assert_not_called()
         self.assertIs(payload["pane_released"], False)
+
+    def test_shared_pane_with_active_task_is_not_released(self):
+        # Old ready_to_merge task and a new running task claim the same pane: never /exit the live worker.
+        for state in ("running", "verifying", "needs_you"):
+            with self.subTest(other_state=state):
+                payload, rel = self._clean([], other_task=state)
+                rel.assert_not_called()
+                self.assertIs(payload["pane_released"], False)

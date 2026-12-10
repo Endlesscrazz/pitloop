@@ -3328,6 +3328,18 @@ def _clean(arguments: argparse.Namespace) -> int:
             strict_base_ref=bool(into_ref),
         )
         stopped_containers = stop_task_containers(task.project, task.task_id)
+        # Decide pane ownership BEFORE archiving: transition_task clears other tasks' claims on this
+        # pane, which would hide a still-active worker from a later check. Fail closed on any error.
+        pane_shared: bool | None = False
+        if task.herdr_pane_id and not getattr(arguments, "keep_pane", False):
+            try:
+                pane_shared = any(
+                    other.herdr_pane_id == task.herdr_pane_id
+                    for other in machine.list_tasks(include_archived=False)
+                    if other.task_id != task.task_id or other.project != task.project
+                )
+            except Exception:
+                pane_shared = None
         archived = machine.transition_task(
             task.project,
             task.task_id,
@@ -3337,20 +3349,13 @@ def _clean(arguments: argparse.Namespace) -> int:
         )
         pane_report: dict[str, Any] | None = None
         if task.herdr_pane_id:
-            pane_report = {"released": False, "reason": "keep_pane"}
-            if not getattr(arguments, "keep_pane", False):
+            if getattr(arguments, "keep_pane", False):
+                pane_report = {"released": False, "reason": "keep_pane"}
+            elif pane_shared is not False:
+                pane_report = {"released": False, "reason": "pane_in_use" if pane_shared else "pane_check_failed"}
+            else:
                 try:
-                    # Never release a pane another live task still uses.
-                    in_use = any(
-                        other.herdr_pane_id == task.herdr_pane_id
-                        and other.state in ("running", "verifying", "reviewing")
-                        for other in machine.list_tasks(include_archived=False)
-                        if other.task_id != task.task_id or other.project != task.project
-                    )
-                    pane_report = (
-                        {"released": False, "reason": "pane_in_use"} if in_use
-                        else release_executor_pool_pane(task.herdr_pane_id)
-                    )
+                    pane_report = release_executor_pool_pane(task.herdr_pane_id)
                 except Exception as pane_err:
                     pane_report = {"released": False, "reason": f"{type(pane_err).__name__}: {pane_err}"}
         if _auto_mw_enabled():
