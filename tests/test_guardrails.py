@@ -982,6 +982,11 @@ class GuardrailTests(unittest.TestCase):
                                              pool_panes_fn=lambda s, t: calls.append(1) or {"w1:p32"})
                 self.assertEqual(result.action, "allow")
         self.assertEqual(calls, [])  # comments trigger zero pool lookups
+        # A # after an escaped space or a closed `$(...)` is part of a word, not a comment.
+        self.assertEqual(run("echo prefix\\ #`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo $(printf prefix)#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo 'a b'#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo ok;#`herdr pane close w1:p32`").action, "allow")
         # A # inside a word or a quote is not a comment: the substitution still runs.
         self.assertEqual(run("echo a#`herdr pane close w1:p32`").rule, "pool_pane_protect")
         self.assertEqual(run('echo "# `herdr pane close w1:p32`"').rule, "pool_pane_protect")

@@ -652,18 +652,20 @@ def _mask_backticks(command: str) -> tuple[str, list[str]]:
 
     Tracks quotes and escapes like shlex: a backtick in single quotes is literal; an unclosed span runs to the end.
     """
-    tick, out, bodies, quote, index = chr(96), [], [], "", 0
+    tick, out, bodies, quote, index, word_start = chr(96), [], [], "", 0, True
     while index < len(command):
         char = command[index]
         if char == "\\" and quote != "'" and index + 1 < len(command):
             out.append(command[index:index + 2])
             index += 2
+            word_start = False
             continue
-        if char == "#" and not quote and (index == 0 or command[index - 1].isspace() or command[index - 1] in ";&|()"):
+        if char == "#" and not quote and word_start:
             end = command.find("\n", index)
             end = len(command) if end < 0 else end + 1
             out.append(command[index:end])  # An unquoted comment is never executed: keep it, extract nothing.
             index = end
+            word_start = True
             continue
         if char == tick and quote != "'":
             index += 1
@@ -673,11 +675,13 @@ def _mask_backticks(command: str) -> tuple[str, list[str]]:
             bodies.append(re.sub(r"\\([\\`$])", r"\1", command[begin:index]))
             index += 1
             out.append(tick + "SUB" + tick)
+            word_start = False
             continue
         if char in "'\"" and quote in ("", char):
             quote = "" if quote else char
         out.append(char)
         index += 1
+        word_start = not quote and (char.isspace() or char in ";&|(")
     return "".join(out), bodies
 
 
