@@ -199,6 +199,35 @@ class HookTests(unittest.TestCase):
             names.append(self.waits()[0]["planner_name"])
         self.assertEqual(names, ["api-planner", "prod-planner"])
 
+    def test_stop_never_falls_back_to_notification_matching(self):
+        self.call("stop", {"message": "Tests passed. No approval needed."})
+        self.call("stop", {"last_assistant_message": "Done.\n```\npermission approval\n```"})
+        self.assertEqual(self.waits(), [])
+
+    def test_herdr_pane_get_json_shapes_resolve_label(self):
+        from ocx.universal_hook import _herdr_pane_label
+        shapes = ({"result": {"pane": {"label": "prod-planner", "terminal_title_stripped": "prod-planner"}}},
+                  {"pane": {"terminal_title_stripped": "prod-planner"}}, {"label": "prod-planner"})
+        env = {"HERDR_PANE_ID": "w3:p1", "PATH": "/x"}
+        for shape in shapes:
+            with self.subTest(shape=shape), patch("shutil.which", return_value="/x/herdr"), \
+                    patch("subprocess.run", return_value=unittest.mock.Mock(stdout=json.dumps(shape))):
+                self.assertEqual(_herdr_pane_label(env), "prod-planner")
+        env2 = {k: v for k, v in self.env.items() if k != "PITLOOP_SESSION_ROLE"}
+        with patch("shutil.which", return_value="/x/herdr"), patch("subprocess.run", return_value=unittest.mock.Mock(
+                stdout=json.dumps(shapes[0]))):
+            self.call("stop", {"last_assistant_message": "Want me to continue?"}, env=env2)
+        self.assertEqual(self.waits()[0]["planner_name"], "prod-planner")
+
+    def test_cli_user_prompt_submit_clears_wait(self):
+        self.call("stop", {"last_assistant_message": "Want me to continue?"})
+        self.assertEqual(len(self.waits()), 1)
+        with patch.dict(os.environ, self.env, clear=True), patch("ocx.cli._read_rollover_stdin",
+                                                     return_value={"cwd": str(self.root)}):
+            code = cli.main(["hook", "--event", "user-prompt-submit", "--db", str(self.db)])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.waits(), [])
+
     def test_missing_database_is_never_created_and_hook_fails_open(self):
         missing = self.root / "absent.db"
         harness, response = handle_universal_hook(

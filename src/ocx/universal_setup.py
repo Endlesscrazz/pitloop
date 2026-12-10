@@ -21,7 +21,7 @@ _HARNESSES = ("claude", "agy", "codex")
 _EVENTS = {"PreToolUse": "pre-tool", "Stop": "stop", "SessionStart": "session-start",
            "PreInvocation": "pre-invocation", "SubagentStart": "subagent-start",
            "SubagentStop": "subagent-stop", "SessionEnd": "session-end",
-           "Notification": "notification"}
+           "Notification": "notification", "UserPromptSubmit": "user-prompt-submit"}
 _UNIFIED_MATCHERS = {
     "claude": "Read|Bash|Write|Edit|MultiEdit|SendMessage",
     "agy": "read_file|view_file|run_command|write_file|edit_file|write_to_file|"
@@ -88,7 +88,7 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
         updated["hooks"] = hooks
         events = ("PreToolUse", "Stop", "SessionStart")
         if harness == "claude":
-            events += ("SubagentStart", "SubagentStop")
+            events += ("SubagentStart", "SubagentStop", "UserPromptSubmit")
             if unified:
                 events += ("SessionEnd", "Notification")
     matcher = _UNIFIED_MATCHERS[harness] if unified else {

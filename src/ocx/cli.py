@@ -1035,7 +1035,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--record-trigger", action="store_true", help="Stamp last_triggered_at on lessons returned by --match")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "hook":
-            command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification"))
+            command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification", "user-prompt-submit"))
             command.add_argument("--harness", default="auto", choices=("auto", "claude", "agy", "codex"))
             command.add_argument("--exclude-path", dest="exclude_paths", action="append", default=[])
             command.add_argument("--min-lines", type=int, default=400)

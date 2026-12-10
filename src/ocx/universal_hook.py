@@ -250,10 +250,16 @@ def _herdr_pane_label(env: Mapping[str, str]) -> str:
         done = subprocess.run(command, capture_output=True, text=True, timeout=0.5, check=False)
         data = json.loads(done.stdout or "{}")
         if isinstance(data, dict):
-            for key in ("label", "terminal_title_stripped"):
-                value = data.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
+            result = data.get("result")
+            result = result if isinstance(result, dict) else {}
+            nested = result.get("pane") if isinstance(result.get("pane"), dict) else data.get("pane")
+            for source in (nested, data):
+                if not isinstance(source, dict):
+                    continue
+                for key in ("label", "terminal_title_stripped"):
+                    value = source.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
     except Exception:
         pass
     return ""
@@ -524,11 +530,13 @@ def _handle_event(
         planner_pane = _planner_pane_id(effective_cwd, env)
         if planner_pane:
             if normalized == "stop":
-                _record_planner_wait(
-                    payload, pane_id=planner_pane, harness=harness, env=env,
-                    effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
-                    reason=_planner_stop_wait_reason(payload),
-                )
+                stop_reason = _planner_stop_wait_reason(payload)
+                if stop_reason:
+                    _record_planner_wait(
+                        payload, pane_id=planner_pane, harness=harness, env=env,
+                        effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
+                        reason=stop_reason,
+                    )
             elif normalized == "notification":
                 _record_planner_wait(
                     payload, pane_id=planner_pane, harness=harness, env=env,

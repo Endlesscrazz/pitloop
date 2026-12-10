@@ -75,7 +75,7 @@ class UniversalSetupTests(unittest.TestCase):
         self.assertNotIn("pitloop-rollover", agy)
         self.assertEqual(agy["guardrails"], self.documents[".gemini/config/hooks.json"]["guardrails"])
         for harness, path, events in (
-            ("claude", ".claude/settings.json", {"PreToolUse", "Stop", "SessionStart", "SubagentStart", "SubagentStop"}),
+            ("claude", ".claude/settings.json", {"PreToolUse", "Stop", "SessionStart", "SubagentStart", "SubagentStop", "UserPromptSubmit"}),
             ("agy", ".gemini/config/hooks.json", {"PreToolUse", "Stop", "SessionStart", "PreInvocation"}),
             ("codex", ".codex/hooks.json", {"PreToolUse", "Stop", "SessionStart"}),
         ):
@@ -259,6 +259,8 @@ class UniversalCliTests(unittest.TestCase):
         hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
         self.assertIn("SessionEnd", hooks)
         self.assertIn("Notification", hooks)
+        self.assertIn("UserPromptSubmit", hooks)
+        self.assertIn("hook --event user-prompt-submit", hooks["UserPromptSubmit"][0]["hooks"][0]["command"])
         self.assertIn("MultiEdit", hooks["PreToolUse"][0]["matcher"])
         plain = self.home / "plain"
         plain.mkdir()
