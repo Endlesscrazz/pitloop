@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -473,6 +478,344 @@ class WatchdogTests(unittest.TestCase):
         summary, calls, _ = self._run(stall_rounds=5, watchdog=0.0)
         self.assertEqual(calls, [1])
         self.assertNotIn("watchdog_timeout", str(summary["parked_tasks"]))
+
+
+def _quota_envelope(**kwargs: Any) -> GoalEnvelope:
+    pcts = {k: kwargs.pop(k) for k in ("max_session_pct", "max_weekly_pct") if k in kwargs}
+    spend = kwargs.pop("spend", 0.0)
+    return replace(_envelope(**kwargs), spend_cap_usd=spend, **pcts)
+
+
+class _FakeQuota:
+    """Per-executor quota readings: {executor: (allowed, reason, reset)}."""
+
+    def __init__(self, table: dict[str, tuple[bool, str, str | None]]):
+        self.table = table
+        self.calls: list[str] = []
+
+    def __call__(self, executor: str) -> tuple[bool, str, str | None]:
+        self.calls.append(executor)
+        return self.table[executor]
+
+
+class ProactiveQuotaFailoverTests(unittest.TestCase):
+    CLAUDE_OVER = (False, "session_quota_cap:claude:85.0%>=80%", "2026-12-10T10:00:00Z")
+    CODEX_OK = (True, "ok", None)
+
+    def test_over_cap_claude_switches_to_codex_before_launch(self) -> None:
+        conn = _make_db()
+        harness = _Harness({})
+        quota = _FakeQuota({"claude": self.CLAUDE_OVER, "codex": self.CODEX_OK})
+        summary = harness.run(
+            conn,
+            _quota_envelope(failover=("sonnet", "codex"), max_session_pct=80),
+            quota_check_fn=quota,
+        )
+        self.assertEqual([call[0] for call in harness.worker_calls], ["codex"])
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+        self.assertEqual(harness.merged, [("codex", "wave/failover-goal")])
+        self.assertEqual(len(summary["failovers"]), 1)
+        row = summary["failovers"][0]
+        self.assertEqual((row["from_executor"], row["to_executor"]), ("claude", "codex"))
+        self.assertEqual(row["reason"], self.CLAUDE_OVER[1])
+        self.assertEqual(summary["breakers"], [])
+
+    def test_skips_over_cap_candidates_and_records_one_checkpoint(self) -> None:
+        conn = _make_db()
+        harness = _Harness({})
+        quota = _FakeQuota({
+            "claude": self.CLAUDE_OVER,
+            "codex": (False, "weekly_quota_cap:codex:90.0%>=75%", "2026-12-14T00:00:00Z"),
+            "gemini": self.CODEX_OK,
+        })
+        summary = harness.run(
+            conn,
+            _quota_envelope(failover=("codex", "gemini"), max_session_pct=80, max_weekly_pct=75),
+            quota_check_fn=quota,
+        )
+        self.assertEqual([call[0] for call in harness.worker_calls], ["gemini"])
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+        self.assertEqual(len(summary["failovers"]), 1)
+        row = summary["failovers"][0]
+        self.assertEqual((row["from_executor"], row["to_executor"]), ("claude", "gemini"))
+        self.assertIn("session_quota_cap:claude", row["reason"])
+        self.assertIn("weekly_quota_cap:codex", row["reason"])
+
+    def test_all_over_weekly_cap_parks_without_launching(self) -> None:
+        conn = _make_db()
+        harness = _Harness({})
+        quota = _FakeQuota({
+            "claude": (False, "weekly_quota_cap:claude:80.0%>=75%", "2026-12-15T06:30:48Z"),
+            "codex": (False, "weekly_quota_cap:codex:78.0%>=75%", "2026-12-14T00:00:00Z"),
+        })
+        summary = harness.run(
+            conn,
+            _quota_envelope(failover=("codex",), max_weekly_pct=75),
+            quota_check_fn=quota,
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["merged_tasks"], [])
+        reason = summary["parked_tasks"]["t1"]
+        self.assertIn("quota_cap_reached", reason)
+        self.assertIn("resetsAt=2026-12-14T00:00:00Z", reason)
+        kinds = [b["breaker_kind"] for b in summary["breakers"]]
+        self.assertIn("quota_cap_reached", kinds)
+        self.assertEqual(summary["failovers"], [])
+
+    def test_no_failover_chain_parks_when_only_executor_is_over_cap(self) -> None:
+        harness = _Harness({})
+        quota = _FakeQuota({"claude": self.CLAUDE_OVER})
+        summary = harness.run(
+            _make_db(), _quota_envelope(max_session_pct=80), quota_check_fn=quota
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertIn("quota_cap_reached", summary["parked_tasks"]["t1"])
+
+    def test_allowed_executor_runs_without_failover(self) -> None:
+        harness = _Harness({})
+        quota = _FakeQuota({"claude": (True, "ok", None)})
+        summary = harness.run(
+            _make_db(), _quota_envelope(failover=("codex",), max_session_pct=80), quota_check_fn=quota
+        )
+        self.assertEqual([call[0] for call in harness.worker_calls], ["claude"])
+        self.assertEqual(summary["failovers"], [])
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+
+    def test_check_runs_every_round_and_carries_feedback_on_late_switch(self) -> None:
+        verdicts = iter([{"passed": False, "error_text": "boom"}, {"passed": True}])
+        harness = _Harness({})
+        harness.verify = lambda task: next(verdicts)  # type: ignore[method-assign]
+        state = {"claude_ok": True}
+
+        def quota(executor: str) -> tuple[bool, str, str | None]:
+            if executor == "claude":
+                return (True, "ok", None) if state["claude_ok"] else self.CLAUDE_OVER
+            return self.CODEX_OK
+
+        original_worker = harness.worker
+
+        def worker(task, round_num, feedback):
+            state["claude_ok"] = False  # cap trips after round 1
+            return original_worker(task, round_num, feedback)
+
+        summary = run_unattended_loop(
+            _make_db(),
+            _quota_envelope(failover=("codex",), max_session_pct=80),
+            worker_fn=worker,
+            verify_fn=harness.verify,
+            merge_fn=harness.merge,
+            quota_check_fn=quota,
+        )
+        self.assertEqual([c[0] for c in harness.worker_calls], ["claude", "codex"])
+        self.assertIn("Verification failed", harness.worker_calls[1][2])
+        self.assertIn("taking over", harness.worker_calls[1][2])
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+
+    def test_wall_clock_tripped_during_quota_check_stops_before_worker(self) -> None:
+        now = [0.0]
+
+        def slow_quota(executor: str) -> tuple[bool, str, str | None]:
+            now[0] += 200.0  # slow codexbar call burns past the 100s wall clock
+            return (True, "ok", None)
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            replace(
+                _quota_envelope(failover=("codex",), max_session_pct=80),
+                wall_clock_sec=100.0,
+            ),
+            quota_check_fn=slow_quota,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["merged_tasks"], [])
+        self.assertEqual(summary["status"], "stopped_wall_clock")
+        self.assertTrue(summary["stop_reason"].startswith("wall_clock_cap"))
+        self.assertEqual(summary["failovers"], [])
+
+    def test_wall_clock_tripped_during_failover_check_writes_no_checkpoint(self) -> None:
+        now = [0.0]
+
+        def slow_quota(executor: str) -> tuple[bool, str, str | None]:
+            now[0] += 100.0
+            return self.CLAUDE_OVER if executor == "claude" else self.CODEX_OK
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            replace(
+                _quota_envelope(failover=("codex",), max_session_pct=80),
+                wall_clock_sec=150.0,
+            ),
+            quota_check_fn=slow_quota,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["status"], "stopped_wall_clock")
+        self.assertEqual(summary["failovers"], [])
+
+    def test_hook_set_change_during_quota_check_stops_before_worker(self) -> None:
+        hashes = ["hookhash-v1"]
+
+        def quota(executor: str) -> tuple[bool, str, str | None]:
+            hashes[0] = "tampered"
+            return (True, "ok", None)
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            _quota_envelope(max_session_pct=80),
+            quota_check_fn=quota,
+            hook_hash_fn=lambda: hashes[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["status"], "stopped_hook_changed")
+
+    def test_quota_check_exception_fails_closed(self) -> None:
+        def broken(executor: str) -> tuple[bool, str, str | None]:
+            raise RuntimeError("codexbar exploded")
+
+        harness = _Harness({})
+        summary = harness.run(_make_db(), _quota_envelope(max_session_pct=80), quota_check_fn=broken)
+        self.assertEqual(harness.worker_calls, [])
+        self.assertIn("quota_check_error:RuntimeError", summary["parked_tasks"]["t1"])
+
+    def test_envelope_caps_build_default_evaluator_and_fail_closed(self) -> None:
+        from unittest import mock
+
+        from ocx import quota as quota_mod
+
+        harness = _Harness({})
+        with mock.patch.object(
+            quota_mod, "fetch_codexbar_quotas", return_value=({}, "codexbar_not_installed")
+        ):
+            summary = harness.run(_make_db(), _quota_envelope(max_session_pct=80))
+        self.assertEqual(harness.worker_calls, [])
+        self.assertIn("quota_unreadable:claude", summary["parked_tasks"]["t1"])
+
+    def test_no_caps_and_no_check_fn_never_consults_quota(self) -> None:
+        harness = _Harness({})
+        summary = harness.run(_make_db(), _envelope())
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+
+    def test_zero_spend_cap_does_not_stop_a_quota_bounded_loop(self) -> None:
+        harness = _Harness({})
+        quota = _FakeQuota({"claude": (True, "ok", None)})
+        summary = harness.run(
+            _make_db(), _quota_envelope(max_weekly_pct=75), quota_check_fn=quota
+        )
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+
+
+class QuotaEnvelopeValidationTests(unittest.TestCase):
+    def test_zero_spend_allowed_with_a_percent_cap(self) -> None:
+        validate_goal_envelope(_quota_envelope(max_weekly_pct=75))
+        validate_goal_envelope(_quota_envelope(max_session_pct=100))
+
+    def test_zero_spend_rejected_without_percent_cap(self) -> None:
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(_quota_envelope())
+        with self.assertRaises(EnvelopeValidationError):
+            validate_goal_envelope(_quota_envelope(spend=-1.0, max_weekly_pct=75))
+
+    def test_out_of_range_percent_rejected(self) -> None:
+        for bad in (150.0, 0.0, -5.0, float("nan"), True):
+            for key in ("max_session_pct", "max_weekly_pct"):
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaises(EnvelopeValidationError):
+                        validate_goal_envelope(_quota_envelope(spend=5.0, **{key: bad}))
+
+    def test_toml_caps_make_spend_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "goal.toml"
+            path.write_text(
+                'goal_id = "g1"\nwave_branch = "wave/g1"\n'
+                "[limits]\nmax_session_pct = 80\nmax_weekly_pct = 75.5\n"
+                '[[tasks]]\ntask_id = "t1"\ngoal = "Do work"\n'
+                'allowed_paths = ["src/a.py"]\nacceptance_cmd = "pytest"\n',
+                encoding="utf-8",
+            )
+            envelope = load_goal_envelope_toml(path, base_sha="abc1234", hook_set_hash="h1")
+            self.assertEqual((envelope.max_session_pct, envelope.max_weekly_pct), (80.0, 75.5))
+            self.assertEqual(envelope.spend_cap_usd, 0.0)
+            validate_goal_envelope(envelope)
+            # Without any cap and without spend the loader still refuses.
+            path.write_text(path.read_text().replace("max_session_pct = 80\nmax_weekly_pct = 75.5\n", ""))
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(path, base_sha="abc1234", hook_set_hash="h1")
+
+    def test_toml_rejects_non_numeric_percent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "goal.toml"
+            path.write_text(
+                'goal_id = "g1"\nspend_cap_usd = 5\nmax_session_pct = "high"\n'
+                '[[tasks]]\ntask_id = "t1"\ngoal = "x"\nallowed_paths = ["a"]\nacceptance_cmd = "t"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(EnvelopeValidationError):
+                load_goal_envelope_toml(path, base_sha="abc1234", hook_set_hash="h1")
+
+
+class LoopStartQuotaCliTests(unittest.TestCase):
+    def _setup(self, tmp: Path) -> tuple[dict[str, str], Path]:
+        repo = tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        goal = tmp / "goal.toml"
+        goal.write_text(
+            f'goal_id = "g-q"\nproject = "demo"\nrepo_root = "{repo}"\nwave_branch = "wave/g-q"\n'
+            '[[tasks]]\ntask_id = "t1"\ngoal = "Update a.py"\nallowed_paths = ["a.py"]\n'
+            "acceptance_cmd = \"python3 -c 'assert True'\"\n",
+            encoding="utf-8",
+        )
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["XDG_DATA_HOME"] = str(tmp / "xdg-data")
+        env["XDG_CONFIG_HOME"] = str(tmp / "xdg-config")
+        env["OCX_DB_PATH"] = str(tmp / "ocx.db")
+        env["OCX_STATE_PATH"] = str(tmp / "state.json")
+        env["OCX_DIAGNOSTICS_PATH"] = str(tmp / "diag.jsonl")
+        env["OCX_MODELS_PATH"] = str(tmp / "models.toml")
+        return env, goal
+
+    def _run(self, tmp: Path, env: dict[str, str], goal: Path, *extra: str):
+        return subprocess.run(
+            [sys.executable, "-m", "pitloop.cli", "--db", str(tmp / "ocx.db"),
+             "--state-out", str(tmp / "state.json"),
+             "loop", "start", "--goal", str(goal), *extra, "--dry-run", "--json"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+
+    def test_percent_caps_replace_spend_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, goal = self._setup(tmp)
+            result = self._run(tmp, env, goal, "--max-session-pct", "80", "--max-weekly-pct", "75")
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual((data["max_session_pct"], data["max_weekly_pct"]), (80.0, 75.0))
+            self.assertEqual(data["spend_cap_usd"], 0.0)
+
+    def test_without_any_cap_spend_is_still_required(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, goal = self._setup(tmp)
+            self.assertNotEqual(self._run(tmp, env, goal).returncode, 0)
+
+    def test_out_of_range_percent_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, goal = self._setup(tmp)
+            self.assertNotEqual(self._run(tmp, env, goal, "--max-session-pct", "150").returncode, 0)
+            self.assertNotEqual(self._run(tmp, env, goal, "--max-weekly-pct", "0").returncode, 0)
 
 
 if __name__ == "__main__":
