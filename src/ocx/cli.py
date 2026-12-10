@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import contextlib
 from dataclasses import replace
 from datetime import date, datetime, timezone
+import errno
+import functools
 import json
 import math
 import os
@@ -1475,14 +1478,26 @@ def _write_port_env_file(worktree_path: Path, exports: dict[str, str]) -> dict[s
     from .worktree_provisioner import _update_info_exclude
 
     target = Path(worktree_path) / PORT_ENV_FILE
+    symlink_message = f"Refusing to write port lease env through symlink: {target}"
+    if target.is_symlink():  # also true for a dangling link
+        raise ValueError(symlink_message)
     lines: list[str] = []
-    if target.is_file() and not target.is_symlink():
+    if target.is_file():
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     for key, value in exports.items():
         prefix = f"{key}="
         lines = [line for line in lines if not line.startswith(prefix)]
         lines.append(f"{key}={value}")
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # O_NOFOLLOW closes the race between the check above and the open.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(target, flags, 0o644)
+    except OSError as error:
+        if error.errno == errno.ELOOP or target.is_symlink():
+            raise ValueError(symlink_message) from error
+        raise
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
     report: dict[str, Any] = {"env_file": str(target)}
     try:
         _update_info_exclude(Path(worktree_path), [PORT_ENV_FILE])
@@ -1520,6 +1535,12 @@ def _port_lease_payload(lease: Any, env_report: dict[str, Any] | None = None) ->
     return payload
 
 
+def _run_teardown_in_repo(repo_root: str, argv: Sequence[str], **kwargs: Any) -> Any:
+    """Run a compose teardown inside the task's repository, wherever `pitloop clean` was started."""
+    kwargs.pop("cwd", None)
+    return subprocess.run(argv, cwd=str(repo_root), **kwargs)
+
+
 def _release_task_port_lease(machine: Any, config: Any, task: Any) -> dict[str, Any]:
     """Release a task's lease after its state change is committed; never raise into clean."""
     from .port_lease import release_port_lease
@@ -1531,6 +1552,7 @@ def _release_task_port_lease(machine: Any, config: Any, task: Any) -> dict[str, 
         return release_port_lease(
             machine.connection, task.project, task.task_id,
             teardown_cmd=port_cfg["teardown_cmd"] if port_cfg else None,
+            runner=functools.partial(_run_teardown_in_repo, task.repo_root),
         )
     except Exception as error:
         return {"released": False, "compose_project": None, "port": None,

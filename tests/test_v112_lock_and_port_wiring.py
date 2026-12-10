@@ -80,9 +80,17 @@ class LockCliTests(unittest.TestCase):
         self.assertEqual(json.loads(err.strip().splitlines()[-1]), {"slot": "p4-json", "exit_code": 3, "timed_out": False})
 
 
-def fake_subprocess(run):
-    """Stand-in for the subprocess module seen only by ocx.port_lease (git calls stay real)."""
-    return types.SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError)
+REAL_RUN = subprocess.run
+
+
+def teardown_patch(fake):
+    """Intercept only the teardown argv in cli's subprocess.run; every other call stays real."""
+    def run(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv and (
+                argv[0] == "guard-down" or (argv[0] == "docker" and "compose" in argv)):
+            return fake(argv, *args, **kwargs)
+        return REAL_RUN(argv, *args, **kwargs)
+    return mock.patch("ocx.cli.subprocess.run", side_effect=run)
 
 
 class PortWiringBase(unittest.TestCase):
@@ -166,7 +174,7 @@ class CutAndCleanPortLeaseTests(PortWiringBase):
             calls.append((argv, kwargs["env"]["COMPOSE_PROJECT_NAME"]))
             return subprocess.CompletedProcess(argv, 0)
 
-        with mock.patch("ocx.port_lease.subprocess", fake_subprocess(fake_run)):
+        with teardown_patch(fake_run):
             code, out, err = self.cli("clean", "t1", "--force", "--json")
         self.assertEqual(code, 0, err)
         released = json.loads(out)["port_lease"]
@@ -179,21 +187,73 @@ class CutAndCleanPortLeaseTests(PortWiringBase):
         self.write_config(None)
         self.cut()
         run = mock.Mock()
-        with mock.patch("ocx.port_lease.subprocess", fake_subprocess(run)):
+        with teardown_patch(run):
             code, out, err = self.cli("clean", "t1", "--force", "--json")
         self.assertEqual(code, 0, err)
         self.assertFalse(json.loads(out)["port_lease"]["released"])
         run.assert_not_called()
 
+    def test_clean_runs_teardown_in_repo_root_even_from_another_directory(self):
+        data = self.cut()
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append((list(argv), kwargs.get("cwd")))
+            return subprocess.CompletedProcess(argv, 0)
+
+        previous = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, previous)
+        with teardown_patch(fake_run):
+            code, out, err = self.cli("clean", "t1", "--force", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["port_lease"]["released"])
+        expected = ["docker", "compose", "-p", data["port_lease"]["compose_project"], "down", "-v", "--remove-orphans"]
+        self.assertEqual(seen, [(expected, str(self.repo))])
+
     def test_clean_survives_teardown_tool_missing(self):
         self.cut()
-        with mock.patch("ocx.port_lease.subprocess", fake_subprocess(mock.Mock(side_effect=FileNotFoundError("docker")))):
+        with teardown_patch(mock.Mock(side_effect=FileNotFoundError("docker"))):
             code, out, err = self.cli("clean", "t1", "--force", "--json")
         self.assertEqual(code, 0, err)
         report = json.loads(out)["port_lease"]
         self.assertTrue(report["released"])
         self.assertFalse(report["teardown"]["ran"])
         self.assertIsNone(self.lease())
+
+
+class PortEnvFileSymlinkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.worktree = self.root / "wt"
+        self.worktree.mkdir()
+        git(self.worktree, "init", "-q")
+        self.sentinel = self.root / "external.txt"
+        self.sentinel.write_text("keep me\n", encoding="utf-8")
+
+    def test_symlinked_env_file_is_refused_and_target_untouched(self):
+        (self.worktree / ".pitloop-ports.env").symlink_to(self.sentinel)
+        with self.assertRaisesRegex(ValueError, "Refusing to write port lease env through symlink"):
+            cli._write_port_env_file(self.worktree, {"TEST_DB_PORT": "43100"})
+        self.assertEqual(self.sentinel.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_dangling_symlink_is_refused_and_not_created(self):
+        missing = self.root / "not-created.txt"
+        (self.worktree / ".pitloop-ports.env").symlink_to(missing)
+        with self.assertRaisesRegex(ValueError, "Refusing to write port lease env through symlink"):
+            cli._write_port_env_file(self.worktree, {"TEST_DB_PORT": "43100"})
+        self.assertFalse(missing.exists())
+
+    def test_regular_file_is_merged_keeping_unrelated_lines(self):
+        env_file = self.worktree / ".pitloop-ports.env"
+        env_file.write_text("PITLOOP_PORT_OFFSET=5\nTEST_DB_PORT=1\n", encoding="utf-8")
+        cli._write_port_env_file(self.worktree, {"TEST_DB_PORT": "43100"})
+        self.assertEqual(env_file.read_text(encoding="utf-8").splitlines(),
+                         ["PITLOOP_PORT_OFFSET=5", "TEST_DB_PORT=43100"])
 
 
 class DispatchPortLeaseTests(PortWiringBase):
