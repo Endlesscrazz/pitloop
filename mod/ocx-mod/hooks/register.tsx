@@ -502,8 +502,11 @@ export const register: Register = on => {
   on('session.start', async ($, event, next) => {
     try {
       const scope = await resolveScope($)
-      if (!isPlannerRole(scope.role)) {
-        await update($, view, latest => ({ ...latest, scope }))
+      const allowProjectStrip = ((await $.env.get('OCX_MOD_PROJECT_STRIP')) ?? '').trim() === '1'
+      if (!isPlannerRole(scope.role) || (scope.role === 'project' && !allowProjectStrip)) {
+        await update($, view, latest => ({
+          ...latest, scope, hidden: scope.role === 'project' ? true : latest.hidden,
+        }))
         return next(event)
       }
       const resolved = await resolveStatePath($)
@@ -605,9 +608,12 @@ export const register: Register = on => {
       const current = await read($, view)
       const show = current.hidden || sub === 'show'
       await update($, view, latest => ({
-        ...latest, hidden: !show, expanded: show ? latest.expanded : false,
+        ...latest,
+        hidden: !show,
+        expanded: show ? latest.expanded : false,
+        projectOptIn: current.scope.role === 'project' ? show : latest.projectOptIn,
       }))
-      if (show) await refresh($)
+      if (show) await refresh($, false, true)
       await $.ui.invalidate('ui.render')
       return {
         text: show ? 'OCX strip shown.' : 'OCX strip hidden. Run /ocx to show again.',
@@ -624,7 +630,15 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, event, next) => {
     if (event.props?.hasSurvey) return next(event)
     const current = await read($, view)
-    if (!isPlannerRole(current.scope.role) || current.hidden) return next(event)
+    const allowProjectStrip =
+      current.projectOptIn === true || ((await $.env.get('OCX_MOD_PROJECT_STRIP')) ?? '').trim() === '1'
+    if (
+      !isPlannerRole(current.scope.role) ||
+      current.hidden ||
+      (current.scope.role === 'project' && !allowProjectStrip)
+    ) {
+      return next(event)
+    }
 
     if (!current.statePath) {
       void refresh($)

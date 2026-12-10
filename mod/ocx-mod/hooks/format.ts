@@ -30,6 +30,7 @@ export type OcxModViewState = Omit<OcxModState, 'snapshot'> & {
   snapshot: OcxStateSnapshot | null
   goalIndex: number
   profileName: string | null
+  projectOptIn?: boolean
 }
 export type ExpandedLine = {
   text: string
