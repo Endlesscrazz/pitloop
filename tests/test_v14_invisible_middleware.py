@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -314,6 +315,101 @@ class AutoMwCutTests(unittest.TestCase):
                 mock.patch.object(ocx_cli, "record_diagnostic", side_effect=RuntimeError("diag down")):
             payload = self.cut("t-diag-err", unset_auto_mw=True)
         self.assertIn("boom", payload["auto_mw"]["error"])
+
+
+class AutoMwWallClockDeadlineTests(unittest.TestCase):
+    """Real wall-clock bound: a slow matcher must not block `cut` past the budget."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "ocx.db"
+        with TaskStateMachine(self.db, self.root / "state.json") as sm:
+            save_critic_review(sm.connection, _blocker_report("wall-repo", "old-1", "b" * 40, "2026-12-06T00:00:00Z"))
+            save_critic_review(sm.connection, _blocker_report("wall-repo", "old-2", "c" * 40, "2026-12-06T00:01:00Z"))
+            sm.connection.commit()
+            approve_lesson(sm.connection, mine_repeated_blockers(sm.connection)[0]["lesson_id"])
+        self.prompt = self.root / "t.prompt.md"
+        self.prompt.write_text("# Task\n", encoding="utf-8")
+        self.task = mock.Mock(project="wall-repo", task_id="t-wall", executor="claude", model=None)
+        self.contract = mock.Mock(allowed_paths=("src/app.py",))
+
+    def apply(self, machine, budget_ms: str = "30") -> tuple[dict, float]:
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW_BUDGET_MS": budget_ms}, clear=False), \
+                mock.patch.object(ocx_cli, "record_diagnostic"):
+            started = time.perf_counter()
+            info = ocx_cli._apply_auto_mw_on_cut(
+                machine, task=self.task, contract=self.contract, goal="Fix OAuth PKCE token validation",
+                repo_root=self.root, prompt_path=self.prompt, route_rec=None, domain_arg=None,
+            )
+            return info, time.perf_counter() - started
+
+    def disk_machine(self):
+        sm = TaskStateMachine(self.db, self.root / "state.json")
+        self.addCleanup(sm.close)
+        return sm
+
+    def test_slow_skill_matcher_is_abandoned_at_the_deadline(self) -> None:
+        def slow_skills(*_args, **_kwargs):
+            time.sleep(0.25)
+            return [mock.Mock(name="late", path="late/SKILL.md")]
+
+        with mock.patch("ocx.skill_match.match_skills", side_effect=slow_skills):
+            info, wall = self.apply(self.disk_machine())
+        self.assertLess(wall, 0.15)
+        self.assertTrue(info["budget_exceeded"])
+        self.assertEqual(info["skipped"], ["skills", "lessons"])
+        self.assertEqual(info["skills"], [])
+        self.assertNotIn("error", info)
+        text = self.prompt.read_text(encoding="utf-8")
+        self.assertNotIn("Skill:", text)
+        self.assertNotIn("Lesson [", text)
+
+    def test_slow_lesson_matcher_is_abandoned_at_the_deadline(self) -> None:
+        def slow_lessons(*_args, **_kwargs):
+            time.sleep(0.25)
+            return [{"lesson_id": 99, "kind": "repo_rule", "summary": "late lesson"}]
+
+        with mock.patch("ocx.skill_match.match_skills", return_value=[]), \
+                mock.patch("ocx.lessons.match_lessons", side_effect=slow_lessons):
+            info, wall = self.apply(self.disk_machine())
+        self.assertLess(wall, 0.15)
+        self.assertTrue(info["budget_exceeded"])
+        self.assertEqual(info["skipped"], ["lessons"])
+        self.assertEqual(info["lessons"], [])
+        self.assertNotIn("error", info)
+        self.assertNotIn("late lesson", self.prompt.read_text(encoding="utf-8"))
+
+    def test_lessons_use_own_read_only_connection_in_worker(self) -> None:
+        seen: list[sqlite3.Connection] = []
+        import ocx.lessons as lessons_mod
+        real = lessons_mod.match_lessons
+
+        def spy(conn, **kwargs):
+            seen.append(conn)
+            return real(conn, **kwargs)
+
+        machine = self.disk_machine()
+        with mock.patch("ocx.skill_match.match_skills", return_value=[]), \
+                mock.patch("ocx.lessons.match_lessons", side_effect=spy):
+            info, _wall = self.apply(machine, budget_ms="5000")
+        self.assertNotIn("error", info)
+        self.assertEqual(len(info["lessons"]), 1)
+        self.assertIsNot(seen[0], machine.connection)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            seen[0].execute("SELECT 1")  # closed in the worker's finally block
+        self.assertIn("Validate OAuth state nonce", self.prompt.read_text(encoding="utf-8"))
+
+    def test_in_memory_database_matches_on_caller_thread(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        machine = mock.Mock(db_path=Path(":memory:"), connection=conn)
+        with mock.patch("ocx.skill_match.match_skills", return_value=[]):
+            info, _wall = self.apply(machine, budget_ms="5000")
+        self.assertNotIn("error", info)
+        self.assertEqual(info["lessons"], [])
+        self.assertFalse(info["budget_exceeded"])
 
 
 class AutoMwReviewCleanHelperTests(unittest.TestCase):

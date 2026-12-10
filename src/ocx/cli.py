@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -385,6 +386,31 @@ def _auto_mw_budget_ms() -> float:
     return value
 
 
+def _run_within_budget(fn: Any, remaining_ms: float) -> tuple[bool, Any]:
+    """Run `fn()` on a daemon thread and wait at most `remaining_ms` wall-clock milliseconds.
+
+    Returns `(timed_out, result)`. On timeout the caller gets control back at once and the
+    abandoned daemon thread finishes (or dies with the process) on its own. An exception
+    raised by `fn` is re-raised in the caller so fail-open handling stays in one place.
+    """
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["result"] = fn()
+        except BaseException as exc:  # re-raised in the caller thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_target, name="pitloop-auto-mw", daemon=True)
+    worker.start()
+    worker.join(timeout=max(remaining_ms, 0.0) / 1000.0)
+    if worker.is_alive():
+        return True, None
+    if "error" in outcome:
+        raise outcome["error"]
+    return False, outcome.get("result")
+
+
 def _auto_mw_diagnostic(kind: str, detail: str, **kwargs: Any) -> None:
     """Record an auto-middleware diagnostic; never raises (fail-open)."""
     with contextlib.suppress(Exception):
@@ -476,6 +502,9 @@ def _apply_auto_mw_on_cut(
     def over_budget() -> bool:
         return elapsed_ms() > budget_ms or budget_ms <= 0
 
+    def remaining_ms() -> float:
+        return max(budget_ms - elapsed_ms(), 0.0)
+
     try:
         from .lessons import match_lessons
         from .skill_match import match_skills
@@ -503,14 +532,17 @@ def _apply_auto_mw_on_cut(
             lines.append(f"- Test isolation (opt-in): {', '.join(iso_parts)}")
         lines.append("- Cheap delegation: use `pitloop delegate-run --class bulk-read|research` for large read-only exploration")
 
-        # The deadline is checked before each matcher runs and again after it returns, so
-        # results that arrive late are dropped instead of appended to the prompt.
+        # Each matcher runs under a wall-clock deadline (_run_within_budget), and the budget is
+        # checked again after it returns, so late results are dropped instead of appended.
         skill_names: list[str] = []
         if over_budget():
             skipped.append("skills")
         else:
-            matched_skills = match_skills(goal, cwd=repo_root, top_k=_AUTO_MW_MAX_SKILLS)
-            if over_budget():
+            timed_out, matched_skills = _run_within_budget(
+                lambda: match_skills(goal, cwd=repo_root, top_k=_AUTO_MW_MAX_SKILLS),
+                remaining_ms(),
+            )
+            if timed_out or over_budget():
                 skipped.append("skills")
             else:
                 for sk in matched_skills[:_AUTO_MW_MAX_SKILLS]:
@@ -524,14 +556,37 @@ def _apply_auto_mw_on_cut(
         if over_budget():
             skipped.append("lessons")
         else:
-            matched_lessons = match_lessons(
-                machine.connection,
-                repo=task.project,
-                changed_paths=list(contract.allowed_paths),
-                domain=(route_rec.metrics.get("domain") if route_rec is not None else domain_arg),
-                top_k=_AUTO_MW_MAX_LESSONS,
-            )
-            if over_budget():
+            lesson_kwargs: dict[str, Any] = {
+                "repo": task.project,
+                "changed_paths": list(contract.allowed_paths),
+                "domain": (route_rec.metrics.get("domain") if route_rec is not None else domain_arg),
+                "top_k": _AUTO_MW_MAX_LESSONS,
+            }
+            db_path = getattr(machine, "db_path", None)
+            if db_path is not None and str(db_path) != ":memory:" and Path(db_path).is_file():
+                lesson_wait_ms = remaining_ms()
+
+                def _lessons_on_own_connection() -> list[dict[str, Any]]:
+                    # SQLite connections are bound to their creating thread, so the worker opens
+                    # its own read-only connection and always closes it.
+                    conn = sqlite3.connect(
+                        f"file:{Path(db_path).absolute()}?mode=ro",
+                        uri=True,
+                        timeout=max(lesson_wait_ms / 1000.0, 0.01),
+                    )
+                    try:
+                        conn.row_factory = sqlite3.Row
+                        return match_lessons(conn, **lesson_kwargs)
+                    finally:
+                        conn.close()
+
+                timed_out, matched_lessons = _run_within_budget(_lessons_on_own_connection, lesson_wait_ms)
+            else:
+                # No on-disk database to reopen: the shared connection cannot cross threads,
+                # so match on the caller thread (the post-return budget check still applies).
+                timed_out = False
+                matched_lessons = match_lessons(machine.connection, **lesson_kwargs)
+            if timed_out or over_budget():
                 skipped.append("lessons")
             else:
                 for les in matched_lessons[:_AUTO_MW_MAX_LESSONS]:
