@@ -222,6 +222,49 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def mark_task_goal_merged(
+    conn: sqlite3.Connection, project: str, task_id: str, *, merged_at: str | None = None,
+) -> int:
+    """Stamp `task_goals.merged_at` once; returns the number of links updated."""
+    timestamp = merged_at if merged_at is not None else _now_iso()
+    cur = conn.execute(
+        "UPDATE task_goals SET merged_at = ? "
+        "WHERE project = ? AND task_id = ? AND merged_at IS NULL",
+        (timestamp, project, task_id),
+    )
+    if cur.rowcount:
+        conn.execute(
+            "UPDATE goals SET updated_at = ? "
+            "WHERE goal_id IN (SELECT goal_id FROM task_goals WHERE project = ? AND task_id = ?)",
+            (timestamp, project, task_id),
+        )
+    return int(cur.rowcount)
+
+
+ACCEPTED_EVENT_SOURCE = "accepted"
+AMENDED_EVENT_SOURCE = "amended"
+
+
+def is_task_accepted_for_head(
+    conn: sqlite3.Connection, project: str, task_id: str, head_sha: str,
+) -> bool:
+    """True when the latest `accepted` audit event names exactly `head_sha` (fail-closed)."""
+    if not head_sha:
+        return False
+    row = conn.execute(
+        "SELECT reason FROM task_events WHERE project = ? AND task_id = ? AND source = ? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (project, task_id, ACCEPTED_EVENT_SOURCE),
+    ).fetchone()
+    if row is None or not row[0]:
+        return False
+    try:
+        detail = json.loads(row[0])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(detail, dict) and detail.get("head_sha") == head_sha
+
+
 def _timestamp(value: str) -> float:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -963,17 +1006,7 @@ class TaskStateMachine:
         timestamp = now_iso if now_iso is not None else _now_iso()
 
         def _apply() -> None:
-            cur = self.connection.execute(
-                "UPDATE task_goals SET merged_at = ? "
-                "WHERE project = ? AND task_id = ? AND merged_at IS NULL",
-                (timestamp, project, task_id),
-            )
-            if cur.rowcount:
-                self.connection.execute(
-                    "UPDATE goals SET updated_at = ? "
-                    "WHERE goal_id IN (SELECT goal_id FROM task_goals WHERE project = ? AND task_id = ?)",
-                    (timestamp, project, task_id),
-                )
+            mark_task_goal_merged(self.connection, project, task_id, merged_at=timestamp)
 
         if self.connection.in_transaction:
             _apply()
@@ -981,6 +1014,106 @@ class TaskStateMachine:
             with self.connection:
                 self.connection.execute("BEGIN IMMEDIATE")
                 _apply()
+
+    def record_accepted_event(
+        self, project: str, task_id: str, *, reason: str, head_sha: str,
+        downgraded_blockers: int = 0, now_iso: str | None = None,
+    ) -> int:
+        """Audit `accept` with the branch head it covered; a later commit invalidates it."""
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        task = self.get_task(project, task_id)
+        if task is None:
+            raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+        detail = json.dumps({
+            "reason": reason, "head_sha": head_sha, "downgraded_blockers": downgraded_blockers,
+        }, ensure_ascii=False)
+        with self.connection:
+            cursor = self.connection.execute(
+                "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project, task_id, task.state, task.state, ACCEPTED_EVENT_SOURCE, detail, timestamp),
+            )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def discard_event(self, event_id: int) -> None:
+        """Remove an audit row whose paired transition failed, so it can never count as acceptance."""
+        with self.connection:
+            self.connection.execute("DELETE FROM task_events WHERE event_id = ?", (event_id,))
+
+    def amend_task_contract(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        reason: str,
+        allowed_paths: tuple[str, ...] | None = None,
+        add_allowed_paths: tuple[str, ...] | None = None,
+        acceptance_cmd: str | None = None,
+        base_sha: str | None = None,
+        base_ref: str | None = None,
+        contract_path: Path | None = None,
+        now_iso: str | None = None,
+    ) -> tuple[ManagedTask, dict[str, Any]]:
+        """Amend a task's contract in SQLite, its `.ocx.json`, and the audit trail in one step."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("--reason must be non-empty")
+        if allowed_paths is not None and add_allowed_paths is not None:
+            raise ValueError("Use either --allow (replace in full) or --add-allow (append), not both.")
+        if (allowed_paths is None and add_allowed_paths is None and acceptance_cmd is None
+                and base_sha is None and base_ref is None):
+            raise ValueError("Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, or --base-ref.")
+        if allowed_paths is not None and not allowed_paths:
+            raise ValueError("--allow requires at least one path")
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(project, task_id)
+            if current is None:
+                raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            if allowed_paths is not None:
+                new_paths = tuple(dict.fromkeys(allowed_paths))
+            elif add_allowed_paths is not None:
+                new_paths = tuple(dict.fromkeys([*current.allowed_paths, *add_allowed_paths]))
+            else:
+                new_paths = current.allowed_paths
+            updated = replace(
+                current,
+                allowed_paths=new_paths,
+                acceptance_cmd=acceptance_cmd if acceptance_cmd is not None else current.acceptance_cmd,
+                base_sha=base_sha if base_sha is not None else current.base_sha,
+                base_ref=base_ref if base_ref is not None else current.base_ref,
+                updated_at=timestamp,
+            )
+            before = {
+                "allowed_paths": list(current.allowed_paths), "acceptance_cmd": current.acceptance_cmd,
+                "base_sha": current.base_sha, "base_ref": current.base_ref,
+            }
+            after = {
+                "allowed_paths": list(updated.allowed_paths), "acceptance_cmd": updated.acceptance_cmd,
+                "base_sha": updated.base_sha, "base_ref": updated.base_ref,
+            }
+            diff = {"reason": reason.strip(), "before": before, "after": after}
+            self._store_task(updated)
+            self.connection.execute(
+                "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project, task_id, current.state, current.state, AMENDED_EVENT_SOURCE,
+                 json.dumps(diff, ensure_ascii=False), timestamp),
+            )
+            if contract_path is not None and contract_path.is_file():
+                from .contracts import load_contract, save_contract
+
+                contract = load_contract(contract_path)
+                save_contract(replace(
+                    contract,
+                    allowed_paths=updated.allowed_paths,
+                    acceptance_cmd=updated.acceptance_cmd,
+                    base_sha=updated.base_sha,
+                    base_ref=updated.base_ref,
+                ), contract_path)
+        self.publish_state(now_iso=timestamp)
+        return updated, diff
 
     def list_goals(self, *, include_done: bool = False) -> list[GoalSummary]:
         return list_goals_from_connection(self.connection, include_done=include_done)

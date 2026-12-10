@@ -686,10 +686,19 @@ def build_critic_command(
     raise ValueError(f"Unknown critic reviewer: {reviewer!r}")
 
 
-def _round_limit(max_rounds: int, *, tier: int = 2) -> int:
+def _round_limit(
+    max_rounds: int | None = None, *, tier: int = 2, allow_explicit_up_to_hard_cap: bool = False,
+) -> int:
+    """Return the automated round limit.
+
+    `max_rounds=None` yields the tier default. An explicit value is clamped to the tier cap unless
+    `allow_explicit_up_to_hard_cap` is set, in which case it may go up to HARD_MAX_ROUNDS.
+    """
+    if max_rounds is None:
+        return default_max_rounds_for_tier(tier)
     if type(max_rounds) is not int or max_rounds < 1:
         raise ValueError("max_rounds must be a positive integer")
-    tier_cap = HARD_MAX_ROUNDS if tier == 3 else MAX_AUTO_ROUNDS
+    tier_cap = HARD_MAX_ROUNDS if (tier == 3 or allow_explicit_up_to_hard_cap) else MAX_AUTO_ROUNDS
     return min(max_rounds, tier_cap)
 
 
@@ -809,13 +818,16 @@ def run_critic_review(
     prior_head_sha: str | None = None,
     excluded_paths: Sequence[str] = (),
     exclude_globs: Sequence[str] = (),
+    allow_explicit_up_to_hard_cap: bool = False,
 ) -> CriticReport:
     """Run one review; command and response failures never approve a candidate."""
     if not diff_text.strip():
         raise CriticError("Empty diff: nothing to review")
     if type(round_num) is not int or round_num < 1:
         raise ValueError("round_num must be a positive integer")
-    round_limit = _round_limit(max_rounds, tier=task.tier)
+    round_limit = _round_limit(
+        max_rounds, tier=task.tier, allow_explicit_up_to_hard_cap=allow_explicit_up_to_hard_cap,
+    )
     if round_num > round_limit and not (override_reason and override_reason.strip()):
         raise RoundCapError(
             f"Round {round_num} exceeds the automated round cap ({round_limit}). "
@@ -983,6 +995,15 @@ def run_critic_review(
                     suggested_fix=None,
                 ),
             )
+    except subprocess.TimeoutExpired:
+        verdict = "error"
+        downgraded_count = 0
+        blockers = ()
+        notes = ()
+        summary = (
+            f"TimeoutExpired: Critic timed out after {timeout_sec:g}s; "
+            f"retry with --timeout 600 --round {round_num} (no review round was spent)"
+        )
     except (OSError, subprocess.SubprocessError, CriticError) as error:
         verdict = "error"
         downgraded_count = 0
@@ -1055,6 +1076,7 @@ def list_critic_reviews(
 
 def next_state_from_critic(
     report: CriticReport, *, max_rounds: int = MAX_AUTO_ROUNDS, tier: int = 2,
+    allow_explicit_up_to_hard_cap: bool = False,
 ) -> tuple[LifecycleState, str]:
     """Route an approval, retry, or human decision without launching work."""
     if report.verdict == "approve":
@@ -1066,6 +1088,8 @@ def next_state_from_critic(
         return "needs_you", f"R{report.round_num} critic error: {report.summary}"
     if report.verdict != "changes_requested":
         raise CriticError(f"Unknown critic verdict: {report.verdict!r}")
-    if report.round_num >= _round_limit(max_rounds, tier=tier):
+    if report.round_num >= _round_limit(
+        max_rounds, tier=tier, allow_explicit_up_to_hard_cap=allow_explicit_up_to_hard_cap,
+    ):
         return "needs_you", f"R{report.round_num} hit round cap ({len(report.blockers)} blockers)"
     return "running", f"R{report.round_num} requested changes ({len(report.blockers)} blockers)"
