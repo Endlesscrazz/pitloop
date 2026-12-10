@@ -50,11 +50,12 @@ _PRESET_META: dict[str, dict[str, Any]] = {
 ROLLOVER_HOOK_EVENTS = ("SessionStart", "SubagentStart", "SubagentStop", "PreCompact", "Stop")
 
 # Claude Code event -> `pitloop hook --event` value.
+# PreCompact reuses the "stop" rollover evaluation so a handoff is prepared before compaction.
 _HOOK_EVENT_MAP = {
     "SessionStart": "session-start",
     "SubagentStart": "subagent-start",
     "SubagentStop": "subagent-stop",
-    "PreCompact": "pre-invocation",
+    "PreCompact": "stop",
     "Stop": "stop",
 }
 

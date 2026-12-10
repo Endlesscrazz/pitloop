@@ -10,6 +10,7 @@ import shlex
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 from ocx.profile_manager import (
     HARDCODED_HOME_PATH_RE,
@@ -28,6 +29,7 @@ from ocx.topology_presets import (
     render_worktree_toml,
 )
 from ocx.rollover import evaluate_rollover_stop
+from ocx.universal_hook import handle_universal_hook
 from ocx.worktree_provisioner import config_from_mapping
 
 PROFILE_TOML = """[workspace]
@@ -193,6 +195,46 @@ class RolloverHookTests(unittest.TestCase):
                 state_dir=Path(tmp),
             )
             self.assertIsNotNone(decision)
+
+    def test_precompact_uses_stop_event_never_pre_invocation(self) -> None:
+        for threshold in (50, 90):
+            with self.subTest(threshold=threshold):
+                data = render_starter_rollover_hooks(threshold_pct=threshold)
+                command = data["hooks"]["PreCompact"][0]["hooks"][0]["command"]
+                tokens = shlex.split(command)
+                self.assertEqual(tokens[tokens.index("--event") + 1], "stop")
+                self.assertNotIn("pre-invocation", command)
+                self.assertEqual(tokens[tokens.index("--threshold") + 1], str(threshold))
+                self.assertEqual(tokens[tokens.index("--hard-cap") + 1], str(max(75, threshold)))
+        for event, entries in render_starter_rollover_hooks()["hooks"].items():
+            if event != "SessionStart":
+                self.assertNotIn("pre-invocation", entries[0]["hooks"][0]["command"], event)
+
+    def test_precompact_command_reaches_rollover_evaluation_via_universal_hook(self) -> None:
+        data = render_starter_rollover_hooks(threshold_pct=90)
+        tokens = shlex.split(data["hooks"]["PreCompact"][0]["hooks"][0]["command"])
+        event = tokens[tokens.index("--event") + 1]
+        threshold = int(tokens[tokens.index("--threshold") + 1])
+        hard_cap = int(tokens[tokens.index("--hard-cap") + 1])
+        payload = {"session_id": "precompact-session"}
+        with tempfile.TemporaryDirectory() as tmp:
+            options = dict(
+                env={}, state_dir=Path(tmp), threshold_pct=threshold, hard_cap_pct=hard_cap,
+                spawn_clear=False, now_epoch=100.0,
+            )
+            with patch("ocx.harness_hooks.handle_rollover_event", return_value={"native": True}) as rollover:
+                result = handle_universal_hook(event, payload, harness="claude", **options)
+            self.assertEqual(result, ("claude", {"native": True}))
+            rollover.assert_called_once()
+            self.assertEqual(rollover.call_args.args[1], "stop")
+            self.assertEqual(rollover.call_args.kwargs["threshold_pct"], 90)
+            self.assertEqual(rollover.call_args.kwargs["hard_cap_pct"], 90)
+            # Unpatched path must also complete (fail-open) and the evaluator accepts the values.
+            handle_universal_hook(event, payload, harness="claude", **options)
+            evaluate_rollover_stop(
+                "precompact-session", context_pct=50, threshold_pct=threshold,
+                hard_cap_pct=hard_cap, state_dir=Path(tmp),
+            )
 
     def test_hook_events_are_valid_cli_events(self) -> None:
         valid = {"pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification"}
