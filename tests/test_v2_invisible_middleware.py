@@ -282,24 +282,24 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
                 self.assertEqual(len(mined), 1)
                 approve_lesson(sm.connection, mined[0]["lesson_id"])
 
-            # 1. With PITLOOP_AUTO_MW unset -> no auto_mw block
+            # 1. Kill switch: explicit PITLOOP_AUTO_MW=0 -> no auto_mw block
             c_off, o_off, e_off = _run_cli(
                 pitloop_main,
                 ["--db", str(db), "--state-out", str(st), "cut", "t-off", "--repo", str(repo),
                  "--goal", "Fix OAuth PKCE token validation", "--allow", "src/app.py", "--json"],
-                env_overrides={"PITLOOP_AUTO_MW": ""},
+                env_overrides={"PITLOOP_AUTO_MW": "0"},
             )
             self.assertEqual(c_off, 0, e_off)
             p_off = json.loads(o_off)
             self.assertNotIn("auto_mw", p_off)
             self.assertNotIn("## Pitloop Context (auto)", Path(p_off["prompt_path"]).read_text(encoding="utf-8"))
 
-            # 2. With PITLOOP_AUTO_MW=1 -> injects skill + approved lesson under <50ms!
+            # 2. Default-on: unset/empty PITLOOP_AUTO_MW injects skill + approved lesson under <50ms
             c_on, o_on, e_on = _run_cli(
                 pitloop_main,
                 ["--db", str(db), "--state-out", str(st), "cut", "t-on", "--repo", str(repo),
                  "--goal", "Fix OAuth PKCE token validation", "--allow", "src/app.py", "--json"],
-                env_overrides={"PITLOOP_AUTO_MW": "1"},
+                env_overrides={"PITLOOP_AUTO_MW": ""},
             )
             self.assertEqual(c_on, 0, e_on)
             p_on = json.loads(o_on)
@@ -312,11 +312,11 @@ class InvisibleMiddlewareSpikeTests(unittest.TestCase):
             self.assertIn("auth-guard", prompt_text)
             self.assertIn("Validate OAuth state nonce", prompt_text)
 
-            # 3. Clean with PITLOOP_AUTO_MW=1 records outcome in task_routing
+            # 3. Default-on clean records outcome in task_routing
             c_cl, o_cl, e_cl = _run_cli(
                 pitloop_main,
                 ["--db", str(db), "--state-out", str(st), "clean", "t-on", "--project", "mw-repo", "--force", "--json"],
-                env_overrides={"PITLOOP_AUTO_MW": "1"},
+                env_overrides={"PITLOOP_AUTO_MW": ""},
             )
             self.assertEqual(c_cl, 0, e_cl)
             with sqlite3.connect(db) as conn:
