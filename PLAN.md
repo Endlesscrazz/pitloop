@@ -66,7 +66,7 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 ## Next Milestones
 
 ### Release & Distribution
-- [ ] Cut GitHub Release `v1.3.0` from green `main` and fill the Homebrew `sha256`.
+- [x] Cut GitHub Release `v1.3.0` from green `main` and fill the Homebrew `sha256`.
 - [ ] Publish PyPI package (`uv tool install pitloop`) and Homebrew formula tap (`brew install Endlesscrazz/tap/pitloop`).
 - [ ] Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo as the single canonical source once active sessions are idle.
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
