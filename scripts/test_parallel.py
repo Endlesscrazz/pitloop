@@ -33,6 +33,7 @@ def _run_module(args: tuple[str, str, str]) -> dict[str, object]:
             "OCX_ACTIVE_OVERRIDE_PATH": str(tmp / "active-override.json"),
             "PITLOOP_PROFILES_PATH": str(tmp / "profiles.toml"),
             "PITLOOP_MAX_PARALLEL_TESTS": "0",
+            "OCX_DISABLE_PLANNER_NOTIFY": "1",
         })
         proc = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", test_file],
