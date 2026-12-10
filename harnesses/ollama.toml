@@ -1,0 +1,8 @@
+# Ollama: run local models.
+[harness]
+name = "ollama"
+family = "local"
+executable = "ollama"
+default_model = "qwen2.5-coder:32b"
+optional_auth_env_vars = ["OLLAMA_HOST"]
+argv_template = ["{executable}", "run", "{model}", "{prompt}"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -283,8 +283,38 @@ def parse_custom_harnesses(raw: Mapping[str, Any] | None) -> dict[str, HarnessSp
     return specs
 
 
-def build_registry(custom: Mapping[str, Any] | None = None) -> dict[str, HarnessSpec]:
+def _merge_manifest_specs(registry: dict[str, HarnessSpec], manifests: Mapping[str, HarnessSpec]) -> None:
+    """Add TOML-declared specs to the registry; built-in names and aliases stay reserved."""
+    reserved = {k.lower() for k in BUILTIN_HARNESS_SPECS} | {
+        a.lower() for s in BUILTIN_HARNESS_SPECS.values() for a in s.aliases
+    }
+    claimed: dict[str, str] = {}
+    for name, spec in manifests.items():
+        if name in reserved:
+            raise ValueError(f"Manifest harness {name!r} collides with built-in harness or alias")
+        for alias in spec.aliases:
+            if alias in reserved or alias in manifests and alias != name:
+                raise ValueError(f"Manifest harness {name!r} alias {alias!r} collides with another harness")
+            if claimed.setdefault(alias, name) != name:
+                raise ValueError(f"Manifest alias {alias!r} is claimed by both {claimed[alias]!r} and {name!r}")
+        registry[name] = spec
+
+
+def build_registry(
+    custom: Mapping[str, Any] | None = None,
+    *,
+    manifest_dirs: Sequence[Path] | None = None,
+    include_bundled_manifests: bool = False,
+) -> dict[str, HarnessSpec]:
     registry = dict(BUILTIN_HARNESS_SPECS)
+    if manifest_dirs is not None or include_bundled_manifests:
+        from .harness_manifests import discover_manifest_specs
+
+        _merge_manifest_specs(registry, discover_manifest_specs(
+            dirs=None if manifest_dirs is None else list(manifest_dirs),
+            include_bundled=include_bundled_manifests,
+            strict=False,
+        ))
     effective_custom = _ambient_custom_harnesses() if custom is None else custom
     if effective_custom:
         registry.update(parse_custom_harnesses({
