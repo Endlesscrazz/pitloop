@@ -620,7 +620,7 @@ export const register: Register = on => {
 
     const { Box, Text, Button } = $.ui.resolve(event)
     const columns = event.props?.bodyColumns ?? event.viewport?.columns ?? 100
-    const { tokenText, goalText } = formatMasterCalmStrip(
+    const { tokenText } = formatMasterCalmStrip(
       liveRunning,
       current.snapshot?.telemetry,
       readyCount,
@@ -700,17 +700,18 @@ export const register: Register = on => {
               )}
               {needsCount > 0 && <Text color={PALETTE.warn} weight="medium">{`▲ ${needsCount}`}</Text>}
               {failCount > 0 && <Text color={PALETTE.fail} weight="medium">{`✕ ${failCount}`}</Text>}
-              {goalText && (
-                <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
-              )}
             </Box>
             <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
               {extraCount > 0 && <Text color={PALETTE.muted}>{`+${extraCount} more`}</Text>}
+              {goalButton}
               <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-                <Text color={PALETTE.muted}>▾</Text>
+                <Text color={PALETTE.muted}>o:card</Text>
               </Button>
             </Box>
           </Box>
+          {goalRail && (
+            <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{goalRail}</Text>
+          )}
           {visibleUrgent.map((task, idx) => {
             const style = STATE_STYLE[task.state]
             const reason = whyAttention(task)

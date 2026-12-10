@@ -44,6 +44,10 @@ def list_goals_from_connection(
 ) -> list[GoalSummary]:
     """Compute live GoalSummary rollups from goals + task_goals LEFT JOIN tasks."""
     where_clause = "" if include_done else "WHERE g.status != 'done'"
+    # Legacy databases predate owner_planner and may be opened read-only or by a
+    # sync path that never ran the additive migration: select NULL instead of failing.
+    goal_columns = {row[1] for row in connection.execute("PRAGMA table_info(goals)")}
+    owner_select = "g.owner_planner" if "owner_planner" in goal_columns else "NULL AS owner_planner"
     query = f"""
         SELECT
             g.goal_id,
@@ -51,7 +55,7 @@ def list_goals_from_connection(
             g.project,
             g.wave_branch,
             g.planned_sessions,
-            g.owner_planner,
+            {owner_select},
             COUNT(tg.task_id) AS total_linked,
             COALESCE(SUM(CASE
                 WHEN tg.task_id IS NOT NULL AND (tg.merged_at IS NOT NULL OR t.state = 'archived')

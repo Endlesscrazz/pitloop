@@ -16,7 +16,9 @@ from ocx import cli
 from ocx.contracts import build_contract
 from ocx.reconciler import read_state, reconcile_state, write_state_atomic
 from ocx.schema import GoalSummary, StateSnapshot
-from ocx.state_machine import GoalNotFoundError, TaskNotFoundError, TaskStateMachine
+from ocx.state_machine import (
+    GoalNotFoundError, TaskNotFoundError, TaskStateMachine, list_goals_from_connection,
+)
 
 EXPECTED_TASKS_COLUMNS = [
     "project",
@@ -465,6 +467,56 @@ class GoalsRollupTests(unittest.TestCase):
         self.assertEqual(
             GoalSummary(goal_id="a", title="A", owner_planner="p").to_dict()["owner_planner"], "p",
         )
+
+    def test_list_goals_from_connection_tolerates_legacy_goals_table_without_owner_planner(self) -> None:
+        # No TaskStateMachine is opened, so the additive migration never runs.
+        legacy = sqlite3.connect(self.db_path)
+        legacy.row_factory = sqlite3.Row
+        legacy.executescript(
+            """
+            CREATE TABLE goals (
+                goal_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project TEXT,
+                wave_branch TEXT,
+                planned_sessions INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE task_goals (
+                project TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                goal_id TEXT NOT NULL,
+                merged_at TEXT,
+                PRIMARY KEY (project, task_id)
+            );
+            CREATE TABLE tasks (project TEXT NOT NULL, task_id TEXT NOT NULL, state TEXT NOT NULL);
+            INSERT INTO goals VALUES ('legacy-1', 'Legacy one', 'repo-alpha', NULL, 3, 'active',
+                '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z');
+            INSERT INTO goals VALUES ('legacy-done', 'Legacy done', NULL, NULL, 1, 'done',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+            """
+        )
+        try:
+            active = list_goals_from_connection(legacy)
+            everything = list_goals_from_connection(legacy, include_done=True)
+            cols = [row[1] for row in legacy.execute("PRAGMA table_info(goals)")]
+        finally:
+            legacy.close()
+        self.assertEqual([g.goal_id for g in active], ["legacy-1"])
+        self.assertIsNone(active[0].owner_planner)
+        self.assertEqual(active[0].planned, 3)
+        self.assertNotIn("owner_planner", active[0].to_dict())
+        self.assertEqual({g.goal_id for g in everything}, {"legacy-1", "legacy-done"})
+        # The read path must not migrate: the column stays absent.
+        self.assertNotIn("owner_planner", cols)
+
+    def test_list_goals_from_connection_reports_owner_when_column_exists(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            machine.create_goal("g-own", "Owned", owner_planner="app-planner")
+            summaries = list_goals_from_connection(machine.connection)
+        self.assertEqual(summaries[0].owner_planner, "app-planner")
 
     def test_additive_migration_adds_owner_planner_to_older_db(self) -> None:
         legacy = sqlite3.connect(self.db_path)

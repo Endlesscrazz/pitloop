@@ -732,7 +732,8 @@ describe('ocx-mod Project Planner auto-appear / auto-clear attention banner', ()
       expect(await ui.find({ text: 'task-001' })).not.toBeUndefined()
       expect(await ui.find({ text: 'waiting for permission' })).not.toBeUndefined()
       expect(await ui.find({ text: 'w1:p2' })).not.toBeUndefined()
-      expect(await ui.find({ text: '│ Goal plan-3 · 2/4 merged · 1 live · 1 ready · 1 needs you' })).not.toBeUndefined()
+      expect(await ui.find({ text: 'repo-alpha · plan-3  ▓▓▓▓░░░░ 50% (2/4)' })).not.toBeUndefined()
+      expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
       expect(await ui.find({ key: 'jump-repo-alpha:task-001' })).not.toBeUndefined()
       expect(await ui.find({ key: 'dismiss-repo-alpha:task-001' })).not.toBeUndefined()
       expect(await ui.find({ text: 'beta-task' })).toBeUndefined()
@@ -756,6 +757,49 @@ describe('ocx-mod Project Planner auto-appear / auto-clear attention banner', ()
       expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
     })
   }
+
+  test('project scope with two goals and an urgent task shows the g button and goal rail, and g cycles them', async ($, on) => {
+    const { state } = fixture(on, {}, TEST_CWD)
+    const SECOND_ALPHA_GOAL = {
+      goal_id: 'plan-4', title: 'Second', project: 'repo-alpha', wave_branch: null,
+      planned: 3, running: 0, ready: 0, merged: 1, needs_you: 0, failed: 0, owner_planner: 'alpha-planner',
+    }
+    state.raw = JSON.stringify({
+      version: 1,
+      counts: { needs_you: 1 },
+      telemetry: TELEMETRY,
+      goals: [ALPHA_GOAL, SECOND_ALPHA_GOAL, BETA_GOAL],
+      tasks: [
+        attentionTask('task-001', 'needs_you', { herdr_pane_id: 'w1:p2', summary: 'waiting for permission' }),
+      ],
+    })
+    await $.session.start({ ...START, cwd: TEST_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(state.current?.scope).toEqual({ role: 'project', project: 'repo-alpha' })
+    expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
+    // The other project's goal is out of scope, so there are two goals here, not three.
+    expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓▓░░░░ 50% (2/4)' })).not.toBeUndefined()
+    const goalButton = await ui.find({ key: 'ocx-goal-next' })
+    expect(goalButton?.props.hotkey).toBe('g')
+    expect(goalButton?.props.label).toBe('Next goal')
+    expect(await ui.find({ text: 'g:goal' })).not.toBeUndefined()
+    expect((await ui.find({ key: 'ocx-expand' }))?.props.hotkey).toBe('o')
+    expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
+
+    await ui.press({ key: 'ocx-goal-next' })
+    expect(state.current?.goalIndex).toBe(1)
+    expect(await ui.find({
+      text: '[2/2] repo-alpha · plan-4  ▓▓▓░░░░░ 33% (1/3) · owner: alpha-planner',
+    })).not.toBeUndefined()
+
+    // The prompt command cycles in project scope too and wraps back to the first goal.
+    const wrapped = await $.command.run(command('goal next'))
+    expect(wrapped.text).toBe('[1/2] repo-alpha · plan-3  ▓▓▓▓░░░░ 50% (2/4)')
+    expect(wrapped.isTextDisplayOnly).toBe(true)
+    expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓▓░░░░ 50% (2/4)' })).not.toBeUndefined()
+  })
 
   test('supports /ocx open, hide, show, toggle, and Dismiss button in project scope', async ($, on) => {
     const commandsRun: string[][] = []
