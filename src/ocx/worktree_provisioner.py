@@ -43,7 +43,7 @@ _KEY_ALIASES = {
 _KNOWN_KEYS = frozenset({
     "env_links", "cache_links", "cache_copies", "port_base", "port_stride",
     "port_env_file", "lockfiles", "regenerate_cmd", "copy_env_example",
-    "clean_requires_merged",
+    "clean_requires_merged", "shared_uv_cache", "copy_git_identity",
 }) | _KEY_ALIASES.keys()
 
 
@@ -84,6 +84,8 @@ class WorktreeProvisionConfig:
     regenerate_cmd: str = ""
     copy_env_example: bool = False
     clean_requires_merged: bool = True
+    shared_uv_cache: bool = False
+    copy_git_identity: bool = False
 
     def __post_init__(self) -> None:
         for field in ("env_links", "cache_links", "cache_copies", "lockfiles"):
@@ -103,7 +105,8 @@ class WorktreeProvisionConfig:
         )
         if not isinstance(self.regenerate_cmd, str):
             raise ValueError("regenerate_cmd: expected a string")
-        for field in ("copy_env_example", "clean_requires_merged"):
+        for field in ("copy_env_example", "clean_requires_merged", "shared_uv_cache",
+                      "copy_git_identity"):
             if not isinstance(getattr(self, field), bool):
                 raise ValueError(f"{field}: expected a boolean")
 
@@ -257,6 +260,7 @@ def allocate_port_offset(
     config: WorktreeProvisionConfig,
     *,
     active_worktrees: Sequence[Path] | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Assign the lowest unused slot, write ``port_env_file`` atomically, and describe it."""
     if config.port_base <= 0:
@@ -289,9 +293,10 @@ def allocate_port_offset(
                 f"no free port slot: port_base {config.port_base} + offset {offset} "
                 f"exceeds {MAX_PORT}"
             )
+        extra = "".join(f"{key}={shlex.quote(value)}\n" for key, value in (extra_env or {}).items())
         _atomic_write(
             target,
-            f"PORT_OFFSET={offset}\nPORT_BASE={config.port_base}\nAPP_PORT={app_port}\n",
+            f"PORT_OFFSET={offset}\nPORT_BASE={config.port_base}\nAPP_PORT={app_port}\n" + extra,
         )
     return {
         "slot": slot, "port_offset": offset, "port_base": config.port_base,
@@ -331,6 +336,119 @@ def _copy_path(source: Path, target: Path) -> str:
     else:
         shutil.copy2(source, target)
     return "copy"
+
+
+_EXCLUDE_BEGIN = "# managed-by:pitloop-provisioner"
+_EXCLUDE_END = "# end managed-by:pitloop-provisioner"
+
+
+def _exclude_pattern(relative: str) -> str:
+    """Anchored, slash-free pattern: a trailing slash would not match a symlink."""
+    escaped = re.sub(r"([\\*?\[])", r"\\\1", relative.rstrip("/"))
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\\ "
+    return "/" + escaped
+
+
+@contextmanager
+def _exclude_lock(exclude_path: Path) -> Iterator[None]:
+    """Best-effort cross-process lock: info/exclude is shared by every worktree of a repo."""
+    if fcntl is None:  # pragma: no cover
+        yield
+        return
+    handle = open(exclude_path.parent / "pitloop-exclude.lock", "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        handle.close()
+
+
+def _git_output(worktree_path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run git beside the worktree; Popen keeps these hygiene calls apart from the copy runner."""
+    proc = subprocess.Popen(
+        ["git", "-C", str(worktree_path), *arguments],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        errors="replace",
+    )
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _update_info_exclude(worktree_path: Path, relatives: Sequence[str]) -> dict[str, Any]:
+    """Merge ``relatives`` into the fenced block of the repo's info/exclude; keep other lines."""
+    result = _git_output(worktree_path, "rev-parse", "--git-path", "info/exclude")
+    raw = result.stdout.strip()
+    if result.returncode != 0 or not raw:
+        raise RuntimeError(f"cannot locate info/exclude: {(result.stderr or 'git failed').strip()}")
+    exclude = Path(raw)
+    if not exclude.is_absolute():
+        exclude = Path(worktree_path) / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    wanted = [_exclude_pattern(item) for item in relatives]
+    with _exclude_lock(exclude):
+        try:
+            lines = exclude.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = []
+        outside: list[str] = []
+        managed: list[str] = []
+        inside = False
+        for line in lines:
+            if line == _EXCLUDE_BEGIN:
+                inside = True
+            elif line == _EXCLUDE_END and inside:
+                inside = False
+            elif inside:
+                managed.append(line)
+            else:
+                outside.append(line)
+        if inside:  # unterminated block: treat what followed the marker as managed, as written
+            pass
+        merged = list(dict.fromkeys([*(m for m in managed if m.strip()), *wanted]))
+        while outside and not outside[-1].strip():
+            outside.pop()
+        new_lines = [*outside, *([""] if outside else []), _EXCLUDE_BEGIN, *merged, _EXCLUDE_END]
+        text = "\n".join(new_lines) + "\n"
+        try:
+            unchanged = exclude.read_text(encoding="utf-8") == text
+        except FileNotFoundError:
+            unchanged = False
+        if not unchanged:
+            _atomic_write(exclude, text)
+    return {"path": str(exclude), "patterns": merged}
+
+
+def _shared_uv_cache_dir() -> str:
+    configured = os.environ.get("UV_CACHE_DIR", "").strip()
+    path = Path(configured).expanduser() if configured else Path.home() / ".cache" / "pitloop" / "uv-cache"
+    return str(path)
+
+
+def _copy_git_identity(worktree_path: Path) -> dict[str, Any]:
+    """Copy the effective user.name/user.email into the worktree-scoped git config."""
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return _git_output(worktree_path, *arguments)
+
+    values = {}
+    for key in ("user.name", "user.email"):
+        found = run("config", "--get", key)
+        if found.returncode == 0 and found.stdout.strip():
+            values[key] = found.stdout.strip()
+    if not values:
+        return {"copied": [], "reason": "no_identity"}
+    # A plain --local write in a linked worktree would change the shared repo config.
+    if run("config", "--get", "extensions.worktreeConfig").stdout.strip().lower() != "true":
+        enabled = run("config", "extensions.worktreeConfig", "true")
+        if enabled.returncode != 0:
+            return {"copied": [], "error": (enabled.stderr or "git config failed").strip()}
+    copied = []
+    for key, value in values.items():
+        written = run("config", "--worktree", key, value)
+        if written.returncode != 0:
+            return {"copied": copied, "error": (written.stderr or "git config failed").strip()}
+        copied.append(key)
+    return {"copied": copied}
 
 
 def _skip(kind: str, path: str, reason: str) -> dict[str, str]:
@@ -410,10 +528,43 @@ def provision_worktree(
         except OSError as error:
             skipped.append(_skip(kind, relative, f"os_error: {error.strerror or error}"))
 
+    extra_env: dict[str, str] = {}
+    if config.shared_uv_cache:
+        extra_env["UV_CACHE_DIR"] = _shared_uv_cache_dir()
+        receipt["uv_cache_dir"] = extra_env["UV_CACHE_DIR"]
+    port_file_written = False
     if allocate_ports and config.port_base > 0:
         receipt["ports"] = allocate_port_offset(
             repo_root, worktree_path, config, active_worktrees=active_worktrees,
+            extra_env=extra_env or None,
         )
+        port_file_written = True
+    elif allocate_ports and extra_env:
+        target = _resolve_inside(worktree_path, config.port_env_file, "port_env_file",
+                                 follow_final=False)
+        if not _exists(target):
+            _atomic_write(target, "".join(
+                f"{key}={shlex.quote(value)}\n" for key, value in extra_env.items()))
+            port_file_written = True
+    if extra_env:
+        try:
+            Path(extra_env["UV_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    provisioned = [*receipt["linked_env"], *receipt["linked_caches"],
+                   *(item["path"] for item in receipt["copied_caches"])]
+    if port_file_written:
+        provisioned.append(config.port_env_file)
+    receipt["excluded"] = []
+    if provisioned:
+        try:
+            info = _update_info_exclude(worktree_path, list(dict.fromkeys(provisioned)))
+            receipt["excluded"] = info["patterns"]
+        except (OSError, RuntimeError) as error:  # exclusion is hygiene; never fail provisioning
+            receipt["exclude_error"] = str(error)
+    if config.copy_git_identity:
+        receipt["git_identity"] = _copy_git_identity(worktree_path)
     return receipt
 
 
