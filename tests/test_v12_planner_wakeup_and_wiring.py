@@ -37,7 +37,7 @@ GIT_ENV = {
 }
 PLANNER_ENV_NAMES = (
     "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "HERDR_PANE_ID", "HERDR_SESSION",
-    "OCX_DISABLE_PLANNER_NOTIFY",
+    "OCX_DISABLE_PLANNER_NOTIFY", "OCX_ROLE",
 )
 
 
@@ -515,6 +515,113 @@ class CliReviewWakeupTests(GitCliBase):
             code, _, _ = self.review(self.APPROVE)
         self.assertEqual(code, 0)
         sent.assert_not_called()
+
+
+class PoolRunOwnerRegressionTests(GitCliBase):
+    """cut from a planner pane -> run --pool from a plain shell -> nested inplace run in the pool pane."""
+
+    PLANNER, EXECUTOR = "w2:p2", "w1:p3W"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.commit_file("module.py", "value = 1\n")
+        trusted = patch("ocx.cli.ensure_claude_worktree_trusted", return_value=None)
+        trusted.start()
+        self.addCleanup(trusted.stop)
+
+    def owner(self) -> tuple:
+        return sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks")[0]
+
+    def run_cli(self, *args: str) -> int:
+        argv = ["--db", str(self.db), "--state-out", str(self.state), "run", "candidate",
+                "--config-path", str(self.plain_config), *args]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return cli.main(argv)
+
+    def cut_from_planner_pane(self) -> None:
+        with patch.dict(os.environ, clean_env(HERDR_PANE_ID=self.PLANNER, HERDR_SESSION="side")), \
+                TaskStateMachine(self.db, self.state) as machine:
+            cli._persist_planner_owner(machine, "sample", "candidate")
+        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+
+    def pool_run_from_plain_shell(self) -> Mock:
+        from ocx.backends import ExecutorPoolBackend
+        from ocx.schema import BackendHandle
+
+        launched = Mock(return_value=BackendHandle(backend="pool", pane_id="w1:p3W"))
+        with patch.object(ExecutorPoolBackend, "launch", autospec=True,
+                          side_effect=lambda backend, plan, **kw: launched(plan, **kw)), \
+                patch.dict(os.environ, clean_env()):  # no HERDR_PANE_ID, no OCX_PLANNER_PANE
+            self.assertEqual(self.run_cli("--pool"), 0)
+        return launched
+
+    def nested_inplace_run(self, **extra_env: str) -> Mock:
+        from ocx.backends import InPlaceBackend
+        from ocx.schema import BackendHandle
+
+        launched = Mock(return_value=BackendHandle(backend="inplace", pane_id=None, exit_code=None))
+        env = clean_env(OCX_ROLE="executor", HERDR_PANE_ID=self.EXECUTOR, **extra_env)
+        with patch.object(InPlaceBackend, "is_available", return_value=True), \
+                patch.object(InPlaceBackend, "launch", autospec=True,
+                             side_effect=lambda backend, plan, **kw: launched(plan, **kw)), \
+                patch.dict(os.environ, env):
+            self.run_cli("--backend", "inplace")
+        return launched
+
+    def test_pool_launch_env_carries_saved_planner_and_nested_run_keeps_it(self) -> None:
+        self.cut_from_planner_pane()
+        pool_launch = self.pool_run_from_plain_shell()
+        plan = pool_launch.call_args[0][0]
+        self.assertEqual((plan.env["OCX_PLANNER_PANE"], plan.env["OCX_PLANNER_SESSION"]),
+                         (self.PLANNER, "side"))
+        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+        # Pool pane: only HERDR_PANE_ID of the executor is visible, the prefix was lost.
+        inplace_launch = self.nested_inplace_run()
+        self.assertEqual(self.owner(), (self.PLANNER, "side"))  # never the executor pane
+        self.assertEqual(inplace_launch.call_args[0][0].env["OCX_PLANNER_PANE"], self.PLANNER)
+        # And with the prefix that ExecutorPoolBackend really sends.
+        self.nested_inplace_run(OCX_PLANNER_PANE=self.PLANNER, OCX_PLANNER_SESSION="side")
+        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+
+    def test_executor_pane_never_becomes_owner_even_when_nothing_is_saved(self) -> None:
+        self.nested_inplace_run()
+        self.assertEqual(self.owner(), (None, None))
+
+    def test_bare_planner_shell_pane_is_saved_only_when_nothing_is_saved(self) -> None:
+        with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w5:p1")):
+            self.assertEqual(self.run_cli("--dry-run"), 0)
+        self.assertEqual(self.owner(), ("w5:p1", None))
+        with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w6:p6")):
+            self.assertEqual(self.run_cli("--dry-run"), 0)
+        self.assertEqual(self.owner(), ("w5:p1", None))  # a different bare pane never replaces it
+
+    def test_stop_and_review_still_target_the_planner(self) -> None:
+        self.cut_from_planner_pane()
+        self.pool_run_from_plain_shell()
+        self.nested_inplace_run()
+        # Stop hook inside the executor pane (no OCX_PLANNER_PANE in its env).
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        process_hook_stdin(
+            '{"hook_event_name":"Stop"}', db_path=self.db, state_path=self.state, notify_runner=sent,
+            env={"OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
+                 "HERDR_PANE_ID": self.EXECUTOR, "OCX_DISABLE_AUTO_SYNC": "1"},
+        )
+        sent.assert_called_once()
+        self.assertEqual(sent.call_args[0][0][:6],
+                         ["herdr", "--session", "side", "agent", "prompt", self.PLANNER])
+        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+        # Review run from a background shell in some other pane still wakes the planner.
+        report = lambda task, **kw: CriticReport(  # noqa: E731
+            project=task.project, task_id=task.task_id, round_num=kw["round_num"], reviewer="codex",
+            model="m", base_sha=kw["base_sha"], head_sha=kw["head_sha"], verdict="approve",
+            blockers=(), notes=(), summary="ok", duration_sec=0.1, created_at="2026-01-01T00:00:00Z")
+        with patch("ocx.cli.run_critic_review", side_effect=report), \
+                patch.dict(os.environ, clean_env(HERDR_PANE_ID="w9:p9")), \
+                patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
+            code, _, error = self.invoke("review", self.plain_config)
+        self.assertEqual(code, 0, error)
+        kwargs = notify.call_args.kwargs
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), (self.PLANNER, "side"))
 
 
 class McpWiringTests(unittest.TestCase):

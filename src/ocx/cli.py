@@ -248,17 +248,44 @@ def _project_scope_kwargs(config: Any, project: str) -> dict[str, Any]:
     }
 
 
-def _persist_planner_owner(machine: TaskStateMachine, project: str, task_id: str) -> None:
-    """Store the launching planner's return address on the task; never fails the command."""
+def _persist_planner_owner(
+    machine: TaskStateMachine, project: str, task_id: str, *, backend: str | None = None,
+) -> tuple[str, str]:
+    """Store the launching planner's return address; return the (pane, session) now saved.
+
+    An explicit OCX_PLANNER_PANE always wins. A bare HERDR_PANE_ID is only a candidate when
+    nothing is saved yet and the process is not an executor (OCX_ROLE=executor, the inplace
+    backend, or the task's own executor pane), so an executor pane never replaces the planner.
+    Never raises.
+    """
+    saved, executor_pane = ("", ""), ""
     try:
-        pane, session = planner_owner_from_env()
-        if pane:
-            set_task_planner_owner(
-                machine.connection, project, task_id,
-                planner_pane_id=pane, planner_session=session,
-            )
+        row = machine.connection.execute(
+            "SELECT planner_pane_id, planner_session, herdr_pane_id FROM tasks "
+            "WHERE project = ? AND task_id = ?", (project, task_id),
+        ).fetchone()
+        if row is not None:
+            saved = ((row[0] or "").strip(), (row[1] or "").strip())
+            executor_pane = (row[2] or "").strip()
     except Exception:
         pass
+    try:
+        pane, session = planner_owner_from_env()  # OCX_PLANNER_* first, then HERDR_*
+        if not (os.environ.get("OCX_PLANNER_PANE") or "").strip():
+            in_executor = (
+                (os.environ.get("OCX_ROLE") or "").strip() == "executor"
+                or (backend or "") == "inplace"
+                or (pane and pane == executor_pane)
+            )
+            if saved[0] or in_executor:
+                pane = ""
+        if pane and set_task_planner_owner(
+            machine.connection, project, task_id, planner_pane_id=pane, planner_session=session,
+        ):
+            return pane, session
+    except Exception:
+        pass
+    return saved
 
 
 def _notify_review_verdict(task: Any, report: Any, to_state: str) -> None:
@@ -2093,7 +2120,8 @@ def _run(arguments: argparse.Namespace) -> int:
         contract_path = worktree_path.parent / f"{task.task_id}.ocx.json"
         prompt_path = worktree_path.parent / f"{task.task_id}.prompt.md"
         run_cfg = load_config(getattr(arguments, "config_path", None))
-        _persist_planner_owner(machine, task.project, task.task_id)
+        saved_owner = _persist_planner_owner(
+            machine, task.project, task.task_id, backend=getattr(arguments, "backend", None))
 
         if contract_path.exists():
             contract = load_contract(contract_path)
@@ -2245,6 +2273,15 @@ def _run(arguments: argparse.Namespace) -> int:
             effort=effective_effort,
             restricted=effective_restricted,
         )
+        # The saved return address reaches the executor even when this run starts from a plain shell
+        # or inside an executor pane (where build_worker_env would fall back to that pane itself).
+        # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
+        if saved_owner[0] and not (os.environ.get("OCX_PLANNER_PANE") or "").strip():
+            plan.env["OCX_PLANNER_PANE"] = saved_owner[0]
+            if saved_owner[1]:
+                plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
+            else:
+                plan.env.pop("OCX_PLANNER_SESSION", None)
 
         if run_override_note and not arguments.json:
             print(f"override active: {run_override_note}")
