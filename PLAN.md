@@ -1,6 +1,6 @@
 # Pitloop Roadmap & Delivery Plan
 
-**Current Release:** `v1.1.2` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
+**Current Release:** `v1.2.0` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
 
 This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
 
@@ -47,18 +47,21 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ---
 
+## Shipped (`v1.2.0`)
+
+- **60-Day Rule Decay:** `last_triggered_at` is tracked per approved lesson (stamped by `learn --match --record-trigger`). `learn --prune [--days N] [--apply]` lists stale lessons as a dry run and retires them only with `--apply`. Pinned lessons and review-due prose rules are never retired.
+- **Empirical Routing Calibration:** `calibrate --routing [--project P] [--tier 1|2|3] [--min-runs N] [--config PATH] [--json]` ranks harnesses per repo from verified pass rates, review rounds, and token cost. It fails closed on thin data. `--apply` writes `projects.<name>.executor` to `config.json` with a SHA-256 backup. Plain `calibrate` keeps the critic Cohen's kappa report.
+
+---
+
 ## Next Milestones
 
 ### Release & Distribution
-- [ ] Cut GitHub Release `v1.1.2` from green `main` and fill the Homebrew `sha256`.
+- [ ] Cut GitHub Release `v1.2.0` from green `main` and fill the Homebrew `sha256`.
 - [ ] Publish PyPI package (`uv tool install pitloop`) and Homebrew formula tap (`brew install Endlesscrazz/tap/pitloop`).
 - [ ] Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo as the single canonical source once active sessions are idle.
 - [ ] Wire optional Claude Code `SubagentStart` / `SubagentStop` / `Stop` rollover hooks into starter profile templates.
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
-
-### `v1.2` — Calibration & Long-Horizon Learning
-- [ ] **60-day rule decay:** Track `last_triggered_at` per approved rule/lesson and flag unused rules via `pitloop learn --prune`.
-- [ ] **Empirical routing calibration:** Auto-tune per-repo harness/tier defaults from verified SQLite pass rates, review rounds, and token cost (`pitloop calibrate`).
 
 ### `v1.3` — Open Harness Ecosystem
 - [ ] **Declarative TOML harness manifests (`harnesses/*.toml`):** Plug in third-party CLIs (Aider, OpenCode, Goose, local Ollama) with a 15-line manifest and zero Python code changes.

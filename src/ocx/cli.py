@@ -31,7 +31,7 @@ from .active_override import (
 )
 from .adapters import build_headless_argv, ensure_claude_worktree_trusted, get_adapter, model_cli_args
 from .doctor import run_harness_doctor
-from .evals import calibrate_critic, evaluate_harness_suite
+from .evals import apply_routing_calibration, calibrate_critic, calibrate_routing, evaluate_harness_suite
 from .harness_sync import sync_harnesses
 from .harnesses import (
     VALID_MODEL_PROFILES,
@@ -815,6 +815,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         elif name == "calibrate":
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
             command.add_argument("--project", help="Filter calibration to one project")
+            command.add_argument("--routing", action="store_true", help="Calibrate per-repo routing from verified outcomes instead of critic kappa")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), default=None, help="With --routing: restrict to one tier")
+            command.add_argument("--min-runs", type=int, default=3, help="With --routing: minimum runs per harness before recommending (default: 3)")
+            command.add_argument("--apply", action="store_true", help="With --routing: write confident recommendations to config.json (default: dry-run)")
+            command.add_argument("--config", type=lambda value: Path(value).expanduser(), default=None, help="With --routing: config.json to update (default: active profile config)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "eval":
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -953,7 +958,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--kind", choices=LESSON_KINDS, help="Override escalation-ladder kind on --approve")
             command.add_argument("--summary", help="Override summary wording on --approve")
             command.add_argument("--dismiss", type=int, help="Dismiss a lesson ID permanently")
-            command.add_argument("--prune", action="store_true", help="List stale 60d zero-catch checks and due 90d prose rules")
+            command.add_argument("--prune", action="store_true", help="List stale zero-catch checks, unused rules, and due prose rules (dry-run unless --apply)")
+            command.add_argument("--days", type=int, default=60, help="Idle days before a lesson counts as stale on --prune (default: 60)")
+            command.add_argument("--apply", action="store_true", help="Retire stale lessons on --prune (default: dry-run)")
+            command.add_argument("--record-trigger", action="store_true", help="Stamp last_triggered_at on lessons returned by --match")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "hook":
             command.add_argument("--event", required=True, choices=("pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification"))
@@ -4997,7 +5005,48 @@ def _doctor(arguments: argparse.Namespace) -> int:
     return 0 if report["healthy"] else 1
 
 
+def _calibrate_routing(arguments: argparse.Namespace) -> int:
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        report = calibrate_routing(
+            machine.connection,
+            project=arguments.project,
+            tier=arguments.tier,
+            min_runs=arguments.min_runs,
+        )
+    cfg_path = arguments.config or getattr(arguments, "config_path", None) or default_config_path()
+    apply_result = apply_routing_calibration(
+        cfg_path, report, project=arguments.project, dry_run=not bool(arguments.apply),
+    )
+    if arguments.json:
+        print(json.dumps({"calibration": report, "apply": apply_result}, ensure_ascii=False))
+        return 0
+    mode = "applied" if apply_result["applied"] else ("dry-run" if apply_result["dry_run"] else "unchanged")
+    if not report["recommendations"]:
+        print("No verified task outcomes to calibrate routing from.")
+    for name, rec in report["recommendations"].items():
+        if arguments.project is not None and name != arguments.project:
+            continue
+        print(
+            f"{name} · {rec['status']} · recommended={rec['recommended_executor'] or 'n/a'} · "
+            f"n={rec['total_runs']} · {mode}"
+        )
+        for row in rec["scores"]:
+            print(
+                f"  {row['harness']:8s} · score={row['composite_score']:.3f} · pass={row['pass_rate'] * 100:.0f}% · "
+                f"rounds={row['mean_review_rounds']:.2f} · runs={row['n_runs']}"
+                + ("" if row["eligible"] else " · below min-runs")
+            )
+    for change in apply_result["changes"]:
+        if change["changed"]:
+            print(f"  config: {change['project']} executor {change['previous']} -> {change['recommended']} ({mode})")
+    if apply_result.get("backup_path"):
+        print(f"  backup: {apply_result['backup_path']} (sha256 {apply_result.get('backup_sha256')})")
+    return 0
+
+
 def _calibrate(arguments: argparse.Namespace) -> int:
+    if arguments.routing:
+        return _calibrate_routing(arguments)
     with _open_machine(arguments.db, arguments.state_out) as machine:
         report = calibrate_critic(machine.connection, project=arguments.project)
     if arguments.json:
@@ -6216,6 +6265,7 @@ def _learn(arguments: argparse.Namespace) -> int:
                 changed_paths=arguments.paths,
                 domain=arguments.domain,
                 top_k=arguments.top_k,
+                record_trigger=bool(arguments.record_trigger),
             )
             if arguments.json:
                 print(json.dumps({"matches": matches}, ensure_ascii=False))
@@ -6226,14 +6276,24 @@ def _learn(arguments: argparse.Namespace) -> int:
                     print(f"  [#{item['lesson_id']} {item['kind']}/{item['tier']}] {item['summary']}")
             return 0
         if arguments.prune:
-            candidates = prune_stale_lessons(machine.connection)
+            applying = bool(arguments.apply)
+            candidates = prune_stale_lessons(
+                machine.connection,
+                check_idle_days=arguments.days,
+                decay_days=arguments.days,
+                apply=applying,
+            )
             if arguments.json:
-                print(json.dumps({"prune_candidates": candidates}, ensure_ascii=False))
+                print(json.dumps(
+                    {"dry_run": not applying, "days": arguments.days, "prune_candidates": candidates},
+                    ensure_ascii=False,
+                ))
             else:
                 if not candidates:
                     print("No stale lessons to prune or review.")
+                tag = "retired" if applying else "dry-run"
                 for item in candidates:
-                    print(f"  [#{item['lesson_id']} {item['prune_reason']}] {item['summary']}")
+                    print(f"  [{tag}] [#{item['lesson_id']} {item['prune_reason']}] {item['summary']}")
             return 0
         proposals = mine_repeated_blockers(
             machine.connection, min_occurrences=arguments.min_occurrences,

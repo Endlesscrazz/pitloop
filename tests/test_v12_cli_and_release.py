@@ -1,0 +1,191 @@
+"""v1.2 CLI wiring: learn --prune/--record-trigger, calibrate --routing, release version."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ocx import cli
+from ocx.schema import SQLITE_DDL
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _iso(days_ago: int) -> str:
+    stamp = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return stamp.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class CliBase(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "ocx.db"
+        self.config = self.root / "config.json"
+        env = patch.dict(os.environ, {
+            "OCX_DB_PATH": str(self.db),
+            "OCX_STATE_PATH": str(self.root / "state.json"),
+            "OCX_LOGS_DIR": str(self.root / "logs"),
+            "OCX_CONFIG_PATH": str(self.config),
+            "OCX_DISABLE_AUTO_SYNC": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        conn = sqlite3.connect(self.db)
+        conn.executescript(SQLITE_DDL)
+        conn.commit()
+        conn.close()
+
+    def sql(self, query: str, params: tuple = ()) -> list[tuple]:
+        conn = sqlite3.connect(self.db)
+        try:
+            rows = conn.execute(query, params).fetchall()
+            conn.commit()
+            return rows
+        finally:
+            conn.close()
+
+    def run_cli(self, *argv: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+
+class LearnCliTests(CliBase):
+    def add_lesson(self, fp: str, *, tier="aging", created=100, triggered=None, repo="repo-a") -> int:
+        created_at = _iso(created)
+        triggered_at = _iso(triggered) if triggered is not None else None
+        self.sql(
+            "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, catch_count, "
+            "created_at, updated_at, last_triggered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (repo, "general", fp, "code_invariant", f"summary {fp}", "approved", tier, 0,
+             created_at, created_at, triggered_at),
+        )
+        return int(self.sql("SELECT lesson_id FROM lessons WHERE fingerprint = ?", (fp,))[0][0])
+
+    def status(self, lid: int) -> str:
+        return self.sql("SELECT status FROM lessons WHERE lesson_id = ?", (lid,))[0][0]
+
+    def test_prune_dry_run_then_apply(self) -> None:
+        stale = self.add_lesson("stale")
+        pinned = self.add_lesson("pinned", tier="pinned")
+        recent = self.add_lesson("recent", triggered=5)
+
+        code, out = self.run_cli("learn", "--prune", "--days", "60", "--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["days"], 60)
+        ids = {c["lesson_id"] for c in payload["prune_candidates"]}
+        self.assertIn(stale, ids)
+        self.assertNotIn(pinned, ids)
+        self.assertNotIn(recent, ids)
+        self.assertEqual(self.status(stale), "approved")
+
+        code, out = self.run_cli("learn", "--prune", "--days", "60", "--apply", "--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertFalse(payload["dry_run"])
+        self.assertEqual(self.status(stale), "retired")
+        self.assertEqual(self.status(pinned), "approved")
+        self.assertEqual(self.status(recent), "approved")
+
+    def test_prune_text_tags(self) -> None:
+        self.add_lesson("stale")
+        _, out = self.run_cli("learn", "--prune")
+        self.assertIn("[dry-run]", out)
+        _, out = self.run_cli("learn", "--prune", "--apply")
+        self.assertIn("[retired]", out)
+        _, out = self.run_cli("learn", "--prune")
+        self.assertIn("No stale lessons to prune or review.", out)
+
+    def test_match_record_trigger_stamps(self) -> None:
+        lid = self.add_lesson("matched", repo="repo-a")
+        self.run_cli("learn", "--match", "--repo", "repo-a", "--json")
+        self.assertIsNone(self.sql("SELECT last_triggered_at FROM lessons WHERE lesson_id = ?", (lid,))[0][0])
+        code, out = self.run_cli("learn", "--match", "--repo", "repo-a", "--record-trigger", "--json")
+        self.assertEqual(code, 0)
+        self.assertIn(lid, [m["lesson_id"] for m in json.loads(out)["matches"]])
+        self.assertIsNotNone(self.sql("SELECT last_triggered_at FROM lessons WHERE lesson_id = ?", (lid,))[0][0])
+
+
+class CalibrateCliTests(CliBase):
+    def seed_runs(self) -> None:
+        for i in range(3):
+            self.sql(
+                "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, tier, executor, state, "
+                "review_rounds, created_at, updated_at) VALUES ('proj', ?, '/nonexistent', 'b', 'main', 'g', 2, "
+                "'claude', 'ready_to_merge', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                (f"t{i}",),
+            )
+
+    def test_routing_dry_run_leaves_config_untouched(self) -> None:
+        self.seed_runs()
+        original = '{"projects": {"proj": {"executor": "codex"}}}\n'
+        self.config.write_text(original, encoding="utf-8")
+        code, out = self.run_cli("calibrate", "--routing", "--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        rec = payload["calibration"]["recommendations"]["proj"]
+        self.assertEqual(rec["recommended_executor"], "claude")
+        self.assertTrue(payload["apply"]["dry_run"])
+        self.assertFalse(payload["apply"]["applied"])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.root.glob("*.bak")], [])
+
+    def test_routing_apply_updates_config_and_backs_up(self) -> None:
+        self.seed_runs()
+        original = '{"projects": {"proj": {"executor": "codex"}}}\n'
+        self.config.write_text(original, encoding="utf-8")
+        code, out = self.run_cli("calibrate", "--routing", "--apply", "--json")
+        self.assertEqual(code, 0)
+        apply_result = json.loads(out)["apply"]
+        self.assertTrue(apply_result["applied"])
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["projects"]["proj"]["executor"], "claude")
+        backups = list(self.root.glob("config.json.pre-calibrate-*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(apply_result["backup_sha256"], hashlib.sha256(original.encode()).hexdigest())
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+
+    def test_routing_text_summary_and_explicit_config(self) -> None:
+        self.seed_runs()
+        other = self.root / "other.json"
+        code, out = self.run_cli("calibrate", "--routing", "--config", str(other))
+        self.assertEqual(code, 0)
+        self.assertIn("proj · ready · recommended=claude · n=3 · dry-run", out)
+        self.assertFalse(other.exists())
+
+    def test_without_routing_runs_critic_calibration(self) -> None:
+        code, out = self.run_cli("calibrate", "--json")
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertIn("overall", report)
+        self.assertNotIn("calibration", report)
+
+
+class VersionTests(unittest.TestCase):
+    def test_versions_agree_at_1_2_0(self) -> None:
+        import ocx
+        import pitloop
+
+        self.assertEqual(ocx.__version__, "1.2.0")
+        self.assertEqual(pitloop.__version__, "1.2.0")
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertRegex(pyproject, re.compile(r'^version = "1\.2\.0"$', re.M))
+        self.assertIn("**Current Release:** `v1.2.0`", (ROOT / "PLAN.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
