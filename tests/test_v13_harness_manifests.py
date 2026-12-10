@@ -159,6 +159,17 @@ class RenderTests(unittest.TestCase):
         with self.assertRaises(HarnessManifestError):
             render_argv_template(["{shell_cmd}"], executable="e", model="m", prompt="p")
 
+    def test_non_strict_leaves_unknown_identifiers_literal(self):
+        argv = render_argv_template(["{shell_cmd}", "{prompt}"], executable="e", model="m", prompt="p",
+                                    strict_placeholders=False)
+        self.assertEqual(argv, ["{shell_cmd}", "p"])
+
+    def test_json_braces_are_untouched_in_both_modes(self):
+        for strict in (True, False):
+            argv = render_argv_template(['Return {"ok":true}: {prompt}'], executable="e", model="m",
+                                        prompt="go", strict_placeholders=strict)
+            self.assertEqual(argv, ['Return {"ok":true}: go'])
+
 
 class MalformedManifestTests(IsolatedEnvTestCase):
     def check_bad(self, text: str):
@@ -204,8 +215,18 @@ class MalformedManifestTests(IsolatedEnvTestCase):
     def test_unknown_placeholder(self):
         self.check_bad(self.base('argv_template = ["{executable}", "{shell_cmd}"]'))
 
-    def test_unbalanced_brace(self):
-        self.check_bad(self.base('argv_template = ["{executable}", "{prompt"]'))
+    def test_non_identifier_braces_are_literal_not_placeholders(self):
+        text = self.base('argv_template = ["Return {\\"ok\\":true}: {prompt}", "{prompt", "}"]')
+        spec = load_harness_manifest(_write(self.tmp, "json.toml", text))
+        self.assertEqual(spec.argv_template, ('Return {"ok":true}: {prompt}', "{prompt", "}"))
+
+    def test_critic_template_rejects_prompt_file(self):
+        self.check_bad(self.base('critic_argv_template = ["--file", "{prompt_file}"]'))
+        ok = _write(self.tmp, "ok2.toml", self.base('argv_template = ["--file", "{prompt_file}"]'))
+        self.assertEqual(load_harness_manifest(ok).argv_template, ("--file", "{prompt_file}"))
+
+    def test_unknown_placeholder_still_rejected_next_to_json_braces(self):
+        self.check_bad(self.base('argv_template = ["Return {\\"ok\\":true}", "{shell_cmd}"]'))
 
     def test_bad_template_in_other_templates(self):
         self.check_bad(self.base('critic_argv_template = ["{nope}"]'))
@@ -513,6 +534,37 @@ class EndToEndAdapterTests(IsolatedEnvTestCase):
                'critic_argv_template = ["--cd", "{worktree}", "-e", "{effort}", "-m", "{model}", "{prompt}"]\n')
         argv = build_critic_command("cr", "m1", Path("/work/wt"), "go", custom_harnesses=build_registry(manifest_dirs=[d]))
         self.assertEqual(argv, ["cr", "--cd", "/work/wt", "-e", "high", "-m", "m1", "go"])
+
+    def test_json_braces_preserved_in_launch_plan_and_critic(self):
+        spec = HarnessSpec(
+            name="jsn", family="jf", executable="jsn", default_model="j1", herdr_kind="jsn",
+            argv_template=('Return {"ok":true}: {prompt}',),
+            critic_argv_template=('Return {"ok":true}: {prompt}',),
+        )
+        custom = {"jsn": spec}
+        plan = CustomHarnessAdapter(spec).build_launch_plan(self.contract(), prompt_text="go", base_env={})
+        self.assertEqual(plan.argv, ("jsn", 'Return {"ok":true}: go'))
+        argv = build_critic_command("jsn", "j1", Path("/work/wt"), "go", custom_harnesses=custom)
+        self.assertEqual(argv, ["jsn", 'Return {"ok":true}: go'])
+
+    def test_manifest_json_braces_end_to_end(self):
+        d = self.tmp / "js"
+        d.mkdir()
+        _write(d, "js.toml", MINIMAL.format(name="js", family="jsf") +
+               'argv_template = ["Return {\\"ok\\":true}: {prompt}"]\n'
+               'critic_argv_template = ["Return {\\"ok\\":true}: {prompt}"]\n')
+        self.custom = build_registry(manifest_dirs=[d])
+        self.assertEqual(self.plan("js").argv, ("js", 'Return {"ok":true}: ' + self.PROMPT))
+        self.assertEqual(
+            build_critic_command("js", "m", Path("/work/wt"), "go", custom_harnesses=self.custom),
+            ["js", 'Return {"ok":true}: go'],
+        )
+
+    def test_critic_rejects_prompt_file_in_raw_custom_template(self):
+        spec = HarnessSpec(name="pf", family="pff", executable="pf", default_model="p1", herdr_kind="pf",
+                           critic_argv_template=("--file", "{prompt_file}"))
+        with self.assertRaises(CriticError):
+            build_critic_command("pf", "p1", Path("/work/wt"), "go", custom_harnesses={"pf": spec})
 
     def test_manifest_without_critic_template_is_rejected_as_critic(self):
         for name in ("opencode", "goose", "ollama"):

@@ -667,6 +667,11 @@ def build_critic_command(
             raise CriticError(
                 f"Custom critic reviewer {reviewer!r} does not define critic_argv_template"
             )
+        if any("{prompt_file}" in tok for tok in spec.critic_argv_template):
+            raise CriticError(
+                f"Custom critic reviewer {reviewer!r} uses {{prompt_file}} in critic_argv_template, "
+                "but critics are not given a prompt file"
+            )
         selected: list[str] = []
         used_prompt_placeholder = False
         for tok in spec.critic_argv_template:
@@ -684,6 +689,7 @@ def build_critic_command(
             prompt=prompt,
             worktree=str(worktree),
             effort="high",
+            strict_placeholders=False,
         )
         if not use_stdin and not used_prompt_placeholder:
             expanded.append(prompt)

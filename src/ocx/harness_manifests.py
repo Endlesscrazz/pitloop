@@ -38,7 +38,9 @@ _TEMPLATE_KEYS = ("argv_template", "restricted_argv_template", "critic_argv_temp
 _FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 _EXECUTABLE_RE = re.compile(r"^[A-Za-z0-9_./~+-]+$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
+# Only identifier-shaped tokens are placeholders; other braces (e.g. JSON) stay literal.
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_CRITIC_PLACEHOLDERS = ALLOWED_PLACEHOLDERS - {"prompt_file"}
 
 
 class HarnessManifestError(ValueError):
@@ -77,13 +79,14 @@ def _validate_template(value: Any, label: str, key: str) -> tuple[str, ...]:
     # Adapters prepend the executable themselves, so templates are argument-only.
     if value and value[0] == "{executable}":
         value = value[1:]
+    allowed = _CRITIC_PLACEHOLDERS if key == "critic_argv_template" else ALLOWED_PLACEHOLDERS
     for item in value:
         for match in _PLACEHOLDER_RE.finditer(item):
-            if match.group(1) not in ALLOWED_PLACEHOLDERS:
-                raise _err(label, f"{key} has unknown placeholder {{{match.group(1)}}}")
-        leftover = _PLACEHOLDER_RE.sub("", item)
-        if "{" in leftover or "}" in leftover:
-            raise _err(label, f"{key} has an unbalanced brace in {item!r}")
+            name = match.group(1)
+            if name == "prompt_file" and name not in allowed:
+                raise _err(label, f"{key} cannot use {{prompt_file}}: critics are not given a prompt file")
+            if name not in allowed:
+                raise _err(label, f"{key} has unknown placeholder {{{name}}}")
     return tuple(value)
 
 
@@ -323,8 +326,15 @@ def render_argv_template(
     worktree: str = "",
     prompt_file: str = "",
     effort: str = "",
+    strict_placeholders: bool = True,
 ) -> list[str]:
-    """Substitute placeholders in one pass. Substituted values are never re-expanded."""
+    """Substitute placeholders in one pass. Substituted values are never re-expanded.
+
+    Only identifier-shaped tokens such as `{model}` count as placeholders; other braces
+    (for example JSON like `{"ok":true}`) are always left untouched. An identifier-shaped
+    token that is not a known placeholder raises when `strict_placeholders` is true and is
+    left literal when it is false.
+    """
     values = {
         "executable": executable,
         "model": model,
@@ -336,8 +346,10 @@ def render_argv_template(
 
     def _sub(match: re.Match[str]) -> str:
         key = match.group(1)
-        if key not in values:
+        if key in values:
+            return values[key]
+        if strict_placeholders:
             raise HarnessManifestError(f"unknown placeholder {{{key}}} in argv template")
-        return values[key]
+        return match.group(0)
 
     return [_PLACEHOLDER_RE.sub(_sub, item) for item in template]

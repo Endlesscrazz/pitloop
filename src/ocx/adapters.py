@@ -397,6 +397,7 @@ class CustomHarnessAdapter(HarnessAdapter):
                 worktree=cwd,
                 prompt_file=str(prompt_path) if prompt_path is not None else "",
                 effort=effort,
+                strict_placeholders=False,
             )
             argv = (self._spec.executable, *expanded)
             herdr_args = tuple(expanded)
