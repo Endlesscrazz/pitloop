@@ -6,6 +6,9 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
+
+import ocx.lessons as lessons_mod
 
 from ocx.lessons import (
     approve_lesson,
@@ -13,6 +16,7 @@ from ocx.lessons import (
     ensure_lessons_decay_schema,
     match_lessons,
     prune_stale_lessons,
+    record_lesson_catch,
     record_lesson_trigger,
 )
 from ocx.schema import SQLITE_DDL
@@ -116,6 +120,124 @@ class MigrationTests(unittest.TestCase):
             self.assertNotIn("last_triggered_at", _cols(ro))
 
 
+class ZeroWriteReadTests(unittest.TestCase):
+    """Pure reads must issue no DDL and no writes, even on legacy or read-only DBs."""
+
+    WRITE_PREFIXES = ("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "BEGIN", "DROP", "COMMIT")
+
+    def _traced(self, conn: sqlite3.Connection) -> list[str]:
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        return statements
+
+    def _assert_no_writes(self, statements: list[str]) -> None:
+        bad = [s for s in statements if s.lstrip().upper().startswith(self.WRITE_PREFIXES)]
+        self.assertEqual(bad, [])
+
+    def test_legacy_db_without_critic_reviews_gets_no_ddl(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(LEGACY_DDL)
+        conn.execute(
+            "INSERT INTO lessons (repo, category, fingerprint, summary, status, created_at, updated_at) "
+            "VALUES ('repo-a','general','fp','s','approved','2026-08-01T00:00:00Z','2026-08-01T00:00:00Z')"
+        )
+        conn.commit()
+        before_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        statements = self._traced(conn)
+        changes = conn.total_changes
+        self.assertEqual(len(match_lessons(conn, repo="repo-a", now_iso=NOW)), 1)
+        self.assertEqual(len(prune_stale_lessons(conn, now_iso=NOW)), 1)
+        self.assertGreater(len(statements), 0)
+        self._assert_no_writes(statements)
+        self.assertEqual(conn.total_changes, changes)
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual({r[0] for r in conn.execute("SELECT name FROM sqlite_master")}, before_tables)
+        self.assertNotIn("last_triggered_at", _cols(conn))
+
+    def test_empty_db_reads_return_nothing_and_create_nothing(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        statements = self._traced(conn)
+        self.assertEqual(match_lessons(conn, repo="repo-a", now_iso=NOW), [])
+        self.assertEqual(prune_stale_lessons(conn, now_iso=NOW), [])
+        self._assert_no_writes(statements)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0], 0)
+
+    def test_read_only_uri_reads_issue_no_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ro.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(LEGACY_DDL)
+            conn.execute(
+                "INSERT INTO lessons (repo, category, fingerprint, summary, status, created_at, updated_at) "
+                "VALUES ('repo-a','general','fp','s','approved','2026-08-01T00:00:00Z','2026-08-01T00:00:00Z')"
+            )
+            conn.commit()
+            conn.close()
+            ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            self.addCleanup(ro.close)
+            statements = self._traced(ro)
+            self.assertEqual(len(match_lessons(ro, repo="repo-a", now_iso=NOW)), 1)
+            self.assertEqual(len(prune_stale_lessons(ro, now_iso=NOW, apply=False)), 1)
+            self._assert_no_writes(statements)
+
+
+class ConcurrencyTests(unittest.TestCase):
+    def _db(self, tmp: str) -> str:
+        path = os.path.join(tmp, "lessons.db")
+        conn = sqlite3.connect(path)
+        conn.executescript(SQLITE_DDL)
+        conn.execute(
+            "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, catch_count, "
+            "created_at, updated_at) VALUES ('repo-a','general','fp','code_invariant','s','approved','aging',0,?,?)",
+            (_days_ago(100), _days_ago(100)),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_apply_selects_inside_the_write_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._db(tmp)
+            pruner = sqlite3.connect(path)
+            other = sqlite3.connect(path, timeout=0)
+            self.addCleanup(pruner.close)
+            self.addCleanup(other.close)
+            real = lessons_mod._fetch_dicts
+            probe: dict[str, object] = {}
+
+            def spy(cursor):
+                rows = real(cursor)
+                if "attempt" not in probe:
+                    probe["attempt"] = True
+                    probe["in_tx"] = pruner.in_transaction
+                    try:
+                        other.execute("UPDATE lessons SET last_triggered_at = ?", (NOW,))
+                        other.commit()
+                        probe["locked"] = False
+                    except sqlite3.OperationalError:
+                        probe["locked"] = True
+                return rows
+
+            with mock.patch.object(lessons_mod, "_fetch_dicts", side_effect=spy):
+                got = prune_stale_lessons(pruner, now_iso=NOW, apply=True)
+            self.assertTrue(probe["in_tx"], "selection must run inside the write transaction")
+            self.assertTrue(probe["locked"], "a concurrent writer must be blocked during selection")
+            self.assertTrue(got[0]["retired"])
+
+    def test_trigger_committed_before_apply_is_not_retired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._db(tmp)
+            pruner = sqlite3.connect(path)
+            other = sqlite3.connect(path)
+            self.addCleanup(pruner.close)
+            self.addCleanup(other.close)
+            self.assertEqual(record_lesson_trigger(other, [1], triggered_at=_days_ago(1)), 1)
+            self.assertEqual(prune_stale_lessons(pruner, now_iso=NOW, apply=True), [])
+            self.assertEqual(pruner.execute("SELECT status FROM lessons").fetchone()[0], "approved")
+
+
 class TriggerTests(DecayBase):
     def test_record_lesson_trigger_stamps_only_approved(self) -> None:
         a = self.add("a")
@@ -201,8 +323,16 @@ class DecayTests(DecayBase):
         with self.assertRaises(ValueError):
             prune_stale_lessons(self.conn, now_iso=NOW, check_idle_days=0)
 
-    def test_legacy_catch_without_timestamp_is_kept(self) -> None:
-        self.add("caught", catches=2, created_days=200)
+    def test_historical_catches_do_not_exempt_from_decay(self) -> None:
+        lid = self.add("caught", catches=2, created_days=200)
+        self.assertEqual(self.reasons(), {"caught": "unused_for_60_days"})
+        got = prune_stale_lessons(self.conn, now_iso=NOW, apply=True)
+        self.assertTrue(got[0]["retired"])
+        self.assertEqual(self.status_of(lid), "retired")
+
+    def test_recent_catch_counts_as_trigger(self) -> None:
+        lid = self.add("caught", catches=0, created_days=200)
+        record_lesson_catch(self.conn, lid, now_iso=_days_ago(5))
         self.assertEqual(self.reasons(), {})
 
     def test_triggered_check_is_not_zero_catch_flagged(self) -> None:

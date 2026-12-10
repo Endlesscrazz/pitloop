@@ -1163,12 +1163,12 @@ class LessonsEngineTests(unittest.TestCase):
 
         approve_lesson(conn, ids["fp-idle-check"], tier="aging", kind="check", review_days=90, now_iso="2026-09-01T00:00:00Z")
         approve_lesson(conn, ids["fp-active-check"], tier="aging", kind="check", review_days=90, now_iso="2026-09-01T00:00:00Z")
-        record_lesson_catch(conn, ids["fp-active-check"], now_iso="2026-10-01T00:00:00Z")
+        record_lesson_catch(conn, ids["fp-active-check"], now_iso="2026-11-15T00:00:00Z")
         approve_lesson(conn, ids["fp-due-prose"], tier="aging", kind="repo_rule", review_days=90, now_iso="2026-09-01T00:00:00Z")
         approve_lesson(conn, ids["fp-pinned-prose"], tier="pinned", kind="repo_rule", review_days=90, now_iso="2026-09-01T00:00:00Z")
 
         # 95 days later (2026-12-05): idle check (>60d, 0 catches) and due prose (>90d) surface;
-        # active check (catch_count=1) and pinned prose do NOT surface.
+        # active check (caught 20 days ago, so recently triggered) and pinned prose do NOT surface.
         candidates = prune_stale_lessons(conn, now_iso="2026-12-05T00:00:00Z", check_idle_days=60)
         by_fp = {c["fingerprint"]: c for c in candidates}
         self.assertEqual(set(by_fp.keys()), {"fp-idle-check", "fp-due-prose"})

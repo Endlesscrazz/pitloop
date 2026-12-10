@@ -734,10 +734,13 @@ def record_lesson_catch(
     """Record a real catch attributed to a lesson."""
     _ensure_tables(conn)
     ts = now_iso or _utc_now_iso()
+    # A real catch is a trigger: stamp it so decay sees the lesson as recently used.
+    stamp = ", last_triggered_at = ?" if ensure_lessons_decay_schema(conn) else ""
+    params: tuple[Any, ...] = (ts, ts, lesson_id) if stamp else (ts, lesson_id)
     with _write_tx(conn):
         cur = conn.execute(
-            "UPDATE lessons SET catch_count = catch_count + 1, updated_at = ? WHERE lesson_id = ?",
-            (ts, lesson_id),
+            f"UPDATE lessons SET catch_count = catch_count + 1, updated_at = ?{stamp} WHERE lesson_id = ?",
+            params,
         )
         if cur.rowcount == 0:
             raise ValueError(f"Lesson {lesson_id} not found")
@@ -788,7 +791,10 @@ def match_lessons(
 
     With `record_trigger=True`, matched lessons get `last_triggered_at` stamped.
     """
-    _ensure_tables(conn)
+    if record_trigger:
+        _ensure_tables(conn)
+    elif not _lessons_table_exists(conn):
+        return []
     top_k = min(int(top_k), MAX_JIT_LESSONS)
     limit = max(0, top_k)
     if limit == 0:
@@ -879,6 +885,13 @@ def match_lessons(
     return matches
 
 
+def _lessons_table_exists(conn: sqlite3.Connection) -> bool:
+    """Read-only existence check; issues no DDL and no writes."""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lessons'"
+    ).fetchone() is not None
+
+
 def prune_stale_lessons(
     conn: sqlite3.Connection,
     *,
@@ -889,24 +902,23 @@ def prune_stale_lessons(
 ) -> list[dict[str, Any]]:
     """Surface idle checks, review-due prose, expired perishables, and unused rules.
 
-    Dry-run by default (zero writes). With `apply=True`, candidates whose
-    recommended action is `retire` or `archive` are retired atomically; `review_due`
-    prose rules and `pinned` lessons are never auto-retired.
+    Dry-run by default: no DDL and no writes. With `apply=True`, selection and
+    retirement share one write transaction, so a concurrent trigger stamp is never
+    overwritten by a stale selection. `retire`/`archive` candidates are retired;
+    `review_due` prose rules and `pinned` lessons never are.
     """
     if int(check_idle_days) < 1:
         raise ValueError("check_idle_days must be >= 1")
     if int(decay_days) < 1:
         raise ValueError("decay_days must be >= 1")
-    _ensure_tables(conn)
+    if apply:
+        _ensure_tables(conn)
+    elif not _lessons_table_exists(conn):
+        return []
     ts = now_iso or _utc_now_iso()
     now_dt = _parse_iso(ts)
     idle_delta = timedelta(days=int(check_idle_days))
     decay_delta = timedelta(days=int(decay_days))
-
-    cur = conn.execute(
-        "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id"
-    )
-    approved = _fetch_dicts(cur)
 
     def _age(ref: Any) -> timedelta | None:
         if not ref:
@@ -916,86 +928,85 @@ def prune_stale_lessons(
         except ValueError:
             return None
 
-    candidates: list[dict[str, Any]] = []
-    for lesson in approved:
-        kind = str(lesson.get("kind") or "")
-        tier = str(lesson.get("tier") or "aging")
-        catch_count = int(lesson.get("catch_count") or 0)
-        review_by = lesson.get("review_by")
-        created_at = str(lesson.get("created_at") or "")
-        triggered_at = lesson.get("last_triggered_at")
+    tx = _write_tx(conn) if apply else contextlib.nullcontext()
+    with tx:
+        approved = _fetch_dicts(conn.execute(
+            "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id"
+        ))
 
-        if kind == "check" and catch_count == 0 and created_at:
-            age = _age(created_at) or timedelta(0)
-            trigger_age = _age(triggered_at)
-            recently_triggered = trigger_age is not None and trigger_age < idle_delta
-            if age >= idle_delta and not recently_triggered:
-                item = dict(lesson)
-                item["prune_reason"] = f"zero_catches_in_{check_idle_days}_days"
-                item["recommended_action"] = "archive"
-                candidates.append(item)
+        candidates: list[dict[str, Any]] = []
+        for lesson in approved:
+            kind = str(lesson.get("kind") or "")
+            tier = str(lesson.get("tier") or "aging")
+            catch_count = int(lesson.get("catch_count") or 0)
+            review_by = lesson.get("review_by")
+            created_at = str(lesson.get("created_at") or "")
+            triggered_at = lesson.get("last_triggered_at")
+
+            if kind == "check" and catch_count == 0 and created_at:
+                age = _age(created_at) or timedelta(0)
+                trigger_age = _age(triggered_at)
+                recently_triggered = trigger_age is not None and trigger_age < idle_delta
+                if age >= idle_delta and not recently_triggered:
+                    item = dict(lesson)
+                    item["prune_reason"] = f"zero_catches_in_{check_idle_days}_days"
+                    item["recommended_action"] = "archive"
+                    candidates.append(item)
+                    continue
+
+            if kind in _PROSE_LESSON_KINDS and tier != "pinned" and review_by:
+                try:
+                    due = _parse_iso(str(review_by)) <= now_dt
+                except ValueError:
+                    due = False
+                if due:
+                    item = dict(lesson)
+                    item["prune_reason"] = "review_due"
+                    item["recommended_action"] = "review_keep_promote_or_retire"
+                    candidates.append(item)
+                    continue
+
+            if tier == "perishable" and review_by:
+                try:
+                    expired = _parse_iso(str(review_by)) <= now_dt
+                except ValueError:
+                    expired = False
+                if expired:
+                    item = dict(lesson)
+                    item["prune_reason"] = "perishable_expired"
+                    item["recommended_action"] = "retire"
+                    candidates.append(item)
+                    continue
+
+            if tier == "pinned":
                 continue
-
-        if kind in _PROSE_LESSON_KINDS and tier != "pinned" and review_by:
-            try:
-                due = _parse_iso(str(review_by)) <= now_dt
-            except ValueError:
-                due = False
-            if due:
+            activity_ref = (
+                triggered_at or lesson.get("last_hit_at") or lesson.get("created_at")
+            )
+            idle = _age(activity_ref)
+            if idle is not None and idle >= decay_delta:
                 item = dict(lesson)
-                item["prune_reason"] = "review_due"
-                item["recommended_action"] = "review_keep_promote_or_retire"
-                candidates.append(item)
-                continue
-
-        if tier == "perishable" and review_by:
-            try:
-                expired = _parse_iso(str(review_by)) <= now_dt
-            except ValueError:
-                expired = False
-            if expired:
-                item = dict(lesson)
-                item["prune_reason"] = "perishable_expired"
+                item["prune_reason"] = f"unused_for_{int(decay_days)}_days"
                 item["recommended_action"] = "retire"
+                item["days_since_triggered"] = idle.days
+                item["last_activity_at"] = str(activity_ref)
                 candidates.append(item)
-                continue
 
-        if tier == "pinned":
-            continue
-        # A catch without a trigger timestamp is legacy proof of use with unknown
-        # recency; keep it (same rule as auto_maintain_lessons).
-        if catch_count > 0 and not triggered_at:
-            continue
-        activity_ref = (
-            triggered_at or lesson.get("last_hit_at") or lesson.get("created_at")
-        )
-        idle = _age(activity_ref)
-        if idle is not None and idle >= decay_delta:
-            item = dict(lesson)
-            item["prune_reason"] = f"unused_for_{int(decay_days)}_days"
-            item["recommended_action"] = "retire"
-            item["days_since_triggered"] = idle.days
-            item["last_activity_at"] = str(activity_ref)
-            candidates.append(item)
+        for item in candidates:
+            item["retired"] = False
 
-    for item in candidates:
-        item["retired"] = False
-
-    if apply:
-        retirable = [
-            item for item in candidates
-            if item["recommended_action"] in ("retire", "archive")
-            and str(item.get("tier") or "aging") != "pinned"
-        ]
-        if retirable:
-            with _write_tx(conn):
-                for item in retirable:
-                    done = conn.execute(
-                        "UPDATE lessons SET status = 'retired', updated_at = ? "
-                        "WHERE lesson_id = ? AND status = 'approved' AND tier != 'pinned'",
-                        (ts, item["lesson_id"]),
-                    )
-                    item["retired"] = done.rowcount > 0
+        if apply:
+            for item in candidates:
+                if item["recommended_action"] not in ("retire", "archive"):
+                    continue
+                if str(item.get("tier") or "aging") == "pinned":
+                    continue
+                done = conn.execute(
+                    "UPDATE lessons SET status = 'retired', updated_at = ? "
+                    "WHERE lesson_id = ? AND status = 'approved' AND tier != 'pinned'",
+                    (ts, item["lesson_id"]),
+                )
+                item["retired"] = done.rowcount > 0
 
     return candidates
 
