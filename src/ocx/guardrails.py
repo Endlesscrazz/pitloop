@@ -672,6 +672,11 @@ def _herdr_pane_closes(command: str) -> list[tuple[str | None, str]]:
                 pos += 1
         words = tokens[pos:]
         if len(words) < 2 or (words[0], words[1]) != ("pane", "close"):
+            # An unquoted expansion with spaces (`cat s`) splits into extra tokens and shifts the
+            # subcommand; fail closed on a bare "pane close" pair inside such a segment.
+            if any("$" in t or "`" in t for t in tokens) and any(
+                    pair == ("pane", "close") for pair in zip(tokens, tokens[1:])):
+                found.append((None, "--current"))
             continue
         rest, target, index = words[2:], "", 0
         while index < len(rest):
@@ -702,14 +707,55 @@ _POOL_PANE_REASON = ("Do not close executor pool panes — closing removes a Gho
                      "Release it with 'pitloop clean <task_id>' or 'herdr pane run <pane_id> /exit' instead.")
 
 
-def _default_pool_panes(session: str | None, tab: str | None) -> set[str] | None:
-    """Pane ids of the executor pool, or None when Herdr cannot be inspected."""
+def _herdr_json(runner: Callable[..., Any], args: list[str], key: str, timeout: float) -> list[Any] | None:
+    """Run one herdr query; None unless it exits 0 within the timeout with JSON holding a list at result.<key>."""
     try:
-        from .herdr import inspect_executor_pool
-        slots = inspect_executor_pool(tab_substr=tab, session_filter=session)
-        return {str(slot["pane_id"]) for slot in slots}
-    except Exception:
+        done = runner(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0 or not isinstance(done.stdout, str):
+            return None
+        items = (json.loads(done.stdout).get("result") or {}).get(key)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
         return None
+    return items if isinstance(items, list) else None
+
+
+def _default_pool_panes(session: str | None, tab: str | None, timeout: float = 1.5,
+                        runner: Callable[..., Any] | None = None) -> set[str] | None:
+    """Pane ids of the executor pool; None (fail closed) on any timeout, non-zero exit, or bad JSON.
+
+    Unlike herdr.inspect_executor_pool, no failure is folded into an empty pool.
+    """
+    from .herdr import _allowed_pool_sessions, resolve_pool_session, resolve_pool_tab
+    runner = runner or subprocess.run
+    needle = resolve_pool_tab(tab).strip().lower()
+    allowed = _allowed_pool_sessions(resolve_pool_session(session))
+    if not needle:
+        return set()
+    try:
+        listing = runner(["herdr", "session", "list"], capture_output=True, text=True, timeout=timeout)
+        if listing.returncode != 0 or not isinstance(listing.stdout, str):
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = []
+    for line in listing.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "name" and parts[1] == "running":
+            names.append(parts[0])
+    pane_ids: set[str] = set()
+    for name in names:
+        if allowed and name.lower() not in allowed:
+            continue
+        tabs = _herdr_json(runner, ["--session", name, "tab", "list"], "tabs", timeout)
+        panes = _herdr_json(runner, ["--session", name, "pane", "list"], "panes", timeout)
+        if tabs is None or panes is None:
+            return None
+        tab_ids = {t["tab_id"] for t in tabs if isinstance(t, dict) and isinstance(t.get("tab_id"), str)
+                   and isinstance(t.get("label"), str) and needle in t["label"].lower()}
+        for pane in panes:
+            if isinstance(pane, dict) and pane.get("tab_id") in tab_ids and isinstance(pane.get("pane_id"), str):
+                pane_ids.add(pane["pane_id"])
+    return pane_ids
 
 
 def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | None,
@@ -721,7 +767,8 @@ def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | 
         return _ALLOW
     lookup = pool_panes_fn or _default_pool_panes
     for session_arg, target in closes:
-        if not target or target == "--current" or "$" in target or "`" in target:
+        values = [target] if session_arg is None else [target, session_arg]
+        if target == "--current" or any(not v or "$" in v or "`" in v for v in values):
             return deny
         # An explicit --session wins; otherwise the configured pool session applies.
         try:

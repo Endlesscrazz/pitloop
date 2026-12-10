@@ -621,14 +621,14 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
             return {"tool_name": "Bash", "tool_input": {"command": command}}
 
         with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
-            "ocx.herdr.inspect_executor_pool", return_value=[{"pane_id": "w1:p32"}],
+            "ocx.guardrails._default_pool_panes", return_value={"w1:p32"},
         ) as inspect:
             harness, result = self.call(bash("herdr --session side pane close w1:p32"))
             self.assertEqual(harness, "claude")
             output = result["hookSpecificOutput"]
             self.assertEqual(output["permissionDecision"], "deny")
             self.assertIn("pool_pane_protect", output["permissionDecisionReason"])
-            inspect.assert_called_once_with(tab_substr="pool", session_filter="side")
+            inspect.assert_called_once_with("side", "pool")
             inspect.reset_mock()
             self.assertEqual(self.call(bash("herdr --session side pane run w1:p32 /exit"))[1], {})
             self.assertEqual(self.call(bash("git status"))[1], {})
