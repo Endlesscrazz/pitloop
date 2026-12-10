@@ -597,8 +597,8 @@ class StatusToolTests(McpTestCase):
         self.assertEqual(payload["pool"], {
             "available": True, "total": 2, "free": 1,
             "slots": [
-                {"pane_id": "p1", "tab": "executor-sessions", "free": True},
-                {"pane_id": "p2", "tab": "executor-sessions", "free": False},
+                {"pane_id": "p1", "tab": "executor-sessions", "free": True, "reclaimable": False},
+                {"pane_id": "p2", "tab": "executor-sessions", "free": False, "reclaimable": False},
             ],
         })
 

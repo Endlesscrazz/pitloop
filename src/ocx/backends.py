@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import time
+from pathlib import Path
 from typing import Any, Literal
 
 from .adapters import build_headless_argv
@@ -400,6 +403,146 @@ class InPlaceBackend(RuntimeBackend):
 
 
 
+# Idle pool-slot reclaim. A pane is reclaimable only when its agent is parked (done/idle) and
+# no live task can still use it. Anything unknown fails closed (never reclaimed).
+RECLAIMABLE_AGENT_STATUSES = frozenset({"done", "idle"})
+RECLAIMABLE_TASK_STATES = frozenset({"archived", "ready_to_merge"})
+
+
+def load_pane_task_states(db_path: Path | str | None = None) -> dict[str, list[str]] | None:
+    """Map each bound pane id to the states of every task row that references it.
+
+    Returns None when the database cannot be read, so callers fail closed.
+    """
+    try:
+        if db_path is None:
+            from .schema import default_db_path
+
+            db_path = default_db_path()
+        path = Path(db_path)
+        if not path.is_file():
+            return None
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT herdr_pane_id, state FROM tasks "
+                "WHERE herdr_pane_id IS NOT NULL AND herdr_pane_id != ''"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    states: dict[str, list[str]] = {}
+    for pane_id, state in rows:
+        states.setdefault(str(pane_id), []).append(str(state))
+    return states
+
+
+def is_slot_reclaimable(
+    slot: Mapping[str, Any],
+    pane_task_states: Mapping[str, Sequence[str]] | None,
+    reserved_panes: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True only for a parked agent pane in a pool tab that no live task owns."""
+    if pane_task_states is None:
+        return False
+    pane_id = str(slot.get("pane_id") or "")
+    if not pane_id or not slot.get("tab_id") or not slot.get("session"):
+        return False  # not a slot reported from an executor pool tab
+    if slot.get("free") is True or slot.get("agent") is None or slot.get("reserved"):
+        return False
+    if reserved_panes and pane_id in reserved_panes:
+        return False
+    if str(slot.get("agent_status") or "").strip().lower() not in RECLAIMABLE_AGENT_STATUSES:
+        return False  # working, blocked, or unknown: never touch
+    return all(state in RECLAIMABLE_TASK_STATES for state in pane_task_states.get(pane_id, ()))
+
+
+def annotate_reclaimable(
+    slots: Iterable[Mapping[str, Any]],
+    pane_task_states: Mapping[str, Sequence[str]] | None,
+    reserved_panes: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return copies of the slots with a `reclaimable` flag."""
+    return [
+        {**slot, "reclaimable": is_slot_reclaimable(slot, pane_task_states, reserved_panes)}
+        for slot in slots
+    ]
+
+
+def reclaim_idle_pool_slots(
+    *,
+    pane_task_states: Mapping[str, Sequence[str]] | None,
+    tab_substr: str | None = None,
+    session_filter: str | None = None,
+    reserved_panes: set[str] | None = None,
+    limit: int = 1,
+    wait_sec: float = 5.0,
+    poll_sec: float = 0.3,
+    runner: Callable[..., Any] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> list[dict[str, Any]]:
+    """Send /exit to up to `limit` idle, unowned pool panes and wait briefly for a shell prompt.
+
+    Never closes a pane. The slot is inspected again right before /exit, so a pane that
+    started working in the meantime is left alone.
+    """
+    from .herdr import inspect_executor_pool
+
+    if pane_task_states is None or limit <= 0:
+        return []
+    reserved = set(reserved_panes or ())
+
+    def inspect() -> list[dict[str, Any]]:
+        return inspect_executor_pool(
+            tab_substr=tab_substr, session_filter=session_filter,
+            reserved_panes=reserved, runner=runner,
+        )
+
+    results: list[dict[str, Any]] = []
+    candidates = [s for s in inspect() if is_slot_reclaimable(s, pane_task_states, reserved)]
+    for candidate in candidates:
+        if len(results) >= limit:
+            break
+        pane_id = str(candidate["pane_id"])
+        session = str(candidate["session"])
+        fresh = next(
+            (s for s in inspect() if s.get("pane_id") == pane_id and s.get("session") == session), None,
+        )
+        if fresh is None or not is_slot_reclaimable(fresh, pane_task_states, reserved):
+            results.append({"pane_id": pane_id, "session": session, "reclaimed": False,
+                            "reason": "no_longer_reclaimable"})
+            continue
+        try:
+            sent = runner(
+                ["herdr", "--session", session, "pane", "run", pane_id, "/exit"],
+                capture_output=True, text=True, timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            results.append({"pane_id": pane_id, "session": session, "reclaimed": False,
+                            "reason": f"{type(exc).__name__}: {exc}"})
+            continue
+        if sent.returncode != 0:
+            detail = (sent.stderr or sent.stdout or f"exit {sent.returncode}").strip()
+            results.append({"pane_id": pane_id, "session": session, "reclaimed": False, "reason": detail})
+            continue
+        deadline = monotonic() + max(wait_sec, 0.0)
+        ready = False
+        while True:
+            now_slot = next(
+                (s for s in inspect() if s.get("pane_id") == pane_id and s.get("session") == session), None,
+            )
+            if now_slot is not None and now_slot.get("free") is True:
+                ready = True
+                break
+            if monotonic() >= deadline:
+                break
+            sleep(poll_sec)
+        results.append({"pane_id": pane_id, "session": session, "reclaimed": ready,
+                        "reason": "shell_ready" if ready else "exit_sent_shell_not_ready"})
+    return results
+
 
 class ExecutorPoolBackend(RuntimeBackend):
     name = "pool"
@@ -415,6 +558,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         timeout_sec: float = 20.0,
         max_panes_per_tab: int = 4,
         auto_split: bool = True,
+        reclaim: bool = True,
+        pane_task_states_fn: Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
     ) -> None:
         from .herdr import resolve_pool_session, resolve_pool_tab
 
@@ -426,6 +571,25 @@ class ExecutorPoolBackend(RuntimeBackend):
         self.timeout_sec = timeout_sec
         self.max_panes_per_tab = max_panes_per_tab
         self.auto_split = auto_split
+        self.reclaim = reclaim
+        # Real runs read task bindings from the profile database; injected runners opt in explicitly.
+        if pane_task_states_fn is None and runner is subprocess.run:
+            pane_task_states_fn = load_pane_task_states
+        self._pane_task_states_fn = pane_task_states_fn
+
+    def reclaim_idle_slots(self, *, limit: int = 1) -> list[dict[str, Any]]:
+        """Release idle, unowned pool panes via /exit; returns one result per attempt."""
+        if not self.reclaim or self._pane_task_states_fn is None:
+            return []
+        try:
+            states = self._pane_task_states_fn()
+        except Exception:  # unreadable bindings must never trigger a reclaim
+            return []
+        return reclaim_idle_pool_slots(
+            pane_task_states=states, tab_substr=self.tab_substr, session_filter=self.session_filter,
+            reserved_panes=self.reserved_panes, limit=limit, runner=self._runner,
+            wait_sec=5.0 if self._runner is subprocess.run else 0.0,
+        )
 
     def is_available(self) -> bool:
         from .herdr import inspect_executor_pool
@@ -438,7 +602,6 @@ class ExecutorPoolBackend(RuntimeBackend):
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
     ) -> BackendHandle:
         import shlex
-        import time
         from .herdr import find_free_executor_pool_pane, inspect_executor_pool, split_executor_pool_pane
 
         slot, total = find_free_executor_pool_pane(
@@ -447,6 +610,13 @@ class ExecutorPoolBackend(RuntimeBackend):
             reserved_panes=self.reserved_panes,
             runner=self._runner,
         )
+        if slot is None and total > 0 and any(r.get("reclaimed") for r in self.reclaim_idle_slots()):
+            slot, total = find_free_executor_pool_pane(
+                tab_substr=self.tab_substr,
+                session_filter=self.session_filter,
+                reserved_panes=self.reserved_panes,
+                runner=self._runner,
+            )
         if slot is None and total > 0 and self.auto_split:
             slot = split_executor_pool_pane(
                 inspect_executor_pool(
