@@ -204,6 +204,61 @@ def _planner_wait_reason(payload: Mapping[str, Any]) -> str | None:
     return "waiting for input"
 
 
+_USER_ASK_RE = re.compile(
+    r"(?i)\b(tell me|let me know|reply with|when you(?:'re| are) ready|your call|want me to|do you want|"
+    r"should i|would you like|which option|choose one|please confirm|approve|"
+    r"waiting (?:on|for) (?:you|your)|need your|by hand|complete it when|ready for your|over to you)\b"
+)
+_FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+
+
+def _planner_stop_wait_reason(payload: Mapping[str, Any]) -> str | None:
+    """Return a wait reason when a Stop turn ends by asking the user to act or answer."""
+    text = payload.get("last_assistant_message")
+    if not isinstance(text, str) or not text.strip():
+        text = payload.get("message")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    tail = _FENCE_RE.sub("", text).strip()[-1500:]
+    if not tail:
+        return None
+    if _USER_ASK_RE.search(tail):
+        return "waiting for your reply"
+    for line in tail.splitlines():
+        if line.strip().endswith("?"):
+            return "asked a question"
+    return None
+
+
+def _herdr_pane_label(env: Mapping[str, str]) -> str:
+    """Best-effort herdr pane label; bounded, fail-open, and skippable."""
+    pane_id = (env.get("HERDR_PANE_ID") or "").strip()
+    if not pane_id or (env.get("OCX_DISABLE_HERDR_LABEL_LOOKUP") or "").strip() == "1":
+        return ""
+    try:
+        import shutil
+        import subprocess
+
+        binary = shutil.which("herdr", path=env.get("PATH"))
+        if not binary:
+            return ""
+        command = [binary]
+        session = (env.get("HERDR_SESSION") or "").strip()
+        if session:
+            command += ["--session", session]
+        command += ["pane", "get", pane_id]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=0.5, check=False)
+        data = json.loads(done.stdout or "{}")
+        if isinstance(data, dict):
+            for key in ("label", "terminal_title_stripped"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _open_existing_db(db_path: Path | None) -> sqlite3.Connection:
     """Open the profile database read-write without creating it or waiting on a busy writer."""
     database = Path(db_path) if db_path is not None else default_db_path()
@@ -263,17 +318,21 @@ def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[st
 def _record_planner_wait(
     payload: Mapping[str, Any], *, pane_id: str, harness: str, env: Mapping[str, str],
     effective_cwd: str, db_path: Path | None, now_epoch: float | None,
+    reason: str | None = None,
 ) -> None:
-    """Upsert this planner's wait row when a Notification asks for input; never raises."""
+    """Upsert this planner's wait row when a Notification or Stop asks for input; never raises."""
     try:
-        reason = _planner_wait_reason(payload)
+        if reason is None:
+            reason = _planner_wait_reason(payload)
         if reason is None:
             return
         from .state_machine import set_planner_wait
 
         planner_name = (
-            (env.get("PITLOOP_SESSION_ROLE") or "").strip()
+            (env.get("HERDR_PANE_LABEL") or "").strip()
+            or (env.get("PITLOOP_SESSION_ROLE") or "").strip()
             or str(payload.get("session_name") or "").strip()
+            or _herdr_pane_label(env)
             or Path(effective_cwd).name
             or "planner"
         )
@@ -461,10 +520,16 @@ def _handle_event(
         return format_shunt_denial(decision, harness)
     if normalized == "pre-invocation":
         normalized = "session-start"
-    if normalized in ("notification", "session-end"):
+    if normalized in ("notification", "session-end", "stop", "user-prompt-submit"):
         planner_pane = _planner_pane_id(effective_cwd, env)
         if planner_pane:
-            if normalized == "notification":
+            if normalized == "stop":
+                _record_planner_wait(
+                    payload, pane_id=planner_pane, harness=harness, env=env,
+                    effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
+                    reason=_planner_stop_wait_reason(payload),
+                )
+            elif normalized == "notification":
                 _record_planner_wait(
                     payload, pane_id=planner_pane, harness=harness, env=env,
                     effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,

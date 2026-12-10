@@ -159,6 +159,46 @@ class HookTests(unittest.TestCase):
         self.call("notification", payload, env={"OCX_STATE_PATH": str(self.state)})
         self.assertEqual(self.waits(), [])
 
+    def test_stop_handoff_records_waiting_for_reply(self):
+        for text in ("When both exist, tell me 'done'.", "Complete it when you're ready."):
+            with self.subTest(text=text):
+                self.call("stop", {"last_assistant_message": text})
+                self.assertEqual(self.waits()[0]["reason"], "waiting for your reply")
+                self.assertEqual(json.loads(self.state.read_text())["planner_waits"][0]["pane_id"], "w3:p1")
+                self.call("session-end", {})
+
+    def test_stop_question_records_asked_a_question(self):
+        self.call("stop", {"last_assistant_message": "Built it.\nWhich branch goes next?"})
+        self.assertEqual(self.waits()[0]["reason"], "asked a question")
+
+    def test_stop_passive_status_and_code_fences_record_nothing(self):
+        self.call("stop", {"last_assistant_message": "Waiting on executor Stop ping. Tests are running."})
+        self.call("stop", {"last_assistant_message": "Done.\n```\nx = a ? b : c?\ntell me\n```"})
+        self.call("stop", {})
+        self.assertEqual(self.waits(), [])
+
+    def test_stop_in_executor_never_records(self):
+        payload = {"last_assistant_message": "Want me to continue?"}
+        self.call("stop", payload, env={**self.env, "OCX_ROLE": "executor"})
+        self.assertEqual(self.waits(), [])
+
+    def test_user_prompt_submit_clears_wait(self):
+        for event in ("user-prompt-submit", "user_prompt_submit"):
+            with self.subTest(event=event):
+                self.call("stop", {"last_assistant_message": "Want me to continue?"})
+                self.assertEqual(len(self.waits()), 1)
+                self.call(event, {"prompt": "yes"})
+                self.assertEqual(self.waits(), [])
+                self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
+
+    def test_herdr_pane_label_beats_role_and_folder(self):
+        names = []
+        for label in ("api-planner", "prod-planner"):
+            env = {**self.env, "HERDR_PANE_LABEL": label}
+            self.call("stop", {"last_assistant_message": "Want me to continue?"}, env=env)
+            names.append(self.waits()[0]["planner_name"])
+        self.assertEqual(names, ["api-planner", "prod-planner"])
+
     def test_missing_database_is_never_created_and_hook_fails_open(self):
         missing = self.root / "absent.db"
         harness, response = handle_universal_hook(
