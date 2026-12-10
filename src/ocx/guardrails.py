@@ -72,41 +72,7 @@ def _paths(name: str, args: Any) -> list[str]:
     return result
 
 
-def _blank_fd_prefixes(command: str) -> str:
-    """Blank unquoted fd digits written directly against < or > (the 2 in 2>&1); a spaced "30 >" stays."""
-    out: list[str] = []
-    quote, index = "", 0
-    while index < len(command):
-        char = command[index]
-        if quote:
-            if char == "\\" and quote == '"' and index + 1 < len(command):
-                out.append(command[index:index + 2])
-                index += 2
-                continue
-            quote = "" if char == quote else quote
-        elif char in "'\"":
-            quote = char
-        elif char == "\\" and index + 1 < len(command):
-            out.append(command[index:index + 2])
-            index += 2
-            continue
-        elif char.isdigit() and (index == 0 or command[index - 1].isspace() or command[index - 1] in ";&|()"):
-            end = index
-            while end < len(command) and command[end].isdigit():
-                end += 1
-            if end < len(command) and command[end] in "<>":
-                out.append(" " * (end - index))
-            else:
-                out.append(command[index:end])
-            index = end
-            continue
-        out.append(char)
-        index += 1
-    return "".join(out)
-
-
 def _tokens(command: str) -> list[str]:
-    command = _blank_fd_prefixes(command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()\n")
         lexer.whitespace = " \t\r"
@@ -584,6 +550,55 @@ _HERDR_PROMPT_VALUE = {"--pane", "--timeout", "--source", "--session", "--agent"
 _REDIRECTS = {">", ">>", ">&", "&>", "&>>", ">|", "<"}
 
 
+def _blank_fd_prefixes(command: str) -> str:
+    """Blank unquoted fd digits written directly against < or > (the 2 in 2>&1); a spaced "30 >" stays.
+
+    Quote state follows shlex: an unquoted # starts a comment that runs to the end of the line.
+    """
+    out: list[str] = []
+    quote, index = "", 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                out.append(command[index:index + 2])
+                index += 2
+                continue
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#":
+            end = command.find("\n", index)
+            end = len(command) if end < 0 else end + 1
+            out.append(command[index:end])
+            index = end
+            continue
+        elif char == "\\" and index + 1 < len(command):
+            out.append(command[index:index + 2])
+            index += 2
+            continue
+        elif char.isdigit() and (index == 0 or command[index - 1].isspace() or command[index - 1] in ";&|()"):
+            end = index
+            while end < len(command) and command[end].isdigit():
+                end += 1
+            out.append(" " * (end - index) if end < len(command) and command[end] in "<>" else command[index:end])
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+_BODY_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*|-S|--split-string")
+
+
+def _herdr_tokens(command: str) -> list[str]:
+    """Tokenize for the herdr scan only: fd prefixes are removed from the command and from sh -c bodies."""
+    tokens = _tokens(_blank_fd_prefixes(command))
+    return [_blank_fd_prefixes(token) if pos and _BODY_FLAG.fullmatch(tokens[pos - 1]) else token
+            for pos, token in enumerate(tokens)]
+
+
 def _strip_redirects(tokens: list[str]) -> list[str]:
     """Drop shell redirection operators and one destination each; keep the rest in order."""
     kept: list[str] = []
@@ -603,7 +618,7 @@ def _strip_redirects(tokens: list[str]) -> list[str]:
 def _herdr_messages(command: str) -> list[tuple[str, str]]:
     """Return (target, body) for each herdr agent prompt or pane send-text segment."""
     found: list[tuple[str, str]] = []
-    for seg in _build(_tokens(command)):
+    for seg in _build(_herdr_tokens(command)):
         start = _cmd_index(seg.tokens)
         if start is None or Path(seg.tokens[start]).name != "herdr":
             continue

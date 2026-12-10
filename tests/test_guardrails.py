@@ -94,6 +94,14 @@ class GuardrailTests(unittest.TestCase):
             self.check_all({"command": command + " | cat"}, spec, "secrets")
             self.check_all({"command": command + " > .env; cat .env"}, spec, "secrets")
 
+    def test_secrets_fd_redirect_to_ignored_file_still_denied(self):
+        self.git("init", "-b", "main")
+        (self.root / ".gitignore").write_text(".env\n")
+        spec = GuardrailsSpec(secrets_enabled=True)
+        for command in ("op read op://vault/item/field 2>.env", "op read op://vault/item/field 1>.env",
+                        "op read op://vault/item/field 2>&1"):
+            self.check_all({"command": command}, spec, "secrets")
+
     def test_force_push_and_explicit_protected_targets_without_probe(self):
         spec = GuardrailsSpec(git_enabled=True)
         with patch("ocx.guardrails.subprocess.run") as run:
@@ -530,6 +538,15 @@ class GuardrailTests(unittest.TestCase):
         self.assertTrue(all(line.endswith("| routine status") for line in self.inbox_lines(inbox)))
         self.check_all({"command": 'herdr agent prompt w9:pA "routine 5" 5 > out.log'}, spec, "escalation_gate", cwd=cwd)
         self.assertTrue(self.inbox_lines(inbox)[-1].endswith("| routine 5 5"))
+
+    def test_shell_herdr_comment_quotes_do_not_open_quote_mode(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        command = "# Don't print\nherdr agent prompt 2>/dev/null w9:pA \"routine status\""
+        self.check_all({"command": command}, spec, "escalation_gate", cwd=cwd)
+        lines = self.inbox_lines(inbox)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(line.endswith("| routine status") for line in lines))
 
     def test_shell_herdr_quoted_angle_brackets_stay_in_the_body(self):
         spec, inbox = self.shell_gate()
