@@ -651,6 +651,7 @@ class GuardrailsSpec:
     deny_all_force_push: bool = False
     fire_log_path: str = ""
     rule_id_map: dict[str, str] = field(default_factory=dict)
+    protect_pool_panes: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "protected_branches": list(self.protected_branches),

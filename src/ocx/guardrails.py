@@ -1,7 +1,7 @@
 """Profile-driven PreToolUse decisions; inspected commands are never executed."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -635,6 +635,209 @@ def _herdr_messages(command: str) -> list[tuple[str, str]]:
     return found
 
 
+_HERDR_PANE_CLOSE_VALUE = {"--pane", "--session", "-s", "--format", "--timeout"}
+
+
+def _session_value(token: str) -> tuple[str, bool] | None:
+    """Return (inline value, True) for --session=x / -s=x, else None."""
+    for prefix in ("--session=", "-s="):
+        if token.startswith(prefix):
+            return token[len(prefix):], True
+    return None
+
+
+def _mask_backticks(command: str) -> tuple[str, list[str]]:
+    """Return (masked, bodies): each backtick substitution becomes one placeholder token so | or ; inside cannot
+    split a segment, and its inner command text is returned so the caller can inspect it too.
+
+    Tracks quotes and escapes like shlex: a backtick in single quotes is literal; an unclosed span runs to the end.
+    """
+    tick, out, bodies, quote, index, word_start = chr(96), [], [], "", 0, True
+    while index < len(command):
+        char = command[index]
+        if char == "\\" and quote != "'" and index + 1 < len(command):
+            out.append(command[index:index + 2])
+            index += 2
+            word_start = False
+            continue
+        if char == "#" and not quote and word_start:
+            end = command.find("\n", index)
+            end = len(command) if end < 0 else end + 1
+            out.append(command[index:end])  # An unquoted comment is never executed: keep it, extract nothing.
+            index = end
+            word_start = True
+            continue
+        if char == tick and quote != "'":
+            index += 1
+            begin = index
+            while index < len(command) and command[index] != tick:
+                index += 2 if command[index] == "\\" else 1
+            bodies.append(re.sub(r"\\([\\`$])", r"\1", command[begin:index]))
+            index += 1
+            out.append(tick + "SUB" + tick)
+            word_start = False
+            continue
+        if char in "'\"" and quote in ("", char):
+            quote = "" if quote else char
+        out.append(char)
+        index += 1
+        word_start = not quote and (char.isspace() or char in ";&|(")
+    return "".join(out), bodies
+
+
+def _herdr_pane_closes(command: str, _depth: int = 0) -> list[tuple[str | None, str]]:
+    """Return (session_arg, pane_target) for each `herdr ... pane close` segment.
+
+    The target is "--current" when no pane id is given.
+    """
+    found: list[tuple[str | None, str]] = []
+    masked, bodies = _mask_backticks(command)
+    if bodies and _depth >= 4:
+        return [(None, chr(96))]  # Substitutions nested too deep to inspect: fail closed.
+    for body in bodies:
+        found.extend(_herdr_pane_closes(body, _depth + 1))
+    for seg_tokens in _segments(_toks(masked, True), strip_fd=True):
+        start = _cmd_index(seg_tokens)
+        if start is None or Path(seg_tokens[start]).name != "herdr":
+            continue
+        tokens = _strip_redirects(seg_tokens[start + 1:])
+        session: str | None = None
+        pos = 0
+        while pos < len(tokens) and tokens[pos].startswith("-"):
+            inline = _session_value(tokens[pos])
+            if inline:
+                session = inline[0]
+                pos += 1
+            elif tokens[pos] in _HERDR_GLOBAL_VALUE:
+                if tokens[pos] in ("--session", "-s") and pos + 1 < len(tokens):
+                    session = tokens[pos + 1]
+                pos += 2
+            else:
+                pos += 1
+        words = tokens[pos:]
+        if len(words) < 2 or (words[0], words[1]) != ("pane", "close"):
+            # An unquoted expansion with spaces (`cat s`) splits into extra tokens and shifts the
+            # subcommand; fail closed on a bare "pane close" pair inside such a segment.
+            if any("$" in t or "`" in t for t in tokens) and any(
+                    pair == ("pane", "close") for pair in zip(tokens, tokens[1:])):
+                found.append((None, "--current"))
+            continue
+        rest, target, index = words[2:], "", 0
+        while index < len(rest):
+            token = rest[index]
+            inline = _session_value(token)
+            if inline:
+                session = inline[0]
+            elif token in ("--session", "-s") and index + 1 < len(rest):
+                session = rest[index + 1]
+                index += 1
+            elif token == "--pane" and index + 1 < len(rest):
+                target = rest[index + 1]
+                index += 1
+            elif token.startswith("--pane="):
+                target = token[len("--pane="):]
+            elif token == "--current":
+                target = target or "--current"
+            elif token in _HERDR_PANE_CLOSE_VALUE:
+                index += 1
+            elif not token.startswith("-") and not target:
+                target = token
+            index += 1
+        found.append((session, target or "--current"))
+    return found
+
+
+_POOL_PANE_REASON = ("Do not close executor pool panes — closing removes a Ghostty slot permanently. "
+                     "Release it with 'pitloop clean <task_id>' or 'herdr pane run <pane_id> /exit' instead.")
+
+
+def _herdr_json(runner: Callable[..., Any], args: list[str], key: str, timeout: float) -> list[Any] | None:
+    """Run one herdr query; None unless it exits 0 within the timeout with JSON holding a list at result.<key>."""
+    try:
+        done = runner(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0 or not isinstance(done.stdout, str):
+            return None
+        items = (json.loads(done.stdout).get("result") or {}).get(key)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return None
+    return items if isinstance(items, list) else None
+
+
+def _default_pool_panes(session: str | None, tab: str | None, timeout: float = 1.5,
+                        runner: Callable[..., Any] | None = None) -> set[str] | None:
+    """Pane ids of the executor pool; None (fail closed) on any timeout, non-zero exit, or bad JSON.
+
+    Unlike herdr.inspect_executor_pool, no failure is folded into an empty pool.
+    """
+    from .herdr import _allowed_pool_sessions, resolve_pool_session, resolve_pool_tab
+    runner = runner or subprocess.run
+    needle = resolve_pool_tab(tab).strip().lower()
+    allowed = _allowed_pool_sessions(resolve_pool_session(session))
+    if not needle:
+        return set()
+    try:
+        listing = runner(["herdr", "session", "list"], capture_output=True, text=True, timeout=timeout)
+        if listing.returncode != 0 or not isinstance(listing.stdout, str):
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = []
+    for line in listing.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "name" and parts[1] == "running":
+            names.append(parts[0])
+    pane_ids: set[str] = set()
+    for name in names:
+        if allowed and name.lower() not in allowed:
+            continue
+        tabs = _herdr_json(runner, ["--session", name, "tab", "list"], "tabs", timeout)
+        panes = _herdr_json(runner, ["--session", name, "pane", "list"], "panes", timeout)
+        if tabs is None or panes is None:
+            return None
+        tab_ids = {t["tab_id"] for t in tabs if isinstance(t, dict) and isinstance(t.get("tab_id"), str)
+                   and isinstance(t.get("label"), str) and needle in t["label"].lower()}
+        for pane in panes:
+            if isinstance(pane, dict) and pane.get("tab_id") in tab_ids and isinstance(pane.get("pane_id"), str):
+                pane_ids.add(pane["pane_id"])
+    return pane_ids
+
+
+def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | None,
+                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None) -> GuardrailDecision:
+    """Deny closing a pool pane; fail closed on dynamic targets and failed lookups."""
+    deny = GuardrailDecision("deny", "pool_pane_protect", _POOL_PANE_REASON)
+    closes = _herdr_pane_closes(command)
+    if not closes:
+        return _ALLOW
+    lookup = pool_panes_fn or _default_pool_panes
+    for session_arg, target in closes:
+        values = [target] if session_arg is None else [target, session_arg]
+        if target == "--current" or any(not v or "$" in v or "`" in v for v in values):
+            return deny
+        # An explicit --session wins; otherwise the configured pool session applies.
+        try:
+            pool_ids = lookup(session_arg or pool_session, pool_tab)
+        except Exception:
+            pool_ids = None
+        if pool_ids is None or target in pool_ids:
+            return deny
+    return _ALLOW
+
+
+_ASK_LIKE = re.compile(r"\?|\b(?:please|relay|your yes|ruling|answer|need you)\b", re.I)
+_ASK_HINT = (" Hint: this looks like an ask or relay — the inbox is read-later only, so resend with an "
+             "[ESCALATION: ...] tag or message the peer directly. (Note: this hint checks redirected prompts only, "
+             "not direct file edits to the inbox.)")
+
+
+def _ask_hint(body: str) -> str:
+    """Hint text when a redirected untagged prompt reads like an ask; fails open to no hint."""
+    try:
+        return _ASK_HINT if _ASK_LIKE.search(body) else ""
+    except Exception:
+        return ""
+
+
 def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallback: str) -> GuardrailDecision:
     """Append one untagged notice line to the inbox, then deny; a failed write still denies."""
     inbox = Path(gate.inbox_path).expanduser()
@@ -651,7 +854,7 @@ def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallba
         return GuardrailDecision("deny", "escalation_gate", f"{fallback} The inbox write failed.")
     return GuardrailDecision("deny", "escalation_gate",
                              f"Untagged notice appended to {inbox} (pane not prompted). "
-                             "Use a required escalation tag only for genuine escalations.")
+                             "Use a required escalation tag only for genuine escalations." + _ask_hint(body))
 
 
 def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
@@ -665,17 +868,22 @@ def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
 
 
 def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
-                        spec: GuardrailsSpec) -> GuardrailDecision:
+                        spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
+                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+                        ) -> GuardrailDecision:
     """Evaluate the rules, then append deny and ask decisions to the optional fire log."""
-    decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec)
+    decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec, pool_tab=pool_tab,
+                         pool_session=pool_session, pool_panes_fn=pool_panes_fn)
     if decision.action != "allow" and spec.fire_log_path:
         _fire_log(spec, decision)
     return decision
 
 
 def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
-              spec: GuardrailsSpec) -> GuardrailDecision:
-    """Evaluate enabled rules in secrets, git, role, escalation order."""
+              spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
+              pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+              ) -> GuardrailDecision:
+    """Evaluate enabled rules in secrets, git, role, escalation, pool-pane order."""
     name, args = _normalize(payload)
     base = Path(cwd).expanduser().resolve()
     data = args if isinstance(args, Mapping) else {}
@@ -733,6 +941,10 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
                     return GuardrailDecision("deny", "escalation_gate", "The message exceeds the escalation word limit.")
             if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
                 return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
+    if getattr(spec, "protect_pool_panes", False) is True and command:
+        decision = _pool_pane_decision(str(command), pool_tab, pool_session, pool_panes_fn)
+        if decision.action != "allow":
+            return decision
     return _ALLOW
 
 

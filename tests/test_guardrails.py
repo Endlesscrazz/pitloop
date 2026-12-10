@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ocx.guardrails import GuardrailDecision, evaluate_guardrails, format_guardrail_response
+from ocx.guardrails import GuardrailDecision, _herdr_pane_closes, evaluate_guardrails, format_guardrail_response
 from ocx.schema import EscalationGateSpec, GuardrailsSpec, RoleBoundariesSpec
 
 
@@ -491,6 +491,33 @@ class GuardrailTests(unittest.TestCase):
         line = self.inbox_lines(inbox)[0]
         self.assertRegex(line, r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \| alpha \| routine status$")
 
+    def test_inbox_notice_hints_only_for_ask_like_redirected_prompts(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        asks = ("please relay this?", "can we get your yes?", "Need you to confirm", "waiting on a ruling",
+                "what is the answer")
+        for body in asks + ("Move 13 landed at abc1234.", "routine status"):
+            with self.subTest(body=body):
+                before = len(self.inbox_lines(inbox))
+                command = f'herdr --session work agent prompt w9:pA "{body}"'
+                result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                             cwd=str(cwd), spec=spec)
+                self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                self.assertIn("Untagged notice appended", result.reason)
+                self.assertEqual(len(self.inbox_lines(inbox)), before + 1)  # the append is never dropped
+                if body in asks:
+                    self.assertIn("Hint: this looks like an ask or relay", result.reason)
+                    self.assertIn("[ESCALATION: ...]", result.reason)
+                    self.assertIn("redirected prompts only", result.reason)
+                else:
+                    self.assertNotIn("Hint", result.reason)
+        with patch("ocx.guardrails._ASK_LIKE") as pattern:
+            pattern.search.side_effect = RuntimeError("boom")
+            result = evaluate_guardrails(self.payload("claude", "Bash", {
+                "command": 'herdr agent prompt w9:pA "please?"'}), harness="claude", cwd=str(cwd), spec=spec)
+            self.assertIn("Untagged notice appended", result.reason)
+            self.assertNotIn("Hint", result.reason)
+
     def test_shell_herdr_list_form_and_newlines_collapse(self):
         spec, inbox = self.shell_gate()
         cwd = self.root / "projects/alpha"
@@ -817,3 +844,218 @@ class GuardrailTests(unittest.TestCase):
         for command in (f"VALUE=$(sh -c {body})", f"VALUE=$(sh -c {body} 2>/dev/null)",
                         "sh -c 'VAR=$(op read op://vault/item/password); use \"$VAR\"'"):
             self.check_all({"command": command}, spec)
+
+    def test_pool_pane_close_is_denied_and_lookup_is_scoped(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        seen = []
+
+        def pool(session, tab):
+            seen.append((session, tab))
+            return {"w1:p32", "w1:p33"}
+
+        def run(command, **kw):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=pool, **kw)
+
+        for command in ("herdr --session side pane close w1:p32", "herdr pane close --pane w1:p32",
+                        "herdr --session=side pane close w1:p32 2>&1", "echo ok && herdr pane close w1:p32",
+                        'sh -c "herdr pane close w1:p32"', "herdr -s side pane close w1:p32",
+                        "herdr -s=side pane close w1:p32", "herdr pane close --pane=w1:p33",
+                        "herdr pane close --session side w1:p32", "herdr --json pane close w1:p32 | cat"):
+            with self.subTest(command=command):
+                result = run(command)
+                self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+                self.assertIn("pitloop clean", result.reason)
+                self.assertIn("/exit", result.reason)
+        seen.clear()
+        run("herdr --session side pane close w1:p32", pool_tab="pool", pool_session="cfg")
+        run("herdr pane close w1:p32", pool_tab="pool", pool_session="cfg")
+        self.assertEqual(seen, [("side", "pool"), ("cfg", "pool")])
+
+    def test_pool_pane_close_fails_closed_on_dynamic_targets_and_lookup_failure(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+
+        def run(command, fn):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=fn)
+
+        def boom(session, tab):
+            raise RuntimeError("herdr down")
+
+        for command in ("herdr pane close $PANE", "herdr pane close --current", "herdr pane close",
+                        "herdr pane close `cat pane.txt`", 'herdr pane close "$(pick)"'):
+            with self.subTest(command=command):
+                calls = []
+                result = run(command, lambda s, t: calls.append(1) or set())
+                self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+                self.assertEqual(calls, [])
+        for fn in (lambda s, t: None, boom):
+            self.assertEqual(run("herdr pane close w9:p99", fn).rule, "pool_pane_protect")
+
+    def test_pool_pane_close_allows_non_pool_targets_and_other_commands_without_lookup(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        calls = []
+
+        def pool(session, tab):
+            calls.append((session, tab))
+            return {"w1:p32"}
+
+        def run(command, spec=spec):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=pool)
+
+        self.assertEqual(run("herdr pane close w9:p99").action, "allow")
+        self.assertEqual(calls, [(None, None)])
+        calls.clear()
+        for command in ("herdr --session side pane run w1:p32 /exit", "git status", "herdr pane list",
+                        "echo herdr pane close w1:p32", "herdr tab close w1:p32",
+                        "echo `date` && herdr pane list"):
+            with self.subTest(command=command):
+                self.assertEqual(run(command).action, "allow")
+        self.assertEqual(calls, [])
+        calls.clear()
+        self.assertEqual(run("herdr pane close w1:p32", GuardrailsSpec()).action, "allow")
+        self.assertFalse(GuardrailsSpec().protect_pool_panes)
+        self.assertEqual(calls, [])
+
+    def test_pool_pane_session_argument_with_shell_expansion_is_denied(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        for command in ('herdr --session "$SESSION" pane close w1:p32', "herdr -s `cat s` pane close w9:p99",
+                        'herdr pane close --session "$(pick)" w9:p99', 'herdr --session=$S pane close w9:p99',
+                        "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99",
+                        "herdr --session `printf '%s' side | cat` pane close w1:p32",
+                        "herdr --session `echo a; echo side` pane close w9:p99",
+                        "herdr pane close `printf '%s' w9:p99 | cat`", 'herdr --session "`a | b`" pane close w9:p99'):
+            with self.subTest(command=command):
+                calls = []
+                result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                             cwd=str(self.root), spec=spec,
+                                             pool_panes_fn=lambda s, t: calls.append(1) or set())
+                self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+                self.assertEqual(calls, [])
+
+    def test_pool_pane_backtick_masking_keeps_unrelated_commands_allowed(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        calls = []
+
+        def pool(session, tab):
+            calls.append((session, tab))
+            return {"w1:p32"}
+
+        def run(command):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=pool)
+
+        for command in ("echo 'docs: herdr pane close w1:p32 | tee x; `herdr pane close w1:p32`'",
+                        "echo `date` && herdr pane close w9:p99", "echo `date | cat`; herdr pane close w9:p99",
+                        "echo 'a' `date` 'herdr pane close w1:p32'"):
+            with self.subTest(command=command):
+                self.assertEqual(run(command).action, "allow")
+        self.assertEqual(calls, [(None, None)] * 2)  # only the two real non-pool closes were looked up
+        self.assertEqual(run("echo `date` && herdr pane close w1:p32").rule, "pool_pane_protect")
+        self.assertEqual(run("herdr --session `printf side | cat` pane close w1:p32").rule, "pool_pane_protect")
+
+    def test_pool_pane_close_inside_backtick_bodies_is_inspected(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+
+        def run(command):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=lambda s, t: {"w1:p32"})
+
+        for command in ("echo `herdr pane close w1:p32`", "result=`herdr pane close w1:p32`",
+                        'echo "`herdr --session side pane close w1:p32`"',
+                        "echo `herdr pane close w1:p32 | cat`", "echo `herdr pane close $PANE`"):
+            with self.subTest(command=command):
+                result = run(command)
+                self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+        for command in ("echo 'docs `herdr pane close w1:p32`'", "echo `date` && herdr pane close w9:p99",
+                        "echo `herdr pane close w9:p99`"):
+            with self.subTest(command=command):
+                self.assertEqual(run(command).action, "allow")
+        calls = []
+        spec_calls = GuardrailsSpec(protect_pool_panes=True)
+        for command in ("printf ok # Avoid `herdr pane close w1:p32`", "# `herdr pane close w1:p32`",
+                        "echo ok;# `herdr pane close w1:p32`\nls", "(printf ok) # `herdr pane close w1:p32`"):
+            with self.subTest(command=command):
+                result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                             cwd=str(self.root), spec=spec_calls,
+                                             pool_panes_fn=lambda s, t: calls.append(1) or {"w1:p32"})
+                self.assertEqual(result.action, "allow")
+        self.assertEqual(calls, [])  # comments trigger zero pool lookups
+        # A # after an escaped space or a closed `$(...)` is part of a word, not a comment.
+        self.assertEqual(run("echo prefix\\ #`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo $(printf prefix)#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo 'a b'#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run("echo ok;#`herdr pane close w1:p32`").action, "allow")
+        # A # inside a word or a quote is not a comment: the substitution still runs.
+        self.assertEqual(run("echo a#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run('echo "# `herdr pane close w1:p32`"').rule, "pool_pane_protect")
+        self.assertEqual(run("# note\necho `herdr pane close w1:p32`").rule, "pool_pane_protect")
+
+        def nest(levels):
+            command = "herdr pane close w9:p99"
+            for _ in range(levels):
+                command = "echo `" + command.replace("\\", "\\\\").replace("`", "\\`") + "`"
+            return command
+
+        self.assertEqual(_herdr_pane_closes(nest(2)), [(None, "w9:p99")])  # inner close found through escapes
+        self.assertEqual(_herdr_pane_closes(nest(4)), [(None, "w9:p99")])
+        self.assertEqual(_herdr_pane_closes(nest(5)), [(None, chr(96))])  # past the depth bound: fail closed
+        self.assertEqual(run(nest(3)).action, "allow")
+        self.assertEqual(run(nest(3).replace("w9:p99", "w1:p32")).rule, "pool_pane_protect")
+
+    def herdr_runner(self, sessions="name state\nside running\nold stopped\n", fail=None, tabs=None, panes=None):
+        tabs = tabs if tabs is not None else {"result": {"tabs": [{"tab_id": "t1", "label": "Pool A"},
+                                                                  {"tab_id": "t2", "label": "other"}]}}
+        panes = panes if panes is not None else {"result": {"panes": [
+            {"pane_id": "w1:p32", "tab_id": "t1"}, {"pane_id": "w1:p40", "tab_id": "t2"}]}}
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            kind = "session" if cmd[1] == "session" else cmd[3]
+            if fail and fail[0] == kind:
+                if fail[1] == "timeout":
+                    raise subprocess.TimeoutExpired(cmd, 1.5)
+                if fail[1] == "exit":
+                    return subprocess.CompletedProcess(cmd, 1, "", "boom")
+                if fail[1] == "json":
+                    return subprocess.CompletedProcess(cmd, 0, "not json{", "")
+                if fail[1] == "shape":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {}}), "")
+            out = {"session": sessions, "tab": json.dumps(tabs), "pane": json.dumps(panes)}[kind]
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        return run, calls
+
+    def pool_decision(self, command, runner, **kw):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        with patch("ocx.guardrails.subprocess.run", runner):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_tab="pool", **kw)
+
+    def test_pool_pane_default_lookup_reads_herdr_and_scopes_session_and_tab(self):
+        run, calls = self.herdr_runner()
+        self.assertEqual(self.pool_decision("herdr --session side pane close w1:p32", run).rule, "pool_pane_protect")
+        self.assertEqual(self.pool_decision("herdr --session side pane close w1:p40", run).action, "allow")
+        self.assertEqual(self.pool_decision("herdr --session side pane close w9:p99", run).action, "allow")
+        self.assertEqual(self.pool_decision("herdr pane close w1:p32", run, pool_session="side").rule,
+                         "pool_pane_protect")
+        calls.clear()
+        self.assertEqual(self.pool_decision("herdr --session other pane close w1:p32", run).action, "allow")
+        self.assertEqual(calls, [["herdr", "session", "list"]])  # stopped/unlisted sessions are never queried
+
+    def test_pool_pane_default_lookup_fails_closed_on_timeout_exit_and_bad_json(self):
+        for step in ("session", "tab", "pane"):
+            for mode in ("timeout", "exit", "json", "shape"):
+                if step == "session" and mode in ("json", "shape"):
+                    continue  # `session list` is a text table, not JSON
+                with self.subTest(step=step, mode=mode):
+                    run, _ = self.herdr_runner(fail=(step, mode))
+                    for command in ("herdr --session side pane close w9:p99", "herdr pane close w9:p99"):
+                        result = self.pool_decision(command, run)
+                        self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+        with self.subTest(step="spawn"):
+            def missing(cmd, **kwargs):
+                raise FileNotFoundError("herdr")
+            self.assertEqual(self.pool_decision("herdr pane close w9:p99", missing).rule, "pool_pane_protect")
