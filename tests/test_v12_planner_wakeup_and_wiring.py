@@ -697,6 +697,22 @@ class McpWiringTests(unittest.TestCase):
             sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks"),
             [("w9:p1", "plan-sess")])
 
+    def test_dispatch_from_executor_role_saves_only_explicit_planner(self) -> None:
+        with patch.dict(os.environ, {
+                "OCX_ROLE": "executor", "OCX_PLANNER_PANE": "w2:p2", "OCX_PLANNER_SESSION": "side",
+                "HERDR_PANE_ID": "w1:p3W"}):
+            self.dispatch("task-explicit")
+        self.assertEqual(
+            sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks WHERE task_id = ?",
+                        ("task-explicit",)),
+            [("w2:p2", "side")])
+        with patch.dict(os.environ, {"OCX_ROLE": "executor", "HERDR_PANE_ID": "w1:p3W"}):
+            self.dispatch("task-bare")
+        self.assertEqual(
+            sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks WHERE task_id = ?",
+                        ("task-bare",)),
+            [(None, None)])
+
     def test_dispatch_without_planner_address_leaves_columns_null(self) -> None:
         self.dispatch()
         self.assertEqual(sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks"),

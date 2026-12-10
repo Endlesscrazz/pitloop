@@ -898,7 +898,10 @@ class PitloopMcpServer:
                 task_created = True
                 try:
                     owner_pane, owner_session = planner_owner_from_env()
-                    if owner_pane and os.environ.get("OCX_ROLE", "").strip() != "executor":
+                    explicit_planner = bool(os.environ.get("OCX_PLANNER_PANE", "").strip())
+                    if owner_pane and (
+                        explicit_planner or os.environ.get("OCX_ROLE", "").strip() != "executor"
+                    ):
                         set_task_planner_owner(
                             machine.connection, project, task_id,
                             planner_pane_id=owner_pane, planner_session=owner_session,
