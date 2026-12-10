@@ -445,7 +445,7 @@ _CODEX_VALUE_OPTS = frozenset({
 def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
     """Return the non-interactive argv for a plan (used by the subprocess backend only).
 
-    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --full-auto`.
+    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --sandbox workspace-write --approve-for-me`.
     Any other command (agy, gemini, custom, synthetic) is returned unchanged. The call is
     idempotent and never mutates `plan.argv`, which interactive backends keep using.
     """
@@ -466,9 +466,19 @@ def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
     if exe == "codex":
         if rest[:1] == ["exec"]:
             rest = rest[1:]
-        if "--full-auto" in rest:
-            rest.remove("--full-auto")
-        return (argv[0], "exec", "--full-auto", *_prompt_separator(rest, _CODEX_VALUE_OPTS))
+        # codex-cli rejects --full-auto (exit 2); drop a stray one and never add it.
+        rest = [tok for tok in rest if tok != "--full-auto"]
+        bypass = "--dangerously-bypass-approvals-and-sandbox" in rest
+        has_sandbox = bypass or any(
+            tok in ("-s", "--sandbox") or tok.startswith("--sandbox=") for tok in rest
+        )
+        has_approve = bypass or "--approve-for-me" in rest
+        prefix = [argv[0], "exec"]
+        if not has_sandbox:
+            prefix.extend(["--sandbox", "workspace-write"])
+        if not has_approve:
+            prefix.append("--approve-for-me")
+        return (*prefix, *_prompt_separator(rest, _CODEX_VALUE_OPTS))
     return argv
 
 

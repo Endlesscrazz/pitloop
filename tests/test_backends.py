@@ -314,7 +314,10 @@ class SubprocessBackendTests(unittest.TestCase):
         plan = launch_plan()
         SubprocessBackend(popen=popen).launch(plan, task_id="task-001")
         argv = popen.call_args.args[0]
-        self.assertEqual(argv[:3], ("codex", "exec", "--full-auto"))
+        self.assertEqual(argv[:2], ("codex", "exec"))
+        self.assertNotIn("--full-auto", argv)
+        self.assertEqual(argv.count("--approve-for-me"), 1)
+        self.assertEqual(argv.count("--sandbox"), 1)
         self.assertEqual(argv[-1], "Implement task-001.")
 
     def test_launch_os_errors_are_backend_errors(self):

@@ -71,17 +71,28 @@ class HeadlessArgvTests(unittest.TestCase):
         argv = build_headless_argv(plan)
         self.assertEqual(argv[-2:], ("--", "-x"))
 
-    def test_codex_headless_uses_exec_full_auto(self):
+    def test_codex_headless_uses_exec_sandbox_and_approve_for_me(self):
         plan = self.codex_plan()
         argv = build_headless_argv(plan)
-        self.assertEqual(argv[:3], ("codex", "exec", "--full-auto"))
+        self.assertEqual(argv[:5], ("codex", "exec", "--sandbox", "workspace-write", "--approve-for-me"))
+        self.assertNotIn("--full-auto", argv)
         self.assertIn("--cd", argv)
         self.assertEqual(argv[-1], "Do the task.")
         self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
         self.assertEqual(argv.count("exec"), 1)
-        self.assertEqual(argv.count("--full-auto"), 1)
+        self.assertEqual(argv.count("--sandbox"), 1)
+        self.assertEqual(argv.count("--approve-for-me"), 1)
         self.assertEqual(plan.argv[:2], ("codex", "--model"))
         self.assertNotIn("exec", plan.argv)
+
+    def test_codex_headless_keeps_existing_sandbox_and_drops_full_auto(self):
+        base = self.codex_plan()
+        restricted = replace(base, argv=("codex", "--sandbox", "read-only", "--full-auto", "Do the task."))
+        argv = build_headless_argv(restricted)
+        self.assertEqual(argv, ("codex", "exec", "--approve-for-me", "--sandbox", "read-only", "Do the task."))
+        short = replace(base, argv=("codex", "-s", "read-only", "Do the task."))
+        self.assertEqual(build_headless_argv(short).count("--sandbox"), 0)
+        self.assertEqual(build_headless_argv(short).count("-s"), 1)
 
     def test_other_commands_pass_through(self):
         base = self.claude_plan()
