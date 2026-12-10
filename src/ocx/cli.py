@@ -14,6 +14,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -110,6 +111,7 @@ from .loop_engine import (
     get_loop_run,
     list_loop_runs,
     load_goal_envelope_toml,
+    run_unattended_loop,
     stop_loop_run,
     validate_goal_envelope,
 )
@@ -895,7 +897,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--watchdog-sec", dest="watchdog_sec", type=float, default=None, help="Worker heartbeat watchdog in seconds (0 disables)")
-            l_start.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
+            l_start_mode = l_start.add_mutually_exclusive_group()
+            l_start_mode.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
+            l_start_mode.add_argument("--execute", action="store_true", help="Run the unattended loop: execute tasks, verify, review, and merge onto the wave/* branch (never main)")
             l_start.add_argument("--json", action="store_true", help="Print JSON")
 
             l_status = loop_sub.add_parser("status", help="Show unattended loop runs and breaker states")
@@ -5010,6 +5014,302 @@ def _quota(arguments: argparse.Namespace) -> int:
     return 1 if error else 0
 
 
+def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Namespace) -> dict[str, Any]:
+    """Build the worker, verify, critic, and merge callbacks for run_unattended_loop.
+
+    Each callback works on the task's own worktree and branch. The merge callback
+    only ever targets the envelope's wave/* branch, never main or master.
+    """
+    cfg = load_config(getattr(arguments, "config_path", None))
+    repo_root = resolve_repo_root(Path(envelope.repo_root))
+    project = envelope.project or repo_root.name
+    base_prompts: dict[str, str] = {}
+    resolved_auto: dict[str, str] = {}
+
+    def _set_state(row: Any, target: str, source: str, reason: str) -> Any:
+        try:
+            return _ensure_transition_ready(machine, row, target, source=source)
+        except Exception:
+            return machine.get_task(row.project, row.task_id) or row
+
+    def _resolve_executor(spec: Any) -> str:
+        if spec.executor not in (None, "", "auto"):
+            return str(spec.executor)
+        if spec.task_id not in resolved_auto:
+            try:
+                rec = suggest_route(
+                    machine.connection, project=project, tier=spec.tier, config=cfg,
+                    packet_text=spec.goal, repo_root=repo_root,
+                )
+                resolved_auto[spec.task_id] = str(rec.recommended)
+            except Exception:
+                resolved_auto[spec.task_id] = "claude"
+        return resolved_auto[spec.task_id]
+
+    def _cut_or_reuse(spec: Any, executor: str) -> Any:
+        row = machine.get_task(project, spec.task_id)
+        if row is not None and row.worktree and Path(row.worktree).is_dir():
+            return row
+        adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
+        worktree_path, branch, base_sha = create_worktree(
+            repo_root, spec.task_id, base_ref=envelope.base_sha,
+        )
+        contract = build_contract(
+            task_id=spec.task_id,
+            project=project,
+            repo_root=str(repo_root),
+            goal=spec.goal,
+            base_ref=envelope.base_sha,
+            base_sha=base_sha,
+            branch=branch,
+            worktree=str(worktree_path),
+            acceptance_cmd=spec.acceptance_cmd,
+            allowed_paths=tuple(spec.allowed_paths),
+            tier=spec.tier,
+            executor=adapter.kind,
+            model=adapter.default_model,
+            custom_harnesses=cfg.harnesses,
+        )
+        save_contract(contract, worktree_path.parent / f"{spec.task_id}.ocx.json")
+        prompt_path = worktree_path.parent / f"{spec.task_id}.prompt.md"
+        write_prompt_file(contract, prompt_path)
+        base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8")
+        if adapter.kind == "claude":
+            ensure_claude_worktree_trusted(repo_root, worktree_path)
+        if row is None:
+            row = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
+        return row
+
+    def _git_tree_hash(worktree: str) -> str | None:
+        res = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "HEAD^{tree}"],
+            capture_output=True, text=True, timeout=30.0,
+        )
+        return res.stdout.strip() or None if res.returncode == 0 else None
+
+    def worker_fn(spec: Any, round_num: int, feedback: str | None) -> dict[str, Any]:
+        executor = _resolve_executor(spec)
+        try:
+            row = _cut_or_reuse(spec, executor)
+            row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
+            worktree = Path(row.worktree or default_worktree_path(repo_root, spec.task_id))
+            prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
+            if spec.task_id not in base_prompts:
+                base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
+            prompt_text = base_prompts[spec.task_id].rstrip() + "\n"
+            if feedback:
+                prompt_text += f"\n## Feedback for round {round_num}\n{feedback.strip()}\n"
+            prompt_path.write_text(prompt_text, encoding="utf-8")
+
+            adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
+            contract = build_contract(
+                task_id=row.task_id,
+                project=row.project,
+                repo_root=row.repo_root,
+                goal=row.goal,
+                base_ref=row.base_ref,
+                base_sha=row.base_sha,
+                branch=row.branch,
+                worktree=str(worktree),
+                acceptance_cmd=row.acceptance_cmd,
+                allowed_paths=row.allowed_paths,
+                tier=row.tier,
+                executor=adapter.kind,
+                model=adapter.default_model,
+                custom_harnesses=cfg.harnesses,
+            )
+            plan = adapter.build_launch_plan(
+                contract,
+                prompt_text=prompt_text,
+                prompt_path=prompt_path,
+                db_path=arguments.db,
+                state_path=arguments.state_out,
+            )
+            if adapter.kind == "claude":
+                plan = replace(plan, argv=tuple(build_unattended_harness_argv(
+                    "claude", list(plan.argv), workdir=str(worktree), restricted=False,
+                )))
+            captured: dict[str, Any] = {}
+
+            def _capturing_popen(argv: Any, **kwargs: Any) -> Any:
+                captured["out"], captured["err"] = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+                return subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, stdout=captured["out"], stderr=captured["err"], **kwargs,
+                )
+
+            try:
+                handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=True)
+                texts = []
+                for key in ("out", "err"):
+                    stream = captured.get(key)
+                    if stream is None:
+                        texts.append("")
+                        continue
+                    stream.seek(0)
+                    texts.append(stream.read().decode("utf-8", errors="replace")[-20000:])
+            finally:
+                for stream in captured.values():
+                    stream.close()
+            return {
+                "exit_code": handle.exit_code,
+                "stdout": texts[0],
+                "stderr": texts[1],
+                "tree_hash": _git_tree_hash(str(worktree)),
+                "executor": adapter.kind,
+            }
+        except Exception as error:  # a worker setup failure is a retryable crash, not a loop abort
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": f"worker_setup_error: {type(error).__name__}: {error}",
+                "tree_hash": None,
+                "executor": executor,
+            }
+
+    def verify_fn(spec: Any) -> dict[str, Any]:
+        row = machine.get_task(project, spec.task_id)
+        if row is None:
+            return {"passed": False, "summary": "task row missing", "checks": []}
+        row = _set_state(row, "verifying", "loop:verify", "loop verification")
+        try:
+            timeout = resolve_project_defaults(cfg, row.project).get("verify_timeout_sec") or 120.0
+            report = run_verification(
+                row, timeout_sec=timeout,
+                log_dir=resolve_project_receipts_dir(cfg, row.project, row.repo_root),
+            )
+        except Exception as error:
+            return {
+                "passed": False,
+                "summary": f"verification error: {type(error).__name__}",
+                "error_text": f"{type(error).__name__}: {error}",
+                "checks": [],
+            }
+        save_verification(machine.connection, report)
+        machine.connection.commit()
+        passed = bool(report.passed)
+        summary = f"{sum(1 for c in report.checks if c.passed)}/{len(report.checks)} checks passed"
+        error_text = None
+        if passed and report.head_sha == report.base_sha:
+            passed = False
+            summary = "worker produced no commits"
+            error_text = "worker produced no commits past base_sha; commit the change on the task branch"
+        if passed:
+            target, source, reason = (
+                ("ready_to_merge", "loop:verify:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)")
+                if not should_run_critic(row.tier)[0]
+                else ("verifying", "loop:verify:pass", "Stage 1 passed - ready for review")
+            )
+        else:
+            failed = ", ".join(c.name for c in report.checks if not c.passed) or summary
+            target, source, reason = "failed", "loop:verify:fail", f"Stage 1 failed: {failed}"
+            error_text = error_text or "; ".join(
+                f"{c.name}: {c.summary}" for c in report.checks if not c.passed
+            )
+        try:
+            machine.transition_task(row.project, row.task_id, target, source=source, reason=reason)
+        except Exception:
+            pass
+        return {
+            "passed": passed,
+            "summary": summary,
+            "error_text": error_text,
+            "checks": [c.to_dict() for c in report.checks],
+        }
+
+    def critic_fn(spec: Any, round_num: int) -> dict[str, Any]:
+        row = machine.get_task(project, spec.task_id)
+        if row is None:
+            return {"verdict": "error", "summary": "task row missing", "findings": []}
+        needs_critic, note = should_run_critic(row.tier)
+        if not needs_critic:
+            return {"verdict": "approve", "summary": note, "findings": []}
+        try:
+            # A failover may have switched vendor; the critic must be the opposite of the actual worker.
+            review_task = replace(row, executor=_resolve_executor(spec))
+            worktree = Path(row.worktree)
+            base_sha, head_sha = resolve_task_diff_range(worktree, base_ref=row.base_ref, base_sha=row.base_sha)
+            prior = list_critic_reviews(machine.connection, row.project, row.task_id)
+            next_round = next_effective_round(prior, fallback_rounds=row.review_rounds)
+            tier_cap = default_max_rounds_for_tier(row.tier)
+            diff_text = get_review_diff(
+                worktree, base_sha, head_sha, context_lines=3, exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
+            )
+            changed = get_changed_files(worktree, base_sha, head_sha)
+            excluded = match_excluded_paths(changed, list(DEFAULT_REVIEW_EXCLUDES))
+            prompt_sidecar = worktree.parent / f"{row.task_id}.prompt.md"
+            frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+            latest_v = get_latest_verification(machine.connection, row.project, row.task_id)
+            v_summary = (
+                f"Stage 1 verification passed={bool(latest_v['passed'])} "
+                f"secrets={latest_v['secret_count']} scope_violations={latest_v['scope_violation_count']}"
+                if latest_v is not None else ""
+            )
+            row = _set_state(row, "reviewing", "loop:review", "loop review")
+            report = run_critic_review(
+                review_task,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                diff_text=diff_text,
+                round_num=next_round,
+                max_rounds=tier_cap,
+                verification_summary=v_summary,
+                frame_text=frame_text,
+                custom_harnesses=cfg.harnesses,
+                excluded_paths=excluded,
+                exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
+                changed_files=[p for p in changed if p not in excluded],
+                enforce_opposite_vendor=True,
+            )
+            save_critic_review(
+                machine.connection, report, diff_chars=len(diff_text),
+                product_files=len([p for p in changed if p not in excluded]),
+                excluded_files=len(excluded), excluded_paths=excluded,
+            )
+            machine.connection.commit()
+            target_state, target_reason = next_state_from_critic(report, max_rounds=tier_cap, tier=row.tier)
+            try:
+                machine.transition_task(
+                    row.project, row.task_id, target_state,
+                    source=f"loop:review:{report.reviewer}", reason=target_reason,
+                    review_rounds=row.review_rounds if report.verdict == "error" else max(row.review_rounds, report.round_num),
+                    last_review_lane=report.reviewer,
+                )
+            except Exception:
+                pass
+        except Exception as error:
+            return {"verdict": "error", "summary": f"{type(error).__name__}: {error}", "findings": []}
+        findings = [item.to_dict() for item in (*report.blockers, *report.notes)]
+        return {
+            "verdict": report.verdict,
+            "summary": report.summary,
+            "findings": findings,
+            "blockers": [item.to_dict() for item in report.blockers],
+            "ask_findings": [item.to_dict() for item in report.blockers if item.action == "ask"],
+        }
+
+    def merge_fn(spec: Any, wave_branch: str) -> tuple[bool, str]:
+        if not wave_branch.startswith("wave/"):
+            return False, f"refused non-wave target {wave_branch!r}"
+        row = machine.get_task(project, spec.task_id)
+        if row is None:
+            return False, "task row missing"
+        try:
+            cand_sha = resolve_ref_sha(repo_root, row.branch)
+            merge_report = run_wave_merge_queue(
+                repo_root,
+                wave_branch=wave_branch,
+                base_ref=envelope.base_sha,
+                task_candidates=[(row.task_id, cand_sha, row.acceptance_cmd)],
+                conn=machine.connection,
+                project=row.project,
+            )
+        except Exception as error:
+            return False, f"{type(error).__name__}: {error}"
+        return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
+
+    return {"worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn}
+
+
 def _loop(arguments: argparse.Namespace) -> int:
     action = arguments.loop_action
     if action == "start":
@@ -5081,6 +5381,33 @@ def _loop(arguments: argparse.Namespace) -> int:
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
         }
+        if getattr(arguments, "execute", False):
+            if arguments.dry_run:
+                raise ValueError("--dry-run and --execute are mutually exclusive")
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                callbacks = _build_loop_callbacks(machine, envelope, arguments)
+                loop_report = run_unattended_loop(machine.connection, envelope, **callbacks)
+            summary = {
+                key: loop_report.get(key)
+                for key in (
+                    "run_id", "status", "merged_tasks", "parked_tasks", "skipped_tasks",
+                    "failovers", "stop_reason",
+                )
+            }
+            if arguments.json:
+                print(json.dumps({**payload, "dry_run": False, "executed": True, **summary}, ensure_ascii=False, default=str))
+            else:
+                print(
+                    f"Loop [EXECUTE] · run={summary['run_id']} · status={summary['status']} · "
+                    f"merged={len(summary['merged_tasks'] or [])} · parked={len(summary['parked_tasks'] or {})} · "
+                    f"skipped={len(summary['skipped_tasks'] or {})} · failovers={len(summary['failovers'] or [])} · "
+                    f"stop_reason={summary['stop_reason'] or '-'} · wave={envelope.wave_branch}"
+                )
+                for tid, why in (summary["parked_tasks"] or {}).items():
+                    print(f"  [parked] {tid}: {why}")
+                for tid, why in (summary["skipped_tasks"] or {}).items():
+                    print(f"  [skipped] {tid}: {why}")
+            return 0 if summary["status"] == "completed" else 1
         if not arguments.dry_run:
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 from .loop_engine import create_loop_run

@@ -302,6 +302,24 @@ def process_hook_stdin(
                 ):
                     effective_to_state = "needs_you"
                     effective_reason = "executor turn finished with 0 commits and 0 changed files"
+                if (
+                    action.reason == "executor turn finished"
+                    and effective_to_state == "ready_to_merge"
+                    and before is not None
+                    and before.state == "failed"
+                ):
+                    # A fix-up turn after a failed verification: failed -> ready_to_merge is not a
+                    # legal single hop, so re-enter running first. Held and archived tasks never get here.
+                    machine.transition_task(
+                        action.project,
+                        action.task_id,
+                        "running",
+                        source=action.source,
+                        reason="executor fix-up turn after failed verification",
+                        herdr_pane_id=action.herdr_pane_id,
+                        origin_pane_id=action.origin_pane_id,
+                        preserve_held=True,
+                    )
                 updated = machine.transition_task(
                     action.project,
                     action.task_id,

@@ -150,6 +150,115 @@ class LoopStartFailoverCliTests(unittest.TestCase):
         self.assertNotIn('"validated": true', out)
 
 
+class LoopStartExecuteCliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        self.git("config", "commit.gpgsign", "false")
+        self.goal = self.root / "goal.toml"
+        self.goal.write_text(
+            'goal_id = "test-exec"\n'
+            'wave_branch = "wave/test-exec"\n'
+            f'repo_root = "{self.repo}"\n'
+            "\n[[tasks]]\n"
+            'task_id = "t1"\n'
+            'goal = "Create src/a.py"\n'
+            'tier = 1\n'
+            'executor = "claude"\n'
+            'allowed_paths = ["src/a.py"]\n'
+            'acceptance_cmd = "test -f src/a.py"\n',
+            encoding="utf-8",
+        )
+        self.db = self.root / "ocx.db"
+        self.state = self.root / "state.json"
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def start(self, *extra):
+        return run_cli(["loop", "start", "--goal", str(self.goal), "--spend", "5", *extra,
+                        "--json", "--db", str(self.db), "--state-out", str(self.state)])
+
+    def test_dry_run_and_execute_are_mutually_exclusive(self):
+        code, out, _ = self.start("--dry-run", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn('"validated": true', out)
+        self.assertFalse(self.db.exists())
+
+    def test_execute_runs_worker_verify_and_merges_onto_wave_branch(self):
+        import ocx.cli as cli_module
+
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        main_before = self.git("rev-parse", main_branch)
+        launched = []
+
+        class CommittingBackend:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def launch(self, plan, *, task_id, wait=False):
+                launched.append((task_id, plan.cwd, wait))
+                work = Path(plan.cwd)
+                (work / "src").mkdir(exist_ok=True)
+                (work / "src" / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+                for args in (("add", "src/a.py"), ("commit", "-q", "-m", "add a.py")):
+                    subprocess.run(
+                        ["git", "-C", str(work), "-c", "user.name=Test",
+                         "-c", "user.email=test@example.invalid", *args],
+                        check=True, capture_output=True,
+                    )
+                return type("Handle", (), {"exit_code": 0})()
+
+        with patch.object(cli_module, "SubprocessBackend", CommittingBackend), \
+                patch.object(cli_module, "ensure_claude_worktree_trusted"), \
+                patch.object(cli_module, "run_unattended_loop", wraps=cli_module.run_unattended_loop) as loop_spy:
+            code, out, err = self.start("--execute")
+        self.assertEqual(code, 0, err + out)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["merged_tasks"], ["t1"])
+        self.assertEqual(payload["parked_tasks"], {})
+        loop_spy.assert_called_once()
+        self.assertEqual(
+            sorted(loop_spy.call_args.kwargs), ["critic_fn", "merge_fn", "verify_fn", "worker_fn"],
+        )
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(launched[0][0], "t1")
+        self.assertTrue(launched[0][2], "worker must run synchronously (wait=True)")
+        self.assertEqual(self.git("show", "wave/test-exec:src/a.py"), "VALUE = 1")
+        self.assertEqual(self.git("rev-parse", main_branch), main_before, "main must stay untouched")
+
+    def test_execute_parks_task_when_worker_makes_no_commit(self):
+        import ocx.cli as cli_module
+
+        class IdleBackend:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def launch(self, plan, *, task_id, wait=False):
+                return type("Handle", (), {"exit_code": 0})()
+
+        with patch.object(cli_module, "SubprocessBackend", IdleBackend), \
+                patch.object(cli_module, "ensure_claude_worktree_trusted"):
+            code, out, err = self.start("--execute")
+        # Exit code follows the loop status ("completed"), not whether every task merged.
+        self.assertEqual(code, 0, err + out)
+        payload = json.loads(out)
+        self.assertEqual(payload["merged_tasks"], [])
+        self.assertIn("t1", payload["parked_tasks"])
+        self.assertRegex(
+            payload["parked_tasks"]["t1"], r"same_error|no_progress|fix_rounds_cap:verification_failed",
+        )
+        self.assertEqual(self.git("branch", "--list", "wave/test-exec"), "")
+
+
 class CodexExecCommandTests(unittest.TestCase):
     def test_exec_command_detected_as_codex(self):
         payload = {"tool_name": "exec_command", "tool_input": {"cmd": "git status"}}

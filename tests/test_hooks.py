@@ -726,5 +726,77 @@ class EmptyTurnGuardTests(unittest.TestCase):
             self.assertFalse(_worktree_has_no_changes(Mock(worktree=str(self.repo), base_sha=self.base_sha)))
 
 
+class FixUpStopTests(unittest.TestCase):
+    """A Stop after a failed or needs_you round still reaches ready_to_merge and pings the planner."""
+
+    ENV = EmptyTurnGuardTests.ENV
+    git = EmptyTurnGuardTests.git
+    setUp = EmptyTurnGuardTests.setUp
+    task = EmptyTurnGuardTests.task
+    finish = EmptyTurnGuardTests.finish
+
+    def put_in_state(self, state):
+        from ocx.state_machine import TaskStateMachine
+
+        with TaskStateMachine(self.db, self.state) as machine:
+            if state == "archived":
+                machine.transition_task("repo-alpha", "task-001", "archived", source="clean")
+            else:
+                machine.transition_task(
+                    "repo-alpha", "task-001", state, source="verify:fail", reason="Stage 1 failed: acceptance",
+                )
+
+    def commit_fix(self):
+        (self.repo / "fix.txt").write_text("fix\n")
+        self.git("add", "fix.txt")
+        self.git("commit", "-q", "-m", "fix")
+
+    def test_failed_with_new_commit_becomes_ready_and_notifies(self):
+        self.put_in_state("failed")
+        self.commit_fix()
+        runner = self.finish("stop")
+        current = self.task()
+        self.assertEqual(current.state, "ready_to_merge")
+        self.assertEqual(current.reason, "executor turn finished")
+        runner.assert_called_once()
+        self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
+
+    def test_needs_you_with_new_commit_becomes_ready_and_notifies(self):
+        self.put_in_state("needs_you")
+        self.commit_fix()
+        runner = self.finish("stop")
+        current = self.task()
+        self.assertEqual(current.state, "ready_to_merge")
+        self.assertEqual(current.reason, "executor turn finished")
+        runner.assert_called_once()
+        self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
+
+    def test_failed_with_uncommitted_change_becomes_ready(self):
+        self.put_in_state("failed")
+        (self.repo / "seed.txt").write_text("edited\n")
+        runner = self.finish("stop")
+        self.assertEqual(self.task().state, "ready_to_merge")
+        runner.assert_called_once()
+
+    def test_failed_with_zero_commits_clean_tree_redirects_to_needs_you(self):
+        self.put_in_state("failed")
+        runner = self.finish("stop")
+        current = self.task()
+        self.assertEqual(current.state, "needs_you")
+        self.assertIn("0 commits", current.reason)
+        runner.assert_called_once()
+        self.assertIn("-> needs_you", runner.call_args[0][0][6])
+
+    def test_held_and_archived_are_not_transitioned(self):
+        for state in ("held", "archived"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.put_in_state(state)
+                self.commit_fix()
+                runner = self.finish("stop")
+                self.assertEqual(self.task().state, state)
+                runner.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
