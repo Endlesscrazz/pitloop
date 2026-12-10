@@ -143,13 +143,16 @@ class CalibrateTests(unittest.TestCase):
         self.assertGreater(by["codex"]["composite_score"], by["claude"]["composite_score"])
         self.assertEqual(rows[0]["harness"], "codex")
 
-    def test_smaller_positive_mean_beats_larger_when_peer_is_zero(self) -> None:
+    def test_token_component_is_exact_ratio_when_best_is_zero(self) -> None:
+        # pass 1.0, rounds 1 -> 0.55 + 0.30 * 0.75 = 0.775; token component adds 0.15 * c
         for _ in range(3):
             _task(self.conn, "p", "agy", rounds=1, tokens=0)
             _task(self.conn, "p", "claude", rounds=1, tokens=50)
             _task(self.conn, "p", "codex", rounds=1, tokens=500)
         _, by = self._scores()
-        self.assertGreater(by["claude"]["composite_score"], by["codex"]["composite_score"])
+        self.assertEqual(by["agy"]["composite_score"], 0.925)     # mean == 0 -> component 1.0
+        self.assertEqual(by["claude"]["composite_score"], 0.775)  # best 0 / mean > 0 -> component 0.0
+        self.assertEqual(by["codex"]["composite_score"], 0.775)
 
     def test_superseded_tokens_excluded(self) -> None:
         for _ in range(3):

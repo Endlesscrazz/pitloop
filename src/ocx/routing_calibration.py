@@ -108,8 +108,6 @@ def _score(buckets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             tok_c = 0.5
         elif mean == 0.0:
             tok_c = 1.0
-        elif best == 0.0:
-            tok_c = 1.0 / (1.0 + mean)
         else:
             tok_c = min(1.0, max(0.0, best / mean))
         rounds_c = max(0.0, 1.0 - b["mean_review_rounds"] / 4.0)
