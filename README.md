@@ -143,12 +143,12 @@ claude --plugin-dir ./mod/ocx-mod
 </details>
 
 <details>
-<summary><strong>Running the hermetic test suite (1,606 Python + 330 Mod tests)</strong></summary>
+<summary><strong>Running the hermetic test suite (1,639 Python + 330 Mod tests)</strong></summary>
 
 All tests run against isolated temp directories without touching your live SQLite ledger or home config:
 
 ```bash
-# Python suite (1,606 tests, stdlib unittest)
+# Python suite (1,639 tests, stdlib unittest)
 TMPD=$(mktemp -d)
 PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   OCX_DB_PATH="$TMPD/ocx.db" OCX_STATE_PATH="$TMPD/state.json" \

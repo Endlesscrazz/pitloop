@@ -501,7 +501,8 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
                 conn.commit()
                 conn.close()
             out = io.StringIO()
-            with patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as rel, \
+            with patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"}), \
+                 patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as rel, \
                  redirect_stdout(out):
                 code = main([*base, "clean", "pkt-1", "--json", "--config-path", str(cfg_path), *extra])
             self.assertEqual(code, 0)

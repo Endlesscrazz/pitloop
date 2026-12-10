@@ -27,7 +27,7 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 - **Self-Healing `doctor --fix`:** `doctor --check-workspace` (dry run) and `--fix` clear stale `.git/index.lock`, prune orphaned worktrees, and repair drifted hooks.
 - **Quota Failover & Watchdog:** `loop start --failover codex,gemini --watchdog-sec 90` fails over to opposite-vendor executors on quota exits and flags stalled workers.
 - **S0 → S4 Delta:** Anonymous aggregate record in `docs/benchmarks/s4-delta-2026-12-09.json` (R3+ review share 33.33% → 26.27%; non-Claude task share 12.70% → 18.64%).
-- **CI & Verification:** `1,606` Python tests + `330` Mod formatter tests + `uv build`.
+- **CI & Verification:** `1,639` Python tests + `330` Mod formatter tests + `uv build`.
 
 ---
 
