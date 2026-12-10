@@ -74,6 +74,9 @@ def _str_list(value: Any, label: str, key: str) -> list[str]:
 def _validate_template(value: Any, label: str, key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
         raise _err(label, f"{key} must be a list of strings")
+    # Adapters prepend the executable themselves, so templates are argument-only.
+    if value and value[0] == "{executable}":
+        value = value[1:]
     for item in value:
         for match in _PLACEHOLDER_RE.finditer(item):
             if match.group(1) not in ALLOWED_PLACEHOLDERS:
@@ -231,13 +234,26 @@ def load_harness_manifests(directory: Path, *, strict: bool = True) -> dict[str,
 
 
 def bundled_manifests_dir() -> Path:
-    """Locate the `harnesses/` directory shipped with the repo or package."""
+    """Locate the bundled starter manifests (`ocx/harnesses_data`, packaged in the wheel).
+
+    Falls back to a repo-root `harnesses/` directory when the packaged one is missing.
+    """
     here = Path(__file__).resolve()
-    candidates = (here.parent / "harnesses", here.parents[2] / "harnesses")
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
-    return candidates[-1]
+    packaged = here.parent / "harnesses_data"
+    if packaged.is_dir():
+        return packaged
+    repo_root = here.parents[2] / "harnesses"
+    return repo_root if repo_root.is_dir() else packaged
+
+
+def _active_profile_harness_dir() -> Path | None:
+    """Harness dir of the active WorkspaceProfile (ContextVar), if one is activated."""
+    from .workspace_profiles import get_active_workspace_profile
+
+    profile = get_active_workspace_profile()
+    if profile is None:
+        return None
+    return Path(profile.config_path).parent / "harnesses"
 
 
 def default_manifest_dirs(
@@ -248,16 +264,21 @@ def default_manifest_dirs(
     """Return manifest directories ordered lowest to highest precedence (later wins).
 
     Order: bundled (optional), `~/.config/pitloop/harnesses`, the active profile's
-    `harnesses/`, `$PITLOOP_HARNESS_DIR`, then `extra_dirs`.
+    `harnesses/` (the activated WorkspaceProfile first, else `$PITLOOP_PROFILE`),
+    `$PITLOOP_HARNESS_DIR`, then `extra_dirs`.
     """
     dirs: list[Path] = []
     if include_bundled:
         dirs.append(bundled_manifests_dir())
     config_root = Path.home() / ".config" / "pitloop"
     dirs.append(config_root / "harnesses")
-    profile = os.environ.get(PROFILE_ENV, "").strip()
-    if profile and HARNESS_NAME_RE.match(profile):
-        dirs.append(config_root / "profiles" / profile / "harnesses")
+    active_dir = _active_profile_harness_dir()
+    if active_dir is not None:
+        dirs.append(active_dir)
+    else:
+        profile = os.environ.get(PROFILE_ENV, "").strip()
+        if profile and HARNESS_NAME_RE.match(profile):
+            dirs.append(config_root / "profiles" / profile / "harnesses")
     env_dir = os.environ.get(MANIFEST_DIR_ENV, "").strip()
     if env_dir:
         dirs.append(Path(env_dir).expanduser())

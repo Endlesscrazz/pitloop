@@ -4,4 +4,4 @@ name = "goose"
 family = "goose"
 executable = "goose"
 default_model = "goose-default"
-argv_template = ["{executable}", "run", "--text", "{prompt}"]
+argv_template = ["run", "--text", "{prompt}"]

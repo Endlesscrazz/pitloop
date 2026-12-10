@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from .adapters import build_worker_env
 from .evals import _load_task_cuts, _parse_iso_ts
+from .harness_manifests import render_argv_template
 from .harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, is_executable_available,
     resolve_harness_spec, select_opposite_family_critic,
@@ -666,20 +667,24 @@ def build_critic_command(
             raise CriticError(
                 f"Custom critic reviewer {reviewer!r} does not define critic_argv_template"
             )
-        expanded: list[str] = []
+        selected: list[str] = []
         used_prompt_placeholder = False
         for tok in spec.critic_argv_template:
             if "{prompt}" in tok:
                 used_prompt_placeholder = True
             if not model_args and "{model}" in tok:
-                if expanded and expanded[-1] == "--model":
-                    expanded.pop()
+                if selected and selected[-1] in ("--model", "-m"):
+                    selected.pop()
                 continue
-            expanded.append(
-                tok.replace("{model}", model or "")
-                .replace("{cwd}", str(worktree))
-                .replace("{prompt}", prompt)
-            )
+            selected.append(tok.replace("{cwd}", "{worktree}"))
+        expanded = render_argv_template(
+            selected,
+            executable=spec.executable,
+            model=model or "",
+            prompt=prompt,
+            worktree=str(worktree),
+            effort="high",
+        )
         if not use_stdin and not used_prompt_placeholder:
             expanded.append(prompt)
         return [spec.executable, *expanded]

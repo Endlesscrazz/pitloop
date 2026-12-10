@@ -1,9 +1,13 @@
+from dataclasses import replace
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
 
+from ocx.adapters import CustomHarnessAdapter, get_adapter
+from ocx.critic import CriticError, build_critic_command
 from ocx.harness_manifests import (
     HarnessManifestError,
     bundled_manifests_dir,
@@ -21,6 +25,8 @@ from ocx.harnesses import (
     resolve_profile_model,
     select_opposite_family_critic,
 )
+from ocx.schema import TaskContract
+from ocx.workspace_profiles import activate_workspace_profile, _build_profile
 
 MINIMAL = """
 [harness]
@@ -64,9 +70,19 @@ class BundledManifestTests(IsolatedEnvTestCase):
     def load(self, name: str) -> HarnessSpec:
         return load_harness_manifest(bundled_manifests_dir() / f"{name}.toml")
 
-    def test_bundled_dir_has_four_manifests(self):
-        names = sorted(p.stem for p in bundled_manifests_dir().glob("*.toml"))
-        self.assertEqual(names, ["aider", "goose", "ollama", "opencode"])
+    def test_bundled_dir_is_inside_the_ocx_package(self):
+        import ocx
+
+        bundled = bundled_manifests_dir().resolve()
+        self.assertTrue(bundled.is_dir())
+        self.assertTrue(bundled.is_relative_to(Path(ocx.__file__).resolve().parent))
+
+    def test_each_starter_manifest_is_present_and_valid(self):
+        present = {p.stem for p in bundled_manifests_dir().glob("*.toml")}
+        for name in ("aider", "opencode", "goose", "ollama"):
+            with self.subTest(name=name):
+                self.assertIn(name, present)
+                self.assertEqual(self.load(name).name, name)
 
     def test_aider(self):
         spec = self.load("aider")
@@ -75,37 +91,43 @@ class BundledManifestTests(IsolatedEnvTestCase):
         self.assertEqual(spec.herdr_kind, "aider")
         self.assertEqual(spec.auth_env_vars, ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"))
         self.assertEqual(spec.argv_template,
-                         ("{executable}", "--model", "{model}", "--yes-always", "--message", "{prompt}"))
+                         ("--model", "{model}", "--yes-always", "--message", "{prompt}"))
         self.assertEqual(spec.critic_argv_template,
-                         ("{executable}", "--model", "{model}", "--no-auto-commits", "--message", "{prompt}"))
+                         ("--model", "{model}", "--no-auto-commits", "--message", "{prompt}"))
 
     def test_opencode(self):
         spec = self.load("opencode")
         self.assertEqual((spec.family, spec.executable, spec.default_model),
                          ("opencode", "opencode", "opencode-default"))
-        self.assertEqual(spec.argv_template, ("{executable}", "run", "-m", "{model}", "{prompt}"))
+        self.assertEqual(spec.argv_template, ("run", "-m", "{model}", "{prompt}"))
         self.assertEqual(spec.critic_argv_template, ())
 
     def test_goose(self):
         spec = self.load("goose")
         self.assertEqual((spec.family, spec.executable, spec.default_model),
                          ("goose", "goose", "goose-default"))
-        self.assertEqual(spec.argv_template, ("{executable}", "run", "--text", "{prompt}"))
+        self.assertEqual(spec.argv_template, ("run", "--text", "{prompt}"))
 
     def test_ollama(self):
         spec = self.load("ollama")
         self.assertEqual((spec.family, spec.executable, spec.default_model),
                          ("local", "ollama", "qwen2.5-coder:32b"))
         self.assertEqual(spec.optional_auth_env_vars, ("OLLAMA_HOST",))
-        self.assertEqual(spec.argv_template, ("{executable}", "run", "{model}", "{prompt}"))
+        self.assertEqual(spec.argv_template, ("run", "{model}", "{prompt}"))
 
     def test_render_bundled_templates(self):
         spec = self.load("aider")
         argv = render_argv_template(spec.argv_template, executable="aider", model="sonnet", prompt="fix it")
-        self.assertEqual(argv, ["aider", "--model", "sonnet", "--yes-always", "--message", "fix it"])
+        self.assertEqual(argv, ["--model", "sonnet", "--yes-always", "--message", "fix it"])
         spec = self.load("ollama")
         argv = render_argv_template(spec.argv_template, executable="ollama", model="qwen2.5-coder:32b", prompt="hi")
-        self.assertEqual(argv, ["ollama", "run", "qwen2.5-coder:32b", "hi"])
+        self.assertEqual(argv, ["run", "qwen2.5-coder:32b", "hi"])
+
+    def test_bundled_templates_have_no_executable_placeholder(self):
+        for name in ("aider", "opencode", "goose", "ollama"):
+            spec = self.load(name)
+            for tpl in (spec.argv_template, spec.restricted_argv_template, spec.critic_argv_template):
+                self.assertNotIn("{executable}", tpl)
 
     def test_load_directory_strict(self):
         specs = load_harness_manifests(bundled_manifests_dir())
@@ -220,6 +242,13 @@ class MalformedManifestTests(IsolatedEnvTestCase):
         self.check_bad(self.base() + "\n[effort]\ncheap = 'extreme'\n")
         self.check_bad(self.base() + "\n[alias_models]\nfast = ''\n")
         self.check_bad(self.base() + "\n[alias_models]\nFast = 'x'\n")
+
+    def test_leading_executable_placeholder_is_stripped(self):
+        text = self.base('argv_template = ["{executable}", "run", "{prompt}"]\n'
+                         'critic_argv_template = ["{executable}", "{prompt}"]')
+        spec = load_harness_manifest(_write(self.tmp, "lead.toml", text))
+        self.assertEqual(spec.argv_template, ("run", "{prompt}"))
+        self.assertEqual(spec.critic_argv_template, ("{prompt}",))
 
     def test_valid_optional_tables(self):
         text = self.base('aliases = ["zz"]\npreferred_critics = ["claude"]\nherdr_kind = "custom"') + (
@@ -391,6 +420,187 @@ class PrecedenceTests(IsolatedEnvTestCase):
         _write(envdir, "goose.toml", MINIMAL.format(name="goose", family="envfam"))
         os.environ["PITLOOP_HARNESS_DIR"] = str(envdir)
         self.assertEqual(build_registry(include_bundled_manifests=True)["goose"].family, "envfam")
+
+
+class EndToEndAdapterTests(IsolatedEnvTestCase):
+    PROMPT = "Fix {worktree} now"
+    PLACEHOLDER_RE = re.compile(r"\{[a-z_]+\}")
+
+    def setUp(self):
+        super().setUp()
+        self.custom = build_registry(include_bundled_manifests=True)
+
+    def contract(self, **changes):
+        return replace(TaskContract(
+            task_id="task-001", project="repo-alpha", repo_root="/work/repo-alpha",
+            goal="Implement the requested task.",
+        ), **changes)
+
+    def plan(self, harness: str, model: str | None = None, **kwargs):
+        adapter = get_adapter(harness, custom_harnesses=self.custom)
+        self.assertIsInstance(adapter, CustomHarnessAdapter)
+        return adapter.build_launch_plan(
+            self.contract(model=model), prompt_text=self.PROMPT, base_env={}, **kwargs,
+        )
+
+    def assertClean(self, argv, executable):
+        self.assertEqual(argv[0], executable)
+        self.assertEqual(list(argv).count(executable), 1)
+        self.assertNotIn("{executable}", argv)
+        for tok in argv[:-1]:
+            self.assertIsNone(self.PLACEHOLDER_RE.search(tok), tok)
+
+    def test_aider_launch_plan(self):
+        plan = self.plan("aider")
+        self.assertEqual(plan.argv, ("aider", "--model", "sonnet", "--yes-always", "--message", self.PROMPT))
+        self.assertEqual(plan.herdr_args, plan.argv[1:])
+        self.assertClean(plan.argv, "aider")
+
+    def test_aider_explicit_model_and_auto_model(self):
+        self.assertEqual(self.plan("aider", "gpt-x").argv[:3], ("aider", "--model", "gpt-x"))
+        auto = self.plan("aider", "auto")
+        self.assertEqual(auto.argv, ("aider", "--yes-always", "--message", self.PROMPT))
+
+    def test_opencode_launch_plan(self):
+        plan = self.plan("opencode")
+        self.assertEqual(plan.argv, ("opencode", "run", "-m", "opencode-default", self.PROMPT))
+        self.assertClean(plan.argv, "opencode")
+        self.assertEqual(self.plan("opencode", "auto").argv, ("opencode", "run", self.PROMPT))
+
+    def test_goose_launch_plan(self):
+        plan = self.plan("goose")
+        self.assertEqual(plan.argv, ("goose", "run", "--text", self.PROMPT))
+        self.assertClean(plan.argv, "goose")
+
+    def test_ollama_launch_plan(self):
+        plan = self.plan("ollama")
+        self.assertEqual(plan.argv, ("ollama", "run", "qwen2.5-coder:32b", self.PROMPT))
+        self.assertClean(plan.argv, "ollama")
+        self.assertEqual(plan.herdr_kind, "ollama")
+
+    def test_all_declared_placeholders_are_substituted(self):
+        d = self.tmp / "ph"
+        d.mkdir()
+        _write(d, "ph.toml", MINIMAL.format(name="ph", family="phf") +
+               'argv_template = ["--m", "{model}", "--cd", "{worktree}", "--pf", "{prompt_file}", "--e", "{effort}", "{prompt}"]\n')
+        self.custom = build_registry(manifest_dirs=[d])
+        plan = self.plan("ph", "m9", prompt_path=Path("/tmp/p.md"), effort="medium")
+        self.assertEqual(plan.argv, (
+            "ph", "--m", "m9", "--cd", "/work/repo-alpha", "--pf", "/tmp/p.md", "--e", "medium", self.PROMPT,
+        ))
+
+    def test_legacy_cwd_placeholder_still_works(self):
+        spec = HarnessSpec(name="acme", family="custom", executable="acme-cli", default_model="a1",
+                           herdr_kind="acme", argv_template=("--cwd", "{cwd}", "{prompt}"))
+        plan = CustomHarnessAdapter(spec).build_launch_plan(self.contract(), prompt_text="p", base_env={})
+        self.assertEqual(plan.argv, ("acme-cli", "--cwd", "/work/repo-alpha", "p"))
+
+    def test_aider_critic_command(self):
+        argv = build_critic_command("aider", "sonnet", Path("/work/wt"), self.PROMPT,
+                                    custom_harnesses=self.custom)
+        self.assertEqual(argv, ["aider", "--model", "sonnet", "--no-auto-commits", "--message", self.PROMPT])
+        self.assertClean(argv, "aider")
+
+    def test_critic_command_auto_model_drops_model_flag(self):
+        argv = build_critic_command("aider", "auto", Path("/work/wt"), self.PROMPT,
+                                    custom_harnesses=self.custom)
+        self.assertEqual(argv, ["aider", "--no-auto-commits", "--message", self.PROMPT])
+
+    def test_critic_command_substitutes_worktree_and_effort(self):
+        d = self.tmp / "cr"
+        d.mkdir()
+        _write(d, "cr.toml", MINIMAL.format(name="cr", family="crf") +
+               'critic_argv_template = ["--cd", "{worktree}", "-e", "{effort}", "-m", "{model}", "{prompt}"]\n')
+        argv = build_critic_command("cr", "m1", Path("/work/wt"), "go", custom_harnesses=build_registry(manifest_dirs=[d]))
+        self.assertEqual(argv, ["cr", "--cd", "/work/wt", "-e", "high", "-m", "m1", "go"])
+
+    def test_manifest_without_critic_template_is_rejected_as_critic(self):
+        for name in ("opencode", "goose", "ollama"):
+            with self.subTest(name=name), self.assertRaises(CriticError):
+                build_critic_command(name, "m", Path("/work/wt"), "p", custom_harnesses=self.custom)
+
+
+class ActiveProfileDiscoveryTests(IsolatedEnvTestCase):
+    def test_activated_profile_harness_dir_is_discovered_without_env(self):
+        home = Path(os.environ["HOME"])
+        profile = _build_profile("acme", {}, home=home, is_default=False)
+        pdir = profile.config_path.parent / "harnesses"
+        pdir.mkdir(parents=True)
+        _write(pdir, "prof.toml", MINIMAL.format(name="prof", family="proffam"))
+        self.assertNotIn("PITLOOP_PROFILE", os.environ)
+        self.assertNotIn("prof", build_registry(manifest_dirs=default_manifest_dirs()))
+        with activate_workspace_profile(profile):
+            self.assertIn(pdir, default_manifest_dirs())
+            self.assertEqual(discover_manifest_specs()["prof"].family, "proffam")
+            self.assertIn("prof", build_registry(manifest_dirs=default_manifest_dirs()))
+        self.assertNotIn(pdir, default_manifest_dirs())
+
+    def test_active_profile_wins_over_env_profile(self):
+        home = Path(os.environ["HOME"])
+        profile = _build_profile("acme", {}, home=home, is_default=False)
+        os.environ["PITLOOP_PROFILE"] = "other"
+        with activate_workspace_profile(profile):
+            dirs = default_manifest_dirs()
+        self.assertIn(profile.config_path.parent / "harnesses", dirs)
+        self.assertNotIn(home / ".config" / "pitloop" / "profiles" / "other" / "harnesses", dirs)
+
+
+class CustomAliasPrecedenceTests(IsolatedEnvTestCase):
+    def manifest_dir(self, alias_owner: str = "zed") -> Path:
+        d = self.tmp / "m"
+        d.mkdir(exist_ok=True)
+        _write(d, "zed.toml", MINIMAL.format(name=alias_owner, family="zfam").replace(
+            "[harness]\n", '[harness]\naliases = ["shared"]\n', 1))
+        return d
+
+    def test_custom_alias_beats_manifest_alias(self):
+        d = self.manifest_dir()
+        custom = {"mine": HarnessSpec(name="mine", family="mfam", executable="mine", default_model="x",
+                                      herdr_kind="mine", aliases=("shared",))}
+        registry = build_registry(custom, manifest_dirs=[d])
+        self.assertEqual(registry["zed"].aliases, ())
+        spec, _ = resolve_harness_spec("shared", custom={**registry})
+        self.assertEqual(spec.name, "mine")
+
+    def test_custom_raw_dict_alias_beats_manifest_alias(self):
+        d = self.manifest_dir()
+        raw = {"mine": {"family": "mfam", "executable": "mine", "default_model": "x", "aliases": ["shared"]}}
+        registry = build_registry(raw, manifest_dirs=[d])
+        self.assertEqual(registry["zed"].aliases, ())
+        self.assertEqual(registry["mine"].aliases, ("shared",))
+        spec, _ = resolve_harness_spec("shared", custom={**registry})
+        self.assertEqual(spec.name, "mine")
+
+    def test_custom_name_beats_manifest_alias(self):
+        d = self.manifest_dir()
+        custom = {"shared": HarnessSpec(name="shared", family="sfam", executable="shared",
+                                        default_model="x", herdr_kind="shared")}
+        registry = build_registry(custom, manifest_dirs=[d])
+        self.assertEqual(registry["zed"].aliases, ())
+        self.assertEqual(resolve_harness_spec("shared", custom={**registry})[0].name, "shared")
+
+    def test_custom_name_replaces_manifest_and_drops_its_aliases(self):
+        d = self.manifest_dir()
+        custom = {"zed": HarnessSpec(name="zed", family="cfam", executable="zed", default_model="x",
+                                     herdr_kind="zed")}
+        registry = build_registry(custom, manifest_dirs=[d])
+        self.assertEqual(registry["zed"].family, "cfam")
+        with self.assertRaises(ValueError):
+            resolve_harness_spec("shared", custom={**registry})
+
+    def test_ambiguous_custom_vs_builtin_alias_is_rejected_with_manifests(self):
+        d = self.manifest_dir()
+        custom = {"mine": HarnessSpec(name="mine", family="mfam", executable="mine", default_model="x",
+                                      herdr_kind="mine", aliases=("sonnet",))}
+        with self.assertRaises(ValueError):
+            build_registry(custom, manifest_dirs=[d])
+
+    def test_two_custom_specs_sharing_an_alias_are_rejected_with_manifests(self):
+        d = self.manifest_dir()
+        custom = {n: HarnessSpec(name=n, family=n + "f", executable=n, default_model="x",
+                                 herdr_kind=n, aliases=("dup",)) for n in ("c1", "c2")}
+        with self.assertRaises(ValueError):
+            build_registry(custom, manifest_dirs=[d])
 
 
 if __name__ == "__main__":

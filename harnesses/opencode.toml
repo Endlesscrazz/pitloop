@@ -1,7 +1,0 @@
-# OpenCode: terminal coding agent.
-[harness]
-name = "opencode"
-family = "opencode"
-executable = "opencode"
-default_model = "opencode-default"
-argv_template = ["{executable}", "run", "-m", "{model}", "{prompt}"]

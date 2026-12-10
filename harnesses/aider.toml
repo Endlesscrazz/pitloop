@@ -1,9 +1,0 @@
-# Aider: AI pair-programming CLI.
-[harness]
-name = "aider"
-family = "aider"
-executable = "aider"
-default_model = "sonnet"
-auth_env_vars = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
-argv_template = ["{executable}", "--model", "{model}", "--yes-always", "--message", "{prompt}"]
-critic_argv_template = ["{executable}", "--model", "{model}", "--no-auto-commits", "--message", "{prompt}"]
