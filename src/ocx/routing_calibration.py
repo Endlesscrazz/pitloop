@@ -79,14 +79,14 @@ def _collect(connection, project, tier, custom):
                 elif ev[0] not in ("ready_to_merge", None):
                     continue
         records.append((proj, tier_i, lane, state != "failed", int(r_rounds or 0),
-                        tok.get((proj, tid, lane), 0)))
+                        tok.get((proj, tid, lane))))
     return records
 
 
 def _bucket(recs, min_runs):
     n = len(recs)
     passed = sum(1 for r in recs if r[0])
-    toks = [r[2] for r in recs if r[2] > 0]
+    toks = [r[2] for r in recs if r[2] is not None]  # key present = observed, even if 0
     return {
         "n_runs": n,
         "passed_runs": passed,
@@ -99,11 +99,19 @@ def _bucket(recs, min_runs):
 
 
 def _score(buckets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    known = [b["mean_tokens"] for b in buckets.values() if b["mean_tokens"]]
+    known = [b["mean_tokens"] for b in buckets.values() if b["mean_tokens"] is not None]
     best = min(known) if known else None
     out = []
     for harness, b in buckets.items():
-        tok_c = min(1.0, max(0.0, best / b["mean_tokens"])) if best and b["mean_tokens"] else 0.5
+        mean = b["mean_tokens"]
+        if mean is None:
+            tok_c = 0.5
+        elif mean == 0.0:
+            tok_c = 1.0
+        elif best == 0.0:
+            tok_c = 1.0 / (1.0 + mean)
+        else:
+            tok_c = min(1.0, max(0.0, best / mean))
         rounds_c = max(0.0, 1.0 - b["mean_review_rounds"] / 4.0)
         composite = round(W_PASS * b["pass_rate"] + W_ROUNDS * rounds_c + W_TOKENS * tok_c, 4)
         out.append({"harness": harness, **b, "composite_score": composite})

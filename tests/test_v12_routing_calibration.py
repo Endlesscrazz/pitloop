@@ -110,6 +110,47 @@ class CalibrateTests(unittest.TestCase):
             _task(self.conn, "q", "codex", rounds=1, tokens=100)
         self.assertEqual(calibrate_routing(self.conn)["recommendations"]["q"]["recommended_executor"], "codex")
 
+    def _scores(self, project="p"):
+        rows = calibrate_routing(self.conn)["recommendations"][project]["scores"]
+        return rows, {r["harness"]: r for r in rows}
+
+    def test_fewer_review_rounds_wins_strictly(self) -> None:
+        for _ in range(3):
+            _task(self.conn, "p", "claude", rounds=2, tokens=100)
+            _task(self.conn, "p", "codex", rounds=0, tokens=100)
+        rows, by = self._scores()
+        self.assertEqual(by["claude"]["pass_rate"], by["codex"]["pass_rate"])
+        self.assertGreater(by["codex"]["composite_score"], by["claude"]["composite_score"])
+        self.assertEqual(rows[0]["harness"], "codex")
+
+    def test_zero_token_runs_are_observed(self) -> None:
+        for t in (0, 0, 300):
+            _task(self.conn, "p", "codex", rounds=1, tokens=t)
+        for _ in range(3):
+            _task(self.conn, "p", "claude", rounds=1, tokens=150)
+        rows, by = self._scores()
+        self.assertEqual(by["codex"]["mean_tokens"], 100.0)
+        self.assertEqual(by["claude"]["mean_tokens"], 150.0)
+        self.assertGreater(by["codex"]["composite_score"], by["claude"]["composite_score"])
+        self.assertEqual(rows[0]["harness"], "codex")
+
+    def test_all_zero_tokens_beat_positive_peer(self) -> None:
+        for _ in range(3):
+            _task(self.conn, "p", "codex", rounds=1, tokens=0)
+            _task(self.conn, "p", "claude", rounds=1, tokens=50)
+        rows, by = self._scores()
+        self.assertEqual(by["codex"]["mean_tokens"], 0.0)
+        self.assertGreater(by["codex"]["composite_score"], by["claude"]["composite_score"])
+        self.assertEqual(rows[0]["harness"], "codex")
+
+    def test_smaller_positive_mean_beats_larger_when_peer_is_zero(self) -> None:
+        for _ in range(3):
+            _task(self.conn, "p", "agy", rounds=1, tokens=0)
+            _task(self.conn, "p", "claude", rounds=1, tokens=50)
+            _task(self.conn, "p", "codex", rounds=1, tokens=500)
+        _, by = self._scores()
+        self.assertGreater(by["claude"]["composite_score"], by["codex"]["composite_score"])
+
     def test_superseded_tokens_excluded(self) -> None:
         for _ in range(3):
             _task(self.conn, "p", "claude", tokens=500)
