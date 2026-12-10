@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from typing import Any, Literal
 
+from .adapters import build_headless_argv
 from .schema import BackendHandle, LaunchPlan
 from .workspace_profiles import worker_profile_env
 
@@ -343,7 +344,8 @@ class SubprocessBackend(RuntimeBackend):
     ) -> BackendHandle:
         try:
             process = self._popen(
-                plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=not wait,
+                build_headless_argv(plan), cwd=plan.cwd, env=plan.env,
+                start_new_session=not wait, stdin=subprocess.DEVNULL,
             )
             if wait:
                 process.wait()

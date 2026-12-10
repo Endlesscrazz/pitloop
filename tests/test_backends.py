@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 from ocx.backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, RuntimeBackend, SubprocessBackend, select_backend,
 )
-from ocx.schema import LaunchPlan
+from ocx.adapters import ClaudeAdapter
+from ocx.schema import LaunchPlan, TaskContract
 
 
 def launch_plan(**changes):
@@ -255,12 +256,13 @@ class SubprocessBackendTests(unittest.TestCase):
         popen.assert_not_called()
 
     def test_detached_launch_returns_immediately(self):
-        plan = launch_plan()
+        plan = launch_plan(argv=("python3", "-c", "pass"))
         process = Mock(pid=4321, returncode=9)
         popen = Mock(return_value=process)
         handle = SubprocessBackend(popen=popen).launch(plan, task_id="task-001")
         popen.assert_called_once_with(
             plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=True,
+            stdin=subprocess.DEVNULL,
         )
         process.wait.assert_not_called()
         self.assertEqual(handle.backend, "subprocess")
@@ -270,7 +272,7 @@ class SubprocessBackendTests(unittest.TestCase):
         self.assertIn("task-001", handle.message)
 
     def test_wait_launch_reports_success_and_failure(self):
-        plan = launch_plan()
+        plan = launch_plan(argv=("python3", "-c", "pass"))
         for exit_code in (0, 7):
             with self.subTest(exit_code=exit_code):
                 process = Mock(pid=4321, returncode=None)
@@ -282,10 +284,41 @@ class SubprocessBackendTests(unittest.TestCase):
                 handle = SubprocessBackend(popen=popen).launch(plan, task_id="task-001", wait=True)
                 popen.assert_called_once_with(
                     plan.argv, cwd=plan.cwd, env=plan.env, start_new_session=False,
+                    stdin=subprocess.DEVNULL,
                 )
                 process.wait.assert_called_once_with()
                 self.assertEqual(handle.pid, 4321)
                 self.assertEqual(handle.exit_code, exit_code)
+
+    def test_claude_plan_launches_headless_with_devnull_stdin(self):
+        plan = ClaudeAdapter().build_launch_plan(
+            TaskContract(task_id="task-001", project="repo-alpha", repo_root="/work/repo-alpha", goal="g"),
+            prompt_text="Implement task-001.",
+        )
+        original_argv = plan.argv
+        for wait in (True, False):
+            with self.subTest(wait=wait):
+                process = Mock(pid=4321, returncode=0)
+                popen = Mock(return_value=process)
+                SubprocessBackend(popen=popen).launch(plan, task_id="task-001", wait=wait)
+                args, kwargs = popen.call_args
+                self.assertEqual(args[0][:5], ("claude", "-p", "--permission-mode", "bypassPermissions", "--model"))
+                self.assertEqual(args[0][-1], "Implement task-001.")
+                self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["start_new_session"], not wait)
+        self.assertEqual(plan.argv, original_argv)
+        self.assertNotIn("-p", plan.argv)
+
+    def test_codex_plan_launches_with_exec(self):
+        popen = Mock(return_value=Mock(pid=1, returncode=0))
+        plan = launch_plan()
+        SubprocessBackend(popen=popen).launch(plan, task_id="task-001")
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:2], ("codex", "exec"))
+        self.assertNotIn("--full-auto", argv)
+        self.assertEqual(argv.count("--approve-for-me"), 1)
+        self.assertEqual(argv.count("--sandbox"), 1)
+        self.assertEqual(argv[-1], "Implement task-001.")
 
     def test_launch_os_errors_are_backend_errors(self):
         for error in (FileNotFoundError("missing harness"), PermissionError("denied"), OSError("failed")):
