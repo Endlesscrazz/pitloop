@@ -520,3 +520,56 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
                 payload, rel = self._clean([], other_task=state)
                 rel.assert_not_called()
                 self.assertIs(payload["pane_released"], False)
+
+def _fake_herdr(sessions, sent=None):
+    """Return a Herdr runner serving {session: (tab_label, pane_id)} with one free shell pane each."""
+    def runner(cmd, **_kw):
+        cmd = list(cmd)
+        if sent is not None:
+            sent.append(cmd)
+        if cmd[:3] == ["herdr", "session", "list"]:
+            out = "name status\n" + "".join(f"{name} running\n" for name in sessions)
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        name = cmd[2]
+        label, pane = sessions[name]
+        verb = cmd[3:5]
+        if verb == ["tab", "list"]:
+            body = {"result": {"tabs": [{"tab_id": f"{name}:t1", "label": label}]}}
+        elif verb == ["pane", "list"]:
+            body = {"result": {"panes": [{"pane_id": pane, "tab_id": f"{name}:t1"}]}}
+        elif verb == ["pane", "read"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="user@host %\n", stderr="")
+        else:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+    return runner
+
+
+class ExecutorPoolSessionScopeTests(unittest.TestCase):
+    SESSIONS = {"alpha": ("1-alpha-executor-sessions", "a:p1"), "beta": ("5-executor-sessions", "b:p1")}
+
+    def _backend(self, sent, **kwargs):
+        return ExecutorPoolBackend(
+            tab_substr="executor-sessions", runner=_fake_herdr(self.SESSIONS, sent),
+            ocx_argv_builder=lambda pane: ["ocx2", "run", "task-001"], **kwargs,
+        )
+
+    def test_session_filter_picks_beta_and_never_touches_alpha(self):
+        sent = []
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            handle = self._backend(sent, session_filter="beta").launch(launch_plan(), task_id="task-001")
+        self.assertEqual(handle.pane_id, "b:p1")
+        self.assertFalse(any(c[:3] == ["herdr", "--session", "alpha"] for c in sent))
+        self.assertTrue(any(c[:5] == ["herdr", "--session", "beta", "pane", "run"] for c in sent))
+
+    def test_without_filter_alphabetical_first_session_wins(self):
+        sent = []
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            handle = self._backend(sent).launch(launch_plan(), task_id="task-001")
+        self.assertEqual(handle.pane_id, "a:p1")
+
+    def test_no_match_error_names_the_session(self):
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            with self.assertRaises(BackendError) as ctx:
+                self._backend([], session_filter="missing").launch(launch_plan(), task_id="task-001")
+        self.assertIn("'missing'", str(ctx.exception))

@@ -396,9 +396,20 @@ def resolve_pool_tab(tab_substr: str | None) -> str:
     return cleaned if cleaned else default_pool_tab()
 
 
+def resolve_pool_session(session_filter: str | None) -> str:
+    """Return the stripped session filter, falling back to $PITLOOP_POOL_SESSION (empty = all sessions)."""
+    cleaned = session_filter.strip() if isinstance(session_filter, str) else ""
+    return cleaned if cleaned else (os.environ.get("PITLOOP_POOL_SESSION") or "").strip()
+
+
+def _allowed_pool_sessions(effective_session: str) -> set[str]:
+    return {part.strip().lower() for part in effective_session.split(",") if part.strip()}
+
+
 def inspect_executor_pool(
     *,
     tab_substr: str | None = None,
+    session_filter: str | None = None,
     reserved_panes: set[str] | None = None,
     timeout_sec: float = 1.5,
     runner: Runner = subprocess.run,
@@ -408,8 +419,11 @@ def inspect_executor_pool(
     needle = effective_tab.strip().lower()
     if not needle:
         return []
+    allowed_sessions = _allowed_pool_sessions(resolve_pool_session(session_filter))
     slots: list[dict[str, Any]] = []
     for session_name in list_running_sessions(timeout_sec=timeout_sec, runner=runner):
+        if allowed_sessions and session_name.lower() not in allowed_sessions:
+            continue
         try:
             tres = runner(
                 ["herdr", "--session", session_name, "tab", "list"],
@@ -481,12 +495,14 @@ def inspect_executor_pool(
 def find_free_executor_pool_pane(
     *,
     tab_substr: str | None = None,
+    session_filter: str | None = None,
     reserved_panes: set[str] | None = None,
     timeout_sec: float = 1.5,
     runner: Runner = subprocess.run,
 ) -> tuple[dict[str, Any] | None, int]:
     slots = inspect_executor_pool(
         tab_substr=tab_substr,
+        session_filter=session_filter,
         reserved_panes=reserved_panes,
         timeout_sec=timeout_sec,
         runner=runner,
@@ -502,6 +518,7 @@ def release_executor_pool_pane(
     *,
     session: str | None = None,
     tab_substr: str | None = None,
+    session_filter: str | None = None,
     timeout_sec: float = 2.0,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
@@ -514,7 +531,9 @@ def release_executor_pool_pane(
     if not pane_id:
         return {"released": False, "reason": "empty_pane_id"}
     try:
-        slots = inspect_executor_pool(tab_substr=tab_substr, timeout_sec=timeout_sec, runner=runner)
+        slots = inspect_executor_pool(
+            tab_substr=tab_substr, session_filter=session_filter, timeout_sec=timeout_sec, runner=runner,
+        )
         slot = next(
             (s for s in slots if s.get("pane_id") == pane_id and (not session or s.get("session") == session)),
             None,

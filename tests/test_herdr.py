@@ -1,11 +1,15 @@
 """Herdr bridge tests with synthetic CLI responses."""
 
 import json
+import os
 import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ocx.herdr import (
+    find_free_executor_pool_pane,
+    inspect_executor_pool,
+    resolve_pool_session,
     release_executor_pool_pane,
     split_executor_pool_pane,
     read_agent_output,
@@ -203,6 +207,88 @@ class WorktreeIdentityTests(unittest.TestCase):
         ):
             with self.subTest(cwd=cwd):
                 self.assertIsNone(extract_worktree_identity(cwd))
+
+
+def _fake_herdr(sessions, sent=None):
+    """Return a Herdr runner serving {session: (tab_label, pane_id)} with one free shell pane each."""
+    def runner(cmd, **_kw):
+        cmd = list(cmd)
+        if sent is not None:
+            sent.append(cmd)
+        if cmd[:3] == ["herdr", "session", "list"]:
+            out = "name status\n" + "".join(f"{name} running\n" for name in sessions)
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        name = cmd[2]
+        label, pane = sessions[name]
+        verb = cmd[3:5]
+        if verb == ["tab", "list"]:
+            body = {"result": {"tabs": [{"tab_id": f"{name}:t1", "label": label}]}}
+        elif verb == ["pane", "list"]:
+            body = {"result": {"panes": [{"pane_id": pane, "tab_id": f"{name}:t1"}]}}
+        elif verb == ["pane", "read"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="user@host %\n", stderr="")
+        else:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+    return runner
+
+
+class PoolSessionScopeTests(unittest.TestCase):
+    SESSIONS = {
+        "alpha": ("1-alpha-executor-sessions", "a:p1"),
+        "beta": ("5-executor-sessions", "b:p1"),
+        "gamma": ("9-executor-sessions", "g:p1"),
+    }
+
+    def _sessions(self, **kwargs):
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            slots = inspect_executor_pool(runner=_fake_herdr(self.SESSIONS), **kwargs)
+        return {s["session"] for s in slots}
+
+    def test_unfiltered_scans_every_session(self):
+        self.assertEqual(self._sessions(), {"alpha", "beta", "gamma"})
+
+    def test_filter_returns_only_requested_session(self):
+        self.assertEqual(self._sessions(session_filter="beta"), {"beta"})
+
+    def test_filter_is_case_insensitive_exact_match(self):
+        self.assertEqual(self._sessions(session_filter="BETA"), {"beta"})
+        self.assertEqual(self._sessions(session_filter="bet"), set())
+
+    def test_comma_separated_filter(self):
+        self.assertEqual(self._sessions(session_filter="beta, gamma"), {"beta", "gamma"})
+
+    def test_filtered_out_sessions_are_never_queried(self):
+        sent = []
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            inspect_executor_pool(session_filter="beta", runner=_fake_herdr(self.SESSIONS, sent))
+        self.assertFalse(any(c[:3] == ["herdr", "--session", "alpha"] for c in sent))
+
+    def test_env_fallback_and_explicit_filter_wins(self):
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": "beta,gamma"}):
+            slots = inspect_executor_pool(runner=_fake_herdr(self.SESSIONS))
+            self.assertEqual({s["session"] for s in slots}, {"beta", "gamma"})
+            slots = inspect_executor_pool(session_filter="gamma", runner=_fake_herdr(self.SESSIONS))
+            self.assertEqual({s["session"] for s in slots}, {"gamma"})
+
+    def test_find_free_pane_skips_alphabetically_earlier_session(self):
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            slot, total = find_free_executor_pool_pane(session_filter="beta", runner=_fake_herdr(self.SESSIONS))
+        self.assertEqual((slot["session"], slot["pane_id"], total), ("beta", "b:p1", 1))
+
+    def test_resolve_pool_session(self):
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": " side "}):
+            self.assertEqual(resolve_pool_session(None), "side")
+            self.assertEqual(resolve_pool_session("  "), "side")
+            self.assertEqual(resolve_pool_session(" work "), "work")
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            self.assertEqual(resolve_pool_session(None), "")
+
+    def test_release_respects_session_filter(self):
+        sent = []
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
+            result = release_executor_pool_pane("a:p1", session_filter="beta", runner=_fake_herdr(self.SESSIONS, sent))
+        self.assertEqual(result, {"released": False, "reason": "not_a_pool_pane"})
 
 
 if __name__ == "__main__":

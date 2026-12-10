@@ -674,6 +674,8 @@ class OcxConfig:
     shunt_max_inline_prompt_bytes: int = 4096
     default_executor: ExecutorKind = "claude"
     default_tier: int = 2
+    default_pool_session: str = ""
+    default_pool_tab: str = ""
     projects: dict[str, dict[str, Any]] = field(default_factory=dict)
     container: ContainerSpec = field(default_factory=ContainerSpec)
     budgets: BudgetSpec = field(default_factory=BudgetSpec)
@@ -712,6 +714,10 @@ class OcxConfig:
             "review": self.review.to_dict(),
             "projects": dict(self.projects),
         }
+        if self.default_pool_session:
+            payload["defaults"]["pool_session"] = self.default_pool_session
+        if self.default_pool_tab:
+            payload["defaults"]["pool_tab"] = self.default_pool_tab
         if self.override.exclude_paths:
             payload["override"] = self.override.to_dict()
         if self.hooks != HooksSpec():

@@ -406,6 +406,7 @@ class ExecutorPoolBackend(RuntimeBackend):
         self,
         *,
         tab_substr: str | None = None,
+        session_filter: str | None = None,
         reserved_panes: set[str] | None = None,
         ocx_argv_builder: Callable[[str], list[str]] | None = None,
         runner: Callable[..., Any] = subprocess.run,
@@ -413,9 +414,10 @@ class ExecutorPoolBackend(RuntimeBackend):
         max_panes_per_tab: int = 4,
         auto_split: bool = True,
     ) -> None:
-        from .herdr import resolve_pool_tab
+        from .herdr import resolve_pool_session, resolve_pool_tab
 
         self.tab_substr = resolve_pool_tab(tab_substr)
+        self.session_filter = resolve_pool_session(session_filter)
         self.reserved_panes = set(reserved_panes or ())
         self._ocx_argv_builder = ocx_argv_builder
         self._runner = runner
@@ -426,7 +428,9 @@ class ExecutorPoolBackend(RuntimeBackend):
     def is_available(self) -> bool:
         from .herdr import inspect_executor_pool
 
-        return bool(inspect_executor_pool(tab_substr=self.tab_substr, runner=self._runner))
+        return bool(inspect_executor_pool(
+            tab_substr=self.tab_substr, session_filter=self.session_filter, runner=self._runner,
+        ))
 
     def launch(
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
@@ -437,13 +441,15 @@ class ExecutorPoolBackend(RuntimeBackend):
 
         slot, total = find_free_executor_pool_pane(
             tab_substr=self.tab_substr,
+            session_filter=self.session_filter,
             reserved_panes=self.reserved_panes,
             runner=self._runner,
         )
         if slot is None and total > 0 and self.auto_split:
             slot = split_executor_pool_pane(
                 inspect_executor_pool(
-                    tab_substr=self.tab_substr, reserved_panes=self.reserved_panes, runner=self._runner,
+                    tab_substr=self.tab_substr, session_filter=self.session_filter,
+                    reserved_panes=self.reserved_panes, runner=self._runner,
                 ),
                 max_panes_per_tab=self.max_panes_per_tab,
                 runner=self._runner,
@@ -452,9 +458,11 @@ class ExecutorPoolBackend(RuntimeBackend):
                 time.sleep(1.0)  # let the new shell reach its prompt
         if slot is None:
             if total == 0:
+                scope = f" in session(s) {self.session_filter!r}" if self.session_filter else ""
                 raise BackendError(
-                    f"No Herdr tabs matching {self.tab_substr!r} found "
-                    "(set PITLOOP_POOL_TAB or pass --pool-tab to match your executor tab label)."
+                    f"No Herdr tabs matching {self.tab_substr!r}{scope} found "
+                    "(set PITLOOP_POOL_TAB or pass --pool-tab to match your executor tab label; "
+                    "set PITLOOP_POOL_SESSION or pass --pool-session to scope the Herdr session)."
                 )
             raise BackendError(
                 f"All {total} executor pool panes in {self.tab_substr!r} are occupied; "

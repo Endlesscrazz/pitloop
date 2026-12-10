@@ -91,7 +91,7 @@ from .critic import (
 from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, render_insights_text
-from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_tab, send_agent_prompt
+from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import process_codex_notify, process_hook_stdin, render_claude_hook_config
 from .lessons import (
     LESSON_KINDS,
@@ -472,6 +472,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "subprocess", "container"), default="auto")
             command.add_argument("--pool", action="store_true", help="Launch into a free pre-split pane in the configured executor pool tab")
             command.add_argument("--pool-tab", default=None, help="Tab label substring for executor pool (default: $PITLOOP_POOL_TAB or executor-sessions)")
+            command.add_argument("--pool-session", default=None, help="Herdr session name(s) to scope the executor pool (comma-separated; default: defaults.pool_session or $PITLOOP_POOL_SESSION)")
             command.add_argument("--spawn", action="store_true", help="Spawn a new Herdr tab/split instead of running in this terminal")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
             command.add_argument("--herdr-mode", choices=("tab", "split"), default="tab")
@@ -482,7 +483,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--dry-run", action="store_true", help="Print launch plan without starting")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "pool":
-            command.add_argument("--tab", default=None, help="Tab label substring (default: $PITLOOP_POOL_TAB or executor-sessions)")
+            command.add_argument("--tab", default=None, help="Tab label substring (default: defaults.pool_tab, $PITLOOP_POOL_TAB or executor-sessions)")
+            command.add_argument("--pool-session", default=None, help="Herdr session name(s) to scope the pool (comma-separated; default: defaults.pool_session or $PITLOOP_POOL_SESSION)")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "event":
             command.add_argument("task_id", help="Task identifier")
@@ -2017,8 +2020,12 @@ def _run(arguments: argparse.Namespace) -> int:
                     cmd.extend(["--prompt-file", str(arguments.prompt_file)])
                 return cmd
 
+            effective_pool_session = resolve_pool_session(
+                getattr(arguments, "pool_session", None) or cfg.default_pool_session
+            )
             pool_backend = ExecutorPoolBackend(
-                tab_substr=resolve_pool_tab(getattr(arguments, "pool_tab", None)),
+                tab_substr=resolve_pool_tab(getattr(arguments, "pool_tab", None) or cfg.default_pool_tab),
+                session_filter=effective_pool_session,
                 reserved_panes=reserved_panes,
                 ocx_argv_builder=_build_pool_cmd,
             )
@@ -4175,8 +4182,10 @@ def _pool(arguments: argparse.Namespace) -> int:
             for t in tasks:
                 if t.herdr_pane_id and t.herdr_state != "closed" and t.herdr_pane_id not in by_pane:
                     by_pane[t.herdr_pane_id] = t
-    tab_substr = resolve_pool_tab(arguments.tab)
-    slots = inspect_executor_pool(tab_substr=tab_substr, reserved_panes=reserved)
+    pool_cfg = load_config(getattr(arguments, "config_path", None))
+    tab_substr = resolve_pool_tab(arguments.tab or pool_cfg.default_pool_tab)
+    pool_session = resolve_pool_session(getattr(arguments, "pool_session", None) or pool_cfg.default_pool_session)
+    slots = inspect_executor_pool(tab_substr=tab_substr, session_filter=pool_session, reserved_panes=reserved)
     for s in slots:
         if s.get("free"):
             continue

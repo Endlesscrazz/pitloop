@@ -142,6 +142,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     payload = _object(payload, "configuration")
     merged = OcxConfig().to_dict()
     merged.setdefault("harnesses", {})
+    merged["defaults"].setdefault("pool_session", "")
+    merged["defaults"].setdefault("pool_tab", "")
     merged.setdefault("override", {"exclude_paths": []})
     merged.setdefault("hooks", HooksSpec().to_dict())
     merged.setdefault("mcp", McpSpec().to_dict())
@@ -192,6 +194,10 @@ def _parse_config(payload: Any) -> OcxConfig:
     _integer(shunt["max_inline_prompt_bytes"], "shunt.max_inline_prompt_bytes", 0)
     _executor(defaults["executor"], "defaults.executor", merged["harnesses"])
     _integer(defaults["tier"], "defaults.tier", 1, 3)
+    for pool_key in ("pool_session", "pool_tab"):
+        if not isinstance(defaults[pool_key], str):
+            raise ValueError(f"defaults.{pool_key} must be a string")
+        defaults[pool_key] = defaults[pool_key].strip()
     for setting in ("image", "memory", "cpus", "network"):
         value = container[setting]
         if not isinstance(value, str) or not value.strip():
@@ -277,7 +283,9 @@ def _parse_config(payload: Any) -> OcxConfig:
         shunt_worker_harness=shunt["worker_harness"],
         shunt_max_inline_prompt_bytes=shunt["max_inline_prompt_bytes"],
         default_executor=defaults["executor"],
-        default_tier=defaults["tier"], projects=merged["projects"],
+        default_tier=defaults["tier"],
+        default_pool_session=defaults["pool_session"], default_pool_tab=defaults["pool_tab"],
+        projects=merged["projects"],
         container=ContainerSpec(**container), budgets=BudgetSpec(**budgets), harnesses=merged["harnesses"],
         allowed_subagent_families=allowed_families,
         routing_escalate_below=float(esc_rate),

@@ -321,6 +321,27 @@ class ConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, setting):
                         load_config(self.path)
 
+    def test_pool_scope_roundtrip_default_and_rejects_non_strings(self):
+        self.assertNotIn("pool_session", OcxConfig().to_dict()["defaults"])
+        self.assertNotIn("pool_tab", OcxConfig().to_dict()["defaults"])
+        self.write_config({"defaults": {"pool_session": " side ", "pool_tab": "executor-sessions"}})
+        config = load_config(self.path)
+        self.assertEqual((config.default_pool_session, config.default_pool_tab), ("side", "executor-sessions"))
+        save_config(config, self.path)
+        reloaded = load_config(self.path)
+        self.assertEqual((reloaded.default_pool_session, reloaded.default_pool_tab), ("side", "executor-sessions"))
+        self.assertEqual(reloaded.to_dict()["defaults"]["pool_session"], "side")
+        self.write_config({"defaults": {"pool_session": "  ", "pool_tab": ""}})
+        cleared = load_config(self.path)
+        self.assertEqual((cleared.default_pool_session, cleared.default_pool_tab), ("", ""))
+        self.assertNotIn("pool_session", cleared.to_dict()["defaults"])
+        for key in ("pool_session", "pool_tab"):
+            for value in (None, 3, True, ["side"]):
+                with self.subTest(key=key, value=value):
+                    self.write_config({"defaults": {key: value}})
+                    with self.assertRaisesRegex(ValueError, f"defaults\\.{key}"):
+                        load_config(self.path)
+
     def test_invalid_json_and_section_shapes(self):
         for raw in ("{broken", "[]", "null", '{"ui": []}', '{"shunt": null}',
                     '{"defaults": 2}', '{"projects": []}', '{"unknown": {}}', '{"ui": {"typo": 1}}'):
