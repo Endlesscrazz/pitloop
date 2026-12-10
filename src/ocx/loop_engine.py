@@ -135,6 +135,8 @@ class GoalEnvelope:
     critic_profile: str | None = None
     failover_executors: tuple[str, ...] = ()
     worker_watchdog_sec: float = 0.0
+    max_session_pct: float | None = None
+    max_weekly_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -233,6 +235,8 @@ def load_goal_envelope_toml(
     wall_clock_hours: float | None = None,
     base_sha: str,
     hook_set_hash: str,
+    max_session_pct: float | None = None,
+    max_weekly_pct: float | None = None,
 ) -> GoalEnvelope:
     """Load a goal.toml file and apply optional CLI spend/hours overrides."""
     raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
@@ -254,7 +258,22 @@ def load_goal_envelope_toml(
     raw_wave = _pick("wave_branch")
     wave_branch = str(raw_wave).strip() if raw_wave is not None else f"wave/{goal_id}"
 
+    def _pct(override: float | None, key: str) -> float | None:
+        raw_pct = override if override is not None else _pick(key)
+        if raw_pct is None:
+            return None
+        if isinstance(raw_pct, bool) or not isinstance(raw_pct, (int, float)):
+            raise EnvelopeValidationError(f"{key} must be a number in (0, 100], got {raw_pct!r}")
+        return float(raw_pct)
+
+    effective_session_pct = _pct(max_session_pct, "max_session_pct")
+    effective_weekly_pct = _pct(max_weekly_pct, "max_weekly_pct")
+    has_pct_cap = effective_session_pct is not None or effective_weekly_pct is not None
+
     raw_spend = spend_cap_usd if spend_cap_usd is not None else _pick("spend_cap_usd")
+    if raw_spend is None and has_pct_cap:
+        # A quota percentage cap bounds the loop, so the USD cap may be omitted.
+        raw_spend = 0.0
     if raw_spend is None:
         raise EnvelopeValidationError("spend_cap_usd is required (no default is allowed)")
     if isinstance(raw_spend, bool) or not isinstance(raw_spend, (int, float)):
@@ -370,6 +389,8 @@ def load_goal_envelope_toml(
         critic_profile=critic_profile,
         failover_executors=failover_executors,
         worker_watchdog_sec=worker_watchdog_sec,
+        max_session_pct=effective_session_pct,
+        max_weekly_pct=effective_weekly_pct,
     )
 
 
@@ -428,12 +449,28 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
     if not isinstance(envelope.hook_set_hash, str) or not envelope.hook_set_hash.strip():
         raise EnvelopeValidationError("hook_set_hash must be a non-empty string")
 
+    for pct_name in ("max_session_pct", "max_weekly_pct"):
+        pct = getattr(envelope, pct_name)
+        if pct is None:
+            continue
+        if (
+            isinstance(pct, bool)
+            or not isinstance(pct, (int, float))
+            or not math.isfinite(pct)
+            or not (0 < pct <= 100)
+        ):
+            raise EnvelopeValidationError(
+                f"{pct_name} must be a finite number in (0, 100], got {pct!r}"
+            )
+    has_pct_cap = envelope.max_session_pct is not None or envelope.max_weekly_pct is not None
+
     spend = envelope.spend_cap_usd
     if (
         isinstance(spend, bool)
         or not isinstance(spend, (int, float))
         or not math.isfinite(spend)
-        or spend <= 0
+        or spend < 0
+        or (spend == 0 and not has_pct_cap)
     ):
         raise EnvelopeValidationError(
             f"spend_cap_usd must be a finite positive number (no default), got {spend!r}"
@@ -1200,6 +1237,7 @@ def run_unattended_loop(
     now_iso_fn: Callable[[], str] | None = None,
     hook_hash_fn: Callable[[], str] | None = None,
     wall_clock_fn: Callable[[], float] = time.time,
+    quota_check_fn: Callable[[str], tuple[bool, str, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch."""
     validate_goal_envelope(envelope)
@@ -1209,6 +1247,21 @@ def run_unattended_loop(
     get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
     run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
     breakers = CircuitBreakerTracker(conn)
+
+    effective_quota_fn = quota_check_fn
+    if effective_quota_fn is None and (
+        envelope.max_session_pct is not None or envelope.max_weekly_pct is not None
+    ):
+        from .quota import QuotaEvaluator
+
+        _evaluator = QuotaEvaluator()
+
+        def effective_quota_fn(executor: str) -> tuple[bool, str, str | None]:
+            return _evaluator.check_executor(
+                executor,
+                max_session_pct=envelope.max_session_pct,
+                max_weekly_pct=envelope.max_weekly_pct,
+            )
 
     topo_order = _topological_order(envelope.tasks)
     tasks_by_id = {task.task_id: task for task in envelope.tasks}
@@ -1248,7 +1301,7 @@ def run_unattended_loop(
                 "stopped_wall_clock",
                 f"wall_clock_cap:{elapsed_active_sec:.1f}s>={envelope.wall_clock_sec:.1f}s",
             )
-        if spent_usd >= envelope.spend_cap_usd:
+        if envelope.spend_cap_usd > 0 and spent_usd >= envelope.spend_cap_usd:
             return (
                 "stopped_spend_cap",
                 f"spend_cap:{spent_usd:.4f}>={envelope.spend_cap_usd:.4f}",
@@ -1313,6 +1366,63 @@ def run_unattended_loop(
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
                     break
+
+            if effective_quota_fn is not None:
+                # Proactive quota gate: switch vendor BEFORE launching a worker.
+                gate_reasons: list[str] = []
+                gate_resets: list[str] = []
+                gate_origin = active_task.executor
+                quota_parked = False
+                while True:
+                    try:
+                        q_allowed, q_reason, q_reset = effective_quota_fn(active_task.executor)
+                    except Exception as error:  # fail closed: unreadable quota never launches
+                        q_allowed = False
+                        q_reason = f"quota_check_error:{type(error).__name__}"
+                        q_reset = None
+                    if q_allowed:
+                        break
+                    gate_reasons.append(q_reason)
+                    if q_reset:
+                        gate_resets.append(q_reset)
+                    next_exec = select_failover_executor(
+                        active_task.executor, envelope.failover_executors, tried_executors
+                    )
+                    if next_exec is None:
+                        quota_parked = True
+                        break
+                    tried_executors.append(next_exec)
+                    active_task = replace(active_task, executor=next_exec)
+                if quota_parked:
+                    now_iso = get_now_iso()
+                    reset_text = f" resetsAt={min(gate_resets)}" if gate_resets else ""
+                    reason_text = f"quota_cap_reached: {'; '.join(gate_reasons)[:300]}{reset_text}"
+                    breakers.record_hard_trip(
+                        run_id, task.task_id, "quota_cap_reached", reason_text, now_iso
+                    )
+                    task_park_reason = reason_text
+                    break
+                if active_task.executor != gate_origin:
+                    now_iso = get_now_iso()
+                    takeover = (
+                        f"The previous harness '{gate_origin}' reached its subscription quota "
+                        f"cap. You are '{active_task.executor}' taking over: resume cleanly "
+                        "from the existing worktree state and do not redo completed work."
+                    )
+                    if round_num > 1:
+                        feedback = f"{takeover}\n\n{feedback}" if feedback else takeover
+                    record_failover_checkpoint(
+                        conn,
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        round_num=round_num,
+                        from_executor=gate_origin,
+                        to_executor=active_task.executor,
+                        reason="; ".join(gate_reasons)[:300],
+                        last_tree_hash=prev_tree_hash,
+                        feedback=takeover,
+                        created_at=now_iso,
+                    )
 
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0

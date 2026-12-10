@@ -373,6 +373,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("goal", "Create, update, link, and inspect goal rollups across tasks"),
         ("profile", "Validate, apply (dry-run by default), sync, inspect, or eject a portable profile"),
         ("loop", "Validate, inspect, or stop bounded unattended wave loop runs"),
+        ("quota", "Show CodexBar subscription quota (5h session and 7d weekly) per provider"),
         ("learn", "Mine repeated review blockers, retrieve JIT lessons, approve/dismiss, or prune"),
         ("hook", "Fail-open universal harness hook handler"),
         ("mcp", "Serve Pitloop tools over MCP stdio"),
@@ -889,6 +890,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
             l_start.add_argument("--hook", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable)")
             l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. codex,gemini)")
+            l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
+            l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--watchdog-sec", dest="watchdog_sec", type=float, default=None, help="Worker heartbeat watchdog in seconds (0 disables)")
             l_start.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
             l_start.add_argument("--json", action="store_true", help="Print JSON")
@@ -903,6 +906,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_stop.add_argument("run_id", help="Loop run ID to stop")
             l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
             l_stop.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "quota":
+            command.add_argument("--provider", default=None, help="CodexBar provider or executor alias (e.g. claude, codex)")
+            command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "learn":
             command.add_argument("--mine", action="store_true", help="Mine repeated review blockers (>=2 tasks) into proposals")
             command.add_argument("--min-occurrences", type=int, default=2, help="Minimum distinct tasks before proposing a lesson (default: 2)")
@@ -4967,6 +4973,33 @@ def _profile(arguments: argparse.Namespace) -> int:
     raise ProfileError(f"Unknown profile action: {action}")
 
 
+def _quota(arguments: argparse.Namespace) -> int:
+    from .quota import executor_provider, fetch_codexbar_quotas
+
+    requested = getattr(arguments, "provider", None)
+    provider = None
+    if requested:
+        provider = executor_provider(requested) or str(requested).strip().lower()
+    quotas, error = fetch_codexbar_quotas(providers=[provider] if provider else None)
+    rows = [quotas[name].to_dict() for name in sorted(quotas)]
+    if arguments.json:
+        print(json.dumps({"providers": rows, "error": error}, ensure_ascii=False))
+    elif error:
+        print(f"Quota unavailable: {error}", file=sys.stderr)
+    else:
+        def _pct(value: Any) -> str:
+            return "n/a" if value is None else f"{value:.1f}%"
+
+        print(f"{'provider':<14} | {'5h %':>7} | {'7d %':>7} | resets_at")
+        for row in rows:
+            resets = row["session_resets_at"] or row["weekly_resets_at"] or "n/a"
+            print(
+                f"{row['provider']:<14} | {_pct(row['session_pct']):>7} | "
+                f"{_pct(row['weekly_pct']):>7} | {resets}"
+            )
+    return 1 if error else 0
+
+
 def _loop(arguments: argparse.Namespace) -> int:
     action = arguments.loop_action
     if action == "start":
@@ -5005,6 +5038,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             wall_clock_hours=arguments.wall_clock_hours,
             base_sha=base_sha,
             hook_set_hash=hook_hash,
+            max_session_pct=getattr(arguments, "max_session_pct", None),
+            max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
         )
         overrides: dict[str, Any] = {}
         if getattr(arguments, "failover", None) is not None:
@@ -5025,6 +5060,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             "wave_branch": envelope.wave_branch,
             "base_sha": envelope.base_sha,
             "spend_cap_usd": envelope.spend_cap_usd,
+            "max_session_pct": envelope.max_session_pct,
+            "max_weekly_pct": envelope.max_weekly_pct,
             "wall_clock_sec": envelope.wall_clock_sec,
             "max_fix_rounds": envelope.max_fix_rounds,
             "max_consecutive_failures": envelope.max_consecutive_failures,
@@ -5047,9 +5084,14 @@ def _loop(arguments: argparse.Namespace) -> int:
             failover_text = (
                 f" · failover={'>'.join(envelope.failover_executors)}" if envelope.failover_executors else ""
             )
+            quota_text = ""
+            if envelope.max_session_pct is not None:
+                quota_text += f" · max_session_pct={envelope.max_session_pct:g}"
+            if envelope.max_weekly_pct is not None:
+                quota_text += f" · max_weekly_pct={envelope.max_weekly_pct:g}"
             print(
                 f"Loop [{mode}] · goal={envelope.goal_id} · wave={envelope.wave_branch} · "
-                f"tasks={len(envelope.tasks)} · spend_cap=${envelope.spend_cap_usd:g} · "
+                f"tasks={len(envelope.tasks)} · spend_cap=${envelope.spend_cap_usd:g}{quota_text} · "
                 f"wall={envelope.wall_clock_sec / 3600.0:g}h{failover_text}"
             )
         return 0
@@ -5568,6 +5610,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _profile(arguments)
     if arguments.command == "loop":
         return _loop(arguments)
+    if arguments.command == "quota":
+        return _quota(arguments)
     if arguments.command == "learn":
         return _learn(arguments)
     if arguments.command == "rollover":
