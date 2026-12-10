@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -13,7 +14,7 @@ from typing import Any
 
 from .contracts import build_contract
 from .harnesses import HARNESS_NAME_RE, is_canonical_harness
-from .reconciler import STATE_PRIORITY, write_state_atomic
+from .reconciler import STATE_PRIORITY, state_snapshot_lock, write_state_atomic
 from .schema import (
     ALLOWED_TRANSITIONS, LIFECYCLE_TO_UI_STATE, SQLITE_DDL, STATE_VERSION,
     GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
@@ -98,6 +99,123 @@ def list_goals_from_connection(
             failed=int(row["failed_count"] or 0),
         ))
     return summaries
+
+
+_PLANNER_WAIT_COLUMNS = ("pane_id", "session", "planner_name", "project", "harness", "reason", "updated_at")
+_PLANNER_WAITS_DDL = """
+CREATE TABLE IF NOT EXISTS planner_waits (
+    pane_id TEXT PRIMARY KEY,
+    session TEXT,
+    planner_name TEXT NOT NULL,
+    project TEXT,
+    harness TEXT,
+    reason TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+
+def _planner_waits_table_exists(connection: sqlite3.Connection) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'planner_waits'"
+    ).fetchone()
+    return row is not None
+
+
+def set_planner_wait(
+    connection: sqlite3.Connection,
+    *,
+    pane_id: str,
+    planner_name: str,
+    reason: str,
+    session: str | None = None,
+    project: str | None = None,
+    harness: str | None = None,
+    now_iso: str | None = None,
+) -> None:
+    """Upsert one waiting-planner row keyed by pane; creates the table when missing."""
+    connection.execute(_PLANNER_WAITS_DDL)
+    connection.execute(
+        """
+        INSERT INTO planner_waits (pane_id, session, planner_name, project, harness, reason, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pane_id) DO UPDATE SET
+            session = excluded.session,
+            planner_name = excluded.planner_name,
+            project = excluded.project,
+            harness = excluded.harness,
+            reason = excluded.reason,
+            updated_at = excluded.updated_at
+        """,
+        (pane_id, session, planner_name, project, harness, reason, now_iso or _now_iso()),
+    )
+    connection.commit()
+
+
+def clear_planner_wait(connection: sqlite3.Connection, pane_id: str) -> bool:
+    """Delete the pane's wait row; True when a row existed (False on legacy databases)."""
+    if not _planner_waits_table_exists(connection):
+        return False
+    existed = connection.execute(
+        "SELECT 1 FROM planner_waits WHERE pane_id = ?", (pane_id,)
+    ).fetchone() is not None
+    if not existed:
+        return False
+    connection.execute("DELETE FROM planner_waits WHERE pane_id = ?", (pane_id,))
+    connection.commit()
+    return True
+
+
+def list_planner_waits_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    max_age_hours: float = 24,
+    now_epoch: float | None = None,
+) -> list[dict[str, Any]]:
+    """Waiting planners, newest first, without rows older than max_age_hours; [] on legacy databases."""
+    try:
+        if not _planner_waits_table_exists(connection):
+            return []
+        rows = connection.execute(
+            "SELECT " + ", ".join(_PLANNER_WAIT_COLUMNS) + " FROM planner_waits"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    reference = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+    cutoff = reference - max_age_hours * 3600
+    waits: list[tuple[float, dict[str, Any]]] = []
+    for row in rows:
+        item = {column: row[index] for index, column in enumerate(_PLANNER_WAIT_COLUMNS)}
+        try:
+            stamp = _timestamp(str(item["updated_at"]))
+        except (ValueError, TypeError):
+            continue
+        if stamp != stamp or stamp < cutoff:
+            continue
+        waits.append((stamp, item))
+    waits.sort(key=lambda pair: (-pair[0], str(pair[1]["pane_id"])))
+    return [item for _, item in waits]
+
+
+def write_state_snapshot(
+    snapshot: StateSnapshot,
+    state_path: Path,
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> StateSnapshot:
+    """Atomically publish state.json under the state lock, always carrying the live planner_waits.
+
+    Inside the lock the waits are re-queried from SQLite right before the rename, so a snapshot
+    built before a wait was cleared (or set) can never restore or drop that alert. Without a
+    connection the snapshot's own planner_waits are written unchanged. The lock is the shared
+    blocking state_snapshot_lock: a failure to take it raises and never falls back to an unlocked write.
+    """
+    with state_snapshot_lock(Path(state_path), blocking=True):
+        if connection is not None:
+            waits = list_planner_waits_from_connection(connection)
+            snapshot = replace(snapshot, planner_waits=waits or None)
+        write_state_atomic(snapshot, Path(state_path))
+    return snapshot
 
 
 def _now_iso() -> str:
@@ -936,10 +1054,11 @@ class TaskStateMachine:
             tasks=tasks,
             telemetry=telemetry,
             goals=active_goals or None,
+            planner_waits=list_planner_waits_from_connection(self.connection) or None,
         )
 
     def publish_state(self, *, now_iso: str | None = None) -> StateSnapshot:
         snapshot = self.build_snapshot(now_iso=now_iso)
         if self.state_path is not None:
-            write_state_atomic(snapshot, self.state_path)
+            snapshot = write_state_snapshot(snapshot, self.state_path, connection=self.connection)
         return snapshot

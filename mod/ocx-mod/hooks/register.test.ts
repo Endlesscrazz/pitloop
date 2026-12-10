@@ -238,8 +238,9 @@ describe('ocx-mod snapshot loading', () => {
 
 describe('ocx-mod attention controls', () => {
   test('both views show the Phase 2 reason and the card gives keyboard instructions', async ($, on) => {
-    fixture(on)
-    await $.session.start(START)
+    // Project scope keeps the per-task attention banner; the Master card never lists executors.
+    fixture(on, {}, TEST_CWD)
+    await $.session.start({ ...START, cwd: TEST_CWD })
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
@@ -283,7 +284,18 @@ describe('ocx-mod attention controls', () => {
 
 const TELEMETRY = { today_total_tokens: 142_300, cache_hit_ratio: 0.76, shunt_tokens_saved: 48_200 }
 const TOKEN_TEXT = '142k tok · 76% cache · -48k shunted'
-const CALM_IDLE = '● idle · ✓ 0 ready · ▲ 0 needs-you'
+// Option 4: the Master card shows no executor counts, so a calm fleet is just the quiet one-line frame.
+const CALM_IDLE = 'all clear · no active goals'
+const OLD_FLEET_TEXT = '● 3 live · ✓ 0 ready · ▲ 0 needs-you'
+const OPEN_GOAL = {
+  goal_id: 'plan-3', title: 'Goals UI', project: 'repo-alpha', wave_branch: 'wave/plan-3',
+  planned: 5, running: 2, ready: 1, merged: 2, needs_you: 0, failed: 0,
+}
+const OPEN_GOAL_DETAIL = '  Goals UI · wave/plan-3 · 2/5 merged'
+
+function goalSnapshot() {
+  return JSON.stringify({ version: 1, counts: {}, telemetry: TELEMETRY, goals: [OPEN_GOAL], tasks: [] })
+}
 
 function calmSnapshot(telemetry?: typeof TELEMETRY, live = 0) {
   return JSON.stringify({
@@ -306,14 +318,14 @@ describe('ocx-mod Master Planner strip', () => {
     expect(state.current?.hidden).toBe(false)
     expect(state.current?.expanded).toBe(false)
     expect(await ui.findAll({ type: 'Text', text: CALM_IDLE })).toHaveLength(1)
-    expect(await ui.find({ text: ' PITLOOP ' })).not.toBeUndefined()
-    // Option A: the collapsed strip never shows token or cache totals.
+    expect(await ui.find({ text: 'PITLOOP' })).not.toBeUndefined()
+    // Option 4: never token totals, executor counts, or /ocx hide chrome.
     expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
     expect(await ui.find({ text: `│ ${TOKEN_TEXT}` })).toBeUndefined()
-    expect(await ui.find({ text: '/ocx hide' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'o:card' })).not.toBeUndefined()
+    expect(await ui.find({ text: '/ocx hide' })).toBeUndefined()
+    expect(await ui.find({ text: 'o:card' })).toBeUndefined()
     expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
-    expect((await ui.find({ key: 'ocx-open' }))?.props.hotkey).toBe('o')
+    expect(await ui.find({ key: 'ocx-open' })).toBeUndefined()
     expect(await ui.find({ key: 'ocx-refresh' })).toBeUndefined()
   })
 
@@ -336,7 +348,9 @@ describe('ocx-mod Master Planner strip', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: '● 3 live · ✓ 0 ready · ▲ 0 needs-you' })).not.toBeUndefined()
+    // Live workers are executor noise: the Master card stays quiet about them.
+    expect(await ui.find({ text: OLD_FLEET_TEXT })).toBeUndefined()
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
   })
 
   test('bare /ocx hides the entire strip and a second /ocx restores it', async ($, on) => {
@@ -379,15 +393,20 @@ describe('ocx-mod Master Planner strip', () => {
 
   test('the open hotkey opens the fleet card and displays telemetry', async ($, on) => {
     const { state } = fixture(on, {}, GLOBAL_CWD)
-    state.raw = calmSnapshot(TELEMETRY)
+    state.raw = goalSnapshot()
     await $.session.start({ ...START, cwd: GLOBAL_CWD })
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
+    expect(await ui.find({ text: 'details' })).not.toBeUndefined()
+    expect(await ui.find({ text: OPEN_GOAL_DETAIL })).toBeUndefined()
     await ui.press({ key: 'ocx-open' })
     expect(state.current?.expanded).toBe(true)
-    expect(await ui.find({ key: 'ocx-refresh' })).not.toBeUndefined()
-    expect(await ui.find({ text: TOKEN_TEXT })).not.toBeUndefined()
+    // Option 4: the card expands the focused goal in place; no sync button and no token totals.
+    expect(await ui.find({ text: OPEN_GOAL_DETAIL })).not.toBeUndefined()
+    expect(await ui.find({ text: 'collapse' })).not.toBeUndefined()
+    expect(await ui.find({ key: 'ocx-refresh' })).toBeUndefined()
+    expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
     expect(await ui.find({ text: '0 tokens' })).toBeUndefined()
   })
 
@@ -419,14 +438,16 @@ describe('ocx-mod Master Planner strip', () => {
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt',
         props: { ...PROMPT_PROPS, bodyColumns: columns },
       })
-      expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-      expect(await ui.find({ text: 'task-001' })).not.toBeUndefined()
-      const jump = await ui.find({ key: 'ocx-top-jump' })
-      expect(jump).not.toBeUndefined()
-      expect(jump?.props.hotkey).toBe('1')
-      expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5)' })).not.toBeUndefined()
+      // Option 4: urgent executor tasks never appear on the Master card; goals are stacked instead.
+      expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+      expect(await ui.find({ text: 'task-001' })).toBeUndefined()
+      expect(await ui.find({ key: 'ocx-top-jump' })).toBeUndefined()
+      expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+      expect(await ui.find({ text: '  repo-beta · plan-4 ' })).not.toBeUndefined()
+      expect(await ui.find({ text: '40% (2/5)' })).not.toBeUndefined()
+      expect(await ui.find({ text: '33% (1/3)' })).not.toBeUndefined()
       expect((await ui.find({ key: 'ocx-goal-next' }))?.props.hotkey).toBe('g')
-      expect((await ui.find({ key: 'ocx-expand' }))?.props.hotkey).toBe('o')
+      expect((await ui.find({ key: 'ocx-open' }))?.props.hotkey).toBe('o')
       expect(await ui.findAll({ type: 'Text', text: TOKEN_TEXT })).toHaveLength(0)
       expect(await ui.findAll({ type: 'Text', text: `│ ${TOKEN_TEXT}` })).toHaveLength(0)
     })
@@ -437,7 +458,7 @@ describe('ocx-mod visibility commands', () => {
   for (const alias of ['open', 'card', 'details', 'expand']) {
     test(`/ocx ${alias} opens from hidden state and then collapses to the strip`, async ($, on) => {
       const { state } = fixture(on, {}, GLOBAL_CWD)
-      state.raw = calmSnapshot()
+      state.raw = goalSnapshot()
       await $.session.start({ ...START, cwd: GLOBAL_CWD })
       await $.command.run(command())
       const ui = await $.ui.mount({
@@ -448,11 +469,12 @@ describe('ocx-mod visibility commands', () => {
       expect(opened.isTextDisplayOnly).toBe(true)
       expect(state.current?.hidden).toBe(false)
       expect(state.current?.expanded).toBe(true)
-      expect(await ui.find({ key: 'ocx-refresh' })).not.toBeUndefined()
+      expect(await ui.find({ text: OPEN_GOAL_DETAIL })).not.toBeUndefined()
       const collapsed = await $.command.run(command(alias))
       expect(collapsed.text).toBe('OCX card collapsed to strip.')
       expect(state.current?.expanded).toBe(false)
       expect(state.current?.hidden).toBe(false)
+      expect(await ui.find({ text: OPEN_GOAL_DETAIL })).toBeUndefined()
       expect(await ui.find({ key: 'ocx-open' })).not.toBeUndefined()
     })
   }
@@ -596,7 +618,9 @@ describe('ocx-mod project and executor boundaries', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
+    // The Master card hides executor tasks but still toasts them.
+    expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
     state.raw = JSON.stringify({ version: 1, counts: { failed: 1 }, tasks: [attentionTask('task-001', 'failed')] })
     state.mtimeMs += 1
     await clock.advance(5_000)
@@ -784,7 +808,9 @@ describe('ocx-mod Project Planner auto-appear / auto-clear attention banner', ()
     const goalButton = await ui.find({ key: 'ocx-goal-next' })
     expect(goalButton?.props.hotkey).toBe('g')
     expect(goalButton?.props.label).toBe('Next goal')
-    expect(await ui.find({ text: 'g:goal' })).not.toBeUndefined()
+    // Button prints the hotkey itself, so the child text must not repeat it.
+    expect(await ui.find({ text: 'goal' })).not.toBeUndefined()
+    expect(await ui.find({ text: 'g:goal' })).toBeUndefined()
     expect((await ui.find({ key: 'ocx-expand' }))?.props.hotkey).toBe('o')
     expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
 
@@ -869,14 +895,16 @@ describe('ocx-mod Master Planner goal progress', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: '● 2 live · ✓ 1 ready · ▲ 0 needs-you' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5)' })).not.toBeUndefined()
+    expect(await ui.find({ text: '● 2 live · ✓ 1 ready · ▲ 0 needs-you' })).toBeUndefined()
+    expect(await ui.find({ text: '1 active goal' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: '40% (2/5)' })).not.toBeUndefined()
     expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
     expect(await ui.find({ text: `│ ${TOKEN_TEXT}` })).toBeUndefined()
 
     await $.command.run(command('open'))
-    expect(await ui.find({ text: 'GOALS' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'plan-3 · 2/5 merged · 2 live · 1 ready · wave/plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: 'GOALS' })).toBeUndefined()
+    expect(await ui.find({ text: '  Goals UI · wave/plan-3 · 2/5 merged' })).not.toBeUndefined()
   })
 
   test('shows aggregated multi-goal progress on attention strip and per-goal rows on expanded card', async ($, on) => {
@@ -894,14 +922,18 @@ describe('ocx-mod Master Planner goal progress', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-    expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5)' })).not.toBeUndefined()
+    expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+    expect(await ui.find({ text: '2 active goals' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  repo-beta · plan-4 ' })).not.toBeUndefined()
     expect(await ui.find({ key: 'ocx-goal-next' })).not.toBeUndefined()
 
+    // Expanding details only the focused goal and keeps the sibling goal visible.
     await $.command.run(command('open'))
-    expect(await ui.find({ text: 'GOALS' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'plan-3 · 2/5 merged · 2 live · 1 ready · wave/plan-3' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'plan-4 · 1/3 merged · 1 live · 0 ready · 1 needs you' })).not.toBeUndefined()
+    expect(await ui.find({ text: 'GOALS' })).toBeUndefined()
+    expect(await ui.find({ text: '  Goals UI · wave/plan-3 · 2/5 merged' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  Daemon Polish · 1/3 merged · 1 needs you' })).toBeUndefined()
+    expect(await ui.find({ text: '  repo-beta · plan-4 ' })).not.toBeUndefined()
   })
 })
 
@@ -914,6 +946,7 @@ describe('ocx-mod Option A goal rail and cycling', () => {
   const G1 = goal('plan-3', 'repo-alpha', 5, 2, { running: 2, owner_planner: 'app-planner' })
   const G2 = goal('plan-4', 'repo-beta', 3, 1)
   const G3 = goal('plan-5', 'repo-gamma', 4, 4)
+  // /ocx goal next still prints the single-line rail (all goals, finished ones last).
   const RAIL_1 = '[1/3] repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5) · owner: app-planner'
   const RAIL_2 = '[2/3] repo-beta · plan-4  ▓▓▓░░░░░ 33% (1/3)'
   const RAIL_3 = '[3/3] repo-gamma · plan-5  ▓▓▓▓▓▓▓▓ 100% (4/4)'
@@ -932,12 +965,19 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: RAIL_1 })).not.toBeUndefined()
+    // The finished goal (G3) is hidden, so two active goals stack in the frame.
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  repo-beta · plan-4 ' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  repo-gamma · plan-5' })).toBeUndefined()
+    expect(await ui.find({ text: '40% (2/5)' })).not.toBeUndefined()
+    expect(await ui.find({ text: ' · app-planner' })).not.toBeUndefined()
     const goalButton = await ui.find({ key: 'ocx-goal-next' })
     expect(goalButton?.props.hotkey).toBe('g')
     expect(goalButton?.props.label).toBe('Next goal')
-    expect(await ui.find({ text: 'g:goal' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'o:card' })).not.toBeUndefined()
+    // Button prints the hotkey itself: the child text must not double it.
+    expect(await ui.find({ text: 'next' })).not.toBeUndefined()
+    expect(await ui.find({ text: 'g:goal' })).toBeUndefined()
+    expect(await ui.find({ text: 'o:card' })).toBeUndefined()
     expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
     expect(state.current?.goalIndex).toBe(0)
   })
@@ -951,12 +991,12 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     })
     await ui.press({ key: 'ocx-goal-next' })
     expect(state.current?.goalIndex).toBe(1)
-    expect(await ui.find({ text: RAIL_2 })).not.toBeUndefined()
-    await ui.press({ key: 'ocx-goal-next' })
-    expect(await ui.find({ text: RAIL_3 })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-beta · plan-4 ' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  repo-alpha · plan-3' })).not.toBeUndefined()
+    // Only the two active goals cycle, so the second press wraps back to the first.
     await ui.press({ key: 'ocx-goal-next' })
     expect(state.current?.goalIndex).toBe(0)
-    expect(await ui.find({ text: RAIL_1 })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
   })
 
   test('completed goals sort after open goals', async ($, on) => {
@@ -966,9 +1006,12 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: '[1/2] repo-beta · plan-4  ▓▓▓░░░░░ 33% (1/3)' })).not.toBeUndefined()
-    await ui.press({ key: 'ocx-goal-next' })
-    expect(await ui.find({ text: '[2/2] repo-gamma · plan-5  ▓▓▓▓▓▓▓▓ 100% (4/4)' })).not.toBeUndefined()
+    // The 100% goal is hidden entirely; only the open goal shows, so there is nothing to cycle.
+    expect(await ui.find({ text: '▸ repo-beta · plan-4' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-gamma · plan-5' })).toBeUndefined()
+    expect(await ui.find({ text: '  repo-gamma · plan-5' })).toBeUndefined()
+    expect(await ui.find({ text: '100% (4/4)' })).toBeUndefined()
+    expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
   })
 
   test('/ocx goal next and /ocx goal cycle from the prompt and stay display-only', async ($, on) => {
@@ -981,7 +1024,8 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const next = await $.command.run(command('goal next'))
     expect(next.text).toBe(RAIL_2)
     expect(next.isTextDisplayOnly).toBe(true)
-    expect(await ui.find({ text: RAIL_2 })).not.toBeUndefined()
+    expect(state.current?.goalIndex).toBe(1)
+    expect(await ui.find({ text: '▸ repo-beta · plan-4 ' })).not.toBeUndefined()
     const bare = await $.command.run(command('goal'))
     expect(bare.text).toBe(RAIL_3)
     const wrapped = await $.command.run(command('goal next'))
@@ -997,7 +1041,9 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: 'repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5) · owner: app-planner' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: '40% (2/5)' })).not.toBeUndefined()
+    expect(await ui.find({ text: ' · app-planner' })).not.toBeUndefined()
     expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
     expect(await ui.find({ text: 'g:goal' })).toBeUndefined()
     const result = await $.command.run(command('goal next'))
@@ -1012,17 +1058,19 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    const withoutGoals = (await ui.findAll({ type: 'Text' })).length
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
     expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
     expect((await $.command.run(command('goal next'))).text).toBe('No goals in scope.')
 
     withGoals(state, [G2])
     state.mtimeMs += 1
     await $.command.run(command('sync'))
-    expect((await ui.findAll({ type: 'Text' })).length).toBe(withoutGoals + 1)
+    expect(await ui.find({ text: CALM_IDLE })).toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-beta · plan-4' })).not.toBeUndefined()
   })
 
   test('urgent strip keeps the jump hotkey and adds o:card, g:goal, and the goal rail without tokens', async ($, on) => {
+    // Option 4: no urgent strip and no jump hotkey on the Master card; the g and o buttons carry short labels.
     const { state } = fixture(on, {}, GLOBAL_CWD)
     state.raw = JSON.stringify({
       version: 1, counts: { needs_you: 1 }, telemetry: TELEMETRY, goals: [G1, G2],
@@ -1032,15 +1080,16 @@ describe('ocx-mod Option A goal rail and cycling', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'task-001' })).not.toBeUndefined()
-    expect((await ui.find({ key: 'ocx-top-jump' }))?.props.hotkey).toBe('1')
-    expect((await ui.find({ key: 'ocx-expand' }))?.props.hotkey).toBe('o')
+    expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+    expect(await ui.find({ text: 'task-001' })).toBeUndefined()
+    expect(await ui.find({ key: 'ocx-top-jump' })).toBeUndefined()
+    expect((await ui.find({ key: 'ocx-open' }))?.props.hotkey).toBe('o')
     expect((await ui.find({ key: 'ocx-goal-next' }))?.props.hotkey).toBe('g')
-    expect(await ui.find({ text: '[1/2] repo-alpha · plan-3  ▓▓▓░░░░░ 40% (2/5) · owner: app-planner' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: ' · app-planner' })).not.toBeUndefined()
     expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
     await ui.press({ key: 'ocx-goal-next' })
-    expect(await ui.find({ text: '[2/2] repo-beta · plan-4  ▓▓▓░░░░░ 33% (1/3)' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ repo-beta · plan-4 ' })).not.toBeUndefined()
   })
 
   test('the expanded card shows the owner on goal rows and keeps token totals', async ($, on) => {
@@ -1051,9 +1100,11 @@ describe('ocx-mod Option A goal rail and cycling', () => {
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
     await $.command.run(command('open'))
-    expect(await ui.find({ text: 'plan-3 · 2/5 merged · 2 live · 0 ready · owner: app-planner' })).not.toBeUndefined()
-    expect(await ui.find({ text: 'plan-4 · 1/3 merged · 0 live · 0 ready' })).not.toBeUndefined()
-    expect(await ui.find({ text: TOKEN_TEXT })).not.toBeUndefined()
+    expect(await ui.find({ text: ' · app-planner' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  plan-3 · 2/5 merged' })).not.toBeUndefined()
+    expect(await ui.find({ text: '  plan-4 · 1/3 merged' })).toBeUndefined()
+    expect(await ui.find({ text: 'GOALS' })).toBeUndefined()
+    expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
   })
 })
 
@@ -1276,12 +1327,14 @@ describe('ocx-mod stale alert regression', () => {
       state.raw = JSON.stringify({ version: 1, counts: { running: 1 }, tasks: [restarted] })
       state.mtimeMs += 1
       await clock.advance(5_000)
-      expect(await ui.find({ text: '● 1 live · ✓ 0 ready · ▲ 0 needs-you' })).not.toBeUndefined()
+      expect(await ui.find({ text: '● 1 live · ✓ 0 ready · ▲ 0 needs-you' })).toBeUndefined()
+      expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
       const approved = { ...task, herdr_state, summary: 'R1 approve' }
       state.raw = JSON.stringify({ version: 1, counts: { ready_to_merge: 1 }, tasks: [approved] })
       state.mtimeMs += 1
       await clock.advance(5_000)
-      expect(await ui.find({ text: '● idle · ✓ 1 ready · ▲ 0 needs-you' })).not.toBeUndefined()
+      expect(await ui.find({ text: '● idle · ✓ 1 ready · ▲ 0 needs-you' })).toBeUndefined()
+      expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
       expect(state.toasts).toEqual([])
     })
   }
@@ -1299,7 +1352,8 @@ describe('ocx-mod stale alert regression', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: '● idle · ✓ 11 ready · ▲ 0 needs-you' })).not.toBeUndefined()
+    expect(await ui.find({ text: '● idle · ✓ 11 ready · ▲ 0 needs-you' })).toBeUndefined()
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
     expect(await ui.find({ text: ' 12 ACTION ' })).toBeUndefined()
     expect(await ui.find({ key: 'ocx-top-jump' })).toBeUndefined()
     state.mtimeMs += 1
@@ -1309,7 +1363,7 @@ describe('ocx-mod stale alert regression', () => {
     expect(await ui.find({ key: 'ocx-clear-all' })).toBeUndefined()
     expect(await ui.find({ key: 'row-repo-alpha:idle' })).toBeUndefined()
     expect(await ui.find({ key: 'row-repo-alpha:ready-0' })).toBeUndefined()
-    expect(await ui.find({ key: 'ocx-refresh' })).not.toBeUndefined()
+    expect(await ui.find({ key: 'ocx-refresh' })).toBeUndefined()
   })
 
   for (const closed of [
@@ -1322,7 +1376,8 @@ describe('ocx-mod stale alert regression', () => {
       const ui = await $.ui.mount({
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
       })
-      expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
+      expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+      expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
       state.raw = JSON.stringify({
         version: 1, counts: { needs_you: 1 },
         tasks: [attentionTask('task-001', 'needs_you', { herdr_pane_id: 'w1:p21', ...closed })],
@@ -1355,8 +1410,8 @@ describe('ocx-mod stale alert regression', () => {
       const ui = await $.ui.mount({
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
       })
-      expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-      expect(await ui.find({ text: 'closed-alert' })).not.toBeUndefined()
+      expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+      expect(await ui.find({ text: 'closed-alert' })).toBeUndefined()
       expect(state.toasts).toEqual([`ocx | closed-alert ${taskState === 'failed' ? 'failed' : 'needs you'}`])
       state.mtimeMs += 1
       await clock.advance(5_000)
@@ -1390,8 +1445,8 @@ describe('ocx-mod stale alert regression', () => {
       const ui = await $.ui.mount({
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
       })
-      expect(await ui.find({ text: ' 1 ACTION ' })).not.toBeUndefined()
-      expect(await ui.find({ text: 'owner' })).not.toBeUndefined()
+      expect(await ui.find({ text: ' 1 ACTION ' })).toBeUndefined()
+      expect(await ui.find({ text: 'owner' })).toBeUndefined()
       expect(state.toasts).toEqual(['ocx | owner needs you'])
       if (clearCommand !== 'external archival') {
         await $.command.run(command(clearCommand))
@@ -1574,8 +1629,8 @@ describe('ocx-mod workspace profile state resolution', () => {
     expect(out.registryReads).toEqual([])
   })
   for (const [profile, cwd, badge] of [
-    ['work', '/home/tester/ws/work/repo', ' PITLOOP [work] '],
-    ['personal', '/home/tester/ws/personal/repo', ' PITLOOP [personal] '],
+    ['work', '/home/tester/ws/work/repo', '· work'],
+    ['personal', '/home/tester/ws/personal/repo', '· personal'],
   ] as const) {
     test(`the strip badge names the resolved ${profile} profile`, async ($, on) => {
       const registry = `[profiles.${profile}]\nmatch_paths = ["~/ws/${profile}"]\n`
@@ -1585,6 +1640,7 @@ describe('ocx-mod workspace profile state resolution', () => {
         plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
       })
       expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/${profile}/state.json`)
+      expect(await ui.find({ text: 'PITLOOP' })).not.toBeUndefined()
       expect(await ui.find({ text: badge })).not.toBeUndefined()
     })
   }
@@ -1595,7 +1651,113 @@ describe('ocx-mod workspace profile state resolution', () => {
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
-    expect(await ui.find({ text: ' PITLOOP ' })).not.toBeUndefined()
-    expect(await ui.find({ text: ' PITLOOP [work] ' })).toBeUndefined()
+    expect(await ui.find({ text: 'PITLOOP' })).not.toBeUndefined()
+    expect(await ui.find({ text: '· work' })).toBeUndefined()
+  })
+})
+
+describe('ocx-mod Option 4 planner waits', () => {
+  const waitRow = (pane_id: string, planner_name: string, extra = {}) => ({
+    pane_id, session: null, planner_name, project: null, harness: 'claude',
+    reason: 'waiting for your answer', updated_at: new Date().toISOString(), ...extra,
+  })
+
+  test('waiting planners show an amber summary and focus buttons, minus the session own pane', async ($, on) => {
+    const commandsRun: string[][] = []
+    on('process.run', (_api, event) => {
+      commandsRun.push([...event.argv])
+      return { value: PROCESS_OK }
+    })
+    const { state } = fixture(on, { HERDR_PANE_ID: 'w9:p9' }, GLOBAL_CWD)
+    state.raw = JSON.stringify({
+      version: 1, counts: {}, tasks: [], goals: [OPEN_GOAL],
+      planner_waits: [
+        waitRow('w2:p2', 'billing-api-planner', { session: 'work-s1' }),
+        waitRow('w9:p9', 'self-planner'),
+        waitRow('w3:p1', 'Atlas-planner', { reason: 'permission prompt' }),
+      ],
+    })
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: '▲ 2 planners waiting' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ billing-api-planner (w2:p2) · waiting for your answer · now' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ Atlas-planner (w3:p1) · permission prompt · now' })).not.toBeUndefined()
+    expect(await ui.find({ text: 'self-planner' })).toBeUndefined()
+    const hotkeys = [
+      (await ui.find({ key: 'planner-wait-w2:p2' }))?.props.hotkey,
+      (await ui.find({ key: 'planner-wait-w3:p1' }))?.props.hotkey,
+    ].sort()
+    expect(hotkeys).toEqual(['1', '2'])
+    // Goals stay visible below the alerts; executor counts and tokens never appear.
+    expect(await ui.find({ text: '▸ repo-alpha · plan-3' })).not.toBeUndefined()
+    expect(await ui.find({ text: TOKEN_TEXT })).toBeUndefined()
+
+    await ui.press({ key: 'planner-wait-w2:p2' })
+    expect(commandsRun.some(argv => argv[0] === 'herdr' && argv.includes('focus') && argv.includes('w2:p2'))).toBe(true)
+    // A non-empty session is passed through so cross-session jumps target the right herdr session.
+    expect(commandsRun).toContainEqual(['herdr', '--session', 'work-s1', 'agent', 'focus', 'w2:p2'])
+  })
+
+  test('four waiting planners count in the header, get three jump buttons, and list the overflow', async ($, on) => {
+    const { state } = fixture(on, {}, GLOBAL_CWD)
+    state.raw = JSON.stringify({
+      version: 1, counts: {}, tasks: [], goals: [OPEN_GOAL],
+      planner_waits: ['w1:p1', 'w2:p2', 'w3:p3', 'w4:p4'].map((pane, index) => waitRow(pane, `planner-${index}`, {
+        updated_at: new Date(Date.now() - index * 1000).toISOString(),
+      })),
+    })
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: '▲ 4 planners waiting' })).not.toBeUndefined()
+    expect(await ui.find({ text: '+1 more waiting' })).not.toBeUndefined()
+    for (const [index, pane] of ['w1:p1', 'w2:p2', 'w3:p3'].entries()) {
+      expect((await ui.find({ key: `planner-wait-${pane}` }))?.props.hotkey).toBe(String(index + 1))
+    }
+    expect(await ui.find({ key: 'planner-wait-w4:p4' })).toBeUndefined()
+  })
+
+  test('the quiet state keeps the same hairline frame as the busy card', async ($, on) => {
+    const { state } = fixture(on, {}, GLOBAL_CWD)
+    state.raw = calmSnapshot()
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
+    const frames = await ui.findAll({ type: 'Box' })
+    expect(frames.some(box => box.props.borderStyle === 'round')).toBe(true)
+  })
+
+  test('without waiting planners the summary is the quiet active-goal count and no jump buttons render', async ($, on) => {
+    const { state } = fixture(on, { HERDR_PANE_ID: 'w9:p9' }, GLOBAL_CWD)
+    state.raw = JSON.stringify({
+      version: 1, counts: {}, tasks: [], goals: [OPEN_GOAL],
+      planner_waits: [waitRow('w9:p9', 'self-planner'), waitRow('w4:p4', 'stale-planner', { updated_at: '2020-01-01T00:00:00Z' })],
+    })
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: '1 active goal' })).not.toBeUndefined()
+    expect(await ui.find({ key: 'planner-wait-w9:p9' })).toBeUndefined()
+    expect(await ui.find({ key: 'planner-wait-w4:p4' })).toBeUndefined()
+    expect(await ui.find({ text: '▲ 1 planner waiting' })).toBeUndefined()
+  })
+
+  test('a waiting planner alone still renders the framed card without goals', async ($, on) => {
+    const { state } = fixture(on, {}, GLOBAL_CWD)
+    state.raw = JSON.stringify({ version: 1, counts: {}, tasks: [], planner_waits: [waitRow('w2:p2', 'billing-api-planner')] })
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: '▲ 1 planner waiting' })).not.toBeUndefined()
+    expect(await ui.find({ text: CALM_IDLE })).toBeUndefined()
+    expect(await ui.find({ key: 'ocx-open' })).toBeUndefined()
+    expect(await ui.find({ key: 'ocx-goal-next' })).toBeUndefined()
   })
 })

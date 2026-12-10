@@ -11,7 +11,20 @@ import type {
 export type { Scope } from '../types/index.d.ts'
 /** Goal rollup as published in state.json; `owner_planner` is optional and absent on older snapshots. */
 export type OcxGoalSummary = BaseGoalSummary & { owner_planner?: string | null }
-type OcxStateSnapshot = Omit<BaseStateSnapshot, 'goals'> & { goals?: OcxGoalSummary[] | null }
+/** A planner session blocked on the user's input or approval, as published in state.json `planner_waits`. */
+export type OcxPlannerWait = {
+  pane_id: string
+  session?: string | null
+  planner_name: string
+  project?: string | null
+  harness?: string | null
+  reason: string
+  updated_at: string
+}
+type OcxStateSnapshot = Omit<BaseStateSnapshot, 'goals'> & {
+  goals?: OcxGoalSummary[] | null
+  planner_waits?: OcxPlannerWait[]
+}
 /** Mod view state: the shared state plus the Option A profile badge and goal-cycling cursor. */
 export type OcxModViewState = Omit<OcxModState, 'snapshot'> & {
   snapshot: OcxStateSnapshot | null
@@ -79,6 +92,14 @@ function isGoalSummary(value: unknown): value is OcxGoalSummary {
   if (value.owner_planner != null && typeof value.owner_planner !== 'string') return false
   const intFields = ['planned', 'running', 'ready', 'merged', 'needs_you', 'failed'] as const
   return intFields.every(field => isNonNegativeSafeInt(value[field]))
+}
+
+function isPlannerWait(value: unknown): value is OcxPlannerWait {
+  if (!isObject(value)) return false
+  if (typeof value.pane_id !== 'string' || !value.pane_id.trim()) return false
+  if (typeof value.planner_name !== 'string' || !value.planner_name.trim()) return false
+  if (typeof value.reason !== 'string' || typeof value.updated_at !== 'string') return false
+  return ['session', 'project', 'harness'].every(field => value[field] == null || typeof value[field] === 'string')
 }
 
 function isTelemetry(value: unknown): value is OcxTelemetry {
@@ -250,6 +271,11 @@ export function parseStateJson(raw: string): OcxStateSnapshot | null {
     if (snapshot.updated_at !== undefined && typeof snapshot.updated_at !== 'string') return null
     if (snapshot.telemetry != null && !isTelemetry(snapshot.telemetry)) return null
     if (snapshot.goals != null && (!Array.isArray(snapshot.goals) || !snapshot.goals.every(isGoalSummary))) return null
+    // planner_waits is optional: absent stays absent (older snapshots round-trip unchanged);
+    // malformed entries are dropped instead of rejecting the whole snapshot. Readers use selectPlannerWaits.
+    if (snapshot.planner_waits !== undefined) {
+      snapshot.planner_waits = Array.isArray(snapshot.planner_waits) ? snapshot.planner_waits.filter(isPlannerWait) : []
+    }
     return snapshot as unknown as OcxStateSnapshot
   } catch {
     return null
@@ -382,6 +408,127 @@ export function formatGoalRail(goals: OcxGoalSummary[] | null | undefined, activ
   const room = width - Array.from(prefix + tail).length
   if (room >= 8) return prefix + truncate(name, room) + tail
   return truncate(prefix + name + tail, width)
+}
+
+/** Hairline progress rail: `━` filled, `─` empty. Only a finished goal fills every cell. */
+export function formatThinRail(merged: number, planned: number, width = 6): { filled: string; empty: string } {
+  const { bar } = formatGoalBar(merged, planned, width)
+  const filled = Array.from(bar).filter(cell => cell === '▓').length
+  const cells = Array.from(bar).length
+  return { filled: '━'.repeat(filled), empty: '─'.repeat(cells - filled) }
+}
+
+/** Goals still in flight: drops 100%-done goals so finished work never clutters the card. */
+export function selectActiveGoals(goals?: OcxGoalSummary[] | null): OcxGoalSummary[] {
+  return (Array.isArray(goals) ? goals : []).filter(isGoalSummary).filter(goal =>
+    !(goal.planned > 0 && goal.merged >= goal.planned && goal.running === 0 && goal.needs_you === 0 && goal.failed === 0))
+}
+
+export type Option4GoalRow = {
+  focused: boolean
+  marker: '▸' | '  '
+  /** Marker plus padded `project · goal_id`, ready to render as one aligned column. */
+  label: string
+  /** `33% (1/3)` */
+  stats: string
+  name: string
+  filled: string
+  empty: string
+  percent: number
+  fraction: string
+  owner: string
+  text: string
+}
+
+/** One page (default 3) of active goal rows; `▸` marks the focused goal and the page follows the focus. */
+export function formatOption4GoalRows(
+  goals: OcxGoalSummary[] | null | undefined,
+  focusIndex: number,
+  pageSize = 3,
+  maxWidth = 86,
+): Option4GoalRow[] {
+  const valid = (Array.isArray(goals) ? goals : []).filter(isGoalSummary)
+  if (valid.length === 0) return []
+  const size = Math.max(1, limit(pageSize, 3))
+  const focus = Number.isFinite(focusIndex) ? ((Math.trunc(focusIndex) % valid.length) + valid.length) % valid.length : 0
+  const start = Math.floor(focus / size) * size
+  const page = valid.slice(start, start + size)
+  const names = page.map(goal => {
+    const project = goal.project ? singleLine(goal.project) : ''
+    return project ? `${project} · ${singleLine(goal.goal_id)}` : singleLine(goal.goal_id)
+  })
+  const width = limit(maxWidth, 86)
+  const tails = page.map(goal => {
+    const { percent } = formatGoalBar(goal.merged, goal.planned)
+    const owner = goal.owner_planner ? singleLine(goal.owner_planner) : ''
+    return { percent, fraction: `${goal.merged}/${goal.planned}`, owner }
+  })
+  const statsOf = (tail: { percent: number; fraction: string }) => `${tail.percent}% (${tail.fraction})`
+  // Row layout: marker(2) + name + gap(2) + rail(6) + gap(2) + stats [+ ' · ' + owner]; stay within maxWidth.
+  const base = 12 + Math.max(...tails.map(tail => Array.from(statsOf(tail)).length))
+  const room = Math.max(1, width - base)
+  const ownerReserve = Math.max(...tails.map(tail => Array.from(tail.owner).length))
+  const ownerShare = ownerReserve > 0 ? 3 + Math.min(ownerReserve, 12) : 0
+  const longestName = Math.max(...names.map(name => Array.from(name).length))
+  const nameWidth = Math.max(1, Math.min(longestName, Math.max(8, room - ownerShare), room))
+  return page.map((goal, offset) => {
+    const focused = start + offset === focus
+    const marker = focused ? '▸' : '  '
+    const name = truncate(names[offset]!, nameWidth)
+    const padded = name + ' '.repeat(Math.max(0, nameWidth - Array.from(name).length))
+    const { filled, empty } = formatThinRail(goal.merged, goal.planned, 6)
+    const { percent, fraction, owner: fullOwner } = tails[offset]!
+    const stats = statsOf({ percent, fraction })
+    const ownerRoom = width - (12 + Array.from(stats).length + nameWidth) - 3
+    const owner = fullOwner && ownerRoom >= 4 ? truncate(fullOwner, ownerRoom) : ''
+    const label = `${focused ? '▸ ' : marker}${padded}`
+    const text = `${label}  ${filled}${empty}  ${stats}${owner ? ` · ${owner}` : ''}`
+    return { focused, marker, label, stats, name, filled, empty, percent, fraction, owner, text }
+  })
+}
+
+/** Detail line under the focused goal: `title · wave/branch · 2/5 merged`; no executor counts. */
+export function formatOption4GoalDetail(goal: OcxGoalSummary, maxWidth = 86): string {
+  const parts = [singleLine(goal.title)]
+  const wave = goal.wave_branch ? singleLine(goal.wave_branch) : ''
+  if (wave) parts.push(wave)
+  parts.push(`${goal.merged}/${goal.planned} merged`)
+  if (goal.needs_you > 0) parts.push(`${goal.needs_you} needs you`)
+  if (goal.failed > 0) parts.push(`${goal.failed} failed`)
+  return truncate('  ' + parts.join(' · '), limit(maxWidth, 86))
+}
+
+/** Planners waiting on the user, newest first, minus the current session's own pane and stale rows. */
+export function selectPlannerWaits(
+  snapshot: { planner_waits?: OcxPlannerWait[] } | null | undefined,
+  options: { excludePaneId?: string | null; nowMs?: number; maxAgeHours?: number; max?: number } = {},
+): OcxPlannerWait[] {
+  const waits = Array.isArray(snapshot?.planner_waits) ? snapshot!.planner_waits.filter(isPlannerWait) : []
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const maxAgeMs = (options.maxAgeHours ?? 24) * 3_600_000
+  const exclude = options.excludePaneId?.trim() ?? ''
+  const max = limit(options.max ?? 3, 3)
+  return waits
+    .filter(wait => wait.pane_id !== exclude)
+    .map(wait => ({ wait, epoch: parseEpochMs(wait.updated_at) }))
+    .filter(entry => entry.epoch !== null && nowMs - entry.epoch <= maxAgeMs)
+    .sort((a, b) => b.epoch! - a.epoch!)
+    .slice(0, max)
+    .map(entry => entry.wait)
+}
+
+/** `▸ planner (w2:p2) · waiting for your answer · 2m` */
+export function formatPlannerWaitRow(wait: OcxPlannerWait, nowMs?: number, maxWidth = 86): string {
+  const age = formatAge(wait.updated_at, nowMs)
+  const text = `▸ ${singleLine(wait.planner_name)} (${singleLine(wait.pane_id)}) · ${singleLine(wait.reason)}${age ? ` · ${age}` : ''}`
+  return truncate(text, limit(maxWidth, 86))
+}
+
+/** Header status: amber `▲ N planner(s) waiting` when any wait, else a quiet active-goal count. */
+export function formatOption4Status(waiting: number, activeGoals: number): string {
+  if (waiting > 0) return `▲ ${waiting} ${waiting === 1 ? 'planner' : 'planners'} waiting`
+  if (activeGoals > 0) return `${activeGoals} active ${activeGoals === 1 ? 'goal' : 'goals'}`
+  return 'all planners clear'
 }
 
 /** Brand badge text: `PITLOOP [work]`, or plain `PITLOOP` when no profile matched. */

@@ -773,6 +773,7 @@ class StateSnapshot:
     tasks: list[TaskSnapshot] = field(default_factory=list)
     telemetry: TokenSummary | None = None
     goals: list[GoalSummary] | None = None
+    planner_waits: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -785,6 +786,8 @@ class StateSnapshot:
             payload["telemetry"] = self.telemetry.to_dict()
         if self.goals:
             payload["goals"] = [goal.to_dict() for goal in self.goals]
+        if self.planner_waits:
+            payload["planner_waits"] = [dict(wait) for wait in self.planner_waits]
         return payload
 
 
@@ -1213,6 +1216,15 @@ CREATE TABLE IF NOT EXISTS rollover_events (
     context_pct REAL,
     action TEXT NOT NULL,
     reason TEXT
+);
+CREATE TABLE IF NOT EXISTS planner_waits (
+    pane_id TEXT PRIMARY KEY,
+    session TEXT,
+    planner_name TEXT NOT NULL,
+    project TEXT,
+    harness TEXT,
+    reason TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rule_metrics (
     rule_key TEXT PRIMARY KEY,

@@ -2,16 +2,94 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 from typing import Any, Callable
 
 from .herdr import extract_worktree_identity
 from .schema import GoalSummary, HerdrAgent, STATE_VERSION, StateSnapshot, TaskSnapshot, TaskState
+
+_LOCK_STATE = threading.local()
+
+
+def state_lock_path(state_path: Path) -> Path:
+    """Lock file for a state.json, kept out of the state directory so published directories stay clean.
+
+    The name is derived from the absolute state path, so every process locking the same state.json
+    agrees on one file; the per-user directory keeps other accounts from blocking each other.
+    """
+    digest = hashlib.sha256(os.path.abspath(state_path).encode("utf-8")).hexdigest()[:24]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tempfile.gettempdir()) / f"pitloop-state-locks-{uid}" / f"{digest}.lock"
+
+
+@contextmanager
+def state_snapshot_lock(
+    state_path: Path, *, blocking: bool = True, timeout_sec: float = 0.0,
+) -> Iterator[bool]:
+    """The one advisory lock (flock on <state_path>.lock) shared by every state.json writer.
+
+    blocking=True waits for the lock and raises when it cannot be taken, so a writer never falls
+    back to an unlocked write. blocking=False makes bounded non-blocking attempts (timeout_sec) and
+    yields False when the lock stays busy or unavailable, so a fail-open caller can skip its write.
+    The lock is re-entrant per thread: nested use on the same path (a snapshot writer that calls
+    write_state_atomic) does not deadlock against itself. The lock file lives at state_lock_path().
+    """
+    import fcntl
+
+    state_path = Path(state_path)
+    key = os.path.abspath(state_path)
+    held_paths: set[str] = _LOCK_STATE.__dict__.setdefault("held", set())
+    if key in held_paths:
+        yield True
+        return
+    handle = None
+    acquired = False
+    try:
+        try:
+            lock_path = state_lock_path(state_path)
+            lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            handle = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            if blocking:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                acquired = True
+            else:
+                deadline = time.monotonic() + max(timeout_sec, 0.0)
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.005)
+        except OSError:
+            if blocking:
+                raise
+            acquired = False
+        if acquired:
+            held_paths.add(key)
+        yield acquired
+    finally:
+        if acquired:
+            held_paths.discard(key)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if handle is not None:
+            os.close(handle)
+
 
 STATE_PRIORITY = {"needs_you": 0, "failed": 1, "ready_to_merge": 2, "running": 3}
 _AGENT_PRIORITY = {"blocked": 0, "working": 1, "done": 2, "idle": 3}
@@ -105,6 +183,7 @@ def reconcile_state(
     now_epoch: float | None = None,
     path_exists: Callable[[str], bool] = os.path.exists,
     goals: list[GoalSummary] | None = None,
+    planner_waits: list[dict[str, Any]] | None = None,
 ) -> StateSnapshot:
     """Merge ledger evidence and live panes without retaining archived tasks."""
     if now_epoch is None:
@@ -209,6 +288,7 @@ def reconcile_state(
         counts=counts,
         tasks=tasks,
         goals=list(goals) if goals else None,
+        planner_waits=[dict(wait) for wait in planner_waits] if planner_waits else None,
     )
 
 
@@ -216,25 +296,27 @@ def write_state_atomic(snapshot: StateSnapshot, state_path: Path) -> None:
     """Replace state.json only after a complete sibling file reaches disk."""
     state_path = Path(state_path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=state_path.parent,
-            prefix=f".{state_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-            json.dump(snapshot.to_dict(), temporary, ensure_ascii=False, indent=2)
-            temporary.write("\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, state_path)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    # Every state.json writer takes the same blocking lock; a lock failure raises instead of racing.
+    with state_snapshot_lock(state_path, blocking=True):
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=state_path.parent,
+                prefix=f".{state_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                json.dump(snapshot.to_dict(), temporary, ensure_ascii=False, indent=2)
+                temporary.write("\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, state_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
 
 def read_state(state_path: Path) -> dict[str, Any] | None:
