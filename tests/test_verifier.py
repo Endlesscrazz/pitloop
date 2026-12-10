@@ -385,6 +385,39 @@ class GitVerificationTests(unittest.TestCase):
         self.assertEqual(report.changed_files, ("src/feature.py",))
         self.assertNotIn(OPENAI_TOKEN, get_unified_diff(self.root, report.base_sha, report.head_sha))
 
+    def test_acceptance_with_small_clock_drift_passes(self):
+        task = replace(self.task, acceptance_cmd="true")
+        walls, monos = iter([1000.0, 1040.0]), iter([5.0, 15.0])
+        report = run_verification(
+            task, wall_clock=lambda: next(walls), mono_clock=lambda: next(monos),
+            verify_slot_timeout_sec=30,
+        )
+        self.assertTrue(report.passed)
+        self.assertTrue(self.check_named(report, "acceptance").passed)
+
+    def test_acceptance_with_large_clock_drift_fails_as_interrupted_by_sleep(self):
+        task = replace(self.task, acceptance_cmd="true")
+        walls, monos = iter([1000.0, 1400.0]), iter([5.0, 15.0])
+        report = run_verification(
+            task, wall_clock=lambda: next(walls), mono_clock=lambda: next(monos),
+            verify_slot_timeout_sec=30,
+        )
+        acceptance = self.check_named(report, "acceptance")
+        self.assertFalse(report.passed)
+        self.assertFalse(acceptance.passed)
+        self.assertIn("INTERRUPTED_BY_SLEEP", acceptance.summary)
+        self.assertIn("sleep_guard=", acceptance.output_excerpt)
+
+    def test_sleep_threshold_env_override_and_slot_opt_out(self):
+        task = replace(self.task, acceptance_cmd="true")
+        walls, monos = iter([0.0, 30.0]), iter([0.0, 10.0])
+        with patch.dict(os.environ, {"PITLOOP_SLEEP_DRIFT_SEC": "10"}):
+            report = run_verification(
+                task, wall_clock=lambda: next(walls), mono_clock=lambda: next(monos),
+                use_verify_slot=False,
+            )
+        self.assertIn("INTERRUPTED_BY_SLEEP", self.check_named(report, "acceptance").summary)
+
     def test_main_moving_without_merge_uses_common_ancestor(self):
         self.write("feature.txt", "synthetic feature\n")
         self.commit("Add feature")

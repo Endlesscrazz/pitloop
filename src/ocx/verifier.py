@@ -20,6 +20,10 @@ from typing import Any, Literal
 from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
+from .verify_slot import (
+    INTERRUPTED_BY_SLEEP, VerifySlotTimeoutError, acquire_verify_slot, evaluate_sleep_drift,
+    resolve_sleep_drift_threshold, verify_slot_disabled,
+)
 from .test_guard import (
     TestSlotTimeoutError,
     acquire_test_slot,
@@ -556,11 +560,34 @@ def run_shell_check(
     runner: CommandRunner = subprocess.run, log_path: Path | None = None,
     repo_key: str | None = None, port_offset: int | None = None,
     max_parallel_tests: int | None = None, lock_dir: Path | None = None,
+    verify_slot: str | None = None, verify_slot_timeout_sec: float | None = None,
+    wall_clock: Callable[[], float] = time.time,
+    mono_clock: Callable[[], float] = time.monotonic,
+    sleep_drift_threshold_sec: float | None = None,
+    sleep_guard: bool = False,
 ) -> CheckResult:
-    """Run one declared command, persist redacted full output to disk if requested, and return a concise check."""
+    """Run one declared command, persist redacted full output to disk if requested, and return a concise check.
+
+    With ``verify_slot`` the command runs under a kernel flock slot of that name. With
+    ``sleep_guard`` a wall-vs-monotonic drift above the threshold fails the check with
+    INTERRUPTED_BY_SLEEP even when the command exited 0.
+    """
     started = time.perf_counter()
     argv = ["/bin/sh", "-lc", command]
+    slot_stack = contextlib.ExitStack()
+    clocks: dict[str, float] = {}
+    guard_threshold = resolve_sleep_drift_threshold(sleep_drift_threshold_sec)
+
+    def _mark(edge: str) -> None:
+        if sleep_guard:
+            clocks[f"wall_{edge}"] = wall_clock()
+            clocks[f"mono_{edge}"] = mono_clock()
+
     try:
+        if verify_slot and not verify_slot_disabled():
+            slot_stack.enter_context(
+                acquire_verify_slot(verify_slot, timeout_sec=verify_slot_timeout_sec)
+            )
         if runner is subprocess.run:
             slot_cm = (
                 acquire_test_slot(
@@ -578,6 +605,7 @@ def run_shell_check(
                 sub_env.setdefault("PITLOOP_PORT_OFFSET", str(int(port_offset)))
                 sub_env.setdefault("OCX_PORT_OFFSET", str(int(port_offset)))
             with slot_cm:
+                _mark("start")
                 proc = subprocess.Popen(
                     argv,
                     cwd=cwd,
@@ -606,15 +634,18 @@ def run_shell_check(
                         _as_text(error.stdout), _as_text(error.stderr),
                         _as_text(rem_out), _as_text(rem_err), summary,
                     )))
+                _mark("end")
         else:
+            _mark("start")
             result = runner(
                 argv, cwd=cwd, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout_sec, check=False,
             )
+            _mark("end")
             exit_code = result.returncode
             output = "\n".join(filter(None, (_as_text(result.stdout), _as_text(result.stderr))))
             summary = "Command passed." if exit_code == 0 else f"Command failed (exit {exit_code})."
-    except TestSlotTimeoutError as error:
+    except (TestSlotTimeoutError, VerifySlotTimeoutError) as error:
         exit_code = 124
         summary = str(error)
         output = summary
@@ -628,6 +659,26 @@ def run_shell_check(
         exit_code = 127
         summary = "Command could not start."
         output = str(error)
+    finally:
+        slot_stack.close()
+    guard_note = ""
+    if sleep_guard and {"wall_start", "wall_end", "mono_start", "mono_end"} <= clocks.keys():
+        guard = evaluate_sleep_drift(
+            clocks["wall_start"], clocks["wall_end"], clocks["mono_start"], clocks["mono_end"],
+            threshold_sec=guard_threshold,
+        )
+        if guard.interrupted_by_sleep:
+            guard_note = (
+                f"{INTERRUPTED_BY_SLEEP}: wall {guard.wall_elapsed_sec:.1f}s vs monotonic "
+                f"{guard.monotonic_elapsed_sec:.1f}s (drift {guard.drift_sec:.1f}s > "
+                f"{guard.threshold_sec:g}s). Re-run verification; this run cannot certify acceptance."
+            )
+            summary = f"{INTERRUPTED_BY_SLEEP}: {summary}"
+            output = "\n".join(filter(None, (
+                output, guard_note, "sleep_guard=" + json.dumps(guard.to_dict(), sort_keys=True),
+            )))
+            if exit_code == 0:
+                exit_code = 125
     saved_log: str | None = None
     if log_path is not None and output:
         try:
@@ -659,6 +710,11 @@ def run_verification(
     fast_acceptance_cmd: str | None = None,
     include_patch_id: bool = True,
     log_dir: Path | None = None,
+    wall_clock: Callable[[], float] = time.time,
+    mono_clock: Callable[[], float] = time.monotonic,
+    sleep_drift_threshold_sec: float | None = None,
+    use_verify_slot: bool = True,
+    verify_slot_timeout_sec: float | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
@@ -744,6 +800,10 @@ def run_verification(
             "acceptance", effective_acceptance, worktree,
             timeout_sec=timeout_sec, runner=runner, log_path=acc_log,
             repo_key=task_repo_key, port_offset=task_port_offset,
+            verify_slot=(task_repo_key if use_verify_slot and task_repo_key else None),
+            verify_slot_timeout_sec=verify_slot_timeout_sec,
+            wall_clock=wall_clock, mono_clock=mono_clock,
+            sleep_drift_threshold_sec=sleep_drift_threshold_sec, sleep_guard=True,
         ))
     if lint_cmd:
         lint_log = _check_log_path(log_dir, worktree, task.task_id, "verify-lint")

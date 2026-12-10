@@ -500,6 +500,199 @@ class PortTests(ProvisionerTestCase):
         self.assertEqual([p.name for p in (worktree / "config").iterdir()], ["ports.env"])
 
 
+class AutoExcludeTests(ProvisionerTestCase):
+    def status(self, cwd):
+        return self.git("status", "--porcelain", "--untracked-files=all", cwd=cwd).stdout
+
+    def exclude_text(self):
+        return (self.root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+
+    def test_trailing_slash_gitignore_does_not_leave_symlink_untracked(self):
+        (self.root / ".gitignore").write_text(".claude/worktrees/\n.venv/\n", encoding="utf-8")
+        self.git("commit", "-am", "ignore venv dir")
+        self.write_file(".venv/bin/tool", "tool\n")
+        self.write_config('cache_links = [".venv"]\nport_base = 8000\n')
+        path, _, _ = create_worktree(self.root, "task-a")
+        self.assertTrue((path / ".venv").is_symlink())
+        self.assertTrue((path / ".pitloop-ports.env").is_file())
+        self.assertEqual(self.status(path), "")
+
+    def test_symlink_is_untracked_without_exclude_proving_the_fix_matters(self):
+        (self.root / ".gitignore").write_text(".claude/worktrees/\n.venv/\n", encoding="utf-8")
+        self.git("commit", "-am", "ignore venv dir")
+        self.write_file(".venv/bin/tool", "tool\n")
+        worktree = self.root.parent / "bare-wt"
+        self.git("worktree", "add", "-b", "bare", str(worktree))
+        os.symlink(self.root / ".venv", worktree / ".venv")
+        self.assertIn(".venv", self.status(worktree))
+
+    def test_nested_paths_and_all_provision_kinds_are_excluded(self):
+        self.write_file(".env", "A=1\n")
+        self.write_file("web/node_modules/pkg/index.js", "js\n")
+        self.write_file(".uv-cache/x", "x\n")
+        self.write_config(
+            'env_links = [".env"]\ncache_links = ["web/node_modules"]\n'
+            'cache_copies = [".uv-cache"]\nport_base = 8000\n')
+        path, _, _ = create_worktree(self.root, "task-a")
+        text = self.exclude_text()
+        for pattern in ("/.env", "/web/node_modules", "/.uv-cache", "/.pitloop-ports.env"):
+            self.assertIn(pattern + "\n", text)
+        self.assertEqual(self.status(path), "")
+
+    def test_block_is_idempotent_and_preserves_user_entries(self):
+        info = self.root / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "exclude").write_text("# mine\nscratch.txt", encoding="utf-8")
+        self.write_file(".venv/bin/tool", "tool\n")
+        self.write_file("other/cache/f", "f\n")
+        self.write_config('cache_links = [".venv", "other/cache"]\n')
+        create_worktree(self.root, "task-a")
+        first = self.exclude_text()
+        create_worktree(self.root, "task-b")
+        second = self.exclude_text()
+        self.assertEqual(first, second)
+        self.assertTrue(second.startswith("# mine\nscratch.txt\n"))
+        self.assertEqual(second.count("# managed-by:pitloop-provisioner\n"), 1)
+        self.assertEqual(second.count("/.venv\n"), 1)
+
+    def test_existing_block_entries_are_kept_when_new_paths_are_added(self):
+        self.write_file(".venv/bin/tool", "tool\n")
+        self.write_config('cache_links = [".venv"]\n')
+        create_worktree(self.root, "task-a")
+        self.write_file("extra/dir/f", "f\n")
+        self.write_config('cache_links = [".venv", "extra/dir"]\n')
+        create_worktree(self.root, "task-b")
+        text = self.exclude_text()
+        self.assertIn("/.venv\n", text)
+        self.assertIn("/extra/dir\n", text)
+        self.assertEqual(text.count("# managed-by:pitloop-provisioner\n"), 1)
+
+    def test_nothing_provisioned_writes_no_exclude_block(self):
+        self.write_config('cache_links = ["missing"]\n')
+        create_worktree(self.root, "task-a")
+        exclude = self.root / ".git" / "info" / "exclude"
+        self.assertNotIn("managed-by", exclude.read_text(encoding="utf-8") if exclude.exists() else "")
+
+    def test_exclude_failure_never_fails_provisioning(self):
+        self.write_file(".venv/bin/tool", "tool\n")
+        worktree = self.root.parent / "wt"
+        worktree.mkdir()
+        receipt = provision_worktree(self.root, worktree, "t",
+                                     config=WorktreeProvisionConfig(cache_links=(".venv",)))
+        self.assertEqual(receipt["linked_caches"], [".venv"])
+        self.assertIn("exclude_error", receipt)
+
+
+class WorktreeErgonomicsTests(ProvisionerTestCase):
+    def test_new_keys_default_off_and_require_booleans(self):
+        config = WorktreeProvisionConfig()
+        self.assertFalse(config.shared_uv_cache)
+        self.assertFalse(config.copy_git_identity)
+        for key in ("shared_uv_cache", "copy_git_identity"):
+            self.write_config(f'{key} = "yes"\n')
+            with self.assertRaises(ValueError):
+                load_worktree_config(self.root)
+        self.write_config("shared_uv_cache = true\ncopy_git_identity = true\n")
+        loaded = load_worktree_config(self.root)
+        self.assertTrue(loaded.shared_uv_cache and loaded.copy_git_identity)
+
+    def test_shared_uv_cache_is_exported_in_port_env_file(self):
+        shared = self.root.parent / "shared-uv"
+        self.write_config("port_base = 8000\nshared_uv_cache = true\n")
+        with patch.dict(os.environ, {"UV_CACHE_DIR": str(shared)}):
+            path, _, _ = create_worktree(self.root, "task-a")
+        text = (path / ".pitloop-ports.env").read_text(encoding="utf-8")
+        self.assertIn(f"UV_CACHE_DIR={shared}\n", text)
+        self.assertTrue(text.startswith("PORT_OFFSET=0\n"))
+        self.assertTrue(shared.is_dir())
+
+    def test_shared_uv_cache_without_ports_writes_env_file_and_defaults_to_home_cache(self):
+        self.write_config("shared_uv_cache = true\n")
+        env = {k: v for k, v in os.environ.items() if k != "UV_CACHE_DIR"}
+        env["HOME"] = str(self.root.parent / "home")
+        with patch.dict(os.environ, env, clear=True):
+            path, _, _ = create_worktree(self.root, "task-a")
+        text = (path / ".pitloop-ports.env").read_text(encoding="utf-8")
+        self.assertIn("pitloop/uv-cache", text)
+        self.assertNotIn("PORT_OFFSET", text)
+
+    def test_default_off_leaves_port_file_unchanged(self):
+        self.write_config("port_base = 8000\n")
+        path, _, _ = create_worktree(self.root, "task-a")
+        self.assertEqual((path / ".pitloop-ports.env").read_text(encoding="utf-8"),
+                         "PORT_OFFSET=0\nPORT_BASE=8000\nAPP_PORT=8000\n")
+
+    def use_global_identity(self, name="Synthetic Person", email="person@example.invalid"):
+        global_config = self.root.parent / "global.gitconfig"
+        global_config.write_text(f"[user]\n\tname = {name}\n\temail = {email}\n", encoding="utf-8")
+        self.environment["GIT_CONFIG_GLOBAL"] = str(global_config)
+        patcher = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def local(self, key, cwd=None):
+        found = subprocess.run(["git", "-C", str(cwd or self.root), "config", "--local", "--get", key],
+                               capture_output=True, text=True, env=self.environment)
+        return found.stdout.strip() if found.returncode == 0 else None
+
+    def worktree_config_extension(self, cwd=None):
+        found = subprocess.run(["git", "-C", str(cwd or self.root), "config", "--get",
+                                "extensions.worktreeConfig"],
+                               capture_output=True, text=True, env=self.environment)
+        return found.stdout.strip() if found.returncode == 0 else None
+
+    def test_copy_git_identity_copies_to_local_config_without_enabling_extension(self):
+        self.use_global_identity()
+        self.write_config("copy_git_identity = true\n")
+        path, _, _ = create_worktree(self.root, "task-a")
+        self.assertEqual(self.local("user.name", path), "Synthetic Person")
+        self.assertEqual(self.local("user.email", path), "person@example.invalid")
+        self.assertIsNone(self.worktree_config_extension())
+        self.assertIsNone(self.worktree_config_extension(path))
+
+    def test_copy_git_identity_does_not_enable_extension_with_core_worktree(self):
+        self.use_global_identity()
+        other = self.root.parent / "repo-core-worktree"
+        other.mkdir()
+        self.git("init", "-b", "main", cwd=other)
+        self.git("config", "core.worktree", str(other), cwd=other)
+        result = provisioner._copy_git_identity(other)
+        self.assertEqual(sorted(result["copied"]), ["user.email", "user.name"])
+        self.assertEqual(self.local("user.name", other), "Synthetic Person")
+        self.assertIsNone(self.worktree_config_extension(other))
+
+    def test_copy_git_identity_keeps_values_already_set_locally(self):
+        self.use_global_identity()
+        self.git("config", "user.name", "Local Person")
+        result = provisioner._copy_git_identity(self.root)
+        self.assertEqual(result["kept"], ["user.name"])
+        self.assertEqual(result["copied"], ["user.email"])
+        self.assertEqual(self.local("user.name"), "Local Person")
+        self.assertEqual(self.local("user.email"), "person@example.invalid")
+
+    def test_copy_git_identity_uses_worktree_scope_only_when_user_enabled_it(self):
+        self.use_global_identity()
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.write_config("copy_git_identity = true\n")
+        path, _, _ = create_worktree(self.root, "task-a")
+        scoped = subprocess.run(["git", "-C", str(path), "config", "--worktree", "--get", "user.name"],
+                                capture_output=True, text=True, env=self.environment)
+        self.assertEqual(scoped.stdout.strip(), "Synthetic Person")
+        self.assertIsNone(self.local("user.name"))
+        self.assertEqual(self.worktree_config_extension(), "true")
+
+    def test_copy_git_identity_without_identity_is_a_noop(self):
+        result = provisioner._copy_git_identity(self.root)
+        self.assertEqual(result["copied"], [])
+        self.assertIsNone(self.worktree_config_extension())
+
+    def test_copy_git_identity_off_by_default(self):
+        self.use_global_identity()
+        self.write_config('env_links = [".env"]\n')
+        path, _, _ = create_worktree(self.root, "task-a")
+        self.assertIsNone(self.local("user.name", path))
+
+
 class RegenerateTests(ProvisionerTestCase):
     def config(self, **overrides):
         values = {"lockfiles": ("uv.lock", "web/package-lock.json"),
