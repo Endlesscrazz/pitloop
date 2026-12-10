@@ -113,18 +113,26 @@ def notify_planner_pane(
     env: Mapping[str, str],
     *,
     runner: Callable[..., Any] | None = None,
+    fallback_owner: tuple[str, str] | None = None,
 ) -> bool:
-    """Ping the owning planner pane through herdr; never raises, never self-pings."""
+    """Ping the owning planner pane through herdr; never raises, never self-pings.
+
+    The env address wins; when it is absent, the address persisted on the task
+    (`fallback_owner` = pane, session) is used.
+    """
     try:
         if action.to_state not in _NOTIFY_STATES:
             return False
         planner_pane = (env.get("OCX_PLANNER_PANE") or "").strip()
+        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
+        if not planner_pane and fallback_owner:
+            planner_pane = (fallback_owner[0] or "").strip()
+            session = (fallback_owner[1] or "").strip()
         if not planner_pane or planner_pane == (env.get("HERDR_PANE_ID") or "").strip():
             return False
         if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
         command = ["herdr"]
-        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
         if session:
             command.extend(["--session", session])
         reason = (action.reason or "").strip()
@@ -138,6 +146,66 @@ def notify_planner_pane(
         return getattr(result, "returncode", 1) == 0
     except Exception:
         return False
+
+
+_IDLE_AGENT_STATUSES = frozenset({"idle", "done"})
+
+
+def _find_agent_status(node: Any) -> str | None:
+    if isinstance(node, Mapping):
+        value = node.get("agent_status")
+        if isinstance(value, str):
+            return value
+        for child in node.values():
+            found = _find_agent_status(child)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for child in node:
+            found = _find_agent_status(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _herdr_pane_is_idle(
+    pane_id: str, session: str = "", *, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """True when `herdr pane get` reports the pane's agent as idle or done; False on any error."""
+    try:
+        command = ["herdr"]
+        if (session or "").strip():
+            command.extend(["--session", session.strip()])
+        command.extend(["pane", "get", pane_id])
+        result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        stdout = getattr(result, "stdout", "")
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if not isinstance(stdout, str) or not stdout.strip():
+            return False
+        status = _find_agent_status(json.loads(stdout))
+        return (status or "").strip().lower() in _IDLE_AGENT_STATUSES
+    except Exception:
+        return False
+
+
+def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Return (pane, session) of the planner from env; an explicit OCX_PLANNER_* address wins."""
+    source = os.environ if env is None else env
+    pane = (source.get("OCX_PLANNER_PANE") or "").strip()
+    if pane:
+        return pane, (source.get("OCX_PLANNER_SESSION") or "").strip()
+    return (source.get("HERDR_PANE_ID") or "").strip(), (source.get("HERDR_SESSION") or "").strip()
+
+
+def resolve_review_planner(task: Any, env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Pick the planner to wake: the task's persisted address, then OCX_PLANNER_*, then HERDR_*."""
+    pane = (getattr(task, "planner_pane_id", None) or "").strip()
+    if pane:
+        return pane, (getattr(task, "planner_session", None) or "").strip()
+    return planner_owner_from_env(env)
 
 
 def notify_planner_review_verdict(
@@ -154,17 +222,33 @@ def notify_planner_review_verdict(
     current_pane: str = "",
     env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] | None = None,
+    is_pane_idle_fn: Callable[[str, str], bool] | None = None,
 ) -> bool:
-    """Send the review verdict to the owning planner pane; never raises, never self-pings."""
+    """Send the review verdict to the owning planner pane; never raises.
+
+    A different pane is always prompted. When the review ran in the planner's own pane
+    (for example a background shell that outlived the planner's turn), the prompt is sent
+    only if that pane is idle, so a working planner is never interrupted by itself.
+    """
     try:
         pane = (planner_pane or "").strip()
-        if not pane or pane == (current_pane or "").strip():
+        if not pane:
             return False
         environment = os.environ if env is None else env
         if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
-        command = ["herdr"]
         session = (planner_session or "").strip()
+        if pane == (current_pane or "").strip():
+            idle_fn = is_pane_idle_fn or (
+                lambda pane_id, session_name: _herdr_pane_is_idle(pane_id, session_name)
+            )
+            try:
+                idle = bool(idle_fn(pane, session))
+            except Exception:
+                idle = False
+            if not idle:
+                return False
+        command = ["herdr"]
         if session:
             command.extend(["--session", session])
         message = (
@@ -283,6 +367,7 @@ def process_hook_stdin(
 
     machine = None
     notify_action: HookAction | None = None
+    persisted_owner: tuple[str, str] | None = None
     try:
         if apply_action is not None:
             apply_action(action)
@@ -305,6 +390,11 @@ def process_hook_stdin(
                     )
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
                 before = machine.get_task(action.project, action.task_id)
+                if before is not None:
+                    persisted_owner = (
+                        (getattr(before, "planner_pane_id", None) or "").strip(),
+                        (getattr(before, "planner_session", None) or "").strip(),
+                    )
                 events_before = _last_event_id(machine, action.project, action.task_id)
                 effective_to_state = action.to_state
                 effective_reason: str | None = action.reason
@@ -410,7 +500,7 @@ def process_hook_stdin(
             except Exception:
                 pass
     if notify_action is not None:
-        notify_planner_pane(notify_action, env, runner=notify_runner)
+        notify_planner_pane(notify_action, env, runner=notify_runner, fallback_owner=persisted_owner)
     return action
 
 

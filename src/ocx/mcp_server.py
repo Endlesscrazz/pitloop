@@ -53,7 +53,8 @@ from .lessons import match_lessons
 from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
 from .skill_match import match_skills
-from .state_machine import TaskStateMachine
+from .hooks import notify_planner_review_verdict, planner_owner_from_env, resolve_review_planner
+from .state_machine import TaskStateMachine, set_task_planner_owner
 from .workspace_profiles import (
     activate_workspace_profile,
     get_active_workspace_profile,
@@ -895,6 +896,15 @@ class PitloopMcpServer:
                     port_lease_report = ocx_cli._write_port_env_file(worktree_path, port_lease.env_exports)
                 task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
                 task_created = True
+                try:
+                    owner_pane, owner_session = planner_owner_from_env()
+                    if owner_pane:
+                        set_task_planner_owner(
+                            machine.connection, project, task_id,
+                            planner_pane_id=owner_pane, planner_session=owner_session,
+                        )
+                except Exception as exc:
+                    _log(f"could not persist planner owner for {project}/{task_id}: {exc}")
 
                 def _capture_row() -> dict[str, Any] | None:
                     cur = machine.connection.execute(
@@ -1189,7 +1199,10 @@ class PitloopMcpServer:
                 return staged["payload"]
             report = staged["report"]
         else:
-            report = run_verification(task, allow_dirty=bool(a.get("allow_dirty", False)))
+            report = run_verification(
+                task, allow_dirty=bool(a.get("allow_dirty", False)),
+                **ocx_cli._project_scope_kwargs(cfg, task.project),
+            )
         verification_id = save_verification(machine.connection, report)
         machine.connection.commit()
 
@@ -1262,21 +1275,22 @@ class PitloopMcpServer:
         """
         allow_dirty = bool(a.get("allow_dirty", False))
         # Everything except the slow acceptance command; a failure here never reaches the critic.
-        fast = run_verification(replace(task, acceptance_cmd=None), allow_dirty=allow_dirty)
+        scope = ocx_cli._project_scope_kwargs(cfg, task.project)
+        fast = run_verification(replace(task, acceptance_cmd=None), allow_dirty=allow_dirty, **scope)
         if not fast.passed:
             return {"report": fast}
         try:
             reviewer, review_model = self._resolve_reviewer(a, task, cfg)
             ctx = self._review_prepare(machine, task, reviewer, fast, cfg, model=review_model)
         except Exception:
-            return {"report": run_verification(task, allow_dirty=allow_dirty)}
+            return {"report": run_verification(task, allow_dirty=allow_dirty, **scope)}
         task = ocx_cli._ensure_transition_ready(machine, task, "reviewing", source="mcp:gate:review")
         ctx["task"] = task
 
         # Workers touch no sqlite connection; all persistence happens below on this thread.
         with ThreadPoolExecutor(max_workers=2) as pool:
             verify_future = pool.submit(
-                contextvars.copy_context().run, run_verification, task, allow_dirty=allow_dirty,
+                contextvars.copy_context().run, run_verification, task, allow_dirty=allow_dirty, **scope,
             )
             critic_future = pool.submit(
                 contextvars.copy_context().run, self._review_call, ctx,
@@ -1478,7 +1492,22 @@ class PitloopMcpServer:
         }
         if drift_after is not None:
             result["head_drift"] = drift_after
+        self._notify_verdict(updated, critic)
         return result
+
+    @staticmethod
+    def _notify_verdict(task: Any, critic: Any) -> None:
+        """Wake the owning planner with the verdict; fail-open."""
+        try:
+            pane, session = resolve_review_planner(task)
+            notify_planner_review_verdict(
+                project=task.project, task_id=task.task_id, round_num=critic.round_num,
+                verdict=critic.verdict, blockers=len(critic.blockers), notes=len(critic.notes),
+                to_state=task.state, planner_pane=pane, planner_session=session,
+                current_pane=(os.environ.get("HERDR_PANE_ID") or "").strip(),
+            )
+        except Exception as exc:
+            _log(f"planner verdict notify failed: {exc}")
 
     def _run_review(self, machine: TaskStateMachine, task: Any, reviewer: str | None,
                     report: Any, cfg: Any, ocx_cli: Any, model: str | None = None) -> dict[str, Any]:

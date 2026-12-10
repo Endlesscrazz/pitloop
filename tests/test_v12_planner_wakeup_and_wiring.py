@@ -1,0 +1,673 @@
+"""v1.2 wiring: planner return address, review-verdict wake-up, explicit-config scope wiring."""
+
+from __future__ import annotations
+
+from contextlib import closing, redirect_stderr, redirect_stdout
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from unittest.mock import Mock, patch
+
+from ocx import cli, mcp_server
+from ocx.contracts import build_contract
+from ocx.critic import run_critic_review
+from ocx.hooks import (
+    HookAction, _herdr_pane_is_idle, notify_planner_pane, notify_planner_review_verdict,
+    planner_owner_from_env, process_hook_stdin, resolve_review_planner,
+)
+from ocx.mcp_server import PitloopMcpServer
+from ocx.schema import SQLITE_DDL, CriticReport
+from ocx.state_machine import TaskStateMachine, set_task_planner_owner
+
+GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.invalid",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.invalid",
+}
+PLANNER_ENV_NAMES = (
+    "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "HERDR_PANE_ID", "HERDR_SESSION",
+    "OCX_DISABLE_PLANNER_NOTIFY",
+)
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def herdr_only(herdr: Mock):
+    """Replacement for subprocess.run that fakes herdr calls and lets git run for real."""
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command and command[0] == "herdr":
+            return herdr(command, *args, **kwargs)
+        return real_run(command, *args, **kwargs)
+
+    return run
+
+
+def clean_env(**extra: str) -> dict[str, str]:
+    """Environment overrides that also blank any planner address inherited from the shell."""
+    return {**{name: "" for name in PLANNER_ENV_NAMES}, **extra}
+
+
+def sqlite_rows(db: Path, sql: str, params: tuple = ()) -> list[tuple]:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def make_task(machine: TaskStateMachine, project: str = "repo-alpha", task_id: str = "task-001"):
+    return machine.create_task(build_contract(
+        task_id=task_id, project=project, repo_root="/work/repo-alpha",
+        goal="planner owner test", base_ref="main", base_sha="a" * 40, branch=f"ocx/{task_id}",
+        worktree=f"/work/repo-alpha/.claude/worktrees/{task_id}", tier=2, executor="claude",
+    ))
+
+
+class PlannerOwnerStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.db, self.state = self.root / "ocx.db", self.root / "state.json"
+
+    def columns(self) -> set[str]:
+        return {row[1] for row in sqlite_rows(self.db, "PRAGMA table_info(tasks)")}
+
+    def test_new_database_has_columns_and_defaults_to_none(self) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            task = make_task(machine)
+            self.assertIsNone(task.planner_pane_id)
+            self.assertIsNone(task.planner_session)
+            self.assertIn("planner_pane_id", task.to_dict())
+        self.assertTrue({"planner_pane_id", "planner_session"} <= self.columns())
+
+    def test_legacy_database_is_migrated_idempotently(self) -> None:
+        legacy = SQLITE_DDL.replace("    planner_pane_id TEXT,\n    planner_session TEXT,\n", "")
+        self.assertNotEqual(legacy, SQLITE_DDL)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(legacy)
+            conn.execute(
+                "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, created_at, updated_at) "
+                "VALUES ('p', 't', '/r', 'b', 'main', 'g', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+            )
+            conn.commit()
+        self.assertNotIn("planner_pane_id", self.columns())
+        for _ in range(2):  # second open must not fail on duplicate columns
+            with TaskStateMachine(self.db, self.state) as machine:
+                task = machine.get_task("p", "t")
+                self.assertIsNone(task.planner_pane_id)
+        self.assertTrue({"planner_pane_id", "planner_session"} <= self.columns())
+
+    def test_set_owner_persists_and_survives_transitions(self) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            make_task(machine)
+            self.assertTrue(set_task_planner_owner(
+                machine.connection, "repo-alpha", "task-001",
+                planner_pane_id="w1:p2H", planner_session="side",
+            ))
+            machine.transition_task("repo-alpha", "task-001", "running", source="run")
+            task = machine.get_task("repo-alpha", "task-001")
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+        rows = sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks")
+        self.assertEqual(rows, [("w1:p2H", "side")])
+
+    def test_blank_pane_never_erases_a_known_owner(self) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            make_task(machine)
+            conn = machine.connection
+            set_task_planner_owner(conn, "repo-alpha", "task-001", planner_pane_id="w1:p2H", planner_session="side")
+            self.assertFalse(set_task_planner_owner(
+                conn, "repo-alpha", "task-001", planner_pane_id="  ", planner_session="other"))
+            self.assertFalse(set_task_planner_owner(
+                conn, "repo-alpha", "task-001", planner_pane_id=None, planner_session=None))
+            self.assertFalse(set_task_planner_owner(
+                conn, "repo-alpha", "ghost", planner_pane_id="w1:p9", planner_session=None))
+            task = machine.get_task("repo-alpha", "task-001")
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+            set_task_planner_owner(conn, "repo-alpha", "task-001", planner_pane_id="w2:p1", planner_session="")
+            task = machine.get_task("repo-alpha", "task-001")
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w2:p1", None))
+
+    def test_read_only_legacy_database_does_not_raise(self) -> None:
+        legacy = SQLITE_DDL.replace("    planner_pane_id TEXT,\n    planner_session TEXT,\n", "")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(legacy)
+        with closing(sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)) as conn:
+            self.assertFalse(set_task_planner_owner(
+                conn, "p", "t", planner_pane_id="w1:p2H", planner_session="side"))
+
+    def test_owner_from_env_prefers_explicit_planner_address(self) -> None:
+        env = {"OCX_PLANNER_PANE": "w1:p2H", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool"}
+        self.assertEqual(planner_owner_from_env(env), ("w1:p2H", ""))  # pool session is never mixed in
+        env["OCX_PLANNER_SESSION"] = "side"
+        self.assertEqual(planner_owner_from_env(env), ("w1:p2H", "side"))
+        self.assertEqual(
+            planner_owner_from_env({"HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "main"}), ("w2:p7", "main"))
+        self.assertEqual(planner_owner_from_env({}), ("", ""))
+
+    def test_resolve_review_planner_order(self) -> None:
+        persisted = Mock(planner_pane_id="w1:p2H", planner_session="side")
+        env = {"OCX_PLANNER_PANE": "w3:p3", "OCX_PLANNER_SESSION": "e", "HERDR_PANE_ID": "w4:p4"}
+        self.assertEqual(resolve_review_planner(persisted, env), ("w1:p2H", "side"))
+        bare = Mock(planner_pane_id=None, planner_session=None)
+        self.assertEqual(resolve_review_planner(bare, env), ("w3:p3", "e"))
+        self.assertEqual(resolve_review_planner(bare, {"HERDR_PANE_ID": "w4:p4", "HERDR_SESSION": "h"}), ("w4:p4", "h"))
+        self.assertEqual(resolve_review_planner(bare, {}), ("", ""))
+
+    def test_persist_helper_captures_env_and_is_fail_open(self) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            make_task(machine)
+            with patch.dict(os.environ, clean_env()):
+                cli._persist_planner_owner(machine, "repo-alpha", "task-001")  # no address: no-op
+                self.assertIsNone(machine.get_task("repo-alpha", "task-001").planner_pane_id)
+            with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w1:p2H", HERDR_SESSION="side")):
+                cli._persist_planner_owner(machine, "repo-alpha", "task-001")
+            task = machine.get_task("repo-alpha", "task-001")
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+            # An executor launched from a pool pane inherits OCX_PLANNER_PANE, which must win.
+            with patch.dict(os.environ, clean_env(
+                    OCX_PLANNER_PANE="w1:p3H", OCX_PLANNER_SESSION="side", HERDR_PANE_ID="w2:pool")):
+                cli._persist_planner_owner(machine, "repo-alpha", "task-001")
+            self.assertEqual(machine.get_task("repo-alpha", "task-001").planner_pane_id, "w1:p3H")
+            with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w9:p9")), \
+                    patch.object(cli, "set_task_planner_owner", side_effect=RuntimeError("boom")):
+                cli._persist_planner_owner(machine, "repo-alpha", "task-001")  # must not raise
+
+
+class StopHookFallbackTests(unittest.TestCase):
+    EXECUTOR_ENV = {
+        "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha", "OCX_TASK_ID": "task-001",
+        "HERDR_PANE_ID": "w1:p5",
+    }
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.db, self.state = root / "ocx.db", root / "state.json"
+        with TaskStateMachine(self.db, self.state) as machine:
+            make_task(machine)
+            machine.transition_task(
+                "repo-alpha", "task-001", "running", source="run", herdr_pane_id="w1:p5", herdr_state="working")
+
+    def set_owner(self, pane: str, session: str) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            set_task_planner_owner(
+                machine.connection, "repo-alpha", "task-001", planner_pane_id=pane, planner_session=session)
+
+    def stop(self, env: dict[str, str]) -> Mock:
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        process_hook_stdin(
+            '{"hook_event_name":"Stop"}', env=env, db_path=self.db, state_path=self.state, notify_runner=runner)
+        return runner
+
+    def test_persisted_owner_is_used_when_env_address_is_absent(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        runner = self.stop(dict(self.EXECUTOR_ENV))
+        runner.assert_called_once()
+        command = runner.call_args[0][0]
+        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertIn("-> ready_to_merge", command[6])
+
+    def test_env_address_wins_over_persisted_owner(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        runner = self.stop({**self.EXECUTOR_ENV, "OCX_PLANNER_PANE": "w3:p3", "OCX_PLANNER_SESSION": "env"})
+        self.assertEqual(runner.call_args[0][0][:6], ["herdr", "--session", "env", "agent", "prompt", "w3:p3"])
+
+    def test_persisted_owner_never_self_pings(self) -> None:
+        self.set_owner("w1:p5", "side")  # the executor's own pane
+        self.stop(dict(self.EXECUTOR_ENV)).assert_not_called()
+
+    def test_no_owner_anywhere_does_not_ping(self) -> None:
+        self.stop(dict(self.EXECUTOR_ENV)).assert_not_called()
+
+    def test_notify_planner_pane_direct_fallback(self) -> None:
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        action = HookAction("p", "t", "ready_to_merge", "s", "done", None, None)
+        self.assertTrue(notify_planner_pane(
+            action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("w1:p2H", "")))
+        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
+        self.assertFalse(notify_planner_pane(action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("", "")))
+
+
+class VerdictWakeupTests(unittest.TestCase):
+    KWARGS = dict(
+        project="proj", task_id="t1", round_num=2, verdict="approve", blockers=0, notes=3,
+        to_state="ready_to_merge", planner_pane="p-9", planner_session="sess",
+    )
+
+    class Runner:
+        """Records herdr calls; answers 'pane get' with a configurable agent status."""
+
+        def __init__(self, status="idle", get_returncode=0, get_stdout=None):
+            self.calls = []
+            self.status, self.get_returncode, self.get_stdout = status, get_returncode, get_stdout
+
+        def __call__(self, command, **kwargs):
+            self.calls.append(command)
+            if "pane" in command and "get" in command:
+                out = self.get_stdout
+                if out is None:
+                    out = json.dumps({"result": {"pane": {"pane_id": "p-9", "agent_status": self.status}}})
+                return subprocess.CompletedProcess(command, self.get_returncode, out, "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def prompts(self):
+            return [c for c in self.calls if "prompt" in c]
+
+    def test_different_pane_always_notifies_without_idle_probe(self) -> None:
+        probe = Mock(return_value=False)
+        runner = self.Runner()
+        self.assertTrue(notify_planner_review_verdict(
+            **self.KWARGS, current_pane="p-1", runner=runner, is_pane_idle_fn=probe))
+        probe.assert_not_called()
+        self.assertEqual(len(runner.prompts()), 1)
+        self.assertEqual(runner.prompts()[0][:6], ["herdr", "--session", "sess", "agent", "prompt", "p-9"])
+        self.assertIn("proj/t1 R2 APPROVE (blockers=0 notes=3) -> ready_to_merge", runner.prompts()[0][6])
+
+    def test_same_pane_notifies_when_planner_is_idle(self) -> None:
+        probe = Mock(return_value=True)
+        runner = self.Runner()
+        self.assertTrue(notify_planner_review_verdict(
+            **self.KWARGS, current_pane="p-9", runner=runner, is_pane_idle_fn=probe))
+        probe.assert_called_once_with("p-9", "sess")
+        self.assertEqual(len(runner.prompts()), 1)
+
+    def test_same_pane_skips_when_planner_is_working_or_probe_fails(self) -> None:
+        runner = self.Runner()
+        self.assertFalse(notify_planner_review_verdict(
+            **self.KWARGS, current_pane="p-9", runner=runner, is_pane_idle_fn=lambda pane, session: False))
+        self.assertFalse(notify_planner_review_verdict(
+            **self.KWARGS, current_pane="p-9", runner=runner, is_pane_idle_fn=Mock(side_effect=OSError("x"))))
+        self.assertEqual(runner.prompts(), [])
+
+    def test_default_idle_probe_uses_herdr_pane_get(self) -> None:
+        for status, expected in (("idle", True), ("done", True), ("working", False), ("blocked", False)):
+            probe = self.Runner(status=status)  # answers 'pane get'; the prompt goes to its own runner
+            prompt_runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+            with patch("ocx.hooks.subprocess.run", probe):
+                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=prompt_runner)
+            self.assertEqual(sent, expected, status)
+            self.assertEqual(probe.calls, [["herdr", "--session", "sess", "pane", "get", "p-9"]])
+            self.assertEqual(prompt_runner.call_count, 1 if expected else 0)
+            if expected:
+                self.assertEqual(prompt_runner.call_args[0][0][3:6], ["agent", "prompt", "p-9"])
+
+    def test_default_idle_probe_is_false_on_error_or_garbage(self) -> None:
+        self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_returncode=1)))
+        self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_stdout="not json")))
+        self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_stdout="{}")))
+        self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=Mock(side_effect=FileNotFoundError("herdr"))))
+        self.assertTrue(_herdr_pane_is_idle("p-9", "", runner=self.Runner(status="IDLE")))
+
+    def test_disable_env_blocks_probe_and_prompt(self) -> None:
+        probe = Mock(return_value=True)
+        with patch.object(sys.modules["ocx.hooks"].subprocess, "run") as run:
+            sent = notify_planner_review_verdict(
+                **self.KWARGS, current_pane="p-9", env={"OCX_DISABLE_PLANNER_NOTIFY": "1"}, is_pane_idle_fn=probe)
+        self.assertFalse(sent)
+        probe.assert_not_called()
+        run.assert_not_called()
+
+
+class GitCliBase(unittest.TestCase):
+    """A real repo plus a SQLite task, driven through cli.main with an explicit --config-path."""
+
+    PROJECT_CONFIG = {"projects": {"sample": {"scope_mode": "denylist", "hard_wall_paths": ["infra"]}}}
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        env = patch.dict(os.environ, {
+            **GIT_ENV, **clean_env(),
+            "OCX_AUTO_MW": "0", "OCX_DISABLE_AUTO_SYNC": "1",
+            "OCX_CONFIG_PATH": str(self.root / "no-such-config.json"),  # implicit config has no scope settings
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "module.py").write_text("value = 0\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "base")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.db, self.state = self.root / "tasks.db", self.root / "state.json"
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps(self.PROJECT_CONFIG))
+        self.plain_config = self.root / "plain.json"
+        self.plain_config.write_text("{}")
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_task(build_contract(
+                task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
+                goal="Handle input", base_ref="main", base_sha=self.base, tier=2,
+                allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
+            ))
+            machine.transition_task("sample", "candidate", "running", source="test")
+        git(self.repo, "checkout", "-q", "-b", "candidate")
+
+    def commit_file(self, rel: str, text: str = "x\n") -> str:
+        target = self.repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", f"add {rel}")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def invoke(self, command: str, config: Path, *args: str) -> tuple[int, dict | str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["--db", str(self.db), "--state-out", str(self.state), command, "candidate",
+                "--config-path", str(config), *args, "--json"]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(argv)
+        out = stdout.getvalue()
+        return code, (json.loads(out) if out else ""), stderr.getvalue()
+
+
+class CliVerifyScopeWiringTests(GitCliBase):
+    @staticmethod
+    def scope_check(payload: dict) -> dict:
+        return next(c for c in payload["report"]["checks"] if c["name"] == "scope_boundary")
+
+    def test_explicit_config_path_enforces_denylist_and_hard_wall(self) -> None:
+        self.commit_file("docs/extra.md")  # outside allowed_paths, but not a hard wall
+        code, payload, error = self.invoke("verify", self.config)
+        self.assertEqual(code, 0, error or payload)
+        self.assertTrue(self.scope_check(payload)["passed"])
+        self.commit_file("infra/main.tf")
+        code, payload, error = self.invoke("verify", self.config)
+        self.assertEqual(code, 1, error)
+        check = self.scope_check(payload)
+        self.assertFalse(check["passed"])
+        self.assertIn("infra/main.tf", check["output_excerpt"])
+        self.assertNotIn("docs/extra.md", check["output_excerpt"])
+        self.assertEqual(payload["task"]["state"], "failed")
+
+    def test_config_without_scope_settings_keeps_allowlist(self) -> None:
+        self.commit_file("docs/extra.md")
+        code, payload, _ = self.invoke("verify", self.plain_config)
+        self.assertEqual(code, 1)
+        self.assertFalse(self.scope_check(payload)["passed"])
+
+    def test_cli_passes_scope_kwargs_into_run_verification(self) -> None:
+        self.commit_file("docs/extra.md")
+        with patch.object(cli, "run_verification", wraps=cli.run_verification) as spy:
+            self.invoke("verify", self.config)
+        self.assertEqual(spy.call_args.kwargs["scope_mode"], "denylist")
+        self.assertEqual(spy.call_args.kwargs["hard_wall_paths"], ("infra",))
+        self.assertEqual(cli._project_scope_kwargs(cli.load_config(self.plain_config), "sample"),
+                         {"scope_mode": "allowlist", "hard_wall_paths": ()})
+
+
+class CliReviewWakeupTests(GitCliBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.commit_file("module.py", "value = 1\n")
+        self.responses: list = []
+        critic = patch("ocx.cli.run_critic_review", side_effect=self.critic)
+        critic.start()
+        self.addCleanup(critic.stop)
+
+    def critic(self, task, **kwargs):
+        response = self.responses.pop(0)
+
+        def runner(command, **run_kwargs):
+            if isinstance(response, Exception):
+                raise response
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+
+        return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)
+
+    def review(self, response) -> tuple[int, dict | str, str]:
+        self.responses.append(response)
+        return self.invoke("review", self.plain_config)
+
+    def set_owner(self, pane: str, session: str) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            set_task_planner_owner(machine.connection, "sample", "candidate",
+                                   planner_pane_id=pane, planner_session=session)
+
+    APPROVE = {"verdict": "approve", "summary": "ok", "blockers": [], "notes": []}
+    CHANGES = {"verdict": "changes_requested", "summary": "no", "notes": [], "blockers": [{
+        "category": "correctness", "file_path": "module.py", "line_number": 1,
+        "title": "Missing check", "detail": "Handle it.", "suggested_fix": "Add it."}]}
+
+    def test_approve_wakes_persisted_planner(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}), \
+                patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
+            code, payload, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+        notify.assert_called_once()
+        kwargs = notify.call_args.kwargs
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), ("w1:p2H", "side"))
+        self.assertEqual(kwargs["current_pane"], "w1:p7")
+        self.assertEqual((kwargs["project"], kwargs["task_id"], kwargs["round_num"]), ("sample", "candidate", 1))
+        self.assertEqual((kwargs["verdict"], kwargs["blockers"], kwargs["to_state"]),
+                         ("approve", 0, payload["task"]["state"]))
+        self.assertEqual(payload["task"]["state"], "ready_to_merge")
+
+    def test_changes_requested_and_error_verdicts_also_notify(self) -> None:
+        self.set_owner("w1:p2H", "")
+        with patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
+            code, payload, _ = self.review(self.CHANGES)
+            self.assertEqual(code, 1)
+            self.assertEqual((notify.call_args.kwargs["verdict"], notify.call_args.kwargs["blockers"]),
+                             ("changes_requested", 1))
+            code, payload, _ = self.review(subprocess.TimeoutExpired("critic", 1))
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["report"]["verdict"], "error")
+            self.assertEqual(notify.call_args.kwargs["verdict"], "error")
+        self.assertEqual(notify.call_count, 2)
+
+    def test_env_fallback_catches_background_review_from_planner_pane(self) -> None:
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side"}), \
+                patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
+            self.review(self.APPROVE)
+        kwargs = notify.call_args.kwargs
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"], kwargs["current_pane"]),
+                         ("w1:p2H", "side", "w1:p2H"))
+
+    def test_review_succeeds_when_notify_raises_or_herdr_missing(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        with patch.object(cli, "notify_planner_review_verdict", side_effect=RuntimeError("boom")):
+            code, _, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+        self.set_owner("w1:p2H", "side")
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.transition_task("sample", "candidate", "running", source="test")
+        with patch("ocx.hooks.subprocess.run", herdr_only(Mock(side_effect=FileNotFoundError("herdr")))):
+            code, _, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+
+    def test_real_notify_sends_exactly_one_prompt_to_other_pane(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with patch("ocx.hooks.subprocess.run", herdr_only(sent)), \
+                patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
+            code, _, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+        sent.assert_called_once()
+        command = sent.call_args[0][0]
+        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertIn("sample/candidate R1 APPROVE", command[6])
+
+    def test_disable_env_suppresses_wakeup(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        sent = Mock()
+        with patch("ocx.hooks.subprocess.run", herdr_only(sent)), \
+                patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "1", "HERDR_PANE_ID": "w1:p7"}):
+            code, _, _ = self.review(self.APPROVE)
+        self.assertEqual(code, 0)
+        sent.assert_not_called()
+
+
+class McpWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name).resolve()
+        env = mock.patch.dict(os.environ, {
+            **GIT_ENV, **clean_env(),
+            "PITLOOP_PROFILES_PATH": str(self.tmp / "no-profiles.toml"),
+            "OCX_CONFIG_PATH": str(self.tmp / "no-such-config.json"),  # implicit config has no scope settings
+            "OCX_DISABLE_AUTO_SYNC": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PITLOOP_PROFILE", None)
+        self.db, self.state = self.tmp / "ocx.db", self.tmp / "state.json"
+        self.config = self.tmp / "config.json"
+        self.config.write_text(json.dumps({"projects": {"demo-repo": {
+            "scope_mode": "denylist", "hard_wall_paths": ["infra"]}}}))
+        self.server = PitloopMcpServer(
+            db_path=self.db, state_path=self.state, config_path=self.config,
+            skills_dir=self.tmp / "no-global-skills",
+            pool_runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+        )
+        self.repo = self.tmp / "repos" / "demo-repo"
+        self.repo.mkdir(parents=True)
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("demo\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+
+    def call(self, name: str, arguments: dict) -> tuple[dict, bool]:
+        reply = self.server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        self.assertNotIn("error", reply, reply)
+        result = reply["result"]
+        return json.loads(result["content"][0]["text"]), result["isError"]
+
+    def dispatch(self, task_id: str = "task-one") -> Path:
+        with mock.patch.object(mcp_server, "match_skills", return_value=[]):
+            payload, is_error = self.call("pitloop_dispatch", {
+                "task_id": task_id, "repo": str(self.repo), "goal": "Add a helper", "allowed_paths": ["src/"],
+                "acceptance_cmd": f"{sys.executable} -c \"import sys; sys.exit(0)\"", "tier": 2,
+                "executor": "claude",
+            })
+        self.assertFalse(is_error, payload)
+        return Path(payload["task"]["worktree"])
+
+    @staticmethod
+    def commit_file(worktree: Path, rel: str) -> None:
+        target = worktree / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n")
+        git(worktree, "add", "-A")
+        git(worktree, "commit", "-q", "-m", f"add {rel}")
+
+    @staticmethod
+    def report(task, kwargs, verdict="approve") -> CriticReport:
+        return CriticReport(
+            project=task.project, task_id=task.task_id, round_num=kwargs["round_num"], reviewer="codex",
+            model="test-model", base_sha=kwargs["base_sha"], head_sha=kwargs["head_sha"], verdict=verdict,
+            blockers=(), notes=(), summary="fine", duration_sec=0.1, created_at="2026-01-01T00:00:00Z",
+        )
+
+    def scope_check(self, payload: dict) -> dict:
+        return next(c for c in payload["stage1"]["checks"] if c["name"] == "scope_boundary")
+
+    def test_dispatch_persists_planner_owner(self) -> None:
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p1", "HERDR_SESSION": "plan-sess"}):
+            self.dispatch()
+        self.assertEqual(
+            sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks"),
+            [("w9:p1", "plan-sess")])
+
+    def test_dispatch_without_planner_address_leaves_columns_null(self) -> None:
+        self.dispatch()
+        self.assertEqual(sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks"),
+                         [(None, None)])
+
+    def test_sequential_gate_uses_explicit_config_scope(self) -> None:
+        worktree = self.dispatch()
+        self.commit_file(worktree, "docs/extra.md")
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertFalse(is_error, payload)
+        self.assertTrue(self.scope_check(payload)["passed"], payload)
+        self.assertTrue(payload["stage1"]["passed"])
+        self.commit_file(worktree, "infra/main.tf")
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertFalse(is_error, payload)
+        self.assertFalse(self.scope_check(payload)["passed"])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["state"], "failed")
+
+    def test_parallel_gate_uses_explicit_config_scope(self) -> None:
+        worktree = self.dispatch()
+        self.commit_file(worktree, "docs/extra.md")
+        args = {"task_id": "task-one", "parallel_review": True, "reviewer": "codex"}
+        with mock.patch.object(mcp_server, "run_critic_review",
+                               side_effect=lambda t, **k: self.report(t, k)) as critic:
+            payload, is_error = self.call("pitloop_gate", args)
+            self.assertFalse(is_error, payload)
+            self.assertTrue(payload["parallel_review"], payload)
+            self.assertTrue(payload["passed"], payload)
+            self.assertTrue(self.scope_check(payload)["passed"])
+            self.assertEqual(critic.call_count, 1)
+            self.commit_file(worktree, "infra/main.tf")
+            payload, is_error = self.call("pitloop_gate", args)
+        self.assertFalse(is_error, payload)
+        self.assertFalse(self.scope_check(payload)["passed"])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(critic.call_count, 1)  # the fast pre-check failed closed before any review
+
+    def test_gate_without_scope_settings_keeps_allowlist(self) -> None:
+        plain = self.tmp / "plain.json"
+        plain.write_text("{}")
+        self.server.config_path = plain
+        worktree = self.dispatch()
+        self.commit_file(worktree, "docs/extra.md")
+        payload, _ = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertFalse(self.scope_check(payload)["passed"])
+
+    def test_gate_review_wakes_persisted_planner(self) -> None:
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p1", "HERDR_SESSION": "plan-sess"}):
+            worktree = self.dispatch()
+            self.commit_file(worktree, "src/helper.py")
+            with mock.patch.object(mcp_server, "run_critic_review",
+                                   side_effect=lambda t, **k: self.report(t, k)), \
+                    mock.patch.object(mcp_server, "notify_planner_review_verdict", return_value=True) as notify:
+                payload, is_error = self.call(
+                    "pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "codex"})
+        self.assertFalse(is_error, payload)
+        notify.assert_called_once()
+        kwargs = notify.call_args.kwargs
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), ("w9:p1", "plan-sess"))
+        self.assertEqual((kwargs["verdict"], kwargs["to_state"], kwargs["round_num"]),
+                         ("approve", "ready_to_merge", 1))
+        self.assertEqual(kwargs["current_pane"], "w9:p1")
+
+    def test_gate_review_notifies_in_parallel_mode_and_is_fail_open(self) -> None:
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p1"}):
+            worktree = self.dispatch()
+            self.commit_file(worktree, "src/helper.py")
+            with mock.patch.object(mcp_server, "run_critic_review",
+                                   side_effect=lambda t, **k: self.report(t, k)), \
+                    mock.patch.object(mcp_server, "notify_planner_review_verdict",
+                                      side_effect=RuntimeError("herdr down")) as notify:
+                payload, is_error = self.call(
+                    "pitloop_gate", {"task_id": "task-one", "parallel_review": True, "reviewer": "codex"})
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["passed"], payload)
+        notify.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

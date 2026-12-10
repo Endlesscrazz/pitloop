@@ -204,6 +204,8 @@ class ManagedTask:
     profile: str | None = None
     effort: str | None = None
     routing_reason: str | None = None
+    planner_pane_id: str | None = None
+    planner_session: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -894,6 +896,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL,
     started_at TEXT,
     completed_at TEXT,
+    planner_pane_id TEXT,
+    planner_session TEXT,
     PRIMARY KEY (project, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);

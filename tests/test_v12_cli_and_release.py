@@ -111,6 +111,27 @@ class LearnCliTests(CliBase):
         _, out = self.run_cli("learn", "--prune")
         self.assertIn("No stale lessons to prune or review.", out)
 
+    def test_prune_apply_labels_kept_vs_retired(self) -> None:
+        retired_id = self.add_lesson("stale")
+        due = _iso(1)
+        self.sql(
+            "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, catch_count, "
+            "created_at, updated_at, review_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("repo-a", "general", "rule", "repo_rule", "prose rule", "approved", "aging", 0,
+             _iso(5), _iso(5), due),
+        )
+        rule_id = int(self.sql("SELECT lesson_id FROM lessons WHERE fingerprint = 'rule'")[0][0])
+        _, out = self.run_cli("learn", "--prune", "--days", "60")
+        self.assertEqual(out.count("[dry-run]"), 2)
+        self.assertNotIn("[retired]", out)
+        self.assertNotIn("[kept]", out)
+        _, out = self.run_cli("learn", "--prune", "--days", "60", "--apply")
+        lines = {line.split("[#")[1].split(" ")[0]: line for line in out.splitlines() if "[#" in line}
+        self.assertTrue(lines[str(retired_id)].lstrip().startswith("[retired]"), out)
+        self.assertTrue(lines[str(rule_id)].lstrip().startswith("[kept]"), out)
+        self.assertEqual(self.status(retired_id), "retired")
+        self.assertEqual(self.status(rule_id), "approved")
+
     def test_match_record_trigger_stamps(self) -> None:
         lid = self.add_lesson("matched", repo="repo-a")
         self.run_cli("learn", "--match", "--repo", "repo-a", "--json")

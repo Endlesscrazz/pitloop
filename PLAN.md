@@ -51,6 +51,7 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 - **60-Day Rule Decay:** `last_triggered_at` is tracked per approved lesson (stamped by `learn --match --record-trigger`). `learn --prune [--days N] [--apply]` lists stale lessons as a dry run and retires them only with `--apply`. Pinned lessons and review-due prose rules are never retired.
 - **Empirical Routing Calibration:** `calibrate --routing [--project P] [--tier 1|2|3] [--min-runs N] [--config PATH] [--json]` ranks harnesses per repo from verified pass rates, review rounds, and token cost. It fails closed on thin data. `--apply` writes `projects.<name>.executor` to `config.json` with a SHA-256 backup. Plain `calibrate` keeps the critic Cohen's kappa report.
+- **Verify/Clean False-Failure Fixes & Planner Wake-up:** `verify` supports per-project `scope_mode`/`hard_wall_paths` (wired from the loaded config, including `--config-path`), pairs renamed tests, and measures scope from the merged target; `clean` tests ancestry against fetched `origin/<default>`. Tasks persist `planner_pane_id`/`planner_session`, and every review verdict (`review`, `pitloop_gate`) prompts the owning planner pane, including an idle planner whose own background review finishes.
 
 ---
 

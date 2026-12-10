@@ -279,6 +279,56 @@ _TASK_TABLE_COLUMNS = (
     "last_review_lane", "reason", "created_at", "updated_at", "started_at", "completed_at",
 )
 _ROUTING_FIELDS = ("domain", "complexity_score", "profile", "effort", "routing_reason")
+_PLANNER_COLUMNS = ("planner_pane_id", "planner_session")
+
+
+def _ensure_planner_columns(connection: sqlite3.Connection) -> bool:
+    """Add the planner return-address columns to a legacy tasks table; idempotent, never raises.
+
+    Returns True when both columns exist afterwards. A read-only or locked database simply
+    reports False so callers can carry on without the persisted address.
+    """
+    try:
+        present = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+        for column in _PLANNER_COLUMNS:
+            if column not in present:
+                try:
+                    connection.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
+                except sqlite3.OperationalError:
+                    # Another writer may have added it first; re-check below.
+                    pass
+        present = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+        return all(column in present for column in _PLANNER_COLUMNS)
+    except sqlite3.Error:
+        return False
+
+
+def set_task_planner_owner(
+    conn: sqlite3.Connection, project: str, task_id: str, *,
+    planner_pane_id: str | None, planner_session: str | None,
+) -> bool:
+    """Persist the owning planner's return address on a task; True when a row was updated.
+
+    A blank pane is a no-op, so an unknown address never erases a known one. The session is
+    stored together with its pane (a blank session clears a stale one for the new pane).
+    Never raises: a read-only or legacy database just reports False.
+    """
+    pane = (planner_pane_id or "").strip()
+    if not pane:
+        return False
+    session = (planner_session or "").strip()
+    try:
+        if not _ensure_planner_columns(conn):
+            return False
+        with conn:
+            cursor = conn.execute(
+                "UPDATE tasks SET planner_pane_id = ?, planner_session = ? "
+                "WHERE project = ? AND task_id = ?",
+                (pane, session or None, project, task_id),
+            )
+        return cursor.rowcount > 0
+    except sqlite3.Error:
+        return False
 
 
 def _managed_task(row: sqlite3.Row, routing_row: sqlite3.Row | None = None) -> ManagedTask:
@@ -330,6 +380,7 @@ class TaskStateMachine:
             goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
             if "owner_planner" not in goal_columns:
                 self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
+            _ensure_planner_columns(self.connection)
             cuts: dict[tuple[str, str], list[sqlite3.Row]] = {}
             for row in self.connection.execute(
                 "SELECT event_id, project, task_id, created_at FROM task_events WHERE from_state IS NULL"

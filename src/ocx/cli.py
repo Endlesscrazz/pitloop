@@ -97,7 +97,14 @@ from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
-from .hooks import process_codex_notify, process_hook_stdin, render_claude_hook_config
+from .hooks import (
+    notify_planner_review_verdict,
+    planner_owner_from_env,
+    process_codex_notify,
+    process_hook_stdin,
+    render_claude_hook_config,
+    resolve_review_planner,
+)
 from .lessons import (
     LESSON_KINDS,
     LESSON_TIERS,
@@ -177,6 +184,7 @@ from .state_machine import (
     is_task_accepted_for_head,
     list_goals_from_connection,
     mark_task_goal_merged,
+    set_task_planner_owner,
 )
 from .worktree import (
     WorktreeError,
@@ -229,6 +237,42 @@ def _open_store(db_path: Path) -> Any:
     from .store import OcxStore
 
     return OcxStore(db_path)
+
+
+def _project_scope_kwargs(config: Any, project: str) -> dict[str, Any]:
+    """Scope settings from the loaded config, so explicit --config-path never drops hard walls."""
+    entry = config.projects.get(project) or {}
+    return {
+        "scope_mode": entry.get("scope_mode", "allowlist"),
+        "hard_wall_paths": tuple(entry.get("hard_wall_paths", ()) or ()),
+    }
+
+
+def _persist_planner_owner(machine: TaskStateMachine, project: str, task_id: str) -> None:
+    """Store the launching planner's return address on the task; never fails the command."""
+    try:
+        pane, session = planner_owner_from_env()
+        if pane:
+            set_task_planner_owner(
+                machine.connection, project, task_id,
+                planner_pane_id=pane, planner_session=session,
+            )
+    except Exception:
+        pass
+
+
+def _notify_review_verdict(task: Any, report: Any, to_state: str) -> None:
+    """Wake the owning planner with the review verdict; fail-open."""
+    try:
+        pane, session = resolve_review_planner(task)
+        notify_planner_review_verdict(
+            project=task.project, task_id=task.task_id, round_num=report.round_num,
+            verdict=report.verdict, blockers=len(report.blockers), notes=len(report.notes),
+            to_state=to_state, planner_pane=pane, planner_session=session,
+            current_pane=(os.environ.get("HERDR_PANE_ID") or "").strip(),
+        )
+    except Exception:
+        pass
 
 
 def _open_machine(db_path: Path, state_path: Path) -> TaskStateMachine:
@@ -1702,6 +1746,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                 port_lease, port_lease_new = leased
                 port_lease_report = _write_port_env_file(worktree_path, port_lease.env_exports)
             task = machine.create_task(contract, publish=False, custom_harnesses=cut_cfg.harnesses)
+            _persist_planner_owner(machine, task.project, task.task_id)
             if route_rec is not None:
                 task = machine.update_task_routing(
                     task.project,
@@ -2048,6 +2093,7 @@ def _run(arguments: argparse.Namespace) -> int:
         contract_path = worktree_path.parent / f"{task.task_id}.ocx.json"
         prompt_path = worktree_path.parent / f"{task.task_id}.prompt.md"
         run_cfg = load_config(getattr(arguments, "config_path", None))
+        _persist_planner_owner(machine, task.project, task.task_id)
 
         if contract_path.exists():
             contract = load_contract(contract_path)
@@ -2657,6 +2703,7 @@ def _verify(arguments: argparse.Namespace) -> int:
             allow_test_deletion=bool(getattr(arguments, "allow_test_deletion", False)),
             fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
             log_dir=resolve_project_receipts_dir(cfg, task.project, task.repo_root),
+            **_project_scope_kwargs(cfg, task.project),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
         excluded_paths = match_excluded_paths(report.changed_files, DEFAULT_REVIEW_EXCLUDES)
@@ -3178,6 +3225,7 @@ def _review(arguments: argparse.Namespace) -> int:
         for item in report.notes:
             loc = f"{item.file_path}:{item.line_number}" if item.file_path and item.line_number else (item.file_path or "-")
             print(f"  [note]    {loc} · {item.title}")
+    _notify_review_verdict(updated, report, updated.state)
     return 0 if report.verdict == "approve" else 1
 
 def _accept(arguments: argparse.Namespace) -> int:
@@ -5731,6 +5779,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             ensure_claude_worktree_trusted(repo_root, worktree_path)
         if row is None:
             row = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
+            _persist_planner_owner(machine, row.project, row.task_id)
         return row
 
     def _git_tree_hash(worktree: str) -> str | None:
@@ -5929,6 +5978,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             report = run_verification(
                 row, timeout_sec=timeout,
                 log_dir=resolve_project_receipts_dir(cfg, row.project, row.repo_root),
+                **_project_scope_kwargs(cfg, row.project),
             )
         except Exception as error:
             return {
@@ -6291,8 +6341,11 @@ def _learn(arguments: argparse.Namespace) -> int:
             else:
                 if not candidates:
                     print("No stale lessons to prune or review.")
-                tag = "retired" if applying else "dry-run"
                 for item in candidates:
+                    if not applying:
+                        tag = "dry-run"
+                    else:
+                        tag = "retired" if item.get("retired") is True else "kept"
                     print(f"  [{tag}] [#{item['lesson_id']} {item['prune_reason']}] {item['summary']}")
             return 0
         proposals = mine_repeated_blockers(
