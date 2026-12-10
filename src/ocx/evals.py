@@ -718,3 +718,6 @@ def evaluate_harness_suite(
         "winner": winner,
         "scorecard": ranked,
     }
+
+
+from .routing_calibration import apply_routing_calibration, calibrate_routing  # noqa: E402,F401
