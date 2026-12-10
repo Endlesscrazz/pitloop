@@ -172,7 +172,8 @@ def _guardrail_checks_enabled(spec: Any) -> tuple[bool, bool, bool]:
     git = bool(getattr(spec, "git_enabled", False))
     roles = bool(getattr(getattr(spec, "role_boundaries", None), "enabled", False))
     gate = bool(getattr(getattr(spec, "escalation_gate", None), "enabled", False))
-    return (secrets or git or roles or gate), secrets, git
+    pool = getattr(spec, "protect_pool_panes", False) is True
+    return (secrets or git or roles or gate or pool), secrets, git
 
 
 def _fail_closed_denial(harness: str, reason: str) -> dict[str, Any]:
@@ -202,7 +203,11 @@ def _guardrail_response(
     except ImportError:
         return None  # guardrails module not merged yet: standalone mode
     try:
-        decision = evaluate_guardrails(payload, harness=harness, cwd=effective_cwd, spec=spec)
+        extra: dict[str, Any] = {}
+        if getattr(spec, "protect_pool_panes", False) is True:
+            extra = {"pool_tab": getattr(cfg, "default_pool_tab", "") or None,
+                     "pool_session": getattr(cfg, "default_pool_session", "") or None}
+        decision = evaluate_guardrails(payload, harness=harness, cwd=effective_cwd, spec=spec, **extra)
         if getattr(decision, "action", "allow") != "allow":
             return format_guardrail_response(decision, harness)
     except Exception as exc:

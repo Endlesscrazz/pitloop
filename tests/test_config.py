@@ -80,6 +80,20 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.guardrails.role_boundaries, RoleBoundariesSpec(enabled=True))
         self.assertEqual(config.guardrails.escalation_gate, EscalationGateSpec())
 
+    def test_protect_pool_panes_roundtrips_and_rejects_non_bool(self):
+        self.assertFalse(load_config(None).guardrails.protect_pool_panes)
+        self.write_config({"guardrails": {"protect_pool_panes": True}})
+        config = load_config(self.path)
+        self.assertTrue(config.guardrails.protect_pool_panes)
+        self.assertEqual(config.to_dict()["guardrails"]["protect_pool_panes"], True)
+        save_config(config, self.path)
+        self.assertEqual(load_config(self.path), config)
+        for value in ("true", 1, None, [], 0):
+            with self.subTest(value=value):
+                self.write_config({"guardrails": {"protect_pool_panes": value}})
+                with self.assertRaisesRegex(ValueError, "guardrails.protect_pool_panes must be a boolean"):
+                    load_config(self.path)
+
     def test_rollover_telemetry_and_handoff_settings_roundtrip(self):
         self.write_config({"rollover": {"ctx_file_prefixes": ["custom-ctx-"],
                                         "handoff_dirs": ["docs/handoffs", "/srv/work/handoffs"],

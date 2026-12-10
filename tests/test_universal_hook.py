@@ -612,6 +612,28 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
     def small_read(self):
         return {"tool_name": "Read", "tool_input": {"file_path": self.small.name}}
 
+    def test_protect_pool_panes_alone_denies_pool_pane_close_and_allows_exit(self):
+        from ocx.schema import GuardrailsSpec
+        cfg = self.make_cfg(guardrails=GuardrailsSpec(protect_pool_panes=True),
+                            default_pool_tab="pool", default_pool_session="side")
+
+        def bash(command):
+            return {"tool_name": "Bash", "tool_input": {"command": command}}
+
+        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+            "ocx.herdr.inspect_executor_pool", return_value=[{"pane_id": "w1:p32"}],
+        ) as inspect:
+            harness, result = self.call(bash("herdr --session side pane close w1:p32"))
+            self.assertEqual(harness, "claude")
+            output = result["hookSpecificOutput"]
+            self.assertEqual(output["permissionDecision"], "deny")
+            self.assertIn("pool_pane_protect", output["permissionDecisionReason"])
+            inspect.assert_called_once_with(tab_substr="pool", session_filter="side")
+            inspect.reset_mock()
+            self.assertEqual(self.call(bash("herdr --session side pane run w1:p32 /exit"))[1], {})
+            self.assertEqual(self.call(bash("git status"))[1], {})
+            inspect.assert_not_called()
+
     def test_guardrails_absent_or_all_disabled_keep_standalone_behaviour(self):
         self.assertEqual(self.call(self.read())[1]["decision"], "block")
         cfg = self.guard_cfg()

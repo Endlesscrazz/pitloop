@@ -1,7 +1,7 @@
 """Profile-driven PreToolUse decisions; inspected commands are never executed."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -635,6 +635,104 @@ def _herdr_messages(command: str) -> list[tuple[str, str]]:
     return found
 
 
+_HERDR_PANE_CLOSE_VALUE = {"--pane", "--session", "-s", "--format", "--timeout"}
+
+
+def _session_value(token: str) -> tuple[str, bool] | None:
+    """Return (inline value, True) for --session=x / -s=x, else None."""
+    for prefix in ("--session=", "-s="):
+        if token.startswith(prefix):
+            return token[len(prefix):], True
+    return None
+
+
+def _herdr_pane_closes(command: str) -> list[tuple[str | None, str]]:
+    """Return (session_arg, pane_target) for each `herdr ... pane close` segment.
+
+    The target is "--current" when no pane id is given.
+    """
+    found: list[tuple[str | None, str]] = []
+    for seg_tokens in _segments(_toks(command, True), strip_fd=True):
+        start = _cmd_index(seg_tokens)
+        if start is None or Path(seg_tokens[start]).name != "herdr":
+            continue
+        tokens = _strip_redirects(seg_tokens[start + 1:])
+        session: str | None = None
+        pos = 0
+        while pos < len(tokens) and tokens[pos].startswith("-"):
+            inline = _session_value(tokens[pos])
+            if inline:
+                session = inline[0]
+                pos += 1
+            elif tokens[pos] in _HERDR_GLOBAL_VALUE:
+                if tokens[pos] in ("--session", "-s") and pos + 1 < len(tokens):
+                    session = tokens[pos + 1]
+                pos += 2
+            else:
+                pos += 1
+        words = tokens[pos:]
+        if len(words) < 2 or (words[0], words[1]) != ("pane", "close"):
+            continue
+        rest, target, index = words[2:], "", 0
+        while index < len(rest):
+            token = rest[index]
+            inline = _session_value(token)
+            if inline:
+                session = inline[0]
+            elif token in ("--session", "-s") and index + 1 < len(rest):
+                session = rest[index + 1]
+                index += 1
+            elif token == "--pane" and index + 1 < len(rest):
+                target = rest[index + 1]
+                index += 1
+            elif token.startswith("--pane="):
+                target = token[len("--pane="):]
+            elif token == "--current":
+                target = target or "--current"
+            elif token in _HERDR_PANE_CLOSE_VALUE:
+                index += 1
+            elif not token.startswith("-") and not target:
+                target = token
+            index += 1
+        found.append((session, target or "--current"))
+    return found
+
+
+_POOL_PANE_REASON = ("Do not close executor pool panes — closing removes a Ghostty slot permanently. "
+                     "Release it with 'pitloop clean <task_id>' or 'herdr pane run <pane_id> /exit' instead.")
+
+
+def _default_pool_panes(session: str | None, tab: str | None) -> set[str] | None:
+    """Pane ids of the executor pool, or None when Herdr cannot be inspected."""
+    try:
+        from .herdr import inspect_executor_pool
+        slots = inspect_executor_pool(tab_substr=tab, session_filter=session)
+        return {str(slot["pane_id"]) for slot in slots}
+    except Exception:
+        return None
+
+
+def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | None,
+                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None) -> GuardrailDecision:
+    """Deny closing a pool pane; fail closed on dynamic targets and failed lookups."""
+    deny = GuardrailDecision("deny", "pool_pane_protect", _POOL_PANE_REASON)
+    closes = _herdr_pane_closes(command)
+    if not closes:
+        return _ALLOW
+    lookup = pool_panes_fn or _default_pool_panes
+    for session_arg, target in closes:
+        if not target or target == "--current" or "$" in target or "`" in target:
+            return deny
+        # An explicit --session wins; otherwise the configured pool session applies.
+        try:
+            pool_ids = lookup(session_arg or pool_session, pool_tab)
+        except Exception:
+            pool_ids = None
+        if pool_ids is None or target in pool_ids:
+            return deny
+    return _ALLOW
+
+
 def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallback: str) -> GuardrailDecision:
     """Append one untagged notice line to the inbox, then deny; a failed write still denies."""
     inbox = Path(gate.inbox_path).expanduser()
@@ -665,17 +763,22 @@ def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
 
 
 def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
-                        spec: GuardrailsSpec) -> GuardrailDecision:
+                        spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
+                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+                        ) -> GuardrailDecision:
     """Evaluate the rules, then append deny and ask decisions to the optional fire log."""
-    decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec)
+    decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec, pool_tab=pool_tab,
+                         pool_session=pool_session, pool_panes_fn=pool_panes_fn)
     if decision.action != "allow" and spec.fire_log_path:
         _fire_log(spec, decision)
     return decision
 
 
 def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
-              spec: GuardrailsSpec) -> GuardrailDecision:
-    """Evaluate enabled rules in secrets, git, role, escalation order."""
+              spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
+              pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+              ) -> GuardrailDecision:
+    """Evaluate enabled rules in secrets, git, role, escalation, pool-pane order."""
     name, args = _normalize(payload)
     base = Path(cwd).expanduser().resolve()
     data = args if isinstance(args, Mapping) else {}
@@ -733,6 +836,10 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
                     return GuardrailDecision("deny", "escalation_gate", "The message exceeds the escalation word limit.")
             if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
                 return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
+    if getattr(spec, "protect_pool_panes", False) is True and command:
+        decision = _pool_pane_decision(str(command), pool_tab, pool_session, pool_panes_fn)
+        if decision.action != "allow":
+            return decision
     return _ALLOW
 
 
