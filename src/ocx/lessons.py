@@ -169,7 +169,41 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         "WHERE type = 'table' AND name IN ('lessons', 'critic_reviews')"
     ).fetchone()
     if row is None or int(row[0]) < 2:
-        conn.executescript(SQLITE_DDL)
+        try:
+            conn.executescript(SQLITE_DDL)
+        except sqlite3.OperationalError as exc:
+            # Read-only legacy DBs must stay usable for read paths.
+            if "readonly" not in str(exc).lower().replace(" ", ""):
+                raise
+
+
+def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add `lessons.last_triggered_at`.
+
+    Returns True when the column exists or was added; False when the table is
+    missing or the connection cannot write. Never commits a caller's open
+    transaction (SQLite DDL is transactional and rolls back with the caller).
+    """
+    def _has_column() -> bool | None:
+        info = conn.execute("PRAGMA table_info(lessons)").fetchall()
+        if not info:
+            return None
+        return any(str(row[1]) == "last_triggered_at" for row in info)
+
+    present = _has_column()
+    if present is None:
+        return False
+    if present:
+        return True
+    try:
+        with _write_tx(conn):
+            if _has_column():
+                return True
+            conn.execute("ALTER TABLE lessons ADD COLUMN last_triggered_at TEXT")
+    except sqlite3.OperationalError:
+        # Read-only database, or a concurrent writer already added the column.
+        return bool(_has_column())
+    return True
 
 
 def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
@@ -709,6 +743,37 @@ def record_lesson_catch(
             raise ValueError(f"Lesson {lesson_id} not found")
 
 
+def record_lesson_trigger(
+    conn: sqlite3.Connection,
+    lesson_ids: Sequence[int],
+    *,
+    triggered_at: str | None = None,
+    increment_catch: bool = False,
+) -> int:
+    """Stamp `last_triggered_at` on approved lessons; returns the updated row count."""
+    ids = sorted({
+        int(i) for i in lesson_ids
+        if isinstance(i, int) and not isinstance(i, bool)
+    })
+    if not ids:
+        return 0
+    _ensure_tables(conn)
+    if not ensure_lessons_decay_schema(conn):
+        return 0
+    ts = triggered_at or _utc_now_iso()
+    sets = "last_triggered_at = ?, updated_at = ?"
+    if increment_catch:
+        sets += ", catch_count = catch_count + 1"
+    placeholders = ",".join("?" for _ in ids)
+    with _write_tx(conn):
+        cur = conn.execute(
+            f"UPDATE lessons SET {sets} "
+            f"WHERE status = 'approved' AND lesson_id IN ({placeholders})",
+            (ts, ts, *ids),
+        )
+        return max(int(cur.rowcount), 0)
+
+
 def match_lessons(
     conn: sqlite3.Connection,
     *,
@@ -717,8 +782,12 @@ def match_lessons(
     domain: str | None = None,
     top_k: int = 3,
     now_iso: str | None = None,
+    record_trigger: bool = False,
 ) -> list[dict[str, Any]]:
-    """Deterministic zero-LLM JIT retrieval capped at <= 3 relevant approved lessons."""
+    """Deterministic zero-LLM JIT retrieval capped at <= 3 relevant approved lessons.
+
+    With `record_trigger=True`, matched lessons get `last_triggered_at` stamped.
+    """
     _ensure_tables(conn)
     top_k = min(int(top_k), MAX_JIT_LESSONS)
     limit = max(0, top_k)
@@ -798,7 +867,16 @@ def match_lessons(
         scored.append((sort_key, enriched))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in scored[:limit]]
+    matches = [item[1] for item in scored[:limit]]
+    if record_trigger and matches:
+        ts = now_iso or _utc_now_iso()
+        updated = record_lesson_trigger(
+            conn, [m["lesson_id"] for m in matches], triggered_at=ts
+        )
+        if updated:
+            for m in matches:
+                m["last_triggered_at"] = ts
+    return matches
 
 
 def prune_stale_lessons(
@@ -806,16 +884,37 @@ def prune_stale_lessons(
     *,
     now_iso: str | None = None,
     check_idle_days: int = 60,
+    decay_days: int = 60,
+    apply: bool = False,
 ) -> list[dict[str, Any]]:
-    """Surface idle checks and review-due prose rules without auto-deleting by age."""
+    """Surface idle checks, review-due prose, expired perishables, and unused rules.
+
+    Dry-run by default (zero writes). With `apply=True`, candidates whose
+    recommended action is `retire` or `archive` are retired atomically; `review_due`
+    prose rules and `pinned` lessons are never auto-retired.
+    """
+    if int(check_idle_days) < 1:
+        raise ValueError("check_idle_days must be >= 1")
+    if int(decay_days) < 1:
+        raise ValueError("decay_days must be >= 1")
     _ensure_tables(conn)
-    now_dt = _parse_iso(now_iso or _utc_now_iso())
+    ts = now_iso or _utc_now_iso()
+    now_dt = _parse_iso(ts)
     idle_delta = timedelta(days=int(check_idle_days))
+    decay_delta = timedelta(days=int(decay_days))
 
     cur = conn.execute(
         "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id"
     )
     approved = _fetch_dicts(cur)
+
+    def _age(ref: Any) -> timedelta | None:
+        if not ref:
+            return None
+        try:
+            return now_dt - _parse_iso(str(ref))
+        except ValueError:
+            return None
 
     candidates: list[dict[str, Any]] = []
     for lesson in approved:
@@ -824,13 +923,13 @@ def prune_stale_lessons(
         catch_count = int(lesson.get("catch_count") or 0)
         review_by = lesson.get("review_by")
         created_at = str(lesson.get("created_at") or "")
+        triggered_at = lesson.get("last_triggered_at")
 
         if kind == "check" and catch_count == 0 and created_at:
-            try:
-                age = now_dt - _parse_iso(created_at)
-            except ValueError:
-                age = timedelta(0)
-            if age >= idle_delta:
+            age = _age(created_at) or timedelta(0)
+            trigger_age = _age(triggered_at)
+            recently_triggered = trigger_age is not None and trigger_age < idle_delta
+            if age >= idle_delta and not recently_triggered:
                 item = dict(lesson)
                 item["prune_reason"] = f"zero_catches_in_{check_idle_days}_days"
                 item["recommended_action"] = "archive"
@@ -859,6 +958,44 @@ def prune_stale_lessons(
                 item["prune_reason"] = "perishable_expired"
                 item["recommended_action"] = "retire"
                 candidates.append(item)
+                continue
+
+        if tier == "pinned":
+            continue
+        # A catch without a trigger timestamp is legacy proof of use with unknown
+        # recency; keep it (same rule as auto_maintain_lessons).
+        if catch_count > 0 and not triggered_at:
+            continue
+        activity_ref = (
+            triggered_at or lesson.get("last_hit_at") or lesson.get("created_at")
+        )
+        idle = _age(activity_ref)
+        if idle is not None and idle >= decay_delta:
+            item = dict(lesson)
+            item["prune_reason"] = f"unused_for_{int(decay_days)}_days"
+            item["recommended_action"] = "retire"
+            item["days_since_triggered"] = idle.days
+            item["last_activity_at"] = str(activity_ref)
+            candidates.append(item)
+
+    for item in candidates:
+        item["retired"] = False
+
+    if apply:
+        retirable = [
+            item for item in candidates
+            if item["recommended_action"] in ("retire", "archive")
+            and str(item.get("tier") or "aging") != "pinned"
+        ]
+        if retirable:
+            with _write_tx(conn):
+                for item in retirable:
+                    done = conn.execute(
+                        "UPDATE lessons SET status = 'retired', updated_at = ? "
+                        "WHERE lesson_id = ? AND status = 'approved' AND tier != 'pinned'",
+                        (ts, item["lesson_id"]),
+                    )
+                    item["retired"] = done.rowcount > 0
 
     return candidates
 
@@ -872,7 +1009,7 @@ def auto_maintain_lessons(
     """Retire idle lessons and pause net-negative rules; never touches pinned lessons.
 
     A lesson is idle when it has no catches/uses and its last activity
-    (`last_hit_at` when the column exists, else `created_at`) is older than `ttl_days`.
+    (`last_triggered_at`, else `last_hit_at` when the column exists, else `created_at`) is older than `ttl_days`.
     """
     _ensure_tables(conn)
     ts = now_iso or _utc_now_iso()
@@ -894,8 +1031,11 @@ def auto_maintain_lessons(
                 uses += int(lesson.get("hit_count") or 0)
             if uses > 0:
                 continue
-            ref = lesson.get("last_hit_at") if "last_hit_at" in lesson_cols else None
-            ref = ref or lesson.get("created_at")
+            ref = (
+                lesson.get("last_triggered_at")
+                or (lesson.get("last_hit_at") if "last_hit_at" in lesson_cols else None)
+                or lesson.get("created_at")
+            )
             if not ref:
                 continue
             try:
