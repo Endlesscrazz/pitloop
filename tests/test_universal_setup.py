@@ -218,12 +218,13 @@ class UniversalCliTests(unittest.TestCase):
         args = ["hook", "--event", "pre-tool"]
         self.assertEqual(json.loads(self.run_cli(args, json.dumps(payload)))["decision"], "deny")
         payload["toolCall"]["args"]["StartLine"] = 1
-        self.assertEqual(json.loads(self.run_cli(args, json.dumps(payload))), {})
+        allow = {"decision": "allow"}  # Agy PreToolUse requires an explicit decision
+        self.assertEqual(json.loads(self.run_cli(args, json.dumps(payload))), allow)
         del payload["toolCall"]["args"]["StartLine"]
-        self.assertEqual(json.loads(self.run_cli(args + ["--exclude-path", str(self.home)], json.dumps(payload))), {})
+        self.assertEqual(json.loads(self.run_cli(args + ["--exclude-path", str(self.home)], json.dumps(payload))), allow)
         for raw in ("garbage", "[]", "null", ""):
             self.assertEqual(self.run_cli(args, raw), "")
-            self.assertEqual(json.loads(self.run_cli(args + ["--harness", "agy"], raw)), {})
+            self.assertEqual(json.loads(self.run_cli(args + ["--harness", "agy"], raw)), allow)
         self.assertFalse((self.home / "db.sqlite").exists())
 
     def test_hook_runtime_error_is_fail_open(self):
@@ -231,7 +232,7 @@ class UniversalCliTests(unittest.TestCase):
         with patch("ocx.universal_hook.handle_universal_hook", side_effect=RuntimeError("broken")), \
                 patch("ocx.cli._read_rollover_stdin", return_value={}), patch("builtins.print") as emit:
             self.assertEqual(cli._hook(args), 0)
-            emit.assert_called_once_with("{}")
+            emit.assert_called_once_with('{"decision": "allow"}')
 
     def test_mcp_initialize_and_tools_list(self):
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -373,14 +374,14 @@ class UnifiedSetupTests(unittest.TestCase):
         self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash")
         self.assertNotIn("SessionEnd", docs["claude"])
         self.assertNotIn("Notification", docs["claude"])
-        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|Read")
+        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|exec_command|Read")
 
     def test_unified_widens_matchers_and_registers_lifecycle_events(self):
         docs = self.install(unified=True)
         self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash|Write|Edit|MultiEdit|SendMessage")
         self.assertIn("send_message", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
         self.assertIn("replace_file_content", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
-        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|Read|Write|Edit|MultiEdit|apply_patch")
+        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|exec_command|Read|Write|Edit|MultiEdit|apply_patch")
         for event, flag in (("SessionEnd", "session-end"), ("Notification", "notification")):
             command = docs["claude"][event][0]["hooks"][0]["command"]
             self.assertEqual(shlex.split(command)[:4], ["pitloop", "hook", "--event", flag])
