@@ -163,7 +163,7 @@ def commit_file(cwd, rel, text, message="work"):
         )
 
 
-def make_worker_backend(script, *, cost=None):
+def make_worker_backend(script, *, cost=None, output=None):
     """Return a stand-in for SubprocessBackend; script(plan, task_id, call_index) does the worker's edits."""
 
     class Handle:
@@ -184,9 +184,12 @@ def make_worker_backend(script, *, cost=None):
                 "executor": plan.executor, "wait": wait, "argv": plan.argv,
             })
             script(plan, task_id, index)
-            if cost is None:
+            if cost is None and output is None:
                 return Handle(0)
-            payload = "import json; print(json.dumps({'total_cost_usd': %r, 'result': 'ok'}))" % cost
+            if output is not None:
+                payload = "import sys; sys.stdout.write(%r)" % output
+            else:
+                payload = "import json; print(json.dumps({'total_cost_usd': %r, 'result': 'ok'}))" % cost
             self._popen([sys.executable, "-c", payload], cwd=plan.cwd, env=plan.env)
             return Handle(None)
 
@@ -224,10 +227,10 @@ class ExecuteHarness(unittest.TestCase):
         ).stdout.strip()
 
     @staticmethod
-    def task(task_id, path, *, tier=1, depends_on=(), acceptance=None):
+    def task(task_id, path, *, tier=1, depends_on=(), acceptance=None, executor="claude"):
         lines = [
             "[[tasks]]", f'task_id = "{task_id}"', f'goal = "Create {path}"', f"tier = {tier}",
-            'executor = "claude"', f'allowed_paths = ["{path}"]',
+            f'executor = "{executor}"', f'allowed_paths = ["{path}"]',
             f'acceptance_cmd = "{acceptance or "test -f " + path}"',
         ]
         if depends_on:
@@ -456,7 +459,157 @@ class LoopExecuteWaveAndSpendTests(ExecuteHarness):
         self.assertEqual([c["task_id"] for c in backend.calls], ["t1", "t2"])
 
 
+class LoopExecuteReuseTests(ExecuteHarness):
+    def run_worker(self, callbacks, spec, round_num=1):
+        import ocx.cli as cli_module
+
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(
+                plan.cwd, spec.allowed_paths[0], f"{task_id} round {round_num}\n", f"{task_id} r{round_num}",
+            ),
+        )
+        with patch.object(cli_module, "SubprocessBackend", backend), \
+                patch.object(cli_module, "ensure_claude_worktree_trusted"):
+            return callbacks["worker_fn"](spec, round_num, None), backend
+
+    def test_unrelated_descendant_base_is_rejected_on_reuse(self):
+        machine, envelope, callbacks = self.callbacks()
+        spec = envelope.tasks[0]
+        first, _ = self.run_worker(callbacks, spec)
+        self.assertEqual(first["exit_code"], 0)
+        # A later, unrelated commit descends from the envelope base but is not the wave tip.
+        self.git("commit", "-q", "--allow-empty", "-m", "unrelated")
+        descendant = self.git("rev-parse", "HEAD")
+        machine.update_task_contract("repo", "t1", base_ref=descendant, base_sha=descendant, source="test")
+        second, backend = self.run_worker(callbacks, spec, round_num=2)
+        self.assertEqual(second["exit_code"], 1)
+        self.assertIn("contract_mismatch", second["stderr"])
+        self.assertIn("base_sha", second["stderr"])
+        self.assertEqual(len(backend.calls), 0)
+        self.assertEqual(self.task_state("t1").state, "needs_you")
+
+    def test_reused_dependent_task_synced_to_wave_tip_passes_scope_boundary(self):
+        self.write_goal([
+            self.task("t1", "src/a.py"),
+            self.task("t2", "src/b.py", depends_on=["t1"], acceptance="test -f src/a.py && test -f src/b.py"),
+        ])
+        machine, envelope, callbacks = self.callbacks()
+        t1, t2 = envelope.tasks
+        # t2 is cut before t1 reaches the wave branch, so its row keeps the envelope base.
+        first, _ = self.run_worker(callbacks, t2)
+        self.assertEqual(first["exit_code"], 0)
+        self.assertEqual(self.task_state("t2").base_sha, envelope.base_sha)
+        done, _ = self.run_worker(callbacks, t1)
+        self.assertEqual(done["exit_code"], 0)
+        self.assertTrue(callbacks["verify_fn"](t1)["passed"])
+        merged, detail = callbacks["merge_fn"](t1, envelope.wave_branch)
+        self.assertTrue(merged, detail)
+        wave_tip = self.git("rev-parse", envelope.wave_branch)
+        # Reuse t2: the wave tip is merged into its worktree and its base moves to that tip.
+        again, _ = self.run_worker(callbacks, t2, round_num=2)
+        self.assertEqual(again["exit_code"], 0)
+        row = self.task_state("t2")
+        self.assertEqual((row.base_sha, row.base_ref), (wave_tip, wave_tip))
+        self.assertTrue((Path(row.worktree) / "src" / "a.py").exists())
+        result = callbacks["verify_fn"](t2)
+        scope = [c for c in result["checks"] if c["name"] == "scope_boundary"]
+        self.assertTrue(scope and scope[0]["passed"], result)
+        self.assertTrue(result["passed"], result)
+
+    def test_stale_base_would_flag_prerequisite_files_without_the_update(self):
+        # Guards the premise of the test above: against the old base, a.py is outside t2's allowed_paths.
+        self.write_goal([
+            self.task("t1", "src/a.py"),
+            self.task("t2", "src/b.py", depends_on=["t1"], acceptance="test -f src/b.py"),
+        ])
+        machine, envelope, callbacks = self.callbacks()
+        t1, t2 = envelope.tasks
+        self.run_worker(callbacks, t2)
+        self.run_worker(callbacks, t1)
+        callbacks["verify_fn"](t1)
+        callbacks["merge_fn"](t1, envelope.wave_branch)
+        row = self.task_state("t2")
+        subprocess.run(
+            ["git", "-C", row.worktree, "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+             "merge", "--no-edit", envelope.wave_branch], check=True, capture_output=True,
+        )
+        result = callbacks["verify_fn"](t2)
+        scope = [c for c in result["checks"] if c["name"] == "scope_boundary"]
+        self.assertTrue(scope and not scope[0]["passed"], result)
+
+
+class LoopExecuteStructuredSpendTests(ExecuteHarness):
+    def test_codex_jsonl_usage_trips_spend_cap(self):
+        self.write_goal([
+            self.task("t1", "src/a.py", executor="codex"),
+            self.task("t2", "src/b.py", executor="codex"),
+            self.task("t3", "src/c.py", executor="codex"),
+        ])
+        paths = {"t1": "src/a.py", "t2": "src/b.py", "t3": "src/c.py"}
+        event = {"type": "turn.completed", "usage": {
+            "input_tokens": 1000000, "cached_input_tokens": 0, "output_tokens": 300000,
+        }}
+        backend = make_worker_backend(
+            lambda plan, task_id, index: commit_file(plan.cwd, paths[task_id], "x\n"),
+            output=json.dumps(event) + "\n",
+        )
+        code, payload, err, _ = self.execute(backend)
+        self.assertEqual(code, 1, err + str(payload))
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        # Each worker costs 1M * $2/M + 300k * $8/M = $4.40, so t2 pushes the total past the $5 cap.
+        self.assertAlmostEqual(payload["spent_usd"], 8.8, places=4)
+        self.assertEqual([c["task_id"] for c in backend.calls], ["t1", "t2"])
+
+
 class LoopExecuteHelperTests(unittest.TestCase):
+    def test_structured_output_flags_are_requested(self):
+        from ocx.cli import _headless_loop_argv
+
+        codex = _headless_loop_argv(self.plan(["codex", "--model", "m", "do it"]), Path("/tmp/x"))
+        self.assertEqual(codex[:3], ("codex", "exec", "--json"))
+        for exe in ("gemini", "agy"):
+            argv = _headless_loop_argv(self.plan([exe, "--prompt-interactive=do it"]), Path("/tmp/x"))
+            self.assertEqual(argv[1:3], ("--output-format", "json"), argv)
+        again = _headless_loop_argv(self.plan(["codex", "exec", "--json", "do it"]), Path("/tmp/x"))
+        self.assertEqual(again.count("--json"), 1)
+
+    def test_codex_jsonl_usage_drives_cost(self):
+        from ocx.cli import _estimate_worker_cost_usd
+
+        jsonl = "\n".join(json.dumps(event) for event in (
+            {"type": "thread.started", "thread_id": "t"},
+            {"type": "turn.completed", "usage": {"input_tokens": 600000, "cached_input_tokens": 300000, "output_tokens": 50000}},
+            {"type": "turn.completed", "usage": {"input_tokens": 400000, "cached_input_tokens": 100000, "output_tokens": 50000}},
+        ))
+        # input 1,000,000 of which 400,000 cached; output 100,000. gpt rates: $2 in, $8 out per 1M.
+        # (600,000 + 0.1 * 400,000) * 2 / 1e6 + 100,000 * 8 / 1e6 = 1.28 + 0.8
+        self.assertAlmostEqual(_estimate_worker_cost_usd(jsonl, model="gpt-5-codex", prompt_text="p"), 2.08, places=6)
+
+    def test_gemini_and_agy_json_stats_drive_cost(self):
+        from ocx.cli import _estimate_worker_cost_usd
+
+        doc = json.dumps({"response": "done", "stats": {"models": {"gemini-2.5-pro": {"tokens": {
+            "prompt": 1000000, "cached": 200000, "candidates": 100000, "thoughts": 50000, "total": 1150000,
+        }}}}})
+        # (800,000 + 0.1 * 200,000) * 1.25 / 1e6 + 150,000 * 5 / 1e6 = 1.025 + 0.75
+        self.assertAlmostEqual(_estimate_worker_cost_usd(doc, model="agy-model", prompt_text="p"), 1.775, places=6)
+        meta = json.dumps({"usageMetadata": {"promptTokenCount": 1000000, "candidatesTokenCount": 100000}})
+        self.assertAlmostEqual(_estimate_worker_cost_usd(meta, model="gemini-2.5-pro", prompt_text="p"), 1.75, places=6)
+
+    def test_claude_json_cost_and_usage(self):
+        from ocx.cli import _estimate_worker_cost_usd
+
+        self.assertEqual(_estimate_worker_cost_usd('{"total_cost_usd": 0.42, "usage": {"input_tokens": 9}}', model="m", prompt_text="p"), 0.42)
+        usage_only = '{"usage": {"input_tokens": 1000000, "output_tokens": 100000}}'
+        self.assertAlmostEqual(_estimate_worker_cost_usd(usage_only, model="sonnet", prompt_text="p"), 4.5, places=6)
+
+    def test_text_fallback_only_without_structured_usage(self):
+        from ocx.cli import _estimate_worker_cost_usd
+
+        structured = '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'
+        self.assertEqual(_estimate_worker_cost_usd(structured, model="gpt", prompt_text="x" * 40000), 0.0)
+        self.assertGreater(_estimate_worker_cost_usd("plain", model="gpt", prompt_text="x" * 40000), 0)
+
     def plan(self, argv):
         from ocx.schema import LaunchPlan
 
@@ -544,6 +697,31 @@ class LoopExecuteSupervisionTests(ExecuteHarness):
         self.assertIn("wall_clock_cap", result["stderr"])
         self.assertLess(elapsed, 30)
         self.assertDead(result["pid"])
+
+    def test_keyboard_interrupt_terminates_detached_process_group(self):
+        import ocx.cli as cli_module
+        from ocx.process_utils import terminate_process_group as real_terminate
+
+        terminated = []
+
+        def spy(proc, *args, **kwargs):
+            terminated.append(proc.pid)
+            return real_terminate(proc, *args, **kwargs)
+
+        real_sleep, interrupts = time.sleep, []
+
+        def interrupting_sleep(seconds):
+            if not interrupts:
+                interrupts.append(True)
+                raise KeyboardInterrupt
+            real_sleep(seconds)
+
+        with patch.object(cli_module, "terminate_process_group", side_effect=spy), \
+                patch.object(cli_module.time, "sleep", side_effect=interrupting_sleep):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_sleeper()
+        self.assertEqual(len(terminated), 1)
+        self.assertDead(terminated[0])
 
     def test_stop_request_terminates_worker(self):
         from ocx.loop_engine import create_loop_run, stop_loop_run

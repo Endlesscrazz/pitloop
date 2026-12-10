@@ -5031,14 +5031,21 @@ def _headless_loop_argv(plan: Any, workdir: Path) -> tuple[str, ...]:
     exe = os.path.basename(argv[0])
     if exe in ("gemini", "agy"):
         converted = build_unattended_harness_argv(exe, list(argv), workdir=str(workdir), restricted=False)
-        return tuple(
+        converted_argv = tuple(
             "--prompt=" + tok.split("=", 1)[1] if tok.startswith("--prompt-interactive=") else tok
             for tok in converted if tok not in ("-i", "--prompt-interactive")
         )
+        if "--output-format" not in converted_argv:
+            # Structured output carries the token stats the spend cap needs.
+            converted_argv = (converted_argv[0], "--output-format", "json", *converted_argv[1:])
+        return converted_argv
     headless = tuple(build_headless_argv(replace(plan, argv=argv)))
     if exe == "claude" and "--output-format" not in headless:
         # JSON output carries total_cost_usd, which the spend cap needs.
         headless = (headless[0], "--output-format", "json", *headless[1:])
+    if exe == "codex" and "--json" not in headless and len(headless) > 1 and headless[1] == "exec":
+        # JSONL events include turn.completed usage.
+        headless = (headless[0], "exec", "--json", *headless[2:])
     return headless
 
 
@@ -5085,8 +5092,76 @@ def _find_usage_tokens(node: Any, depth: int = 0) -> dict[str, int] | None:
     return None
 
 
+def _int_field(node: dict[str, Any], *names: str) -> int:
+    for name in names:
+        value = node.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return int(value)
+    return 0
+
+
+def _codex_usage_cost(documents: list[Any], model: str | None) -> float | None:
+    """Sum codex exec --json turn.completed usage. input_tokens includes the cached share."""
+    totals = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+    seen = False
+    for doc in documents:
+        if not isinstance(doc, dict) or doc.get("type") != "turn.completed":
+            continue
+        usage = doc.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        seen = True
+        cached = _int_field(usage, "cached_input_tokens")
+        totals["input_tokens"] += max(0, _int_field(usage, "input_tokens") - cached)
+        totals["cache_read_tokens"] += cached
+        totals["output_tokens"] += _int_field(usage, "output_tokens")
+    return estimate_weighted_cost_usd(model, **totals) if seen else None
+
+
+def _gemini_usage_cost(documents: list[Any], model: str | None) -> float | None:
+    """Price gemini/agy --output-format json stats (per-model tokens, or usageMetadata)."""
+    total = 0.0
+    seen = False
+    for doc in documents:
+        if not isinstance(doc, dict):
+            continue
+        stats = doc.get("stats")
+        models = stats.get("models") if isinstance(stats, dict) else None
+        if isinstance(models, dict):
+            for name, entry in models.items():
+                tokens = entry.get("tokens") if isinstance(entry, dict) else None
+                if not isinstance(tokens, dict):
+                    continue
+                seen = True
+                cached = _int_field(tokens, "cached")
+                total += estimate_weighted_cost_usd(
+                    str(name) or model,
+                    input_tokens=max(0, _int_field(tokens, "prompt", "input") - cached),
+                    cache_read_tokens=cached,
+                    output_tokens=_int_field(tokens, "candidates", "output") + _int_field(tokens, "thoughts"),
+                )
+            continue
+        meta = doc.get("usageMetadata") or doc.get("usage")
+        if isinstance(meta, dict) and any(
+            key in meta for key in ("promptTokenCount", "candidatesTokenCount")
+        ):
+            seen = True
+            cached = _int_field(meta, "cachedContentTokenCount")
+            total += estimate_weighted_cost_usd(
+                model,
+                input_tokens=max(0, _int_field(meta, "promptTokenCount") - cached),
+                cache_read_tokens=cached,
+                output_tokens=_int_field(meta, "candidatesTokenCount") + _int_field(meta, "thoughtsTokenCount"),
+            )
+    return round(total, 8) if seen else None
+
+
 def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str) -> float:
-    """Report a worker's USD cost: harness JSON cost, else token usage, else a size-based estimate."""
+    """Report a worker's USD cost from structured output; size-based text estimate only as a fallback.
+
+    Order: explicit cost field (claude total_cost_usd), codex JSONL usage, gemini/agy stats,
+    claude-style usage tokens, then a rough estimate from prompt and output size.
+    """
     documents: list[Any] = []
     text = (stdout or "").strip()
     if text:
@@ -5102,6 +5177,10 @@ def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: st
                         continue
     for doc in reversed(documents):
         cost = _find_cost_value(doc)
+        if cost is not None:
+            return cost
+    for parser in (_codex_usage_cost, _gemini_usage_cost):
+        cost = parser(documents, model)
         if cost is not None:
             return cost
     totals = {"input_tokens": 0, "cache_create_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
@@ -5196,20 +5275,31 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         if row.tier != spec.tier:
             problems.append(f"tier {row.tier} != {spec.tier}")
         stored_base = (row.base_sha or "").strip()
+        accepted_bases = {envelope.base_sha}
+        wave_tip = _wave_tip()
+        if wave_tip:
+            accepted_bases.add(wave_tip)
         if not stored_base:
             problems.append("base_sha missing")
-        elif stored_base != envelope.base_sha and not _git_ok(
-            repo_root, "merge-base", "--is-ancestor", envelope.base_sha, stored_base,
-        ):
-            problems.append(f"base_sha {stored_base[:12]} does not descend from envelope base {envelope.base_sha[:12]}")
+        elif stored_base not in accepted_bases:
+            # An arbitrary descendant of the envelope base could hide unrelated changes from verification.
+            problems.append(
+                f"base_sha {stored_base[:12]} is neither the envelope base {envelope.base_sha[:12]} "
+                f"nor the current {envelope.wave_branch} tip"
+            )
         if problems:
             raise _LoopContractMismatch("; ".join(problems))
 
-    def _sync_with_wave(spec: Any, worktree: Path) -> None:
-        """Bring an existing dependent worktree up to the wave tip so it sees prerequisite commits."""
+    def _sync_with_wave(spec: Any, worktree: Path) -> str | None:
+        """Bring an existing dependent worktree up to the wave tip so it sees prerequisite commits.
+
+        Returns the wave tip the worktree now contains, or None when the task has no dependencies.
+        """
         tip = _wave_tip() if spec.depends_on else None
-        if tip is None or _git_ok(worktree, "merge-base", "--is-ancestor", tip, "HEAD"):
-            return
+        if tip is None:
+            return None
+        if _git_ok(worktree, "merge-base", "--is-ancestor", tip, "HEAD"):
+            return tip
         merged = subprocess.run(
             ["git", "-C", str(worktree), "-c", "user.name=pitloop-loop",
              "-c", "user.email=loop@pitloop.invalid", "merge", "--no-edit", tip],
@@ -5218,13 +5308,21 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         if merged.returncode != 0:
             subprocess.run(["git", "-C", str(worktree), "merge", "--abort"], capture_output=True, timeout=30.0)
             raise _LoopContractMismatch(f"cannot merge wave tip {tip[:12]} into {spec.task_id}: {merged.stderr.strip()[-200:]}")
+        return tip
 
     def _cut_or_reuse(spec: Any, executor: str) -> Any:
         row = machine.get_task(project, spec.task_id)
         if row is not None:
             _check_contract(row, spec)
             if row.worktree and Path(row.worktree).is_dir():
-                _sync_with_wave(spec, Path(row.worktree))
+                synced_tip = _sync_with_wave(spec, Path(row.worktree))
+                if synced_tip and row.base_sha != synced_tip:
+                    # Verification scopes the diff to base_sha; move it so prerequisite files are not
+                    # reported as this task's scope violations.
+                    row = machine.update_task_contract(
+                        row.project, row.task_id, base_ref=synced_tip, base_sha=synced_tip,
+                        source="loop:wave-sync", audit_note=f"base moved to {envelope.wave_branch} tip {synced_tip[:12]}",
+                    )
                 return row
         adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
         tip = _wave_tip() if spec.depends_on else None
@@ -5394,7 +5492,12 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             note = ""
             extra: dict[str, Any] = {}
             if proc is not None:
-                verdict = _supervise(proc, captured["out"], captured["err"], worktree)
+                try:
+                    verdict = _supervise(proc, captured["out"], captured["err"], worktree)
+                except BaseException:
+                    # The worker runs in its own session, so Ctrl-C would not reach it; stop it here.
+                    terminate_process_group(proc)
+                    raise
                 exit_code = verdict.pop("exit_code")
                 note = verdict.pop("note", "")
                 extra = verdict
