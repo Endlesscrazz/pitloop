@@ -1226,3 +1226,135 @@ describe('ocx-mod stale alert regression', () => {
     })
   }
 })
+
+describe('ocx-mod workspace profile state resolution', () => {
+  const HOME = '/home/tester'
+  const REGISTRY = '/home/tester/.config/pitloop/profiles.toml'
+  const REGISTRY_TOML = [
+    '# registry',
+    'default_profile = "fallback"',
+    '',
+    '[profiles.work]',
+    'match_paths = ["~/ws/work", "/srv/work"]  # trailing comment',
+    '',
+    '[profiles.deep]',
+    'match_paths = [',
+    '  "~/ws/work/deep",',
+    ']',
+    '',
+    '[profiles.prefix]',
+    'match_paths = ["/a/b"]',
+    '',
+    '[profiles.custom]',
+    'roots = ["~/ws/custom"]',
+    'state_path = "~/custom/state.json"',
+    '',
+    '[profiles.dated]',
+    'roots = ["~/ws/dated"]',
+    'data_dir = "~/data/dated/"',
+    '',
+    '[profiles.fallback]',
+    'match_paths = []',
+    '',
+  ].join('\n')
+
+  async function resolved(
+    on: On, environment: Record<string, string>, cwd: string, registry: string | null = REGISTRY_TOML,
+  ): Promise<{ statePath: string | null, registryReads: string[] }> {
+    mock.env(on, { HOME, OCX_ROLE: 'master', ...environment })
+    mock.clock(on)
+    let statePath: string | null = null
+    const registryReads: string[] = []
+    on('session.cwd', () => ({ value: cwd }))
+    on('session.start', (_api, event) => ({ cwd: event.cwd }))
+    on('command.register', (_api, event) => ({ value: { command: event.name } }))
+    on('fs.read', (_api, event) => {
+      if (event.path.endsWith('profiles.toml')) {
+        registryReads.push(event.path)
+        return registry === null ? { deny: 'missing registry' } : { value: registry }
+      }
+      return { deny: 'no state file' }
+    })
+    on('fs.stat', () => ({ deny: 'no state file' }))
+    on('state.set', { plugin: 'ocx-mod', key: 'view' }, (_api, event, next) => {
+      statePath = event.value.statePath
+      return next(event)
+    })
+    return { get statePath() { return statePath }, registryReads }
+  }
+
+  test('cwd inside a profile root resolves that profile default state path', async ($, on) => {
+    const out = await resolved(on, {}, '/home/tester/ws/work/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/work/state.json`)
+    expect(out.registryReads).toEqual([REGISTRY])
+  })
+
+  test('longest matching root wins', async ($, on) => {
+    const out = await resolved(on, {}, '/home/tester/ws/work/deep/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/deep/repo' })
+    expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/deep/state.json`)
+  })
+
+  test('root boundary: /a/b matches /a/b and /a/b/c but never /a/b2', async ($, on) => {
+    for (const [cwd, expected] of [
+      ['/a/b', 'prefix'], ['/a/b/c', 'prefix'], ['/a/b2', 'fallback'], ['/a/b2/c', 'fallback'],
+    ] as const) {
+      const out = await resolved(on, {}, cwd)
+      await $.session.start({ ...START, cwd })
+      expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/${expected}/state.json`)
+    }
+  })
+
+  test('PITLOOP_PROFILE overrides cwd matching; unknown names fall back to cwd matching', async ($, on) => {
+    const forced = await resolved(on, { PITLOOP_PROFILE: 'prefix' }, '/home/tester/ws/work/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(forced.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/prefix/state.json`)
+    const unknown = await resolved(on, { PITLOOP_PROFILE: 'nope' }, '/home/tester/ws/work/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(unknown.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/work/state.json`)
+  })
+
+  test('explicit state_path and data_dir are honored with tilde expansion', async ($, on) => {
+    const custom = await resolved(on, {}, '/home/tester/ws/custom/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/custom/repo' })
+    expect(custom.statePath).toBe('/home/tester/custom/state.json')
+    const dated = await resolved(on, {}, '/home/tester/ws/dated')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/dated' })
+    expect(dated.statePath).toBe('/home/tester/data/dated/state.json')
+  })
+
+  test('top-level default applies only when no root matches', async ($, on) => {
+    const out = await resolved(on, {}, '/elsewhere')
+    await $.session.start({ ...START, cwd: '/elsewhere' })
+    expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/fallback/state.json`)
+  })
+
+  test('PITLOOP_PROFILES_PATH selects the registry file', async ($, on) => {
+    const out = await resolved(on, { PITLOOP_PROFILES_PATH: '~/alt/profiles.toml' }, '/home/tester/ws/work/repo')
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(out.registryReads).toEqual(['/home/tester/alt/profiles.toml'])
+    expect(out.statePath).toBe(`${HOME}/.local/share/pitloop/profiles/work/state.json`)
+  })
+
+  test('missing or unreadable registry falls back to the legacy ocx state path', async ($, on) => {
+    const out = await resolved(on, {}, '/home/tester/ws/work/repo', null)
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(out.statePath).toBe(`${HOME}/.local/share/ocx/state.json`)
+  })
+
+  test('registry with no matching profile and no default falls back to the legacy path', async ($, on) => {
+    const out = await resolved(on, {}, '/elsewhere', '[profiles.work]\nmatch_paths = ["/srv/work"]\n')
+    await $.session.start({ ...START, cwd: '/elsewhere' })
+    expect(out.statePath).toBe(`${HOME}/.local/share/ocx/state.json`)
+  })
+
+  test('OCX_STATE_PATH beats every profile and never reads the registry', async ($, on) => {
+    const out = await resolved(
+      on, { OCX_STATE_PATH: TEST_STATE_PATH, PITLOOP_PROFILE: 'work' }, '/home/tester/ws/work/repo',
+    )
+    await $.session.start({ ...START, cwd: '/home/tester/ws/work/repo' })
+    expect(out.statePath).toBe(TEST_STATE_PATH)
+    expect(out.registryReads).toEqual([])
+  })
+})

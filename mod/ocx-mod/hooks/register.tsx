@@ -63,12 +63,166 @@ const STATE_STYLE = {
 type Api = Parameters<Hook<'session.start'>>[0]
 let pendingRefresh: Promise<void> = Promise.resolve()
 
+type ProfileTable = Record<string, string | string[]>
+interface ProfileRegistry { defaultName: string | null; profiles: Map<string, ProfileTable> }
+
+function stripTomlComment(line: string): string {
+  let quote = ''
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    if (quote) {
+      if (ch === '\\' && quote === '"') i += 1
+      else if (ch === quote) quote = ''
+    } else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '#') return line.slice(0, i)
+  }
+  return line
+}
+
+function parseTomlString(raw: string): string | null {
+  const text = raw.trim()
+  if (text.length < 2) return null
+  const q = text[0]
+  if ((q !== '"' && q !== "'") || text[text.length - 1] !== q) return null
+  const inner = text.slice(1, -1)
+  return q === '"' ? inner.replace(/\\(["\\])/g, '$1') : inner
+}
+
+function parseTomlValue(raw: string): string | string[] | null {
+  const text = raw.trim()
+  if (text.startsWith('[')) {
+    if (!text.endsWith(']')) return null
+    const items: string[] = []
+    for (const match of text.slice(1, -1).matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) {
+      items.push(match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : (match[2] ?? ''))
+    }
+    return items
+  }
+  return parseTomlString(text)
+}
+
+/** Lightweight reader for the profiles.toml shape only: top-level keys, [profiles.<name>] tables, strings, string arrays. */
+function parseProfileRegistry(text: string): ProfileRegistry {
+  const profiles = new Map<string, ProfileTable>()
+  let defaultName: string | null = null
+  let section: string | null = null
+  let table: ProfileTable | null = null
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    let line = stripTomlComment(lines[i]!).trim()
+    if (!line) continue
+    const header = line.match(/^\[\s*([^\[\]]+?)\s*\]$/)
+    if (header) {
+      const parts = header[1]!.split('.').map(part => part.trim().replace(/^(["'])(.*)\1$/, '$2'))
+      if (parts.length === 2 && parts[0] === 'profiles' && parts[1]) {
+        section = parts[1]
+        table = profiles.get(section) ?? {}
+        profiles.set(section, table)
+      } else {
+        section = null
+        table = null
+      }
+      continue
+    }
+    const eq = line.indexOf('=')
+    if (eq < 0) continue
+    const key = line.slice(0, eq).trim()
+    let value = line.slice(eq + 1).trim()
+    if (value.startsWith('[')) {
+      while (!value.endsWith(']') && i + 1 < lines.length) {
+        i += 1
+        value += ' ' + stripTomlComment(lines[i]!).trim()
+      }
+    }
+    const parsed = parseTomlValue(value)
+    if (parsed === null) continue
+    if (section === null && table === null) {
+      if ((key === 'default_profile' || key === 'default') && typeof parsed === 'string') defaultName = parsed.trim() || null
+    } else if (table) {
+      table[key] = parsed
+    }
+  }
+  return { defaultName, profiles }
+}
+
+function expandHome(path: string, home: string): string {
+  const trimmed = path.trim()
+  if (trimmed === '~') return home
+  return trimmed.startsWith('~/') ? `${home}/${trimmed.slice(2)}` : trimmed
+}
+
+function normalizePath(path: string): string {
+  const collapsed = path.replace(/\/+/g, '/')
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed
+}
+
+function stringSetting(table: ProfileTable, key: string): string | null {
+  const value = table[key]
+  return typeof value === 'string' && value.trim() ? value : null
+}
+
+function profileRoots(table: ProfileTable): string[] {
+  const roots = table.match_paths ?? table.roots
+  return Array.isArray(roots) ? roots.filter(root => root.trim()) : []
+}
+
+/** Longest root prefix wins; exact match or '<root>/' boundary only; ties break on name ascending. */
+function matchProfileByCwd(registry: ProfileRegistry, cwd: string, home: string): string | null {
+  const target = normalizePath(cwd)
+  let best: { depth: number, name: string } | null = null
+  for (const name of [...registry.profiles.keys()].sort()) {
+    for (const rawRoot of profileRoots(registry.profiles.get(name)!)) {
+      const root = normalizePath(expandHome(rawRoot, home))
+      const inside = root === '/' || target === root || target.startsWith(`${root}/`)
+      if (!inside) continue
+      const depth = root.split('/').filter(Boolean).length
+      if (!best || depth > best.depth) best = { depth, name }
+    }
+  }
+  return best ? best.name : null
+}
+
+async function resolveProfileStatePath($: Api, home: string): Promise<string | null> {
+  const configured = (await $.env.get('PITLOOP_PROFILES_PATH'))?.trim()
+  const registryPath = configured ? expandHome(configured, home) : `${home}/.config/pitloop/profiles.toml`
+  let registry: ProfileRegistry
+  try {
+    const raw = await $.fs.read(registryPath)
+    if (typeof raw !== 'string') return null
+    registry = parseProfileRegistry(raw)
+  } catch {
+    return null
+  }
+  if (registry.profiles.size === 0) return null
+
+  let name: string | null = null
+  const requested = (await $.env.get('PITLOOP_PROFILE'))?.trim()
+  if (requested && registry.profiles.has(requested)) name = requested
+  if (!name) {
+    try {
+      name = matchProfileByCwd(registry, await $.session.cwd(), home)
+    } catch {
+      name = null
+    }
+  }
+  if (!name && registry.defaultName && registry.profiles.has(registry.defaultName)) name = registry.defaultName
+  if (!name) return null
+
+  const table = registry.profiles.get(name)!
+  const statePath = stringSetting(table, 'state_path')
+  if (statePath) return expandHome(statePath, home)
+  const dataDir = stringSetting(table, 'data_dir')
+  if (dataDir) return `${normalizePath(expandHome(dataDir, home))}/state.json`
+  return `${home}/.local/share/pitloop/profiles/${name}/state.json`
+}
+
 async function resolveStatePath($: Api): Promise<string | null> {
   const override = await $.env.get('OCX_STATE_PATH')
   if (override && override.trim()) return override.trim()
   const home = await $.env.get('HOME')
   if (!home || !home.trim()) return null
-  return `${home.trim().replace(/\/+$/, '')}/.local/share/ocx/state.json`
+  const root = home.trim().replace(/\/+$/, '')
+  return (await resolveProfileStatePath($, root)) ?? `${root}/.local/share/ocx/state.json`
 }
 
 async function resolveOcxBin($: Api): Promise<string> {
