@@ -646,12 +646,13 @@ def _session_value(token: str) -> tuple[str, bool] | None:
     return None
 
 
-def _mask_backticks(command: str) -> str:
-    """Replace each backtick substitution with one placeholder token so | or ; inside cannot split a segment.
+def _mask_backticks(command: str) -> tuple[str, list[str]]:
+    """Return (masked, bodies): each backtick substitution becomes one placeholder token so | or ; inside cannot
+    split a segment, and its inner command text is returned so the caller can inspect it too.
 
     Tracks quotes and escapes like shlex: a backtick in single quotes is literal; an unclosed span runs to the end.
     """
-    tick, out, quote, index = chr(96), [], "", 0
+    tick, out, bodies, quote, index = chr(96), [], [], "", 0
     while index < len(command):
         char = command[index]
         if char == "\\" and quote != "'" and index + 1 < len(command):
@@ -660,8 +661,10 @@ def _mask_backticks(command: str) -> str:
             continue
         if char == tick and quote != "'":
             index += 1
+            begin = index
             while index < len(command) and command[index] != tick:
                 index += 2 if command[index] == "\\" else 1
+            bodies.append(re.sub(r"\\([\\`$])", r"\1", command[begin:index]))
             index += 1
             out.append(tick + "SUB" + tick)
             continue
@@ -669,16 +672,21 @@ def _mask_backticks(command: str) -> str:
             quote = "" if quote else char
         out.append(char)
         index += 1
-    return "".join(out)
+    return "".join(out), bodies
 
 
-def _herdr_pane_closes(command: str) -> list[tuple[str | None, str]]:
+def _herdr_pane_closes(command: str, _depth: int = 0) -> list[tuple[str | None, str]]:
     """Return (session_arg, pane_target) for each `herdr ... pane close` segment.
 
     The target is "--current" when no pane id is given.
     """
     found: list[tuple[str | None, str]] = []
-    for seg_tokens in _segments(_toks(_mask_backticks(command), True), strip_fd=True):
+    masked, bodies = _mask_backticks(command)
+    if bodies and _depth >= 4:
+        return [(None, chr(96))]  # Substitutions nested too deep to inspect: fail closed.
+    for body in bodies:
+        found.extend(_herdr_pane_closes(body, _depth + 1))
+    for seg_tokens in _segments(_toks(masked, True), strip_fd=True):
         start = _cmd_index(seg_tokens)
         if start is None or Path(seg_tokens[start]).name != "herdr":
             continue
@@ -806,6 +814,20 @@ def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | 
     return _ALLOW
 
 
+_ASK_LIKE = re.compile(r"\?|\b(?:please|relay|your yes|ruling|answer|need you)\b", re.I)
+_ASK_HINT = (" Hint: this looks like an ask or relay — the inbox is read-later only, so resend with an "
+             "[ESCALATION: ...] tag or message the peer directly. (Note: this hint checks redirected prompts only, "
+             "not direct file edits to the inbox.)")
+
+
+def _ask_hint(body: str) -> str:
+    """Hint text when a redirected untagged prompt reads like an ask; fails open to no hint."""
+    try:
+        return _ASK_HINT if _ASK_LIKE.search(body) else ""
+    except Exception:
+        return ""
+
+
 def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallback: str) -> GuardrailDecision:
     """Append one untagged notice line to the inbox, then deny; a failed write still denies."""
     inbox = Path(gate.inbox_path).expanduser()
@@ -822,7 +844,7 @@ def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallba
         return GuardrailDecision("deny", "escalation_gate", f"{fallback} The inbox write failed.")
     return GuardrailDecision("deny", "escalation_gate",
                              f"Untagged notice appended to {inbox} (pane not prompted). "
-                             "Use a required escalation tag only for genuine escalations.")
+                             "Use a required escalation tag only for genuine escalations." + _ask_hint(body))
 
 
 def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ocx.guardrails import GuardrailDecision, evaluate_guardrails, format_guardrail_response
+from ocx.guardrails import GuardrailDecision, _herdr_pane_closes, evaluate_guardrails, format_guardrail_response
 from ocx.schema import EscalationGateSpec, GuardrailsSpec, RoleBoundariesSpec
 
 
@@ -491,6 +491,33 @@ class GuardrailTests(unittest.TestCase):
         line = self.inbox_lines(inbox)[0]
         self.assertRegex(line, r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \| alpha \| routine status$")
 
+    def test_inbox_notice_hints_only_for_ask_like_redirected_prompts(self):
+        spec, inbox = self.shell_gate()
+        cwd = self.root / "projects/alpha"
+        asks = ("please relay this?", "can we get your yes?", "Need you to confirm", "waiting on a ruling",
+                "what is the answer")
+        for body in asks + ("Move 13 landed at abc1234.", "routine status"):
+            with self.subTest(body=body):
+                before = len(self.inbox_lines(inbox))
+                command = f'herdr --session work agent prompt w9:pA "{body}"'
+                result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                             cwd=str(cwd), spec=spec)
+                self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                self.assertIn("Untagged notice appended", result.reason)
+                self.assertEqual(len(self.inbox_lines(inbox)), before + 1)  # the append is never dropped
+                if body in asks:
+                    self.assertIn("Hint: this looks like an ask or relay", result.reason)
+                    self.assertIn("[ESCALATION: ...]", result.reason)
+                    self.assertIn("redirected prompts only", result.reason)
+                else:
+                    self.assertNotIn("Hint", result.reason)
+        with patch("ocx.guardrails._ASK_LIKE") as pattern:
+            pattern.search.side_effect = RuntimeError("boom")
+            result = evaluate_guardrails(self.payload("claude", "Bash", {
+                "command": 'herdr agent prompt w9:pA "please?"'}), harness="claude", cwd=str(cwd), spec=spec)
+            self.assertIn("Untagged notice appended", result.reason)
+            self.assertNotIn("Hint", result.reason)
+
     def test_shell_herdr_list_form_and_newlines_collapse(self):
         spec, inbox = self.shell_gate()
         cwd = self.root / "projects/alpha"
@@ -927,6 +954,35 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(calls, [(None, None)] * 2)  # only the two real non-pool closes were looked up
         self.assertEqual(run("echo `date` && herdr pane close w1:p32").rule, "pool_pane_protect")
         self.assertEqual(run("herdr --session `printf side | cat` pane close w1:p32").rule, "pool_pane_protect")
+
+    def test_pool_pane_close_inside_backtick_bodies_is_inspected(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+
+        def run(command):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=lambda s, t: {"w1:p32"})
+
+        for command in ("echo `herdr pane close w1:p32`", "result=`herdr pane close w1:p32`",
+                        'echo "`herdr --session side pane close w1:p32`"',
+                        "echo `herdr pane close w1:p32 | cat`", "echo `herdr pane close $PANE`"):
+            with self.subTest(command=command):
+                result = run(command)
+                self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
+        for command in ("echo 'docs `herdr pane close w1:p32`'", "echo `date` && herdr pane close w9:p99",
+                        "echo `herdr pane close w9:p99`"):
+            with self.subTest(command=command):
+                self.assertEqual(run(command).action, "allow")
+        def nest(levels):
+            command = "herdr pane close w9:p99"
+            for _ in range(levels):
+                command = "echo `" + command.replace("\\", "\\\\").replace("`", "\\`") + "`"
+            return command
+
+        self.assertEqual(_herdr_pane_closes(nest(2)), [(None, "w9:p99")])  # inner close found through escapes
+        self.assertEqual(_herdr_pane_closes(nest(4)), [(None, "w9:p99")])
+        self.assertEqual(_herdr_pane_closes(nest(5)), [(None, chr(96))])  # past the depth bound: fail closed
+        self.assertEqual(run(nest(3)).action, "allow")
+        self.assertEqual(run(nest(3).replace("w9:p99", "w1:p32")).rule, "pool_pane_protect")
 
     def herdr_runner(self, sessions="name state\nside running\nold stopped\n", fail=None, tabs=None, panes=None):
         tabs = tabs if tabs is not None else {"result": {"tabs": [{"tab_id": "t1", "label": "Pool A"},
