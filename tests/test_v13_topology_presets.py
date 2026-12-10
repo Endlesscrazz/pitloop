@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import tempfile
 import tomllib
 import unittest
@@ -12,6 +14,7 @@ import unittest
 from ocx.profile_manager import (
     HARDCODED_HOME_PATH_RE,
     ProfileError,
+    ProfileSafetyError,
     init_profile,
     validate_profile_dir,
 )
@@ -24,6 +27,7 @@ from ocx.topology_presets import (
     render_topology_toml,
     render_worktree_toml,
 )
+from ocx.rollover import evaluate_rollover_stop
 from ocx.worktree_provisioner import config_from_mapping
 
 PROFILE_TOML = """[workspace]
@@ -163,6 +167,33 @@ class RolloverHookTests(unittest.TestCase):
         render_starter_rollover_hooks(threshold_pct=10)
         render_starter_rollover_hooks(threshold_pct=95)
 
+    def test_hard_cap_never_below_threshold(self) -> None:
+        for threshold in (10, 48, 50, 75, 76, 90, 95):
+            with self.subTest(threshold=threshold):
+                data = render_starter_rollover_hooks(threshold_pct=threshold)
+                for event in ("Stop", "SubagentStop", "PreCompact"):
+                    tokens = shlex.split(data["hooks"][event][0]["hooks"][0]["command"])
+                    got_threshold = int(tokens[tokens.index("--threshold") + 1])
+                    got_cap = int(tokens[tokens.index("--hard-cap") + 1])
+                    self.assertEqual(got_threshold, threshold)
+                    self.assertGreaterEqual(got_cap, threshold)
+                    self.assertGreaterEqual(got_cap, 75)
+
+    def test_threshold_90_runs_through_rollover_evaluator(self) -> None:
+        data = render_starter_rollover_hooks(threshold_pct=90)
+        tokens = shlex.split(data["hooks"]["Stop"][0]["hooks"][0]["command"])
+        self.assertEqual(tokens[tokens.index("--threshold") + 1], "90")
+        self.assertEqual(tokens[tokens.index("--hard-cap") + 1], "90")
+        with tempfile.TemporaryDirectory() as tmp:
+            decision = evaluate_rollover_stop(
+                "session-90",
+                context_pct=50,
+                threshold_pct=int(tokens[tokens.index("--threshold") + 1]),
+                hard_cap_pct=int(tokens[tokens.index("--hard-cap") + 1]),
+                state_dir=Path(tmp),
+            )
+            self.assertIsNotNone(decision)
+
     def test_hook_events_are_valid_cli_events(self) -> None:
         valid = {"pre-tool", "stop", "session-start", "pre-invocation", "subagent-start", "subagent-stop", "session-end", "notification"}
         data = render_starter_rollover_hooks()
@@ -272,6 +303,54 @@ class InitProfilePresetTests(unittest.TestCase):
             applied = init_profile(profile, home_dir=root / "home", apply=True)
             self.assertNotIn("preset", applied)
             self.assertEqual([p.name for p in profile.iterdir()], ["profile.toml"])
+
+    def test_symlinked_hooks_dir_is_refused_and_nothing_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = _make_profile(root)
+            outside = root / "outside"
+            outside.mkdir()
+            os.symlink(outside, profile / "hooks")
+            home = root / "home"
+            with self.assertRaises(ProfileSafetyError):
+                init_profile(profile, home_dir=home, apply=True, preset="team")
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertFalse((profile / "topology.toml").exists())
+            self.assertFalse(home.exists())
+
+    def test_symlinked_preset_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = _make_profile(root)
+            outside = root / "outside.toml"
+            outside.write_text("# keep\n", encoding="utf-8")
+            os.symlink(outside, profile / "topology.toml")
+            with self.assertRaises(ProfileSafetyError):
+                init_profile(profile, home_dir=root / "home", apply=True, preset="solo")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "# keep\n")
+            self.assertFalse((profile / "worktree.toml").exists())
+
+    def test_symlink_refused_on_dry_run_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = _make_profile(root)
+            outside = root / "outside"
+            outside.mkdir()
+            os.symlink(outside, profile / "hooks")
+            with self.assertRaises(ProfileSafetyError):
+                init_profile(profile, home_dir=root / "home", preset="fleet")
+
+    def test_validate_flags_symlinked_hooks_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = _make_profile(root)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "claude-rollover-hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
+            os.symlink(outside, profile / "hooks")
+            report = validate_profile_dir(profile, home_dir=root)
+            self.assertFalse(report["valid"])
+            self.assertTrue(any("symlinked path component" in e for e in report["errors"]))
 
     def test_validate_rejects_bad_hooks_json_and_home_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

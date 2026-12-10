@@ -197,6 +197,20 @@ def expand_path_tokens(
     return TOKEN_RE.sub(lambda match: mapping[match.group(1)], text)
 
 
+def _symlink_or_escaping_component(profile_path: Path, rel: str) -> str | None:
+    """Return a description of the first symlinked/escaping component of profile_path/rel."""
+    root = profile_path.resolve()
+    current = profile_path
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            return f"symlinked path component {current}"
+    target = profile_path / rel
+    if not target.resolve().is_relative_to(root):
+        return f"path {target} resolves outside the profile directory"
+    return None
+
+
 def _find_hardcoded_home_paths(profile_path: Path) -> list[str]:
     findings: list[str] = []
     for root, dirs, files in os.walk(profile_path):
@@ -315,7 +329,10 @@ def validate_profile_dir(
 
     # 3b. Optional hooks/claude-rollover-hooks.json (syntax only; hardcoded paths checked above).
     hooks_path = profile_path / ROLLOVER_HOOKS_REL_PATH
-    if hooks_path.exists():
+    hooks_escape = _symlink_or_escaping_component(profile_path, ROLLOVER_HOOKS_REL_PATH)
+    if hooks_escape is not None:
+        errors.append(f"{ROLLOVER_HOOKS_REL_PATH}: {hooks_escape}")
+    elif hooks_path.exists():
         if not hooks_path.is_file():
             errors.append(f"{ROLLOVER_HOOKS_REL_PATH} must be a regular file")
         else:
@@ -803,6 +820,10 @@ def init_profile(
         except ValueError as exc:
             raise ProfileError(str(exc)) from exc
     if preset_files and profile_path.is_dir():
+        for rel in preset_files:
+            escape = _symlink_or_escaping_component(profile_path, rel)
+            if escape is not None:
+                raise ProfileSafetyError(f"Refusing to write preset file {rel}: {escape}")
         for rel, content in preset_files.items():
             existing = profile_path / rel
             if existing.exists() and (

@@ -185,7 +185,8 @@ def render_starter_rollover_hooks(
     for event in ROLLOVER_HOOK_EVENTS:
         command = f"{pitloop_bin} hook --event {_HOOK_EVENT_MAP[event]} --harness claude"
         if event in ("Stop", "SubagentStop", "PreCompact"):
-            command += f" --threshold {threshold_pct}"
+            # hard cap must be >= threshold or the rollover evaluator raises ValueError.
+            command += f" --threshold {threshold_pct} --hard-cap {max(75, threshold_pct)}"
         hooks[event] = [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]
     return {"hooks": hooks}
 
