@@ -91,7 +91,7 @@ from .critic import (
 from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, render_insights_text
-from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, resolve_pool_tab, send_agent_prompt
+from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_tab, send_agent_prompt
 from .hooks import process_codex_notify, process_hook_stdin, render_claude_hook_config
 from .lessons import (
     LESSON_KINDS,
@@ -578,6 +578,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--into", help="Verify merge ancestry against this git ref instead of the task base_ref (e.g. origin/wave/r1.2)")
             command.add_argument("--force", action="store_true", help="Remove even if dirty or unmerged")
             command.add_argument("--keep-branch", action="store_true", help="Do not delete the task git branch")
+            command.add_argument("--keep-pane", action="store_true", help="Do not send /exit to the task's executor pool pane")
             command.add_argument("--dry-run", action="store_true", help="Preview worktree/branch cleanup without removing anything")
             command.add_argument("--delete-remote", action="store_true", help="Also delete the branch on origin after strict merge/tag proof (protected branches are never deleted, even with --force)")
             command.add_argument("--check-missing", action="store_true", help="Read-only: list non-archived tasks whose local branch no longer exists")
@@ -3334,6 +3335,24 @@ def _clean(arguments: argparse.Namespace) -> int:
             source="clean",
             reason="worktree removed and archived",
         )
+        pane_report: dict[str, Any] | None = None
+        if task.herdr_pane_id:
+            pane_report = {"released": False, "reason": "keep_pane"}
+            if not getattr(arguments, "keep_pane", False):
+                try:
+                    # Never release a pane another live task still uses.
+                    in_use = any(
+                        other.herdr_pane_id == task.herdr_pane_id
+                        and other.state in ("running", "verifying", "reviewing")
+                        for other in machine.list_tasks(include_archived=False)
+                        if other.task_id != task.task_id or other.project != task.project
+                    )
+                    pane_report = (
+                        {"released": False, "reason": "pane_in_use"} if in_use
+                        else release_executor_pool_pane(task.herdr_pane_id)
+                    )
+                except Exception as pane_err:
+                    pane_report = {"released": False, "reason": f"{type(pane_err).__name__}: {pane_err}"}
         if _auto_mw_enabled():
             try:
                 existing_r = machine.connection.execute(
@@ -3364,12 +3383,15 @@ def _clean(arguments: argparse.Namespace) -> int:
     payload = {"task": archived.to_dict(), "removal": removal, "stopped_containers": stopped_containers}
     if remote_report is not None:
         payload["remote"] = remote_report
+    if pane_report is not None:
+        payload["pane_released"] = bool(pane_report.get("released"))
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
+        pane_note = f" pane_released={bool(pane_report.get('released'))}" if pane_report is not None else ""
         print(
             f"Cleaned {archived.project}/{archived.task_id} · "
-            f"worktree_removed={removal['removed_worktree']} branch_deleted={removal['deleted_branch']}"
+            f"worktree_removed={removal['removed_worktree']} branch_deleted={removal['deleted_branch']}{pane_note}"
         )
         if remote_report is not None:
             print(f"  {_remote_summary(remote_report)}")

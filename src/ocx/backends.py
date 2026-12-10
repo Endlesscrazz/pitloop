@@ -410,6 +410,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         ocx_argv_builder: Callable[[str], list[str]] | None = None,
         runner: Callable[..., Any] = subprocess.run,
         timeout_sec: float = 20.0,
+        max_panes_per_tab: int = 4,
+        auto_split: bool = True,
     ) -> None:
         from .herdr import resolve_pool_tab
 
@@ -418,6 +420,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         self._ocx_argv_builder = ocx_argv_builder
         self._runner = runner
         self.timeout_sec = timeout_sec
+        self.max_panes_per_tab = max_panes_per_tab
+        self.auto_split = auto_split
 
     def is_available(self) -> bool:
         from .herdr import inspect_executor_pool
@@ -429,13 +433,23 @@ class ExecutorPoolBackend(RuntimeBackend):
     ) -> BackendHandle:
         import shlex
         import time
-        from .herdr import find_free_executor_pool_pane
+        from .herdr import find_free_executor_pool_pane, inspect_executor_pool, split_executor_pool_pane
 
         slot, total = find_free_executor_pool_pane(
             tab_substr=self.tab_substr,
             reserved_panes=self.reserved_panes,
             runner=self._runner,
         )
+        if slot is None and total > 0 and self.auto_split:
+            slot = split_executor_pool_pane(
+                inspect_executor_pool(
+                    tab_substr=self.tab_substr, reserved_panes=self.reserved_panes, runner=self._runner,
+                ),
+                max_panes_per_tab=self.max_panes_per_tab,
+                runner=self._runner,
+            )
+            if slot is not None and self._runner is subprocess.run:
+                time.sleep(1.0)  # let the new shell reach its prompt
         if slot is None:
             if total == 0:
                 raise BackendError(
@@ -444,7 +458,7 @@ class ExecutorPoolBackend(RuntimeBackend):
                 )
             raise BackendError(
                 f"All {total} executor pool panes in {self.tab_substr!r} are occupied; "
-                "close a finished worker pane first."
+                "release a finished worker pane with /exit or pitloop clean."
             )
 
         sess = str(slot["session"])

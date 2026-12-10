@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import PurePath
+from pathlib import Path, PurePath
+import re
 import subprocess
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from .schema import HerdrAgent
 
@@ -494,3 +495,92 @@ def find_free_executor_pool_pane(
         if slot.get("free") is True:
             return slot, len(slots)
     return None, len(slots)
+
+
+def release_executor_pool_pane(
+    pane_id: str,
+    *,
+    session: str | None = None,
+    tab_substr: str | None = None,
+    timeout_sec: float = 2.0,
+    runner: Runner = subprocess.run,
+) -> dict[str, Any]:
+    """Send /exit to a finished executor pool pane so it returns to a free shell.
+
+    Never closes the pane. Refuses (sends nothing) unless the pane is inside an executor pool tab,
+    so a planner pane can never receive /exit. Fail-open: Herdr errors return released=False.
+    """
+    pane_id = (pane_id or "").strip()
+    if not pane_id:
+        return {"released": False, "reason": "empty_pane_id"}
+    try:
+        slots = inspect_executor_pool(tab_substr=tab_substr, timeout_sec=timeout_sec, runner=runner)
+        slot = next(
+            (s for s in slots if s.get("pane_id") == pane_id and (not session or s.get("session") == session)),
+            None,
+        )
+        if slot is None:
+            return {"released": False, "reason": "not_a_pool_pane"}
+        sess = str(slot["session"])
+        if slot.get("free") is True or slot.get("agent") is None:
+            return {"released": True, "already_free": True, "session": sess, "pane_id": pane_id}
+        proc = runner(
+            ["herdr", "--session", sess, "pane", "run", pane_id, "/exit"],
+            capture_output=True, text=True, timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"released": False, "reason": f"{type(exc).__name__}: {exc}"}
+    ok = proc.returncode == 0
+    detail = "sent_exit" if ok else (_text(proc.stderr) or _text(proc.stdout) or f"exit {proc.returncode}").strip()
+    return {"released": ok, "already_free": False, "session": sess, "pane_id": pane_id, "reason": detail}
+
+
+def split_executor_pool_pane(
+    slots: Sequence[Mapping[str, Any]],
+    *,
+    max_panes_per_tab: int = 4,
+    cwd: str | None = None,
+    timeout_sec: float = 5.0,
+    runner: Runner = subprocess.run,
+) -> dict[str, Any] | None:
+    """Split a new pane below the last pane of the first pool tab that has fewer than max_panes_per_tab."""
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for slot in slots:
+        pane = _text(slot.get("pane_id"))
+        if not pane:
+            continue
+        key = (_text(slot.get("session")), _text(slot.get("tab_id")), _text(slot.get("tab_label")))
+        groups.setdefault(key, []).append(pane)
+    for (sess, tab_id, tab_label), panes in sorted(groups.items(), key=lambda kv: (kv[0][2], sorted(kv[1])[0])):
+        if len(panes) >= max_panes_per_tab:
+            continue
+        anchor = sorted(panes)[-1]
+        try:
+            proc = runner(
+                ["herdr", "--session", sess, "pane", "split", anchor,
+                 "--direction", "down", "--no-focus", "--cwd", cwd or str(Path.home())],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        raw = _text(proc.stdout)
+        new_id = ""
+        try:
+            parsed = json.loads(raw)
+            result = parsed.get("result") if isinstance(parsed, dict) else None
+            pane = result.get("pane") if isinstance(result, dict) else None
+            if isinstance(pane, dict):
+                new_id = _text(pane.get("pane_id"))
+        except (ValueError, TypeError, AttributeError):
+            match = re.search(r"\b(w[\w-]*:p[\w-]+)\b", raw)
+            new_id = match.group(1) if match else ""
+        if not new_id:
+            return None
+        return {
+            "session": sess, "tab_id": tab_id, "tab_label": tab_label, "pane_id": new_id,
+            "free": True, "agent": None, "agent_status": "unknown", "reserved": False,
+            "title": "", "auto_split": True,
+        }
+    return None

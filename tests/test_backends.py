@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ocx.backends import (
-    BackendError, HerdrBackend, RuntimeBackend, SubprocessBackend, select_backend,
+    BackendError, ExecutorPoolBackend, HerdrBackend, RuntimeBackend, SubprocessBackend, select_backend,
 )
 from ocx.schema import LaunchPlan
 
@@ -412,3 +412,92 @@ class BackendSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _pool_slot(pane, *, free=False):
+    return {
+        "session": "side", "tab_id": "w1:t1", "tab_label": "6-executor-sessions", "pane_id": pane,
+        "free": free, "agent": None if free else "claude", "agent_status": "idle",
+        "reserved": False, "title": "",
+    }
+
+
+class ExecutorPoolAutoSplitTests(unittest.TestCase):
+    def _backend(self, sent):
+        def runner(cmd, **_kw):
+            sent.append(list(cmd))
+            return response()
+        return ExecutorPoolBackend(
+            tab_substr="executor-sessions", runner=runner,
+            ocx_argv_builder=lambda pane: ["ocx2", "run", "task-001"],
+        )
+
+    def test_auto_splits_fourth_pane_when_three_are_busy(self):
+        busy = [_pool_slot(f"w1:p{i}") for i in (1, 2, 3)]
+        new_slot = {**_pool_slot("w1:p4", free=True), "auto_split": True}
+        sent = []
+        with patch("ocx.herdr.find_free_executor_pool_pane", return_value=(None, 3)), \
+             patch("ocx.herdr.inspect_executor_pool", return_value=busy), \
+             patch("ocx.herdr.split_executor_pool_pane", return_value=new_slot) as split:
+            handle = self._backend(sent).launch(launch_plan(), task_id="task-001")
+        self.assertEqual(handle.pane_id, "w1:p4")
+        self.assertEqual(split.call_args.kwargs["max_panes_per_tab"], 4)
+        self.assertTrue(any(c[:5] == ["herdr", "--session", "side", "pane", "run"] and c[5] == "w1:p4" for c in sent))
+
+    def test_full_tabs_raise_updated_message(self):
+        full = [_pool_slot(f"w1:p{i}") for i in (1, 2, 3, 4)]
+        sent = []
+        with patch("ocx.herdr.find_free_executor_pool_pane", return_value=(None, 4)), \
+             patch("ocx.herdr.inspect_executor_pool", return_value=full):
+            with self.assertRaises(BackendError) as ctx:
+                self._backend(sent).launch(launch_plan(), task_id="task-001")
+        self.assertIn("release a finished worker pane with /exit or pitloop clean", str(ctx.exception))
+        self.assertNotIn("close a finished worker pane", str(ctx.exception))
+        self.assertEqual(sent, [])  # no split attempted; every tab is already at 4
+
+
+class CleanReleasesPoolPaneTests(unittest.TestCase):
+    def _clean(self, extra):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        import sqlite3
+        from ocx.cli import main
+
+        def git(repo, *a):
+            return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "t@example.com")
+            git(repo, "config", "user.name", "T")
+            (repo / "README.md").write_text("x\n", encoding="utf-8")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-m", "init")
+            base = ["--db", str(root / "ocx.db"), "--state-out", str(root / "state.json")]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*base, "cut", "pkt-1", "--repo", str(repo), "--goal", "g", "--json"]), 0)
+            conn = sqlite3.connect(str(root / "ocx.db"))
+            conn.execute("UPDATE tasks SET herdr_pane_id = ? WHERE task_id = ?", ("w1:p2", "pkt-1"))
+            conn.commit()
+            conn.close()
+            out = io.StringIO()
+            with patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as rel, \
+                 redirect_stdout(out):
+                code = main([*base, "clean", "pkt-1", "--json", *extra])
+            self.assertEqual(code, 0)
+            return json.loads(out.getvalue()), rel
+
+    def test_clean_releases_pool_pane(self):
+        payload, rel = self._clean([])
+        rel.assert_called_once_with("w1:p2")
+        self.assertIs(payload["pane_released"], True)
+
+    def test_keep_pane_skips_release(self):
+        payload, rel = self._clean(["--keep-pane"])
+        rel.assert_not_called()
+        self.assertIs(payload["pane_released"], False)

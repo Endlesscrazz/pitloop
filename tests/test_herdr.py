@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import Mock
 
 from ocx.herdr import (
+    release_executor_pool_pane,
+    split_executor_pool_pane,
     read_agent_output,
     send_agent_prompt,
     extract_worktree_identity,
@@ -240,3 +242,84 @@ class HerdrMessagingTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(output, "line 1\nline 2\n")
         self.assertEqual(len(calls), 2)
+
+
+def _slot(pane, *, free=False, agent="claude", tab_id="w1:t1", label="6-executor-sessions", session="side"):
+    return {
+        "session": session, "tab_id": tab_id, "tab_label": label, "pane_id": pane,
+        "free": free, "agent": agent, "agent_status": "idle", "reserved": False, "title": "",
+    }
+
+
+class PoolPaneReleaseTests(unittest.TestCase):
+    def _run(self, pane_id, slots, **kwargs):
+        calls = []
+
+        def runner(cmd, **_kw):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        from unittest.mock import patch
+        with patch("ocx.herdr.inspect_executor_pool", return_value=slots):
+            result = release_executor_pool_pane(pane_id, runner=runner, **kwargs)
+        return result, calls
+
+    def test_occupied_pool_pane_gets_exit_never_close(self):
+        result, calls = self._run("w1:p2", [_slot("w1:p1"), _slot("w1:p2")])
+        self.assertTrue(result["released"])
+        self.assertFalse(result["already_free"])
+        self.assertEqual(calls, [["herdr", "--session", "side", "pane", "run", "w1:p2", "/exit"]])
+        self.assertFalse(any("close" in c for c in calls[0]))
+
+    def test_already_free_pane_sends_nothing(self):
+        result, calls = self._run("w1:p1", [_slot("w1:p1", free=True, agent=None)])
+        self.assertEqual(result["released"], True)
+        self.assertEqual(result["already_free"], True)
+        self.assertEqual(calls, [])
+
+    def test_non_pool_pane_is_refused_without_sending(self):
+        result, calls = self._run("w9:p9", [_slot("w1:p1")])
+        self.assertEqual(result, {"released": False, "reason": "not_a_pool_pane"})
+        self.assertEqual(calls, [])
+
+    def test_empty_pane_id_and_herdr_errors_fail_open(self):
+        self.assertEqual(release_executor_pool_pane(""), {"released": False, "reason": "empty_pane_id"})
+
+        def broken(cmd, **_kw):
+            raise FileNotFoundError("herdr")
+
+        result = release_executor_pool_pane("w1:p1", runner=broken)
+        self.assertFalse(result["released"])
+
+
+class PoolPaneSplitTests(unittest.TestCase):
+    def _runner(self, calls, stdout):
+        def runner(cmd, **_kw):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        return runner
+
+    def test_splits_tab_with_fewer_than_max_panes(self):
+        slots = [_slot(f"w1:p{i}") for i in (1, 2, 3)]
+        calls = []
+        out = json.dumps({"result": {"pane": {"pane_id": "w1:p4"}}})
+        new = split_executor_pool_pane(slots, cwd="/tmp/x", runner=self._runner(calls, out))
+        self.assertEqual(new["pane_id"], "w1:p4")
+        self.assertTrue(new["free"])
+        self.assertTrue(new["auto_split"])
+        self.assertEqual(calls, [[
+            "herdr", "--session", "side", "pane", "split", "w1:p3",
+            "--direction", "down", "--no-focus", "--cwd", "/tmp/x",
+        ]])
+
+    def test_returns_none_when_every_tab_is_full(self):
+        slots = [_slot(f"w1:p{i}") for i in (1, 2, 3, 4)]
+        calls = []
+        self.assertIsNone(split_executor_pool_pane(slots, runner=self._runner(calls, "")))
+        self.assertEqual(calls, [])
+
+    def test_returns_none_on_error_or_unparseable_output(self):
+        slots = [_slot("w1:p1")]
+        self.assertIsNone(split_executor_pool_pane(slots, runner=self._runner([], "no pane here")))
+        bad = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+        self.assertIsNone(split_executor_pool_pane(slots, runner=bad))
