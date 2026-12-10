@@ -1199,6 +1199,7 @@ def run_unattended_loop(
     clock: Callable[[], float] = time.monotonic,
     now_iso_fn: Callable[[], str] | None = None,
     hook_hash_fn: Callable[[], str] | None = None,
+    wall_clock_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch."""
     validate_goal_envelope(envelope)
@@ -1317,6 +1318,7 @@ def run_unattended_loop(
             turn_start = float(clock()) if watchdog_on else 0.0
             worker_result = worker_fn(active_task, round_num, feedback)
             turn_end = float(clock()) if watchdog_on else 0.0
+            turn_end_wall = float(wall_clock_fn()) if watchdog_on else 0.0
             _advance_clock()
             reported_exec = worker_result.get("executor")
             if reported_exec and str(reported_exec) not in tried_executors:
@@ -1357,14 +1359,18 @@ def run_unattended_loop(
             if watchdog_on and err_class not in (
                 "quota_exceeded", "auth_error", "permission_denied",
             ):
-                heartbeat = worker_result.get("last_heartbeat_epoch")
-                heartbeat_epoch = (
-                    float(heartbeat)
-                    if isinstance(heartbeat, (int, float)) and not isinstance(heartbeat, bool)
-                    else turn_start
-                )
+                # Never mix clock domains: clock() may be time.monotonic(), while
+                # last_heartbeat_epoch is a wall-clock Unix timestamp.
+                hb_mono = worker_result.get("last_heartbeat_monotonic")
+                hb_epoch = worker_result.get("last_heartbeat_epoch")
+                if isinstance(hb_mono, (int, float)) and not isinstance(hb_mono, bool):
+                    hb_start, hb_now = float(hb_mono), turn_end
+                elif isinstance(hb_epoch, (int, float)) and not isinstance(hb_epoch, bool):
+                    hb_start, hb_now = float(hb_epoch), turn_end_wall
+                else:
+                    hb_start, hb_now = turn_start, turn_end
                 timer_stalled, idle_sec = check_worker_watchdog(
-                    heartbeat_epoch, turn_end, envelope.worker_watchdog_sec
+                    hb_start, hb_now, envelope.worker_watchdog_sec
                 )
                 made_progress = (
                     exit_code == 0 and (tree_hash_changed or bool(stdout.strip()))
@@ -1417,6 +1423,12 @@ def run_unattended_loop(
                                 "resume cleanly from the existing worktree state and do not "
                                 "redo completed work."
                             )
+                            if feedback:
+                                # Keep unresolved verify/critic repair instructions.
+                                failover_feedback = (
+                                    f"{failover_feedback}\n\n"
+                                    f"Unresolved feedback carried over:\n{feedback}"
+                                )
                             record_failover_checkpoint(
                                 conn,
                                 run_id=run_id,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 from typing import Any
 import unittest
 
@@ -259,6 +260,55 @@ class QuotaFailoverTests(unittest.TestCase):
         self.assertEqual(summary["merged_tasks"], ["t1"])
 
 
+class FailoverFeedbackTests(unittest.TestCase):
+    def test_failover_preserves_unresolved_critic_feedback(self) -> None:
+        conn = _make_db()
+        seen: list[tuple[str, int, str | None]] = []
+
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict[str, Any]:
+            seen.append((task.executor, round_num, feedback))
+            if task.executor == "claude" and round_num == 2:
+                return dict(QUOTA_429, tree_hash="tree-r2")
+            return {"exit_code": 0, "stdout": "done", "tree_hash": f"tree-{round_num}"}
+
+        critic_calls: list[tuple[str, int]] = []
+
+        def critic(task: LoopTaskSpec, round_num: int) -> dict[str, Any]:
+            critic_calls.append((task.executor, round_num))
+            if round_num == 1:
+                return {
+                    "verdict": "changes_requested",
+                    "summary": "needs fixes",
+                    "blockers": [{"category": "bug", "title": "UNIQUE-R1-FINDING-XYZ"}],
+                }
+            return {"verdict": "approve"}
+
+        summary = run_unattended_loop(
+            conn,
+            _envelope(failover=("codex",)),
+            worker_fn=worker,
+            verify_fn=lambda task: {"passed": True},
+            critic_fn=critic,
+            merge_fn=lambda task, branch: (True, "ok"),
+        )
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+        self.assertEqual([(s[0], s[1]) for s in seen], [("claude", 1), ("claude", 2), ("codex", 2)])
+        codex_feedback = seen[2][2] or ""
+        self.assertIn("UNIQUE-R1-FINDING-XYZ", codex_feedback)
+        self.assertIn("quota", codex_feedback.lower())
+        self.assertLess(codex_feedback.lower().index("quota"), codex_feedback.index("UNIQUE-R1"))
+        checkpoint = summary["failovers"][0]
+        self.assertEqual(checkpoint["round_num"], 2)
+        self.assertIn("UNIQUE-R1-FINDING-XYZ", checkpoint["feedback"])
+        self.assertEqual(critic_calls, [("claude", 1), ("codex", 2)])
+
+    def test_failover_without_prior_feedback_has_only_takeover_notice(self) -> None:
+        conn = _make_db()
+        harness = _Harness({"claude": QUOTA_429})
+        harness.run(conn, _envelope(failover=("codex",)))
+        self.assertNotIn("Unresolved feedback", harness.worker_calls[1][2])
+
+
 class GoalTomlTests(unittest.TestCase):
     def _load(self, extra: str) -> GoalEnvelope:
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,21 +421,51 @@ class WatchdogTests(unittest.TestCase):
         )
         self.assertEqual(summary["merged_tasks"], ["t1"])
 
-    def test_heartbeat_epoch_overrides_turn_start(self) -> None:
+    def _run_heartbeat(self, heartbeat, *, clock, wall_clock_fn=None):
         conn = _make_db()
-        now = [1000.0]
-
-        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict[str, Any]:
-            now[0] += 10.0  # short turn, but heartbeat went quiet long ago
-            return {"exit_code": 0, "stdout": "", "last_heartbeat_epoch": 900.0}
-
-        summary = run_unattended_loop(
+        extra = {} if wall_clock_fn is None else {"wall_clock_fn": wall_clock_fn}
+        return run_unattended_loop(
             conn,
             _envelope(watchdog=60.0),
-            worker_fn=worker,
+            worker_fn=lambda task, round_num, feedback: {
+                "exit_code": 0, "stdout": "", **heartbeat(),
+            },
             verify_fn=lambda task: {"passed": True},
             merge_fn=lambda task, branch: (True, "ok"),
+            clock=clock,
+            **extra,
+        )
+
+    def test_heartbeat_epoch_compares_against_wall_clock_with_fake_clocks(self) -> None:
+        wall = [1_700_000_000.0]
+        summary = self._run_heartbeat(
+            lambda: {"last_heartbeat_epoch": wall[0] - 120.0},
+            clock=lambda: 5.0,
+            wall_clock_fn=lambda: wall[0],
+        )
+        self.assertIn("watchdog_timeout", summary["parked_tasks"]["t1"])
+
+    def test_heartbeat_epoch_with_real_monotonic_clock_detects_stall(self) -> None:
+        # Regression: time.monotonic() and a Unix epoch are different clock domains.
+        summary = self._run_heartbeat(
+            lambda: {"last_heartbeat_epoch": time.time() - 120.0},
+            clock=time.monotonic,
+        )
+        self.assertIn("watchdog_timeout", summary["parked_tasks"]["t1"])
+
+    def test_recent_heartbeat_epoch_with_real_monotonic_clock_is_not_stalled(self) -> None:
+        summary = self._run_heartbeat(
+            lambda: {"last_heartbeat_epoch": time.time() - 1.0, "tree_hash": "t"},
+            clock=time.monotonic,
+        )
+        self.assertEqual(summary["merged_tasks"], ["t1"])
+
+    def test_heartbeat_monotonic_stays_in_clock_domain(self) -> None:
+        now = [1000.0]
+        summary = self._run_heartbeat(
+            lambda: {"last_heartbeat_monotonic": now[0] - 90.0},
             clock=lambda: now[0],
+            wall_clock_fn=lambda: 0.0,
         )
         self.assertIn("watchdog_timeout", summary["parked_tasks"]["t1"])
 
