@@ -562,16 +562,21 @@ class PortFailClosedTests(ProvisionerTestCase):
                 allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[])
         self.assert_no_port_file()
 
-    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores file modes")
     def test_unreadable_peer_port_file_raises(self):
         peer = self.root.parent / "peer"
         peer.mkdir()
         peer_file = peer / ".pitloop-ports.env"
         peer_file.write_text("PORT_OFFSET=0\n", encoding="utf-8")
-        peer_file.chmod(0)
-        self.addCleanup(peer_file.chmod, 0o644)
-        with self.assertRaisesRegex(RuntimeError, "cannot read port file"):
-            allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[peer])
+        real_open = Path.open
+
+        def deny_peer(path, *args, **kwargs):
+            if path == peer_file:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", autospec=True, side_effect=deny_peer):
+            with self.assertRaisesRegex(RuntimeError, "cannot read port file"):
+                allocate_port_offset(self.root, self.worktree, self.config, active_worktrees=[peer])
         self.assert_no_port_file()
 
     def test_peer_without_port_file_is_not_an_error(self):
