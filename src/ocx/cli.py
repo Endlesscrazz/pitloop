@@ -5275,14 +5275,17 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         if row.tier != spec.tier:
             problems.append(f"tier {row.tier} != {spec.tier}")
         stored_base = (row.base_sha or "").strip()
-        accepted_bases = {envelope.base_sha}
         wave_tip = _wave_tip()
-        if wave_tip:
-            accepted_bases.add(wave_tip)
+        on_wave_lineage = bool(
+            wave_tip and stored_base
+            and _git_ok(repo_root, "merge-base", "--is-ancestor", envelope.base_sha, stored_base)
+            and _git_ok(repo_root, "merge-base", "--is-ancestor", stored_base, wave_tip)
+        )
         if not stored_base:
             problems.append("base_sha missing")
-        elif stored_base not in accepted_bases:
-            # An arbitrary descendant of the envelope base could hide unrelated changes from verification.
+        elif stored_base != envelope.base_sha and stored_base != wave_tip and not on_wave_lineage:
+            # Only the envelope base, the wave tip, or an earlier wave commit is trusted: an arbitrary
+            # descendant of the envelope base could hide unrelated changes from verification.
             problems.append(
                 f"base_sha {stored_base[:12]} is neither the envelope base {envelope.base_sha[:12]} "
                 f"nor the current {envelope.wave_branch} tip"

@@ -516,6 +516,43 @@ class LoopExecuteReuseTests(ExecuteHarness):
         self.assertTrue(scope and scope[0]["passed"], result)
         self.assertTrue(result["passed"], result)
 
+    def test_earlier_wave_base_resumes_and_syncs_but_unrelated_base_is_rejected(self):
+        self.write_goal([
+            self.task("t1", "src/a.py"),
+            self.task("t2", "src/b.py", depends_on=["t1"], acceptance="test -f src/a.py && test -f src/b.py && test -f src/c.py"),
+            self.task("t3", "src/c.py"),
+        ])
+        machine, envelope, callbacks = self.callbacks()
+        t1, t2, t3 = envelope.tasks
+        self.run_worker(callbacks, t1)
+        self.assertTrue(callbacks["verify_fn"](t1)["passed"])
+        self.assertTrue(callbacks["merge_fn"](t1, envelope.wave_branch)[0])
+        w1 = self.git("rev-parse", envelope.wave_branch)
+        # t2 is cut from W1, then parked.
+        self.run_worker(callbacks, t2)
+        self.assertEqual(self.task_state("t2").base_sha, w1)
+        self.run_worker(callbacks, t3)
+        self.assertTrue(callbacks["verify_fn"](t3)["passed"])
+        self.assertTrue(callbacks["merge_fn"](t3, envelope.wave_branch)[0])
+        w2 = self.git("rev-parse", envelope.wave_branch)
+        self.assertNotEqual(w1, w2)
+        # (1) W1 is an earlier trusted wave commit: t2 resumes and advances to W2.
+        resumed, backend = self.run_worker(callbacks, t2, round_num=2)
+        self.assertEqual(resumed["exit_code"], 0, resumed["stderr"])
+        self.assertEqual(len(backend.calls), 1)
+        row = self.task_state("t2")
+        self.assertEqual((row.base_sha, row.base_ref), (w2, w2))
+        self.assertTrue((Path(row.worktree) / "src" / "c.py").exists())
+        self.assertTrue(callbacks["verify_fn"](t2)["passed"])
+        # (2) A commit off the envelope base that is not on the wave lineage is still refused.
+        self.git("commit", "-q", "--allow-empty", "-m", "unrelated")
+        unrelated = self.git("rev-parse", "HEAD")
+        machine.update_task_contract("repo", "t2", base_ref=unrelated, base_sha=unrelated, source="test")
+        refused, backend = self.run_worker(callbacks, t2, round_num=3)
+        self.assertEqual(refused["exit_code"], 1)
+        self.assertIn("contract_mismatch", refused["stderr"])
+        self.assertEqual(len(backend.calls), 0)
+
     def test_stale_base_would_flag_prerequisite_files_without_the_update(self):
         # Guards the premise of the test above: against the old base, a.py is outside t2's allowed_paths.
         self.write_goal([
