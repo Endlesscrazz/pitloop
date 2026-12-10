@@ -659,6 +659,12 @@ def _mask_backticks(command: str) -> tuple[str, list[str]]:
             out.append(command[index:index + 2])
             index += 2
             continue
+        if char == "#" and not quote and (index == 0 or command[index - 1].isspace() or command[index - 1] in ";&|()"):
+            end = command.find("\n", index)
+            end = len(command) if end < 0 else end + 1
+            out.append(command[index:end])  # An unquoted comment is never executed: keep it, extract nothing.
+            index = end
+            continue
         if char == tick and quote != "'":
             index += 1
             begin = index

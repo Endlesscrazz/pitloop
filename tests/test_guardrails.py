@@ -972,6 +972,21 @@ class GuardrailTests(unittest.TestCase):
                         "echo `herdr pane close w9:p99`"):
             with self.subTest(command=command):
                 self.assertEqual(run(command).action, "allow")
+        calls = []
+        spec_calls = GuardrailsSpec(protect_pool_panes=True)
+        for command in ("printf ok # Avoid `herdr pane close w1:p32`", "# `herdr pane close w1:p32`",
+                        "echo ok;# `herdr pane close w1:p32`\nls", "(printf ok) # `herdr pane close w1:p32`"):
+            with self.subTest(command=command):
+                result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                             cwd=str(self.root), spec=spec_calls,
+                                             pool_panes_fn=lambda s, t: calls.append(1) or {"w1:p32"})
+                self.assertEqual(result.action, "allow")
+        self.assertEqual(calls, [])  # comments trigger zero pool lookups
+        # A # inside a word or a quote is not a comment: the substitution still runs.
+        self.assertEqual(run("echo a#`herdr pane close w1:p32`").rule, "pool_pane_protect")
+        self.assertEqual(run('echo "# `herdr pane close w1:p32`"').rule, "pool_pane_protect")
+        self.assertEqual(run("# note\necho `herdr pane close w1:p32`").rule, "pool_pane_protect")
+
         def nest(levels):
             command = "herdr pane close w9:p99"
             for _ in range(levels):
