@@ -1,0 +1,7 @@
+# OpenCode: terminal coding agent. Templates are argument-only.
+[harness]
+name = "opencode"
+family = "opencode"
+executable = "opencode"
+default_model = "opencode-default"
+argv_template = ["run", "-m", "{model}", "{prompt}"]

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -283,16 +283,78 @@ def parse_custom_harnesses(raw: Mapping[str, Any] | None) -> dict[str, HarnessSp
     return specs
 
 
-def build_registry(custom: Mapping[str, Any] | None = None) -> dict[str, HarnessSpec]:
+def _merge_manifest_specs(
+    registry: dict[str, HarnessSpec],
+    manifests: Mapping[str, HarnessSpec],
+    custom_specs: Mapping[str, HarnessSpec],
+) -> None:
+    """Add TOML-declared specs to the registry.
+
+    Built-in names and aliases stay reserved. Explicit custom entries outrank manifests: a
+    manifest overridden by name is dropped, and a manifest alias that a custom entry also
+    claims is removed so the manifest cannot shadow the custom harness.
+    """
+    reserved = {k.lower() for k in BUILTIN_HARNESS_SPECS} | {
+        a.lower() for s in BUILTIN_HARNESS_SPECS.values() for a in s.aliases
+    }
+    custom_tokens = set(custom_specs) | {a for s in custom_specs.values() for a in s.aliases}
+    live = {name: spec for name, spec in manifests.items() if name not in custom_specs}
+    claimed: dict[str, str] = {}
+    for name, spec in live.items():
+        if name in reserved:
+            raise ValueError(f"Manifest harness {name!r} collides with built-in harness or alias")
+        kept: list[str] = []
+        for alias in spec.aliases:
+            if alias in reserved or (alias in manifests and alias != name):
+                raise ValueError(f"Manifest harness {name!r} alias {alias!r} collides with another harness")
+            if claimed.setdefault(alias, name) != name:
+                raise ValueError(f"Manifest alias {alias!r} is claimed by both {claimed[alias]!r} and {name!r}")
+            if alias not in custom_tokens:
+                kept.append(alias)
+        registry[name] = spec if len(kept) == len(spec.aliases) else replace(spec, aliases=tuple(kept))
+
+
+def _validate_registry_aliases(registry: Mapping[str, HarnessSpec]) -> None:
+    """Reject any alias that is a harness name or is claimed by two harnesses."""
+    owners: dict[str, str] = {}
+    for name, spec in registry.items():
+        for alias in spec.aliases:
+            if alias == name:
+                continue
+            if alias in registry:
+                raise ValueError(f"Harness {name!r} alias {alias!r} collides with harness {alias!r}")
+            if owners.setdefault(alias, name) != name:
+                raise ValueError(f"Alias {alias!r} is claimed by both {owners[alias]!r} and {name!r}")
+
+
+def build_registry(
+    custom: Mapping[str, Any] | None = None,
+    *,
+    manifest_dirs: Sequence[Path] | None = None,
+    include_bundled_manifests: bool = False,
+) -> dict[str, HarnessSpec]:
     registry = dict(BUILTIN_HARNESS_SPECS)
     effective_custom = _ambient_custom_harnesses() if custom is None else custom
+    custom_specs: dict[str, HarnessSpec] = {}
     if effective_custom:
-        registry.update(parse_custom_harnesses({
+        custom_specs.update(parse_custom_harnesses({
             k: v for k, v in effective_custom.items() if not isinstance(v, HarnessSpec)
         }))
         for k, v in effective_custom.items():
             if isinstance(v, HarnessSpec):
-                registry[k] = v
+                custom_specs[k] = v
+    with_manifests = manifest_dirs is not None or include_bundled_manifests
+    if with_manifests:
+        from .harness_manifests import discover_manifest_specs
+
+        _merge_manifest_specs(registry, discover_manifest_specs(
+            dirs=None if manifest_dirs is None else list(manifest_dirs),
+            include_bundled=include_bundled_manifests,
+            strict=False,
+        ), custom_specs)
+    registry.update(custom_specs)
+    if with_manifests:
+        _validate_registry_aliases(registry)
     overrides = _ACTIVE_MODEL_OVERRIDES.get()
     if overrides is None:
         from .profile_models import apply_model_overrides, default_models_path, load_model_overrides

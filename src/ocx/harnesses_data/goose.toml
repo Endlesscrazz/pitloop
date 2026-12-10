@@ -1,0 +1,7 @@
+# Goose: local extensible coding agent.
+[harness]
+name = "goose"
+family = "goose"
+executable = "goose"
+default_model = "goose-default"
+argv_template = ["run", "--text", "{prompt}"]

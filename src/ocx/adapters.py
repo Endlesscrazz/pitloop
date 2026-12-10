@@ -10,6 +10,7 @@ from pathlib import Path
 from .schema import ExecutorKind, LaunchPlan, TaskContract
 from .workspace_profiles import worker_profile_env
 
+from .harness_manifests import render_argv_template
 from .harnesses import HarnessSpec, resolve_harness_spec
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
@@ -377,23 +378,27 @@ class CustomHarnessAdapter(HarnessAdapter):
             )
         chosen_template = self._spec.restricted_argv_template if restricted else self._spec.argv_template
         if chosen_template:
-            expanded: list[str] = []
+            selected: list[str] = []
             model_args = ()
             omit_model = not model_cli_args(model)
             for tok in chosen_template:
                 if omit_model and "{model}" in tok:
-                    if expanded and expanded[-1] in ("--model", "-m"):
-                        expanded.pop()
+                    if selected and selected[-1] in ("--model", "-m"):
+                        selected.pop()
                     continue
-                val = (
-                    tok.replace("{model}", model)
-                    .replace("{cwd}", cwd)
-                    .replace("{effort}", effort)
-                    .replace("{prompt}", prompt_text)
-                )
                 if tok == "{prompt}" and not prompt_text:
                     continue
-                expanded.append(val)
+                selected.append(tok.replace("{cwd}", "{worktree}"))
+            expanded = render_argv_template(
+                selected,
+                executable=self._spec.executable,
+                model=model,
+                prompt=prompt_text,
+                worktree=cwd,
+                prompt_file=str(prompt_path) if prompt_path is not None else "",
+                effort=effort,
+                strict_placeholders=False,
+            )
             argv = (self._spec.executable, *expanded)
             herdr_args = tuple(expanded)
         else:
