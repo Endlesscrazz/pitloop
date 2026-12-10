@@ -7,7 +7,7 @@
 Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini CLI** across isolated git worktrees and containers with deterministic merge gates, opposite-vendor review, hot-swappable models, and bounded unattended wave loops.
 
 [![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.1.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20%2B%20SQLite)-2ea043.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -35,7 +35,9 @@ Running parallel coding agents breaks in predictable ways. Pitloop enforces the 
 | **Self-grading & deleted tests** | Stage 1 blocks deleted or newly skipped tests and signs diffs with `git patch-id --stable`. Stage 2 invokes an **opposite-vendor critic** reading `REVIEW.md` strictly from `base_commit` with diff-coverage verification. |
 | **Silent token burn** | `pitloop route` scores task complexity to pick the right tier; `pitloop delegate-run` and `bulk-read` offload read-only work to cheap models and compact verbose output to disk. |
 | **Runaway overnight loops** | `pitloop loop` supervises DAG waves at zero LLM token cost behind **7 SQLite-persisted circuit breakers** (required `--spend` cap, 6h active wall clock excluding sleep, 2-round fix cap, 3 failures, no-progress, same-error, frozen hook hash). Merges **only onto `wave/*`, never `main`**. |
-| **Config drift & context bloat** | Hot-swappable `models.toml`, `<15ms` deterministic `skill-match`, `<=3` JIT lessons mined from repeated blockers (`pitloop learn`), reversible `pitloop profile` (fenced blocks + SHA-256 `eject`), and subagent-aware context rollover (`pitloop rollover`). |
+| **Stale workspace debris** | `pitloop doctor --check-workspace` audits stale `.git/index.lock` files, orphaned worktrees, and drifted hooks; `pitloop doctor --fix` repairs them. A `worktree.toml` provisioner links `.env`, bootstraps caches, and assigns a deterministic `PORT_OFFSET` per worktree. |
+| **Quota exhaustion mid-loop** | `pitloop loop start --failover codex,gemini --watchdog-sec 90` checkpoints and fails over to an opposite-vendor executor on rate-limit exits, and a watchdog catches stalled workers. |
+| **Config drift & context bloat** | Hot-swappable `models.toml`, `<15ms` deterministic `skill-match`, `<=3` JIT lessons mined from repeated blockers (`pitloop learn`), workspace profiles (`-P <name>`), `pitloop insights` telemetry reports, reversible `pitloop profile` (fenced blocks + SHA-256 `eject`), and subagent-aware context rollover (`pitloop rollover`). |
 
 ---
 
@@ -141,12 +143,12 @@ claude --plugin-dir ./mod/ocx-mod
 </details>
 
 <details>
-<summary><strong>Running the hermetic test suite (822 Python + 330 Mod tests)</strong></summary>
+<summary><strong>Running the hermetic test suite (1,604 Python + 330 Mod tests)</strong></summary>
 
 All tests run against isolated temp directories without touching your live SQLite ledger or home config:
 
 ```bash
-# Python suite (822 tests, stdlib unittest)
+# Python suite (1,604 tests, stdlib unittest)
 TMPD=$(mktemp -d)
 PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   OCX_DB_PATH="$TMPD/ocx.db" OCX_STATE_PATH="$TMPD/state.json" \

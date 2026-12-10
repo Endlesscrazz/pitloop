@@ -769,10 +769,15 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--dry-run", action="store_true", help="Report planned config updates without writing files")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "doctor":
-            command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated harnesses to audit")
+            command.add_argument("--harnesses", default=_DOCTOR_DEFAULT_HARNESSES, help="Comma-separated harnesses to audit (workspace audit checks installed harnesses unless this differs from the default)")
             command.add_argument("--home-dir", type=lambda v: Path(v).expanduser(), help="Override home directory")
             command.add_argument("--agents-dir", type=lambda v: Path(v).expanduser(), help="Override canonical ~/.agents directory")
             command.add_argument("--live-mcp", action="store_true", help="Send live JSON-RPC initialize probes to configured MCP servers")
+            command.add_argument("--check-workspace", action="store_true", help="Dry-run audit of stale git locks, orphaned worktrees, and drifted hooks")
+            command.add_argument("--fix", action="store_true", help="Apply safe workspace repairs (stale locks, orphaned worktrees, drifted hooks)")
+            command.add_argument("--repo", action="append", default=None, type=lambda v: Path(v).expanduser(), help="Repository to audit (repeatable; default: current directory)")
+            command.add_argument("--stale-lock-sec", type=float, default=300.0, help="Minimum lock age in seconds before it counts as stale (default: 300)")
+            command.add_argument("--no-hook-repair", action="store_true", help="Skip drifted-hook audit and repair")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "calibrate":
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -878,6 +883,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--spend", dest="spend_cap_usd", type=float, default=None, help="Required spend cap in USD (overrides goal.toml)")
             l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
             l_start.add_argument("--hook", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable)")
+            l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. codex,gemini)")
+            l_start.add_argument("--watchdog-sec", dest="watchdog_sec", type=float, default=None, help="Worker heartbeat watchdog in seconds (0 disables)")
             l_start.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
             l_start.add_argument("--json", action="store_true", help="Print JSON")
 
@@ -4553,7 +4560,40 @@ def _harness_sync(arguments: argparse.Namespace) -> int:
     return 0
 
 
+_DOCTOR_DEFAULT_HARNESSES = "claude,codex,agy,gemini"
+
+
+def _doctor_workspace(arguments: argparse.Namespace) -> int:
+    from .doctor import audit_and_repair_workspace
+
+    repos = list(arguments.repo) if arguments.repo else [Path.cwd()]
+    harnesses = (
+        [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+        if arguments.harnesses != _DOCTOR_DEFAULT_HARNESSES else None
+    )
+    report = audit_and_repair_workspace(
+        repos,
+        home_dir=arguments.home_dir,
+        apply=bool(arguments.fix),
+        stale_lock_sec=arguments.stale_lock_sec,
+        repair_hooks=not arguments.no_hook_repair,
+        harnesses=harnesses,
+    )
+    if arguments.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        status = "HEALTHY" if report["healthy"] else "ISSUES_FOUND"
+        mode = "DRY-RUN" if report["dry_run"] else "APPLIED"
+        print(f"OCX Workspace Doctor [{status}] [{mode}] · {report['summary']}")
+        for item in report["actions"]:
+            target = item.get("path") or item.get("repo") or item.get("harness") or ""
+            print(f"  [{item['status']:20s}] {item['kind']:16s} · {target}")
+    return 0 if report["healthy"] else 1
+
+
 def _doctor(arguments: argparse.Namespace) -> int:
+    if arguments.check_workspace or arguments.fix:
+        return _doctor_workspace(arguments)
     targets = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
     report = run_harness_doctor(
         home_dir=arguments.home_dir,
@@ -4924,6 +4964,15 @@ def _loop(arguments: argparse.Namespace) -> int:
             base_sha=base_sha,
             hook_set_hash=hook_hash,
         )
+        overrides: dict[str, Any] = {}
+        if getattr(arguments, "failover", None) is not None:
+            overrides["failover_executors"] = tuple(
+                item.strip() for item in arguments.failover.split(",")
+            )
+        if getattr(arguments, "watchdog_sec", None) is not None:
+            overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
+        if overrides:
+            envelope = replace(envelope, **overrides)
         validate_goal_envelope(envelope)
         payload = {
             "validated": True,
@@ -4938,6 +4987,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             "max_fix_rounds": envelope.max_fix_rounds,
             "max_consecutive_failures": envelope.max_consecutive_failures,
             "hook_set_hash": envelope.hook_set_hash,
+            "failover_executors": list(envelope.failover_executors),
+            "worker_watchdog_sec": envelope.worker_watchdog_sec,
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
         }
@@ -4951,10 +5002,13 @@ def _loop(arguments: argparse.Namespace) -> int:
             print(json.dumps(payload, ensure_ascii=False))
         else:
             mode = "DRY-RUN" if arguments.dry_run else f"ENVELOPE_LOCKED ({payload.get('run_id')})"
+            failover_text = (
+                f" · failover={'>'.join(envelope.failover_executors)}" if envelope.failover_executors else ""
+            )
             print(
                 f"Loop [{mode}] · goal={envelope.goal_id} · wave={envelope.wave_branch} · "
                 f"tasks={len(envelope.tasks)} · spend_cap=${envelope.spend_cap_usd:g} · "
-                f"wall={envelope.wall_clock_sec / 3600.0:g}h"
+                f"wall={envelope.wall_clock_sec / 3600.0:g}h{failover_text}"
             )
         return 0
     if action == "status":
@@ -5242,12 +5296,15 @@ def _hook(arguments: argparse.Namespace) -> int:
             max_leeway_sec=arguments.leeway, spawn_clear=not arguments.no_clear,
             pitloop_bin=arguments.pitloop_bin, state_dir=arguments.state_dir,
         )
-        if result or resolved == "agy":
+        if resolved == "agy" and arguments.event == "pre-tool" and not result:
+            # Antigravity's PreToolUse schema requires an explicit decision; "{}" denies the call.
+            print(json.dumps({"decision": "allow"}))
+        elif result or resolved == "agy":
             print(json.dumps(result, ensure_ascii=False))
     except Exception:
         if resolved == "agy":
             try:
-                print("{}")
+                print(json.dumps({"decision": "allow"}) if arguments.event == "pre-tool" else "{}")
             except Exception:
                 pass
     return 0

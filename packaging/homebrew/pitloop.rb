@@ -3,7 +3,7 @@ class Pitloop < Formula
 
   desc "Zero-dependency local control plane for multi-harness coding agents"
   homepage "https://github.com/Endlesscrazz/pitloop"
-  url "https://github.com/Endlesscrazz/pitloop/archive/refs/tags/v1.0.0.tar.gz"
+  url "https://github.com/Endlesscrazz/pitloop/archive/refs/tags/v1.1.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
 

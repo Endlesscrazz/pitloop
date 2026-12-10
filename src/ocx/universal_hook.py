@@ -31,7 +31,7 @@ def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None
             "toolCall", "conversationId", "workspacePaths", "fullyIdle", "terminationReason",
         )):
             return "agy"
-        if "turn-id" in payload or payload.get("client") == "codex" or payload.get("tool_name") == "shell":
+        if "turn-id" in payload or payload.get("client") == "codex" or payload.get("tool_name") in ("shell", "exec_command"):
             return "codex"
     return "claude"
 

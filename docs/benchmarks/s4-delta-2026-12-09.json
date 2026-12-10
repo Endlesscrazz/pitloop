@@ -1,0 +1,61 @@
+{
+  "captured_at_utc": "2026-12-10T04:18:00Z",
+  "baseline_ref": "docs/benchmarks/s0-baseline.json",
+  "method": "sqlite-ro-aggregate",
+  "s0_totals": {
+    "total_tasks": 63,
+    "tasks_r3_plus": 21,
+    "r3_plus_pct": 33.33,
+    "non_claude_tasks": 8,
+    "non_claude_pct": 12.7,
+    "token_turns_rows": 427907,
+    "shunt_events_rows": 0
+  },
+  "s4_totals": {
+    "total_tasks": 118,
+    "by_state": {
+      "archived": 86,
+      "ready_to_merge": 21,
+      "held": 9,
+      "running": 1,
+      "needs_you": 1
+    },
+    "by_executor": {
+      "claude": 96,
+      "codex": 21,
+      "agy": 1
+    },
+    "review_rounds_distribution": {
+      "0": 18,
+      "1": 33,
+      "2": 36,
+      "3": 17,
+      "4": 9,
+      "5": 3,
+      "6": 1,
+      "9": 1
+    },
+    "tasks_r3_plus": 31,
+    "r3_plus_pct": 26.27,
+    "non_claude_tasks": 22,
+    "non_claude_pct": 18.64,
+    "critic_reviews_rows": 222,
+    "token_turns_rows": 466168,
+    "shunt_events_rows": 1,
+    "delegation_events_rows": 0
+  },
+  "since_s0_cohort": {
+    "new_tasks": 55,
+    "new_tasks_r3_plus": 10,
+    "new_tasks_r3_plus_pct": 18.18,
+    "r3_plus_delta_vs_s0_pp": -15.15,
+    "non_claude_new_tasks": 14,
+    "non_claude_new_pct": 25.45
+  },
+  "deltas": {
+    "r3_plus_pct_overall_pp": -7.06,
+    "non_claude_pct_overall_pp": 5.94,
+    "total_tasks_added": 55,
+    "critic_reviews_recorded": 222
+  }
+}

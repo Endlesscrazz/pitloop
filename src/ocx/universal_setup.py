@@ -26,7 +26,7 @@ _UNIFIED_MATCHERS = {
     "claude": "Read|Bash|Write|Edit|MultiEdit|SendMessage",
     "agy": "read_file|view_file|run_command|write_file|edit_file|write_to_file|"
            "replace_file_content|multi_replace_file_content|send_message",
-    "codex": "Bash|shell|Read|Write|Edit|MultiEdit|apply_patch",
+    "codex": "Bash|shell|exec_command|Read|Write|Edit|MultiEdit|apply_patch",
 }
 
 
@@ -93,7 +93,7 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
                 events += ("SessionEnd", "Notification")
     matcher = _UNIFIED_MATCHERS[harness] if unified else {
         "claude": "Read|Bash", "agy": "read_file|view_file|run_command",
-        "codex": "Bash|shell|Read"}[harness]
+        "codex": "Bash|shell|exec_command|Read"}[harness]
     for event in events:
         words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
         if event == "PreToolUse":
