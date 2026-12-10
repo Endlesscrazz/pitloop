@@ -646,16 +646,39 @@ def _session_value(token: str) -> tuple[str, bool] | None:
     return None
 
 
+def _mask_backticks(command: str) -> str:
+    """Replace each backtick substitution with one placeholder token so | or ; inside cannot split a segment.
+
+    Tracks quotes and escapes like shlex: a backtick in single quotes is literal; an unclosed span runs to the end.
+    """
+    tick, out, quote, index = chr(96), [], "", 0
+    while index < len(command):
+        char = command[index]
+        if char == "\\" and quote != "'" and index + 1 < len(command):
+            out.append(command[index:index + 2])
+            index += 2
+            continue
+        if char == tick and quote != "'":
+            index += 1
+            while index < len(command) and command[index] != tick:
+                index += 2 if command[index] == "\\" else 1
+            index += 1
+            out.append(tick + "SUB" + tick)
+            continue
+        if char in "'\"" and quote in ("", char):
+            quote = "" if quote else char
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _herdr_pane_closes(command: str) -> list[tuple[str | None, str]]:
     """Return (session_arg, pane_target) for each `herdr ... pane close` segment.
 
     The target is "--current" when no pane id is given.
     """
-    # Backtick substitutions (even with | or ;) split across segments and are not parsed; fail closed.
-    if chr(96) in command and re.search(r"\bherdr\b.*\bpane\b.*\bclose\b", command, re.S):
-        return [(None, chr(96))]
     found: list[tuple[str | None, str]] = []
-    for seg_tokens in _segments(_toks(command, True), strip_fd=True):
+    for seg_tokens in _segments(_toks(_mask_backticks(command), True), strip_fd=True):
         start = _cmd_index(seg_tokens)
         if start is None or Path(seg_tokens[start]).name != "herdr":
             continue

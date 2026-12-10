@@ -898,7 +898,7 @@ class GuardrailTests(unittest.TestCase):
                         "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99",
                         "herdr --session `printf '%s' side | cat` pane close w1:p32",
                         "herdr --session `echo a; echo side` pane close w9:p99",
-                        "herdr --session `printf '%s' side | cat` pane --verbose close w1:p32"):
+                        "herdr pane close `printf '%s' w9:p99 | cat`", 'herdr --session "`a | b`" pane close w9:p99'):
             with self.subTest(command=command):
                 calls = []
                 result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
@@ -906,6 +906,27 @@ class GuardrailTests(unittest.TestCase):
                                              pool_panes_fn=lambda s, t: calls.append(1) or set())
                 self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
                 self.assertEqual(calls, [])
+
+    def test_pool_pane_backtick_masking_keeps_unrelated_commands_allowed(self):
+        spec = GuardrailsSpec(protect_pool_panes=True)
+        calls = []
+
+        def pool(session, tab):
+            calls.append((session, tab))
+            return {"w1:p32"}
+
+        def run(command):
+            return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
+                                       cwd=str(self.root), spec=spec, pool_panes_fn=pool)
+
+        for command in ("echo 'docs: herdr pane close w1:p32 | tee x; `herdr pane close w1:p32`'",
+                        "echo `date` && herdr pane close w9:p99", "echo `date | cat`; herdr pane close w9:p99",
+                        "echo 'a' `date` 'herdr pane close w1:p32'"):
+            with self.subTest(command=command):
+                self.assertEqual(run(command).action, "allow")
+        self.assertEqual(calls, [(None, None)] * 2)  # only the two real non-pool closes were looked up
+        self.assertEqual(run("echo `date` && herdr pane close w1:p32").rule, "pool_pane_protect")
+        self.assertEqual(run("herdr --session `printf side | cat` pane close w1:p32").rule, "pool_pane_protect")
 
     def herdr_runner(self, sessions="name state\nside running\nold stopped\n", fail=None, tabs=None, panes=None):
         tabs = tabs if tabs is not None else {"result": {"tabs": [{"tab_id": "t1", "label": "Pool A"},
