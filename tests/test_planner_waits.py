@@ -93,7 +93,7 @@ class HookTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as connection:
             connection.executescript(SQLITE_DDL)
         self.state.write_text(json.dumps({"version": 1, "counts": {}, "tasks": []}))
-        self.env = {"HERDR_PANE_ID": "w3:p1", "PITLOOP_SESSION_ROLE": "clarity-planner",
+        self.env = {"HERDR_PANE_ID": "w3:p1", "PITLOOP_SESSION_ROLE": "billing-planner",
                     "OCX_STATE_PATH": str(self.state)}
 
     def call(self, event, payload, env=None):
@@ -114,7 +114,7 @@ class HookTests(unittest.TestCase):
                 waits = self.waits()
                 self.assertEqual(len(waits), 1)
                 self.assertEqual(waits[0]["reason"], reason)
-                self.assertEqual(waits[0]["planner_name"], "clarity-planner")
+                self.assertEqual(waits[0]["planner_name"], "billing-planner")
         self.assertEqual(json.loads(self.state.read_text())["planner_waits"][0]["pane_id"], "w3:p1")
 
     def test_message_regex_matches_and_unrelated_message_is_ignored(self):

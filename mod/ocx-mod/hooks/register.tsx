@@ -407,15 +407,18 @@ async function jumpToTask($: Api, task: OcxTask): Promise<string> {
 
 /** Focus a waiting planner's pane through herdr; toasts a hint when neither herdr verb works. */
 async function focusPlannerPane($: Api, wait: OcxPlannerWait): Promise<string> {
+  // A non-empty session targets that herdr session explicitly so cross-session jumps work.
+  const session = wait.session?.trim() ?? ''
+  const sessionArgs = session ? ['--session', session] : []
   for (const verb of ['agent', 'pane']) {
     try {
-      const res = await $.process.run(['herdr', verb, 'focus', wait.pane_id], { timeoutMs: 1500 })
+      const res = await $.process.run(['herdr', ...sessionArgs, verb, 'focus', wait.pane_id], { timeoutMs: 1500 })
       if (res.exitCode === 0) return `Focused ${wait.planner_name} (${wait.pane_id}).`
     } catch {
       // Try the next herdr verb.
     }
   }
-  const fallback = `Could not focus ${wait.pane_id}. Run: herdr pane focus ${wait.pane_id}`
+  const fallback = `Could not focus ${wait.pane_id}. Run: herdr ${[...sessionArgs, 'pane', 'focus', wait.pane_id].join(' ')}`
   await toastPlanner($, fallback)
   return fallback
 }

@@ -1672,7 +1672,7 @@ describe('ocx-mod Option 4 planner waits', () => {
     state.raw = JSON.stringify({
       version: 1, counts: {}, tasks: [], goals: [OPEN_GOAL],
       planner_waits: [
-        waitRow('w2:p2', 'Clarity-AI-planner'),
+        waitRow('w2:p2', 'billing-api-planner', { session: 'work-s1' }),
         waitRow('w9:p9', 'self-planner'),
         waitRow('w3:p1', 'Atlas-planner', { reason: 'permission prompt' }),
       ],
@@ -1682,7 +1682,7 @@ describe('ocx-mod Option 4 planner waits', () => {
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
     })
     expect(await ui.find({ text: '▲ 2 planners waiting' })).not.toBeUndefined()
-    expect(await ui.find({ text: '▸ Clarity-AI-planner (w2:p2) · waiting for your answer · now' })).not.toBeUndefined()
+    expect(await ui.find({ text: '▸ billing-api-planner (w2:p2) · waiting for your answer · now' })).not.toBeUndefined()
     expect(await ui.find({ text: '▸ Atlas-planner (w3:p1) · permission prompt · now' })).not.toBeUndefined()
     expect(await ui.find({ text: 'self-planner' })).toBeUndefined()
     const hotkeys = [
@@ -1696,6 +1696,8 @@ describe('ocx-mod Option 4 planner waits', () => {
 
     await ui.press({ key: 'planner-wait-w2:p2' })
     expect(commandsRun.some(argv => argv[0] === 'herdr' && argv.includes('focus') && argv.includes('w2:p2'))).toBe(true)
+    // A non-empty session is passed through so cross-session jumps target the right herdr session.
+    expect(commandsRun).toContainEqual(['herdr', '--session', 'work-s1', 'agent', 'focus', 'w2:p2'])
   })
 
   test('without waiting planners the summary is the quiet active-goal count and no jump buttons render', async ($, on) => {
@@ -1716,7 +1718,7 @@ describe('ocx-mod Option 4 planner waits', () => {
 
   test('a waiting planner alone still renders the framed card without goals', async ($, on) => {
     const { state } = fixture(on, {}, GLOBAL_CWD)
-    state.raw = JSON.stringify({ version: 1, counts: {}, tasks: [], planner_waits: [waitRow('w2:p2', 'Clarity-AI-planner')] })
+    state.raw = JSON.stringify({ version: 1, counts: {}, tasks: [], planner_waits: [waitRow('w2:p2', 'billing-api-planner')] })
     await $.session.start({ ...START, cwd: GLOBAL_CWD })
     const ui = await $.ui.mount({
       plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,

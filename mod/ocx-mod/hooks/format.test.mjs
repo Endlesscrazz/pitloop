@@ -1482,8 +1482,8 @@ describe('Option 4 planner waits and compact goal card', () => {
   test('formatPlannerWaitRow and header status carry no executor or token clutter', () => {
     const now = Date.parse('2026-12-10T12:00:00Z')
     assert.equal(
-      formatPlannerWaitRow(wait('w2:p2', '2026-12-10T11:58:00Z', { planner_name: 'Clarity-AI-planner' }), now),
-      '▸ Clarity-AI-planner (w2:p2) · waiting for your answer · 2m',
+      formatPlannerWaitRow(wait('w2:p2', '2026-12-10T11:58:00Z', { planner_name: 'billing-api-planner' }), now),
+      '▸ billing-api-planner (w2:p2) · waiting for your answer · 2m',
     )
     assert.equal(formatOption4Status(1, 3), '▲ 1 planner waiting')
     assert.equal(formatOption4Status(2, 0), '▲ 2 planners waiting')
