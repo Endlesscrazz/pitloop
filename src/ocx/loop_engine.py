@@ -1393,6 +1393,14 @@ def run_unattended_loop(
                         break
                     tried_executors.append(next_exec)
                     active_task = replace(active_task, executor=next_exec)
+                # The quota check can block (codexbar timeout): re-run the goal guards
+                # so a tripped wall-clock, spend, or hook guard stops the loop before
+                # any worker launches or any failover checkpoint is written.
+                guard_hit = _check_goal_guards()
+                if guard_hit is not None:
+                    final_status, stop_reason = guard_hit
+                    halted_mid_task = True
+                    break
                 if quota_parked:
                     now_iso = get_now_iso()
                     reset_text = f" resetsAt={min(gate_resets)}" if gate_resets else ""

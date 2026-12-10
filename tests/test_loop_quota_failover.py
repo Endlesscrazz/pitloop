@@ -611,6 +611,67 @@ class ProactiveQuotaFailoverTests(unittest.TestCase):
         self.assertIn("taking over", harness.worker_calls[1][2])
         self.assertEqual(summary["merged_tasks"], ["t1"])
 
+    def test_wall_clock_tripped_during_quota_check_stops_before_worker(self) -> None:
+        now = [0.0]
+
+        def slow_quota(executor: str) -> tuple[bool, str, str | None]:
+            now[0] += 200.0  # slow codexbar call burns past the 100s wall clock
+            return (True, "ok", None)
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            replace(
+                _quota_envelope(failover=("codex",), max_session_pct=80),
+                wall_clock_sec=100.0,
+            ),
+            quota_check_fn=slow_quota,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["merged_tasks"], [])
+        self.assertEqual(summary["status"], "stopped_wall_clock")
+        self.assertTrue(summary["stop_reason"].startswith("wall_clock_cap"))
+        self.assertEqual(summary["failovers"], [])
+
+    def test_wall_clock_tripped_during_failover_check_writes_no_checkpoint(self) -> None:
+        now = [0.0]
+
+        def slow_quota(executor: str) -> tuple[bool, str, str | None]:
+            now[0] += 100.0
+            return self.CLAUDE_OVER if executor == "claude" else self.CODEX_OK
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            replace(
+                _quota_envelope(failover=("codex",), max_session_pct=80),
+                wall_clock_sec=150.0,
+            ),
+            quota_check_fn=slow_quota,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["status"], "stopped_wall_clock")
+        self.assertEqual(summary["failovers"], [])
+
+    def test_hook_set_change_during_quota_check_stops_before_worker(self) -> None:
+        hashes = ["hookhash-v1"]
+
+        def quota(executor: str) -> tuple[bool, str, str | None]:
+            hashes[0] = "tampered"
+            return (True, "ok", None)
+
+        harness = _Harness({})
+        summary = harness.run(
+            _make_db(),
+            _quota_envelope(max_session_pct=80),
+            quota_check_fn=quota,
+            hook_hash_fn=lambda: hashes[0],
+        )
+        self.assertEqual(harness.worker_calls, [])
+        self.assertEqual(summary["status"], "stopped_hook_changed")
+
     def test_quota_check_exception_fails_closed(self) -> None:
         def broken(executor: str) -> tuple[bool, str, str | None]:
             raise RuntimeError("codexbar exploded")
