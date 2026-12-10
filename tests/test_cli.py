@@ -1,6 +1,7 @@
 """CLI tests with a stub store and synthetic task records."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -163,7 +164,9 @@ class CliTests(unittest.TestCase):
             state_task("task-failed", state="failed"),
             state_task("task-blocked", state="needs_you"),
         ])
-        code, output, error = self.run_cli("status")
+        # Pin the clock to the fixture's era so the ready_to_merge row is not >48h stale.
+        with patch.object(cli, "_utc_now", return_value=datetime(2026, 12, 1, 12, tzinfo=timezone.utc)):
+            code, output, error = self.run_cli("status")
         self.assertEqual((code, error), (0, ""))
         lines = output.splitlines()
         self.assertEqual([line.split()[0] for line in lines[1:]], [

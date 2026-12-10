@@ -253,6 +253,38 @@ class ReviewCapAndTimeoutTests(_Base):
         code, _, err = self._dry_run("--max-rounds", "0")
         self.assertEqual(code, 1)
 
+    def test_explicit_max_rounds_overrides_lower_config_cap(self) -> None:
+        wt = self.cut("pkt-r")
+        head = self.commit(wt, "r.py")
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"review": {"max_rounds_by_tier": {"2": 1}}}), encoding="utf-8")
+        seen: list[dict] = []
+
+        def fake(task, **kwargs):
+            seen.append(kwargs)
+            return CriticReport(
+                task.project, task.task_id, kwargs["round_num"], "codex", "m", kwargs["base_sha"], head,
+                "approve", (), (), "ok", 1.0, "2026-12-03T00:00:00Z",
+            )
+
+        with patch.object(cli, "run_critic_review", side_effect=fake):
+            code, out, err = self.cli(
+                "review", "pkt-r", "--round", "2", "--max-rounds", "2", "--config-path", str(config), "--json",
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual((seen[-1]["max_rounds"], seen[-1]["allow_explicit_up_to_hard_cap"]), (2, True))
+            # Without --max-rounds the lower configured cap still applies and fails closed.
+            code, _, err = self.cli("review", "pkt-r", "--config-path", str(config), "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("cap (1 for tier 2)", err)
+            # Above the hard cap needs --override.
+            code, _, err = self.cli(
+                "review", "pkt-r", "--max-rounds", "4", "--config-path", str(config), "--json",
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("hard cap", err)
+            self.assertEqual(len(seen), 1)
+
     def test_timeout_defaults_and_no_round_burned(self) -> None:
         wt = self.cut("pkt-r")
         head = self.commit(wt, "r.py")
@@ -329,6 +361,82 @@ class StatusCompactionTests(_Base):
         self.assertNotIn("hidden", out)
         _, out, _ = self.cli("status", "--json")
         self.assertEqual({t["task_id"] for t in json.loads(out)["tasks"]}, {"old-r", "new-r", "old-n"})
+
+    def test_unchanged_old_snapshot_still_hides_stale_rows(self) -> None:
+        old = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+        self.cut("stale-r")
+        with self.machine() as machine:
+            machine.transition_task(self.project(), "stale-r", "running", source="test", now_iso=old)
+            machine.transition_task(self.project(), "stale-r", "ready_to_merge", source="test", now_iso=old)
+        snapshot = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["updated_at"], old)
+        _, out, _ = self.cli("status")
+        self.assertNotIn("stale-r", out)
+        self.assertIn("(+1 stale ready_to_merge >48h hidden; pass --all to view)", out)
+
+    def test_clock_is_injectable(self) -> None:
+        self.cut("clk-r")
+        with self.machine() as machine:
+            machine.transition_task(self.project(), "clk-r", "running", source="test")
+            machine.transition_task(self.project(), "clk-r", "ready_to_merge", source="test")
+        _, out, _ = self.cli("status")
+        self.assertIn("clk-r", out)
+        with patch.object(cli, "_utc_now", return_value=datetime.now(timezone.utc) + timedelta(hours=49)):
+            _, out, _ = self.cli("status")
+        self.assertNotIn("clk-r", out)
+        self.assertIn("hidden", out)
+
+
+class QueueGoalStampTests(_Base):
+    CHECK_NO_A = "python3 -c 'import pathlib; assert not pathlib.Path(\"a.py\").exists()'"
+
+    def _ready(self, task_id: str, fname: str, acceptance: str = "true") -> None:
+        wt = self.cut(task_id, "--acceptance", acceptance, tier="1")
+        self.commit(wt, fname)
+        self.assertEqual(self.cli("event", task_id, "running")[0], 0)
+        self.assertEqual(self.cli("event", task_id, "ready_to_merge")[0], 0)
+        code, _, err = self.cli("verify", task_id)
+        self.assertEqual(code, 0, err)
+
+    def _link(self, *task_ids: str) -> None:
+        with self.machine() as machine:
+            machine.create_goal("g1", "Goal", project=self.project())
+            for tid in task_ids:
+                machine.link_task_to_goal("g1", self.project(), tid)
+
+    def _merged_at(self, task_id: str):
+        with self.machine() as machine:
+            return machine.connection.execute(
+                "SELECT merged_at FROM task_goals WHERE task_id = ?", (task_id,),
+            ).fetchone()[0]
+
+    def test_skipped_already_merged_retry_is_stamped(self) -> None:
+        self._ready("pkt-a", "a.py")
+        self._link("pkt-a")
+        args = ("queue", "wave/w1", "--repo", str(self.repo), "--tasks", "pkt-a", "--json")
+        code, out, err = self.cli(*args)
+        self.assertEqual(code, 0, err)
+        with self.machine() as machine:
+            machine.connection.execute("UPDATE task_goals SET merged_at = NULL")
+            machine.connection.commit()
+        self.assertIsNone(self._merged_at("pkt-a"))
+        code, out, err = self.cli(*args)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["merged_tasks"], report["skipped_already_merged"]), ([], ["pkt-a"]))
+        self.assertIsNotNone(self._merged_at("pkt-a"))
+
+    def test_partial_failure_stamps_candidates_that_landed(self) -> None:
+        self._ready("pkt-a", "a.py")
+        self._ready("pkt-b", "b.py", acceptance=self.CHECK_NO_A)
+        self._link("pkt-a", "pkt-b")
+        code, _, err = self.cli("queue", "wave/w1", "--repo", str(self.repo), "--tasks", "pkt-a,pkt-b")
+        self.assertEqual(code, 1)
+        self.assertIn("rolling wave back", err)
+        self.assertIsNotNone(self._merged_at("pkt-a"))
+        self.assertIsNone(self._merged_at("pkt-b"))
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(next(g for g in state["goals"] if g["goal_id"] == "g1")["merged"], 1)
 
 
 if __name__ == "__main__":

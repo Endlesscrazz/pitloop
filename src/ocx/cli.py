@@ -1248,8 +1248,7 @@ def _status(arguments: argparse.Namespace) -> int:
     hidden_stale = 0
     if not getattr(arguments, "all", False):
         visible: list[dict[str, Any]] = []
-        # Measure against the snapshot's own clock so a stale state.json never hides fresh rows.
-        reference = _parse_utc(state.get("updated_at")) or datetime.now(timezone.utc)
+        reference = _utc_now()
         for task in tasks:
             if _is_stale_ready_to_merge(task, reference):
                 hidden_stale += 1
@@ -1276,6 +1275,11 @@ def _status(arguments: argparse.Namespace) -> int:
 
 
 _STALE_READY_HOURS = 48
+
+
+def _utc_now() -> datetime:
+    """Live UTC clock; tests patch this to inject time."""
+    return datetime.now(timezone.utc)
 
 
 def _parse_utc(raw: Any) -> datetime | None:
@@ -2804,11 +2808,8 @@ def _review(arguments: argparse.Namespace) -> int:
                     f"--max-rounds {requested_cap} exceeds the hard cap ({HARD_MAX_ROUNDS}); "
                     "pass --override '<reason>' to authorize more"
                 )
-            if tier_cap < default_cap:
-                effective_max_rounds = min(requested_cap, tier_cap)
-            else:
-                effective_max_rounds = requested_cap
-                explicit_round_cap = True
+            effective_max_rounds = requested_cap
+            explicit_round_cap = True
         else:
             effective_max_rounds = tier_cap
         review_timeout = arguments.timeout
@@ -2882,10 +2883,8 @@ def _review(arguments: argparse.Namespace) -> int:
         if next_round > effective_max_rounds and not (
             arguments.override_reason and arguments.override_reason.strip()
         ):
-            if effective_max_rounds < HARD_MAX_ROUNDS and tier_cap >= default_cap:
+            if effective_max_rounds < HARD_MAX_ROUNDS:
                 raise_hint = f"pass --max-rounds {min(effective_max_rounds + 1, HARD_MAX_ROUNDS)} or --override"
-            elif effective_max_rounds < HARD_MAX_ROUNDS:
-                raise_hint = "raise review.max_rounds_by_tier in config or pass --override"
             else:
                 raise_hint = "pass --override"
             raise RoundCapError(
@@ -4739,21 +4738,38 @@ def _queue(arguments: argparse.Namespace) -> int:
             queued_projects.append((t.task_id, t.project))
             entries.append((t.task_id, cand_sha, t.acceptance_cmd))
 
-        report = run_wave_merge_queue(
-            resolved_repo,
-            wave_branch=arguments.wave_branch,
-            base_ref=arguments.base,
-            task_candidates=entries,
-            reset=bool(getattr(arguments, "reset", False)),
-            conn=machine.connection,
-            project=proj_name,
-        )
         project_by_task = dict(queued_projects)
-        with machine.connection:
-            for merged_id in report.merged_tasks:
-                if merged_id in project_by_task:
-                    mark_task_goal_merged(machine.connection, project_by_task[merged_id], merged_id)
-        machine.publish_state()
+
+        def _stamp(task_ids: list[str]) -> None:
+            with machine.connection:
+                for stamped_id in task_ids:
+                    if stamped_id in project_by_task:
+                        mark_task_goal_merged(machine.connection, project_by_task[stamped_id], stamped_id)
+            machine.publish_state()
+
+        try:
+            report = run_wave_merge_queue(
+                resolved_repo,
+                wave_branch=arguments.wave_branch,
+                base_ref=arguments.base,
+                task_candidates=entries,
+                reset=bool(getattr(arguments, "reset", False)),
+                conn=machine.connection,
+                project=proj_name,
+            )
+        except MergeQueueError:
+            # Earlier candidates stay merged on the wave branch when a later one rolls back.
+            landed: list[str] = []
+            for queued_id, queued_sha, _acceptance in entries:
+                try:
+                    if is_branch_merged(resolved_repo, queued_sha, arguments.wave_branch):
+                        landed.append(queued_id)
+                except WorktreeError:
+                    continue
+            if landed:
+                _stamp(landed)
+            raise
+        _stamp([*report.merged_tasks, *report.skipped_already_merged])
     if arguments.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False))
     else:
