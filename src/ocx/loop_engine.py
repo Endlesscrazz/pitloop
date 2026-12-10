@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -133,6 +133,8 @@ class GoalEnvelope:
     tasks: tuple[LoopTaskSpec, ...]
     isolation: str = "auto"
     critic_profile: str | None = None
+    failover_executors: tuple[str, ...] = ()
+    worker_watchdog_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -160,7 +162,27 @@ def _write_tx(conn: sqlite3.Connection) -> Iterator[None]:
         conn.commit()
 
 
+_FAILOVER_TABLE_DDL = """CREATE TABLE IF NOT EXISTS loop_failover_checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    from_executor TEXT NOT NULL,
+    to_executor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    last_tree_hash TEXT,
+    feedback TEXT,
+    created_at TEXT NOT NULL
+)"""
+
+
+def _ensure_failover_table(conn: sqlite3.Connection) -> None:
+    # Single-statement DDL via execute() never commits an open transaction.
+    conn.execute(_FAILOVER_TABLE_DDL)
+
+
 def _ensure_tables(conn: sqlite3.Connection) -> None:
+    _ensure_failover_table(conn)
     if conn.in_transaction:
         return
     row = conn.execute(
@@ -262,6 +284,26 @@ def load_goal_envelope_toml(
     raw_critic = _pick("critic_profile")
     critic_profile = str(raw_critic).strip() if raw_critic else None
 
+    raw_failover = _pick("failover_executors")
+    if raw_failover is None:
+        failover_executors: tuple[str, ...] = ()
+    else:
+        if (
+            not isinstance(raw_failover, list)
+            or not all(isinstance(item, str) and item.strip() for item in raw_failover)
+        ):
+            raise EnvelopeValidationError(
+                f"failover_executors must be a list of non-empty strings, got {raw_failover!r}"
+            )
+        failover_executors = tuple(item.strip() for item in raw_failover)
+
+    raw_watchdog = _pick("worker_watchdog_sec", 0.0)
+    if isinstance(raw_watchdog, bool) or not isinstance(raw_watchdog, (int, float)):
+        raise EnvelopeValidationError(
+            f"worker_watchdog_sec must be a non-negative number, got {raw_watchdog!r}"
+        )
+    worker_watchdog_sec = float(raw_watchdog)
+
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list):
         raise EnvelopeValidationError("goal.toml must define a [[tasks]] array")
@@ -326,6 +368,8 @@ def load_goal_envelope_toml(
         tasks=tuple(tasks),
         isolation=isolation,
         critic_profile=critic_profile,
+        failover_executors=failover_executors,
+        worker_watchdog_sec=worker_watchdog_sec,
     )
 
 
@@ -418,6 +462,24 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
         raise EnvelopeValidationError(
             "max_consecutive_failures must be an integer >= 1, "
             f"got {envelope.max_consecutive_failures!r}"
+        )
+
+    watchdog = envelope.worker_watchdog_sec
+    if (
+        isinstance(watchdog, bool)
+        or not isinstance(watchdog, (int, float))
+        or not math.isfinite(watchdog)
+        or watchdog < 0
+    ):
+        raise EnvelopeValidationError(
+            f"worker_watchdog_sec must be a finite number >= 0, got {watchdog!r}"
+        )
+    failover = envelope.failover_executors
+    if not isinstance(failover, (tuple, list)) or not all(
+        isinstance(item, str) and item.strip() for item in failover
+    ):
+        raise EnvelopeValidationError(
+            f"failover_executors must be a sequence of non-empty strings, got {failover!r}"
         )
 
     wb = envelope.wave_branch
@@ -520,6 +582,121 @@ def normalize_error_signature(text: str) -> str:
     cleaned = _PID_RE.sub("pid=<n>", cleaned)
     cleaned = _WS_RE.sub(" ", cleaned).strip()
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+_VENDOR_FAMILIES = {
+    "claude": "anthropic",
+    "sonnet": "anthropic",
+    "opus": "anthropic",
+    "haiku": "anthropic",
+    "codex": "openai",
+    "gpt": "openai",
+    "openai": "openai",
+    "gemini": "google",
+    "agy": "google",
+    "antigravity": "google",
+}
+
+
+def executor_vendor_family(executor: str) -> str:
+    """Map an executor alias to its vendor family (fallback: normalized name)."""
+    name = str(executor or "").strip().lower()
+    return _VENDOR_FAMILIES.get(name, name)
+
+
+def select_failover_executor(
+    current_executor: str,
+    failover_chain: Sequence[str],
+    tried_executors: Sequence[str],
+) -> str | None:
+    """Pick the next untried executor from a vendor family not yet tried.
+
+    A quota hit throttles the whole vendor family, so candidates sharing a family
+    with the current or any already-tried executor are skipped. Returns None when
+    the chain holds no such candidate.
+    """
+    blocked_names = {str(current_executor).strip().lower()}
+    blocked_names.update(str(item).strip().lower() for item in tried_executors)
+    blocked_families = {executor_vendor_family(name) for name in blocked_names}
+    for candidate in failover_chain:
+        name = str(candidate).strip()
+        if not name or name.lower() in blocked_names:
+            continue
+        if executor_vendor_family(name) in blocked_families:
+            continue
+        return name
+    return None
+
+
+def check_worker_watchdog(
+    last_heartbeat_epoch: float,
+    now_epoch: float,
+    timeout_sec: float,
+) -> tuple[bool, float]:
+    """Return (stalled, idle_sec). Disabled when timeout_sec <= 0."""
+    if timeout_sec <= 0:
+        return (False, 0.0)
+    idle_sec = float(now_epoch) - float(last_heartbeat_epoch)
+    if idle_sec < 0:
+        return (False, 0.0)
+    return (idle_sec >= timeout_sec, idle_sec)
+
+
+def record_failover_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    task_id: str,
+    round_num: int,
+    from_executor: str,
+    to_executor: str,
+    reason: str,
+    last_tree_hash: str | None = None,
+    feedback: str | None = None,
+    created_at: str | None = None,
+) -> int:
+    """Persist one failover checkpoint row and return its id."""
+    _ensure_failover_table(conn)
+    ts = created_at if created_at is not None else _now_iso()
+    with _write_tx(conn):
+        cur = conn.execute(
+            """INSERT INTO loop_failover_checkpoints (
+                run_id, task_id, round_num, from_executor, to_executor,
+                reason, last_tree_hash, feedback, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_id,
+                task_id,
+                int(round_num),
+                from_executor,
+                to_executor,
+                reason,
+                last_tree_hash,
+                feedback,
+                ts,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_failover_checkpoints(
+    conn: sqlite3.Connection,
+    run_id: str,
+    task_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return failover checkpoints for a run (optionally one task), oldest first."""
+    _ensure_failover_table(conn)
+    sql = (
+        "SELECT id, run_id, task_id, round_num, from_executor, to_executor, "
+        "reason, last_tree_hash, feedback, created_at "
+        "FROM loop_failover_checkpoints WHERE run_id = ?"
+    )
+    params: list[Any] = [run_id]
+    if task_id is not None:
+        sql += " AND task_id = ?"
+        params.append(task_id)
+    sql += " ORDER BY id"
+    return _fetch_dicts(conn.execute(sql, params))
 
 
 class CircuitBreakerTracker:
@@ -1022,6 +1199,7 @@ def run_unattended_loop(
     clock: Callable[[], float] = time.monotonic,
     now_iso_fn: Callable[[], str] | None = None,
     hook_hash_fn: Callable[[], str] | None = None,
+    wall_clock_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch."""
     validate_goal_envelope(envelope)
@@ -1117,16 +1295,34 @@ def run_unattended_loop(
         task_park_reason: str | None = None
         halted_mid_task = False
 
-        for round_num in range(1, envelope.max_fix_rounds + 1):
-            if round_num > 1:
+        # Per-task failover state; envelope.tasks and other tasks are never mutated.
+        active_task = task
+        tried_executors: list[str] = [active_task.executor]
+        failover_retry = False
+
+        # A while loop (not range) so a failover retry can repeat a round without
+        # consuming a fix round; failovers are bounded by len(failover_executors)
+        # because every failover adds a new, never-tried executor family.
+        round_num = 0
+        while round_num < envelope.max_fix_rounds:
+            round_num += 1
+            if round_num > 1 or failover_retry:
+                failover_retry = False
                 guard_hit = _check_goal_guards()
                 if guard_hit is not None:
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
                     break
 
-            worker_result = worker_fn(task, round_num, feedback)
+            watchdog_on = envelope.worker_watchdog_sec > 0
+            turn_start = float(clock()) if watchdog_on else 0.0
+            worker_result = worker_fn(active_task, round_num, feedback)
+            turn_end = float(clock()) if watchdog_on else 0.0
+            turn_end_wall = float(wall_clock_fn()) if watchdog_on else 0.0
             _advance_clock()
+            reported_exec = worker_result.get("executor")
+            if reported_exec and str(reported_exec) not in tried_executors:
+                tried_executors.append(str(reported_exec))
             worker_cost = float(worker_result.get("cost_usd") or 0.0)
             if worker_cost > 0:
                 spent_usd += worker_cost
@@ -1158,6 +1354,35 @@ def run_unattended_loop(
                 exit_code not in (None, 0)
                 or err_class in ("quota_exceeded", "auth_error", "permission_denied")
             )
+
+            watchdog_reason: str | None = None
+            if watchdog_on and err_class not in (
+                "quota_exceeded", "auth_error", "permission_denied",
+            ):
+                # Never mix clock domains: clock() may be time.monotonic(), while
+                # last_heartbeat_epoch is a wall-clock Unix timestamp.
+                hb_mono = worker_result.get("last_heartbeat_monotonic")
+                hb_epoch = worker_result.get("last_heartbeat_epoch")
+                if isinstance(hb_mono, (int, float)) and not isinstance(hb_mono, bool):
+                    hb_start, hb_now = float(hb_mono), turn_end
+                elif isinstance(hb_epoch, (int, float)) and not isinstance(hb_epoch, bool):
+                    hb_start, hb_now = float(hb_epoch), turn_end_wall
+                else:
+                    hb_start, hb_now = turn_start, turn_end
+                timer_stalled, idle_sec = check_worker_watchdog(
+                    hb_start, hb_now, envelope.worker_watchdog_sec
+                )
+                made_progress = (
+                    exit_code == 0 and (tree_hash_changed or bool(stdout.strip()))
+                )
+                if worker_result.get("stalled") is True or (
+                    timer_stalled and not made_progress
+                ):
+                    # Fixed text (no volatile numbers) keeps the same_error signature stable.
+                    watchdog_reason = "watchdog_timeout: worker stalled without progress"
+                    err_class, retryable = "timeout", True
+                    worker_failed = True
+
             if worker_failed:
                 if err_class == "permission_denied":
                     tripped, reason = breakers.record_permission_denial(
@@ -1185,6 +1410,56 @@ def run_unattended_loop(
                     continue
 
                 if not retryable:
+                    if err_class == "quota_exceeded" and envelope.failover_executors:
+                        current_exec = str(worker_result.get("executor") or active_task.executor)
+                        next_exec = select_failover_executor(
+                            current_exec, envelope.failover_executors, tried_executors
+                        )
+                        if next_exec is not None:
+                            quota_text = (stderr or stdout or "quota_exceeded").strip()
+                            failover_feedback = (
+                                f"The previous harness '{current_exec}' hit a rate or quota "
+                                f"limit in round {round_num}. You are '{next_exec}' taking over: "
+                                "resume cleanly from the existing worktree state and do not "
+                                "redo completed work."
+                            )
+                            if feedback:
+                                # Keep unresolved verify/critic repair instructions.
+                                failover_feedback = (
+                                    f"{failover_feedback}\n\n"
+                                    f"Unresolved feedback carried over:\n{feedback}"
+                                )
+                            record_failover_checkpoint(
+                                conn,
+                                run_id=run_id,
+                                task_id=task.task_id,
+                                round_num=round_num,
+                                from_executor=current_exec,
+                                to_executor=next_exec,
+                                reason=f"quota_exceeded: {quota_text[:200]}",
+                                last_tree_hash=tree_hash or prev_tree_hash,
+                                feedback=failover_feedback,
+                                created_at=now_iso,
+                            )
+                            tried_executors.append(next_exec)
+                            active_task = replace(active_task, executor=next_exec)
+                            feedback = failover_feedback
+                            if tree_hash is not None:
+                                prev_tree_hash = tree_hash
+                            # Retry the same round on the new harness: no fix round
+                            # consumed and no hard breaker tripped.
+                            round_num -= 1
+                            failover_retry = True
+                            continue
+                        reason_text = (
+                            "quota_exceeded: failover chain exhausted "
+                            f"(tried {', '.join(tried_executors)})"
+                        )
+                        breakers.record_hard_trip(
+                            run_id, task.task_id, err_class, reason_text, now_iso
+                        )
+                        task_park_reason = reason_text
+                        break
                     breakers.record_hard_trip(
                         run_id,
                         task.task_id,
@@ -1196,22 +1471,28 @@ def run_unattended_loop(
                     break
 
                 # Retryable worker failure (crash or timeout)
-                err_text = (stderr or stdout or f"{err_class}:exit={exit_code}").strip()
+                err_text = (
+                    watchdog_reason
+                    or (stderr or stdout or f"{err_class}:exit={exit_code}")
+                ).strip()
                 se_tripped, se_reason = breakers.record_error(
                     run_id, task.task_id, err_text, now_iso
                 )
                 if se_tripped:
                     task_park_reason = se_reason or "same_error"
+                    if watchdog_reason:
+                        task_park_reason = f"watchdog_timeout:{task_park_reason}"
                     break
                 if round_num >= envelope.max_fix_rounds:
+                    cap_kind = "watchdog_timeout" if watchdog_reason else err_class
                     breakers.record_hard_trip(
                         run_id,
                         task.task_id,
                         "fix_rounds",
-                        f"fix_rounds_cap:{err_class}",
+                        f"fix_rounds_cap:{cap_kind}",
                         now_iso,
                     )
-                    task_park_reason = f"fix_rounds_cap:{err_class}"
+                    task_park_reason = f"fix_rounds_cap:{cap_kind}"
                     break
                 feedback = f"Worker {err_class} in round {round_num}: {err_text[:500]}"
                 if tree_hash is not None:
@@ -1222,7 +1503,7 @@ def run_unattended_loop(
             breakers.reset_breaker(run_id, task.task_id, "permission_denial", now_iso)
 
             # Stage 1: Deterministic verification
-            verify_result = verify_fn(task)
+            verify_result = verify_fn(active_task)
             _advance_clock()
             now_iso = get_now_iso()
 
@@ -1280,7 +1561,7 @@ def run_unattended_loop(
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
                     break
-                critic_result = critic_fn(task, round_num)
+                critic_result = critic_fn(active_task, round_num)
                 _advance_clock()
                 critic_cost = float(critic_result.get("cost_usd") or 0.0)
                 if critic_cost > 0:
@@ -1372,7 +1653,7 @@ def run_unattended_loop(
                 raise LoopBreakerTripped(
                     f"Refused merge to forbidden target {envelope.wave_branch!r}"
                 )
-            merged_ok, merge_msg = merge_fn(task, envelope.wave_branch)
+            merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch)
             _advance_clock()
             if merged_ok:
                 task_merged = True
@@ -1454,4 +1735,5 @@ def run_unattended_loop(
         "consecutive_failures": consecutive_failures,
         "stop_reason": stop_reason,
         "breakers": breakers.list_breakers(run_id),
+        "failovers": list_failover_checkpoints(conn, run_id),
     }
