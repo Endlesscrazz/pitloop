@@ -651,6 +651,9 @@ def _herdr_pane_closes(command: str) -> list[tuple[str | None, str]]:
 
     The target is "--current" when no pane id is given.
     """
+    # Backtick substitutions (even with | or ;) split across segments and are not parsed; fail closed.
+    if "`" in command and re.search(r"\bherdr\b", command) and re.search(r"\bpane\s+close\b", command):
+        return [(None, "--current")]
     found: list[tuple[str | None, str]] = []
     for seg_tokens in _segments(_toks(command, True), strip_fd=True):
         start = _cmd_index(seg_tokens)

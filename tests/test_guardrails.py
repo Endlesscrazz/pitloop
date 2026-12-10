@@ -881,7 +881,8 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(calls, [(None, None)])
         calls.clear()
         for command in ("herdr --session side pane run w1:p32 /exit", "git status", "herdr pane list",
-                        "echo herdr pane close w1:p32", "herdr tab close w1:p32"):
+                        "echo herdr pane close w1:p32", "herdr tab close w1:p32",
+                        "echo `date` && herdr pane list"):
             with self.subTest(command=command):
                 self.assertEqual(run(command).action, "allow")
         self.assertEqual(calls, [])
@@ -894,7 +895,9 @@ class GuardrailTests(unittest.TestCase):
         spec = GuardrailsSpec(protect_pool_panes=True)
         for command in ('herdr --session "$SESSION" pane close w1:p32', "herdr -s `cat s` pane close w9:p99",
                         'herdr pane close --session "$(pick)" w9:p99', 'herdr --session=$S pane close w9:p99',
-                        "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99"):
+                        "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99",
+                        "herdr --session `printf '%s' side | cat` pane close w1:p32",
+                        "herdr --session `echo a; echo side` pane close w9:p99"):
             with self.subTest(command=command):
                 calls = []
                 result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
