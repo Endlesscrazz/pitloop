@@ -18,6 +18,10 @@ from .workspace_profiles import WorkspaceProfile, activate_workspace_profile, re
 from .shunt import evaluate_pre_tool_use, format_shunt_denial, record_shunt_event
 
 
+# Cap on the override reminder so the rollover handoff always keeps most of the inline budget.
+_MAX_REMINDER_CHARS = harness_hooks._SESSION_START_MAX_CHARS // 4
+
+
 def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None = None) -> str:
     """Prefer an explicit harness, then inspect native payload markers."""
     if isinstance(explicit, str) and explicit.strip() and explicit.strip().lower() != "auto":
@@ -32,9 +36,7 @@ def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None
     return "claude"
 
 
-def _override_reminder(
-    harness: str,
-    response: dict[str, Any],
+def _compute_override_reminder(
     *,
     cwd: str,
     exclude_paths: Sequence[str],
@@ -43,10 +45,10 @@ def _override_reminder(
     override_path: Path | None,
     now_epoch: float | None,
     profile_name: str | None = None,
-) -> dict[str, Any]:
-    """Add a one-line active-override reminder to a SessionStart response."""
+) -> str:
+    """Return the one-line active-override reminder, or "" when none applies."""
     if harness_hooks._is_excluded_cwd(cwd, exclude_paths, env) or harness_hooks._is_executor_session(cwd, env):
-        return response
+        return ""
     try:
         from .config import load_config
 
@@ -56,12 +58,22 @@ def _override_reminder(
     now = datetime.fromtimestamp(now_epoch, timezone.utc) if now_epoch is not None else None
     override = load_active_override(override_path, now=now, for_path=cwd, exclude_paths=cfg_excludes)
     if override is None:
-        return response
+        return ""
     profile_note = f" profile={profile_name}" if profile_name else ""
     reminder = (
         f"Pitloop override active{profile_note}: {override.summary()} "
         f"(expires {override.expiry_text()}; clear with pitloop use --reset)"
     )
+    if len(reminder) > _MAX_REMINDER_CHARS:
+        # An absurdly long override must not starve the handoff of its budget.
+        reminder = reminder[: _MAX_REMINDER_CHARS - 3].rstrip() + "..."
+    return reminder
+
+
+def _apply_override_reminder(harness: str, response: dict[str, Any], reminder: str) -> dict[str, Any]:
+    """Add the reminder to a SessionStart response (first agy step, or prefix of additionalContext)."""
+    if not reminder:
+        return response
     if harness == "agy":
         steps = list(response.get("injectSteps") or []) if isinstance(response, dict) else []
         steps.insert(0, {"systemMessage": {"systemMessage": reminder}})
@@ -71,6 +83,12 @@ def _override_reminder(
     specific["hookEventName"] = specific.get("hookEventName") or "SessionStart"
     specific["additionalContext"] = f"{reminder}\n\n{existing}" if isinstance(existing, str) and existing else reminder
     return {**response, "hookSpecificOutput": specific}
+
+
+def _rollover_budget_after_reminder(harness: str, reminder: str) -> int:
+    """SessionStart chars left for the rollover banner once the reminder (and separator) is reserved."""
+    separator = 0 if harness == "agy" else len("\n\n")
+    return max(harness_hooks._SESSION_START_MAX_CHARS - len(reminder) - separator, 1)
 
 
 def handle_universal_hook(
@@ -307,6 +325,19 @@ def _handle_event(
             window_tokens = int(getattr(rollover_spec, "context_window_tokens", 0) or 0)
             if window_tokens > 0:
                 extra["context_window_tokens"] = window_tokens
+        reminder = ""
+        if normalized == "session-start":
+            # Reserve the reminder's exact length first so the combined output stays under the cap.
+            try:
+                reminder = _compute_override_reminder(
+                    cwd=effective_cwd, exclude_paths=exclude_paths, env=env,
+                    config_path=config_path, override_path=override_path, now_epoch=now_epoch,
+                    profile_name=profile.name if profile is not None else None,
+                )
+            except Exception:
+                reminder = ""
+            if reminder:
+                extra["max_session_start_chars"] = _rollover_budget_after_reminder(harness, reminder)
         response = harness_hooks.handle_rollover_event(
             harness, normalized, payload, env=env,
             exclude_paths=exclude_paths, state_dir=state_dir,
@@ -314,14 +345,9 @@ def _handle_event(
             max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
             pitloop_bin=pitloop_bin, now_epoch=now_epoch, **extra,
         )
-        if normalized == "session-start" and isinstance(response, dict):
+        if reminder and isinstance(response, dict):
             try:
-                response = _override_reminder(
-                    harness, response, cwd=effective_cwd,
-                    exclude_paths=exclude_paths, env=env,
-                    config_path=config_path, override_path=override_path, now_epoch=now_epoch,
-                    profile_name=profile.name if profile is not None else None,
-                )
+                response = _apply_override_reminder(harness, response, reminder)
             except Exception:
                 pass
         return response

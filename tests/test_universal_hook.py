@@ -281,6 +281,79 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
         self.assertIn("override active", steps[0]["systemMessage"]["systemMessage"])
         self.assertEqual(steps[1]["systemMessage"]["systemMessage"], "HANDOFF BODY")
 
+    def stage_handoff(self, text, harness):
+        from ocx import harness_hooks
+
+        handoff = self.root / "handoff.md"
+        handoff.write_text(text, encoding="utf-8")
+        harness_hooks._stage_pending_handoff(
+            pending_dir=harness_hooks.default_pending_rollover_dir(self.state), harness=harness,
+            cwd=str(self.project), pane_id="", handoff_path=handoff, session_id="old",
+        )
+        return handoff
+
+    @staticmethod
+    def total_text(harness, response):
+        if harness == "agy":
+            return "\n\n".join(s["systemMessage"]["systemMessage"] for s in response["injectSteps"])
+        return response["hookSpecificOutput"]["additionalContext"]
+
+    OVERSIZED = (
+        "## Locked rulings\nRULING-ALPHA keep the schema stable.\n\n" + "filler line of detail\n" * 700
+        + "## Next three actions\n1. FIRST-ACTION run the suite\n2. SECOND-ACTION commit"
+    )
+
+    def test_oversized_handoff_plus_override_stays_under_cap_for_all_harnesses(self):
+        from ocx import harness_hooks
+
+        cap = harness_hooks._SESSION_START_MAX_CHARS
+        self.save("codex")
+        for harness in ("claude", "codex", "agy"):
+            with self.subTest(harness=harness):
+                self.stage_handoff(self.OVERSIZED, harness)
+                response = self.start(harness)
+                text = self.total_text(harness, response)
+                self.assertLessEqual(len(text), cap)
+                self.assertIn("Pitloop override active", text)
+                self.assertIn("RULING-ALPHA", text)
+                self.assertIn("## Next three actions\n1. FIRST-ACTION run the suite\n2. SECOND-ACTION commit", text)
+                self.assertIn("middle of handoff omitted", text)
+                if harness == "agy":
+                    self.assertEqual(len(response["injectSteps"]), 2)
+                    self.assertIn("override active", response["injectSteps"][0]["systemMessage"]["systemMessage"])
+                else:
+                    self.assertTrue(text.startswith("Pitloop override active"))
+
+    def test_very_long_override_reminder_is_bounded_and_handoff_tail_survives(self):
+        from types import SimpleNamespace
+        from ocx import harness_hooks
+
+        cap = harness_hooks._SESSION_START_MAX_CHARS
+        long_override = SimpleNamespace(summary=lambda: "x" * 20000, expiry_text=lambda: "never")
+        for harness in ("claude", "agy"):
+            with self.subTest(harness=harness):
+                self.stage_handoff(self.OVERSIZED, harness)
+                with patch("ocx.universal_hook.load_active_override", return_value=long_override):
+                    text = self.total_text(harness, self.start(harness))
+                self.assertLessEqual(len(text), cap)
+                self.assertIn("Pitloop override active", text)
+                self.assertIn("RULING-ALPHA", text)
+                self.assertIn("2. SECOND-ACTION commit", text)
+
+    def test_override_with_empty_rollover_and_small_handoff_is_unchanged(self):
+        self.save("codex")
+        text = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(len(text.splitlines()), 1)
+        self.stage_handoff("# small handoff\n## Next three actions\n1. ONLY", "claude")
+        text = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("1. ONLY", text)
+        self.assertNotIn("middle of handoff omitted", text)
+
+    def test_excluded_path_gets_no_reminder_and_no_budget_reduction(self):
+        self.save("codex")
+        self.stage_handoff(self.OVERSIZED, "claude")
+        self.assertEqual(self.start(exclude_paths=[str(self.project)]), {})
+
     def test_expired_override_is_not_announced(self):
         self.save("codex", ttl="1h")
         self.assertNotEqual(self.start(now_epoch=1.0), {})
