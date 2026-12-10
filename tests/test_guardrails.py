@@ -897,7 +897,8 @@ class GuardrailTests(unittest.TestCase):
                         'herdr pane close --session "$(pick)" w9:p99', 'herdr --session=$S pane close w9:p99',
                         "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99",
                         "herdr --session `printf '%s' side | cat` pane close w1:p32",
-                        "herdr --session `echo a; echo side` pane close w9:p99"):
+                        "herdr --session `echo a; echo side` pane close w9:p99",
+                        "herdr --session `printf '%s' side | cat` pane --verbose close w1:p32"):
             with self.subTest(command=command):
                 calls = []
                 result = evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
