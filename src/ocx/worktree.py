@@ -7,10 +7,16 @@ import fnmatch
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 from typing import Any
 
 from .contracts import validate_task_id
+from .worktree_provisioner import (
+    load_worktree_config, provision_worktree, regenerate_lockfiles_if_needed,
+)
+
+__all__ = ["provision_worktree", "regenerate_lockfiles_if_needed"]
 
 
 class WorktreeError(RuntimeError):
@@ -68,10 +74,12 @@ def _branch_exists(repo_root: Path, branch: str) -> bool:
 
 def create_worktree(
     repo_root: Path, task_id: str, *, base_ref: str = "HEAD",
-    branch: str | None = None, worktree_path: Path | None = None,
+    branch: str | None = None, worktree_path: Path | None = None, provision: bool = True,
 ) -> tuple[Path, str, str]:
     validate_task_id(task_id)
     repo_root = resolve_repo_root(repo_root)
+    # Load (and validate) worktree.toml first so a bad config fails before any worktree exists.
+    provision_config = load_worktree_config(repo_root) if provision else None
     base_sha = resolve_ref_sha(repo_root, base_ref)
     branch = f"ocx/{task_id}" if branch is None else branch
     _validate_branch(repo_root, branch)
@@ -90,7 +98,46 @@ def create_worktree(
     except OSError as error:
         raise WorktreeError(command, str(error)) from error
     _git(repo_root, "worktree", "add", "-b", branch, str(worktree_path), base_sha)
+    if provision_config is not None:
+        try:
+            provision_worktree(repo_root, worktree_path, task_id, config=provision_config)
+        except BaseException as error:
+            _rollback_created_worktree(repo_root, worktree_path, branch, error)
+            raise
     return worktree_path, branch, base_sha
+
+
+def _rollback_created_worktree(
+    repo_root: Path, worktree_path: Path, branch: str, cause: BaseException,
+) -> None:
+    """Undo a worktree and branch this call just created; never raises.
+
+    The caller checked that neither existed before, so both are ours to remove. Cleanup
+    failures are attached to the original error as notes.
+    """
+    try:
+        _git(repo_root, "worktree", "remove", "--force", str(worktree_path))
+    except WorktreeError as error:
+        cause.add_note(f"rollback: {error}")
+        try:  # rmtree unlinks symlinks without following them
+            shutil.rmtree(worktree_path)
+        except OSError as remove_error:
+            cause.add_note(f"rollback: cannot delete {worktree_path}: {remove_error}")
+    try:
+        _git(repo_root, "worktree", "prune")
+        _git(repo_root, "branch", "-D", branch)
+    except WorktreeError as error:
+        cause.add_note(f"rollback: {error}")
+
+
+def provision_existing_worktree(
+    repo_root: Path, worktree_path: Path, task_id: str,
+) -> dict[str, Any]:
+    """Provision an existing worktree from worktree.toml and return the receipt."""
+    validate_task_id(task_id)
+    return provision_worktree(
+        resolve_repo_root(repo_root), Path(os.path.abspath(worktree_path)), task_id,
+    )
 
 
 
