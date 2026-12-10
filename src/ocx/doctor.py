@@ -675,3 +675,172 @@ def run_harness_doctor(
         "checks": checks,
         "summary": f"{passed_count}/{len(checks)} parity checks passed ({len(per_harness)} harnesses)",
     }
+
+
+def audit_and_repair_workspace(
+    repo_roots: Sequence[Path | str] = (),
+    *,
+    home_dir: Path | None = None,
+    apply: bool = False,
+    stale_lock_sec: float = 300.0,
+    now_epoch: float | None = None,
+    repair_hooks: bool = True,
+    harnesses: Sequence[str] | None = None,
+    pitloop_bin: str = "pitloop",
+    exclude_paths: Sequence[str] = (),
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    active_git_pids_fn: Callable[[Path], bool] | None = None,
+) -> dict[str, Any]:
+    """Audit workspace debris; only repair when explicitly requested.
+
+    Missing lsof permits an age-only check. Probe errors leave locks intact.
+    Git owns worktree pruning, including its live and locked worktree guards.
+    Each action is one issue; a prune action can contain multiple entries.
+    """
+    from .harness_hooks import install_harness_hooks
+
+    now = time.time() if now_epoch is None else now_epoch
+    actions: list[dict[str, Any]] = []
+    repos: list[str] = []
+    seen_common: set[Path] = set()
+
+    def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return runner(["git", "-C", str(repo), *args], capture_output=True,
+                      text=True, check=False, timeout=30)
+
+    def active(lock: Path) -> bool:
+        if active_git_pids_fn is not None:
+            return active_git_pids_fn(lock)
+        executable = shutil.which("lsof")
+        if executable is None:
+            return False
+        result = runner([executable, "-t", "--", str(lock)], capture_output=True,
+                        text=True, check=False, timeout=10)
+        if result.returncode not in (0, 1) or (result.stderr or "").strip():
+            raise OSError("Cannot determine whether the lock is in use")
+        return bool((result.stdout or "").strip()) or result.returncode == 0
+
+    for raw_repo in repo_roots:
+        repo = Path(raw_repo).expanduser().resolve()
+        if str(repo) in repos:
+            continue
+        repos.append(str(repo))
+        repo_action = {"kind": "repository", "repo": str(repo), "repaired": False}
+        try:
+            result = git(repo, "rev-parse", "--git-common-dir")
+            if result.returncode:
+                actions.append({**repo_action, "status": "skipped_non_git"})
+                continue
+            common_text = result.stdout.strip()
+            if not common_text:
+                raise ValueError("Git returned an empty common directory")
+            common = (repo / common_text).resolve()
+            if common in seen_common:
+                continue
+            seen_common.add(common)
+            locks = [common / "index.lock", *sorted(common.glob("worktrees/*/index.lock"))]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            actions.append({**repo_action, "status": "error", "error": str(exc)})
+            continue
+        for lock in locks:
+            action: dict[str, Any] = {"kind": "stale_index_lock", "path": str(lock),
+                                      "repo": str(repo), "repaired": False}
+            try:
+                try:
+                    info = lock.lstat()
+                except FileNotFoundError:
+                    continue
+                age = max(0.0, now - info.st_mtime)
+                action["age_sec"] = round(age, 1)
+                if age < stale_lock_sec:
+                    action["status"] = "skipped_fresh"
+                elif lock.is_symlink() or not lock.is_file():
+                    action["status"] = "skipped_unsafe"
+                elif active(lock):
+                    action["status"] = "skipped_active"
+                elif not apply:
+                    action["status"] = "would_remove"
+                else:
+                    # A probe may take time. Preserve a replaced or updated lock.
+                    current = lock.lstat()
+                    if (info.st_ino, info.st_dev, info.st_mtime_ns, info.st_size) != (
+                        current.st_ino, current.st_dev, current.st_mtime_ns, current.st_size
+                    ):
+                        action["status"] = "skipped_changed"
+                    else:
+                        lock.unlink(missing_ok=True)
+                        action.update(status="removed", repaired=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                action.update(status="error", error=str(exc))
+            actions.append(action)
+        action = {"kind": "orphaned_worktree", "repo": str(repo), "repaired": False}
+        try:
+            result = git(repo, "worktree", "prune", "--dry-run", "--verbose")
+            if result.returncode:
+                raise OSError(result.stderr or "Git worktree prune audit failed")
+            entries = [line for line in (result.stdout + result.stderr).splitlines() if line.strip()]
+            if entries:
+                action.update(entries=entries, status="would_prune")
+                protected_locks = any(
+                    a["kind"] == "stale_index_lock"
+                    and a["repo"] == str(repo)
+                    and Path(a["path"]).parent != common
+                    and (a["status"].startswith("skipped_") or a["status"] == "error")
+                    for a in actions
+                )
+                if apply and protected_locks:
+                    # Pruning removes admin directories, including their locks.
+                    action["status"] = "skipped_protected_lock"
+                elif apply:
+                    result = git(repo, "worktree", "prune", "--verbose")
+                    if result.returncode:
+                        raise OSError(result.stderr or "Git worktree prune failed")
+                    action.update(status="pruned", repaired=True)
+                actions.append(action)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            actions.append({**action, "status": "error", "error": str(exc)})
+
+    if repair_hooks:
+        home = Path.home() if home_dir is None else Path(home_dir)
+        targets = {"claude": home / ".claude/settings.json",
+                   "agy": home / ".gemini/config/hooks.json",
+                   "codex": home / ".codex/hooks.json"}
+        selected = (list(dict.fromkeys(h.strip().lower() for h in harnesses))
+                    if harnesses is not None else
+                    [h for h, p in targets.items()
+                     if p.exists() or (p.parent.is_dir() and shutil.which(h))])
+        for harness in selected:
+            action = {"kind": "drifted_hooks", "harness": harness, "repaired": False}
+            try:
+                if harness not in targets:
+                    raise ValueError(f"Unsupported harness: {harness}")
+                target = targets[harness]
+                action["path"] = str(target)
+                # The installer accepts blank files; auditing treats them as corrupt JSON.
+                if target.exists():
+                    doc = json.loads(target.read_text(encoding="utf-8"))
+                    if not isinstance(doc, dict):
+                        raise ValueError("Expected a JSON object")
+                kwargs = dict(home_dir=home, pitloop_bin=pitloop_bin,
+                              harnesses=[harness], exclude_paths=exclude_paths)
+                planned = install_harness_hooks(**kwargs, apply=False)["actions"][0]
+                if not planned["changed"]:
+                    continue
+                action["status"] = "would_repair"
+                if apply:
+                    repaired = install_harness_hooks(**kwargs, apply=True)["actions"][0]
+                    action.update(status="repaired", repaired=True,
+                                  backup_path=repaired["backup_path"])
+                actions.append(action)
+            except (OSError, ValueError, TypeError) as exc:
+                actions.append({**action, "status": "error", "error": str(exc)})
+
+    issues = len(actions)
+    repaired_count = sum(bool(a["repaired"]) for a in actions)
+    skipped = sum(a["status"].startswith("skipped_") for a in actions)
+    errors = sum(a["status"] == "error" for a in actions)
+    return {"dry_run": not apply, "repos_checked": repos, "issues_found": issues,
+            "repaired_count": repaired_count, "skipped_count": skipped, "error_count": errors,
+            "healthy": issues == 0 or (apply and errors == 0 and skipped == 0 and repaired_count == issues),
+            "actions": actions,
+            "summary": f"{issues} issues; {repaired_count} repaired; {skipped} skipped; {errors} errors."}
