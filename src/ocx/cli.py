@@ -503,16 +503,22 @@ def _apply_auto_mw_on_cut(
             lines.append(f"- Test isolation (opt-in): {', '.join(iso_parts)}")
         lines.append("- Cheap delegation: use `pitloop delegate-run --class bulk-read|research` for large read-only exploration")
 
+        # The deadline is checked before each matcher runs and again after it returns, so
+        # results that arrive late are dropped instead of appended to the prompt.
         skill_names: list[str] = []
         if over_budget():
             skipped.append("skills")
         else:
-            for sk in match_skills(goal, cwd=repo_root, top_k=_AUTO_MW_MAX_SKILLS)[:_AUTO_MW_MAX_SKILLS]:
-                sk_name = sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
-                sk_path = sk.path if hasattr(sk, "path") else str(sk.get("path", ""))
-                if sk_name:
-                    skill_names.append(sk_name)
-                    lines.append(f"- Skill: `{sk_name}` ({sk_path})")
+            matched_skills = match_skills(goal, cwd=repo_root, top_k=_AUTO_MW_MAX_SKILLS)
+            if over_budget():
+                skipped.append("skills")
+            else:
+                for sk in matched_skills[:_AUTO_MW_MAX_SKILLS]:
+                    sk_name = sk.name if hasattr(sk, "name") else str(sk.get("name", ""))
+                    sk_path = sk.path if hasattr(sk, "path") else str(sk.get("path", ""))
+                    if sk_name:
+                        skill_names.append(sk_name)
+                        lines.append(f"- Skill: `{sk_name}` ({sk_path})")
 
         lesson_ids: list[str] = []
         if over_budget():
@@ -525,12 +531,15 @@ def _apply_auto_mw_on_cut(
                 domain=(route_rec.metrics.get("domain") if route_rec is not None else domain_arg),
                 top_k=_AUTO_MW_MAX_LESSONS,
             )
-            for les in matched_lessons[:_AUTO_MW_MAX_LESSONS]:
-                l_kind = str(les.get("kind") or "lesson")
-                l_sum = str(les.get("summary") or "").strip()[:140]
-                lesson_ids.append(str(les.get("lesson_id") or ""))
-                if l_sum:
-                    lines.append(f"- Lesson [{l_kind}]: {l_sum}")
+            if over_budget():
+                skipped.append("lessons")
+            else:
+                for les in matched_lessons[:_AUTO_MW_MAX_LESSONS]:
+                    l_kind = str(les.get("kind") or "lesson")
+                    l_sum = str(les.get("summary") or "").strip()[:140]
+                    lesson_ids.append(str(les.get("lesson_id") or ""))
+                    if l_sum:
+                        lines.append(f"- Lesson [{l_kind}]: {l_sum}")
 
         prompt_injected = False
         if lines and not verbatim_prompt and prompt_path.is_file():

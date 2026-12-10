@@ -92,6 +92,16 @@ class _Clock:
         return value
 
 
+class _ManualClock:
+    """Clock that only moves when a test sets `now` (seconds)."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class AutoMwEnabledFlagTests(unittest.TestCase):
     def test_unset_and_empty_default_on(self) -> None:
         with _env_without_auto_mw():
@@ -201,23 +211,77 @@ class AutoMwCutTests(unittest.TestCase):
         self.assertEqual(call.kwargs["command"], "cut")
         self.assertIn("elapsed_ms", call.kwargs["extra"])
 
-    def test_injected_clock_exceeds_budget_after_skills(self) -> None:
-        # Each clock read advances 30 ms: t0=0, check before skills=30 ms (within 50),
-        # check before lessons=60 ms (over 50), so skills inject and lessons are skipped.
-        clock = _Clock(0.030)
+    def _cut_with_matcher_delay(self, task_id: str, *, skill_ms: float, lesson_ms: float):
+        """Cut with a manual clock that jumps to `skill_ms`/`lesson_ms` inside each matcher."""
+        import ocx.lessons as lessons_mod
+        import ocx.skill_match as skill_mod
+
+        clock = _ManualClock()
+        real_skills, real_lessons = skill_mod.match_skills, lessons_mod.match_lessons
+
+        def slow_skills(*args, **kwargs):
+            result = real_skills(*args, **kwargs)
+            clock.now = skill_ms / 1000.0
+            return result
+
+        def slow_lessons(*args, **kwargs):
+            result = real_lessons(*args, **kwargs)
+            clock.now = lesson_ms / 1000.0
+            return result
+
         with mock.patch.object(ocx_cli, "_auto_mw_clock", clock), \
+                mock.patch("ocx.skill_match.match_skills", side_effect=slow_skills) as sk_mock, \
+                mock.patch("ocx.lessons.match_lessons", side_effect=slow_lessons) as les_mock, \
                 mock.patch.object(ocx_cli, "record_diagnostic") as diag:
-            payload = self.cut("t-clock", unset_auto_mw=True)
-        info = payload["auto_mw"]
-        self.assertIn("auth-guard", info["skills"])
-        self.assertEqual(info["skipped"], ["lessons"])
-        self.assertEqual(info["lessons"], [])
-        self.assertTrue(info["budget_exceeded"])
-        self.assertGreater(info["elapsed_ms"], 50.0)
+            payload = self.cut(task_id, unset_auto_mw=True)
         prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
+        kinds = [c.args[0] for c in diag.call_args_list]
+        return payload["auto_mw"], prompt, kinds, sk_mock, les_mock
+
+    def test_late_skill_results_are_dropped(self) -> None:
+        # Clock reaches 80 ms inside skill matching: late skills are dropped, lessons never run.
+        info, prompt, kinds, sk_mock, les_mock = self._cut_with_matcher_delay(
+            "t-late-skills", skill_ms=80.0, lesson_ms=90.0,
+        )
+        sk_mock.assert_called_once()
+        les_mock.assert_not_called()
+        self.assertEqual(info["skills"], [])
+        self.assertEqual(info["lessons"], [])
+        self.assertEqual(info["skipped"], ["skills", "lessons"])
+        self.assertTrue(info["budget_exceeded"])
+        self.assertEqual(info["elapsed_ms"], 80.0)
+        self.assertIn(MARKER, prompt)
+        self.assertNotIn("Skill:", prompt)
+        self.assertNotIn("auth-guard", prompt)
+        self.assertNotIn("Lesson [", prompt)
+        self.assertIn("auto_mw_cut_budget_exceeded", kinds)
+
+    def test_late_lesson_results_are_dropped(self) -> None:
+        # Skills return at 10 ms (in budget); clock reaches 80 ms inside lesson matching.
+        info, prompt, kinds, sk_mock, les_mock = self._cut_with_matcher_delay(
+            "t-late-lessons", skill_ms=10.0, lesson_ms=80.0,
+        )
+        les_mock.assert_called_once()
+        self.assertIn("auth-guard", info["skills"])
+        self.assertEqual(info["lessons"], [])
+        self.assertEqual(info["skipped"], ["lessons"])
+        self.assertTrue(info["budget_exceeded"])
+        self.assertEqual(info["elapsed_ms"], 80.0)
         self.assertIn("Skill: `auth-guard`", prompt)
         self.assertNotIn("Lesson [", prompt)
-        self.assertIn("auto_mw_cut_budget_exceeded", [c.args[0] for c in diag.call_args_list])
+        self.assertNotIn("Validate OAuth state nonce", prompt)
+        self.assertIn("auto_mw_cut_budget_exceeded", kinds)
+
+    def test_matchers_within_budget_append_both(self) -> None:
+        info, prompt, kinds, _sk, _les = self._cut_with_matcher_delay(
+            "t-in-budget", skill_ms=10.0, lesson_ms=40.0,
+        )
+        self.assertIn("auth-guard", info["skills"])
+        self.assertEqual(len(info["lessons"]), 1)
+        self.assertFalse(info["budget_exceeded"])
+        self.assertNotIn("skipped", info)
+        self.assertIn("Validate OAuth state nonce", prompt)
+        self.assertNotIn("auto_mw_cut_budget_exceeded", kinds)
 
     def test_fast_clock_stays_within_budget_and_logs_nothing(self) -> None:
         with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
