@@ -384,7 +384,9 @@ class ExtraContextFilesTests(unittest.TestCase):
             root = Path(tmp)
             (root / "big.md").write_text("Z" * 20000, encoding="utf-8")
             text = self.banner(self.start(root, ["big.md"]))
-            self.assertEqual(text.count("Z"), 12000)
+            self.assertLessEqual(len(text), harness_hooks._SESSION_START_MAX_CHARS)
+            self.assertGreater(text.count("Z"), 7000)
+            self.assertIn("truncated; read", text)
             state = root / "state"
             pending = default_pending_rollover_dir(state)
             handoff = root / "handoff.md"
@@ -407,6 +409,139 @@ class ExtraContextFilesTests(unittest.TestCase):
     def test_no_extra_files_keeps_empty_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.start(Path(tmp), []), {})
+
+class SessionStartInlineBudgetTests(unittest.TestCase):
+    CAP = harness_hooks._SESSION_START_MAX_CHARS
+    TOP = "## Locked rulings\nRULING-ALPHA keep the schema stable.\n\n"
+    NEXT = "## Next three actions\n1. FIRST-ACTION run the suite\n2. SECOND-ACTION fix lint\n3. THIRD-ACTION commit"
+
+    def stage(self, root: Path, text: str, *, harness="claude", fallback=False) -> Path:
+        handoff = root / "handoff.md"
+        handoff.write_text(text, encoding="utf-8")
+        pending = default_pending_rollover_dir(root / "state")
+        harness_hooks._stage_pending_handoff(
+            pending_dir=pending, harness=harness, cwd=str(root), pane_id="",
+            handoff_path=handoff, session_id="old", is_fallback=fallback,
+        )
+        return handoff
+
+    def start(self, root: Path, files=(), *, harness="claude", sid="new", **kw) -> str:
+        out = handle_rollover_event(
+            harness, "session-start", {"session_id": sid, "cwd": str(root)}, env={},
+            state_dir=root / "state", spawn_clear=False, extra_context_files=list(files), **kw,
+        )
+        if harness == "agy":
+            return out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def test_rollover_with_large_extras_keeps_whole_handoff_under_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text = self.TOP + "body line\n" * 100 + self.NEXT
+            self.stage(root, text)
+            (root / "a.md").write_text("A" * 8000, encoding="utf-8")
+            (root / "b.md").write_text("B" * 3000, encoding="utf-8")
+            banner = self.start(root, ["a.md", "b.md"])
+            self.assertLessEqual(len(banner), self.CAP)
+            self.assertIn(text, banner)
+            self.assertIn("## Next three actions", banner)
+            self.assertLess(banner.index("## Next three actions"), banner.index("## Extra Context: a.md"))
+            self.assertIn("immediately from `## Next three actions`", banner)
+
+    def test_oversized_handoff_keeps_head_and_tail_with_elision_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text = self.TOP + ("filler line of detail\n" * 700) + self.NEXT
+            self.assertGreater(len(text), 12000)
+            handoff = self.stage(root, text)
+            (root / "a.md").write_text("A" * 5000, encoding="utf-8")
+            banner = self.start(root, ["a.md"])
+            self.assertLessEqual(len(banner), self.CAP)
+            self.assertIn("RULING-ALPHA", banner)
+            self.assertIn(self.NEXT, banner)
+            self.assertIn("middle of handoff omitted", banner)
+            self.assertIn(f"read the full file at `{handoff}`", banner)
+            self.assertLess(banner.index("RULING-ALPHA"), banner.index("middle of handoff omitted"))
+            self.assertLess(banner.index("middle of handoff omitted"), banner.index("FIRST-ACTION"))
+            self.assertNotIn("## Extra Context: a.md", banner)
+
+    def test_fallback_banner_starts_with_warning_and_stays_under_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.stage(root, "# HANDOFF (auto-fallback)\n" + "stub line\n" * 2000 + self.NEXT, fallback=True)
+            (root / "a.md").write_text("A" * 9000, encoding="utf-8")
+            banner = self.start(root, ["a.md"])
+            self.assertTrue(banner.startswith("WARNING: Pitloop auto-rollover fell back"))
+            self.assertLessEqual(len(banner), self.CAP)
+            self.assertIn("## Next three actions", banner)
+
+    def test_fresh_start_with_many_large_extras_stays_under_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = []
+            for i, ch in enumerate("XYZ"):
+                (root / f"f{i}.md").write_text(ch * 9000, encoding="utf-8")
+                names.append(f"f{i}.md")
+            banner = self.start(root, names)
+            self.assertLessEqual(len(banner), self.CAP)
+            self.assertIn("## Extra Context: f0.md", banner)
+            self.assertIn("f1.md", banner)
+            self.assertIn("f2.md", banner)
+
+    def test_tiny_remaining_space_uses_pointer_or_omits_without_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.stage(root, self.TOP + "x" * 100 + self.NEXT)
+            (root / "a.md").write_text("A" * 500, encoding="utf-8")
+            base = self.start(root, [], max_session_start_chars=self.CAP)
+            for cap in range(len(base), len(base) + 400, 37):
+                self.stage(root, self.TOP + "x" * 100 + self.NEXT)
+                banner = self.start(root, ["a.md"], max_session_start_chars=cap)
+                self.assertLessEqual(len(banner), cap)
+                self.assertIn(self.NEXT, banner)
+
+    def test_very_small_cap_never_overflows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for cap in (1, 10, 80, 300):
+                self.stage(root, self.TOP + "x" * 5000 + self.NEXT, fallback=True)
+                (root / "a.md").write_text("A" * 500, encoding="utf-8")
+                banner = self.start(root, ["a.md"], max_session_start_chars=cap)
+                self.assertLessEqual(len(banner), cap)
+
+    def test_agy_and_codex_enforce_cap_and_include_resume_directive(self):
+        for harness in ("agy", "codex"):
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                text = self.TOP + ("filler\n" * 3000) + self.NEXT
+                self.stage(root, text, harness=harness)
+                (root / "a.md").write_text("A" * 9000, encoding="utf-8")
+                banner = self.start(root, ["a.md"], harness=harness)
+                self.assertLessEqual(len(banner), self.CAP)
+                self.assertIn("Resume the in-progress work immediately", banner)
+                self.assertIn(self.NEXT, banner)
+
+    def test_pane_clear_nudge_directs_resume_and_names_handoff(self):
+        prompts: list[str] = []
+
+        def fake_runner(argv, **kw):
+            if "prompt" in argv:
+                prompts.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff = str(Path(tmp) / "h.md")
+            res = run_pane_clear(
+                harness="codex", pane_id="w1:p1", handoff_path=handoff, pending_dir=Path(tmp),
+                runner=fake_runner, sleep_fn=lambda _: None,
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("codex", prompts[0])
+        self.assertIn(handoff, prompts[0])
+        self.assertIn("Resume the in-progress task now", prompts[0])
+        self.assertIn("Next three actions", prompts[0])
+
 
 def _write_transcript(path: Path, *, model: str, tokens: int, users: tuple[str, ...] = ()) -> None:
     rows = []

@@ -52,6 +52,11 @@ _AGY_HOOK_GROUP_NAME = "pitloop-rollover"
 _PENDING_TTL_SEC = 1800.0
 _CTX_FILE_TTL_SEC = 3600.0
 _EXTRA_CONTEXT_MAX_CHARS = 12_000
+# Harnesses replace an inline hook payload above ~10 KB with a ~2 KB preview, which
+# would cut off the end of the handoff. Keep the whole SessionStart banner below that.
+_SESSION_START_MAX_CHARS = 8500
+_HANDOFF_TAIL_FRACTION = 0.45
+_MIN_EXTRA_EXCERPT_CHARS = 200
 
 
 def _utc_now_iso() -> str:
@@ -521,9 +526,9 @@ def _stage_pending_handoff(
     return written
 
 
-def _load_extra_context(paths: Sequence[str], cwd: str) -> str:
-    """Render configured context files as banner sections; unreadable files are skipped."""
-    sections: list[str] = []
+def _load_extra_sections(paths: Sequence[str], cwd: str) -> list[tuple[Path, str]]:
+    """Read configured context files as (path, content); unreadable or empty files are skipped."""
+    sections: list[tuple[Path, str]] = []
     base = Path(cwd).expanduser() if cwd else Path.cwd()
     for raw in paths:
         try:
@@ -538,10 +543,82 @@ def _load_extra_context(paths: Sequence[str], cwd: str) -> str:
             with path.open(encoding="utf-8", errors="replace") as source:
                 content = source.read(_EXTRA_CONTEXT_MAX_CHARS).strip()
             if content:
-                sections.append(f"## Extra Context: {path.name}\n\n{content}")
+                sections.append((path, content))
         except Exception:
             continue
-    return "\n\n".join(sections)
+    return sections
+
+
+def _load_extra_context(paths: Sequence[str], cwd: str) -> str:
+    """Render configured context files as banner sections; unreadable files are skipped."""
+    return "\n\n".join(
+        f"## Extra Context: {path.name}\n\n{content}" for path, content in _load_extra_sections(paths, cwd)
+    )
+
+
+def _fit_handoff(prefix: str, body: str, hpath: Path, budget: int) -> str:
+    """Return prefix + handoff body within budget, keeping both head and tail when it must cut."""
+    if len(prefix) + len(body) <= budget:
+        return prefix + body
+    marker = (
+        "\n\n[... middle of handoff omitted to fit the inline cap; "
+        f"read the full file at `{hpath}` ...]\n\n"
+    )
+    avail = budget - len(prefix) - len(marker)
+    if avail < 40:
+        # Budget too small for head + tail: keep what fits of the header and pointer.
+        return (prefix + marker.strip())[:budget]
+    tail_budget = int(avail * _HANDOFF_TAIL_FRACTION)
+    nxt = body.rfind("## Next three actions")
+    if nxt >= 0:
+        # Keep the whole actions section when it fits and still leaves a useful head.
+        tail_budget = max(tail_budget, min(len(body) - nxt, int(avail * 0.75)))
+    head = body[: avail - tail_budget].rstrip()
+    tail = body[len(body) - tail_budget:]
+    # Start on a line boundary unless the cut already falls on one.
+    if body[len(body) - tail_budget - 1] != "\n":
+        newline = tail.find("\n")
+        if 0 <= newline < len(tail) - 1:
+            tail = tail[newline + 1:]
+    return prefix + head + marker + tail
+
+
+def _append_extra_sections(banner: str, sections: Sequence[tuple[Path, str]], budget: int) -> str:
+    """Append extra context only inside the remaining budget; never alters the existing banner."""
+    sep = "\n\n"
+
+    def join(base: str, part: str) -> str:
+        return f"{base}{sep}{part}" if base else part
+
+    pointers: list[Path] = []
+    for index, (path, content) in enumerate(sections):
+        remaining = budget - len(banner) - (len(sep) if banner else 0)
+        header = f"## Extra Context: {path.name}{sep}"
+        if len(header) + len(content) <= remaining:
+            banner = join(banner, header + content)
+            continue
+        note = f"\n\n[... truncated; read `{path}` for the rest]"
+        # Keep a little space for on-demand pointers to the files that follow.
+        later = sum(len(str(p)) + 4 for p, _ in sections[index + 1:])
+        reserve = min(len(sep) + 60 + later, remaining // 4) if later else 0
+        room = remaining - len(header) - len(note) - reserve
+        if room >= _MIN_EXTRA_EXCERPT_CHARS:
+            banner = join(banner, f"{header}{content[:room].rstrip()}{note}")
+            pointers.extend(p for p, _ in sections[index + 1:])
+        else:
+            pointers.extend(p for p, _ in sections[index:])
+        break
+    if pointers:
+        lead = "Extra context omitted for space; read on demand: "
+        picked: list[str] = []
+        for item in (f"`{p}`" for p in pointers):
+            line = lead + ", ".join([*picked, item])
+            if len(join(banner, line)) > budget:
+                break
+            picked.append(item)
+        if picked:
+            banner = join(banner, lead + ", ".join(picked))
+    return banner
 
 
 def _claim_extra_context(harness: str, session_id: str, pending_dir: Path) -> bool:
@@ -652,7 +729,8 @@ def run_pane_clear(
     )
     nudge = (
         f"Context rollover complete ({norm_harness}). Handoff saved at {handoff_path}; "
-        "confirm active state briefly and continue from Next three actions."
+        "Resume the in-progress task now: start from the \"Next three actions\" section of the "
+        f"handoff. If anything looks truncated or missing, read {handoff_path} in full first."
     )
     runner(
         [*prefix, "agent", "prompt", pane_id, nudge],
@@ -683,6 +761,7 @@ def handle_rollover_event(
     handoff_dirs: Sequence[str] = (),
     context_window_tokens: int = 0,
     claude_settings_path: Path | None = None,
+    max_session_start_chars: int = _SESSION_START_MAX_CHARS,
 ) -> dict[str, Any]:
     """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
     norm_harness = (harness or "").strip().lower()
@@ -722,6 +801,7 @@ def handle_rollover_event(
             pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id,
             session_id=current_sid, now_epoch=now_epoch,
         )
+        budget = int(max_session_start_chars) if int(max_session_start_chars) > 0 else _SESSION_START_MAX_CHARS
         banner = ""
         if pending:
             try:
@@ -732,23 +812,26 @@ def handle_rollover_event(
             except OSError:
                 handoff_text = ""
             if handoff_text:
-                banner = (
-                    f"Pitloop auto-rollover handoff loaded from `{hpath}`.\n\n"
-                    f"{handoff_text}"
-                )
+                prefix = ""
                 if pending.get("is_fallback") is True or _FALLBACK_MARKER in handoff_text[:200].lower():
-                    banner = (
+                    prefix = (
                         "WARNING: Pitloop auto-rollover fell back to an auto-generated stub "
                         f"(no handoff file was found at `{hpath}`). Recover locked rulings from "
                         "your handoff directory or STATUS.md before acting.\n\n"
-                        f"{banner}"
                     )
+                prefix += (
+                    f"Pitloop auto-rollover handoff loaded from `{hpath}`. Resume the in-progress "
+                    "work immediately from `## Next three actions` below; "
+                    f"read `{hpath}` directly if any section was omitted.\n\n"
+                )
+                banner = _fit_handoff(prefix, handoff_text, hpath, budget)
         if extra_context_files and _claim_extra_context(
             norm_harness, current_sid, eff_pending_dir,
         ):
-            extra = _load_extra_context(extra_context_files, cwd)
-            if extra:
-                banner = f"{banner}\n\n{extra}" if banner else extra
+            extras = _load_extra_sections(extra_context_files, cwd)
+            if extras:
+                banner = _append_extra_sections(banner, extras, budget)
+        banner = banner[:budget]
         if not banner:
             return {}
         if norm_harness == "agy":
