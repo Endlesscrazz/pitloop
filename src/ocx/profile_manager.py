@@ -12,6 +12,8 @@ import tempfile
 import tomllib
 from typing import Any
 
+from ocx.topology_presets import render_preset_files, render_starter_rollover_hooks, resolve_runtime
+
 FENCE_START = "<!-- managed-by:pitloop:start -->"
 FENCE_END = "<!-- managed-by:pitloop:end -->"
 
@@ -43,6 +45,7 @@ MODELS_TARGET_REL_PATH = Path(".config") / "ocx" / "models.toml"
 REQUIRED_PROFILE_SECTIONS = ("workspace", "runtime", "hygiene", "adoption")
 REQUIRED_ADOPTION_FLAGS = ("manage_claude_md", "manage_agents_md", "manage_gemini_md")
 OPTIONAL_TOML_FILES = ("models.toml", "topology.toml", "guardrails.toml", "worktree.toml")
+ROLLOVER_HOOKS_REL_PATH = "hooks/claude-rollover-hooks.json"
 PORTABLE_TOKENS = ("${HOME}", "${CONFIG_DIR}", "${CACHE_DIR}", "${WORKSPACE_ROOT}")
 
 HARDCODED_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home)/[A-Za-z0-9._-]+")
@@ -194,6 +197,20 @@ def expand_path_tokens(
     return TOKEN_RE.sub(lambda match: mapping[match.group(1)], text)
 
 
+def _symlink_or_escaping_component(profile_path: Path, rel: str) -> str | None:
+    """Return a description of the first symlinked/escaping component of profile_path/rel."""
+    root = profile_path.resolve()
+    current = profile_path
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            return f"symlinked path component {current}"
+    target = profile_path / rel
+    if not target.resolve().is_relative_to(root):
+        return f"path {target} resolves outside the profile directory"
+    return None
+
+
 def _find_hardcoded_home_paths(profile_path: Path) -> list[str]:
     findings: list[str] = []
     for root, dirs, files in os.walk(profile_path):
@@ -309,6 +326,23 @@ def validate_profile_dir(
                 parsed = _load_toml_file(opt_path, filename, errors)
                 if parsed is not None:
                     optional_configs.append(filename)
+
+    # 3b. Optional hooks/claude-rollover-hooks.json (syntax only; hardcoded paths checked above).
+    hooks_path = profile_path / ROLLOVER_HOOKS_REL_PATH
+    hooks_escape = _symlink_or_escaping_component(profile_path, ROLLOVER_HOOKS_REL_PATH)
+    if hooks_escape is not None:
+        errors.append(f"{ROLLOVER_HOOKS_REL_PATH}: {hooks_escape}")
+    elif hooks_path.exists():
+        if not hooks_path.is_file():
+            errors.append(f"{ROLLOVER_HOOKS_REL_PATH} must be a regular file")
+        else:
+            try:
+                hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                errors.append(f"Invalid JSON in {ROLLOVER_HOOKS_REL_PATH}: {exc}")
+            else:
+                if not isinstance(hooks_data, dict) or not isinstance(hooks_data.get("hooks"), dict):
+                    errors.append(f"{ROLLOVER_HOOKS_REL_PATH} must be an object with a 'hooks' table")
 
     # 4. Optional contexts/*.toml overlays.
     validated_contexts: list[dict[str, Any]] = []
@@ -742,16 +776,69 @@ def _public_plan_item(op: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _preset_summary(
+    preset: str | None, runtime: str | None, preset_files: dict[str, str]
+) -> dict[str, Any]:
+    return {"preset": preset, "runtime": runtime, "preset_files": sorted(preset_files)}
+
+
 def init_profile(
     profile_dir: Path | str,
     *,
     home_dir: Path | str | None = None,
     apply: bool = False,
+    preset: str | None = None,
+    runtime: str | None = None,
+    include_rollover_hooks: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate and dry-run (default) or apply a portable profile into home_dir."""
+    """Validate and dry-run (default) or apply a portable profile into home_dir.
+
+    When `preset` is given, starter topology/worktree files (and rollover hook
+    templates, by default) are written into the profile source directory on
+    apply. Existing files are never overwritten with different content.
+    """
     home = _resolve_home(home_dir)
     profile_path = Path(profile_dir).expanduser().resolve()
+    preset_files: dict[str, str] = {}
+    effective_runtime: str | None = None
+    if preset is None:
+        if runtime is not None:
+            raise ProfileError("runtime requires a preset")
+        if include_rollover_hooks:
+            preset_files[ROLLOVER_HOOKS_REL_PATH] = (
+                json.dumps(render_starter_rollover_hooks(), indent=2) + "\n"
+            )
+    else:
+        # Fail closed before touching the filesystem.
+        try:
+            effective_runtime = resolve_runtime(preset, runtime)
+            preset_files = render_preset_files(
+                preset,
+                runtime=effective_runtime,
+                include_rollover_hooks=True if include_rollover_hooks is None else include_rollover_hooks,
+            )
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from exc
+    if preset_files and profile_path.is_dir():
+        for rel in preset_files:
+            escape = _symlink_or_escaping_component(profile_path, rel)
+            if escape is not None:
+                raise ProfileSafetyError(f"Refusing to write preset file {rel}: {escape}")
+        for rel, content in preset_files.items():
+            existing = profile_path / rel
+            if existing.exists() and (
+                not existing.is_file() or existing.read_text(encoding="utf-8") != content
+            ):
+                raise ProfileError(
+                    f"Refusing to overwrite existing {rel} in {profile_path}; remove it first"
+                )
     validation = validate_profile_dir(profile_path, home_dir=home)
+    if validation["valid"] and apply and preset_files:
+        for rel, content in preset_files.items():
+            target = profile_path / rel
+            if not target.exists():
+                _atomic_write_bytes(target, content.encode("utf-8"))
+        validation = validate_profile_dir(profile_path, home_dir=home)
     if not validation["valid"]:
         summary = "; ".join(validation["errors"])
         raise ProfileValidationError(
@@ -767,7 +854,7 @@ def init_profile(
     skipped_actions = [item for item in planned_actions if item["action"] == "skip"]
 
     if not apply:
-        return {
+        dry = {
             "applied": False,
             "dry_run": True,
             "profile_source": str(profile_path),
@@ -779,6 +866,9 @@ def init_profile(
             "applied_actions": [],
             "skipped_actions": skipped_actions,
         }
+        if preset is not None or preset_files:
+            dry.update(_preset_summary(preset, effective_runtime, preset_files))
+        return dry
 
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
@@ -898,7 +988,7 @@ def init_profile(
     }
     _atomic_write_json(manifest_path, manifest_payload)
 
-    return {
+    result = {
         "applied": True,
         "dry_run": False,
         "profile_source": str(profile_path),
@@ -911,6 +1001,9 @@ def init_profile(
         "skipped_actions": skipped_actions,
         "manifest": manifest_payload,
     }
+    if preset is not None or preset_files:
+        result.update(_preset_summary(preset, effective_runtime, preset_files))
+    return result
 
 
 def sync_profile(
