@@ -697,7 +697,7 @@ def audit_and_repair_workspace(
     Git owns worktree pruning, including its live and locked worktree guards.
     Each action is one issue; a prune action can contain multiple entries.
     """
-    from .harness_hooks import install_harness_hooks
+    from .universal_setup import setup_harnesses
 
     now = time.time() if now_epoch is None else now_epoch
     actions: list[dict[str, Any]] = []
@@ -821,14 +821,17 @@ def audit_and_repair_workspace(
                     doc = json.loads(target.read_text(encoding="utf-8"))
                     if not isinstance(doc, dict):
                         raise ValueError("Expected a JSON object")
-                kwargs = dict(home_dir=home, pitloop_bin=pitloop_bin,
-                              harnesses=[harness], exclude_paths=exclude_paths)
-                planned = install_harness_hooks(**kwargs, apply=False)["actions"][0]
+                # Audit against the unified installer so valid installs report no drift,
+                # PreToolUse matchers are checked, and legacy rollover handlers never return.
+                kwargs = dict(home_dir=home, pitloop_bin=pitloop_bin, harnesses=[harness],
+                              with_hooks=True, with_mcp=False, unified=True,
+                              exclude_paths=exclude_paths)
+                planned = setup_harnesses(**kwargs, apply=False)["actions"][0]
                 if not planned["changed"]:
                     continue
                 action["status"] = "would_repair"
                 if apply:
-                    repaired = install_harness_hooks(**kwargs, apply=True)["actions"][0]
+                    repaired = setup_harnesses(**kwargs, apply=True)["actions"][0]
                     action.update(status="repaired", repaired=True,
                                   backup_path=repaired["backup_path"])
                 actions.append(action)

@@ -77,8 +77,13 @@ def evaluate_pre_tool_use(
         if not isinstance(file_path, str) or not file_path:
             return allow("missing file path")
         candidates = [file_path]
-    elif tool_name in ("Bash", "shell", "Read") or (is_agy and tool_name == "run_command"):
-        command = tool_input.get("CommandLine" if is_agy else "command")
+    elif tool_name in ("Bash", "shell", "exec_command", "Read") or (is_agy and tool_name == "run_command"):
+        if is_agy:
+            command = tool_input.get("CommandLine")
+        else:
+            command = tool_input.get("command")
+            if command is None:
+                command = tool_input.get("cmd")  # Codex exec_command
         if isinstance(command, list):
             if not all(isinstance(part, str) for part in command):
                 return allow("invalid shell command")

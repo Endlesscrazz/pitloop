@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 from ocx.cli import main
 from ocx.schema import SQLITE_DDL
-from ocx.shunt import ShuntDecision
 from ocx.universal_hook import detect_harness_from_payload, handle_universal_hook
 from ocx.universal_setup import setup_harnesses
 
@@ -156,22 +155,26 @@ class CodexExecCommandTests(unittest.TestCase):
         payload = {"tool_name": "exec_command", "tool_input": {"cmd": "git status"}}
         self.assertEqual(detect_harness_from_payload(payload), "codex")
 
-    def test_exec_command_denied_emits_codex_block(self):
-        # The shunt guard decides what is denied; this test proves a bare exec_command
-        # payload is routed to the Codex response format when a denial occurs.
-        denial = ShuntDecision(False, "block_redirect", "exec_command", "big.txt", 401, "whole-file read")
+    def test_exec_command_cat_of_large_file_is_blocked_unmocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             database = root / "ocx.db"
             with contextlib.closing(sqlite3.connect(database)) as connection:
                 connection.executescript(SQLITE_DDL)
-            payload = {"tool_name": "exec_command", "tool_input": {"cmd": "cat big.txt"}}
-            with patch("ocx.universal_hook.evaluate_pre_tool_use", return_value=denial):
-                harness, result = handle_universal_hook(
-                    "pre-tool", payload, cwd=root, env={}, db_path=database)
-        self.assertEqual(harness, "codex")
-        self.assertEqual(result["decision"], "block")
-        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            big_file = root / "large_file.py"
+            big_file.write_text("".join(f"x_{i} = {i}\n" for i in range(450)))
+            payload = {"tool_name": "exec_command", "tool_input": {"cmd": f"cat {big_file}"}}
+            harness, result = handle_universal_hook(
+                "pre-tool", payload, cwd=root, env={}, db_path=database)
+            self.assertEqual(harness, "codex")
+            self.assertEqual(result["decision"], "block")
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            small_file = root / "small.py"
+            small_file.write_text("x = 1\n")
+            allowed_payload = {"tool_name": "exec_command", "tool_input": {"cmd": f"cat {small_file}"}}
+            _, allowed = handle_universal_hook(
+                "pre-tool", allowed_payload, cwd=root, env={}, db_path=database)
+            self.assertNotEqual(allowed.get("decision"), "block")
 
     def test_unified_codex_matcher_includes_exec_command(self):
         for unified in (True, False):

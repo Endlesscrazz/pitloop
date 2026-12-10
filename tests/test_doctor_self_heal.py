@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from ocx.doctor import audit_and_repair_workspace
-from ocx.harness_hooks import install_harness_hooks
+from ocx.universal_setup import setup_harnesses
 
 
 class DoctorSelfHealTests(unittest.TestCase):
@@ -158,11 +158,51 @@ class DoctorSelfHealTests(unittest.TestCase):
                 self.assertFalse(list(path.parent.glob("*.pre-pitloop-*")))
 
     def test_clean_repo_and_installed_hooks_are_healthy(self):
-        install_harness_hooks(home_dir=self.home, harnesses=["claude", "agy", "codex"], apply=True)
+        setup_harnesses(home_dir=self.home, harnesses=["claude", "agy", "codex"], with_mcp=False,
+                        unified=True, apply=True)
         report = self.audit()
         self.assertTrue(report["healthy"])
         self.assertEqual(report["issues_found"], 0)
         self.assertEqual(report["actions"], [])
+        # Applying the repair on a healthy install must also be a no-op.
+        self.assertEqual(self.audit(apply=True)["issues_found"], 0)
+
+    def test_repair_writes_unified_handlers_without_legacy_rollover(self):
+        path = self.hooks("claude")
+        self.audit(apply=True)
+        text = path.read_text()
+        self.assertIn("hook --event pre-tool", text)
+        self.assertIn("hook --event stop", text)
+        self.assertNotIn("rollover handle", text)
+
+    def test_drifted_codex_matcher_is_detected_and_repaired_without_duplicates(self):
+        setup_harnesses(home_dir=self.home, harnesses=["codex"], with_mcp=False,
+                        unified=True, apply=True)
+        path = self.home / ".codex/hooks.json"
+        healthy = json.loads(path.read_text())
+        drifted = json.loads(path.read_text())
+        entry = drifted["hooks"]["PreToolUse"][0]
+        entry["matcher"] = "|".join(m for m in entry["matcher"].split("|") if m != "exec_command")
+        self.assertNotIn("exec_command", entry["matcher"])
+        path.write_text(json.dumps(drifted))
+        dry = self.audit(harnesses=["codex"])
+        self.assertEqual(dry["issues_found"], 1)
+        self.assertEqual(dry["actions"][0]["kind"], "drifted_hooks")
+        self.assertEqual(dry["actions"][0]["status"], "would_repair")
+        self.assertEqual(json.loads(path.read_text()), drifted)
+        self.assertFalse(list(path.parent.glob("*.pre-pitloop-*")))
+        fixed = self.audit(apply=True, harnesses=["codex"])
+        action = fixed["actions"][0]
+        self.assertEqual(action["status"], "repaired")
+        self.assertTrue(Path(action["backup_path"]).is_file())
+        self.assertEqual(json.loads(Path(action["backup_path"]).read_text()), drifted)
+        repaired = json.loads(path.read_text())
+        self.assertIn("exec_command", repaired["hooks"]["PreToolUse"][0]["matcher"].split("|"))
+        self.assertEqual(repaired, healthy)
+        for event, entries in repaired["hooks"].items():
+            self.assertEqual(len(entries), 1, event)
+        self.assertNotIn("rollover handle", path.read_text())
+        self.assertEqual(self.audit(harnesses=["codex"])["issues_found"], 0)
 
     def test_explicit_harness_can_be_installed_and_empty_selection_is_empty(self):
         self.assertTrue(self.audit(apply=True, harnesses=[])["healthy"])
