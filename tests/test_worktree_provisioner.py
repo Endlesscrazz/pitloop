@@ -622,25 +622,75 @@ class WorktreeErgonomicsTests(ProvisionerTestCase):
         self.assertEqual((path / ".pitloop-ports.env").read_text(encoding="utf-8"),
                          "PORT_OFFSET=0\nPORT_BASE=8000\nAPP_PORT=8000\n")
 
-    def test_copy_git_identity_writes_worktree_scoped_config(self):
-        self.git("config", "user.name", "Synthetic Person")
-        self.git("config", "user.email", "person@example.invalid")
+    def use_global_identity(self, name="Synthetic Person", email="person@example.invalid"):
+        global_config = self.root.parent / "global.gitconfig"
+        global_config.write_text(f"[user]\n\tname = {name}\n\temail = {email}\n", encoding="utf-8")
+        self.environment["GIT_CONFIG_GLOBAL"] = str(global_config)
+        patcher = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def local(self, key, cwd=None):
+        found = subprocess.run(["git", "-C", str(cwd or self.root), "config", "--local", "--get", key],
+                               capture_output=True, text=True, env=self.environment)
+        return found.stdout.strip() if found.returncode == 0 else None
+
+    def worktree_config_extension(self, cwd=None):
+        found = subprocess.run(["git", "-C", str(cwd or self.root), "config", "--get",
+                                "extensions.worktreeConfig"],
+                               capture_output=True, text=True, env=self.environment)
+        return found.stdout.strip() if found.returncode == 0 else None
+
+    def test_copy_git_identity_copies_to_local_config_without_enabling_extension(self):
+        self.use_global_identity()
         self.write_config("copy_git_identity = true\n")
         path, _, _ = create_worktree(self.root, "task-a")
-        for key, value in (("user.name", "Synthetic Person"), ("user.email", "person@example.invalid")):
-            got = self.git("config", "--worktree", "--get", key, cwd=path).stdout.strip()
-            self.assertEqual(got, value)
-        # The main checkout config file keeps its own values and gains no duplicates.
-        self.assertEqual(self.git("config", "--local", "--get-all", "user.name").stdout.split("\n")[:-1],
-                         ["Synthetic Person"])
+        self.assertEqual(self.local("user.name", path), "Synthetic Person")
+        self.assertEqual(self.local("user.email", path), "person@example.invalid")
+        self.assertIsNone(self.worktree_config_extension())
+        self.assertIsNone(self.worktree_config_extension(path))
+
+    def test_copy_git_identity_does_not_enable_extension_with_core_worktree(self):
+        self.use_global_identity()
+        other = self.root.parent / "repo-core-worktree"
+        other.mkdir()
+        self.git("init", "-b", "main", cwd=other)
+        self.git("config", "core.worktree", str(other), cwd=other)
+        result = provisioner._copy_git_identity(other)
+        self.assertEqual(sorted(result["copied"]), ["user.email", "user.name"])
+        self.assertEqual(self.local("user.name", other), "Synthetic Person")
+        self.assertIsNone(self.worktree_config_extension(other))
+
+    def test_copy_git_identity_keeps_values_already_set_locally(self):
+        self.use_global_identity()
+        self.git("config", "user.name", "Local Person")
+        result = provisioner._copy_git_identity(self.root)
+        self.assertEqual(result["kept"], ["user.name"])
+        self.assertEqual(result["copied"], ["user.email"])
+        self.assertEqual(self.local("user.name"), "Local Person")
+        self.assertEqual(self.local("user.email"), "person@example.invalid")
+
+    def test_copy_git_identity_uses_worktree_scope_only_when_user_enabled_it(self):
+        self.use_global_identity()
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.write_config("copy_git_identity = true\n")
+        path, _, _ = create_worktree(self.root, "task-a")
+        scoped = subprocess.run(["git", "-C", str(path), "config", "--worktree", "--get", "user.name"],
+                                capture_output=True, text=True, env=self.environment)
+        self.assertEqual(scoped.stdout.strip(), "Synthetic Person")
+        self.assertIsNone(self.local("user.name"))
+        self.assertEqual(self.worktree_config_extension(), "true")
+
+    def test_copy_git_identity_without_identity_is_a_noop(self):
+        result = provisioner._copy_git_identity(self.root)
+        self.assertEqual(result["copied"], [])
+        self.assertIsNone(self.worktree_config_extension())
 
     def test_copy_git_identity_off_by_default(self):
-        self.git("config", "user.name", "Synthetic Person")
+        self.use_global_identity()
         self.write_config('env_links = [".env"]\n')
         path, _, _ = create_worktree(self.root, "task-a")
-        got = subprocess.run(["git", "-C", str(path), "config", "--worktree", "--get", "user.name"],
-                             capture_output=True, text=True, env=self.environment)
-        self.assertNotEqual(got.returncode, 0)
+        self.assertIsNone(self.local("user.name", path))
 
 
 class RegenerateTests(ProvisionerTestCase):

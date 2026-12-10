@@ -426,7 +426,12 @@ def _shared_uv_cache_dir() -> str:
 
 
 def _copy_git_identity(worktree_path: Path) -> dict[str, Any]:
-    """Copy the effective user.name/user.email into the worktree-scoped git config."""
+    """Copy the effective user.name/user.email into the repo's local git config.
+
+    A value that is already set in that scope is kept. The extensions.worktreeConfig switch is
+    never changed: git warns it breaks repos that set core.worktree or core.bare. When the user
+    already enabled it, the values go to the worktree-scoped config instead.
+    """
     def run(*arguments: str) -> subprocess.CompletedProcess[str]:
         return _git_output(worktree_path, *arguments)
 
@@ -437,18 +442,20 @@ def _copy_git_identity(worktree_path: Path) -> dict[str, Any]:
             values[key] = found.stdout.strip()
     if not values:
         return {"copied": [], "reason": "no_identity"}
-    # A plain --local write in a linked worktree would change the shared repo config.
-    if run("config", "--get", "extensions.worktreeConfig").stdout.strip().lower() != "true":
-        enabled = run("config", "extensions.worktreeConfig", "true")
-        if enabled.returncode != 0:
-            return {"copied": [], "error": (enabled.stderr or "git config failed").strip()}
-    copied = []
+    worktree_scoped = run("config", "--get", "extensions.worktreeConfig").stdout.strip().lower() == "true"
+    scope = "--worktree" if worktree_scoped else "--local"
+    copied: list[str] = []
+    kept: list[str] = []
     for key, value in values.items():
-        written = run("config", "--worktree", key, value)
+        if run("config", scope, "--get", key).stdout.strip():
+            kept.append(key)
+            continue
+        written = run("config", scope, key, value)
         if written.returncode != 0:
-            return {"copied": copied, "error": (written.stderr or "git config failed").strip()}
+            return {"copied": copied, "kept": kept, "scope": scope[2:],
+                    "error": (written.stderr or "git config failed").strip()}
         copied.append(key)
-    return {"copied": copied}
+    return {"copied": copied, "kept": kept, "scope": scope[2:]}
 
 
 def _skip(kind: str, path: str, reason: str) -> dict[str, str]:

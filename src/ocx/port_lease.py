@@ -7,12 +7,14 @@ only that lease row, so sibling worktrees keep their stacks.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -48,20 +50,29 @@ class PortLease:
     env_var: str
     compose_project: str
     env_exports: dict[str, str] = field(default_factory=dict)
+    created_at: str = ""
 
 
 def ensure_port_leases_schema(conn: sqlite3.Connection) -> None:
+    """Create the table and port index; commit only when the caller has no open transaction."""
     conn.execute(PORT_LEASES_DDL)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_port_leases_port ON port_leases(port)")
-    conn.commit()
+    if not conn.in_transaction:
+        conn.commit()
 
 
-def make_compose_project_name(project: str, task_id: str) -> str:
-    """Deterministic Compose-safe name: ``[a-z0-9_-]``, at most 63 chars, hash suffix."""
-    digest = hashlib.sha256(f"{project}\0{task_id}".encode("utf-8")).hexdigest()[:10]
+def make_compose_project_name(project: str, task_id: str, lease_token: str | None = None) -> str:
+    """Compose-safe name: ``[a-z0-9_-]``, at most 63 chars, hash suffix, optional lease token.
+
+    Without a token the name is deterministic for (project, task_id). A token makes every
+    lease generation distinct, so a late release cannot touch a replacement's stack.
+    """
+    token = re.sub(r"[^a-z0-9]", "", (lease_token or "").lower())
+    digest = hashlib.sha256(f"{project}\0{task_id}\0{token}".encode("utf-8")).hexdigest()[:10]
+    suffix = f"-{digest}" + (f"-{token}" if token else "")
     slug = re.sub(r"[^a-z0-9_-]+", "-", f"{project}-{task_id}".lower()).strip("-_") or "pitloop"
-    slug = slug[: _COMPOSE_MAX - len(digest) - 1].rstrip("-_") or "pitloop"
-    return f"{slug}-{digest}"
+    slug = slug[: _COMPOSE_MAX - len(suffix)].rstrip("-_") or "pitloop"
+    return f"{slug}{suffix}"
 
 
 def _loopback_port_is_free(port: int) -> bool:
@@ -79,16 +90,48 @@ def _lease_from_row(row: Sequence[Any]) -> PortLease:
         project=project, task_id=task_id, port=port, env_var=env_var,
         compose_project=compose_project,
         env_exports={env_var: str(port), "COMPOSE_PROJECT_NAME": compose_project},
+        created_at=row[5],
     )
 
 
-_SELECT = ("SELECT project, task_id, port, env_var, compose_project FROM port_leases "
-           "WHERE project = ? AND task_id = ?")
+_COLUMNS = "project, task_id, port, env_var, compose_project, created_at"
+_SELECT = f"SELECT {_COLUMNS} FROM port_leases WHERE project = ? AND task_id = ?"
+
+
+@contextmanager
+def _write_txn(conn: sqlite3.Connection) -> Iterator[None]:
+    """Write transaction: BEGIN IMMEDIATE when idle, else a savepoint inside the caller's one.
+
+    A caller's open transaction is never committed here, so it stays rollbackable.
+    """
+    if conn.in_transaction:
+        conn.execute("SAVEPOINT pitloop_port_lease")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK TO SAVEPOINT pitloop_port_lease")
+            conn.execute("RELEASE SAVEPOINT pitloop_port_lease")
+            raise
+        conn.execute("RELEASE SAVEPOINT pitloop_port_lease")
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    conn.commit()
 
 
 def get_port_lease(conn: sqlite3.Connection, project: str, task_id: str) -> PortLease | None:
-    ensure_port_leases_schema(conn)
-    row = conn.execute(_SELECT, (project, task_id)).fetchone()
+    """Read-only lookup: no DDL, no commit. A missing table means no lease."""
+    try:
+        row = conn.execute(_SELECT, (project, task_id)).fetchone()
+    except sqlite3.OperationalError as error:
+        if "no such table" in str(error).lower():
+            return None
+        raise
     return _lease_from_row(row) if row else None
 
 
@@ -103,51 +146,64 @@ def allocate_port_lease(
         raise ValueError(f"invalid port range: {port_range!r}")
     check = is_port_free or _loopback_port_is_free
     ensure_port_leases_schema(conn)
-    compose_project = make_compose_project_name(project, task_id)
     for _attempt in range(3):  # a lost race re-reads the table and tries again
-        # BEGIN IMMEDIATE takes the write lock first, so concurrent allocators serialize.
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(_SELECT, (project, task_id)).fetchone()
-            if row:
-                conn.commit()
-                return _lease_from_row(row)
-            leased = {int(r[0]) for r in conn.execute("SELECT port FROM port_leases")}
-            created_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-            for port in range(start, end + 1):
-                if port in leased or not check(port):
-                    continue
-                conn.execute(
-                    "INSERT INTO port_leases (project, task_id, port, env_var, compose_project, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (project, task_id, port, env_var, compose_project, created_at),
-                )
-                conn.commit()
-                return _lease_from_row((project, task_id, port, env_var, compose_project))
-            conn.rollback()
-            raise PortLeaseExhaustedError(f"no free port in {start}-{end} for {project}/{task_id}")
+            with _write_txn(conn):
+                row = conn.execute(_SELECT, (project, task_id)).fetchone()
+                if row:
+                    return _lease_from_row(row)
+                leased = {int(r[0]) for r in conn.execute("SELECT port FROM port_leases")}
+                created_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                compose_project = make_compose_project_name(project, task_id, secrets.token_hex(3))
+                for port in range(start, end + 1):
+                    if port in leased or not check(port):
+                        continue
+                    conn.execute(
+                        f"INSERT INTO port_leases ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)",
+                        (project, task_id, port, env_var, compose_project, created_at),
+                    )
+                    return _lease_from_row(
+                        (project, task_id, port, env_var, compose_project, created_at))
+                raise PortLeaseExhaustedError(
+                    f"no free port in {start}-{end} for {project}/{task_id}")
         except sqlite3.IntegrityError:
-            conn.rollback()  # another writer won the port or the pair; look again
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-    row = conn.execute(_SELECT, (project, task_id)).fetchone()
-    if row:
-        return _lease_from_row(row)
+            continue  # another writer won the port or the pair; look again
+    existing = get_port_lease(conn, project, task_id)
+    if existing:
+        return existing
     raise PortLeaseExhaustedError(f"could not lease a port in {start}-{end} for {project}/{task_id}")
 
 
 def release_port_lease(
     conn: sqlite3.Connection, project: str, task_id: str,
     *, teardown_cmd: Sequence[str] | None = None, runner: Callable[..., Any] | None = None,
-    run_compose_down: bool = True,
+    run_compose_down: bool = True, expected_lease: PortLease | None = None,
 ) -> dict[str, Any]:
-    """Tear down only this lease's compose project, then delete only this lease row."""
-    lease = get_port_lease(conn, project, task_id)
-    if lease is None:
-        return {"released": False, "compose_project": None, "port": None}
+    """Claim the exact lease row first; tear down its compose project only if the claim won.
+
+    ``expected_lease`` pins the lease generation the caller saw. When the row was already
+    released or replaced, nothing is deleted and no teardown runs.
+    """
+    unreleased = {"released": False, "compose_project": None, "port": None}
+    try:
+        with _write_txn(conn):
+            lease = expected_lease or get_port_lease(conn, project, task_id)
+            if lease is None:
+                return unreleased
+            if expected_lease is not None and (
+                    expected_lease.project != project or expected_lease.task_id != task_id):
+                return unreleased
+            cursor = conn.execute(
+                "DELETE FROM port_leases WHERE project = ? AND task_id = ? AND port = ? "
+                "AND compose_project = ? AND created_at = ?",
+                (project, task_id, lease.port, lease.compose_project, lease.created_at),
+            )
+            if cursor.rowcount != 1:
+                return unreleased
+    except sqlite3.OperationalError as error:
+        if "no such table" in str(error).lower():
+            return unreleased
+        raise
     argv: list[str] | None = None
     if teardown_cmd:
         argv = list(teardown_cmd)
@@ -164,7 +220,5 @@ def release_port_lease(
             teardown = {"ran": True, "argv": argv, "returncode": getattr(proc, "returncode", None)}
         except (OSError, subprocess.SubprocessError) as error:  # missing docker is not fatal
             teardown = {"ran": False, "argv": argv, "error": f"{type(error).__name__}: {error}"}
-    conn.execute("DELETE FROM port_leases WHERE project = ? AND task_id = ?", (project, task_id))
-    conn.commit()
     return {"released": True, "compose_project": lease.compose_project, "port": lease.port,
             "teardown": teardown}

@@ -1,8 +1,10 @@
 """Per-worktree port leases and scoped compose teardown."""
 
+from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -141,6 +143,110 @@ class ReleaseTests(unittest.TestCase):
         release_port_lease(self.conn, "proj", "task-a", run_compose_down=False)
         again = allocate_port_lease(self.conn, "proj", "task-c", port_range=RANGE, is_port_free=lambda p: True)
         self.assertEqual(again.port, self.a.port)
+
+
+
+class TransactionSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        self.conn.commit()
+
+    def unrelated_count(self):
+        return self.conn.execute("SELECT COUNT(*) FROM unrelated").fetchone()[0]
+
+    def test_get_port_lease_leaves_caller_transaction_rollbackable(self):
+        allocate_port_lease(self.conn, "proj", "t", port_range=RANGE, is_port_free=lambda p: True)
+        self.conn.execute("INSERT INTO unrelated VALUES (1)")
+        self.assertTrue(self.conn.in_transaction)
+        self.assertIsNotNone(get_port_lease(self.conn, "proj", "t"))
+        self.assertIsNone(get_port_lease(self.conn, "proj", "other"))
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.unrelated_count(), 0)
+
+    def test_get_port_lease_without_table_returns_none_and_creates_nothing(self):
+        self.conn.execute("INSERT INTO unrelated VALUES (1)")
+        self.assertIsNone(get_port_lease(self.conn, "proj", "t"))
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.unrelated_count(), 0)
+        tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertNotIn("port_leases", tables)
+
+    def test_ensure_schema_does_not_commit_open_transaction(self):
+        self.conn.execute("INSERT INTO unrelated VALUES (1)")
+        ensure_port_leases_schema(self.conn)
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.unrelated_count(), 0)
+
+    def test_allocate_and_release_inside_caller_transaction_roll_back_with_it(self):
+        ensure_port_leases_schema(self.conn)
+        self.conn.execute("INSERT INTO unrelated VALUES (1)")
+        lease = allocate_port_lease(self.conn, "proj", "t", port_range=RANGE, is_port_free=lambda p: True)
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.unrelated_count(), 0)
+        self.assertIsNone(get_port_lease(self.conn, "proj", "t"))
+        self.assertEqual(lease.port, 42000)
+
+
+class LeaseGenerationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = str(Path(directory.name) / "leases.db")
+        self.one = sqlite3.connect(self.path, timeout=10)
+        self.two = sqlite3.connect(self.path, timeout=10)
+        self.addCleanup(self.one.close)
+        self.addCleanup(self.two.close)
+        self.free = lambda port: True
+
+    def test_replacement_gets_distinct_compose_project_and_name_stays_safe(self):
+        first = allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        release_port_lease(self.one, "proj", "t", run_compose_down=False)
+        second = allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        self.assertNotEqual(first.compose_project, second.compose_project)
+        for lease in (first, second):
+            self.assertRegex(lease.compose_project, r"^[a-z0-9][a-z0-9_-]*$")
+            self.assertLessEqual(len(lease.compose_project), 63)
+        long = allocate_port_lease(self.one, "p" * 90, "t" * 90, port_range=RANGE, is_port_free=self.free)
+        self.assertLessEqual(len(long.compose_project), 63)
+        again = allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        self.assertEqual(again, second)
+
+    def test_delayed_release_neither_deletes_nor_tears_down_a_replacement(self):
+        stale = allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        first = release_port_lease(self.two, "proj", "t", runner=runner, expected_lease=stale)
+        self.assertTrue(first["released"])
+        replacement = allocate_port_lease(self.two, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        self.assertEqual(replacement.port, stale.port)  # same port, new generation
+        runner.reset_mock()
+        late = release_port_lease(self.one, "proj", "t", runner=runner, expected_lease=stale)
+        self.assertEqual(late, {"released": False, "compose_project": None, "port": None})
+        runner.assert_not_called()
+        self.assertEqual(get_port_lease(self.two, "proj", "t"), replacement)
+
+    def test_double_release_runs_teardown_once(self):
+        allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        self.assertTrue(release_port_lease(self.one, "proj", "t", runner=runner)["released"])
+        self.assertFalse(release_port_lease(self.two, "proj", "t", runner=runner)["released"])
+        runner.assert_called_once()
+
+    def test_row_is_claimed_before_teardown_runs(self):
+        allocate_port_lease(self.one, "proj", "t", port_range=RANGE, is_port_free=self.free)
+        seen = {}
+
+        def runner(argv, **kwargs):
+            seen["lease"] = get_port_lease(self.two, "proj", "t")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        release_port_lease(self.one, "proj", "t", runner=runner)
+        self.assertIsNone(seen["lease"])
 
 
 if __name__ == "__main__":
