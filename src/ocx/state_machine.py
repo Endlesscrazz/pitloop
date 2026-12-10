@@ -51,6 +51,7 @@ def list_goals_from_connection(
             g.project,
             g.wave_branch,
             g.planned_sessions,
+            g.owner_planner,
             COUNT(tg.task_id) AS total_linked,
             COALESCE(SUM(CASE
                 WHEN tg.task_id IS NOT NULL AND (tg.merged_at IS NOT NULL OR t.state = 'archived')
@@ -84,6 +85,7 @@ def list_goals_from_connection(
             title=str(row["title"]),
             project=row["project"],
             wave_branch=row["wave_branch"],
+            owner_planner=row["owner_planner"],
             planned=max(planned_sessions, total_linked),
             running=int(row["running_count"] or 0),
             ready=int(row["ready_count"] or 0),
@@ -160,6 +162,9 @@ class TaskStateMachine:
 
         self.connection.executescript(SQLITE_DDL)
         with self.connection:
+            goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
+            if "owner_planner" not in goal_columns:
+                self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
             cuts: dict[tuple[str, str], list[sqlite3.Row]] = {}
             for row in self.connection.execute(
                 "SELECT event_id, project, task_id, created_at FROM task_events WHERE from_state IS NULL"
@@ -685,6 +690,7 @@ class TaskStateMachine:
         project: str | None = None,
         wave_branch: str | None = None,
         planned_sessions: int = 0,
+        owner_planner: str | None = None,
         publish: bool = True,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -699,6 +705,7 @@ class TaskStateMachine:
         clean_title = title.strip()
         clean_project = project.strip() or None if isinstance(project, str) else None
         clean_wave = wave_branch.strip() or None if isinstance(wave_branch, str) else None
+        clean_owner = owner_planner.strip() or None if isinstance(owner_planner, str) else None
         timestamp = now_iso if now_iso is not None else _now_iso()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -709,9 +716,9 @@ class TaskStateMachine:
                 raise ValueError(f"Goal already exists: {goal_id}")
             self.connection.execute(
                 "INSERT INTO goals "
-                "(goal_id, title, project, wave_branch, planned_sessions, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
-                (goal_id, clean_title, clean_project, clean_wave, planned_sessions, timestamp, timestamp),
+                "(goal_id, title, project, wave_branch, planned_sessions, status, created_at, updated_at, owner_planner) "
+                "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (goal_id, clean_title, clean_project, clean_wave, planned_sessions, timestamp, timestamp, clean_owner),
             )
             row = self.connection.execute(
                 "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
@@ -735,6 +742,7 @@ class TaskStateMachine:
         wave_branch: str | None = None,
         planned_sessions: int | None = None,
         status: str | None = None,
+        owner_planner: str | None = None,
         publish: bool = True,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -761,10 +769,13 @@ class TaskStateMachine:
             )
             new_planned = planned_sessions if planned_sessions is not None else current["planned_sessions"]
             new_status = status if status is not None else current["status"]
+            new_owner = (
+                (owner_planner.strip() or None) if isinstance(owner_planner, str) else current["owner_planner"]
+            )
             self.connection.execute(
                 "UPDATE goals SET title = ?, project = ?, wave_branch = ?, "
-                "planned_sessions = ?, status = ?, updated_at = ? WHERE goal_id = ?",
-                (new_title, new_project, new_wave, new_planned, new_status, timestamp, goal_id),
+                "planned_sessions = ?, status = ?, owner_planner = ?, updated_at = ? WHERE goal_id = ?",
+                (new_title, new_project, new_wave, new_planned, new_status, new_owner, timestamp, goal_id),
             )
             row = self.connection.execute(
                 "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),

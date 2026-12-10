@@ -114,6 +114,7 @@ class GoalsRollupTests(unittest.TestCase):
                     "status",
                     "created_at",
                     "updated_at",
+                    "owner_planner",
                 ],
             )
 
@@ -426,6 +427,80 @@ class GoalsRollupTests(unittest.TestCase):
                 machine.link_task_to_goal("missing-goal", "repo-alpha", "t1")
             with self.assertRaises(TaskNotFoundError):
                 machine.link_task_to_goal("ok-id", "repo-alpha", "missing-task")
+
+    def test_owner_planner_create_update_cli_and_state_json(self) -> None:
+        code, out, _ = self._run_cli(["goal", "create", "g-own", "--title", "Owned", "--owner", "app-planner", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["owner_planner"], "app-planner")
+
+        code, _, _ = self._run_cli(["goal", "create", "g-free", "--title", "Unowned"])
+        self.assertEqual(code, 0)
+
+        code, out, _ = self._run_cli(["goal", "list"])
+        self.assertEqual(code, 0)
+        own_line = next(line for line in out.splitlines() if "g-own" in line)
+        free_line = next(line for line in out.splitlines() if "g-free" in line)
+        self.assertIn("owner=app-planner", own_line)
+        self.assertNotIn("owner=", free_line)
+
+        state = read_state(self.state_path)
+        assert state is not None
+        by_id = {g["goal_id"]: g for g in state["goals"]}
+        self.assertEqual(by_id["g-own"]["owner_planner"], "app-planner")
+        self.assertNotIn("owner_planner", by_id["g-free"])
+
+        code, out, _ = self._run_cli(["goal", "update", "g-free", "--owner", "infra-planner", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["owner_planner"], "infra-planner")
+        # Updating something else keeps the owner.
+        code, out, _ = self._run_cli(["goal", "update", "g-free", "--title", "Renamed", "--json"])
+        self.assertEqual(json.loads(out)["owner_planner"], "infra-planner")
+        state = read_state(self.state_path)
+        assert state is not None
+        by_id = {g["goal_id"]: g for g in state["goals"]}
+        self.assertEqual(by_id["g-free"]["owner_planner"], "infra-planner")
+
+    def test_goal_summary_omits_owner_planner_when_unset(self) -> None:
+        self.assertNotIn("owner_planner", GoalSummary(goal_id="a", title="A").to_dict())
+        self.assertEqual(
+            GoalSummary(goal_id="a", title="A", owner_planner="p").to_dict()["owner_planner"], "p",
+        )
+
+    def test_additive_migration_adds_owner_planner_to_older_db(self) -> None:
+        legacy = sqlite3.connect(self.db_path)
+        legacy.executescript(
+            """
+            CREATE TABLE goals (
+                goal_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project TEXT,
+                wave_branch TEXT,
+                planned_sessions INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO goals VALUES ('old-goal', 'Old', NULL, NULL, 2, 'active',
+                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
+        for _ in range(2):  # second open proves the migration is idempotent
+            with TaskStateMachine(self.db_path, self.state_path) as machine:
+                cols = [row[1] for row in machine.connection.execute("PRAGMA table_info(goals)")]
+                self.assertEqual(cols.count("owner_planner"), 1)
+                old = machine.get_goal("old-goal")
+                assert old is not None
+                self.assertIsNone(old["owner_planner"])
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            machine.update_goal("old-goal", owner_planner="legacy-planner")
+            summaries = machine.list_goals()
+            self.assertEqual(summaries[0].owner_planner, "legacy-planner")
+        state = read_state(self.state_path)
+        assert state is not None
+        self.assertEqual(state["goals"][0]["owner_planner"], "legacy-planner")
 
     def test_recut_archived_task_clears_old_goal_link_and_empty_goal_id_rejected(self) -> None:
         with TaskStateMachine(self.db_path, self.state_path) as machine:

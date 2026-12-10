@@ -806,6 +806,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             g_create.add_argument("--project", help="Optional project name")
             g_create.add_argument("--wave", dest="wave_branch", help="Optional wave integration branch")
             g_create.add_argument("--planned", dest="planned_sessions", type=int, default=0, help="Planned session count")
+            g_create.add_argument("--owner", dest="owner_planner", help="Optional owning planner name")
             g_create.add_argument("--json", action="store_true", help="Print JSON")
 
             g_update = goal_sub.add_parser("update", help="Update goal metadata or status")
@@ -816,6 +817,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             g_update.add_argument("--wave", dest="wave_branch", help="Updated wave integration branch")
             g_update.add_argument("--planned", dest="planned_sessions", type=int, default=None, help="Updated planned session count")
             g_update.add_argument("--status", choices=VALID_GOAL_STATUSES, help="Updated status (active|done|paused)")
+            g_update.add_argument("--owner", dest="owner_planner", help="Updated owning planner name")
             g_update.add_argument("--json", action="store_true", help="Print JSON")
 
             g_link = goal_sub.add_parser("link", help="Link an existing task to a goal")
@@ -1111,6 +1113,9 @@ def _format_goal_line(goal: dict[str, Any]) -> str:
     ]
     if failed:
         parts.append(f"{failed} failed")
+    owner = goal.get("owner_planner")
+    if owner:
+        parts.append(f"owner={owner}")
     return f"  {gid}: " + " · ".join(parts)
 
 
@@ -4718,11 +4723,14 @@ def _goal(arguments: argparse.Namespace) -> int:
                 project=arguments.project,
                 wave_branch=arguments.wave_branch,
                 planned_sessions=arguments.planned_sessions,
+                owner_planner=arguments.owner_planner,
             )
             if arguments.json:
                 print(json.dumps(goal, ensure_ascii=False))
             else:
                 meta = [f"planned={goal['planned_sessions']}"]
+                if goal.get("owner_planner"):
+                    meta.append(f"owner={goal['owner_planner']}")
                 if goal.get("project"):
                     meta.append(f"project={goal['project']}")
                 if goal.get("wave_branch"):
@@ -4738,13 +4746,15 @@ def _goal(arguments: argparse.Namespace) -> int:
                 wave_branch=arguments.wave_branch,
                 planned_sessions=arguments.planned_sessions,
                 status=arguments.status,
+                owner_planner=arguments.owner_planner,
             )
             if arguments.json:
                 print(json.dumps(goal, ensure_ascii=False))
             else:
+                owner_suffix = f" · owner={goal['owner_planner']}" if goal.get("owner_planner") else ""
                 print(
                     f"Updated goal {goal['goal_id']}: {goal['title']} · "
-                    f"status={goal['status']} · planned={goal['planned_sessions']}"
+                    f"status={goal['status']} · planned={goal['planned_sessions']}{owner_suffix}"
                 )
             return 0
 

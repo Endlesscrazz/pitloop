@@ -21,6 +21,11 @@ import {
   formatGoalCompact,
   formatGoalRows,
   filterGoalsForScope,
+  formatGoalRail,
+  formatGoalBar,
+  sortGoalsForRail,
+  formatBrandBadge,
+  formatFleetStatus,
 } from './format.ts'
 
 const GLOBAL = { role: 'global', project: null }
@@ -1212,5 +1217,158 @@ describe('filterGoalsForScope', () => {
     assert.deepEqual(filterGoalsForScope(snap, { role: 'project', project: null }), [])
     assert.deepEqual(filterGoalsForScope(snap, EXECUTOR), [])
     assert.deepEqual(filterGoalsForScope(null, GLOBAL), [])
+  })
+})
+
+describe('Option A mission strip helpers', () => {
+  const rg = (goal_id, overrides = {}) => ({
+    goal_id, title: goal_id, project: 'my-app', wave_branch: null,
+    planned: 8, running: 0, ready: 0, merged: 5, needs_you: 0, failed: 0, ...overrides,
+  })
+
+  describe('formatGoalBar', () => {
+    test('8-cell bar math at 0%, 50%, 62%, 100%', () => {
+      assert.deepEqual(formatGoalBar(0, 8), { bar: '░░░░░░░░', percent: 0 })
+      assert.deepEqual(formatGoalBar(4, 8), { bar: '▓▓▓▓░░░░', percent: 50 })
+      assert.deepEqual(formatGoalBar(5, 8), { bar: '▓▓▓▓▓░░░', percent: 62 })
+      assert.deepEqual(formatGoalBar(8, 8), { bar: '▓▓▓▓▓▓▓▓', percent: 100 })
+    })
+
+    test('only a finished goal fills every cell, and any progress fills at least one', () => {
+      assert.equal(formatGoalBar(99, 100).bar, '▓▓▓▓▓▓▓░')
+      assert.equal(formatGoalBar(1, 100).bar, '▓░░░░░░░')
+    })
+
+    test('planned 0 reads as 0% and merged above planned clamps to 100%', () => {
+      assert.deepEqual(formatGoalBar(0, 0), { bar: '░░░░░░░░', percent: 0 })
+      assert.deepEqual(formatGoalBar(9, 8), { bar: '▓▓▓▓▓▓▓▓', percent: 100 })
+    })
+  })
+
+  describe('sortGoalsForRail', () => {
+    test('open goals come before completed goals and keep their order within each group', () => {
+      const done1 = rg('done-1', { merged: 4, planned: 4 })
+      const open1 = rg('open-1')
+      const done2 = rg('done-2', { merged: 2, planned: 2 })
+      const live = rg('live-1', { merged: 3, planned: 3, running: 1 })
+      const stuck = rg('stuck-1', { merged: 3, planned: 3, needs_you: 1 })
+      const broken = rg('broken-1', { merged: 3, planned: 3, failed: 1 })
+      const ids = sortGoalsForRail([done1, open1, done2, live, stuck, broken]).map(g => g.goal_id)
+      assert.deepEqual(ids, ['open-1', 'live-1', 'stuck-1', 'broken-1', 'done-1', 'done-2'])
+    })
+
+    test('ignores invalid goals and tolerates missing input', () => {
+      assert.deepEqual(sortGoalsForRail(null), [])
+      assert.deepEqual(sortGoalsForRail(undefined), [])
+      assert.deepEqual(sortGoalsForRail([{ goal_id: '' }, rg('ok')]).map(g => g.goal_id), ['ok'])
+    })
+  })
+
+  describe('formatGoalRail', () => {
+    test('renders the documented example with owner', () => {
+      const line = formatGoalRail([rg('v2-launch', { owner_planner: 'app-planner' }), rg('b'), rg('c')], 0)
+      assert.equal(line, '[1/3] my-app · v2-launch  ▓▓▓▓▓░░░ 62% (5/8) · owner: app-planner')
+    })
+
+    test('returns null when no goal is in scope', () => {
+      assert.equal(formatGoalRail([], 0), null)
+      assert.equal(formatGoalRail(null, 0), null)
+      assert.equal(formatGoalRail(undefined, 3), null)
+    })
+
+    test('omits the [i/N] prefix for a single goal and the project when absent', () => {
+      assert.equal(formatGoalRail([rg('solo', { project: null, merged: 4 })], 0), 'solo  ▓▓▓▓░░░░ 50% (4/8)')
+    })
+
+    test('cycles with [1/N] prefix and wraps around in both directions', () => {
+      const goals = [rg('a'), rg('b'), rg('c')]
+      assert.match(formatGoalRail(goals, 0), /^\[1\/3\] my-app · a /)
+      assert.match(formatGoalRail(goals, 1), /^\[2\/3\] my-app · b /)
+      assert.match(formatGoalRail(goals, 2), /^\[3\/3\] my-app · c /)
+      assert.match(formatGoalRail(goals, 3), /^\[1\/3\] my-app · a /)
+      assert.match(formatGoalRail(goals, 7), /^\[2\/3\] my-app · b /)
+      assert.match(formatGoalRail(goals, -1), /^\[3\/3\] my-app · c /)
+      assert.match(formatGoalRail(goals, Number.NaN), /^\[1\/3\] my-app · a /)
+    })
+
+    test('selects from the sorted order so open goals are reached first', () => {
+      const goals = [rg('shipped', { merged: 8 }), rg('building')]
+      assert.match(formatGoalRail(goals, 0), /^\[1\/2\] my-app · building /)
+      assert.match(formatGoalRail(goals, 1), /^\[2\/2\] my-app · shipped  ▓▓▓▓▓▓▓▓ 100% \(8\/8\)/)
+    })
+
+    test('owner is shown only when set and never prints null', () => {
+      assert.ok(formatGoalRail([rg('a', { owner_planner: 'p1' })], 0).endsWith(' · owner: p1'))
+      for (const owner of [null, undefined, '', '   ']) {
+        const line = formatGoalRail([rg('a', { owner_planner: owner })], 0)
+        assert.ok(!line.includes('owner'), line)
+        assert.ok(!line.includes('null'), line)
+      }
+    })
+
+    test('truncates the name, never the progress or owner, when width is tight', () => {
+      const line = formatGoalRail([rg('a-very-long-goal-identifier-for-width', { owner_planner: 'app-planner' })], 0, 60)
+      assert.ok(Array.from(line).length <= 60, line)
+      assert.ok(line.includes('...'))
+      assert.ok(line.endsWith('▓▓▓▓▓░░░ 62% (5/8) · owner: app-planner'))
+    })
+
+    test('hard-truncates when even the tail does not fit', () => {
+      const line = formatGoalRail([rg('a', { owner_planner: 'app-planner' })], 0, 20)
+      assert.ok(Array.from(line).length <= 20, line)
+    })
+
+    test('control characters in names cannot break the line', () => {
+      const line = formatGoalRail([rg('a\nb', { project: 'p\tq', owner_planner: 'o\r\nw' })], 0)
+      assert.ok(!/[\n\r\t]/.test(line), JSON.stringify(line))
+    })
+  })
+
+  describe('owner_planner in state and card rows', () => {
+    const snapshot = owner => JSON.stringify({
+      version: 1, counts: {}, tasks: [],
+      goals: [rg('g1', owner === undefined ? {} : { owner_planner: owner })],
+    })
+
+    test('parseStateJson preserves owner_planner', () => {
+      assert.equal(parseStateJson(snapshot('app-planner')).goals[0].owner_planner, 'app-planner')
+      assert.equal(parseStateJson(snapshot(null)).goals[0].owner_planner, null)
+      assert.equal(parseStateJson(snapshot(undefined)).goals[0].owner_planner, undefined)
+    })
+
+    test('parseStateJson rejects a non-string owner_planner', () => {
+      assert.equal(parseStateJson(snapshot(42)), null)
+    })
+
+    test('formatGoalRows appends the owner only when set', () => {
+      assert.deepEqual(
+        formatGoalRows([rg('g1', { owner_planner: 'app-planner', planned: 5, merged: 2 })]),
+        ['g1 · 2/5 merged · 0 live · 0 ready · owner: app-planner'],
+      )
+      assert.deepEqual(
+        formatGoalRows([rg('g1', { owner_planner: null, planned: 5, merged: 2 })]),
+        ['g1 · 2/5 merged · 0 live · 0 ready'],
+      )
+    })
+  })
+
+  describe('badge and fleet status', () => {
+    test('brand badge names the profile or stays plain', () => {
+      assert.equal(formatBrandBadge('work'), 'PITLOOP [work]')
+      assert.equal(formatBrandBadge('personal'), 'PITLOOP [personal]')
+      assert.equal(formatBrandBadge(null), 'PITLOOP')
+      assert.equal(formatBrandBadge(undefined), 'PITLOOP')
+      assert.equal(formatBrandBadge('  '), 'PITLOOP')
+    })
+
+    test('fleet status shows live, ready, and needs-you without token clutter', () => {
+      assert.equal(formatFleetStatus(3, 1, 0), '● 3 live · ✓ 1 ready · ▲ 0 needs-you')
+      assert.equal(formatFleetStatus(0, 0, 0), '● idle · ✓ 0 ready · ▲ 0 needs-you')
+      assert.ok(!/tok|cache/.test(formatFleetStatus(2, 2, 2)))
+    })
+
+    test('formatTokenCompact stays available for the expanded card', () => {
+      assert.equal(formatTokenCompact({ today_total_tokens: 142_300, cache_hit_ratio: 0.76 }), '142k tok · 76% cache')
+    })
   })
 })

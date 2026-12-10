@@ -1,6 +1,23 @@
-import type { OcxGoalSummary, OcxStateSnapshot, OcxTask, OcxTaskState, OcxTelemetry, Scope } from '../types/index.d.ts'
+import type {
+  OcxGoalSummary as BaseGoalSummary,
+  OcxModState,
+  OcxStateSnapshot as BaseStateSnapshot,
+  OcxTask,
+  OcxTaskState,
+  OcxTelemetry,
+  Scope,
+} from '../types/index.d.ts'
 
 export type { Scope } from '../types/index.d.ts'
+/** Goal rollup as published in state.json; `owner_planner` is optional and absent on older snapshots. */
+export type OcxGoalSummary = BaseGoalSummary & { owner_planner?: string | null }
+type OcxStateSnapshot = Omit<BaseStateSnapshot, 'goals'> & { goals?: OcxGoalSummary[] | null }
+/** Mod view state: the shared state plus the Option A profile badge and goal-cycling cursor. */
+export type OcxModViewState = Omit<OcxModState, 'snapshot'> & {
+  snapshot: OcxStateSnapshot | null
+  goalIndex: number
+  profileName: string | null
+}
 export type ExpandedLine = {
   text: string
   tone: 'header' | 'needs_you' | 'failed' | 'ready' | 'running' | 'dim'
@@ -59,6 +76,7 @@ function isGoalSummary(value: unknown): value is OcxGoalSummary {
   if (typeof value.title !== 'string' || !value.title.trim()) return false
   if (value.project != null && typeof value.project !== 'string') return false
   if (value.wave_branch != null && typeof value.wave_branch !== 'string') return false
+  if (value.owner_planner != null && typeof value.owner_planner !== 'string') return false
   const intFields = ['planned', 'running', 'ready', 'merged', 'needs_you', 'failed'] as const
   return intFields.every(field => isNonNegativeSafeInt(value[field]))
 }
@@ -311,8 +329,74 @@ export function formatGoalRows(goals?: OcxGoalSummary[] | null, maxRows = 4): st
     if (goal.failed > 0) parts.push(`${goal.failed} failed`)
     const wave = goal.wave_branch ? singleLine(goal.wave_branch) : ''
     if (wave) parts.push(wave)
+    const owner = goal.owner_planner ? singleLine(goal.owner_planner) : ''
+    if (owner) parts.push(`owner: ${owner}`)
     return truncate(parts.join(' · '), 100)
   })
+}
+
+const RAIL_CELLS = 8
+
+function isGoalOpen(goal: OcxGoalSummary): boolean {
+  return goal.merged < goal.planned || goal.running > 0 || goal.needs_you > 0 || goal.failed > 0
+}
+
+/** Open goals first, finished goals last; the original order is kept inside each group. */
+export function sortGoalsForRail(goals?: OcxGoalSummary[] | null): OcxGoalSummary[] {
+  const valid = Array.isArray(goals) ? goals.filter(isGoalSummary) : []
+  return [...valid.filter(isGoalOpen), ...valid.filter(goal => !isGoalOpen(goal))]
+}
+
+/** Fixed-width goal progress bar: ▓ filled, ░ empty. Only a finished goal fills every cell. */
+export function formatGoalBar(merged: number, planned: number, cells = RAIL_CELLS): { bar: string; percent: number } {
+  const width = Math.max(1, Math.min(16, Math.floor(cells)))
+  const done = Math.max(0, Math.floor(merged))
+  const total = Math.max(Math.floor(planned), 1)
+  const clamped = Math.min(done, total)
+  let filled = Math.round((clamped * width) / total)
+  if (clamped > 0 && filled === 0) filled = 1
+  if (clamped < total && filled >= width) filled = width - 1
+  return {
+    bar: '▓'.repeat(filled) + '░'.repeat(width - filled),
+    percent: Math.floor((clamped * 100) / total),
+  }
+}
+
+/**
+ * Line 2 of the Option A mission strip: one goal at a time, e.g.
+ * `[1/3] my-app · v2-launch  ▓▓▓▓▓░░░ 62% (5/8) · owner: app-planner`.
+ * Returns null when no goal is in scope so the strip stays one line.
+ */
+export function formatGoalRail(goals: OcxGoalSummary[] | null | undefined, activeIndex: number, maxWidth = 100): string | null {
+  const sorted = sortGoalsForRail(goals)
+  if (sorted.length === 0) return null
+  const index = Number.isFinite(activeIndex) ? Math.trunc(activeIndex) : 0
+  const goal = sorted[((index % sorted.length) + sorted.length) % sorted.length]!
+  const { bar, percent } = formatGoalBar(goal.merged, goal.planned)
+  const project = goal.project ? singleLine(goal.project) : ''
+  const name = project ? `${project} · ${singleLine(goal.goal_id)}` : singleLine(goal.goal_id)
+  const owner = goal.owner_planner ? singleLine(goal.owner_planner) : ''
+  const prefix = sorted.length > 1 ? `[${(((index % sorted.length) + sorted.length) % sorted.length) + 1}/${sorted.length}] ` : ''
+  const tail = `  ${bar} ${percent}% (${goal.merged}/${goal.planned})${owner ? ` · owner: ${owner}` : ''}`
+  const width = limit(maxWidth, 100)
+  const room = width - Array.from(prefix + tail).length
+  if (room >= 8) return prefix + truncate(name, room) + tail
+  return truncate(prefix + name + tail, width)
+}
+
+/** Brand badge text: `PITLOOP [work]`, or plain `PITLOOP` when no profile matched. */
+export function formatBrandBadge(profileName?: string | null): string {
+  const name = typeof profileName === 'string' ? singleLine(profileName) : ''
+  return name ? `PITLOOP [${name}]` : 'PITLOOP'
+}
+
+/** Option A line 1 status: `● 3 live · ✓ 1 ready · ▲ 0 needs-you` (`● idle` when nothing runs). */
+export function formatFleetStatus(live: number, ready: number, needsYou: number): string {
+  return [
+    live > 0 ? `● ${live} live` : '● idle',
+    `✓ ${ready} ready`,
+    `▲ ${needsYou} needs-you`,
+  ].join(' · ')
 }
 
 export function formatMasterCalmStrip(

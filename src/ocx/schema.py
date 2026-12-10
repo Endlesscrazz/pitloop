@@ -756,9 +756,13 @@ class GoalSummary:
     merged: int = 0
     needs_you: int = 0
     failed: int = 0
+    owner_planner: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if payload.get("owner_planner") is None:
+            payload.pop("owner_planner", None)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1048,7 +1052,8 @@ CREATE TABLE IF NOT EXISTS goals (
     planned_sessions INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    owner_planner TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_goals (

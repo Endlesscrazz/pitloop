@@ -1,16 +1,20 @@
 import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
-import type { OcxModState, OcxTask } from '../types/index.d.ts'
-import type { PaneOwnerRecord } from './format'
+import type { OcxTask } from '../types/index.d.ts'
+import type { OcxModViewState as OcxModState, PaneOwnerRecord } from './format'
 import {
   detectScope,
   diffToasts,
   filterGoalsForScope,
   filterTasksForScope,
   formatAge,
+  formatBrandBadge,
+  formatFleetStatus,
+  formatGoalRail,
   formatGoalRows,
   formatMasterCalmStrip,
+  sortGoalsForRail,
   parseEpochMs,
   parseStateJson,
   selectAttentionTasks,
@@ -29,6 +33,8 @@ const INITIAL: OcxModState = {
   dismissedKeys: {},
   paneOwners: {},
   statePath: null,
+  profileName: null,
+  goalIndex: 0,
   lastMtimeMs: null,
   lastSize: null,
 }
@@ -182,7 +188,9 @@ function matchProfileByCwd(registry: ProfileRegistry, cwd: string, home: string)
   return best ? best.name : null
 }
 
-async function resolveProfileStatePath($: Api, home: string): Promise<string | null> {
+interface ResolvedState { statePath: string; profileName: string | null }
+
+async function resolveProfileStatePath($: Api, home: string): Promise<ResolvedState | null> {
   const configured = (await $.env.get('PITLOOP_PROFILES_PATH'))?.trim()
   const registryPath = configured ? expandHome(configured, home) : `${home}/.config/pitloop/profiles.toml`
   let registry: ProfileRegistry
@@ -210,19 +218,20 @@ async function resolveProfileStatePath($: Api, home: string): Promise<string | n
 
   const table = registry.profiles.get(name)!
   const statePath = stringSetting(table, 'state_path')
-  if (statePath) return expandHome(statePath, home)
+  if (statePath) return { statePath: expandHome(statePath, home), profileName: name }
   const dataDir = stringSetting(table, 'data_dir')
-  if (dataDir) return `${normalizePath(expandHome(dataDir, home))}/state.json`
-  return `${home}/.local/share/pitloop/profiles/${name}/state.json`
+  if (dataDir) return { statePath: `${normalizePath(expandHome(dataDir, home))}/state.json`, profileName: name }
+  return { statePath: `${home}/.local/share/pitloop/profiles/${name}/state.json`, profileName: name }
 }
 
-async function resolveStatePath($: Api): Promise<string | null> {
+/** Resolve where state.json lives and which profile (work, personal, ...) owns it; profileName is null for legacy paths. */
+async function resolveStatePath($: Api): Promise<{ statePath: string | null; profileName: string | null }> {
   const override = await $.env.get('OCX_STATE_PATH')
-  if (override && override.trim()) return override.trim()
+  if (override && override.trim()) return { statePath: override.trim(), profileName: null }
   const home = await $.env.get('HOME')
-  if (!home || !home.trim()) return null
+  if (!home || !home.trim()) return { statePath: null, profileName: null }
   const root = home.trim().replace(/\/+$/, '')
-  return (await resolveProfileStatePath($, root)) ?? `${root}/.local/share/ocx/state.json`
+  return (await resolveProfileStatePath($, root)) ?? { statePath: `${root}/.local/share/ocx/state.json`, profileName: null }
 }
 
 async function resolveOcxBin($: Api): Promise<string> {
@@ -297,8 +306,9 @@ async function loadSnapshot($: Api, force = false, allowNonMaster = false): Prom
 
     if (!statePath) {
       scope = await resolveScope($)
-      statePath = await resolveStatePath($)
-      await update($, view, latest => ({ ...latest, scope, statePath }))
+      const resolved = await resolveStatePath($)
+      statePath = resolved.statePath
+      await update($, view, latest => ({ ...latest, scope, statePath, profileName: resolved.profileName }))
       if (!isPlannerRole(scope.role)) {
         await $.ui.invalidate('ui.render')
       }
@@ -351,6 +361,17 @@ async function openCard($: Api): Promise<boolean> {
   await $.ui.invalidate('ui.render')
   const updated = await read($, view)
   return updated.expanded
+}
+
+/** Advance the goal rail to the next goal, wrapping modulo the goal count. */
+async function cycleGoal($: Api, count: number): Promise<void> {
+  if (count > 1) {
+    await update($, view, latest => ({
+      ...latest,
+      goalIndex: ((Math.trunc(latest.goalIndex ?? 0) % count) + count + 1) % count,
+    }))
+  }
+  await $.ui.invalidate('ui.render')
 }
 
 async function jumpToTask($: Api, task: OcxTask): Promise<string> {
@@ -462,8 +483,10 @@ export const register: Register = on => {
         await update($, view, latest => ({ ...latest, scope }))
         return next(event)
       }
-      const statePath = await resolveStatePath($)
-      await update($, view, latest => ({ ...latest, scope, statePath }))
+      const resolved = await resolveStatePath($)
+      await update($, view, latest => ({
+        ...latest, scope, statePath: resolved.statePath, profileName: resolved.profileName,
+      }))
       await refresh($)
       $.clock.every(5_000, () => refresh($))
     } catch {
@@ -527,6 +550,20 @@ export const register: Register = on => {
       return { text: await tellTask($, match, message), isTextDisplayOnly: true }
     }
 
+    if (sub === 'goal' || sub === 'goals') {
+      const action = tokens[1]?.toLowerCase()
+      if (action && action !== 'next') {
+        return { text: 'Usage: /ocx goal [next]', isTextDisplayOnly: true }
+      }
+      await refresh($, false, true)
+      const current = await read($, view)
+      const goals = sortGoalsForRail(filterGoalsForScope(current.snapshot, current.scope))
+      if (goals.length === 0) return { text: 'No goals in scope.', isTextDisplayOnly: true }
+      await cycleGoal($, goals.length)
+      const next = await read($, view)
+      return { text: formatGoalRail(goals, next.goalIndex) ?? 'No goals in scope.', isTextDisplayOnly: true }
+    }
+
     if ((!sub || ['open', 'card', 'details', 'expand', 'hide', 'toggle', 'show'].includes(sub)) &&
         !isPlannerRole((await read($, view)).scope.role)) {
       return { text: 'The OCX strip is unavailable in executor sessions. Use /ocx say, clear, jump, or sync here.', isTextDisplayOnly: true }
@@ -556,7 +593,7 @@ export const register: Register = on => {
     }
 
     return {
-      text: 'Use /ocx, /ocx open, /ocx clear [id], /ocx say <id> <msg>, /ocx jump <id>, or /ocx sync.',
+      text: 'Use /ocx, /ocx open, /ocx goal next, /ocx clear [id], /ocx say <id> <msg>, /ocx jump <id>, or /ocx sync.',
       isTextDisplayOnly: true,
     }
   })
@@ -583,36 +620,51 @@ export const register: Register = on => {
 
     const { Box, Text, Button } = $.ui.resolve(event)
     const columns = event.props?.bodyColumns ?? event.viewport?.columns ?? 100
-    const { statusText, tokenText, goalText } = formatMasterCalmStrip(
+    const { tokenText, goalText } = formatMasterCalmStrip(
       liveRunning,
       current.snapshot?.telemetry,
       readyCount,
       scopedGoals,
     )
+    // Option A mission strip: line 1 = fleet status, line 2 = one goal with progress. No token or usage text here.
+    const brandBadge = formatBrandBadge(current.profileName)
+    const goalRail = formatGoalRail(scopedGoals, current.goalIndex ?? 0, Math.min(100, Math.max(30, columns - 4)))
+    const goalButton = scopedGoals.length > 1 ? (
+      <Button
+        key="ocx-goal-next"
+        plain
+        dimColor
+        hotkey="g"
+        label="Next goal"
+        onPress={() => cycleGoal($, scopedGoals.length)}
+      >
+        <Text color={PALETTE.muted}>g:goal</Text>
+      </Button>
+    ) : null
 
     if (!current.expanded && urgent.length === 0) {
-      const [status, ...activity] = statusText.split(' · ')
       return (
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} gap={1}>
-          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
-            <Text backgroundColor={PALETTE.brandBg} color={PALETTE.brandFg} weight="semibold">
-              {' OCX '}
-            </Text>
-            <Text color={PALETTE.ready} wrap="truncate-end" maxLines={1}>{status}</Text>
-            <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{`· ${activity.join(' · ')}`}</Text>
-            {goalText && (
-              <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
-            )}
-            {tokenText && (
-              <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{`│ ${tokenText}`}</Text>
-            )}
+        <Box flexDirection="column" paddingX={1} gap={0}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+              <Text backgroundColor={PALETTE.brandBg} color={PALETTE.brandFg} weight="semibold">
+                {` ${brandBadge} `}
+              </Text>
+              <Text color={liveRunning > 0 ? PALETTE.live : PALETTE.ready} wrap="truncate-end" maxLines={1}>
+                {formatFleetStatus(liveRunning, readyCount, 0)}
+              </Text>
+            </Box>
+            <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+              <Text color={PALETTE.dim}>/ocx hide</Text>
+              {goalButton}
+              <Button key="ocx-open" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+                <Text color={PALETTE.muted}>o:card</Text>
+              </Button>
+            </Box>
           </Box>
-          <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
-            <Text color={PALETTE.dim}>/ocx hide</Text>
-            <Button key="ocx-open" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-              <Text color={PALETTE.muted}>▾</Text>
-            </Button>
-          </Box>
+          {goalRail && (
+            <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{goalRail}</Text>
+          )}
         </Box>
       )
     }
@@ -717,7 +769,7 @@ export const register: Register = on => {
       )
     }
 
-    // Collapsed attention strip, with goal progress and telemetry when the terminal has room.
+    // Collapsed attention strip (Option A): top urgent task on line 1, active goal rail on line 2.
     if (!current.expanded && top) {
       const topStyle = STATE_STYLE[top.state]
       const pillBg = failCount > 0 ? PALETTE.failBg : needsCount > 0 ? PALETTE.warnBg : PALETTE.brandBg
@@ -726,43 +778,46 @@ export const register: Register = on => {
       const showReason = columns >= 78
 
       return (
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} gap={1}>
-          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
-            <Text backgroundColor={pillBg} color={pillFg} weight="semibold">
-              {` ${urgent.length} ACTION `}
-            </Text>
-            {needsCount > 0 && <Text color={PALETTE.warn} weight="medium">{`▲ ${needsCount}`}</Text>}
-            {failCount > 0 && <Text color={PALETTE.fail} weight="medium">{`✕ ${failCount}`}</Text>}
-            <Text color={PALETTE.divider}>│</Text>
-            <Text color={PALETTE.ink} weight="medium" wrap="truncate-end" maxLines={1}>
-              {top.task_id}
-            </Text>
-            {showReason && (
-              <Text color={topStyle.color} wrap="truncate-end" maxLines={1}>
-                {reason}
+        <Box flexDirection="column" paddingX={1} gap={0}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+              {showReason && (
+                <Text color={PALETTE.brandFg} weight="semibold" wrap="truncate-end" maxLines={1}>{brandBadge}</Text>
+              )}
+              <Text backgroundColor={pillBg} color={pillFg} weight="semibold">
+                {` ${urgent.length} ACTION `}
               </Text>
-            )}
-            {goalText && (
-              <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{`│ ${goalText}`}</Text>
-            )}
-          </Box>
-          <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
-            {columns >= 92 && tokenText && (
-              <Text color={PALETTE.muted} wrap="truncate-end" maxLines={1}>{tokenText}</Text>
-            )}
-            {top.herdr_pane_id ? (
-              <Button key="ocx-top-jump" plain hotkey="1" label={`Jump ${top.herdr_pane_id}`} onPress={() => jumpToTask($, top)}>
-                <Text color={PALETTE.pane}>{`↗ ${top.herdr_pane_id}`}</Text>
+              {needsCount > 0 && <Text color={PALETTE.warn} weight="medium">{`▲ ${needsCount}`}</Text>}
+              {failCount > 0 && <Text color={PALETTE.fail} weight="medium">{`✕ ${failCount}`}</Text>}
+              <Text color={PALETTE.divider}>│</Text>
+              <Text color={topStyle.color} weight="bold" wrap="truncate-end" maxLines={1}>
+                {top.task_id}
+              </Text>
+              {showReason && (
+                <Text color={topStyle.color} wrap="truncate-end" maxLines={1}>
+                  {reason}
+                </Text>
+              )}
+            </Box>
+            <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+              {top.herdr_pane_id ? (
+                <Button key="ocx-top-jump" plain hotkey="1" label={`Jump ${top.herdr_pane_id}`} onPress={() => jumpToTask($, top)}>
+                  <Text color={PALETTE.pane}>{`1:↗ ${top.herdr_pane_id}`}</Text>
+                </Button>
+              ) : (
+                <Button key="ocx-top-clear" plain dimColor hotkey="c" label={`Clear ${top.task_id}`} onPress={() => dismissTask($, top)}>
+                  <Text color={PALETTE.muted}>c:clear</Text>
+                </Button>
+              )}
+              {goalButton}
+              <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
+                <Text color={PALETTE.muted}>o:card</Text>
               </Button>
-            ) : (
-              <Button key="ocx-top-clear" plain dimColor hotkey="c" label={`Clear ${top.task_id}`} onPress={() => dismissTask($, top)}>
-                <Text color={PALETTE.muted}>✕ clear</Text>
-              </Button>
-            )}
-            <Button key="ocx-expand" plain dimColor hotkey="o" label="Open OCX" onPress={() => openCard($)}>
-              <Text color={PALETTE.muted}>▾</Text>
-            </Button>
+            </Box>
           </Box>
+          {goalRail && (
+            <Text color={PALETTE.brandFg} wrap="truncate-end" maxLines={1}>{goalRail}</Text>
+          )}
         </Box>
       )
     }
