@@ -634,6 +634,16 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
             self.assertEqual(self.call(bash("git status"))[1], {})
             inspect.assert_not_called()
 
+    def test_pool_pane_protect_fails_closed_on_guardrail_exception(self):
+        cfg = self.guard_cfg(protect_pool_panes=True)
+        payload = {"tool_name": "Bash", "tool_input": {"command": "herdr --session side pane close w1:p32"}}
+        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+            "ocx.guardrails.evaluate_guardrails", side_effect=RuntimeError("boom"),
+        ):
+            _, result = self.call(payload)
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("pool-pane", result["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_guardrails_absent_or_all_disabled_keep_standalone_behaviour(self):
         self.assertEqual(self.call(self.read())[1]["decision"], "block")
         cfg = self.guard_cfg()

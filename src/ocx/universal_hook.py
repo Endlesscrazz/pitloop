@@ -418,20 +418,21 @@ def _guardrail_response(
         from .guardrails import evaluate_guardrails, format_guardrail_response
     except ImportError:
         return None  # guardrails module not merged yet: standalone mode
+    protect_pool = getattr(spec, "protect_pool_panes", False) is True
     try:
         extra: dict[str, Any] = {}
-        if getattr(spec, "protect_pool_panes", False) is True:
+        if protect_pool:
             extra = {"pool_tab": getattr(cfg, "default_pool_tab", "") or None,
                      "pool_session": getattr(cfg, "default_pool_session", "") or None}
         decision = evaluate_guardrails(payload, harness=harness, cwd=effective_cwd, spec=spec, **extra)
         if getattr(decision, "action", "allow") != "allow":
             return format_guardrail_response(decision, harness)
     except Exception as exc:
-        if secrets or git:
+        if secrets or git or protect_pool:
             return _fail_closed_denial(
                 harness,
                 f"Pitloop guardrail error ({type(exc).__name__}); denying because "
-                "secrets/git guardrails fail closed.",
+                "secrets/git/pool-pane guardrails fail closed.",
             )
     return None
 

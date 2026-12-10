@@ -370,7 +370,81 @@ def _secret_seg(seg: _Seg, cwd: Path) -> bool:
     return False
 
 
+_INERT_HEREDOC_CMDS = {"cat", "tee"}
+_QUOTED_HEREDOC = re.compile(
+    r"<<(-?)\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([^\s;&|<>()\n]+))"
+)
+
+
+def _strip_inert_quoted_heredocs(command: str) -> str:
+    """Drop inert literal bodies of quoted heredocs fed to plain cat/tee commands.
+
+    Quoted POSIX heredocs (<<'DELIM', <<"DELIM", <<\\DELIM) perform zero shell
+    expansion; when the receiving command is plain cat/tee (not piped, not inside
+    command substitution, and not a shell/interpreter), its body cannot execute
+    commands or expand secrets. The header line and any trailing commands stay
+    intact, and unclosed or unquoted heredocs are kept verbatim (fail closed).
+    """
+    if "<<" not in command or "\n" not in command:
+        return command
+    lines = command.split("\n")
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        out.append(line)
+        index += 1
+        if "<<" not in line or "$(" in line or "`" in line or "|" in line:
+            continue
+        # Only strip when every << on this line is a quoted heredoc (not <<< here-string or unquoted <<EOF).
+        raw_ops = re.findall(r"<<<?", line)
+        heredoc_ops = [op for op in raw_ops if op == "<<"]
+        matches = list(_QUOTED_HEREDOC.finditer(line))
+        if not heredoc_ops or len(matches) != len(heredoc_ops):
+            continue
+        segs = _build(_tokens(line))
+        heredoc_segs = [
+            seg for seg in segs
+            if any(tok == "<<" for tok in seg.tokens)
+            or any(pair == ("<", "<") for pair in zip(seg.tokens, seg.tokens[1:]))
+        ]
+        if not heredoc_segs:
+            continue
+        inert = True
+        for seg in heredoc_segs:
+            if seg.piped or seg.safe:
+                inert = False
+                break
+            eff, _, _ = _effective(seg.tokens)
+            cmd_idx = _cmd_index(eff)
+            if cmd_idx is None or Path(eff[cmd_idx]).name not in _INERT_HEREDOC_CMDS:
+                inert = False
+                break
+        if not inert:
+            continue
+        # Scan forward for every closing delimiter in order; if any is unclosed, keep verbatim.
+        cursor = index
+        closed = True
+        for match in matches:
+            strip_tabs = bool(match.group(1))
+            delim = match.group(2) or match.group(3) or match.group(4) or ""
+            found_end = None
+            for scan in range(cursor, len(lines)):
+                candidate = lines[scan].lstrip("\t") if strip_tabs else lines[scan]
+                if candidate == delim:
+                    found_end = scan + 1
+                    break
+            if found_end is None:
+                closed = False
+                break
+            cursor = found_end
+        if closed:
+            index = cursor
+    return "\n".join(out)
+
+
 def _secret_command(command: str, cwd: Path) -> bool:
+    command = _strip_inert_quoted_heredocs(command)
     # Backtick capture is not parsed; fail closed and ask for $(...).
     if re.search(r"\x60\s*(?:op\s+(?:read|item\s+get|signin)|az\s+keyvault\s+secret"
                  r"|gcloud\s+secrets\s+versions\s+access)", command):
@@ -406,6 +480,7 @@ def _commit_identity(cwd: Path, inline_email: str, dynamic: bool, domain: str,
 
 def _git_decision(command: str, cwd: Path, spec: GuardrailsSpec) -> GuardrailDecision:
     """Check every git segment; a deny anywhere beats an ask, and an ask beats allow."""
+    command = _strip_inert_quoted_heredocs(command)
     pending: GuardrailDecision | None = None
     for part in _segments(_tokens(command)):
         try:
@@ -690,6 +765,8 @@ def _herdr_pane_closes(command: str, _depth: int = 0) -> list[tuple[str | None, 
 
     The target is "--current" when no pane id is given.
     """
+    if _depth == 0:
+        command = _strip_inert_quoted_heredocs(command)
     found: list[tuple[str | None, str]] = []
     masked, bodies = _mask_backticks(command)
     if bodies and _depth >= 4:

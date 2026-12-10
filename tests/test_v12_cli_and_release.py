@@ -197,15 +197,17 @@ class CalibrateCliTests(CliBase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_versions_agree_at_1_2_0(self) -> None:
+    def test_versions_stay_in_sync_at_or_above_1_2_0(self) -> None:
         import ocx
         import pitloop
 
-        self.assertEqual(ocx.__version__, "1.2.0")
-        self.assertEqual(pitloop.__version__, "1.2.0")
+        version = ocx.__version__
+        self.assertEqual(pitloop.__version__, version)
+        parts = tuple(int(piece) for piece in version.split(".")[:3])
+        self.assertGreaterEqual(parts, (1, 2, 0))
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertRegex(pyproject, re.compile(r'^version = "1\.2\.0"$', re.M))
-        self.assertIn("**Current Release:** `v1.2.0`", (ROOT / "PLAN.md").read_text(encoding="utf-8"))
+        self.assertRegex(pyproject, re.compile(rf'^version = "{re.escape(version)}"$', re.M))
+        self.assertIn(f"**Current Release:** `v{version}`", (ROOT / "PLAN.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

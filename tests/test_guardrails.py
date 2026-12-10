@@ -1059,3 +1059,28 @@ class GuardrailTests(unittest.TestCase):
             def missing(cmd, **kwargs):
                 raise FileNotFoundError("herdr")
             self.assertEqual(self.pool_decision("herdr pane close w9:p99", missing).rule, "pool_pane_protect")
+
+    def test_inert_quoted_heredocs_allow_literal_code_but_keep_unsafe_heredocs_denied(self):
+        spec = GuardrailsSpec(secrets_enabled=True, git_enabled=True, protect_pool_panes=True)
+        # Quoted heredoc into plain cat/tee carries literal text (no shell expansion, no execution).
+        safe_heredocs = (
+            "cat > tests/test_sample.py <<'PY'\ndef count(env):\n    return env.sql('SELECT 1')\nassert count(env) == 0\nPY",
+            "cat <<\"PY\" > tests/test_sample.py\ndef http(env):\n    pass\nPY",
+            "cat <<-'PY' > tests/test_sample.py\ndef count(env):\n\tPY",
+            "tee tests/test_sample.py <<\\PY\ndef count(env):\n    return 1\nPY",
+        )
+        for command in safe_heredocs:
+            self.check_all({"command": command}, spec)
+        # Shell execution, pipes, unquoted heredocs, unclosed heredocs, bad headers, and trailing cmds stay denied.
+        unsafe_heredocs = (
+            "bash <<'SH'\nenv\nSH",
+            "cat <<'SH' | bash\nenv\nSH",
+            "cat > out.py <<PY\necho $(op read op://vault/item/field)\nPY",
+            "cat > out.py <<PY\nop read op://vault/item/field\nPY",
+            "cat > out.py <<'PY'\ndef count(env): pass\nPY\nenv",
+            "cat > out.py <<'PY'\ndef count(env): pass",
+            "cat .env > out.py <<'PY'\nhello\nPY",
+            "eval \"$(cat <<'PY'\nenv\nPY\n)\"",
+        )
+        for command in unsafe_heredocs:
+            self.check_all({"command": command}, spec, "secrets")
