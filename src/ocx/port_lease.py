@@ -185,6 +185,11 @@ def release_port_lease(
     released or replaced, nothing is deleted and no teardown runs.
     """
     unreleased = {"released": False, "compose_project": None, "port": None}
+    if conn.in_transaction and (teardown_cmd or run_compose_down):
+        raise RuntimeError(
+            "release_port_lease with external teardown cannot run inside an open transaction; "
+            "commit/rollback first or pass run_compose_down=False"
+        )
     try:
         with _write_txn(conn):
             lease = expected_lease or get_port_lease(conn, project, task_id)

@@ -193,6 +193,38 @@ class TransactionSafetyTests(unittest.TestCase):
         self.assertEqual(lease.port, 42000)
 
 
+class ReleaseInsideTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.lease = allocate_port_lease(self.conn, "proj", "t", port_range=RANGE,
+                                         is_port_free=lambda p: True)
+        self.conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        self.conn.execute("INSERT INTO unrelated VALUES (1)")
+        self.assertTrue(self.conn.in_transaction)
+
+    def test_external_teardown_inside_open_transaction_is_refused(self):
+        for kwargs in ({}, {"run_compose_down": True}, {"teardown_cmd": ["make", "down"],
+                                                         "run_compose_down": False}):
+            runner = Mock()
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(RuntimeError):
+                    release_port_lease(self.conn, "proj", "t", runner=runner, **kwargs)
+                runner.assert_not_called()
+                self.assertEqual(get_port_lease(self.conn, "proj", "t"), self.lease)
+        self.assertTrue(self.conn.in_transaction)
+
+    def test_db_only_release_inside_open_transaction_rolls_back_cleanly(self):
+        runner = Mock()
+        result = release_port_lease(self.conn, "proj", "t", runner=runner, run_compose_down=False)
+        self.assertTrue(result["released"])
+        runner.assert_not_called()
+        self.assertTrue(self.conn.in_transaction)
+        self.assertIsNone(get_port_lease(self.conn, "proj", "t"))
+        self.conn.rollback()
+        self.assertEqual(get_port_lease(self.conn, "proj", "t"), self.lease)
+
+
 class LeaseGenerationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
