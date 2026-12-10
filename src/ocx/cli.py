@@ -77,6 +77,7 @@ from .contracts import (
 from .critic import (
     CriticError,
     DEFAULT_MAX_DIFF_CHARS,
+    HARD_MAX_ROUNDS,
     MAX_AUTO_ROUNDS,
     default_max_rounds_for_tier,
     RoundCapError,
@@ -170,7 +171,9 @@ from .state_machine import (
     TaskNotFoundError,
     TaskStateMachine,
     VALID_GOAL_STATUSES,
+    is_task_accepted_for_head,
     list_goals_from_connection,
+    mark_task_goal_merged,
 )
 from .worktree import (
     WorktreeError,
@@ -329,6 +332,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("watch", "Legacy polling loop (retired once tasks run via ocx cut/run)"),
         ("cut", "Create an isolated git worktree, contract, prompt, and queued SQLite task"),
         ("update", "Update --allow, --acceptance, --tier, or --model on an existing task"),
+        ("amend", "Amend a task's allowed paths, acceptance, or base with an audited reason (SQLite + .ocx.json)"),
         ("run", "Launch Claude Code or Codex in-place or into the 8-pane executor pool (--pool)"),
         ("pool", "Inspect free and busy slots in the configured executor pool tabs"),
         ("event", "Record an explicit task state transition and publish state.json immediately"),
@@ -407,6 +411,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--json", action="store_true", help="Print state.json")
         elif name == "status":
             command.add_argument("--project", help="Filter tasks to one project")
+            command.add_argument("--all", action="store_true", help="Show every task, including ready_to_merge rows older than 48h")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "use":
             command.add_argument("target", nargs="?", default=None, help="Harness (claude, codex, agy) or model ID; sets executor and reviewer")
@@ -462,6 +467,16 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--base", help="Update base ref or commit SHA")
             command.add_argument("--tier", type=int, choices=(1, 2, 3), help="Update risk tier")
             command.add_argument("--model", help="Update default model override")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "amend":
+            command.add_argument("task_id", help="Existing task identifier")
+            command.add_argument("--project", help="Project name when needed to disambiguate")
+            command.add_argument("--allow", action="append", help="Replace allowed paths in full (repeatable; cannot combine with --add-allow)")
+            command.add_argument("--add-allow", action="append", help="Add allowed paths to the existing list (repeatable)")
+            command.add_argument("--acceptance", help="Set the acceptance command")
+            command.add_argument("--base-sha", help="Set the base commit SHA")
+            command.add_argument("--base-ref", help="Set the base ref")
+            command.add_argument("--reason", required=True, help="Why the contract changes (recorded in task_events)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "run":
             command.add_argument("task_id", help="Task identifier created with ocx cut")
@@ -535,7 +550,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--model", help="Override critic model")
             command.add_argument("--force", action="store_true", help="Force AI critic even on Tier 1 tasks")
             command.add_argument("--round", dest="round_override", type=int, help="Explicit round number when continuing prior external reviews")
-            command.add_argument("--max-rounds", type=int, default=None, help="Override round cap (defaults by tier: Tier 2=2, Tier 3=3)")
+            command.add_argument("--max-rounds", type=int, default=None, help="Override round cap, 1..3 (defaults by tier: Tier 2=2, Tier 3=3; a lower configured cap still applies; >3 needs --override)")
             command.add_argument("--exclude", action="append", default=[], help="Glob path excluded from Stage 2 prose diff (repeatable; evidence/** excluded by default)")
             command.add_argument("--full-diff", action="store_true", help="Review the full base-to-head diff on later rounds")
             command.add_argument("--include-evidence", action="store_true", help="Include evidence/** and *.snap files in Stage 2 prose diff")
@@ -543,7 +558,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--override", dest="override_reason", help="Explicit human override reason for round > max")
             command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files")
             command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor critic in code")
-            command.add_argument("--timeout", type=_positive_interval, default=180.0)
+            command.add_argument("--timeout", type=_positive_interval, default=None, help="Critic timeout in seconds (default 300; 600 with --full-diff)")
             command.add_argument("--dry-run", action="store_true", help="Print review plan without invoking critic CLI")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "accept":
@@ -1230,20 +1245,60 @@ def _status(arguments: argparse.Namespace) -> int:
     if not tasks:
         print("No active tasks" + (f" for {arguments.project}." if arguments.project else "."))
         return 0
-    rows = [("STATE", "PROJECT", "TASK", "EXECUTOR", "SUMMARY")]
-    rows.extend(
-        tuple(str(task.get(key) or "") for key in (
-            "state", "project", "task_id", "executor", "summary"
-        ))
-        for task in tasks
-    )
-    widths = [max(len(row[index]) for row in rows) for index in range(4)]
-    for row in rows:
-        print("  ".join(
-            value.ljust(widths[index]) if index < 4 else value
-            for index, value in enumerate(row)
-        ))
+    hidden_stale = 0
+    if not getattr(arguments, "all", False):
+        visible: list[dict[str, Any]] = []
+        reference = _utc_now()
+        for task in tasks:
+            if _is_stale_ready_to_merge(task, reference):
+                hidden_stale += 1
+            else:
+                visible.append(task)
+        tasks = visible
+    if tasks:
+        rows = [("STATE", "PROJECT", "TASK", "EXECUTOR", "SUMMARY")]
+        rows.extend(
+            tuple(str(task.get(key) or "") for key in (
+                "state", "project", "task_id", "executor", "summary"
+            ))
+            for task in tasks
+        )
+        widths = [max(len(row[index]) for row in rows) for index in range(4)]
+        for row in rows:
+            print("  ".join(
+                value.ljust(widths[index]) if index < 4 else value
+                for index, value in enumerate(row)
+            ))
+    if hidden_stale:
+        print(f"(+{hidden_stale} stale ready_to_merge >48h hidden; pass --all to view)")
     return 0
+
+
+_STALE_READY_HOURS = 48
+
+
+def _utc_now() -> datetime:
+    """Live UTC clock; tests patch this to inject time."""
+    return datetime.now(timezone.utc)
+
+
+def _parse_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
+def _is_stale_ready_to_merge(task: dict[str, Any], reference: datetime) -> bool:
+    if task.get("state") != "ready_to_merge":
+        return False
+    stamp = _parse_utc(task.get("last_event_at"))
+    if stamp is None:
+        return False
+    return (reference - stamp).total_seconds() > _STALE_READY_HOURS * 3600
 
 
 def _executor_split(by_executor: dict[str, int]) -> tuple[int, int]:
@@ -1816,6 +1871,48 @@ def _update(arguments: argparse.Namespace) -> int:
             f"acceptance={updated.acceptance_cmd!r}"
         )
     return 0
+
+def _amend(arguments: argparse.Namespace) -> int:
+    reason = (arguments.reason or "").strip()
+    if not reason:
+        raise ValueError("--reason must be non-empty")
+    if arguments.allow and arguments.add_allow:
+        raise ValueError("Use either --allow (replace in full) or --add-allow (append), not both.")
+    if not (arguments.allow or arguments.add_allow or arguments.acceptance is not None
+            or arguments.base_sha or arguments.base_ref):
+        raise ValueError("Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, or --base-ref.")
+    with _open_machine(arguments.db, arguments.state_out) as machine:
+        task = machine.find_task(arguments.task_id, project=arguments.project)
+        wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
+        git_dir = wt if wt.is_dir() else Path(task.repo_root)
+        for flag, value in (("--base-sha", arguments.base_sha), ("--base-ref", arguments.base_ref)):
+            if value:
+                resolved = subprocess.run(
+                    ["git", "-C", str(git_dir), "rev-parse", "--verify", f"{value}^{{commit}}"],
+                    capture_output=True, text=True,
+                )
+                if resolved.returncode != 0:
+                    raise VerificationError(f"Cannot resolve {flag} {value!r} in {git_dir}")
+        updated, diff = machine.amend_task_contract(
+            task.project,
+            task.task_id,
+            reason=reason,
+            allowed_paths=tuple(arguments.allow) if arguments.allow else None,
+            add_allowed_paths=tuple(arguments.add_allow) if arguments.add_allow else None,
+            acceptance_cmd=arguments.acceptance,
+            base_sha=arguments.base_sha,
+            base_ref=arguments.base_ref,
+            contract_path=wt.parent / f"{task.task_id}.ocx.json",
+        )
+    if arguments.json:
+        print(json.dumps({"task": updated.to_dict(), "amendment": diff}, ensure_ascii=False))
+    else:
+        print(
+            f"Amended {updated.project}/{updated.task_id} · allow={list(updated.allowed_paths)} "
+            f"acceptance={updated.acceptance_cmd!r} base={updated.base_ref}@{(updated.base_sha or '-')[:12]} · {reason}"
+        )
+    return 0
+
 
 def _run(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -2699,12 +2796,25 @@ def _review(arguments: argparse.Namespace) -> int:
         else:
             next_round = min_next_round
 
+        default_cap = default_max_rounds_for_tier(task.tier)
+        cap_source = "config" if tier_cap != default_cap else "default"
+        explicit_round_cap = False
         if arguments.max_rounds is not None:
-            if int(arguments.max_rounds) < 1:
+            requested_cap = int(arguments.max_rounds)
+            if requested_cap < 1:
                 raise ValueError("--max-rounds must be a positive integer")
-            effective_max_rounds = min(int(arguments.max_rounds), tier_cap)
+            if requested_cap > HARD_MAX_ROUNDS and not has_override:
+                raise ValueError(
+                    f"--max-rounds {requested_cap} exceeds the hard cap ({HARD_MAX_ROUNDS}); "
+                    "pass --override '<reason>' to authorize more"
+                )
+            effective_max_rounds = requested_cap
+            explicit_round_cap = True
         else:
             effective_max_rounds = tier_cap
+        review_timeout = arguments.timeout
+        if review_timeout is None:
+            review_timeout = 600.0 if getattr(arguments, "full_diff", False) else 300.0
 
         prior_review = latest_non_error_review(prior_reviews)
         diff_start_sha, review_mode, prior_head_sha, prior_blockers = base_sha, "full", None, ()
@@ -2773,8 +2883,13 @@ def _review(arguments: argparse.Namespace) -> int:
         if next_round > effective_max_rounds and not (
             arguments.override_reason and arguments.override_reason.strip()
         ):
+            if effective_max_rounds < HARD_MAX_ROUNDS:
+                raise_hint = f"pass --max-rounds {min(effective_max_rounds + 1, HARD_MAX_ROUNDS)} or --override"
+            else:
+                raise_hint = "pass --override"
             raise RoundCapError(
-                f"Review round {next_round} exceeds automated cap ({effective_max_rounds} for tier {task.tier}). "
+                f"Review round {next_round} exceeds automated cap ({effective_max_rounds} for tier {task.tier}) "
+                f"from {'--max-rounds' if explicit_round_cap else cap_source}; {raise_hint}. "
                 'Use pitloop accept <task_id> --reason "<named checks>", git reset and redesign, or --override "<reason>".'
             )
 
@@ -2804,13 +2919,14 @@ def _review(arguments: argparse.Namespace) -> int:
             override_reason=arguments.override_reason,
             max_diff_chars=arguments.max_diff_chars,
             frame_text=frame_text,
-            timeout_sec=arguments.timeout,
+            timeout_sec=review_timeout,
             custom_harnesses=cfg.harnesses,
             prior_blockers=prior_blockers, review_mode=review_mode, prior_head_sha=prior_head_sha,
             excluded_paths=excluded_paths, exclude_globs=effective_excludes,
             changed_files=reviewable_files,
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
             enforce_opposite_vendor=effective_enforce,
+            allow_explicit_up_to_hard_cap=explicit_round_cap,
         )
         review_id = save_critic_review(
             machine.connection, report, diff_chars=len(diff_text),
@@ -2850,7 +2966,8 @@ def _review(arguments: argparse.Namespace) -> int:
                 )
 
         target_state, target_reason = next_state_from_critic(
-            report, max_rounds=effective_max_rounds, tier=task.tier
+            report, max_rounds=effective_max_rounds, tier=task.tier,
+            allow_explicit_up_to_hard_cap=explicit_round_cap,
         )
         updated = machine.transition_task(
             task.project,
@@ -2924,6 +3041,8 @@ def _review(arguments: argparse.Namespace) -> int:
             f"blockers={len(report.blockers)} notes={len(report.notes)} · state={updated.state}\n"
             f"  [receipt] {receipt_target} (sha256={receipt_sha256})"
         )
+        if report.verdict == "error":
+            print(f"  [error] {report.summary}", file=sys.stderr)
         if report.downgraded_count:
             print(f"  {report.downgraded_count} excluded-path blocker(s) auto-downgraded to notes.")
         for item in report.blockers:
@@ -2966,10 +3085,18 @@ def _accept(arguments: argparse.Namespace) -> int:
         ), task=task)
         if task.state == "failed":
             task = machine.transition_task(task.project, task.task_id, "running", source="accept:planner", reason="Preparing named-check acceptance")
-        updated = machine.transition_task(
-            task.project, task.task_id, "ready_to_merge", source="accept:planner",
-            reason=f"Accepted on named checks (downgraded {downgraded_blockers} blocker(s)): {reason}",
+        accepted_event_id = machine.record_accepted_event(
+            task.project, task.task_id, reason=reason, head_sha=head_sha,
+            downgraded_blockers=downgraded_blockers,
         )
+        try:
+            updated = machine.transition_task(
+                task.project, task.task_id, "ready_to_merge", source="accept:planner",
+                reason=f"Accepted on named checks (downgraded {downgraded_blockers} blocker(s)): {reason}",
+            )
+        except Exception:
+            machine.discard_event(accepted_event_id)
+            raise
     review_metadata.update({
         "accepted_on_named_checks": True, "accept_reason": reason,
         "accepted_at": datetime.now(timezone.utc).isoformat(),
@@ -4104,11 +4231,35 @@ def _tell(arguments: argparse.Namespace) -> int:
         wait=arguments.wait,
         timeout_sec=arguments.timeout,
     )
+    task_state: str | None = None
+    if ok:
+        task_state = _tell_mark_running(arguments)
     if arguments.json:
-        print(json.dumps({"ok": ok, "pane_id": pane_id, "message": message}, ensure_ascii=False))
+        payload: dict[str, Any] = {"ok": ok, "pane_id": pane_id, "message": message}
+        if task_state is not None:
+            payload["task_state"] = task_state
+        print(json.dumps(payload, ensure_ascii=False))
     else:
         print(message, file=sys.stdout if ok else sys.stderr)
     return 0 if ok else 1
+
+
+def _tell_mark_running(arguments: argparse.Namespace) -> str | None:
+    """After a delivered message, show the task as live work so the Stop hook reports the turn."""
+    if not arguments.db.exists():
+        return None
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            task = machine.find_task(arguments.task_id, project=arguments.project)
+            if task.state not in ("needs_you", "ready_to_merge", "failed"):
+                return task.state
+            moved = machine.transition_task(
+                task.project, task.task_id, "running", source="tell",
+                reason="Message delivered via pitloop tell",
+            )
+            return moved.state
+    except (TaskNotFoundError, InvalidTransitionError, ValueError, sqlite3.Error):
+        return None
 
 
 def _logs(arguments: argparse.Namespace) -> int:
@@ -4549,6 +4700,7 @@ def _queue(arguments: argparse.Namespace) -> int:
         raise ValueError("Provide at least one task ID in --tasks")
     with _open_machine(arguments.db, arguments.state_out) as machine:
         entries: list[tuple[str, str, str | None]] = []
+        queued_projects: list[tuple[str, str]] = []
         proj_name = arguments.project
         for tid in task_ids:
             t = machine.find_task(tid, project=arguments.project)
@@ -4575,23 +4727,49 @@ def _queue(arguments: argparse.Namespace) -> int:
                 reviews = list_critic_reviews(machine.connection, t.project, t.task_id)
                 matching_reviews = [r for r in reviews if r.get("head_sha") == cand_sha]
                 latest_review = max(matching_reviews, key=lambda r: int(r.get("review_id", 0))) if matching_reviews else None
-                if latest_review is None or latest_review.get("verdict") != "approve":
+                review_ok = latest_review is not None and latest_review.get("verdict") == "approve"
+                if not review_ok and not is_task_accepted_for_head(machine.connection, t.project, t.task_id, cand_sha):
                     latest_verdict = latest_review.get("verdict") if latest_review else "none"
                     raise MergeQueueError(
-                        f"Task {t.project}/{t.task_id} (Tier {t.tier}) latest critic verdict on {cand_sha[:12]} is {latest_verdict!r} (must be 'approve')"
+                        f"Task {t.project}/{t.task_id} (Tier {t.tier}) latest critic verdict on {cand_sha[:12]} is {latest_verdict!r} "
+                        "(must be 'approve', or accepted via 'pitloop accept' on this exact head)"
                     )
             proj_name = t.project
+            queued_projects.append((t.task_id, t.project))
             entries.append((t.task_id, cand_sha, t.acceptance_cmd))
 
-        report = run_wave_merge_queue(
-            resolved_repo,
-            wave_branch=arguments.wave_branch,
-            base_ref=arguments.base,
-            task_candidates=entries,
-            reset=bool(getattr(arguments, "reset", False)),
-            conn=machine.connection,
-            project=proj_name,
-        )
+        project_by_task = dict(queued_projects)
+
+        def _stamp(task_ids: list[str]) -> None:
+            with machine.connection:
+                for stamped_id in task_ids:
+                    if stamped_id in project_by_task:
+                        mark_task_goal_merged(machine.connection, project_by_task[stamped_id], stamped_id)
+            machine.publish_state()
+
+        try:
+            report = run_wave_merge_queue(
+                resolved_repo,
+                wave_branch=arguments.wave_branch,
+                base_ref=arguments.base,
+                task_candidates=entries,
+                reset=bool(getattr(arguments, "reset", False)),
+                conn=machine.connection,
+                project=proj_name,
+            )
+        except MergeQueueError:
+            # Earlier candidates stay merged on the wave branch when a later one rolls back.
+            landed: list[str] = []
+            for queued_id, queued_sha, _acceptance in entries:
+                try:
+                    if is_branch_merged(resolved_repo, queued_sha, arguments.wave_branch):
+                        landed.append(queued_id)
+                except WorktreeError:
+                    continue
+            if landed:
+                _stamp(landed)
+            raise
+        _stamp([*report.merged_tasks, *report.skipped_already_merged])
     if arguments.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False))
     else:
@@ -6250,6 +6428,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _cut(arguments)
     if arguments.command == "update":
         return _update(arguments)
+    if arguments.command == "amend":
+        return _amend(arguments)
     if arguments.command == "run":
         return _run(arguments)
     if arguments.command == "pool":

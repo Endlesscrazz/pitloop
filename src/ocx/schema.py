@@ -45,7 +45,7 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "reviewing": frozenset({"ready_to_merge", "held", "running", "needs_you", "failed", "archived"}),
     "needs_you": frozenset({"running", "verifying", "reviewing", "ready_to_merge", "held", "failed", "archived"}),
     "failed": frozenset({"running", "held", "needs_you", "archived"}),
-    "ready_to_merge": frozenset({"running", "reviewing", "held", "needs_you", "archived"}),
+    "ready_to_merge": frozenset({"running", "verifying", "reviewing", "held", "needs_you", "archived"}),
     "held": frozenset({"running", "verifying", "reviewing", "ready_to_merge", "needs_you", "failed", "archived"}),
     "archived": frozenset(),
 }

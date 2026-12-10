@@ -235,6 +235,34 @@ def check_worktree_removable(
     }
 
 
+def _branch_delete_flag(
+    repo_root: Path, branch: str, base_ref: str, *, force: bool, strict_base_ref: bool,
+) -> str:
+    """Pick `git branch` delete mode: `-d` checks ancestry against HEAD, which is wrong for `--into <ref>`.
+
+    When the caller targets a ref other than HEAD, re-prove ancestry against that ref and only then
+    use `-D`. A branch that is not an ancestor of the target is never force-deleted here.
+    """
+    if force:
+        return "-D"
+    try:
+        base_sha = resolve_ref_sha(repo_root, base_ref)
+    except WorktreeError:
+        return "-d"
+    head_sha = resolve_ref_sha(repo_root, "HEAD")
+    if not strict_base_ref and base_sha == head_sha:
+        return "-d"
+    if _git(
+        repo_root, "merge-base", "--is-ancestor", resolve_ref_sha(repo_root, branch), base_sha,
+        allowed_codes=(0, 1),
+    ).returncode != 0:
+        raise WorktreeError(
+            ["git", "-C", str(repo_root), "branch", "-d", branch],
+            f"Branch {branch} is not merged into {base_ref}",
+        )
+    return "-D"
+
+
 def remove_worktree(
     repo_root: Path, worktree_path: Path, *, branch: str | None = None,
     base_ref: str = "main", force: bool = False, delete_branch: bool = True,
@@ -270,7 +298,7 @@ def remove_worktree(
             raise WorktreeError(command, f"Cannot remove sidecar {sidecar}: {error}") from error
     deleted_branch = False
     if delete_branch and branch_exists:
-        _git(repo_root, "branch", "-D" if force else "-d", branch)
+        _git(repo_root, "branch", _branch_delete_flag(repo_root, branch, base_ref, force=force, strict_base_ref=strict_base_ref), branch)
         deleted_branch = True
     _git(repo_root, "worktree", "prune")
     return {"removed_worktree": path_exists, "deleted_branch": deleted_branch, "branch": branch}

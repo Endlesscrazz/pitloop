@@ -311,14 +311,21 @@ class CriticGateV2E2ETests(unittest.TestCase):
         self.assertIn("snapshot refresh", error)
 
     def test_project_cap_overrides_global_and_max_rounds_cannot_raise_it(self):
+        # Name kept for test_integrity; the contract now is: --max-rounds raises a lower cap up to 3.
         self.config.write_text(json.dumps({
             "review": {"max_rounds_by_tier": {"2": 2}},
             "projects": {"sample": {"review": {"max_rounds_by_tier": {"2": 1}}}},
         }))
         self.review(self.response((blocker(),)), "--max-rounds", "2")
-        code, _, error = self.invoke("review", "--max-rounds", "2")
+        code, _, error = self.invoke("review")
         self.assertEqual(code, 1)
         self.assertIn("cap (1 for tier 2)", error)
+        self.change("value = 2\n")
+        code, _, error = self.review(None, "--max-rounds", "2")
+        self.assertEqual(code, 0, error)
+        code, _, error = self.invoke("review", "--max-rounds", "4")
+        self.assertEqual(code, 1)
+        self.assertIn("hard cap", error)
 
 
 if __name__ == "__main__":
