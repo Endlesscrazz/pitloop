@@ -18,7 +18,17 @@ import tempfile
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
-from ocx.profile_manager import ProfileError, init_profile, profile_status, validate_profile_dir
+from ocx.profile_manager import (
+    MANIFEST_REL_PATH,
+    ProfileError,
+    _load_manifest,
+    _resolve_home,
+    _resolve_link_target,
+    _sha256_symlink_target,
+    init_profile,
+    profile_status,
+    validate_profile_dir,
+)
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -208,6 +218,100 @@ def _head_sha(runner: Runner, repo: Path) -> str | None:
         return None
 
 
+def _assert_no_escaping_symlinks(checkout: Path) -> None:
+    """Fail closed if any symlink in the checkout resolves outside the checkout root.
+
+    The profile manager reads rule/config files by following links, so a link such
+    as rules/global.md -> ../../.ssh/key would copy host secrets into managed files.
+    """
+    root = checkout.resolve()
+    escaping: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(checkout):
+        current = Path(dirpath)
+        if current == checkout:
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in sorted(dirnames + filenames):
+            entry = current / name
+            if not entry.is_symlink():
+                continue
+            rel = entry.relative_to(checkout)
+            try:
+                resolved = entry.resolve()
+            except (OSError, RuntimeError):
+                escaping.append(f"{rel} (unresolvable link)")
+                continue
+            if not resolved.is_relative_to(root):
+                escaping.append(f"{rel} -> {os.readlink(entry)}")
+    if escaping:
+        raise BootstrapError(
+            "Refusing profile checkout with symlinks that escape its root: " + ", ".join(escaping)
+        )
+
+
+def _remap_path_str(value: str, old_root: str, new_root: str) -> str:
+    if value == old_root:
+        return new_root
+    if value.startswith(old_root + os.sep):
+        return new_root + value[len(old_root):]
+    return value
+
+
+def _remap_report(value: Any, old_root: str, new_root: str) -> Any:
+    if isinstance(value, str):
+        return _remap_path_str(value, old_root, new_root)
+    if isinstance(value, dict):
+        return {k: _remap_report(v, old_root, new_root) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_remap_report(v, old_root, new_root) for v in value]
+    return value
+
+
+def _replan_skill_symlink(item: dict[str, Any], prior: dict[str, Any] | None) -> dict[str, Any]:
+    """Re-derive a skill symlink plan item for its dest_dir target.
+
+    Mirrors the skill-symlink branch of the profile manager's planner so a dry-run
+    preview matches what apply=True would plan against dest_dir.
+    """
+    desired = item["source"]
+    desired_path = Path(desired)
+    target = Path(item["path"])
+    out = dict(item, sha256_after=_sha256_symlink_target(desired))
+    if item["action"] == "skip" and item["reason"] == "symlink_to_managed_target":
+        return out
+    if not os.path.lexists(target):
+        return dict(out, action="create", reason=None, existed_before=False, sha256_before=None)
+    if target.is_symlink():
+        current_hash = _sha256_symlink_target(os.readlink(target))
+        if _resolve_link_target(target) == desired_path:
+            if prior is None:
+                return dict(out, action="skip", reason="exists_unowned", existed_before=True, sha256_before=current_hash)
+            return dict(out, action="unchanged", reason=None, existed_before=True, sha256_before=current_hash)
+        if prior is not None and prior.get("existed_before") is False:
+            return dict(out, action="update", reason=None, existed_before=True, sha256_before=current_hash)
+    return dict(out, action="skip", reason="exists_unowned", existed_before=True, sha256_before=None)
+
+
+def _preview_for_dest(
+    report: dict[str, Any], *, preview_root: Path, dest: Path, home: Path | None
+) -> dict[str, Any]:
+    """Map a temp-clone dry-run report onto dest_dir so it matches an apply=True plan."""
+    mapped = _remap_report(report, str(preview_root.resolve()), str(dest.resolve()))
+    manifest = _load_manifest(_resolve_home(home) / MANIFEST_REL_PATH)
+    prior_by_path: dict[str, dict[str, Any]] = {}
+    for entry in (manifest or {}).get("entries", []):
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            prior_by_path[entry["path"]] = entry
+    planned = [
+        _replan_skill_symlink(item, prior_by_path.get(item["path"]))
+        if item.get("kind") == "skill_symlink"
+        else item
+        for item in mapped.get("planned_actions", [])
+    ]
+    mapped["planned_actions"] = planned
+    mapped["skipped_actions"] = [item for item in planned if item["action"] == "skip"]
+    return mapped
+
+
 def _doctor_summary(
     *, runner: Runner, dest: Path, target_home: Path | None, sync_report: dict[str, Any]
 ) -> dict[str, Any]:
@@ -290,11 +394,9 @@ def bootstrap_profile_from_git(
                 ["clone", "--depth", "1", "--", _clone_url(safe_source), str(preview)],
                 what="clone (preview)",
             )
-            sync_report = init_profile(preview, home_dir=home, apply=False)
-        if sync_report.get("planned_actions"):
-            warnings.append(
-                "Preview used a temporary clone; on apply, skill symlinks point into dest_dir"
-            )
+            _assert_no_escaping_symlinks(preview)
+            raw_report = init_profile(preview, home_dir=home, apply=False)
+            sync_report = _preview_for_dest(raw_report, preview_root=preview, dest=dest, home=home)
         return BootstrapResult(
             source=safe_source,
             dest_dir=str(dest),
@@ -325,6 +427,7 @@ def bootstrap_profile_from_git(
         _git(runner, ["-C", str(dest), "pull", "--ff-only"], what="pull --ff-only")
         action = "update"
 
+    _assert_no_escaping_symlinks(dest)
     sync_report = init_profile(dest, home_dir=home, apply=True)
     doctor_report = (
         _doctor_summary(runner=runner, dest=dest, target_home=home, sync_report=sync_report)

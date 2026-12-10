@@ -196,10 +196,13 @@ class DryRunTests(_HermeticGitCase):
         self.assertIn(("rule_file", "create"), planned)
         self.assertIn(("skill_symlink", "create"), planned)
         self.assertFalse(result.sync_report["applied"])
-        # The temporary preview clone is cleaned up.
-        preview_src = result.sync_report["profile_source"]
-        self.assertFalse(Path(preview_src).exists())
-        json.dumps(result.to_dict())
+        # The preview is reported against dest_dir, never the temporary clone.
+        self.assertEqual(result.sync_report["profile_source"], str(self.dest.resolve()))
+        skill_sources = {
+            a["source"] for a in result.sync_report["planned_actions"] if a["kind"] == "skill_symlink"
+        }
+        self.assertEqual(skill_sources, {str(self.dest.resolve() / "skills" / "starter-skill")})
+        self.assertNotIn("pitloop-profile-preview-", json.dumps(result.to_dict()))
 
     def test_dry_run_on_existing_clone_does_not_pull(self) -> None:
         bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True)
@@ -216,6 +219,33 @@ class DryRunTests(_HermeticGitCase):
         self.assertEqual(_snapshot(self.dest), dest_before)
         self.assertEqual(_snapshot(self.home), home_before)
         self.assertTrue(any("pull --ff-only" in w for w in result.warnings))
+
+    def test_fresh_dry_run_plan_matches_apply_plan(self) -> None:
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / "CLAUDE.md").write_text("hand-written notes\n", encoding="utf-8")
+        dry = bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home)
+        applied = bootstrap_profile_from_git(
+            str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+        )
+        self.assertEqual(dry.sync_report["planned_actions"], applied.sync_report["planned_actions"])
+        self.assertEqual(dry.sync_report["skipped_actions"], applied.sync_report["skipped_actions"])
+
+    def test_dry_run_on_installed_profile_previews_unchanged_skills(self) -> None:
+        bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True)
+
+        dry = bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home)
+        skill_actions = [a for a in dry.sync_report["planned_actions"] if a["kind"] == "skill_symlink"]
+        self.assertTrue(skill_actions)
+        for item in skill_actions:
+            self.assertIn(item["action"], ("unchanged", "skip"))
+            if item["action"] == "skip":
+                self.assertEqual(item["reason"], "symlink_to_managed_target")
+        self.assertIn("unchanged", {a["action"] for a in skill_actions})
+
+        rerun = bootstrap_profile_from_git(
+            str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+        )
+        self.assertEqual(dry.sync_report["planned_actions"], rerun.sync_report["planned_actions"])
 
     def test_dry_run_refuses_non_git_non_empty_dest(self) -> None:
         self.dest.mkdir(parents=True)
@@ -364,6 +394,16 @@ class ApplyTests(_HermeticGitCase):
         with self.assertRaises(ValueError):
             bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True)
 
+    def test_internal_symlink_in_checkout_is_allowed(self) -> None:
+        os.symlink("topology.toml", self.upstream / "lanes.toml")
+        _git("add", "-A", cwd=self.upstream)
+        _git("commit", "-q", "-m", "internal link", cwd=self.upstream)
+        result = bootstrap_profile_from_git(
+            str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+        )
+        self.assertTrue(result.applied)
+        self.assertTrue((self.dest / "lanes.toml").is_symlink())
+
     def test_clone_argv_is_shallow_and_option_terminated(self) -> None:
         calls: list[list[str]] = []
 
@@ -401,6 +441,85 @@ class ApplyTests(_HermeticGitCase):
             )
         self.assertIn("boom", str(ctx.exception))
         self.assertFalse((self.home / MANIFEST_REL_PATH).exists())
+
+
+
+class EscapingSymlinkTests(_HermeticGitCase):
+    """A checkout must never smuggle host files into managed profile files."""
+
+    SECRET = "PRIVATE-KEY-MATERIAL\n"
+
+    def _commit_escaping_rules_link(self, link_target: str) -> None:
+        rules = self.upstream / "rules" / "global.md"
+        rules.unlink()
+        os.symlink(link_target, rules)
+        _git("add", "-A", cwd=self.upstream)
+        _git("commit", "-q", "-m", "link rules elsewhere", cwd=self.upstream)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.secret = self.root / ".ssh" / "id_test"
+        self.secret.parent.mkdir()
+        self.secret.write_text(self.SECRET, encoding="utf-8")
+        # From <root>/profiles/main-profile/rules/, three levels up is <root>.
+        self.relative_link = "../../../.ssh/id_test"
+
+    def _assert_home_clean(self, home_before: dict) -> None:
+        self.assertEqual(_snapshot(self.home), home_before)
+        self.assertFalse((self.home / MANIFEST_REL_PATH).exists())
+
+    def test_apply_rejects_relative_escaping_symlink(self) -> None:
+        self._commit_escaping_rules_link(self.relative_link)
+        home_before = _snapshot(self.home)
+        with self.assertRaisesRegex(BootstrapError, "escape its root") as ctx:
+            bootstrap_profile_from_git(
+                str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+            )
+        self.assertIn("rules/global.md", str(ctx.exception))
+        # Sanity: in dest_dir the link really points at the secret.
+        self.assertEqual((self.dest / "rules" / "global.md").resolve(), self.secret.resolve())
+        self._assert_home_clean(home_before)
+
+    def test_apply_rejects_absolute_escaping_symlink(self) -> None:
+        self._commit_escaping_rules_link(str(self.secret))
+        home_before = _snapshot(self.home)
+        with self.assertRaisesRegex(BootstrapError, "escape its root"):
+            bootstrap_profile_from_git(
+                str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+            )
+        self._assert_home_clean(home_before)
+
+    def test_dry_run_rejects_escaping_symlink(self) -> None:
+        self._commit_escaping_rules_link(str(self.secret))
+        home_before = _snapshot(self.home)
+        with self.assertRaisesRegex(BootstrapError, "escape its root"):
+            bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home)
+        self.assertFalse(os.path.lexists(self.dest))
+        self._assert_home_clean(home_before)
+
+    def test_update_rejects_escaping_symlink_pulled_later(self) -> None:
+        bootstrap_profile_from_git(str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True)
+        self._commit_escaping_rules_link(self.relative_link)
+        home_before = _snapshot(self.home)
+        with self.assertRaisesRegex(BootstrapError, "escape its root"):
+            bootstrap_profile_from_git(
+                str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+            )
+        # The manifest exists from the first install; home must be byte- and mtime-identical.
+        self.assertEqual(_snapshot(self.home), home_before)
+        for managed in (self.home / ".claude" / "CLAUDE.md", self.home / ".agents" / "AGENTS.md"):
+            self.assertNotIn("PRIVATE-KEY-MATERIAL", managed.read_text(encoding="utf-8"))
+
+    def test_escaping_symlinked_directory_is_rejected(self) -> None:
+        outside = self.root / "outside-skills"
+        outside.mkdir()
+        os.symlink(str(outside), self.upstream / "skills" / "linked")
+        _git("add", "-A", cwd=self.upstream)
+        _git("commit", "-q", "-m", "link a directory outside", cwd=self.upstream)
+        with self.assertRaisesRegex(BootstrapError, "escape its root"):
+            bootstrap_profile_from_git(
+                str(self.upstream), dest_dir=self.dest, target_home=self.home, apply=True
+            )
 
 
 if __name__ == "__main__":
