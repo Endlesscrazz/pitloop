@@ -586,6 +586,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--delete-remote", action="store_true", help="Also delete the branch on origin after strict merge/tag proof (protected branches are never deleted, even with --force)")
             command.add_argument("--check-missing", action="store_true", help="Read-only: list non-archived tasks whose local branch no longer exists")
             command.add_argument("--prune-missing", action="store_true", help="Archive tasks whose branch is gone locally and on origin (supports --dry-run and --project)")
+            command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config path override (pool tab/session used to release the pane)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "list":
             command.add_argument("--project", help="Filter by project")
@@ -3362,7 +3363,12 @@ def _clean(arguments: argparse.Namespace) -> int:
                 pane_report = {"released": False, "reason": "pane_in_use" if pane_shared else "pane_check_failed"}
             else:
                 try:
-                    pane_report = release_executor_pool_pane(task.herdr_pane_id)
+                    clean_cfg = load_config(getattr(arguments, "config_path", None))
+                    pane_report = release_executor_pool_pane(
+                        task.herdr_pane_id,
+                        tab_substr=(clean_cfg.default_pool_tab or None),
+                        session_filter=(clean_cfg.default_pool_session or None),
+                    )
                 except Exception as pane_err:
                     pane_report = {"released": False, "reason": f"{type(pane_err).__name__}: {pane_err}"}
         if _auto_mw_enabled():

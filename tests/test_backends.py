@@ -457,13 +457,15 @@ class ExecutorPoolAutoSplitTests(unittest.TestCase):
 
 
 class CleanReleasesPoolPaneTests(unittest.TestCase):
-    def _clean(self, extra, other_task=None):
+    def _clean(self, extra, other_task=None, config=None):
         import io
         import tempfile
         from contextlib import redirect_stdout
         from pathlib import Path
         import sqlite3
         from ocx.cli import main
+        from ocx.config import save_config
+        from ocx.schema import OcxConfig
 
         def git(repo, *a):
             return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
@@ -479,6 +481,8 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
             git(repo, "add", "README.md")
             git(repo, "commit", "-m", "init")
             base = ["--db", str(root / "ocx.db"), "--state-out", str(root / "state.json")]
+            cfg_path = root / "config.json"
+            save_config(config or OcxConfig(), cfg_path)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(main([*base, "cut", "pkt-1", "--repo", str(repo), "--goal", "g", "--json"]), 0)
             conn = sqlite3.connect(str(root / "ocx.db"))
@@ -499,13 +503,20 @@ class CleanReleasesPoolPaneTests(unittest.TestCase):
             out = io.StringIO()
             with patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as rel, \
                  redirect_stdout(out):
-                code = main([*base, "clean", "pkt-1", "--json", *extra])
+                code = main([*base, "clean", "pkt-1", "--json", "--config-path", str(cfg_path), *extra])
             self.assertEqual(code, 0)
             return json.loads(out.getvalue()), rel
 
     def test_clean_releases_pool_pane(self):
         payload, rel = self._clean([])
-        rel.assert_called_once_with("w1:p2")
+        rel.assert_called_once_with("w1:p2", tab_substr=None, session_filter=None)
+        self.assertIs(payload["pane_released"], True)
+
+    def test_clean_forwards_profile_pool_tab_and_session(self):
+        from ocx.schema import OcxConfig
+        cfg = OcxConfig(default_pool_session="beta", default_pool_tab="5-executor-sessions")
+        payload, rel = self._clean([], config=cfg)
+        rel.assert_called_once_with("w1:p2", tab_substr="5-executor-sessions", session_filter="beta")
         self.assertIs(payload["pane_released"], True)
 
     def test_keep_pane_skips_release(self):
@@ -573,3 +584,112 @@ class ExecutorPoolSessionScopeTests(unittest.TestCase):
             with self.assertRaises(BackendError) as ctx:
                 self._backend([], session_filter="missing").launch(launch_plan(), task_id="task-001")
         self.assertIn("'missing'", str(ctx.exception))
+
+
+class PoolCliSessionScopeTests(unittest.TestCase):
+    """Drive the real CLI entry points with profile config defaults.pool_session / defaults.pool_tab."""
+    SESSIONS = {"alpha": ("1-alpha-executor-sessions", "a:p1"), "beta": ("5-executor-sessions", "b:p1")}
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from ocx.config import save_config
+        tmp = tempfile.TemporaryDirectory(prefix="ocx-pool-cli-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg_path = self.root / "config.json"
+        self.db, self.state = self.root / "ocx.db", self.root / "state.json"
+        self._save = save_config
+        env = patch.dict(os.environ, {"PITLOOP_POOL_SESSION": "", "PITLOOP_POOL_TAB": "", "OCX_POOL_TAB": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _config(self, **fields):
+        from ocx.schema import OcxConfig
+        self._save(OcxConfig(**fields), self.cfg_path)
+
+    def _pool(self, extra=()):
+        import io
+        from contextlib import redirect_stdout
+        from ocx.cli import main
+        from ocx.herdr import inspect_executor_pool as real_inspect
+        calls = []
+
+        def spy(**kwargs):
+            calls.append(kwargs)
+            return real_inspect(runner=_fake_herdr(self.SESSIONS), **kwargs)
+
+        out = io.StringIO()
+        with patch("ocx.cli.inspect_executor_pool", side_effect=spy), redirect_stdout(out):
+            code = main(["--db", str(self.root / "missing.db"), "--state-out", str(self.state),
+                         "pool", "--json", "--config-path", str(self.cfg_path), *extra])
+        self.assertEqual(code, 0)
+        return json.loads(out.getvalue()), calls
+
+    def test_pool_json_uses_config_session_and_tab(self):
+        self._config(default_pool_session="beta", default_pool_tab="5-executor")
+        payload, calls = self._pool()
+        self.assertEqual({s["session"] for s in payload["slots"]}, {"beta"})
+        self.assertEqual((calls[0]["session_filter"], calls[0]["tab_substr"]), ("beta", "5-executor"))
+
+    def test_pool_cli_session_overrides_config(self):
+        self._config(default_pool_session="beta")
+        payload, calls = self._pool(["--pool-session", "alpha"])
+        self.assertEqual({s["session"] for s in payload["slots"]}, {"alpha"})
+        self.assertEqual(calls[0]["session_filter"], "alpha")
+
+    def test_pool_cli_tab_overrides_config_and_env_is_last_resort(self):
+        self._config(default_pool_session="beta", default_pool_tab="nomatch")
+        payload, calls = self._pool(["--tab", "5-executor"])
+        self.assertEqual(calls[0]["tab_substr"], "5-executor")
+        self.assertEqual(len(payload["slots"]), 1)
+        self._config(default_pool_session="beta")
+        with patch.dict(os.environ, {"PITLOOP_POOL_TAB": "5-executor"}):
+            _, calls = self._pool()
+        self.assertEqual(calls[0]["tab_substr"], "5-executor")
+
+    def test_pool_without_config_scans_every_session(self):
+        self._config()
+        payload, calls = self._pool()
+        self.assertEqual({s["session"] for s in payload["slots"]}, {"alpha", "beta"})
+        self.assertEqual(calls[0]["session_filter"], "")
+
+    def _run_pool(self, extra=()):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from ocx.cli import main
+        from ocx.contracts import build_contract
+        from ocx.schema import BackendHandle
+        from ocx.state_machine import TaskStateMachine
+
+        with TaskStateMachine(self.db, self.state) as sm:
+            sm.create_task(build_contract(
+                task_id="t-pool", project="demo", repo_root=str(self.root), goal="Pool", executor="claude",
+            ))
+        seen = []
+
+        def launch(backend, plan, *, task_id, wait=False):
+            seen.append((backend.session_filter, backend.tab_substr))
+            return BackendHandle(backend="pool", pane_id="b:p1")
+
+        err = io.StringIO()
+        with patch.object(ExecutorPoolBackend, "launch", autospec=True, side_effect=launch), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = main(["--db", str(self.db), "--state-out", str(self.state), "run", "t-pool", "--pool",
+                         "--config-path", str(self.cfg_path), *extra])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def test_run_pool_uses_config_session_and_tab(self):
+        self._config(default_pool_session="beta", default_pool_tab="5-executor")
+        self.assertEqual(self._run_pool(), ("beta", "5-executor"))
+
+    def test_run_pool_cli_flags_override_config(self):
+        self._config(default_pool_session="beta", default_pool_tab="5-executor")
+        self.assertEqual(self._run_pool(["--pool-session", "alpha", "--pool-tab", "1-alpha"]), ("alpha", "1-alpha"))
+
+    def test_run_pool_env_fallback_when_config_empty(self):
+        self._config()
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": "gamma", "PITLOOP_POOL_TAB": "9-exec"}):
+            self.assertEqual(self._run_pool(), ("gamma", "9-exec"))
