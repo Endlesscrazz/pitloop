@@ -1464,6 +1464,17 @@ describe('Option 4 planner waits and compact goal card', () => {
     )
   })
 
+  test('formatOption4GoalRows budgets a long owner inside maxWidth', () => {
+    const owner = 'a-very-long-owner-planner-name-that-would-overflow'
+    for (const maxWidth of [40, 60, 86]) {
+      const rows = formatOption4GoalRows([goal('plan-3', 5, 2, { owner_planner: owner }), goal('plan-4', 3, 1)], 0, 3, maxWidth)
+      for (const row of rows) assert.ok(Array.from(row.text).length <= maxWidth, `${maxWidth}: ${row.text}`)
+      assert.ok(rows[0].owner.length < owner.length)
+    }
+    const wide = formatOption4GoalRows([goal('plan-3', 5, 2, { owner_planner: 'app-planner' })], 0, 3, 86)
+    assert.equal(wide[0].owner, 'app-planner')
+  })
+
   test('selectPlannerWaits excludes own pane, drops stale rows, and sorts newest first', () => {
     const now = Date.parse('2026-12-10T12:00:00Z')
     const snap = { planner_waits: [

@@ -210,9 +210,18 @@ def _open_existing_db(db_path: Path | None) -> sqlite3.Connection:
     return sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
 
 
+_STATE_LOCK_WAIT_SEC = 0.05
+
+
 def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[str, str]) -> None:
-    """Patch planner_waits into the existing state.json; a missing file waits for the next full publish."""
-    from .state_machine import list_planner_waits_from_connection
+    """Patch planner_waits into the latest state.json under the shared state lock.
+
+    The file is re-read and the waits are re-queried from SQLite inside the lock, right before the
+    atomic rename, so a stale hook can neither restore a cleared alert nor clobber a newer snapshot.
+    A busy lock or a missing file skips the patch (the database stays the source of truth and every
+    full publish re-attaches the waits), so a PreToolUse hook never blocks or fails here.
+    """
+    from .state_machine import list_planner_waits_from_connection, state_file_lock
 
     state_path = Path(env["OCX_STATE_PATH"]).expanduser() if env.get("OCX_STATE_PATH") else None
     if state_path is None:
@@ -221,23 +230,33 @@ def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[st
         state_path = default_state_path()
     if not state_path.is_file():
         return
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    if not isinstance(state, dict):
-        return
-    waits = list_planner_waits_from_connection(connection)
-    if waits:
-        state["planner_waits"] = waits
-    elif "planner_waits" in state:
-        del state["planner_waits"]
-    else:
-        return
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=state_path.parent, prefix=f".{state_path.name}.", delete=False,
-    ) as handle:
-        json.dump(state, handle, indent=2)
-        handle.write("\n")
-        temporary = Path(handle.name)
-    os.replace(temporary, state_path)
+    with state_file_lock(state_path, timeout_sec=_STATE_LOCK_WAIT_SEC) as held:
+        if not held:
+            return
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return
+        waits = list_planner_waits_from_connection(connection)
+        if waits:
+            state["planner_waits"] = waits
+        elif "planner_waits" in state:
+            del state["planner_waits"]
+        else:
+            return
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=state_path.parent, prefix=f".{state_path.name}.",
+                suffix=".tmp", delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(state, handle, indent=2)
+                handle.write("\n")
+            os.replace(temporary, state_path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def _record_planner_wait(
@@ -257,7 +276,9 @@ def _record_planner_wait(
             or Path(effective_cwd).name
             or "planner"
         )
-        session = payload.get("session_id")
+        # Only the herdr session name works with `herdr --session`; the payload session_id is a
+        # conversation id and must never be stored as the session.
+        session = (env.get("HERDR_SESSION") or "").strip() or None
         now_iso = (
             datetime.fromtimestamp(now_epoch, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             if now_epoch is not None else None
@@ -266,7 +287,7 @@ def _record_planner_wait(
         try:
             set_planner_wait(
                 connection, pane_id=pane_id, planner_name=planner_name, reason=reason,
-                session=session if isinstance(session, str) else None,
+                session=session,
                 project=(env.get("OCX_PROJECT") or "").strip() or None,
                 harness=harness, now_iso=now_iso,
             )

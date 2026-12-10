@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any
 
 from .contracts import build_contract
@@ -194,6 +197,71 @@ def list_planner_waits_from_connection(
         waits.append((stamp, item))
     waits.sort(key=lambda pair: (-pair[0], str(pair[1]["pane_id"])))
     return [item for _, item in waits]
+
+
+@contextmanager
+def state_file_lock(state_path: Path, *, timeout_sec: float = 2.0) -> Iterator[bool]:
+    """Advisory flock on <state_path>.lock; yields True when held, False when it could not be taken.
+
+    Attempts are non-blocking and bounded by timeout_sec, so a caller such as a PreToolUse hook
+    never waits on a busy writer and never raises: a missing lock directory or an unsupported
+    platform yields False and the caller decides whether to proceed without the lock.
+    """
+    handle = None
+    held = False
+    try:
+        try:
+            import fcntl
+
+            lock_path = Path(str(state_path) + ".lock")
+            if timeout_sec > 0:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            deadline = time.monotonic() + max(timeout_sec, 0.0)
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.005)
+        except Exception:
+            held = False
+        yield held
+    finally:
+        if handle is not None:
+            if held:
+                try:
+                    import fcntl
+
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            os.close(handle)
+
+
+def write_state_snapshot(
+    snapshot: StateSnapshot,
+    state_path: Path,
+    *,
+    connection: sqlite3.Connection | None = None,
+    lock_timeout_sec: float = 2.0,
+) -> StateSnapshot:
+    """Atomically publish state.json under the state lock, always carrying the live planner_waits.
+
+    Inside the lock the waits are re-queried from SQLite right before the rename, so a snapshot
+    built before a wait was cleared (or set) can never restore or drop that alert. Without a
+    connection the snapshot's own planner_waits are written unchanged. A lock timeout fails open:
+    the write still happens, because publishing the fleet state matters more than the alert race.
+    """
+    with state_file_lock(Path(state_path), timeout_sec=lock_timeout_sec):
+        if connection is not None:
+            waits = list_planner_waits_from_connection(connection)
+            snapshot = replace(snapshot, planner_waits=waits or None)
+        write_state_atomic(snapshot, Path(state_path))
+    return snapshot
 
 
 def _now_iso() -> str:
@@ -1038,5 +1106,5 @@ class TaskStateMachine:
     def publish_state(self, *, now_iso: str | None = None) -> StateSnapshot:
         snapshot = self.build_snapshot(now_iso=now_iso)
         if self.state_path is not None:
-            write_state_atomic(snapshot, self.state_path)
+            snapshot = write_state_snapshot(snapshot, self.state_path, connection=self.connection)
         return snapshot

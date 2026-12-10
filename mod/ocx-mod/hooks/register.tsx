@@ -636,13 +636,17 @@ export const register: Register = on => {
       const columns = event.props?.bodyColumns ?? event.viewport?.columns ?? 100
       const ownPane = ((await $.env.get('HERDR_PANE_ID')) ?? '').trim()
       const nowMs = Date.now()
-      const waiting = selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs, max: 3 })
+      // Count every waiting planner for the header; only the first three get jump buttons.
+      const waitingAll = selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs, max: 1000 })
+      const waiting = waitingAll.slice(0, 3)
+      const moreWaiting = waitingAll.length - waiting.length
       const goals = selectActiveGoals(sortGoalsForRail(filterGoalsForScope(current.snapshot, current.scope)))
       const profileLabel = current.profileName ? `· ${current.profileName}` : null
 
-      if (waiting.length === 0 && goals.length === 0) {
+      if (waitingAll.length === 0 && goals.length === 0) {
+        // Same hairline frame as the busy card so the layout stays steady when alerts come and go.
         return (
-          <Box flexDirection="row" paddingX={1} gap={1}>
+          <Box flexDirection="row" borderStyle="round" borderColor={PALETTE.border} paddingX={1} gap={1}>
             <Text color={PALETTE.ink} weight="bold">PITLOOP</Text>
             {profileLabel && <Text color={PALETTE.muted}>{profileLabel}</Text>}
             <Text color={PALETTE.muted}>all clear · no active goals</Text>
@@ -656,13 +660,13 @@ export const register: Register = on => {
         : 0
       const rows = formatOption4GoalRows(goals, focus, 3, width)
       const focusedGoal = goals[focus]
-      const status = formatOption4Status(waiting.length, goals.length)
+      const status = formatOption4Status(waitingAll.length, goals.length)
 
       return (
         <Box
           flexDirection="column"
           borderStyle="round"
-          borderColor={waiting.length > 0 ? PALETTE.warn : PALETTE.border}
+          borderColor={waitingAll.length > 0 ? PALETTE.warn : PALETTE.border}
           paddingX={1}
           gap={0}
         >
@@ -670,7 +674,7 @@ export const register: Register = on => {
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
               <Text color={PALETTE.ink} weight="bold">PITLOOP</Text>
               {profileLabel && <Text color={PALETTE.muted}>{profileLabel}</Text>}
-              <Text color={waiting.length > 0 ? PALETTE.warn : PALETTE.muted} weight={waiting.length > 0 ? 'medium' : undefined}>
+              <Text color={waitingAll.length > 0 ? PALETTE.warn : PALETTE.muted} weight={waitingAll.length > 0 ? 'medium' : undefined}>
                 {status}
               </Text>
             </Box>
@@ -700,6 +704,7 @@ export const register: Register = on => {
               </Text>
             </Button>
           ))}
+          {moreWaiting > 0 && <Text color={PALETTE.muted}>{`+${moreWaiting} more waiting`}</Text>}
           {rows.map((row, idx) => (
             <Box key={`goal-row-${idx}`} flexDirection="column" gap={0}>
               <Box flexDirection="row" gap={0}>

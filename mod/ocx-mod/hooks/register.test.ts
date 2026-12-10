@@ -1700,6 +1700,38 @@ describe('ocx-mod Option 4 planner waits', () => {
     expect(commandsRun).toContainEqual(['herdr', '--session', 'work-s1', 'agent', 'focus', 'w2:p2'])
   })
 
+  test('four waiting planners count in the header, get three jump buttons, and list the overflow', async ($, on) => {
+    const { state } = fixture(on, {}, GLOBAL_CWD)
+    state.raw = JSON.stringify({
+      version: 1, counts: {}, tasks: [], goals: [OPEN_GOAL],
+      planner_waits: ['w1:p1', 'w2:p2', 'w3:p3', 'w4:p4'].map((pane, index) => waitRow(pane, `planner-${index}`, {
+        updated_at: new Date(Date.now() - index * 1000).toISOString(),
+      })),
+    })
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: '▲ 4 planners waiting' })).not.toBeUndefined()
+    expect(await ui.find({ text: '+1 more waiting' })).not.toBeUndefined()
+    for (const [index, pane] of ['w1:p1', 'w2:p2', 'w3:p3'].entries()) {
+      expect((await ui.find({ key: `planner-wait-${pane}` }))?.props.hotkey).toBe(String(index + 1))
+    }
+    expect(await ui.find({ key: 'planner-wait-w4:p4' })).toBeUndefined()
+  })
+
+  test('the quiet state keeps the same hairline frame as the busy card', async ($, on) => {
+    const { state } = fixture(on, {}, GLOBAL_CWD)
+    state.raw = calmSnapshot()
+    await $.session.start({ ...START, cwd: GLOBAL_CWD })
+    const ui = await $.ui.mount({
+      plugin: 'ocx-mod', surface: 'terminal', component: 'AbovePrompt', props: PROMPT_PROPS,
+    })
+    expect(await ui.find({ text: CALM_IDLE })).not.toBeUndefined()
+    const frames = await ui.findAll({ type: 'Box' })
+    expect(frames.some(box => box.props.borderStyle === 'round')).toBe(true)
+  })
+
   test('without waiting planners the summary is the quiet active-goal count and no jump buttons render', async ($, on) => {
     const { state } = fixture(on, { HERDR_PANE_ID: 'w9:p9' }, GLOBAL_CWD)
     state.raw = JSON.stringify({

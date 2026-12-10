@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
+import fcntl
+import threading
+import time
+
+from ocx.reconciler import reconcile_state
 from ocx.schema import SQLITE_DDL, StateSnapshot
 from ocx.state_machine import (
     TaskStateMachine, clear_planner_wait, list_planner_waits_from_connection, set_planner_wait,
+    state_file_lock, write_state_snapshot,
 )
+from ocx.universal_hook import _refresh_state_planner_waits
 from ocx.universal_hook import handle_universal_hook
 
 
@@ -133,6 +141,15 @@ class HookTests(unittest.TestCase):
                 self.assertEqual(self.waits(), [])
                 self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
 
+    def test_session_comes_only_from_herdr_session_never_the_conversation_id(self):
+        payload = {"notification_type": "permission_prompt", "session_id": "conv-uuid-123"}
+        self.call("notification", payload)
+        self.assertIsNone(self.waits()[0]["session"])
+        self.call("notification", payload, env={**self.env, "HERDR_SESSION": "  work  "})
+        self.assertEqual(self.waits()[0]["session"], "work")
+        self.call("notification", payload, env={**self.env, "HERDR_SESSION": "   "})
+        self.assertIsNone(self.waits()[0]["session"])
+
     def test_executor_and_paneless_sessions_never_record(self):
         payload = {"notification_type": "permission_prompt"}
         self.call("notification", payload, env={**self.env, "OCX_ROLE": "executor"})
@@ -160,6 +177,97 @@ class HookTests(unittest.TestCase):
             cwd=self.root, env=self.env, db_path=legacy,
         )
         self.assertEqual(response, {})
+
+
+class StateSyncAndLockTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="planner-waits-sync-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.state = self.root / "state.json"
+        self.db = self.root / "ocx.db"
+        self.connection = sqlite3.connect(self.db)
+        self.addCleanup(self.connection.close)
+        self.connection.executescript(SQLITE_DDL)
+        self.env = {"OCX_STATE_PATH": str(self.state)}
+
+    def wait_row(self, pane_id="w2:p2"):
+        set_planner_wait(self.connection, pane_id=pane_id, planner_name="billing-planner",
+                         reason="permission prompt")
+
+    def published_ids(self):
+        return [w["pane_id"] for w in json.loads(self.state.read_text()).get("planner_waits", [])]
+
+    def test_reconcile_output_keeps_active_waits_when_written_through_write_state_snapshot(self):
+        self.wait_row()
+        snapshot = reconcile_state([], [], now_iso="2026-12-10T12:00:00Z")
+        self.assertIsNone(snapshot.planner_waits)  # reconcile_state alone knows nothing of waits
+        write_state_snapshot(snapshot, self.state, connection=self.connection)
+        self.assertEqual(self.published_ids(), ["w2:p2"])
+
+    def test_snapshot_built_before_a_clear_cannot_restore_the_alert(self):
+        self.wait_row()
+        stale = StateSnapshot(version=1, updated_at="t", counts={}, planner_waits=list_planner_waits_from_connection(self.connection))
+        clear_planner_wait(self.connection, "w2:p2")
+        write_state_snapshot(stale, self.state, connection=self.connection)
+        self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
+
+    def test_hook_refresh_patches_only_waits_and_keeps_a_newer_snapshot(self):
+        self.wait_row()
+        newer = StateSnapshot(version=1, updated_at="2026-12-10T13:00:00Z", counts={"running": 2}, tasks=[])
+        write_state_snapshot(newer, self.state)  # no connection: written as-is
+        _refresh_state_planner_waits(self.connection, self.env)
+        published = json.loads(self.state.read_text())
+        self.assertEqual(published["updated_at"], "2026-12-10T13:00:00Z")
+        self.assertEqual(published["counts"], {"running": 2})
+        self.assertEqual(self.published_ids(), ["w2:p2"])
+        clear_planner_wait(self.connection, "w2:p2")
+        _refresh_state_planner_waits(self.connection, self.env)
+        self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
+
+    def test_hook_refresh_skips_fast_while_another_writer_holds_the_lock(self):
+        self.wait_row()
+        write_state_snapshot(StateSnapshot(version=1, updated_at="t", counts={}), self.state)
+        holder = os.open(str(self.state) + ".lock", os.O_RDWR | os.O_CREAT)
+        self.addCleanup(lambda: os.close(holder))
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        started = time.monotonic()
+        _refresh_state_planner_waits(self.connection, self.env)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(self.published_ids(), [])  # skipped, never blocked or raised
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        with state_file_lock(self.state, timeout_sec=0) as held:
+            self.assertTrue(held)
+
+    def test_concurrent_writers_converge_on_the_database_truth(self):
+        write_state_snapshot(StateSnapshot(version=1, updated_at="t", counts={}), self.state)
+        errors = []
+
+        def worker(index):
+            try:
+                with closing(sqlite3.connect(self.db, timeout=5)) as connection:
+                    for step in range(10):
+                        pane = f"w{index}:p{step}"
+                        set_planner_wait(connection, pane_id=pane, planner_name="n", reason="r")
+                        write_state_snapshot(
+                            StateSnapshot(version=1, updated_at="t", counts={}), self.state, connection=connection,
+                        )
+                        clear_planner_wait(connection, pane)
+                        _refresh_state_planner_waits(connection, self.env)
+            except Exception as error:  # pragma: no cover - failure path
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        with closing(sqlite3.connect(self.db)) as connection:
+            _refresh_state_planner_waits(connection, self.env)
+            self.assertEqual(list_planner_waits_from_connection(connection), [])
+        self.assertEqual(self.published_ids(), [])
+        json.loads(self.state.read_text())  # never left half-written
 
 
 if __name__ == "__main__":

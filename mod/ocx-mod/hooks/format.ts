@@ -463,18 +463,25 @@ export function formatOption4GoalRows(
     const owner = goal.owner_planner ? singleLine(goal.owner_planner) : ''
     return { percent, fraction: `${goal.merged}/${goal.planned}`, owner }
   })
-  const fixed = Math.max(...tails.map(tail =>
-    2 + 1 + 2 + 6 + 2 + Array.from(`${tail.percent}% (${tail.fraction})${tail.owner ? ` · ${tail.owner}` : ''}`).length))
-  const nameWidth = Math.max(8, Math.min(Math.max(...names.map(name => Array.from(name).length)), width - fixed))
+  const statsOf = (tail: { percent: number; fraction: string }) => `${tail.percent}% (${tail.fraction})`
+  // Row layout: marker(2) + name + gap(2) + rail(6) + gap(2) + stats [+ ' · ' + owner]; stay within maxWidth.
+  const base = 12 + Math.max(...tails.map(tail => Array.from(statsOf(tail)).length))
+  const room = Math.max(1, width - base)
+  const ownerReserve = Math.max(...tails.map(tail => Array.from(tail.owner).length))
+  const ownerShare = ownerReserve > 0 ? 3 + Math.min(ownerReserve, 12) : 0
+  const longestName = Math.max(...names.map(name => Array.from(name).length))
+  const nameWidth = Math.max(1, Math.min(longestName, Math.max(8, room - ownerShare), room))
   return page.map((goal, offset) => {
     const focused = start + offset === focus
     const marker = focused ? '▸' : '  '
     const name = truncate(names[offset]!, nameWidth)
     const padded = name + ' '.repeat(Math.max(0, nameWidth - Array.from(name).length))
     const { filled, empty } = formatThinRail(goal.merged, goal.planned, 6)
-    const { percent, fraction, owner } = tails[offset]!
+    const { percent, fraction, owner: fullOwner } = tails[offset]!
+    const stats = statsOf({ percent, fraction })
+    const ownerRoom = width - (12 + Array.from(stats).length + nameWidth) - 3
+    const owner = fullOwner && ownerRoom >= 4 ? truncate(fullOwner, ownerRoom) : ''
     const label = `${focused ? '▸ ' : marker}${padded}`
-    const stats = `${percent}% (${fraction})`
     const text = `${label}  ${filled}${empty}  ${stats}${owner ? ` · ${owner}` : ''}`
     return { focused, marker, label, stats, name, filled, empty, percent, fraction, owner, text }
   })
