@@ -665,6 +665,20 @@ class GuardrailsSpec:
 
 
 @dataclass(frozen=True)
+class ProjectConfig:
+    """Resolved opt-in runtime knobs for one project; the defaults keep legacy behavior."""
+
+    executor_mcp_allowlist: tuple[str, ...] = ()
+    verify_load_threshold: float | None = None
+    verify_load_workers: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"executor_mcp_allowlist": list(self.executor_mcp_allowlist),
+                "verify_load_threshold": self.verify_load_threshold,
+                "verify_load_workers": self.verify_load_workers}
+
+
+@dataclass(frozen=True)
 class OcxConfig:
     master_always_on: bool = True
     fresh_hours: int = 24
@@ -679,6 +693,7 @@ class OcxConfig:
     default_tier: int = 2
     default_pool_session: str = ""
     default_pool_tab: str = ""
+    default_executor_mcp_allowlist: tuple[str, ...] = ()
     projects: dict[str, dict[str, Any]] = field(default_factory=dict)
     container: ContainerSpec = field(default_factory=ContainerSpec)
     budgets: BudgetSpec = field(default_factory=BudgetSpec)
@@ -721,6 +736,8 @@ class OcxConfig:
             payload["defaults"]["pool_session"] = self.default_pool_session
         if self.default_pool_tab:
             payload["defaults"]["pool_tab"] = self.default_pool_tab
+        if self.default_executor_mcp_allowlist:
+            payload["defaults"]["executor_mcp_allowlist"] = list(self.default_executor_mcp_allowlist)
         if self.override.exclude_paths:
             payload["override"] = self.override.to_dict()
         if self.hooks != HooksSpec():
