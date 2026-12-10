@@ -13,13 +13,16 @@ import unittest
 import fcntl
 import threading
 import time
+from unittest.mock import patch
 
 from ocx.reconciler import reconcile_state
 from ocx.schema import SQLITE_DDL, StateSnapshot
 from ocx.state_machine import (
     TaskStateMachine, clear_planner_wait, list_planner_waits_from_connection, set_planner_wait,
-    state_file_lock, write_state_snapshot,
+    write_state_snapshot,
 )
+from ocx import cli
+from ocx.reconciler import state_lock_path, state_snapshot_lock, write_state_atomic
 from ocx.universal_hook import _refresh_state_planner_waits
 from ocx.universal_hook import handle_universal_hook
 
@@ -228,7 +231,7 @@ class StateSyncAndLockTests(unittest.TestCase):
     def test_hook_refresh_skips_fast_while_another_writer_holds_the_lock(self):
         self.wait_row()
         write_state_snapshot(StateSnapshot(version=1, updated_at="t", counts={}), self.state)
-        holder = os.open(str(self.state) + ".lock", os.O_RDWR | os.O_CREAT)
+        holder = os.open(state_lock_path(self.state), os.O_RDWR | os.O_CREAT)
         self.addCleanup(lambda: os.close(holder))
         fcntl.flock(holder, fcntl.LOCK_EX)
         started = time.monotonic()
@@ -236,7 +239,7 @@ class StateSyncAndLockTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(self.published_ids(), [])  # skipped, never blocked or raised
         fcntl.flock(holder, fcntl.LOCK_UN)
-        with state_file_lock(self.state, timeout_sec=0) as held:
+        with state_snapshot_lock(self.state, blocking=False, timeout_sec=0) as held:
             self.assertTrue(held)
 
     def test_concurrent_writers_converge_on_the_database_truth(self):
@@ -268,6 +271,136 @@ class StateSyncAndLockTests(unittest.TestCase):
             self.assertEqual(list_planner_waits_from_connection(connection), [])
         self.assertEqual(self.published_ids(), [])
         json.loads(self.state.read_text())  # never left half-written
+
+
+class SyncPathAndSharedLockTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="planner-waits-cli-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.state = self.root / "state.json"
+        self.db = self.root / "ocx.db"
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.executescript(SQLITE_DDL)
+            set_planner_wait(connection, pane_id="w5:p1", planner_name="billing-planner",
+                             reason="waiting for your answer", session="work")
+        (self.root / "logs").mkdir()
+        self.env = {"OCX_STATE_PATH": str(self.state)}
+
+    def sync(self):
+        import argparse
+
+        arguments = argparse.Namespace(
+            db=self.db, logs_dir=self.root / "logs", state_out=self.state, json=False,
+        )
+        # Token-log scanning walks the real home directory; it is irrelevant to the state path under test.
+        with patch("ocx.cli.list_herdr_agents", return_value=[]), patch("ocx.cli.sync_token_logs"):
+            return cli._sync(arguments, emit=False)
+
+    def test_real_sync_publishes_active_planner_waits_to_file_and_payload(self):
+        payload = self.sync()
+        self.assertEqual([w["pane_id"] for w in payload["planner_waits"]], ["w5:p1"])
+        self.assertEqual(payload["planner_waits"][0]["session"], "work")
+        published = json.loads(self.state.read_text())
+        self.assertEqual(published["planner_waits"], payload["planner_waits"])
+
+    def test_real_sync_keeps_planner_waits_when_telemetry_wraps_the_snapshot(self):
+        from ocx.schema import TokenSummary
+
+        summary = TokenSummary(today_total_tokens=10)
+        with patch("ocx.cli.get_today_telemetry", return_value=summary):
+            payload = self.sync()
+        self.assertIn("telemetry", payload)
+        self.assertEqual([w["pane_id"] for w in payload["planner_waits"]], ["w5:p1"])
+        self.assertEqual([w["pane_id"] for w in json.loads(self.state.read_text())["planner_waits"]], ["w5:p1"])
+
+    def test_sync_without_waits_omits_the_key(self):
+        with closing(sqlite3.connect(self.db)) as connection:
+            clear_planner_wait(connection, "w5:p1")
+        self.assertNotIn("planner_waits", self.sync())
+
+    def test_interleaved_sync_and_hook_refresh_never_lose_newer_updates(self):
+        self.sync()
+        errors = []
+
+        def hook_loop():
+            try:
+                with closing(sqlite3.connect(self.db, timeout=5)) as connection:
+                    for _ in range(40):
+                        _refresh_state_planner_waits(connection, self.env)
+            except Exception as error:  # pragma: no cover - failure path
+                errors.append(error)
+
+        thread = threading.Thread(target=hook_loop)
+        thread.start()
+        for index in range(15):
+            snapshot = StateSnapshot(
+                version=1, updated_at=f"2026-12-10T12:00:{index:02d}Z", counts={"running": index}, tasks=[],
+            )
+            write_state_atomic(snapshot, self.state)
+            published = json.loads(self.state.read_text())  # every read sees a complete document
+            self.assertIn("counts", published)
+        thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        final = json.loads(self.state.read_text())
+        # The hook only patches planner_waits inside the lock, so the newest sync write survives intact.
+        self.assertEqual(final["updated_at"], "2026-12-10T12:00:14Z")
+        self.assertEqual(final["counts"], {"running": 14})
+
+    def test_blocked_hook_skips_instead_of_writing_unlocked(self):
+        self.sync()
+        before = self.state.read_text()
+        with closing(sqlite3.connect(self.db)) as connection:
+            clear_planner_wait(connection, "w5:p1")
+            with state_snapshot_lock(self.state, blocking=True):
+                started = time.monotonic()
+                # A separate fd in the same thread would hit the re-entrancy shortcut, so contend from a thread.
+                def contend():
+                    with closing(sqlite3.connect(self.db, timeout=5)) as other:
+                        _refresh_state_planner_waits(other, self.env)
+
+                worker = threading.Thread(target=contend)
+                worker.start()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(self.state.read_text(), before)  # skipped: nothing written without the lock
+            _refresh_state_planner_waits(connection, self.env)
+        self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
+
+    def test_writer_lock_is_blocking_and_reentrant(self):
+        with state_snapshot_lock(self.state, blocking=True) as outer:
+            self.assertTrue(outer)
+            with state_snapshot_lock(self.state, blocking=True) as inner:
+                self.assertTrue(inner)
+            write_state_atomic(StateSnapshot(version=1, updated_at="t", counts={}), self.state)
+        waited = []
+        holder_ready = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with state_snapshot_lock(self.state, blocking=True):
+                holder_ready.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        holder_ready.wait(5)
+
+        def writer():
+            started = time.monotonic()
+            write_state_atomic(StateSnapshot(version=1, updated_at="w", counts={}), self.state)
+            waited.append(time.monotonic() - started)
+
+        write_thread = threading.Thread(target=writer)
+        write_thread.start()
+        time.sleep(0.2)
+        self.assertTrue(write_thread.is_alive())  # writer waits for the lock instead of racing
+        release.set()
+        thread.join(5)
+        write_thread.join(5)
+        self.assertEqual(json.loads(self.state.read_text())["updated_at"], "w")
+        self.assertGreaterEqual(waited[0], 0.15)
 
 
 if __name__ == "__main__":

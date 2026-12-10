@@ -221,7 +221,8 @@ def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[st
     A busy lock or a missing file skips the patch (the database stays the source of truth and every
     full publish re-attaches the waits), so a PreToolUse hook never blocks or fails here.
     """
-    from .state_machine import list_planner_waits_from_connection, state_file_lock
+    from .reconciler import state_snapshot_lock
+    from .state_machine import list_planner_waits_from_connection
 
     state_path = Path(env["OCX_STATE_PATH"]).expanduser() if env.get("OCX_STATE_PATH") else None
     if state_path is None:
@@ -230,7 +231,7 @@ def _refresh_state_planner_waits(connection: sqlite3.Connection, env: Mapping[st
         state_path = default_state_path()
     if not state_path.is_file():
         return
-    with state_file_lock(state_path, timeout_sec=_STATE_LOCK_WAIT_SEC) as held:
+    with state_snapshot_lock(state_path, blocking=False, timeout_sec=_STATE_LOCK_WAIT_SEC) as held:
         if not held:
             return
         state = json.loads(state_path.read_text(encoding="utf-8"))

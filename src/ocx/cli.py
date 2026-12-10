@@ -991,8 +991,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 
 def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]:
+    from .state_machine import list_planner_waits_from_connection
+
     telemetry = None
     goals = None
+    planner_waits = None
     with _open_store(arguments.db) as store:
         store.sync_logs(arguments.logs_dir)
         records = store.get_task_records()
@@ -1006,7 +1009,8 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
                 goals = list_goals_from_connection(connection, include_done=False) or None
             except sqlite3.OperationalError:
                 goals = None
-    base_snapshot = reconcile_state(records, list_herdr_agents(), goals=goals)
+            planner_waits = list_planner_waits_from_connection(connection) or None
+    base_snapshot = reconcile_state(records, list_herdr_agents(), goals=goals, planner_waits=planner_waits)
     snapshot = (
         StateSnapshot(
             version=base_snapshot.version,
@@ -1015,6 +1019,7 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
             tasks=base_snapshot.tasks,
             telemetry=telemetry,
             goals=base_snapshot.goals,
+            planner_waits=base_snapshot.planner_waits,
         )
         if telemetry is not None
         else base_snapshot
