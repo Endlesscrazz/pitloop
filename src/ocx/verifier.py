@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from datetime import datetime, timezone
 import fnmatch
@@ -143,8 +143,16 @@ def _is_test_file(path: str) -> bool:
     )
 
 
-def check_test_integrity(unified_diff: str) -> list[str]:
-    """Detect deleted tests, added skip/xfail markers, or stripped assertions in test files."""
+def check_test_integrity(
+    unified_diff: str, *, allowed_renames: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Detect deleted tests, added skip/xfail markers, or stripped assertions in test files.
+
+    Within one file, a removed test name pairs with an added test name as a rename, so a
+    rename that keeps the test count passes. Removed names beyond the added names still fail.
+    ``allowed_renames`` maps an old test name to its new name and is paired first.
+    """
+    renames = dict(allowed_renames or {})
     if not unified_diff:
         return []
     violations: list[str] = []
@@ -155,14 +163,33 @@ def check_test_integrity(unified_diff: str) -> list[str]:
     new_remaining = 0
 
     removed_py_tests: list[str] = []
-    added_py_tests: set[str] = set()
+    added_py_tests: list[str] = []
     removed_js_named: list[str] = []
-    added_js_named: set[str] = set()
+    added_js_named: list[str] = []
     removed_js_unnamed = 0
     added_js_unnamed = 0
     skip_violations: list[str] = []
     removed_assertions = 0
     added_assertions = 0
+
+    def _unpaired_removed(removed: list[str], added: list[str]) -> list[str]:
+        """Removed names left after same-name, explicit-rename, and same-file rename pairing."""
+        pool = list(added)
+        remaining: list[str] = []
+        for name in removed:  # a multiset: same names in different classes each count
+            if name in pool:
+                pool.remove(name)  # still present (moved or edited)
+            else:
+                remaining.append(name)
+        unmatched: list[str] = []
+        for name in remaining:
+            target = renames.get(name)
+            if target is not None and target in pool:
+                pool.remove(target)
+            else:
+                unmatched.append(name)
+        # Pair what is left one-to-one with newly added names in the same file.
+        return unmatched[len(pool):]
 
     def _flush() -> None:
         nonlocal old_path, new_path, saw_file_body
@@ -172,16 +199,10 @@ def check_test_integrity(unified_diff: str) -> list[str]:
 
         file_path = new_path or old_path
         if file_path and _is_test_file(file_path):
-            seen_py: set[str] = set()
-            for name in removed_py_tests:
-                if name not in added_py_tests and name not in seen_py:
-                    seen_py.add(name)
-                    violations.append(f"{file_path}: deleted test function '{name}'")
-            seen_js: set[str] = set()
-            for name in removed_js_named:
-                if name not in added_js_named and name not in seen_js:
-                    seen_js.add(name)
-                    violations.append(f"{file_path}: deleted test '{name}'")
+            for name in _unpaired_removed(removed_py_tests, added_py_tests):
+                violations.append(f"{file_path}: deleted test function '{name}'")
+            for name in _unpaired_removed(removed_js_named, added_js_named):
+                violations.append(f"{file_path}: deleted test '{name}'")
             if removed_js_unnamed > added_js_unnamed:
                 diff_count = removed_js_unnamed - added_js_unnamed
                 violations.append(f"{file_path}: deleted {diff_count} test case(s)")
@@ -195,9 +216,9 @@ def check_test_integrity(unified_diff: str) -> list[str]:
         new_path = None
         saw_file_body = False
         removed_py_tests = []
-        added_py_tests = set()
+        added_py_tests = []
         removed_js_named = []
-        added_js_named = set()
+        added_js_named = []
         removed_js_unnamed = 0
         added_js_unnamed = 0
         skip_violations = []
@@ -234,13 +255,13 @@ def check_test_integrity(unified_diff: str) -> list[str]:
                 is_comment = stripped.startswith(("#", "//"))
                 py_match = _PY_TEST_DEF_RE.match(content)
                 if py_match:
-                    added_py_tests.add(py_match.group(1))
+                    added_py_tests.append(py_match.group(1))
                 else:
                     js_match = _JS_TEST_DEF_RE.match(content)
                     if js_match:
                         js_name = js_match.group("name")
                         if js_name is not None:
-                            added_js_named.add(js_name)
+                            added_js_named.append(js_name)
                         else:
                             added_js_unnamed += 1
                 if not is_comment:
@@ -372,18 +393,24 @@ def resolve_task_diff_range(
     if override_base and override_base.strip():
         return resolve_diff_range(worktree, override_base.strip())
     pinned_sha, head_sha = resolve_diff_range(worktree, (base_sha or base_ref or "HEAD").strip())
-    if base_ref and base_ref.strip() and base_ref.strip().upper() != "HEAD" and base_ref.strip() != (base_sha or "").strip():
-        try:
-            ref_mb, _ = resolve_diff_range(worktree, base_ref.strip())
-            if ref_mb != pinned_sha:
+    target = (base_ref or "").strip()
+    if target and target.upper() != "HEAD" and target != (base_sha or "").strip():
+        best = pinned_sha
+        # Local target first, then the fetched remote copy (the local one can be stale).
+        for candidate in (target, f"origin/{target}"):
+            try:
+                ref_mb, _ = resolve_diff_range(worktree, candidate)
+                if ref_mb in (best, head_sha):
+                    continue
                 res = subprocess.run(
-                    ["git", "-C", str(worktree), "merge-base", "--is-ancestor", pinned_sha, ref_mb],
+                    ["git", "-C", str(worktree), "merge-base", "--is-ancestor", best, ref_mb],
                     capture_output=True, timeout=10.0,
                 )
                 if res.returncode == 0:
-                    return ref_mb, head_sha
-        except (VerificationError, OSError, subprocess.SubprocessError):
-            pass
+                    best = ref_mb
+            except (VerificationError, OSError, subprocess.SubprocessError):
+                continue
+        return best, head_sha
     return pinned_sha, head_sha
 
 
@@ -523,6 +550,17 @@ def get_review_diff(
         f"{base_sha}..{head_sha}", "--", *pathspecs,
     )
 
+def _path_matches_rules(path: str, rules: Sequence[str]) -> bool:
+    normalized_path = posixpath.normpath(path)
+    return any(
+        normalized_path == rule
+        or normalized_path.startswith(rule.rstrip("/") + "/")
+        or fnmatch.fnmatch(normalized_path, rule)
+        or (rule == "." and not normalized_path.startswith(("../", "/")))
+        for rule in rules
+    )
+
+
 def check_allowed_paths(
     changed_files: Sequence[str], allowed_paths: Sequence[str],
 ) -> list[str]:
@@ -530,18 +568,25 @@ def check_allowed_paths(
     if not allowed_paths:
         return []
     rules = [posixpath.normpath(rule) for rule in allowed_paths if rule]
-    violations = []
-    for path in changed_files:
-        normalized_path = posixpath.normpath(path)
-        if not any(
-            normalized_path == rule
-            or normalized_path.startswith(rule.rstrip("/") + "/")
-            or fnmatch.fnmatch(normalized_path, rule)
-            or (rule == "." and not normalized_path.startswith(("../", "/")))
-            for rule in rules
-        ):
-            violations.append(path)
-    return sorted(violations)
+    return sorted(path for path in changed_files if not _path_matches_rules(path, rules))
+
+
+def check_scope_boundary(
+    changed_files: Sequence[str], allowed_paths: Sequence[str] = (), *,
+    scope_mode: str = "allowlist", hard_wall_paths: Sequence[str] = (),
+) -> list[str]:
+    """Return scope violations.
+
+    Allowlist mode (default): files outside ``allowed_paths`` plus any hard-wall match.
+    Denylist mode: only files that match ``hard_wall_paths``.
+    """
+    if scope_mode not in ("allowlist", "denylist"):
+        raise VerificationError(f"Unknown scope_mode: {scope_mode!r}")
+    wall_rules = [posixpath.normpath(rule) for rule in hard_wall_paths if rule]
+    walled = {path for path in changed_files if wall_rules and _path_matches_rules(path, wall_rules)}
+    if scope_mode == "denylist":
+        return sorted(walled)
+    return sorted(set(check_allowed_paths(changed_files, allowed_paths)) | walled)
 
 
 def _as_text(output: str | bytes | None) -> str:
@@ -701,6 +746,28 @@ def _check_log_path(log_dir: Path | None, worktree: Path, task_id: str, kind: st
     return worktree.parent / f"{task_id}.{kind}.log" if worktree.parent.is_dir() else None
 
 
+def _resolve_project_scope(
+    project: str, scope_mode: str | None, hard_wall_paths: Sequence[str] | None,
+) -> tuple[str, Sequence[str]]:
+    """Fill omitted scope settings from the project config; fall back to allowlist / ()."""
+    if scope_mode is not None and hard_wall_paths is not None:
+        return scope_mode, hard_wall_paths
+    settings: Mapping[str, Any] = {}
+    try:
+        from .config import load_config
+
+        entry = load_config().projects.get(project)
+        if isinstance(entry, Mapping):
+            settings = entry
+    except Exception:
+        settings = {}
+    mode = scope_mode if scope_mode is not None else settings.get("scope_mode", "allowlist")
+    walls = hard_wall_paths if hard_wall_paths is not None else settings.get("hard_wall_paths", ())
+    if mode not in ("allowlist", "denylist") or isinstance(walls, (str, bytes)):
+        mode, walls = "allowlist", ()
+    return mode, tuple(walls)
+
+
 def run_verification(
     task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
     base_override: str | None = None,
@@ -715,12 +782,15 @@ def run_verification(
     sleep_drift_threshold_sec: float | None = None,
     use_verify_slot: bool = True,
     verify_slot_timeout_sec: float | None = None,
+    scope_mode: str | None = None,
+    hard_wall_paths: Sequence[str] | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
     Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
     """
     started = time.perf_counter()
+    scope_mode, hard_wall_paths = _resolve_project_scope(task.project, scope_mode, hard_wall_paths)
     if not task.worktree:
         raise VerificationError("Task has no worktree")
     worktree = Path(task.worktree)
@@ -758,11 +828,14 @@ def run_verification(
 
     check_started = time.perf_counter()
     changed_files = get_changed_files(worktree, base_sha, head_sha)
-    violations = check_allowed_paths(changed_files, task.allowed_paths)
+    violations = check_scope_boundary(
+        changed_files, task.allowed_paths, scope_mode=scope_mode, hard_wall_paths=hard_wall_paths,
+    )
     checks.append(CheckResult(
         name="scope_boundary", passed=not violations, command=None,
         exit_code=1 if violations else 0, duration_sec=time.perf_counter() - check_started,
-        summary=f"{len(violations)} file(s) outside allowed paths.",
+        summary=(f"{len(violations)} file(s) touch a hard wall." if scope_mode == "denylist"
+                 else f"{len(violations)} file(s) outside allowed paths."),
         output_excerpt=_excerpt("\n".join(violations)),
     ))
 

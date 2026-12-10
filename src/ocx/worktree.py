@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import fnmatch
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -193,6 +194,43 @@ def is_branch_merged(repo_root: Path, branch: str, base_ref: str = "main") -> bo
     ).returncode == 0
 
 
+def _commit_ref_exists(repo_root: Path, ref: str) -> bool:
+    """Check a fully qualified ref so a local branch named like a remote ref cannot shadow it."""
+    return _git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", allowed_codes=(0, 1, 128),
+    ).returncode == 0
+
+
+def resolve_remote_default_refs(repo_root: Path, base_ref: str | None = None) -> list[str]:
+    """List fetched ``origin/*`` refs that stand for the default branch. No network calls."""
+    repo_root = resolve_repo_root(repo_root)
+    candidates: list[str] = []
+    name = (base_ref or "").strip().removeprefix("refs/heads/")
+    if name and name.upper() != "HEAD" and not name.startswith("origin/") and not re.fullmatch(r"[0-9a-fA-F]{7,64}", name):
+        candidates.append(f"origin/{name}")
+    head = _git(repo_root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", allowed_codes=(0, 1, 128))
+    if head.returncode == 0 and head.stdout.strip():
+        candidates.append(head.stdout.strip().removeprefix("refs/remotes/"))
+    candidates.extend(("origin/main", "origin/master"))
+    resolved: list[str] = []
+    for ref in candidates:
+        if ref not in resolved and _commit_ref_exists(repo_root, f"refs/remotes/{ref}"):
+            resolved.append(ref)
+    return resolved
+
+
+def _merged_into_fetched_default(repo_root: Path, branch: str, base_ref: str) -> bool:
+    """True when ``branch`` is an ancestor of a fetched origin default ref."""
+    branch_sha = resolve_ref_sha(repo_root, branch)
+    return any(
+        _git(
+            repo_root, "merge-base", "--is-ancestor", branch_sha, f"refs/remotes/{ref}",
+            allowed_codes=(0, 1, 128),
+        ).returncode == 0
+        for ref in resolve_remote_default_refs(repo_root, base_ref)
+    )
+
+
 def check_worktree_removable(
     repo_root: Path,
     worktree_path: Path,
@@ -217,6 +255,9 @@ def check_worktree_removable(
         resolve_ref_sha(repo_root, base_ref)
     dirty = path_exists and is_worktree_dirty(worktree_path)
     merged = True if not branch_exists else is_branch_merged(repo_root, branch, base_ref)
+    merged_via_remote = False
+    if branch_exists and not merged and not strict_base_ref:
+        merged_via_remote = merged = _merged_into_fetched_default(repo_root, branch, base_ref)
     if not force:
         if dirty:
             raise WorktreeError(command, "Worktree has uncommitted changes; use force to remove it")
@@ -229,6 +270,7 @@ def check_worktree_removable(
         "path_exists": path_exists,
         "dirty": dirty,
         "merged": merged,
+        "merged_via_remote": merged_via_remote,
         "merge_target": base_ref,
         "remove_arguments": remove_arguments,
         "command": command,
@@ -237,6 +279,7 @@ def check_worktree_removable(
 
 def _branch_delete_flag(
     repo_root: Path, branch: str, base_ref: str, *, force: bool, strict_base_ref: bool,
+    merged_via_remote: bool = False,
 ) -> str:
     """Pick `git branch` delete mode: `-d` checks ancestry against HEAD, which is wrong for `--into <ref>`.
 
@@ -245,6 +288,8 @@ def _branch_delete_flag(
     """
     if force:
         return "-D"
+    if merged_via_remote and not strict_base_ref and _merged_into_fetched_default(repo_root, branch, base_ref):
+        return "-D"  # ancestry re-proved against the fetched origin default ref
     try:
         base_sha = resolve_ref_sha(repo_root, base_ref)
     except WorktreeError:
@@ -298,7 +343,11 @@ def remove_worktree(
             raise WorktreeError(command, f"Cannot remove sidecar {sidecar}: {error}") from error
     deleted_branch = False
     if delete_branch and branch_exists:
-        _git(repo_root, "branch", _branch_delete_flag(repo_root, branch, base_ref, force=force, strict_base_ref=strict_base_ref), branch)
+        flag = _branch_delete_flag(
+            repo_root, branch, base_ref, force=force, strict_base_ref=strict_base_ref,
+            merged_via_remote=bool(checked.get("merged_via_remote")),
+        )
+        _git(repo_root, "branch", flag, branch)
         deleted_branch = True
     _git(repo_root, "worktree", "prune")
     return {"removed_worktree": path_exists, "deleted_branch": deleted_branch, "branch": branch}
