@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -46,6 +47,12 @@ class _Base(unittest.TestCase):
         self.repo = _init_repo(self.root)
         self.db = self.root / "ocx.db"
         self.state = self.root / "state.json"
+        config_env = patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.root / "missing-config.json")})
+        config_env.start()
+        self.addCleanup(config_env.stop)
+        telemetry = patch.object(cli, "_auto_sync_tokens", return_value=None)
+        telemetry.start()
+        self.addCleanup(telemetry.stop)
 
     def cli(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -256,6 +263,7 @@ class ReviewCapAndTimeoutTests(_Base):
     def test_explicit_max_rounds_overrides_lower_config_cap(self) -> None:
         wt = self.cut("pkt-r")
         head = self.commit(wt, "r.py")
+        self.assertEqual(self.cli("verify", "pkt-r")[0], 0)
         config = self.root / "config.json"
         config.write_text(json.dumps({"review": {"max_rounds_by_tier": {"2": 1}}}), encoding="utf-8")
         seen: list[dict] = []
@@ -288,6 +296,7 @@ class ReviewCapAndTimeoutTests(_Base):
     def test_timeout_defaults_and_no_round_burned(self) -> None:
         wt = self.cut("pkt-r")
         head = self.commit(wt, "r.py")
+        self.assertEqual(self.cli("verify", "pkt-r")[0], 0)
         seen: list[float] = []
 
         def fake(task, **kwargs):

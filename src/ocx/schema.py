@@ -695,6 +695,8 @@ class OcxConfig:
     default_pool_session: str = ""
     default_pool_tab: str = ""
     default_executor_mcp_allowlist: tuple[str, ...] = ()
+    default_require_acceptance: bool | None = None
+    default_acceptance_cmd: str | None = None
     projects: dict[str, dict[str, Any]] = field(default_factory=dict)
     container: ContainerSpec = field(default_factory=ContainerSpec)
     budgets: BudgetSpec = field(default_factory=BudgetSpec)
@@ -739,6 +741,10 @@ class OcxConfig:
             payload["defaults"]["pool_tab"] = self.default_pool_tab
         if self.default_executor_mcp_allowlist:
             payload["defaults"]["executor_mcp_allowlist"] = list(self.default_executor_mcp_allowlist)
+        if self.default_require_acceptance is not None:
+            payload["defaults"]["require_acceptance"] = self.default_require_acceptance
+        if self.default_acceptance_cmd is not None:
+            payload["defaults"]["acceptance_cmd"] = self.default_acceptance_cmd
         if self.override.exclude_paths:
             payload["override"] = self.override.to_dict()
         if self.hooks != HooksSpec():

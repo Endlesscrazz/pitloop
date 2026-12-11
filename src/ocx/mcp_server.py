@@ -33,6 +33,7 @@ from . import __version__ as PITLOOP_VERSION
 from .backends import annotate_reclaimable
 from .budgets import enforce_task_budget
 from .config import load_config, resolve_project_defaults, resolve_project_review_spec
+from .gate_policy import build_gate_execution_plan
 from .contracts import build_contract, save_contract, write_prompt_file
 from .critic import (
     CriticError,
@@ -215,6 +216,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reviewer": {**_STR, "description": "Critic harness override."},
                 "model": {**_STR, "description": "Explicit model override (passes through verbatim; infers harness when omitted)."},
                 "allow_dirty": {"type": "boolean", "default": False, "description": "Allow uncommitted changes in the worktree."},
+                "allow_no_acceptance": {"type": "boolean", "default": False, "description": "Explicitly allow missing acceptance."},
+                "allow_zero_tests": {"type": "boolean", "default": False, "description": "Explicitly allow a runner reporting zero tests."},
                 "parallel_review": {
                     "type": "boolean", "default": False,
                     "description": (
@@ -784,16 +787,17 @@ class PitloopMcpServer:
         where = f" for profile '{profile.name}'" if profile is not None else ""
         if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
             raise ToolFailure(f"pitloop_dispatch requires allowed_paths{where} (mcp.require_allowed_paths).")
-        if cfg.mcp.require_acceptance and not (a.get("acceptance_cmd") or "").strip():
-            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where} (mcp.require_acceptance).")
         repo_root = resolve_repo_root(Path(a["repo"]).expanduser())
         project = repo_root.name
         task_id = a["task_id"]
         goal = a["goal"].strip()
         allowed_paths = tuple(a.get("allowed_paths") or ())
+        plan = build_gate_execution_plan(cfg, project=project, repo_root=repo_root)
         defaults = resolve_project_defaults(cfg, project)
         tier = a.get("tier") if a.get("tier") is not None else int(defaults["tier"])
-        acceptance = a.get("acceptance_cmd") or defaults.get("acceptance_cmd")
+        acceptance = (a.get("acceptance_cmd") or "").strip() or plan.default_acceptance_cmd
+        if plan.require_acceptance and not (acceptance or "").strip():
+            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.")
         requested = a.get("executor") or "auto"
         dry_run = bool(a.get("dry_run", False))
 
@@ -1222,9 +1226,12 @@ class PitloopMcpServer:
                 return staged["payload"]
             report = staged["report"]
         else:
+            plan = build_gate_execution_plan(cfg, task)
             report = run_verification(
                 task, allow_dirty=bool(a.get("allow_dirty", False)),
-                **ocx_cli._project_scope_kwargs(cfg, task.project),
+                allow_no_acceptance=bool(a.get("allow_no_acceptance", False)),
+                allow_zero_tests=bool(a.get("allow_zero_tests", False)),
+                **plan.verification_kwargs(),
             )
         verification_id = save_verification(machine.connection, report)
         machine.connection.commit()
@@ -1298,22 +1305,29 @@ class PitloopMcpServer:
         """
         allow_dirty = bool(a.get("allow_dirty", False))
         # Everything except the slow acceptance command; a failure here never reaches the critic.
-        scope = ocx_cli._project_scope_kwargs(cfg, task.project)
-        fast = run_verification(replace(task, acceptance_cmd=None), allow_dirty=allow_dirty, **scope)
+        plan = build_gate_execution_plan(cfg, task)
+        verify_kwargs = {
+            **plan.verification_kwargs(),
+            "allow_no_acceptance": bool(a.get("allow_no_acceptance", False)),
+            "allow_zero_tests": bool(a.get("allow_zero_tests", False)),
+        }
+        # Fast checks intentionally omit acceptance; the full plan runs before approval.
+        fast_kwargs = {**verify_kwargs, "require_acceptance": False, "default_acceptance_cmd": None}
+        fast = run_verification(replace(task, acceptance_cmd=None), allow_dirty=allow_dirty, **fast_kwargs)
         if not fast.passed:
             return {"report": fast}
         try:
             reviewer, review_model = self._resolve_reviewer(a, task, cfg)
             ctx = self._review_prepare(machine, task, reviewer, fast, cfg, model=review_model)
         except Exception:
-            return {"report": run_verification(task, allow_dirty=allow_dirty, **scope)}
+            return {"report": run_verification(task, allow_dirty=allow_dirty, **verify_kwargs)}
         task = ocx_cli._ensure_transition_ready(machine, task, "reviewing", source="mcp:gate:review")
         ctx["task"] = task
 
         # Workers touch no sqlite connection; all persistence happens below on this thread.
         with ThreadPoolExecutor(max_workers=2) as pool:
             verify_future = pool.submit(
-                contextvars.copy_context().run, run_verification, task, allow_dirty=allow_dirty, **scope,
+                contextvars.copy_context().run, run_verification, task, allow_dirty=allow_dirty, **verify_kwargs,
             )
             critic_future = pool.submit(
                 contextvars.copy_context().run, self._review_call, ctx,
@@ -1428,6 +1442,7 @@ class PitloopMcpServer:
             "task": task, "reviewer": reviewer, "model": model, "base_sha": base_sha, "head_sha": head_sha,
             "all_changed": all_changed, "excluded": excluded, "diff_text": diff_text,
             "round_num": round_num, "max_rounds": max_rounds, "frame_text": frame_text, "cfg": cfg,
+            "plan": build_gate_execution_plan(cfg, task),
         }
 
     def _review_call(self, ctx: dict[str, Any], verification_summary: str) -> Any:
@@ -1448,6 +1463,7 @@ class PitloopMcpServer:
             changed_files=[p for p in ctx["all_changed"] if p not in excluded_set],
             require_coverage=True,
             enforce_opposite_vendor=True,
+            mcp_allowlist=ctx["plan"].mcp_allowlist,
             runner=self.critic_runner,
             available_fn=self.critic_available_fn,
         )

@@ -701,6 +701,56 @@ def _load_scaled_command(
     return command
 
 
+def detect_test_runner_count(output: str) -> int | None:
+    """Sum suite counts, returning zero only without positive test evidence.
+
+    Cargo announces each target before its result; count that target only once.
+    Go reports passing packages without test counts, so those return None rather
+    than a fabricated count. Inspect full output, not the receipt excerpt.
+    """
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    zero_patterns = (
+        r"\bno tests (?:ran|found)\b", r"\bcollected\s+0\s+items?\b",
+        r"\b0\s+tests?\s+(?:ran|run)\b", r"\[no test files\]",
+        r"\bTests:\s+0\s+total\b",
+    )
+    zero_seen = any(re.search(pattern, output, re.IGNORECASE) for pattern in zero_patterns)
+    total = 0
+    pending_cargo: int | None = None
+    go_passed = False
+    for line in output.splitlines():
+        if re.match(r"^ok\s+\S+", line):
+            go_passed = True
+        # File/suite summaries repeat the test summary in Vitest and Jest.
+        if re.match(r"\s*(?:Test Files|Test Suites):?\s", line, re.IGNORECASE):
+            continue
+        cargo_result = re.search(r"\btest result:.*?\b(\d+)\s+passed\b", line, re.IGNORECASE)
+        if cargo_result:
+            count = int(cargo_result[1])
+            pending_cargo = None
+        else:
+            cargo_start = re.search(r"\brunning\s+(\d+)\s+tests?\b", line, re.IGNORECASE)
+            if cargo_start:
+                total += pending_cargo or 0
+                pending_cargo = int(cargo_start[1])
+                zero_seen |= pending_cargo == 0
+                continue
+            count_match = (
+                re.search(r"\bRan\s+(\d+)\s+tests?\b", line, re.IGNORECASE)
+                or re.search(r"\bTests:\s+.*?\b(\d+)\s+total\b", line, re.IGNORECASE)
+                or re.search(r"\b(\d+)\s+passed\b", line, re.IGNORECASE)
+            )
+            if count_match is None:
+                continue
+            count = int(count_match[1])
+        total += count
+        zero_seen |= count == 0
+    total += pending_cargo or 0
+    if total:
+        return total
+    return 0 if zero_seen and not go_passed else None
+
+
 def run_shell_check(
     name: str, command: str, cwd: Path, *, timeout_sec: float = 120.0,
     runner: CommandRunner = subprocess.run, log_path: Path | None = None,
@@ -714,6 +764,7 @@ def run_shell_check(
     load_threshold: float | None = None,
     scaled_workers: int | None = None,
     loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
+    allow_zero_tests: bool = False,
 ) -> CheckResult:
     """Run one declared command, persist redacted full output to disk if requested, and return a concise check.
 
@@ -836,6 +887,16 @@ def run_shell_check(
             )))
             if exit_code == 0:
                 exit_code = 125
+    if name == "acceptance" and exit_code == 0:
+        count = detect_test_runner_count(output)
+        if count == 0 and not allow_zero_tests:
+            exit_code = 1
+            summary = (
+                "Zero tests executed (runner reported 0 tests); pass explicit discovery "
+                "(e.g. python3 -m unittest discover -s tests) or --allow-zero-tests if intentional."
+            )
+        elif count is not None:
+            summary = f"Command passed ({count} tests)."
     saved_log: str | None = None
     if log_path is not None and output:
         try:
@@ -898,6 +959,10 @@ def run_verification(
     scaled_workers: int | None = None,
     scope_mode: str | None = None,
     hard_wall_paths: Sequence[str] | None = None,
+    require_acceptance: bool = False,
+    allow_no_acceptance: bool = False,
+    allow_zero_tests: bool = False,
+    default_acceptance_cmd: str | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
@@ -973,7 +1038,9 @@ def run_verification(
     effective_acceptance = (
         fast_acceptance_cmd
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
-        else task.acceptance_cmd
+        else (task.acceptance_cmd or "").strip() or (
+            None if allow_no_acceptance else default_acceptance_cmd
+        )
     )
     task_repo_key = task.repo_root or task.project
     task_port_offset = (
@@ -981,7 +1048,7 @@ def run_verification(
         if is_port_offset_enabled()
         else None
     )
-    if effective_acceptance:
+    if effective_acceptance and effective_acceptance.strip():
         acc_log = _check_log_path(log_dir, worktree, task.task_id, "verify-acceptance")
         checks.append(run_shell_check(
             "acceptance", effective_acceptance, worktree,
@@ -992,6 +1059,14 @@ def run_verification(
             wall_clock=wall_clock, mono_clock=mono_clock,
             sleep_drift_threshold_sec=sleep_drift_threshold_sec, sleep_guard=True,
             load_threshold=load_threshold, scaled_workers=scaled_workers,
+            allow_zero_tests=allow_zero_tests,
+        ))
+    elif require_acceptance and not allow_no_acceptance:
+        checks.append(CheckResult(
+            name="acceptance", passed=False, command=None, exit_code=1, duration_sec=0.0,
+            summary="Acceptance command required; set --acceptance on the task, configure "
+                    "a project acceptance_cmd, or pass --allow-no-acceptance if intentional.",
+            output_excerpt="",
         ))
     if lint_cmd:
         lint_log = _check_log_path(log_dir, worktree, task.task_id, "verify-lint")
