@@ -49,7 +49,7 @@ from .delegate_runner import run_delegation
 from .active_override import load_active_override, override_role_model
 from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
-from .lessons import match_lessons, record_task_lessons
+from .lessons import match_lessons, record_task_lessons, reset_task_lessons
 from .middleware import _auto_mw_enabled, _apply_auto_mw_on_review
 from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
@@ -745,6 +745,7 @@ class PitloopMcpServer:
                             f"DELETE FROM task_events WHERE event_id IN ({', '.join('?' for _ in owned_events)})",
                             owned_events,
                         )
+                    reset_task_lessons(conn, project=project, task_id=task_id)
                     for table in ("tasks", "task_routing", "task_goals"):
                         try:
                             conn.execute(f"DELETE FROM {table} WHERE project = ? AND task_id = ?", key)
@@ -940,6 +941,7 @@ class PitloopMcpServer:
                 owned_events = [r[0] for r in machine.connection.execute(
                     "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? AND event_id > ?",
                     (project, task_id, snapshot["max_event"]))]
+                reset_task_lessons(machine.connection, project=task.project, task_id=task.task_id)
                 try:
                     matched_lessons = match_lessons(
                         machine.connection,
@@ -1454,8 +1456,6 @@ class PitloopMcpServer:
         except Exception as exc:
             self._review_error(machine, task, exc)
 
-        if _auto_mw_enabled():
-            _apply_auto_mw_on_review(machine, task, critic)
         target_state, target_reason = next_state_from_critic(critic, max_rounds=max_rounds, tier=task.tier)
         drift_after = self._head_drift(task, head_sha)
         if drift_after is not None and target_state == "ready_to_merge":
@@ -1466,6 +1466,8 @@ class PitloopMcpServer:
             )
         if override is not None:
             target_state, target_reason = override  # a failed Stage 1 always wins over the critic
+        if _auto_mw_enabled():
+            _apply_auto_mw_on_review(machine, task, critic, target_state=target_state)
         updated = machine.transition_task(
             task.project, task.task_id, target_state,
             source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,

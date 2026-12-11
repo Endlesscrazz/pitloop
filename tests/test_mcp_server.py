@@ -1043,11 +1043,12 @@ class SelfLearningMcpTests(McpTestCase):
             machine.connection.commit()
             return cur.lastrowid
 
-    def gate_approval(self):
+    def gate_approval(self, *, parallel=False):
         self.server.critic_runner = mock.Mock(return_value=subprocess.CompletedProcess(
             [], 0, stdout=critic_json(["src/helper.py"]), stderr=""))
-        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True, "parallel_review": parallel})
         self.assertFalse(is_error, payload)
+        self.assertIn("verdict", payload["stage2"], payload)
         self.assertEqual(payload["stage2"]["verdict"], "approve")
         return payload
 
@@ -1063,6 +1064,85 @@ class SelfLearningMcpTests(McpTestCase):
             self.assertTrue(self.gate_approval()["passed"])
         self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(1,)])
         self.assertEqual(self.rows("SELECT outcome FROM task_lessons"), [("caught",)])
+
+    def archive_dispatch(self, repo, task):
+        with self.server._machine() as machine:
+            machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
+        remove_worktree(repo, Path(task["task"]["worktree"]), branch="ocx/task-one",
+                        base_ref="HEAD", force=True, delete_branch=True)
+
+    def test_reused_dispatch_earns_one_catch_per_approved_run(self):
+        repo = self.make_repo()
+        lid = self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            for expected in (1, 2):
+                task = self.dispatch_task(repo)
+                self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+                self.assertTrue(self.gate_approval()["passed"])
+                self.assertEqual(self.rows("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)), [(expected,)])
+                self.archive_dispatch(repo, task)
+
+    def test_reused_dispatch_without_lesson_has_no_stale_credit(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            task = self.dispatch_task(repo)
+            self.assertTrue(task["lessons"])
+            self.archive_dispatch(repo, task)
+            with mock.patch.object(mcp_server, "match_lessons", return_value=[]):
+                task = self.dispatch_task(repo)
+            self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+            self.assertTrue(self.gate_approval()["passed"])
+        self.assertEqual(self.rows("SELECT * FROM task_lessons"), [])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(0,)])
+
+    def test_failed_dispatch_publish_clears_injections(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}), \
+                mock.patch.object(mcp_server, "record_task_lessons", wraps=mcp_server.record_task_lessons) as record, \
+                mock.patch.object(mcp_server.TaskStateMachine, "publish_state", side_effect=RuntimeError("publish failed")):
+            payload, is_error = self.call("pitloop_dispatch", {
+                "task_id": "task-one", "repo": str(repo), "goal": "retry task", "executor": "claude",
+            })
+        self.assertTrue(is_error, payload)
+        record.assert_called_once()
+        self.assertEqual(self.rows("SELECT * FROM task_lessons"), [])
+        self.assertEqual(self.rows("SELECT * FROM tasks"), [])
+
+    def test_stage1_failure_after_critic_approval_never_credits_catches(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            task = self.dispatch_task(repo, acceptance_cmd=f'{sys.executable} -c "raise SystemExit(1)"')
+            self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+            payload = self.gate_approval(parallel=True)
+        self.assertTrue(payload["parallel_review"])
+        self.assertEqual(payload["state"], "failed")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(0,)])
+        self.assertEqual(self.rows("SELECT attributed_at FROM task_lessons"), [(None,)])
+
+    def test_head_drift_after_critic_approval_never_credits_catches(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            task = self.dispatch_task(repo)
+            worktree = Path(task["task"]["worktree"])
+            self.commit_change(worktree, "src/helper.py")
+
+            def critic_then_advance(task, **kwargs):
+                self.commit_change(worktree, "src/late.py", "LATE = 1\n")
+                return self.critic_report(task, kwargs)
+
+            with mock.patch.object(mcp_server, "run_critic_review", side_effect=critic_then_advance):
+                payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertEqual(payload["state"], "needs_you")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(0,)])
+        self.assertEqual(self.rows("SELECT attributed_at FROM task_lessons"), [(None,)])
 
     def test_gate_mines_blockers_and_later_approval_keeps_recurrence(self):
         repo = self.make_repo()

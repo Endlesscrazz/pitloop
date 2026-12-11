@@ -114,6 +114,7 @@ from .lessons import (
     dismiss_lesson,
     match_lessons,
     list_lessons,
+    reset_task_lessons,
     mine_repeated_blockers,
     prune_stale_lessons,
 )
@@ -370,8 +371,12 @@ def _auto_mw_diagnostic(kind: str, detail: str, **kwargs: Any) -> None:
     middleware._auto_mw_diagnostic(kind, detail, diagnostic=record_diagnostic, **kwargs)
 
 
-def _apply_auto_mw_on_review(machine: Any, task: Any, report: Any) -> int | None:
-    return middleware._apply_auto_mw_on_review(machine, task, report, diagnostic=record_diagnostic)
+def _apply_auto_mw_on_review(
+    machine: Any, task: Any, report: Any, *, target_state: str | None = None,
+) -> int | None:
+    return middleware._apply_auto_mw_on_review(
+        machine, task, report, target_state=target_state, diagnostic=record_diagnostic,
+    )
 
 
 def _apply_auto_mw_on_clean(machine: Any, archived: Any) -> bool:
@@ -1838,6 +1843,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                 goal_link = machine.link_task_to_goal(
                     goal_id_arg, task.project, task.task_id, publish=False,
                 )
+            reset_task_lessons(machine.connection, project=task.project, task_id=task.task_id)
             auto_mw_info: dict[str, Any] | None = None
             if _auto_mw_enabled():
                 auto_mw_info = _apply_auto_mw_on_cut(
@@ -1882,6 +1888,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                             f"WHERE project = ? AND task_id = ? AND {key} = ?",
                             [(*task_key, active_key) for active_key in active_keys],
                         )
+                reset_task_lessons(machine.connection, project=task.project, task_id=task.task_id)
                 machine.connection.commit()
                 raise
     except BaseException:
@@ -3182,14 +3189,20 @@ def _review(arguments: argparse.Namespace) -> int:
             except ValueError:
                 same_family_override = False
 
-        auto_mined_count: int | None = None
-        if _auto_mw_enabled():
-            auto_mined_count = _apply_auto_mw_on_review(machine, task, report)
-
         target_state, target_reason = next_state_from_critic(
             report, max_rounds=effective_max_rounds, tier=task.tier,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
         )
+        if target_state == "ready_to_merge":
+            _, current_head = resolve_task_diff_range(
+                worktree_path, base_ref=task.base_ref, base_sha=task.base_sha,
+            )
+            if current_head != head_sha:
+                target_state = "needs_you"
+                target_reason = "HEAD moved during review; re-run verify and review"
+        auto_mined_count: int | None = None
+        if _auto_mw_enabled():
+            auto_mined_count = _apply_auto_mw_on_review(machine, task, report, target_state=target_state)
         updated = machine.transition_task(
             task.project,
             task.task_id,

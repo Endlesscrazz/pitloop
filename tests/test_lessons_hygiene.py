@@ -21,6 +21,7 @@ from ocx.lessons import (
     ensure_task_lessons_schema,
     list_lessons,
     record_task_lessons,
+    reset_task_lessons,
     canonical_blocker_category,
     match_lessons,
     mine_repeated_blockers,
@@ -170,6 +171,52 @@ class TaskLessonTests(HygieneBase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
 
 
+    def test_existing_ledger_schema_is_readonly_and_lock_free(self):
+        statements = []
+        self.conn.execute("PRAGMA query_only=ON")
+        self.conn.set_trace_callback(statements.append)
+        self.assertTrue(ensure_task_lessons_schema(self.conn))
+        self.assertFalse(self.conn.in_transaction)
+        self.assertFalse(any(sql.startswith(("BEGIN", "CREATE")) for sql in statements))
+
+    def test_reset_is_scoped_transactional_and_missing_table_safe(self):
+        lid = self.add_lesson("reset", status="approved")
+        self.record([lid])
+        self.record([lid], task="other")
+        record_task_lessons(self.conn, project="repo-b", task_id="t1", lesson_ids=[lid], now_iso=NOW)
+        self.conn.execute("BEGIN")
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 3)
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertEqual(self.conn.execute("SELECT project, task_id FROM task_lessons ORDER BY project").fetchall(),
+                         [("repo-a", "other"), ("repo-b", "t1")])
+        self.conn.execute("DROP TABLE task_lessons")
+        self.conn.execute("PRAGMA query_only=ON")
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertFalse(self.conn.execute("PRAGMA table_info(task_lessons)").fetchall())
+
+    def test_superseded_blockers_do_not_mark_new_run_recurred(self):
+        lid = self.add_lesson("superseded", status="approved", category="security")
+        self.record([lid])
+        self.add_review("t1", [{"category": "auth", "severity": "blocker"}])
+        self.conn.execute("ALTER TABLE critic_reviews ADD COLUMN blockers_json TEXT")
+        self.conn.execute("UPDATE critic_reviews SET superseded = 1, blockers_json = ?",
+                          (json.dumps([{"category": "secrets"}]),))
+        self.conn.commit()
+        self.add_review("t1", [])
+        self.assertEqual(self.attribute(), {"caught": [lid], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 1)
+
+    def test_legacy_reviews_without_superseded_still_prevent_false_credit(self):
+        lid = self.add_lesson("legacy-review", status="approved", category="security")
+        self.record([lid])
+        self.add_review("t1", [{"category": "auth", "severity": "blocker"}])
+        self.conn.execute("ALTER TABLE critic_reviews DROP COLUMN superseded")
+        self.assertEqual(self.attribute(), {"caught": [], "recurred": [lid]})
+
+
 class LessonScopeAndListTests(HygieneBase):
     def test_scope_overrides_preserve_clear_and_normalize(self):
         lid = self.add_lesson("scope", path_glob="old/*")
@@ -200,13 +247,14 @@ class LessonScopeAndListTests(HygieneBase):
             expected[status] = self.add_lesson(status, status=status)
         self.add_lesson("other", repo="elsewhere")
         self.conn.execute("PRAGMA query_only=ON")
+        before = self.conn.total_changes
         self.assertEqual([r["lesson_id"] for r in list_lessons(self.conn, repo="REPO-A")],
                          [expected[k] for k in ("approved", "proposed", "retired", "dismissed")])
         self.assertEqual(list_lessons(self.conn, status="approved")[0]["lesson_id"], expected["approved"])
         self.assertEqual(list_lessons(self.conn), list_lessons(self.conn, status="all"))
         with self.assertRaises(ValueError):
             list_lessons(self.conn, status="invalid")
-        self.assertEqual(self.conn.total_changes, 5)
+        self.assertEqual(self.conn.total_changes, before)
 
     def test_missing_table_listing_does_not_create_schema(self):
         self.conn.execute("DROP TABLE lessons")

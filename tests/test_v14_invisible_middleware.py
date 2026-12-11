@@ -18,6 +18,7 @@ from ocx import cli as ocx_cli
 from ocx.critic import CriticFinding, CriticReport, run_critic_review, save_critic_review
 from ocx.lessons import approve_lesson, mine_repeated_blockers
 from ocx.state_machine import TaskStateMachine
+from ocx.worktree import remove_worktree
 from pitloop.cli import main as pitloop_main
 
 MARKER = "## Pitloop Context (auto)"
@@ -203,8 +204,98 @@ class AutoMwCutTests(unittest.TestCase):
         with TaskStateMachine(self.db, self.st) as sm:
             self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
             self.assertEqual(sm.connection.execute("SELECT outcome FROM task_lessons WHERE task_id = 't-catch'").fetchone()[0], "caught")
-            ocx_cli._apply_auto_mw_on_review(sm, sm.get_task("mw14-repo", "t-catch"), report)
+            ocx_cli._apply_auto_mw_on_review(
+                sm, sm.get_task("mw14-repo", "t-catch"), report, target_state="ready_to_merge",
+            )
             self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+
+    def approve_cut(self, payload, task_id, *, advance_head=False):
+        worktree = Path(payload["task"]["worktree"])
+        (worktree / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        _git(worktree, "add", ".")
+        _git(worktree, "commit", "-m", "change")
+        config = self.root / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        with TaskStateMachine(self.db, self.st) as sm:
+            sm.transition_task("mw14-repo", task_id, "running", source="test")
+        report = CriticReport(
+            "mw14-repo", task_id, 1, "codex", "test-model", payload["task"]["base_sha"],
+            _git(worktree, "rev-parse", "HEAD"), "approve", (), (), "ok", 0.1, "2026-12-11T00:00:00Z",
+        )
+
+        def review(*args, **kwargs):
+            if advance_head:
+                (worktree / "src" / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+                _git(worktree, "add", ".")
+                _git(worktree, "commit", "-m", "late change")
+            return report
+
+        with mock.patch.object(ocx_cli, "run_critic_review", side_effect=review), \
+                mock.patch.object(ocx_cli, "_notify_review_verdict"):
+            code, out, err = _run_cli(
+                ["--db", str(self.db), "--state-out", str(self.st), "review", task_id,
+                 "--project", "mw14-repo", "--config-path", str(config), "--json"], unset_auto_mw=True,
+            )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def archive_cut(self, task_id):
+        with TaskStateMachine(self.db, self.st) as sm:
+            task = sm.transition_task("mw14-repo", task_id, "archived", source="test", reason="done")
+        remove_worktree(self.repo, Path(task.worktree), branch=task.branch,
+                        base_ref="HEAD", force=True, delete_branch=True)
+
+    def test_recut_archived_task_earns_one_catch_per_approved_run(self):
+        for expected in (1, 2):
+            with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)):
+                cut = self.cut("t-reuse", unset_auto_mw=True)
+            lid = int(cut["auto_mw"]["lessons"][0])
+            self.assertEqual(self.approve_cut(cut, "t-reuse")["task"]["state"], "ready_to_merge")
+            with TaskStateMachine(self.db, self.st) as sm:
+                from ocx.lessons import attribute_task_lesson_catches
+                self.assertEqual(attribute_task_lesson_catches(sm.connection, project="mw14-repo", task_id="t-reuse"),
+                                 {"caught": [], "recurred": []})
+                self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], expected)
+            self.archive_cut("t-reuse")
+
+    def test_recut_without_injection_never_credits_abandoned_previous_run(self):
+        for task_id, disabled in (("t-empty", False), ("t-disabled", True)):
+            with self.subTest(disabled=disabled):
+                with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)):
+                    cut = self.cut(task_id, unset_auto_mw=True)
+                self.assertTrue(cut["auto_mw"]["lessons"])
+                self.archive_cut(task_id)
+                with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                        mock.patch("ocx.lessons.match_lessons", return_value=[]):
+                    cut = self.cut(task_id, {"PITLOOP_AUTO_MW": "0"} if disabled else None,
+                                   unset_auto_mw=not disabled)
+                self.assertEqual(self.approve_cut(cut, task_id)["task"]["state"], "ready_to_merge")
+                with sqlite3.connect(self.db) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE task_id = ?", (task_id,)).fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT SUM(catch_count) FROM lessons").fetchone()[0], 0)
+
+    def test_failed_cut_publish_clears_recorded_injections(self):
+        from ocx.lessons import record_task_lessons
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch("ocx.lessons.record_task_lessons", wraps=record_task_lessons) as record, \
+                mock.patch.object(TaskStateMachine, "publish_state", side_effect=OSError("publish failed")):
+            code, out, err = _run_cli(
+                ["--db", str(self.db), "--state-out", str(self.st), "cut", "t-failed", "--repo", str(self.repo),
+                 "--goal", "Fix OAuth PKCE token validation", "--allow", "src/app.py", "--json"], unset_auto_mw=True,
+            )
+        self.assertEqual(code, 1, out)
+        self.assertIn("publish failed", err)
+        record.assert_called_once()
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE task_id = 't-failed'").fetchone()[0], 0)
+
+    def test_cli_head_drift_downgrade_never_credits_catches(self):
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)):
+            cut = self.cut("t-drift", unset_auto_mw=True)
+        self.assertEqual(self.approve_cut(cut, "t-drift", advance_head=True)["task"]["state"], "needs_you")
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT attributed_at FROM task_lessons").fetchone()[0], None)
 
     def test_record_failure_keeps_matching_lessons_and_prompt(self) -> None:
         with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \

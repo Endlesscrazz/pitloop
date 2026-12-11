@@ -209,6 +209,10 @@ def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
 
 def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
     """Create the injection ledger without committing a caller's transaction."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
+    ).fetchone() is not None:
+        return True
     try:
         with _write_tx(conn):
             conn.execute("""CREATE TABLE IF NOT EXISTS task_lessons (
@@ -227,6 +231,16 @@ def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
     except sqlite3.OperationalError:
         return False
     return True
+
+
+def reset_task_lessons(conn: sqlite3.Connection, *, project: str, task_id: str) -> None:
+    """Clear a task's injection ledger before reuse or after a failed cut."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
+    ).fetchone() is None:
+        return
+    with _write_tx(conn):
+        conn.execute("DELETE FROM task_lessons WHERE project = ? AND task_id = ?", (project, task_id))
 
 
 def record_task_lessons(
@@ -276,11 +290,12 @@ def attribute_task_lesson_catches(
             # Current reviews store all severities in findings_json. Other producers
             # can supply a separate blockers_json column; both contribute to history.
             columns = _table_columns(conn, "critic_reviews")
+            active_filter = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
             for column in ("blockers_json", "findings_json"):
                 if column not in columns:
                     continue
                 for (raw,) in conn.execute(
-                    f"SELECT {column} FROM critic_reviews WHERE project = ? AND task_id = ?",
+                    f"SELECT {column} FROM critic_reviews WHERE project = ? AND task_id = ?{active_filter}",
                     (project, task_id),
                 ):
                     try:
