@@ -30,7 +30,10 @@ from .active_override import (
     override_role_model,
     save_active_override,
 )
-from .adapters import CodexAdapter, build_headless_argv, ensure_claude_worktree_trusted, get_adapter, model_cli_args
+from .adapters import (
+    CodexAdapter, build_headless_argv, ensure_claude_worktree_trusted,
+    ensure_worktree_trusted, get_adapter, model_cli_args, prune_worktree_trust,
+)
 from .doctor import run_harness_doctor
 from .evals import apply_routing_calibration, calibrate_critic, calibrate_routing, evaluate_harness_suite
 from .harness_sync import sync_harnesses
@@ -1826,7 +1829,7 @@ def _cut(arguments: argparse.Namespace) -> int:
             write_prompt_file(contract, prompt_path)
             _planner_pane_line(prompt_path)
 
-        ensure_claude_worktree_trusted(repo_root, worktree_path)
+        ensure_worktree_trusted(repo_root, worktree_path)
         with _open_machine(arguments.db, arguments.state_out) as machine:
             task_key = (contract.project, contract.task_id)
             prev_task_row = machine.connection.execute(
@@ -1925,6 +1928,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                     repo_root, worktree_path, branch=branch, base_ref=arguments.base,
                     force=True, delete_branch=True,
                 )
+                prune_worktree_trust(worktree_path)
             except WorktreeError:
                 pass
         if port_lease is not None and port_lease_new:
@@ -2355,8 +2359,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
         cfg = run_cfg
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
-        if plan.executor == "claude":
-            ensure_claude_worktree_trusted(Path(task.repo_root), worktree_path)
+        ensure_worktree_trusted(Path(task.repo_root), worktree_path)
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
@@ -3532,6 +3535,7 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 delete_branch=not keep_branch,
                 strict_base_ref=bool(into_ref),
             )
+            prune_worktree_trust(worktree_path)
             stopped = stop_task_containers(task.project, task.task_id)
             remote_report = (
                 _remote_delete_report(
@@ -3744,6 +3748,7 @@ def _clean(arguments: argparse.Namespace) -> int:
             delete_branch=not arguments.keep_branch,
             strict_base_ref=bool(into_ref),
         )
+        prune_worktree_trust(worktree_path)
         stopped_containers = stop_task_containers(task.project, task.task_id)
         # Decide pane ownership BEFORE archiving: transition_task clears other tasks' claims on this
         # pane, which would hide a still-active worker from a later check. Fail closed on any error.
@@ -6013,8 +6018,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         prompt_path = worktree_path.parent / f"{spec.task_id}.prompt.md"
         write_prompt_file(contract, prompt_path)
         base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8")
-        if adapter.kind == "claude":
-            ensure_claude_worktree_trusted(repo_root, worktree_path)
+        ensure_worktree_trusted(repo_root, worktree_path)
         if row is None:
             row = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
             _persist_planner_owner(machine, row.project, row.task_id)

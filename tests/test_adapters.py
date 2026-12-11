@@ -43,7 +43,9 @@ class HeadlessArgvTests(unittest.TestCase):
     def test_claude_headless_adds_print_and_permission_mode(self):
         plan = self.claude_plan()
         argv = build_headless_argv(plan)
-        self.assertEqual(argv[:4], ("claude", "-p", "--permission-mode", "bypassPermissions"))
+        self.assertEqual(argv[:2], ("claude", "-p"))
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(argv.count("--permission-mode"), 1)
         self.assertIn("--model", argv)
         self.assertIn(DEFAULT_CLAUDE_MODEL, argv)
         self.assertIn("--effort", argv)
@@ -58,7 +60,7 @@ class HeadlessArgvTests(unittest.TestCase):
         self.assertEqual(once.count("-p"), 1)
         self.assertEqual(plan.argv, interactive)
         self.assertNotIn("-p", interactive)
-        self.assertNotIn("--permission-mode", interactive)
+        self.assertEqual(interactive[interactive.index("--permission-mode") + 1], "auto")
         self.assertEqual(interactive[0], "claude")
         self.assertEqual(interactive[-1], "Do the task.")
 
@@ -70,6 +72,15 @@ class HeadlessArgvTests(unittest.TestCase):
         plan = replace(self.claude_plan(), argv=("claude", "--effort", "high", "-x"))
         argv = build_headless_argv(plan)
         self.assertEqual(argv[-2:], ("--", "-x"))
+
+    def test_claude_headless_preserves_prompt_that_looks_like_permission_option(self):
+        for prompt in ("--permission-mode=auto", "--permission-mode=acceptEdits", "--print"):
+            with self.subTest(prompt=prompt):
+                plan = ClaudeAdapter().build_launch_plan(task_contract(), prompt_text=prompt)
+                argv = build_headless_argv(plan)
+                self.assertEqual(argv[-2:], ("--", prompt))
+                self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+                self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
 
     def test_codex_headless_uses_exec_sandbox_and_approve_for_me(self):
         plan = self.codex_plan()
@@ -207,7 +218,8 @@ class HarnessAdapterTests(unittest.TestCase):
         self.assertEqual(plan.executor, "claude")
         self.assertEqual(plan.model, DEFAULT_CLAUDE_MODEL)
         self.assertEqual(plan.argv, (
-            "claude", "--model", "claude-sonnet-5-5", "--effort", "high", "Implement task-001.",
+            "claude", "--model", "claude-sonnet-5-5", "--effort", "high",
+            "--permission-mode", "auto", "Implement task-001.",
         ))
         self.assertEqual(plan.herdr_kind, "claude")
         self.assertEqual(plan.herdr_args, plan.argv[1:])
@@ -233,9 +245,13 @@ class HarnessAdapterTests(unittest.TestCase):
         )
         self.assertEqual(parity_plan.env, claude_parity.env)
         self.assertEqual(parity_plan.argv, (
-            "codex", "--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]', "--cd", "/work/repo-alpha", "Implement task-001.",
+            "codex", "--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]',
+            "--dangerously-bypass-hook-trust", "--cd", "/work/repo-alpha", "Implement task-001.",
         ))
-        self.assertEqual(parity_plan.herdr_args, ("--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]', "Implement task-001."))
+        self.assertEqual(parity_plan.herdr_args, (
+            "--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]',
+            "--dangerously-bypass-hook-trust", "Implement task-001.",
+        ))
 
         # Opt-in restricted=True: applies symmetrically to BOTH Codex and Claude
         restricted_codex = CodexAdapter().build_launch_plan(
@@ -249,6 +265,7 @@ class HarnessAdapterTests(unittest.TestCase):
         self.assertEqual(restricted_codex.env, restricted_claude.env)
         self.assertNotIn("DATABASE_URL", restricted_codex.env)
         self.assertIn("--sandbox", restricted_codex.argv)
+        self.assertEqual(restricted_claude.argv[restricted_claude.argv.index("--permission-mode") + 1], "acceptEdits")
 
     def test_model_override_and_worktree_for_both_harnesses(self):
         for adapter in (ClaudeAdapter(), CodexAdapter()):
@@ -262,7 +279,7 @@ class HarnessAdapterTests(unittest.TestCase):
                 self.assertEqual(plan.herdr_args[1], "custom-model")
                 self.assertEqual(plan.cwd, "/work/repo-alpha-worktrees/task-001")
                 if adapter.kind == "codex":
-                    self.assertEqual(plan.argv[6], plan.cwd)
+                    self.assertEqual(plan.argv[plan.argv.index("--cd") + 1], plan.cwd)
 
     def test_empty_prompt_has_no_trailing_argument(self):
         for adapter in (ClaudeAdapter(), CodexAdapter()):
@@ -270,8 +287,8 @@ class HarnessAdapterTests(unittest.TestCase):
                 plan = adapter.build_launch_plan(task_contract(), prompt_text="", base_env={})
                 self.assertNotIn("", plan.argv)
                 self.assertNotIn("", plan.herdr_args)
-                self.assertEqual(len(plan.argv), 5 if adapter.kind == "claude" else 7)
-                self.assertEqual(len(plan.herdr_args), 4)
+                self.assertEqual(len(plan.argv), 7 if adapter.kind == "claude" else 8)
+                self.assertEqual(len(plan.herdr_args), 6 if adapter.kind == "claude" else 5)
 
     def test_prompt_is_a_single_literal_argument(self):
         prompt = "Use spaces, quotes ' and ; $(fixture)\nSecond line."
@@ -298,8 +315,8 @@ class HarnessAdapterTests(unittest.TestCase):
         plan = ClaudeAdapter().build_launch_plan(
             task_contract(), prompt_text="", base_env={}, effort="medium",
         )
-        self.assertEqual(plan.argv[-2:], ("--effort", "medium"))
-        self.assertEqual(plan.herdr_args[-2:], ("--effort", "medium"))
+        self.assertEqual(plan.argv[plan.argv.index("--effort") + 1], "medium")
+        self.assertEqual(plan.herdr_args[plan.herdr_args.index("--effort") + 1], "medium")
 
     def test_codex_does_not_receive_claude_effort_flag(self):
         plan = CodexAdapter().build_launch_plan(

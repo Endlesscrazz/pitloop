@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import tomllib
 
 from .schema import ExecutorKind, LaunchPlan, TaskContract
@@ -217,7 +219,10 @@ class ClaudeAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
-        harness_args = (*model_cli_args(model), "--effort", effort)
+        harness_args = (
+            *model_cli_args(model), "--effort", effort,
+            "--permission-mode", "acceptEdits" if restricted else "auto",
+        )
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -265,7 +270,16 @@ class CodexAdapter(HarnessAdapter):
         sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
         mcp_args = tuple(codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path))
-        harness_args = (*model_cli_args(model), *notify_args, *mcp_args, *sandbox_args)
+        try:
+            local_settings = any(
+                (Path(p) / ".codex" / name).exists()
+                for p in (cwd, contract.repo_root)
+                for name in ("hooks.json", "config.toml")
+            )
+        except OSError:
+            local_settings = True
+        hook_args = () if local_settings else ("--dangerously-bypass-hook-trust",)
+        harness_args = (*model_cli_args(model), *notify_args, *mcp_args, *sandbox_args, *hook_args)
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
             executor=self.kind,
@@ -502,12 +516,21 @@ def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
     rest = list(argv[1:])
     if exe == "claude":
         prefix: list[str] = [argv[0]]
-        if "-p" not in rest and "--print" not in rest:
+        options_end = rest.index("--") if "--" in rest else len(rest)
+        if rest and rest[-1] == plan.prompt_text and options_end == len(rest):
+            options_end -= 1
+        if "-p" not in rest[:options_end] and "--print" not in rest[:options_end]:
             prefix.append("-p")
-        if "--permission-mode" not in rest and not any(t.startswith("--permission-mode=") for t in rest):
+        for index, token in enumerate(rest[:options_end]):
+            if token == "--permission-mode" and index + 1 < options_end:
+                if rest[index + 1] in ("auto", "acceptEdits"):
+                    rest[index + 1] = "bypassPermissions"
+            elif token in ("--permission-mode=auto", "--permission-mode=acceptEdits"):
+                rest[index] = "--permission-mode=bypassPermissions"
+        if "--permission-mode" not in rest[:options_end] and not any(
+            t.startswith("--permission-mode=") for t in rest[:options_end]
+        ):
             prefix.extend(["--permission-mode", "bypassPermissions"])
-        if len(prefix) == 1:
-            return argv
         return (*prefix, *_prompt_separator(rest, _CLAUDE_VALUE_OPTS))
     if exe == "codex":
         if rest[:1] == ["exec"]:
@@ -542,16 +565,60 @@ def get_adapter(executor: str, *, custom_harnesses: Mapping[str, Any] | None = N
     return CustomHarnessAdapter(spec, model_override=alias_model)
 
 
+def _trust_path_keys(path: Path | str, *, ancestors: bool = False) -> list[str]:
+    raw = Path(path)
+    resolved = raw.resolve()
+    paths = [resolved]
+    if ancestors:
+        paths.extend(resolved.parents)
+    paths.append(raw)
+    if ancestors:
+        paths.extend(raw.parents)
+    return list(dict.fromkeys(str(item) for item in paths))
+
+
+def _nearest_trust_entry(
+    projects: Mapping[str, object], repo_root: Path | str, field: str,
+) -> dict[str, object] | None:
+    """The first explicit decision wins, including distrust or an unknown value."""
+    for key in _trust_path_keys(repo_root, ancestors=True):
+        entry = projects.get(key)
+        if isinstance(entry, dict) and field in entry:
+            return entry
+    return None
+
+
+def _atomic_trust_write(path: Path, content: str) -> bool:
+    """Replace an existing config only after the full new content is ready."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except OSError:
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return True
+
+
 def ensure_claude_worktree_trusted(
     repo_root: Path | str,
     worktree_path: Path | str,
     *,
     claude_json_path: Path | None = None,
 ) -> bool:
-    """Inherit Claude Code folder trust for a child worktree ONLY if parent repo_root is already trusted."""
-    import json
-    import tempfile
-
+    """Inherit Claude trust and MCP approvals from an already trusted repo or ancestor."""
     cfg_path = (Path.home() / ".claude.json") if claude_json_path is None else Path(claude_json_path)
     if not cfg_path.is_file():
         return False
@@ -565,26 +632,31 @@ def ensure_claude_worktree_trusted(
     if not isinstance(projects, dict):
         return False
 
-    repo_candidates = [str(Path(repo_root)), str(Path(repo_root).resolve())]
     parent_entry = None
-    for candidate in repo_candidates:
-        item = projects.get(candidate)
-        if isinstance(item, dict) and item.get("hasTrustDialogAccepted") is True:
-            parent_entry = item
+    for key in _trust_path_keys(repo_root, ancestors=True):
+        entry = projects.get(key)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            parent_entry = entry
             break
     if parent_entry is None:
         return False
 
-    wt_keys = list(dict.fromkeys([str(Path(worktree_path)), str(Path(worktree_path).resolve())]))
+    wt_keys = _trust_path_keys(worktree_path)
+    enabled_servers = parent_entry.get("enabledMcpjsonServers")
+    enabled_servers = list(enabled_servers) if isinstance(enabled_servers, list) else []
     changed = False
     for wt_key in wt_keys:
         existing = projects.get(wt_key)
         if isinstance(existing, dict) and existing.get("hasTrustDialogAccepted") is True:
+            if not existing.get("enabledMcpjsonServers") and enabled_servers:
+                existing["enabledMcpjsonServers"] = list(enabled_servers)
+                changed = True
             continue
         merged = dict(existing) if isinstance(existing, dict) else {}
         merged.setdefault("allowedTools", [])
         merged.setdefault("disabledMcpjsonServers", [])
-        merged.setdefault("enabledMcpjsonServers", [])
+        if not merged.get("enabledMcpjsonServers"):
+            merged["enabledMcpjsonServers"] = list(enabled_servers)
         merged.setdefault("mcpContextUris", [])
         merged.setdefault("mcpServers", {})
         merged["hasTrustDialogAccepted"] = True
@@ -600,20 +672,121 @@ def ensure_claude_worktree_trusted(
     if not changed:
         return False
 
-    tmp_path = None
+    return _atomic_trust_write(cfg_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+_WORKTREE_TRUST_MARKER = "# managed-by:pitloop-worktree-trust"
+
+
+def ensure_codex_worktree_trusted(
+    repo_root: Path | str,
+    worktree_path: Path | str,
+    *,
+    codex_config_path: Path | None = None,
+) -> bool:
+    """Append managed Codex trust only when an ancestor is trusted and no entry exists."""
+    path = codex_config_toml_path() if codex_config_path is None else Path(codex_config_path)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=cfg_path.parent,
-            prefix=".claude.json.", suffix=".tmp", delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, cfg_path)
-    except OSError:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        with path.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        data = tomllib.loads(text)
+        projects = data.get("projects", {})
+        if not isinstance(projects, dict):
+            return False
+        if any(key in projects for key in _trust_path_keys(worktree_path)):
+            return False
+        parent_entry = _nearest_trust_entry(projects, repo_root, "trust_level")
+        if parent_entry is None or parent_entry["trust_level"] != "trusted":
+            return False
+        quoted_path = json.dumps(str(Path(worktree_path).resolve()), ensure_ascii=False)
+        updated = (
+            text + ("\n" if text and not text.endswith("\n") else "")
+            + f'\n{_WORKTREE_TRUST_MARKER}\n[projects.{quoted_path}]\ntrust_level = "trusted"\n'
+        )
+        tomllib.loads(updated)
+        return _atomic_trust_write(path, updated)
+    except (OSError, ValueError):
         return False
-    return True
+
+
+def ensure_worktree_trusted(
+    repo_root: Path | str,
+    worktree_path: Path | str,
+    *,
+    claude_json_path: Path | None = None,
+    codex_config_path: Path | None = None,
+) -> dict[str, bool]:
+    """Apply both trust stores independently; unreadable configs never block dispatch."""
+    results = {"claude": False, "codex": False}
+    for name, action, kwargs in (
+        ("claude", ensure_claude_worktree_trusted, {"claude_json_path": claude_json_path}),
+        ("codex", ensure_codex_worktree_trusted, {"codex_config_path": codex_config_path}),
+    ):
+        try:
+            results[name] = action(repo_root, worktree_path, **kwargs)
+        except (OSError, ValueError):
+            pass
+    return results
+
+
+def _prune_codex_worktree_trust(path: Path, keys: list[str]) -> bool:
+    with path.open(encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    data = tomllib.loads(text)
+    if not isinstance(data.get("projects"), dict):
+        return False
+    # Only our exact generated blocks are candidates. Compare parsed configs too:
+    # user additions to a managed table, or marker text inside a string, must survive.
+    pattern = re.compile(
+        rf'^{re.escape(_WORKTREE_TRUST_MARKER)}\n'
+        r'(\[projects\.[^\n]+\]\ntrust_level = "trusted"\n)', re.MULTILINE,
+    )
+    changed = False
+    for match in reversed(list(pattern.finditer(text))):
+        block = tomllib.loads(match[1])
+        entries = block.get("projects", {})
+        if len(entries) != 1:
+            continue
+        key = next(iter(entries))
+        if key not in keys or data.get("projects", {}).get(key) != entries[key]:
+            continue
+        updated = text[:match.start()] + text[match.end():]
+        expected = {**data, "projects": dict(data["projects"])}
+        del expected["projects"][key]
+        parsed = tomllib.loads(updated)
+        if not expected["projects"] and "projects" not in parsed:
+            del expected["projects"]
+        if parsed != expected:
+            continue
+        text, data, changed = updated, expected, True
+    return _atomic_trust_write(path, text) if changed else False
+
+
+def prune_worktree_trust(
+    worktree_path: Path | str,
+    *,
+    claude_json_path: Path | None = None,
+    codex_config_path: Path | None = None,
+) -> dict[str, bool]:
+    """Prune Claude entries and unchanged Pitloop-owned Codex blocks after removal."""
+    results = {"claude": False, "codex": False}
+    try:
+        keys = _trust_path_keys(worktree_path)
+    except OSError:
+        return results
+    path = Path.home() / ".claude.json" if claude_json_path is None else Path(claude_json_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        projects = data.get("projects") if isinstance(data, dict) else None
+        if isinstance(projects, dict) and any(key in projects for key in keys):
+            for key in keys:
+                projects.pop(key, None)
+            results["claude"] = _atomic_trust_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    except (OSError, ValueError):
+        pass
+    path = codex_config_toml_path() if codex_config_path is None else Path(codex_config_path)
+    try:
+        results["codex"] = _prune_codex_worktree_trust(path, keys)
+    except (OSError, ValueError):
+        pass
+    return results

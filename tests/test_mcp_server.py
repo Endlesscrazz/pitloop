@@ -62,7 +62,12 @@ class McpTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
-        env = mock.patch.dict(os.environ, {**GIT_ENV, "PITLOOP_PROFILES_PATH": str(self.tmp / "no-profiles.toml")})
+        home = self.tmp / "harness-home"
+        home.mkdir()
+        env = mock.patch.dict(os.environ, {
+            **GIT_ENV, "PITLOOP_PROFILES_PATH": str(self.tmp / "no-profiles.toml"),
+            "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
+        })
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("PITLOOP_PROFILE", None)
