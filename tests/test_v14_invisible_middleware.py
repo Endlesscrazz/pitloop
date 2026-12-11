@@ -351,13 +351,20 @@ class AutoMwWallClockDeadlineTests(unittest.TestCase):
         return sm
 
     def test_slow_skill_matcher_is_abandoned_at_the_deadline(self) -> None:
+        import threading
+        release = threading.Event()
+        finished = threading.Event()
+        self.addCleanup(release.set)
+
         def slow_skills(*_args, **_kwargs):
-            time.sleep(0.25)
+            release.wait(timeout=2.0)
+            finished.set()
             return [mock.Mock(name="late", path="late/SKILL.md")]
 
         with mock.patch("ocx.skill_match.match_skills", side_effect=slow_skills):
             info, wall = self.apply(self.disk_machine())
-        self.assertLess(wall, 0.15)
+        self.assertLess(wall, 0.5)
+        self.assertFalse(finished.is_set())
         self.assertTrue(info["budget_exceeded"])
         self.assertEqual(info["skipped"], ["skills", "lessons"])
         self.assertEqual(info["skills"], [])
@@ -367,14 +374,21 @@ class AutoMwWallClockDeadlineTests(unittest.TestCase):
         self.assertNotIn("Lesson [", text)
 
     def test_slow_lesson_matcher_is_abandoned_at_the_deadline(self) -> None:
+        import threading
+        release = threading.Event()
+        finished = threading.Event()
+        self.addCleanup(release.set)
+
         def slow_lessons(*_args, **_kwargs):
-            time.sleep(0.25)
+            release.wait(timeout=2.0)
+            finished.set()
             return [{"lesson_id": 99, "kind": "repo_rule", "summary": "late lesson"}]
 
         with mock.patch("ocx.skill_match.match_skills", return_value=[]), \
                 mock.patch("ocx.lessons.match_lessons", side_effect=slow_lessons):
             info, wall = self.apply(self.disk_machine())
-        self.assertLess(wall, 0.15)
+        self.assertLess(wall, 0.5)
+        self.assertFalse(finished.is_set())
         self.assertTrue(info["budget_exceeded"])
         self.assertEqual(info["skipped"], ["lessons"])
         self.assertEqual(info["lessons"], [])
