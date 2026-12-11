@@ -91,7 +91,7 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
     matcher = _UNIFIED_MATCHERS[harness] if unified else "|".join(default_tools)
     events = tuple(dict.fromkeys((*events, *(e for e in coverage if e in _EVENTS))))
     for event in events:
-        words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
+        words = [pitloop_bin, "hook", "--event", _EVENTS[event], "--harness", harness]
         if event == "PreToolUse":
             words += ["--min-lines", str(min_lines)]
         for path in exclude_paths:
@@ -101,8 +101,8 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
         if harness == "agy" and event != "PreToolUse":
             entry: dict[str, Any] = command
         else:
-            entry = {"matcher": "|".join(dict.fromkeys((*(m for m in coverage.get(event, []) if m),
-                     *matcher.split("|")))) if event == "PreToolUse" else "", "hooks": [command]}
+            entry = {"matcher": "|".join(dict.fromkeys((*matcher.split("|"),
+                     *(m for m in coverage.get(event, []) if m)))) if event == "PreToolUse" else "", "hooks": [command]}
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Expected {event} hooks to be a list")

@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,8 @@ _TRANSIENT_PROMPT_REASONS = frozenset({
     "executor idle", "executor blocked", "blocked in herdr",
     "executor session ended", "session closed", "",
 })
+
+DEFAULT_EXECUTOR_STOP_GRACE_SEC = 15.0
 
 
 @dataclass(frozen=True)
@@ -177,10 +182,10 @@ def _find_agent_status(node: Any) -> str | None:
     return None
 
 
-def _herdr_pane_is_idle(
+def _herdr_pane_status(
     pane_id: str, session: str = "", *, runner: Callable[..., Any] | None = None,
-) -> bool:
-    """True when `herdr pane get` reports the pane's agent as idle or done; False on any error."""
+) -> str:
+    """Read the live agent status; return an empty status on any error."""
     try:
         command = ["herdr"]
         if (session or "").strip():
@@ -188,16 +193,22 @@ def _herdr_pane_is_idle(
         command.extend(["pane", "get", pane_id])
         result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
         if getattr(result, "returncode", 1) != 0:
-            return False
+            return ""
         stdout = getattr(result, "stdout", "")
         if isinstance(stdout, bytes):
             stdout = stdout.decode("utf-8", errors="replace")
         if not isinstance(stdout, str) or not stdout.strip():
-            return False
+            return ""
         status = _find_agent_status(json.loads(stdout))
-        return (status or "").strip().lower() in _IDLE_AGENT_STATUSES
+        return (status or "").strip().lower()
     except Exception:
-        return False
+        return ""
+
+
+def _herdr_pane_is_idle(
+    pane_id: str, session: str = "", *, runner: Callable[..., Any] | None = None,
+) -> bool:
+    return _herdr_pane_status(pane_id, session, runner=runner) in _IDLE_AGENT_STATUSES
 
 
 def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -271,6 +282,8 @@ def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, 
             "session": str(item.get("session") or "").strip(),
             "message": msg,
             "created_at": float(created) if isinstance(created, (int, float)) else now_epoch,
+            **{key: str(item[key]).strip() for key in ("project", "task_id", "expected_state")
+               if item.get(key)},
         })
     return fresh
 
@@ -300,6 +313,9 @@ def enqueue_pending_planner_ping(
     *,
     queue_path: Path,
     now_epoch: float | None = None,
+    project: str = "",
+    task_id: str = "",
+    expected_state: str = "",
 ) -> bool:
     """Persist one planner ping to deliver when the pane next reports idle or done."""
     pane = (pane_id or "").strip()
@@ -312,10 +328,53 @@ def enqueue_pending_planner_ping(
         with _pending_queue_lock(queue_path):
             entries = _read_pending_entries(queue_path, now)
             if not any(e["pane_id"] == pane and e["session"] == sess and e["message"] == msg for e in entries):
-                entries.append({"pane_id": pane, "session": sess, "message": msg, "created_at": now})
+                entries.append({
+                    "pane_id": pane, "session": sess, "message": msg, "created_at": now,
+                    **{key: value for key, value in (
+                        ("project", project), ("task_id", task_id), ("expected_state", expected_state),
+                    ) if value},
+                })
             _write_pending_entries(queue_path, entries)
         return True
     except Exception:
+        return False
+
+
+def purge_pending_planner_pings(
+    project: str, task_id: str, *, queue_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Remove queued verdicts for one task without disturbing other planners."""
+    target = queue_path or default_pending_pings_path(env)
+    try:
+        with _pending_queue_lock(target):
+            entries = _read_pending_entries(target, time.time())
+            remaining = [entry for entry in entries
+                         if (entry.get("project"), entry.get("task_id")) != (project, task_id)]
+            if len(remaining) != len(entries):
+                _write_pending_entries(target, remaining)
+            return len(entries) - len(remaining)
+    except Exception:
+        return 0
+
+
+def _pending_ping_is_stale(entry: Mapping[str, Any], env: Mapping[str, str]) -> bool:
+    if not entry.get("project") or not entry.get("task_id"):
+        return False
+    try:
+        path = Path(env["OCX_DB_PATH"]).expanduser() if env.get("OCX_DB_PATH") else default_db_path()
+        if not path.is_file():
+            return False
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        try:
+            row = connection.execute(
+                "SELECT state FROM tasks WHERE project = ? AND task_id = ?",
+                (entry["project"], entry["task_id"]),
+            ).fetchone()
+            return row is None or row[0] in ("merged", "archived")
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, ValueError):
         return False
 
 
@@ -361,6 +420,8 @@ def flush_pending_planner_pings(
                 return 0
             remaining: list[dict[str, Any]] = []
             for entry in entries:
+                if _pending_ping_is_stale(entry, environment):
+                    continue
                 e_pane = entry["pane_id"]
                 e_sess = entry["session"] or target_session
                 if target_pane and e_pane != target_pane:
@@ -388,6 +449,8 @@ def flush_pending_planner_pings(
         delivered = 0
         failed: list[dict[str, Any]] = []
         for entry in to_deliver:
+            if _pending_ping_is_stale(entry, environment):
+                continue
             try:
                 if _send_herdr_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
                     delivered += 1
@@ -400,6 +463,8 @@ def flush_pending_planner_pings(
                 enqueue_pending_planner_ping(
                     entry["pane_id"], entry["session"], entry["message"],
                     queue_path=target_queue, now_epoch=entry.get("created_at", now),
+                    project=entry.get("project", ""), task_id=entry.get("task_id", ""),
+                    expected_state=entry.get("expected_state", ""),
                 )
         return delivered
     except Exception:
@@ -449,6 +514,9 @@ def _spawn_pending_ping_flusher(
     """Spawn a bounded one-shot helper that flushes once Herdr reports idle/done."""
     try:
         child_env = dict(env)
+        # Context-local workspace profiles do not survive a new interpreter.
+        database = Path(env["OCX_DB_PATH"]).expanduser() if env.get("OCX_DB_PATH") else default_db_path()
+        child_env["OCX_DB_PATH"] = str(database.resolve())
         src_dir = str(Path(__file__).resolve().parent.parent)
         existing_pp = child_env.get("PYTHONPATH", "")
         if src_dir not in existing_pp.split(os.pathsep):
@@ -518,7 +586,10 @@ def notify_planner_review_verdict(
                 if target_queue is None and (runner is None or "OCX_STATE_PATH" in environment):
                     target_queue = default_pending_pings_path(environment)
                 if target_queue is not None:
-                    enqueued = enqueue_pending_planner_ping(pane, session, message, queue_path=target_queue)
+                    enqueued = enqueue_pending_planner_ping(
+                        pane, session, message, queue_path=target_queue,
+                        project=project, task_id=task_id, expected_state=to_state,
+                    )
                     should_spawn = (runner is None) if spawn_flusher is None else bool(spawn_flusher)
                     if enqueued and should_spawn:
                         _spawn_pending_ping_flusher(pane, session, target_queue, environment)
@@ -605,6 +676,44 @@ def _worktree_has_no_changes(task: Any) -> bool:
         return False
 
 
+def _executor_stop_is_premature(
+    task: Any, action: HookAction, env: Mapping[str, str], *,
+    now_epoch: float | None = None, grace_sec: float | None = None,
+    is_pane_working_fn: Callable[[str, str], bool] | None = None,
+) -> bool:
+    if action.reason != "executor turn finished" or task.state != "running":
+        return False
+    try:
+        started = datetime.fromisoformat(task.started_at)
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return False
+    try:
+        grace = float(grace_sec if grace_sec is not None else env.get(
+            "PITLOOP_EXECUTOR_STOP_GRACE_SEC", DEFAULT_EXECUTOR_STOP_GRACE_SEC,
+        ))
+        if not math.isfinite(grace):
+            grace = DEFAULT_EXECUTOR_STOP_GRACE_SEC
+    except (TypeError, ValueError):
+        grace = DEFAULT_EXECUTOR_STOP_GRACE_SEC
+    if grace <= 0:
+        return False
+    elapsed = (time.time() if now_epoch is None else now_epoch) - started.timestamp()
+    if 0 <= elapsed < grace:
+        return True
+    pane = action.herdr_pane_id or task.herdr_pane_id
+    if not pane:
+        return False
+    try:
+        session = env.get("HERDR_SESSION", "")
+        if is_pane_working_fn is not None:
+            return bool(is_pane_working_fn(pane, session))
+        return _herdr_pane_status(pane, session) == "working"
+    except Exception:
+        return False
+
+
 def process_hook_stdin(
     raw_json: str,
     *,
@@ -614,6 +723,9 @@ def process_hook_stdin(
     apply_action: Callable[[HookAction], Any] | None = None,
     transition_fn: Callable[..., Any] | None = None,
     notify_runner: Callable[..., Any] | None = None,
+    now_epoch: float | None = None,
+    grace_sec: float | None = None,
+    is_pane_working_fn: Callable[[str, str], bool] | None = None,
 ) -> HookAction | None:
     """Apply a hook without letting malformed input or store errors block Claude.
 
@@ -695,6 +807,12 @@ def process_hook_stdin(
                     )
                     and _worktree_has_no_changes(before)
                 ):
+                    if _executor_stop_is_premature(
+                        before, action, env, now_epoch=now_epoch, grace_sec=grace_sec,
+                        is_pane_working_fn=is_pane_working_fn,
+                    ):
+                        # A startup Stop is a no-op. The finally block still closes the store.
+                        return None
                     effective_to_state = "needs_you"
                     effective_reason = "executor turn finished with 0 commits and 0 changed files"
                 if (

@@ -616,7 +616,8 @@ class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
 class EmptyTurnGuardTests(unittest.TestCase):
     """A turn that ends with 0 commits and a clean tree must not become ready_to_merge."""
 
-    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+           "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "0"}
 
     def git(self, *args):
         return subprocess.run(
@@ -682,6 +683,64 @@ class EmptyTurnGuardTests(unittest.TestCase):
                 self.assertIn("0 commits", current.reason)
                 runner.assert_called_once()
                 self.assertIn("-> needs_you", runner.call_args[0][0][6])
+
+    def test_startup_stop_is_noop_without_event_or_notification(self):
+        from ocx.state_machine import TaskStateMachine
+
+        runner = Mock()
+        with TaskStateMachine(self.db, self.state) as machine:
+            count = machine.connection.execute("SELECT COUNT(*) FROM task_events").fetchone()[0]
+        result = process_hook_stdin(
+            '{"hook_event_name":"Stop"}',
+            env={**self.ENV, "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "15"},
+            db_path=self.db, state_path=self.state, notify_runner=runner,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(self.task().state, "running")
+        runner.assert_not_called()
+        with TaskStateMachine(self.db, self.state) as machine:
+            self.assertEqual(machine.connection.execute(
+                "SELECT COUNT(*) FROM task_events").fetchone()[0], count)
+
+    def test_startup_guard_boundaries_and_live_status(self):
+        from dataclasses import replace
+        from ocx.hooks import _executor_stop_is_premature
+
+        action = classify_claude_hook({"hook_event_name": "Stop"}, self.ENV)
+        task = replace(self.task(), started_at="1970-01-01T00:01:40Z")
+        idle = lambda *_: False
+        working = Mock(return_value=True)
+        for age, expected in ((0, True), (14.99, True), (15, False), (60, False)):
+            with self.subTest(age=age):
+                self.assertEqual(_executor_stop_is_premature(
+                    task, action, {}, now_epoch=100 + age, is_pane_working_fn=idle,
+                ), expected)
+        self.assertTrue(_executor_stop_is_premature(
+            task, action, {}, now_epoch=160, is_pane_working_fn=working))
+        working.assert_called_once_with("w1:p5", "")
+        for started in (None, "invalid"):
+            self.assertFalse(_executor_stop_is_premature(
+                replace(task, started_at=started), action, {}, now_epoch=101,
+                is_pane_working_fn=working))
+        for state in ("needs_you", "failed"):
+            self.assertFalse(_executor_stop_is_premature(
+                replace(task, state=state), action, {}, now_epoch=101))
+        self.assertFalse(_executor_stop_is_premature(
+            task, replace(action, reason="executor session ended"), {}, now_epoch=101))
+        self.assertFalse(_executor_stop_is_premature(
+            task, action, {}, now_epoch=101, grace_sec=0, is_pane_working_fn=working))
+        self.assertTrue(_executor_stop_is_premature(
+            task, action, {"PITLOOP_EXECUTOR_STOP_GRACE_SEC": "invalid"}, now_epoch=101))
+
+    def test_session_end_still_reports_empty_turn_during_grace(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0))
+        process_hook_stdin(
+            '{"hook_event_name":"SessionEnd"}',
+            env={**self.ENV, "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "15"},
+            db_path=self.db, state_path=self.state, notify_runner=runner,
+        )
+        self.assertEqual(self.task().state, "needs_you")
+        runner.assert_called_once()
 
     def test_one_commit_ahead_is_ready_to_merge(self):
         for how in ("stop", "codex"):
@@ -803,6 +862,81 @@ class PendingPingFlusherTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.queue = Path(temporary.name) / "pings.json"
+
+    def queue_task(self, task_id="task-1", state="ready_to_merge"):
+        from ocx.hooks import enqueue_pending_planner_ping
+
+        self.assertTrue(enqueue_pending_planner_ping(
+            "planner", "side", f"verdict for {task_id}", queue_path=self.queue,
+            project="demo", task_id=task_id, expected_state=state))
+
+    def test_purge_matches_both_identifiers_and_preserves_legacy(self):
+        from ocx.hooks import enqueue_pending_planner_ping, purge_pending_planner_pings
+
+        self.queue_task()
+        self.queue_task("other")
+        enqueue_pending_planner_ping("planner", "side", "legacy", queue_path=self.queue)
+        enqueue_pending_planner_ping("planner", "side", "other project", queue_path=self.queue,
+                                     project="elsewhere", task_id="task-1")
+        self.assertEqual(purge_pending_planner_pings("demo", "task-1", queue_path=self.queue), 1)
+        entries = json.loads(self.queue.read_text())
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["expected_state"], "ready_to_merge")
+        self.assertEqual(purge_pending_planner_pings("demo", "task-1", queue_path=self.queue), 0)
+
+    def test_stale_final_and_deleted_tasks_drop_before_idle_check(self):
+        from ocx.contracts import build_contract
+        from ocx.hooks import flush_pending_planner_pings
+        from ocx.state_machine import TaskStateMachine
+
+        for state in ("merged", "archived", "deleted"):
+            with self.subTest(state=state):
+                db = self.queue.parent / f"{state}.db"
+                state_path = self.queue.parent / f"{state}.json"
+                with TaskStateMachine(db, state_path) as machine:
+                    machine.create_task(build_contract(
+                        project="demo", task_id=state, repo_root=str(self.queue.parent),
+                        goal="queue test", base_ref="main", base_sha="a" * 40,
+                        branch=f"ocx/{state}", worktree=str(self.queue.parent / state),
+                        tier=2, executor="codex"))
+                    if state == "deleted":
+                        machine.connection.execute("DELETE FROM tasks WHERE task_id=?", (state,))
+                    else:
+                        machine.connection.execute("UPDATE tasks SET state=? WHERE task_id=?", (state, state))
+                    machine.connection.commit()
+                self.queue_task(state)
+                idle, runner = Mock(), Mock()
+                self.assertEqual(flush_pending_planner_pings(
+                    queue_path=self.queue, env={"OCX_DB_PATH": str(db)},
+                    is_pane_idle_fn=idle, runner=runner), 0)
+                idle.assert_not_called()
+                runner.assert_not_called()
+                self.assertEqual(json.loads(self.queue.read_text()), [])
+
+    def test_missing_or_unreadable_db_fails_open_without_creating_db(self):
+        from ocx.hooks import flush_pending_planner_pings
+
+        db = self.queue.parent / "missing.db"
+        for corrupt in (False, True):
+            if corrupt:
+                db.write_text("not a database")
+            self.queue_task()
+            runner = Mock(return_value=subprocess.CompletedProcess([], 0))
+            self.assertEqual(flush_pending_planner_pings(
+                queue_path=self.queue, env={"OCX_DB_PATH": str(db)},
+                assume_idle=True, runner=runner), 1)
+            runner.assert_called_once()
+            self.assertEqual(db.exists(), corrupt)
+
+    def test_failed_delivery_keeps_task_metadata_and_timestamp(self):
+        from ocx.hooks import flush_pending_planner_pings
+
+        self.queue_task()
+        original = json.loads(self.queue.read_text())
+        self.assertEqual(flush_pending_planner_pings(
+            queue_path=self.queue, env={"OCX_DB_PATH": str(self.queue.parent / "missing.db")},
+            assume_idle=True, runner=Mock(return_value=subprocess.CompletedProcess([], 1))), 0)
+        self.assertEqual(json.loads(self.queue.read_text()), original)
 
     def test_busy_then_idle_delivers_only_target_session(self):
         from ocx.hooks import enqueue_pending_planner_ping, run_pending_ping_flusher
