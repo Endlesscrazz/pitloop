@@ -425,18 +425,18 @@ class ExecutorTrustE2ETests(unittest.TestCase):
             task_id="trust-task", project="demo", repo_root=str(self.repo),
             worktree=str(self.worktree), goal="Update demo",
         )
-        for restricted, mode in ((False, "auto"), (True, "acceptEdits")):
+        for restricted in (False, True):
             with self.subTest(restricted=restricted):
                 plan = ClaudeAdapter().build_launch_plan(contract, prompt_text="Do it", restricted=restricted)
-                self.assertEqual(plan.argv[plan.argv.index("--permission-mode") + 1], mode)
-                self.assertEqual(plan.herdr_args[plan.herdr_args.index("--permission-mode") + 1], mode)
+                self.assertEqual(plan.argv[plan.argv.index("--permission-mode") + 1], "auto")
+                self.assertEqual(plan.herdr_args[plan.herdr_args.index("--permission-mode") + 1], "auto")
                 argv = build_headless_argv(plan)
                 self.assertEqual(argv.count("--permission-mode"), 1)
                 self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
                 self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
                 explicit = replace(plan, argv=("claude", "--print", "--permission-mode", "plan", "Do it"))
                 self.assertEqual(build_headless_argv(explicit), explicit.argv)
-                equals = replace(plan, argv=("claude", "-p", f"--permission-mode={mode}", "Do it"))
+                equals = replace(plan, argv=("claude", "-p", "--permission-mode=auto", "Do it"))
                 self.assertIn("--permission-mode=bypassPermissions", build_headless_argv(equals))
         flag = "--dangerously-bypass-hook-trust"
         plan = CodexAdapter().build_launch_plan(contract, prompt_text="Do it")
