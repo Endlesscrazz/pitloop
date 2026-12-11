@@ -66,6 +66,46 @@ class TestRunnerCountTests(unittest.TestCase):
         self.assertTrue(run_shell_check("acceptance", "test-runner", Path("."),
                                        runner=runner, allow_zero_tests=True).passed)
 
+    def test_go_passing_package_outweighs_empty_package(self):
+        output = "ok example/pkg 0.2s\n? example/cmd [no test files]\n"
+        self.assertIsNone(detect_test_runner_count(output))  # Package success gives no test count.
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+        self.assertTrue(run_shell_check("acceptance", "go test ./...", Path("."), runner=runner).passed)
+
+    def test_go_only_empty_packages_fail_acceptance(self):
+        output = "? example/cmd [no test files]\n? example/other [no test files]\n"
+        self.assertEqual(detect_test_runner_count(output), 0)
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+        self.assertFalse(run_shell_check("acceptance", "go test ./...", Path("."), runner=runner).passed)
+
+    def test_cargo_counts_target_once_and_ignores_empty_targets(self):
+        output = (
+            "running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\n"
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n"
+        )
+        self.assertEqual(detect_test_runner_count(output), 5)
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+        result = run_shell_check("acceptance", "cargo test", Path("."), runner=runner)
+        self.assertTrue(result.passed)
+        self.assertEqual(result.summary, "Command passed (5 tests).")
+
+    def test_cargo_only_empty_targets_fail_acceptance(self):
+        output = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n"
+        self.assertEqual(detect_test_runner_count(output), 0)
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+        self.assertFalse(run_shell_check("acceptance", "cargo test", Path("."), runner=runner).passed)
+
+    def test_distinct_suites_sum_without_duplicate_summary_counts(self):
+        for output in (
+            "Ran 3 tests in 0.1s\nOK\n==== 4 passed in 0.2s ====\n",
+            "Ran 3 tests in 0.1s\nRan 4 tests in 0.2s\n",
+            "running 3 tests\ntest result: ok. 3 passed\nrunning 4 tests\ntest result: ok. 4 passed\n",
+            "Tests: 3 passed, 3 total\nTests: 4 passed, 4 total\n",
+            "Test Files 1 passed (1)\nTests 3 passed (3)\nTest Files 1 passed (1)\nTests 4 passed (4)\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(detect_test_runner_count(output), 7)
+
 
 class SecretScannerTests(unittest.TestCase):
     def test_rules_are_compiled(self):
@@ -644,6 +684,28 @@ class GitVerificationTests(unittest.TestCase):
         report = run_verification(task, require_acceptance=True, default_acceptance_cmd="true")
         self.assertTrue(report.passed)
         self.assertEqual(self.check_named(report, "acceptance").command, "true")
+
+    def test_allow_no_acceptance_skips_configured_default(self):
+        runner = Mock(side_effect=AssertionError("Default acceptance must not run"))
+        for command in (None, "", "   "):
+            with self.subTest(command=command):
+                report = run_verification(
+                    replace(self.task, acceptance_cmd=command), runner=runner,
+                    require_acceptance=True, allow_no_acceptance=True, default_acceptance_cmd="false",
+                )
+                self.assertTrue(report.passed)
+                self.assertNotIn("acceptance", [check.name for check in report.checks])
+        runner.assert_not_called()
+
+    def test_allow_no_acceptance_preserves_explicit_task_and_fast_commands(self):
+        for command, fast in (("true", None), (None, "true"), ("false", "true")):
+            with self.subTest(command=command, fast=fast):
+                report = run_verification(
+                    replace(self.task, acceptance_cmd=command), fast_acceptance_cmd=fast,
+                    require_acceptance=True, allow_no_acceptance=True, default_acceptance_cmd="false",
+                )
+                self.assertTrue(report.passed)
+                self.assertEqual(self.check_named(report, "acceptance").command, "true")
 
 
 class VerificationPersistenceTests(unittest.TestCase):

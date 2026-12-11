@@ -783,16 +783,17 @@ class PitloopMcpServer:
         where = f" for profile '{profile.name}'" if profile is not None else ""
         if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
             raise ToolFailure(f"pitloop_dispatch requires allowed_paths{where} (mcp.require_allowed_paths).")
-        if cfg.mcp.require_acceptance and not (a.get("acceptance_cmd") or "").strip():
-            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where} (mcp.require_acceptance).")
         repo_root = resolve_repo_root(Path(a["repo"]).expanduser())
         project = repo_root.name
         task_id = a["task_id"]
         goal = a["goal"].strip()
         allowed_paths = tuple(a.get("allowed_paths") or ())
+        plan = build_gate_execution_plan(cfg, project=project, repo_root=repo_root)
         defaults = resolve_project_defaults(cfg, project)
         tier = a.get("tier") if a.get("tier") is not None else int(defaults["tier"])
-        acceptance = a.get("acceptance_cmd") or defaults.get("acceptance_cmd")
+        acceptance = (a.get("acceptance_cmd") or "").strip() or plan.default_acceptance_cmd
+        if plan.require_acceptance and not (acceptance or "").strip():
+            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.")
         requested = a.get("executor") or "auto"
         dry_run = bool(a.get("dry_run", False))
 

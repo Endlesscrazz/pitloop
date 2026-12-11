@@ -702,10 +702,11 @@ def _load_scaled_command(
 
 
 def detect_test_runner_count(output: str) -> int | None:
-    """Return an explicit runner count; unrelated command output has no count.
+    """Sum suite counts, returning zero only without positive test evidence.
 
-    Zero signals take precedence, including an empty suite within a combined run.
-    Inspect full output rather than the shortened receipt excerpt.
+    Cargo announces each target before its result; count that target only once.
+    Go reports passing packages without test counts, so those return None rather
+    than a fabricated count. Inspect full output, not the receipt excerpt.
     """
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     zero_patterns = (
@@ -713,19 +714,41 @@ def detect_test_runner_count(output: str) -> int | None:
         r"\b0\s+tests?\s+(?:ran|run)\b", r"\[no test files\]",
         r"\bTests:\s+0\s+total\b",
     )
-    if any(re.search(pattern, output, re.IGNORECASE) for pattern in zero_patterns):
-        return 0
-    counts: list[int] = []
-    for pattern in (
-        r"\bRan\s+(\d+)\s+tests?\b",
-        r"\brunning\s+(\d+)\s+tests?\b",
-        r"\b(\d+)\s+passed\b",
-        r"\bTests:\s+.*?\b(\d+)\s+total\b",
-    ):
-        counts.extend(int(match) for match in re.findall(pattern, output, re.IGNORECASE))
-    if 0 in counts:
-        return 0
-    return max(counts) if counts else None
+    zero_seen = any(re.search(pattern, output, re.IGNORECASE) for pattern in zero_patterns)
+    total = 0
+    pending_cargo: int | None = None
+    go_passed = False
+    for line in output.splitlines():
+        if re.match(r"^ok\s+\S+", line):
+            go_passed = True
+        # File/suite summaries repeat the test summary in Vitest and Jest.
+        if re.match(r"\s*(?:Test Files|Test Suites):?\s", line, re.IGNORECASE):
+            continue
+        cargo_result = re.search(r"\btest result:.*?\b(\d+)\s+passed\b", line, re.IGNORECASE)
+        if cargo_result:
+            count = int(cargo_result[1])
+            pending_cargo = None
+        else:
+            cargo_start = re.search(r"\brunning\s+(\d+)\s+tests?\b", line, re.IGNORECASE)
+            if cargo_start:
+                total += pending_cargo or 0
+                pending_cargo = int(cargo_start[1])
+                zero_seen |= pending_cargo == 0
+                continue
+            count_match = (
+                re.search(r"\bRan\s+(\d+)\s+tests?\b", line, re.IGNORECASE)
+                or re.search(r"\bTests:\s+.*?\b(\d+)\s+total\b", line, re.IGNORECASE)
+                or re.search(r"\b(\d+)\s+passed\b", line, re.IGNORECASE)
+            )
+            if count_match is None:
+                continue
+            count = int(count_match[1])
+        total += count
+        zero_seen |= count == 0
+    total += pending_cargo or 0
+    if total:
+        return total
+    return 0 if zero_seen and not go_passed else None
 
 
 def run_shell_check(
@@ -1015,7 +1038,9 @@ def run_verification(
     effective_acceptance = (
         fast_acceptance_cmd
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
-        else (task.acceptance_cmd or "").strip() or default_acceptance_cmd
+        else (task.acceptance_cmd or "").strip() or (
+            None if allow_no_acceptance else default_acceptance_cmd
+        )
     )
     task_repo_key = task.repo_root or task.project
     task_port_offset = (

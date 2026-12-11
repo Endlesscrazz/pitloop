@@ -36,6 +36,8 @@ class UnifiedGateE2ETests(unittest.TestCase):
             if not k.startswith("GIT_") and k not in (
                 "PITLOOP_PROFILE", "OCX_ROLE", "CLAUDE_PROJECT_DIR",
                 "OCX_TASK_ID", "OCX_PROJECT", "OCX_WORKTREE",
+                "HERDR_PANE_ID", "HERDR_SESSION",
+                "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION",
             )
         }
         self.env.update(GIT_ENV, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
@@ -138,6 +140,10 @@ class UnifiedGateE2ETests(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stderr + verified.stdout)
 
     def test_review_refuses_absent_failed_and_stale_stage1(self):
+        self.assertNotIn("HERDR_PANE_ID", self.env)
+        self.assertNotIn("HERDR_SESSION", self.env)
+        self.assertNotIn("OCX_PLANNER_PANE", self.env)
+        self.assertNotIn("OCX_PLANNER_SESSION", self.env)
         self.cut("--acceptance", "false")
         self.commit()
 
@@ -165,6 +171,35 @@ class UnifiedGateE2ETests(unittest.TestCase):
 
 
 class GatePlanParityTests(McpTestCase):
+    def test_dispatch_uses_shared_acceptance_defaults_and_requirements(self):
+        repo = self.make_repo()
+        cases = (
+            ({"defaults": {"require_acceptance": True}}, None, True, None),
+            ({"projects": {repo.name: {"require_acceptance": True}}}, "   ", True, None),
+            ({"defaults": {"require_acceptance": True, "acceptance_cmd": "true"}}, None, False, "true"),
+            ({"projects": {repo.name: {"require_acceptance": True, "acceptance_cmd": "true"}}}, "   ", False, "true"),
+            ({"mcp": {"require_acceptance": True}, "defaults": {"acceptance_cmd": "true"}}, None, False, "true"),
+            ({"defaults": {"require_acceptance": True},
+              "projects": {repo.name: {"require_acceptance": False}}}, None, False, None),
+            ({"defaults": {"acceptance_cmd": "false"},
+              "projects": {repo.name: {"acceptance_cmd": "true"}}}, None, False, "true"),
+            ({"defaults": {"require_acceptance": True, "acceptance_cmd": "false"}}, "true", False, "true"),
+        )
+        for index, (config, explicit, rejected, expected) in enumerate(cases):
+            with self.subTest(config=config, explicit=explicit):
+                self.server.config_path.write_text(json.dumps(config))
+                args = {"task_id": f"dispatch-{index}", "repo": str(repo),
+                        "goal": "Check shared acceptance policy", "executor": "claude"}
+                if explicit is not None:
+                    args["acceptance_cmd"] = explicit
+                payload, error = self.call("pitloop_dispatch", args)
+                self.assertEqual(error, rejected, payload)
+                if rejected:
+                    self.assertIn("requires acceptance_cmd", payload["error"])
+                    self.assertFalse(self.db.exists(), "Rejected dispatch must not create task storage")
+                else:
+                    self.assertEqual(payload["task"]["acceptance_cmd"], expected)
+
     def test_cli_and_sequential_parallel_mcp_use_same_execution_policy(self):
         repo = self.make_repo()
         config_path = self.server.config_path
