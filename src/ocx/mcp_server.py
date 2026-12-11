@@ -31,7 +31,7 @@ from typing import Any, BinaryIO, Callable
 
 from . import __version__ as PITLOOP_VERSION
 from .backends import annotate_reclaimable
-from .adapters import ensure_worktree_trusted
+from .adapters import ensure_worktree_trusted, prune_worktree_trust
 from .budgets import enforce_task_budget
 from .config import load_config, resolve_project_defaults, resolve_project_review_spec
 from .gate_policy import build_gate_execution_plan
@@ -992,6 +992,7 @@ class PitloopMcpServer:
             try:
                 remove_worktree(repo_root, worktree_path, branch=branch, base_ref="HEAD",
                                 force=True, delete_branch=True)
+                prune_worktree_trust(worktree_path)
             except Exception as exc:
                 _log(f"cleanup after failed dispatch left worktree {worktree_path}: {exc}")
             if port_lease is not None and port_lease_new:

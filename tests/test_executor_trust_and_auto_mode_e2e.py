@@ -1,6 +1,8 @@
 """Real Git, CLI, MCP dispatch, and temporary harness trust stores."""
 
 from dataclasses import replace
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -11,12 +13,14 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
+from ocx import cli
 from ocx.adapters import (
     ClaudeAdapter, CodexAdapter, build_headless_argv,
     ensure_worktree_trusted, prune_worktree_trust,
 )
 from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import TaskContract
+from ocx.state_machine import TaskStateMachine
 
 
 class ExecutorTrustE2ETests(unittest.TestCase):
@@ -172,6 +176,53 @@ class ExecutorTrustE2ETests(unittest.TestCase):
         self.cut()
         self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
 
+    def test_explicit_repo_or_intermediate_distrust_overrides_trusted_ancestor(self):
+        for denied in (self.repo, self.repo.parent):
+            with self.subTest(denied=denied):
+                self.seed_trust()
+                data = json.loads(self.claude.read_text())
+                data["projects"][str(denied)] = {"hasTrustDialogAccepted": False}
+                self.claude.write_text(json.dumps(data))
+                with self.codex.open("a") as handle:
+                    handle.write(f'[projects.{json.dumps(str(denied))}]\ntrust_level = "untrusted"\n')
+                before = self.claude.read_bytes(), self.codex.read_bytes()
+                self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": False, "codex": False})
+                self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
+
+    def test_resolved_nearer_distrust_precedes_raw_distant_trust(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.ancestor, target_is_directory=True)
+        self.seed_trust(alias)
+        data = json.loads(self.claude.read_text())
+        data["projects"][str(self.repo.parent)] = {"hasTrustDialogAccepted": False}
+        self.claude.write_text(json.dumps(data))
+        with self.codex.open("a") as handle:
+            handle.write(f'[projects.{json.dumps(str(self.repo.parent))}]\ntrust_level = "untrusted"\n')
+        before = self.claude.read_bytes(), self.codex.read_bytes()
+        self.assertEqual(
+            ensure_worktree_trusted(alias / "nested" / "demo", self.worktree),
+            {"claude": False, "codex": False},
+        )
+        self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
+
+    def test_nearest_trust_wins_and_entries_without_trust_do_not_block_inheritance(self):
+        self.seed_trust(self.repo)
+        data = json.loads(self.claude.read_text())
+        data["projects"][str(self.ancestor)] = {"hasTrustDialogAccepted": False}
+        self.claude.write_text(json.dumps(data))
+        with self.codex.open("a") as handle:
+            handle.write(f'[projects.{json.dumps(str(self.ancestor))}]\ntrust_level = "untrusted"\n')
+        self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": True, "codex": True})
+        self.assert_trusted(self.worktree)
+        self.seed_trust()
+        data = json.loads(self.claude.read_text())
+        data["projects"][str(self.repo)] = {"allowedTools": []}
+        self.claude.write_text(json.dumps(data))
+        with self.codex.open("a") as handle:
+            handle.write(f'[projects.{json.dumps(str(self.repo))}]\ncustom = "keep"\n')
+        self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": True, "codex": True})
+        self.assert_trusted(self.worktree)
+
     def test_explicit_codex_trust_or_distrust_is_never_overwritten_or_pruned(self):
         for level in ("untrusted", "trusted"):
             with self.subTest(level=level):
@@ -197,6 +248,42 @@ class ExecutorTrustE2ETests(unittest.TestCase):
         })
         self.assertFalse(payload["launched"])
         self.assert_trusted(Path(payload["task"]["worktree"]))
+
+    def test_failed_cut_and_dispatch_prune_trust_after_removing_worktree(self):
+        def fail_after_trust():
+            self.assert_trusted(self.worktree)
+            raise RuntimeError("injected publish failure")
+
+        for interface in ("cli", "mcp"):
+            with self.subTest(interface=interface):
+                self.seed_trust()
+                original_claude = json.loads(self.claude.read_text())
+                with patch.object(TaskStateMachine, "publish_state", side_effect=fail_after_trust):
+                    if interface == "cli":
+                        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                            with self.assertRaisesRegex(RuntimeError, "injected publish failure"):
+                                cli.main([
+                                    "cut", "trust-task", "--repo", str(self.repo), "--executor", "codex",
+                                    "--goal", "Update demo", "--allow", "README.md",
+                                    "--acceptance", "true", "--json",
+                                ])
+                    else:
+                        server = PitloopMcpServer(
+                            db_path=Path(self.environment["OCX_DB_PATH"]),
+                            state_path=Path(self.environment["OCX_STATE_PATH"]),
+                            config_path=self.root / "config.json", skills_dir=self.root / "no-skills",
+                        )
+                        with redirect_stderr(io.StringIO()):
+                            with self.assertRaisesRegex(RuntimeError, "injected publish failure"):
+                                server._tool_dispatch({
+                                    "repo": str(self.repo), "task_id": "trust-task", "goal": "Update demo",
+                                    "allowed_paths": ["README.md"], "acceptance_cmd": "true",
+                                    "executor": "codex", "tier": 2, "launch": False,
+                                })
+                self.assertFalse(self.worktree.exists())
+                self.assertEqual(self.git("branch", "--list", "ocx/trust-task"), "")
+                self.assertEqual(json.loads(self.claude.read_text()), original_claude)
+                self.assertEqual(self.codex.read_text().rstrip(), self.original_codex.rstrip())
 
     def test_missing_malformed_and_unwritable_configs_fail_open_independently(self):
         self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": False, "codex": False})
@@ -342,6 +429,24 @@ class ExecutorTrustE2ETests(unittest.TestCase):
                     self.assertNotIn(flag, plan.herdr_args)
                     self.assertNotIn(flag, build_headless_argv(plan))
                 hooks.unlink()
+
+    def test_repo_local_codex_config_prevents_hook_trust_bypass(self):
+        contract = TaskContract(
+            task_id="trust-task", project="demo", repo_root=str(self.repo),
+            worktree=str(self.worktree), goal="Update demo",
+        )
+        flag = "--dangerously-bypass-hook-trust"
+        for directory in (self.repo, self.worktree):
+            with self.subTest(config=directory):
+                config = directory / ".codex" / "config.toml"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text('[hooks]\ncommand = "demo"\n')
+                for restricted in (False, True):
+                    plan = CodexAdapter().build_launch_plan(contract, prompt_text="Do it", restricted=restricted)
+                    self.assertNotIn(flag, plan.argv)
+                    self.assertNotIn(flag, plan.herdr_args)
+                    self.assertNotIn(flag, build_headless_argv(plan))
+                config.unlink()
 
 
 if __name__ == "__main__":

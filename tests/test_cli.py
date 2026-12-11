@@ -34,10 +34,13 @@ class CliTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        home = self.root / "home"
+        home.mkdir()
         self.logs = self.root / "logs"
         self.database = self.root / "ocx.db"
         self.state_path = self.root / "state.json"
         self.environment = patch.dict(os.environ, {
+            "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
             "OCX_LOGS_DIR": str(self.logs), "OCX_DB_PATH": str(self.database),
             "OCX_STATE_PATH": str(self.state_path),
         })
@@ -382,7 +385,10 @@ class InsightsCliTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        home = self.root / "home"
+        home.mkdir()
         environment = patch.dict(os.environ, {
+            "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
             "OCX_DB_PATH": str(self.root / "tasks.db"),
             "OCX_STATE_PATH": str(self.root / "state.json"),
             "OCX_CLAUDE_PROJECTS_DIR": str(self.root / "claude"),

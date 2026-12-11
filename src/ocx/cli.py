@@ -1928,6 +1928,7 @@ def _cut(arguments: argparse.Namespace) -> int:
                     repo_root, worktree_path, branch=branch, base_ref=arguments.base,
                     force=True, delete_branch=True,
                 )
+                prune_worktree_trust(worktree_path)
             except WorktreeError:
                 pass
         if port_lease is not None and port_lease_new:

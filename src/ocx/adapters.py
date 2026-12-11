@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -271,10 +272,14 @@ class CodexAdapter(HarnessAdapter):
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
         mcp_args = tuple(codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path))
         try:
-            local_hooks = any((Path(p) / ".codex" / "hooks.json").exists() for p in (cwd, contract.repo_root))
+            local_settings = any(
+                (Path(p) / ".codex" / name).exists()
+                for p in (cwd, contract.repo_root)
+                for name in ("hooks.json", "config.toml")
+            )
         except OSError:
-            local_hooks = True
-        hook_args = () if local_hooks else ("--dangerously-bypass-hook-trust",)
+            local_settings = True
+        hook_args = () if local_settings else ("--dangerously-bypass-hook-trust",)
         harness_args = (*model_cli_args(model), *notify_args, *mcp_args, *sandbox_args, *hook_args)
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
@@ -566,9 +571,20 @@ def _trust_path_keys(path: Path | str, *, ancestors: bool = False) -> list[str]:
     resolved = raw.resolve()
     paths = [raw, resolved]
     if ancestors:
-        paths.extend(raw.parents)
-        paths.extend(resolved.parents)
+        for raw_parent, resolved_parent in zip_longest(raw.parents, resolved.parents):
+            paths.extend(item for item in (raw_parent, resolved_parent) if item is not None)
     return list(dict.fromkeys(str(item) for item in paths))
+
+
+def _nearest_trust_entry(
+    projects: Mapping[str, object], repo_root: Path | str, field: str,
+) -> dict[str, object] | None:
+    """The first explicit decision wins, including distrust or an unknown value."""
+    for key in _trust_path_keys(repo_root, ancestors=True):
+        entry = projects.get(key)
+        if isinstance(entry, dict) and field in entry:
+            return entry
+    return None
 
 
 def _atomic_trust_write(path: Path, content: str) -> bool:
@@ -615,14 +631,8 @@ def ensure_claude_worktree_trusted(
     if not isinstance(projects, dict):
         return False
 
-    repo_candidates = _trust_path_keys(repo_root, ancestors=True)
-    parent_entry = None
-    for candidate in repo_candidates:
-        item = projects.get(candidate)
-        if isinstance(item, dict) and item.get("hasTrustDialogAccepted") is True:
-            parent_entry = item
-            break
-    if parent_entry is None:
+    parent_entry = _nearest_trust_entry(projects, repo_root, "hasTrustDialogAccepted")
+    if parent_entry is None or parent_entry["hasTrustDialogAccepted"] is not True:
         return False
 
     wt_keys = _trust_path_keys(worktree_path)
@@ -679,10 +689,8 @@ def ensure_codex_worktree_trusted(
             return False
         if any(key in projects for key in _trust_path_keys(worktree_path)):
             return False
-        if not any(
-            isinstance(projects.get(key), dict) and projects[key].get("trust_level") == "trusted"
-            for key in _trust_path_keys(repo_root, ancestors=True)
-        ):
+        parent_entry = _nearest_trust_entry(projects, repo_root, "trust_level")
+        if parent_entry is None or parent_entry["trust_level"] != "trusted":
             return False
         quoted_path = json.dumps(str(Path(worktree_path).resolve()), ensure_ascii=False)
         updated = (
