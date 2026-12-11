@@ -1,0 +1,3 @@
+{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"fixture-session","cwd":"/example/project"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
+{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":950000,"cached_input_tokens":800000,"output_tokens":12000,"reasoning_output_tokens":2000,"total_tokens":962000},"last_token_usage":{"input_tokens":155040,"cached_input_tokens":120000,"output_tokens":4000,"reasoning_output_tokens":1000,"total_tokens":159040},"model_context_window":258400},"rate_limits":null}}

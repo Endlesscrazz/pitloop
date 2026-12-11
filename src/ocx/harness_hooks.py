@@ -10,6 +10,7 @@ safely with backups.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -23,6 +24,11 @@ import subprocess
 import sys
 import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 from .rollover import (
     DEFAULT_HARD_CAP_PCT,
@@ -318,14 +324,16 @@ def _read_context_pct(
         if pct > 0:
             return pct, meta
 
-    # 3. Transcript JSONL fallback (Claude assistant usage + Antigravity PLANNER_RESPONSE)
+    # 3. Native transcript JSONL fallback across supported harnesses.
     if transcript_path and os.path.isfile(transcript_path):
         try:
             last_ctx = 0
             last_model = ""
+            last_window = 0
+            has_usage = False
             with open(transcript_path, "r", encoding="utf-8", errors="ignore") as handle:
                 for line in handle:
-                    if "usage" not in line and "input_tokens" not in line and '"model"' not in line:
+                    if not any(key in line for key in ("usage", "input_tokens", '"model"', '"token_count"')):
                         continue
                     try:
                         obj = json.loads(line)
@@ -350,13 +358,34 @@ def _read_context_pct(
                         )
                     elif rec_type == "PLANNER_RESPONSE":
                         tok = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
+                    elif rec_type == "event_msg":
+                        event = obj.get("payload")
+                        if not isinstance(event, dict) or event.get("type") != "token_count":
+                            continue
+                        info = event.get("info")
+                        if not isinstance(info, dict):
+                            continue  # Codex emits info:null between turns.
+                        usage = info.get("last_token_usage", info.get("total_token_usage"))
+                        if not isinstance(usage, dict):
+                            continue
+                        try:
+                            # cached_input_tokens is already part of input_tokens.
+                            tok = int(usage.get("input_tokens", usage.get("total_tokens", 0)))
+                            window = int(info.get("model_context_window") or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if tok < 0:
+                            continue
+                        last_ctx, last_window, has_usage = tok, max(0, window), True
+                        continue
                     if tok > 0:
                         last_ctx = tok
-            if last_ctx > 0:
-                window = _resolve_context_window(
+                        last_window, has_usage = 0, True
+            if has_usage:
+                window = last_window or _resolve_context_window(
                     context_window_tokens, last_model, claude_settings_path,
                 )
-                return max(1, int(round(last_ctx * 100 / max(1, window)))), meta
+                return max(1 if last_ctx > 0 else 0, int(round(last_ctx * 100 / max(1, window)))), meta
         except Exception:
             pass
 
@@ -541,21 +570,41 @@ def _write_fallback_handoff(
     _atomic_write_text(handoff_path, "\n".join(lines) + "\n")
 
 
-def _pending_keys(cwd: str, pane_id: str) -> list[str]:
-    norm_cwd = os.path.realpath(cwd) if cwd and os.path.exists(cwd) else (cwd or "")
+def _pending_keys(
+    cwd: str, pane_id: str, *, profile: str = "", herdr_session: str = "", harness: str = "",
+) -> list[str]:
+    norm_cwd = os.path.realpath(cwd) if cwd else ""
     keys: list[str] = []
     if pane_id:
-        keys.append(f"pane-{_safe_key(pane_id)}")
+        session_key = f"{_safe_key(herdr_session)}-" if herdr_session else ""
+        keys.append(f"pane-{session_key}{_safe_key(pane_id)}")
     if norm_cwd:
         cwd_hash = hashlib.sha256(norm_cwd.encode("utf-8")).hexdigest()[:12]
-        keys.append(f"cwd-{cwd_hash}")
+        keys.append(f"cwd-{_safe_key(profile)}-{_safe_key(harness)}-{cwd_hash}")
     return keys
+
+
+@contextmanager
+def _pending_handoff_lock(pending_dir: Path):
+    """Serialize owner validation, marker replacement, and consumption across hooks."""
+    root = pending_dir.resolve()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with (root.parent / f".{root.name}.lock").open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _stage_pending_handoff(
     *,
     pending_dir: Path,
-    harness: str,
+    harness: str = "",
+    profile: str = "",
+    herdr_session: str = "",
     cwd: str,
     pane_id: str,
     handoff_path: Path,
@@ -566,18 +615,21 @@ def _stage_pending_handoff(
     now = time.time() if now_epoch is None else float(now_epoch)
     payload = {
         "harness": harness,
+        "profile": profile,
+        "herdr_session": herdr_session,
         "handoff_path": str(handoff_path),
-        "cwd": os.path.realpath(cwd) if cwd and os.path.exists(cwd) else cwd,
+        "cwd": os.path.realpath(cwd) if cwd else "",
         "pane_id": pane_id,
         "from_session": session_id,
         "is_fallback": bool(is_fallback),
         "ts": now,
     }
     written: list[Path] = []
-    for key in _pending_keys(cwd, pane_id):
-        target = pending_dir / f"{key}.json"
-        _atomic_write_json(target, payload)
-        written.append(target)
+    with _pending_handoff_lock(pending_dir):
+        for key in _pending_keys(cwd, pane_id, profile=profile, herdr_session=herdr_session, harness=harness):
+            target = pending_dir / f"{key}.json"
+            _atomic_write_json(target, payload)
+            written.append(target)
     return written
 
 
@@ -691,17 +743,44 @@ def _claim_extra_context(harness: str, session_id: str, pending_dir: Path) -> bo
     return True
 
 
+def _pending_owner_matches(
+    data: Mapping[str, Any], *, cwd: str, profile: str, herdr_session: str, harness: str,
+) -> bool:
+    for key, expected in (("profile", profile), ("herdr_session", herdr_session), ("harness", harness)):
+        if key in data and data[key] != expected:
+            return False
+    if "cwd" not in data:
+        return True
+    recorded_cwd = str(data.get("cwd") or "")
+    return (os.path.realpath(recorded_cwd) if recorded_cwd else "") == (os.path.realpath(cwd) if cwd else "")
+
+
 def _consume_pending_handoff(
     *,
     pending_dir: Path,
     cwd: str,
     pane_id: str,
     session_id: str = "",
+    profile: str = "",
+    herdr_session: str = "",
+    harness: str = "",
     now_epoch: float | None = None,
 ) -> dict[str, Any] | None:
+    with _pending_handoff_lock(pending_dir):
+        return _consume_pending_handoff_locked(
+            pending_dir=pending_dir, cwd=cwd, pane_id=pane_id, session_id=session_id,
+            profile=profile, herdr_session=herdr_session, harness=harness, now_epoch=now_epoch,
+        )
+
+
+def _consume_pending_handoff_locked(
+    *, pending_dir: Path, cwd: str, pane_id: str, session_id: str,
+    profile: str, herdr_session: str, harness: str, now_epoch: float | None,
+) -> dict[str, Any] | None:
     now = time.time() if now_epoch is None else float(now_epoch)
-    keys = _pending_keys(cwd, pane_id)
+    keys = _pending_keys(cwd, pane_id, profile=profile, herdr_session=herdr_session, harness=harness)
     found: dict[str, Any] | None = None
+    same_session_markers: list[Path] = []
     for key in keys:
         candidate = pending_dir / f"{key}.json"
         if not candidate.is_file():
@@ -709,23 +788,31 @@ def _consume_pending_handoff(
         try:
             data = json.loads(candidate.read_text(encoding="utf-8"))
         except Exception:
-            candidate.unlink(missing_ok=True)
             continue
         if not isinstance(data, dict):
-            candidate.unlink(missing_ok=True)
+            continue
+        if not _pending_owner_matches(
+            data, cwd=cwd, profile=profile, herdr_session=herdr_session, harness=harness,
+        ):
+            continue
+        if key.startswith("pane-") and data.get("pane_id", pane_id) != pane_id:
             continue
         from_sess = str(data.get("from_session") or "").strip()
         if session_id and from_sess and session_id == from_sess:
             # Never consume or inject back into the pre-clear conversation.
+            same_session_markers.append(candidate)
             continue
         candidate.unlink(missing_ok=True)
-        age = now - float(data.get("ts") or 0.0)
+        try:
+            age = now - float(data.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
         if age <= _PENDING_TTL_SEC and found is None:
             found = data
-    # Remove any sibling marker (pane + cwd pair) so it never injects twice
     if found is not None:
-        for key in keys:
-            (pending_dir / f"{key}.json").unlink(missing_ok=True)
+        # A usable sibling supersedes a same-conversation alias of this owner.
+        for candidate in same_session_markers:
+            candidate.unlink(missing_ok=True)
     return found
 
 
@@ -735,6 +822,10 @@ def run_pane_clear(
     pane_id: str,
     handoff_path: str,
     herdr_session: str = "",
+    session_id: str = "",
+    state_dir: Path | None = None,
+    profile: str = "",
+    cwd: str = "",
     pending_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -753,29 +844,51 @@ def run_pane_clear(
     if herdr_session.strip():
         prefix.extend(["--session", herdr_session.strip()])
 
-    sleep_fn(1.0)
-    runner(
-        [*prefix, "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "unknown", "--timeout", "60000"],
-        capture_output=True, text=True, check=False, timeout=65.0,
-    )
-
     env_override = os.environ.get(f"PITLOOP_CLEAR_CMD_{norm_harness.upper()}", "").strip()
     clear_cmd = env_override or HARNESS_CLEAR_COMMANDS[norm_harness]
-    sent = runner(
-        [*prefix, "pane", "run", pane_id, clear_cmd],
-        capture_output=True, text=True, check=False, timeout=10.0,
-    )
-    if sent.returncode != 0:
-        return {"ok": False, "reason": f"pane_run_failed:{sent.returncode}", "command": clear_cmd}
 
-    sleep_fn(2.0)
-    pdir = pending_dir if pending_dir is not None else default_pending_rollover_dir()
-    marker = pdir / f"pane-{_safe_key(pane_id)}.json"
-    if marker.is_file():
-        runner(
+    def send_clear() -> dict[str, Any] | None:
+        wait = runner(
+            [*prefix, "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "unknown", "--timeout", "60000"],
+            capture_output=True, text=True, check=False, timeout=65.0,
+        )
+        if wait.returncode != 0:
+            return {"ok": False, "reason": f"wait_idle_failed:{wait.returncode}"}
+        if session_id:
+            allowed, reason = can_execute_clear(session_id, state_dir=state_dir)
+            if not allowed:
+                return {"ok": False, "reason": f"clear_blocked:{reason}"}
+        sent = runner(
             [*prefix, "pane", "run", pane_id, clear_cmd],
             capture_output=True, text=True, check=False, timeout=10.0,
         )
+        if sent.returncode != 0:
+            return {"ok": False, "reason": f"pane_run_failed:{sent.returncode}", "command": clear_cmd}
+        return None
+
+    sleep_fn(1.0)
+    failure = send_clear()
+    if failure is not None:
+        return failure
+
+    sleep_fn(2.0)
+    pdir = pending_dir if pending_dir is not None else default_pending_rollover_dir(state_dir)
+    pane_key = _pending_keys(cwd, pane_id, profile=profile, herdr_session=herdr_session, harness=norm_harness)[0]
+    marker = pdir / f"{pane_key}.json"
+    if marker.is_file():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        owned = isinstance(data, dict) and bool(data) and _pending_owner_matches(
+            data, cwd=cwd, profile=profile, herdr_session=herdr_session, harness=norm_harness,
+        )
+    else:
+        owned = False
+    if owned:
+        failure = send_clear()
+        if failure is not None:
+            return failure
         sleep_fn(2.0)
 
     runner(
@@ -787,10 +900,12 @@ def run_pane_clear(
         "Resume the in-progress task now: start from the \"Next three actions\" section of the "
         f"handoff. If anything looks truncated or missing, read {handoff_path} in full first."
     )
-    runner(
+    prompt_res = runner(
         [*prefix, "agent", "prompt", pane_id, nudge],
         capture_output=True, text=True, check=False, timeout=10.0,
     )
+    if prompt_res.returncode != 0:
+        return {"ok": False, "reason": f"resume_prompt_failed:{prompt_res.returncode}"}
     return {"ok": True, "harness": norm_harness, "pane_id": pane_id, "command": clear_cmd}
 
 
@@ -844,6 +959,11 @@ def handle_rollover_event(
         or (isinstance(payload.get("workspace"), dict) and payload.get("workspace", {}).get("project_dir"))
     )
     pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
+    herdr_session = str(eff_env.get("HERDR_SESSION") or "")
+    from .workspace_profiles import get_active_workspace_profile
+
+    active_profile = get_active_workspace_profile()
+    profile = active_profile.name if active_profile is not None else str(eff_env.get("PITLOOP_PROFILE") or "")
 
     # Never interfere with explicitly excluded workspace roots, executors, or critics.
     # For subagent-start/stop payloads that omit cwd, keep exclude_paths active against
@@ -866,6 +986,7 @@ def handle_rollover_event(
         pending = _consume_pending_handoff(
             pending_dir=eff_pending_dir, cwd=launch_cwd, pane_id=pane_id,
             session_id=current_sid, now_epoch=now_epoch,
+            profile=profile, herdr_session=herdr_session, harness=norm_harness,
         )
         budget = int(max_session_start_chars) if int(max_session_start_chars) > 0 else _SESSION_START_MAX_CHARS
         banner = ""
@@ -1011,6 +1132,8 @@ def handle_rollover_event(
             session_id=session_id,
             now_epoch=now_epoch,
             is_fallback=is_fallback,
+            profile=profile,
+            herdr_session=herdr_session,
         )
         if spawn_clear and pane_id:
             if clear_spawner is not None:
@@ -1020,6 +1143,7 @@ def handle_rollover_event(
                     herdr_session=herdr_session,
                     handoff_path=str(target),
                     pending_dir=eff_pending_dir,
+                    session_id=session_id, state_dir=eff_state_dir, profile=profile, cwd=launch_cwd,
                 )
             else:
                 bin_cmd = [pitloop_bin] if pitloop_bin else [sys.executable, "-m", "pitloop.cli"]
@@ -1029,7 +1153,12 @@ def handle_rollover_event(
                     "--pane", pane_id,
                     "--handoff", str(target),
                     "--state-dir", str(eff_state_dir),
+                    "--session-id", session_id,
+                    "--cwd", launch_cwd,
                 ]
+                if profile:
+                    # Workspace profile is a global CLI option, before the command.
+                    argv[len(bin_cmd):len(bin_cmd)] = ["--profile", profile]
                 if herdr_session:
                     argv.extend(["--herdr-session", herdr_session])
                 subprocess.Popen(

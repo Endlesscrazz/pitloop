@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -21,6 +23,143 @@ from ocx.harness_hooks import (
     run_pane_clear,
 )
 from ocx.rollover import list_active_subagents, load_session_identity, record_session_identity
+
+
+class PendingHandoffOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.owner = dict(cwd=str(self.root), pane_id="w1:p1", profile="work", herdr_session="work", harness="codex")
+        self.pending = self.root / "pending"
+        self.paths = harness_hooks._stage_pending_handoff(
+            pending_dir=self.pending, handoff_path=self.root / "handoff.md", session_id="old",
+            now_epoch=100, **self.owner,
+        )
+
+    def consume(self, **changes):
+        return harness_hooks._consume_pending_handoff(
+            pending_dir=self.pending, session_id="new", now_epoch=101, **{**self.owner, **changes},
+        )
+
+    def test_foreign_owners_and_original_conversation_leave_markers_intact(self):
+        original = {p: p.read_bytes() for p in self.paths}
+        for changes in ({"profile": "personal"}, {"herdr_session": "side"}, {"harness": "claude"},
+                        {"cwd": str(self.root / "other")}, {"profile": ""}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.consume(**changes))
+                for path, content in original.items():
+                    self.assertEqual(path.read_bytes(), content)
+        self.assertIsNone(harness_hooks._consume_pending_handoff(
+            pending_dir=self.pending, session_id="old", now_epoch=101, **self.owner,
+        ))
+        self.assertTrue(all(p.exists() for p in self.paths))
+        self.assertEqual(self.consume()["from_session"], "old")
+        self.assertFalse(any(p.exists() for p in self.paths))
+
+    def test_consuming_own_pane_marker_keeps_foreign_cwd_sibling(self):
+        sibling = self.paths[1]
+        foreign = {**json.loads(sibling.read_text()), "herdr_session": "side"}
+        sibling.write_text(json.dumps(foreign))
+        self.assertEqual(self.consume()["herdr_session"], "work")
+        self.assertEqual(json.loads(sibling.read_text()), foreign)
+
+    def test_realpath_cwd_and_default_optional_owners(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.assertIsNotNone(self.consume(cwd=str(alias)))
+        harness_hooks._stage_pending_handoff(
+            pending_dir=self.pending, cwd=str(alias), pane_id="", handoff_path=self.root / "h.md",
+            session_id="old", now_epoch=100,
+        )
+        self.assertIsNotNone(harness_hooks._consume_pending_handoff(
+            pending_dir=self.pending, cwd=str(self.root), pane_id="", now_epoch=101,
+        ))
+
+    def test_staging_cannot_replace_marker_during_owner_validation(self):
+        validated = threading.Event()
+        release = threading.Event()
+        staged = threading.Event()
+        matches = harness_hooks._pending_owner_matches
+
+        def validate(data, **owner):
+            validated.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release consumer")
+            return matches(data, **owner)
+
+        def stage_foreign():
+            try:
+                return harness_hooks._stage_pending_handoff(
+                    pending_dir=self.pending, handoff_path=self.root / "foreign.md", session_id="foreign",
+                    now_epoch=100, **{**self.owner, "profile": "personal"},
+                )
+            finally:
+                staged.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool, unittest.mock.patch(
+            "ocx.harness_hooks._pending_owner_matches", side_effect=validate,
+        ):
+            consumer = pool.submit(self.consume)
+            try:
+                self.assertTrue(validated.wait(5))
+                writer = pool.submit(stage_foreign)
+                self.assertFalse(staged.wait(0.2), "writer replaced a marker while consumer was validating it")
+            finally:
+                release.set()
+            self.assertEqual(consumer.result(timeout=5)["profile"], "work")
+            foreign_paths = writer.result(timeout=5)
+        for path in foreign_paths:
+            self.assertEqual(json.loads(path.read_text())["profile"], "personal")
+
+
+class PaneClearBoundaryTests(unittest.TestCase):
+    def test_retry_uses_scoped_marker_and_rechecks_subagents(self):
+        from ocx.rollover import record_subagent_start
+
+        for marker_session, late_subagent, expected_clears in (("side", False, 2), ("other", False, 1), ("side", True, 1)):
+            with self.subTest(marker_session=marker_session, late_subagent=late_subagent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pending = root / "pending"
+                harness_hooks._stage_pending_handoff(
+                    pending_dir=pending, cwd=str(root), pane_id="w1:p1", harness="codex",
+                    herdr_session=marker_session, profile="work", handoff_path=root / "h.md", session_id="old",
+                )
+                calls = []
+
+                def runner(argv, **kwargs):
+                    calls.append(argv)
+                    if late_subagent and "run" in argv:
+                        record_subagent_start("old", "late", state_dir=root)
+                    return subprocess.CompletedProcess(argv, 0)
+
+                result = run_pane_clear(
+                    harness="codex", pane_id="w1:p1", handoff_path=str(root / "h.md"),
+                    herdr_session="side", session_id="old", state_dir=root, profile="work", cwd=str(root),
+                    pending_dir=pending, runner=runner, sleep_fn=lambda _: None,
+                )
+                self.assertEqual(sum("run" in c for c in calls), expected_clears)
+                self.assertEqual(result["ok"], not late_subagent)
+                if late_subagent:
+                    self.assertTrue(result["reason"].startswith("clear_blocked:"))
+                    self.assertFalse(any("prompt" in c for c in calls))
+
+    def test_detached_worker_receives_complete_owner_and_source_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options = dict(
+                env={"PITLOOP_PROFILE": "work", "HERDR_SESSION": "side", "HERDR_PANE_ID": "w1:p1"},
+                state_dir=root / "state",
+            )
+            payload = {"session_id": "old", "cwd": str(root), "pct": 60}
+            handle_rollover_event("codex", "stop", payload, **options)
+            with unittest.mock.patch("ocx.harness_hooks.subprocess.Popen") as spawn:
+                handle_rollover_event("codex", "stop", payload, **options)
+            argv = spawn.call_args.args[0]
+            for flag, value in (("--profile", "work"), ("--session-id", "old"), ("--cwd", str(root)),
+                                ("--herdr-session", "side"), ("--state-dir", str(root / "state"))):
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            self.assertLess(argv.index("--profile"), argv.index("rollover"))
 
 
 class SessionBirthRolloverTests(unittest.TestCase):
@@ -52,7 +191,7 @@ class SessionBirthRolloverTests(unittest.TestCase):
         self.assertTrue(target.is_file())
         self.assertIn(str(self.repo), target.read_text())
         pending = self.state / "pending"
-        keys = harness_hooks._pending_keys(str(self.repo), "")
+        keys = harness_hooks._pending_keys(str(self.repo), "", harness="claude")
         markers = list(pending.glob("*.json"))
         self.assertEqual({p.stem for p in markers}, set(keys))
         self.assertEqual(json.loads(markers[0].read_text())["cwd"], str(self.repo))
@@ -743,6 +882,33 @@ class ContextWindowAndTelemetryTests(unittest.TestCase):
         # duplicates and the built-in prefixes still work
         (ctx / "pitloop-ctx-sid.json").write_text(json.dumps({"pct": 33, "ts": time.time()}), encoding="utf-8")
         self.assertEqual(self.pct(ctx_dirs=(ctx,), ctx_file_prefixes=("pitloop-ctx-", "pitloop-ctx-")), 33)
+
+    def test_codex_uses_current_window_and_cached_tokens_are_a_subset(self):
+        def event(info):
+            return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+        previous = event({"last_token_usage": {"input_tokens": 90}, "model_context_window": 100})
+        for usage, expected in (
+            ({"last_token_usage": {"input_tokens": 30, "cached_input_tokens": 20, "total_tokens": 40}}, 30),
+            ({"last_token_usage": {"total_tokens": 40}}, 40),
+            ({"total_token_usage": {"input_tokens": 35, "cached_input_tokens": 30}}, 35),
+            ({"last_token_usage": {"input_tokens": 0}}, 0),
+            ({"last_token_usage": None}, 90),  # present but unusable: no cumulative fallback
+        ):
+            with self.subTest(usage=usage):
+                info = {"model_context_window": 100, "total_token_usage": {"input_tokens": 5000}, **usage}
+                rows = [previous, event(None), event(info), event(None)]
+                self.transcript.write_text("\n".join(json.dumps(row) for row in rows))
+                self.assertEqual(self.pct(context_window_tokens=9999), expected)
+
+    def test_codex_missing_window_uses_configured_fallback(self):
+        for window in (None, 0, -1):
+            with self.subTest(window=window):
+                row = {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 60}, "model_context_window": window,
+                }}}
+                self.transcript.write_text(json.dumps(row))
+                self.assertEqual(self.pct(context_window_tokens=100), 60)
 
     def test_stop_with_custom_prefix_requests_handoff(self):
         ctx = self.root / "ctx"

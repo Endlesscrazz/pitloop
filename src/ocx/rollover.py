@@ -36,8 +36,16 @@ def default_rollover_state_dir() -> Path:
     env_dir = (os.environ.get("PITLOOP_ROLLOVER_STATE_DIR") or os.environ.get("OCX_ROLLOVER_STATE_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
+    from .workspace_profiles import get_active_workspace_profile
+
+    profile = get_active_workspace_profile()
+    if profile is not None:
+        return profile.db_path.parent / "rollover"
     xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    profile_name = (os.environ.get("PITLOOP_PROFILE") or "").strip()
+    if profile_name:
+        return base / "pitloop" / "profiles" / _safe_key(profile_name) / "rollover"
     return base / "ocx" / "rollover"
 
 

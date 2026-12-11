@@ -6,6 +6,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, asdict
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from ocx.rollover import (
     can_execute_clear,
+    default_rollover_state_dir,
     evaluate_rollover_stop,
     get_rollover_status,
     list_active_subagents,
@@ -22,6 +24,31 @@ from ocx.rollover import (
     record_subagent_stop,
     render_rollover_hook_config,
 )
+
+
+class RolloverProfileDirectoryTests(unittest.TestCase):
+    def test_profile_directory_and_explicit_override_precedence(self):
+        from ocx.workspace_profiles import WorkspaceProfile, activate_workspace_profile
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            os.environ["XDG_DATA_HOME"] = str(root / "xdg")
+            with activate_workspace_profile(None):
+                self.assertEqual(default_rollover_state_dir(), root / "xdg/ocx/rollover")
+                os.environ["PITLOOP_PROFILE"] = "work"
+                self.assertEqual(default_rollover_state_dir(), root / "xdg/pitloop/profiles/work/rollover")
+            profile = WorkspaceProfile(
+                name="custom", match_paths=(), db_path=root / "custom/pitloop.db",
+                config_path=root / "config.json", models_path=root / "models.toml",
+                state_path=root / "state.json", diagnostics_path=root / "diag.jsonl",
+                override_path=root / "override.json",
+            )
+            with activate_workspace_profile(profile):
+                self.assertEqual(default_rollover_state_dir(), root / "custom/rollover")
+                os.environ["OCX_ROLLOVER_STATE_DIR"] = str(root / "legacy")
+                self.assertEqual(default_rollover_state_dir(), root / "legacy")
+                os.environ["PITLOOP_ROLLOVER_STATE_DIR"] = str(root / "explicit")
+                self.assertEqual(default_rollover_state_dir(), root / "explicit")
 
 
 class SessionIdentityTests(unittest.TestCase):
