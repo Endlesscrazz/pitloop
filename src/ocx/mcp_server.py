@@ -31,6 +31,7 @@ from typing import Any, BinaryIO, Callable
 
 from . import __version__ as PITLOOP_VERSION
 from .backends import annotate_reclaimable
+from .adapters import ensure_worktree_trusted
 from .budgets import enforce_task_budget
 from .config import load_config, resolve_project_defaults, resolve_project_review_spec
 from .gate_policy import build_gate_execution_plan
@@ -889,6 +890,7 @@ class PitloopMcpServer:
             custom_harnesses=cfg.harnesses,
         )
         worktree_path, branch, base_sha = create_worktree(repo_root, task_id, base_ref="HEAD")
+        ensure_worktree_trusted(repo_root, worktree_path)
         snapshot: dict[str, Any] | None = None
         port_lease: Any = None
         port_lease_new = False
