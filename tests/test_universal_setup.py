@@ -479,6 +479,22 @@ class UnifiedSetupTests(unittest.TestCase):
                         with_mcp=False, apply=True, uninstall=True)
         self.assertNotIn("hooks", json.loads((self.home / ".claude/settings.json").read_text()))
 
+    def test_minimal_setup_preserves_existing_unified_install_bytes(self):
+        self.install(unified=True)
+        installed = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result = setup_harnesses(
+                    home_dir=self.home, harnesses=("claude", "agy", "codex"),
+                    with_mcp=False, unified=False, apply=apply)
+                self.assertEqual(len(result["actions"]), 3)
+                for action in result["actions"]:
+                    self.assertFalse(action["changed"], action["harness"])
+                    self.assertFalse(action["applied"], action["harness"])
+                    self.assertIsNone(action["backup_path"])
+                self.assertEqual(installed, {
+                    p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()})
+
 
 class HarnessSyncUpgradeTests(unittest.TestCase):
     def test_codex_managed_shell_matcher_upgrades_in_place_and_is_idempotent(self):

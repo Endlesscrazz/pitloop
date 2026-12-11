@@ -88,7 +88,10 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
     contract = HARNESS_CONTRACTS[harness]
     default_tools = (contract.shell_tools + contract.read_tools if harness == "codex"
                      else contract.read_tools + contract.shell_tools)
-    matcher = _UNIFIED_MATCHERS[harness] if unified else "|".join(default_tools)
+    effective_unified = unified or set(_UNIFIED_MATCHERS[harness].split("|")).issubset(
+        coverage.get("PreToolUse", ())
+    )
+    matcher = _UNIFIED_MATCHERS[harness] if effective_unified else "|".join(default_tools)
     events = tuple(dict.fromkeys((*events, *(e for e in coverage if e in _EVENTS))))
     for event in events:
         words = [pitloop_bin, "hook", "--event", _EVENTS[event], "--harness", harness]
