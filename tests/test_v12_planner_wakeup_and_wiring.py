@@ -20,8 +20,8 @@ from ocx import cli, mcp_server
 from ocx.contracts import build_contract
 from ocx.critic import run_critic_review
 from ocx.hooks import (
-    HookAction, _herdr_pane_is_idle, notify_planner_pane, notify_planner_review_verdict,
-    planner_owner_from_env, process_hook_stdin, resolve_review_planner,
+    HookAction, _herdr_pane_is_idle, flush_pending_planner_pings, notify_planner_pane,
+    notify_planner_review_verdict, planner_owner_from_env, process_hook_stdin, resolve_review_planner,
 )
 from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import SQLITE_DDL, CriticReport
@@ -322,6 +322,96 @@ class VerdictWakeupTests(unittest.TestCase):
         self.assertFalse(sent)
         probe.assert_not_called()
         run.assert_not_called()
+
+    def test_same_pane_working_queues_ping_and_delivers_when_idle_or_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qp = Path(tmp) / "pending-planner-pings.json"
+            runner = self.Runner()
+            # Working pane: not sent immediately, queued instead of dropped.
+            self.assertFalse(notify_planner_review_verdict(
+                **self.KWARGS, current_pane="p-9", runner=runner,
+                is_pane_idle_fn=lambda pane, sess: False, queue_path=qp, spawn_flusher=False,
+            ))
+            self.assertEqual(runner.prompts(), [])
+            self.assertTrue(qp.is_file())
+            # Flush while still working keeps the ping queued.
+            self.assertEqual(flush_pending_planner_pings(
+                "p-9", session="sess", queue_path=qp, runner=runner,
+                is_pane_idle_fn=lambda pane, sess: False,
+            ), 0)
+            self.assertEqual(runner.prompts(), [])
+            # Once pane reports idle/done, flush delivers once and clears queue.
+            self.assertEqual(flush_pending_planner_pings(
+                "p-9", session="sess", queue_path=qp, runner=runner,
+                is_pane_idle_fn=lambda pane, sess: True,
+            ), 1)
+            self.assertEqual(len(runner.prompts()), 1)
+            self.assertEqual(runner.prompts()[0][:6], ["herdr", "--session", "sess", "agent", "prompt", "p-9"])
+            self.assertIn("proj/t1 R2 APPROVE (blockers=0 notes=3) -> ready_to_merge", runner.prompts()[0][6])
+            # Second flush is a no-op (no double delivery).
+            self.assertEqual(flush_pending_planner_pings(
+                "p-9", session="sess", queue_path=qp, runner=runner,
+                is_pane_idle_fn=lambda pane, sess: True,
+            ), 0)
+            self.assertEqual(len(runner.prompts()), 1)
+
+    def test_same_pane_already_idle_delivers_immediately_without_queueing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qp = Path(tmp) / "pending-planner-pings.json"
+            runner = self.Runner()
+            self.assertTrue(notify_planner_review_verdict(
+                **self.KWARGS, current_pane="p-9", runner=runner,
+                is_pane_idle_fn=lambda pane, sess: True, queue_path=qp, spawn_flusher=False,
+            ))
+            self.assertEqual(len(runner.prompts()), 1)
+            self.assertFalse(qp.exists())
+
+    def test_stop_hook_flushes_queued_review_verdict_for_owning_pane(self) -> None:
+        from ocx.universal_hook import handle_universal_hook
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state.json"
+            state.write_text("{}", encoding="utf-8")
+            env = {
+                "HERDR_PANE_ID": "p-9",
+                "HERDR_SESSION": "sess",
+                "OCX_STATE_PATH": str(state),
+            }
+            runner = self.Runner()
+            self.assertFalse(notify_planner_review_verdict(
+                **self.KWARGS, current_pane="p-9", env=env, runner=runner,
+                is_pane_idle_fn=lambda pane, sess: False, spawn_flusher=False,
+            ))
+            self.assertEqual(runner.prompts(), [])
+            delivered_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd and cmd[0] == "herdr":
+                    delivered_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("ocx.hooks.subprocess.run", side_effect=fake_run):
+                handle_universal_hook("stop", {"last_assistant_message": "Done."}, cwd=root, env=env)
+            self.assertEqual(len(delivered_cmds), 1)
+            self.assertEqual(delivered_cmds[0][:6], ["herdr", "--session", "sess", "agent", "prompt", "p-9"])
+            self.assertIn("proj/t1 R2 APPROVE", delivered_cmds[0][6])
+
+    def test_failed_flush_requeues_ping_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qp = Path(tmp) / "pending-planner-pings.json"
+            fail_runner = Mock(return_value=subprocess.CompletedProcess([], 1, "", "herdr busy"))
+            ok_runner = self.Runner()
+            self.assertFalse(notify_planner_review_verdict(
+                **self.KWARGS, current_pane="p-9", runner=ok_runner,
+                is_pane_idle_fn=lambda pane, sess: False, queue_path=qp, spawn_flusher=False,
+            ))
+            self.assertEqual(flush_pending_planner_pings(
+                "p-9", session="sess", queue_path=qp, runner=fail_runner, assume_idle=True,
+            ), 0)
+            self.assertEqual(flush_pending_planner_pings(
+                "p-9", session="sess", queue_path=qp, runner=ok_runner, assume_idle=True,
+            ), 1)
+            self.assertEqual(len(ok_runner.prompts()), 1)
 
 
 class GitCliBase(unittest.TestCase):

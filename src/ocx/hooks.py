@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
+import tempfile
+import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from ocx.schema import LifecycleState, default_db_path, default_state_path
 
@@ -208,6 +217,219 @@ def resolve_review_planner(task: Any, env: Mapping[str, str] | None = None) -> t
     return planner_owner_from_env(env)
 
 
+_PENDING_PING_TTL_SEC = 1800.0
+_PENDING_PING_FILENAME = "pending-planner-pings.json"
+
+
+def default_pending_pings_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the per-profile pending planner ping queue file alongside state.json."""
+    source = os.environ if env is None else env
+    raw_state = (source.get("OCX_STATE_PATH") or "").strip()
+    state_path = Path(raw_state).expanduser() if raw_state else default_state_path()
+    return state_path.parent / _PENDING_PING_FILENAME
+
+
+@contextmanager
+def _pending_queue_lock(queue_path: Path):
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = queue_path.with_suffix(".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, Any]]:
+    if not queue_path.is_file():
+        return []
+    try:
+        raw = json.loads(queue_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    fresh: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pane = str(item.get("pane_id") or "").strip()
+        msg = str(item.get("message") or "").strip()
+        created = item.get("created_at")
+        if not pane or not msg:
+            continue
+        if isinstance(created, (int, float)) and (now_epoch - float(created)) > _PENDING_PING_TTL_SEC:
+            continue
+        fresh.append({
+            "pane_id": pane,
+            "session": str(item.get("session") or "").strip(),
+            "message": msg,
+            "created_at": float(created) if isinstance(created, (int, float)) else now_epoch,
+        })
+    return fresh
+
+
+def _write_pending_entries(queue_path: Path, entries: list[dict[str, Any]]) -> None:
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=queue_path.parent,
+            prefix=f".{queue_path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(entries, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, queue_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def enqueue_pending_planner_ping(
+    pane_id: str,
+    session: str,
+    message: str,
+    *,
+    queue_path: Path,
+    now_epoch: float | None = None,
+) -> bool:
+    """Persist one planner ping to deliver when the pane next reports idle or done."""
+    pane = (pane_id or "").strip()
+    sess = (session or "").strip()
+    msg = (message or "").strip()
+    if not pane or not msg:
+        return False
+    now = time.time() if now_epoch is None else float(now_epoch)
+    try:
+        with _pending_queue_lock(queue_path):
+            entries = _read_pending_entries(queue_path, now)
+            if not any(e["pane_id"] == pane and e["session"] == sess and e["message"] == msg for e in entries):
+                entries.append({"pane_id": pane, "session": sess, "message": msg, "created_at": now})
+            _write_pending_entries(queue_path, entries)
+        return True
+    except Exception:
+        return False
+
+
+def _send_herdr_prompt(pane: str, session: str, message: str, runner: Callable[..., Any] | None = None) -> bool:
+    command = ["herdr"]
+    if session:
+        command.extend(["--session", session])
+    command.extend(["agent", "prompt", pane, message])
+    result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
+    return getattr(result, "returncode", 1) == 0
+
+
+def flush_pending_planner_pings(
+    pane_id: str | None = None,
+    *,
+    session: str = "",
+    queue_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] | None = None,
+    is_pane_idle_fn: Callable[[str, str], bool] | None = None,
+    assume_idle: bool = False,
+    now_epoch: float | None = None,
+) -> int:
+    """Deliver queued pings for idle/done planner panes atomically (at-most-once); never raises."""
+    try:
+        environment = os.environ if env is None else env
+        if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
+            return 0
+        target_queue = queue_path or default_pending_pings_path(environment)
+        if not target_queue.is_file():
+            return 0
+        now = time.time() if now_epoch is None else float(now_epoch)
+        target_pane = (pane_id or "").strip()
+        target_session = (session or "").strip()
+        idle_fn = is_pane_idle_fn or (
+            lambda pid, sess: _herdr_pane_is_idle(pid, sess)
+        )
+        idle_cache: dict[tuple[str, str], bool] = {}
+        to_deliver: list[dict[str, Any]] = []
+        with _pending_queue_lock(target_queue):
+            entries = _read_pending_entries(target_queue, now)
+            if not entries:
+                return 0
+            remaining: list[dict[str, Any]] = []
+            for entry in entries:
+                e_pane = entry["pane_id"]
+                e_sess = entry["session"] or target_session
+                if target_pane and e_pane != target_pane:
+                    remaining.append(entry)
+                    continue
+                if assume_idle:
+                    is_idle = True
+                else:
+                    key = (e_pane, e_sess)
+                    if key not in idle_cache:
+                        try:
+                            idle_cache[key] = bool(idle_fn(e_pane, e_sess))
+                        except Exception:
+                            idle_cache[key] = False
+                    is_idle = idle_cache[key]
+                if is_idle:
+                    to_deliver.append({**entry, "session": e_sess})
+                else:
+                    remaining.append(entry)
+            if to_deliver or len(remaining) != len(entries):
+                _write_pending_entries(target_queue, remaining)
+        delivered = 0
+        failed: list[dict[str, Any]] = []
+        for entry in to_deliver:
+            try:
+                if _send_herdr_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
+                    delivered += 1
+                else:
+                    failed.append(entry)
+            except Exception:
+                failed.append(entry)
+        if failed:
+            for entry in failed:
+                enqueue_pending_planner_ping(
+                    entry["pane_id"], entry["session"], entry["message"],
+                    queue_path=target_queue, now_epoch=entry.get("created_at", now),
+                )
+        return delivered
+    except Exception:
+        return 0
+
+
+def _spawn_pending_ping_flusher(
+    pane_id: str, session: str, queue_path: Path, env: Mapping[str, str],
+) -> None:
+    """Spawn a bounded (<=15s) one-shot helper that flushes once Herdr reports idle/done."""
+    try:
+        script = (
+            "import sys, time; from pathlib import Path; from ocx.hooks import flush_pending_planner_pings, _read_pending_entries; "
+            "pane, sess, qp = sys.argv[1], sys.argv[2], Path(sys.argv[3]); "
+            "for _ in range(15):\n"
+            "  time.sleep(1.0)\n"
+            "  flush_pending_planner_pings(pane, session=sess, queue_path=qp)\n"
+            "  if not any(e['pane_id'] == pane for e in _read_pending_entries(qp, time.time())): break\n"
+        )
+        child_env = dict(env)
+        src_dir = str(Path(__file__).resolve().parent.parent)
+        existing_pp = child_env.get("PYTHONPATH", "")
+        if src_dir not in existing_pp.split(os.pathsep):
+            child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+        subprocess.Popen(
+            [sys.executable, "-c", script, pane_id, session, str(queue_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, env=child_env,
+        )
+    except Exception:
+        pass
+
+
 def notify_planner_review_verdict(
     *,
     project: str,
@@ -223,12 +445,16 @@ def notify_planner_review_verdict(
     env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] | None = None,
     is_pane_idle_fn: Callable[[str, str], bool] | None = None,
+    queue_path: Path | None = None,
+    spawn_flusher: bool | None = None,
 ) -> bool:
     """Send the review verdict to the owning planner pane; never raises.
 
-    A different pane is always prompted. When the review ran in the planner's own pane
-    (for example a background shell that outlived the planner's turn), the prompt is sent
-    only if that pane is idle, so a working planner is never interrupted by itself.
+    A different pane is always prompted immediately. When the review ran in the planner's
+    own pane and Herdr reports the pane is still working (for example while a background
+    shell is open), the ping is queued rather than dropped and delivered as soon as the
+    pane next reports idle or done (via the Stop hook or a bounded 15s one-shot flusher).
+    Returns True when delivered immediately, False when queued or suppressed.
     """
     try:
         pane = (planner_pane or "").strip()
@@ -238,6 +464,10 @@ def notify_planner_review_verdict(
         if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
         session = (planner_session or "").strip()
+        message = (
+            f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
+            f"(blockers={blockers} notes={notes}) -> {to_state}"
+        )
         if pane == (current_pane or "").strip():
             idle_fn = is_pane_idle_fn or (
                 lambda pane_id, session_name: _herdr_pane_is_idle(pane_id, session_name)
@@ -247,17 +477,16 @@ def notify_planner_review_verdict(
             except Exception:
                 idle = False
             if not idle:
+                target_queue = queue_path
+                if target_queue is None and (runner is None or "OCX_STATE_PATH" in environment):
+                    target_queue = default_pending_pings_path(environment)
+                if target_queue is not None:
+                    enqueued = enqueue_pending_planner_ping(pane, session, message, queue_path=target_queue)
+                    should_spawn = (runner is None) if spawn_flusher is None else bool(spawn_flusher)
+                    if enqueued and should_spawn:
+                        _spawn_pending_ping_flusher(pane, session, target_queue, environment)
                 return False
-        command = ["herdr"]
-        if session:
-            command.extend(["--session", session])
-        message = (
-            f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
-            f"(blockers={blockers} notes={notes}) -> {to_state}"
-        )
-        command.extend(["agent", "prompt", pane, message])
-        result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
-        return getattr(result, "returncode", 1) == 0
+        return _send_herdr_prompt(pane, session, message, runner=runner)
     except Exception:
         return False
 

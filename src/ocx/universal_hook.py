@@ -542,6 +542,17 @@ def _handle_event(
                     )
                 else:
                     _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
+                try:
+                    from .hooks import flush_pending_planner_pings
+                    flush_pending_planner_pings(
+                        planner_pane,
+                        session=(env.get("HERDR_SESSION") or "").strip(),
+                        env=env,
+                        assume_idle=True,
+                        now_epoch=now_epoch,
+                    )
+                except Exception:
+                    pass
             elif normalized == "notification":
                 _record_planner_wait(
                     payload, pane_id=planner_pane, harness=harness, env=env,
