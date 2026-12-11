@@ -67,8 +67,8 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 - **Invisible Middleware Default-On:** Middleware now runs by default. `PITLOOP_AUTO_MW=0` is the kill switch. A daemon-thread deadline keeps the `cut` matcher under 50 ms and drops late results. `review` mines lessons from closed loops, and `clean` records routing outcomes.
 - **Portable Profile Bootstrap:** `pitloop init --from <git-url> [--dest PATH] [--apply] [--no-doctor] [--json]` makes a shallow clone and syncs the profile. It is a dry run unless `--apply` is given. A symlink containment guard rejects escaping links, the dry-run preview maps onto the real destination, SHA-256 backups protect replaced files, and a `doctor` check runs after apply.
-- **Minimal Codex MCP Allowlist:** `defaults.executor_mcp_allowlist` or `projects.<name>.executor_mcp_allowlist` disables every other Codex MCP server with `-c mcp_servers.<name>.enabled=false` on `pitloop run` Codex executors.
-- **Load-Aware Heavy-Suite Budget (opt-in):** `pitloop lock --load-threshold <F> [--load-workers <N>]` lowers the pytest-xdist worker count when the 1-minute load average is above the threshold. Per-project `verify_load_threshold` / `verify_load_workers` apply the same rule to `verify` acceptance runs.
+- **Minimal Codex MCP Allowlist:** `defaults.executor_mcp_allowlist` or `projects.<name>.executor_mcp_allowlist` disables every other Codex MCP server with `-c mcp_servers.<name>.enabled=false` on Codex executors (`pitloop run`) and Codex critics (`pitloop review`, loop review).
+- **Load-Aware Heavy-Suite Budget (opt-in):** `pitloop lock --load-threshold <F> [--load-workers <N>]` lowers the pytest-xdist worker count when the 1-minute load average is above the threshold. Per-project `verify_load_threshold` / `verify_load_workers` apply the same rule to `verify` acceptance runs; only the unquoted worker digits change, so shell operators and `"$VAR"` stay intact.
 - **Master-Planner-Only Pitloop Mod:** The Pitloop Mod shows in Master-planner scope only by default (`OCX_MOD_PROJECT_STRIP=1`). Project planners opt in with `/ocx show`.
 
 ---

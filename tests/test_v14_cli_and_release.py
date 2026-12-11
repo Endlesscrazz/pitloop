@@ -18,7 +18,10 @@ from unittest.mock import patch
 from ocx import cli
 from ocx.adapters import ClaudeAdapter, CodexAdapter
 from ocx.config import load_config
-from ocx.verifier import run_shell_check
+from ocx.contracts import build_contract
+from ocx.critic import run_critic_review
+from ocx.state_machine import TaskStateMachine
+from ocx.verifier import _load_scaled_command, run_shell_check
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -231,6 +234,150 @@ class VerifyLoadWiringTests(CliBase):
         self.assertEqual(seen[0][-1], "python3 -m pytest -n 2 tests")
         self.assertEqual(seen[1][-1], "python3 -m pytest -n 8 tests")
         self.assertEqual(seen[2][-1], "python3 -m pytest -n 8 tests")
+
+
+class ShellCommandRewriteTests(CliBase):
+    HIGH = staticmethod(lambda: (9.0, 9.0, 9.0))
+
+    def scaled(self, command: str, *, load=None) -> str:
+        return _load_scaled_command(command, load_threshold=1.0, scaled_workers=2,
+                                    loadavg_fn=load or self.HIGH)
+
+    def test_only_worker_digits_change_in_compound_commands(self) -> None:
+        cases = {
+            'pytest -n 8 tests && echo "$HOME" || true; X=\'a  b\' make': 'pytest -n 2 tests && echo "$HOME" || true; X=\'a  b\' make',
+            "cd app && python3 -m pytest -n=8 -q | tee log": "cd app && python3 -m pytest -n=2 -q | tee log",
+            "pytest -n8 tests\npytest --numprocesses 6 more": "pytest -n2 tests\npytest --numprocesses 2 more",
+            "uv run pytest --numprocesses=12 \"$ARGS\" >out 2>&1": "uv run pytest --numprocesses=2 \"$ARGS\" >out 2>&1",
+        }
+        for command, expected in cases.items():
+            self.assertEqual(self.scaled(command), expected, command)
+
+    def test_quoted_expanded_and_non_pytest_flags_are_untouched(self) -> None:
+        for command in (
+            "echo -n8 && echo finished",
+            "pytest '-n' 8 tests",
+            'pytest -n "8" tests',
+            "pytest -n $WORKERS tests",
+            "pytest -n auto tests",
+            "make test -n 8",
+            "echo 'pytest -n 8' && true",
+            "pytest -n 8 'unterminated",
+        ):
+            self.assertEqual(self.scaled(command), command, command)
+
+    def test_low_or_unreadable_load_leaves_command_alone(self) -> None:
+        command = "pytest -n 8 tests && echo done"
+        self.assertEqual(self.scaled(command, load=lambda: (0.5, 0.5, 0.5)), command)
+
+        def broken():
+            raise OSError("no load average")
+
+        self.assertEqual(self.scaled(command, load=broken), command)
+
+    def test_real_shell_keeps_operators_and_variable_expansion(self) -> None:
+        record = self.root / "argv.json"
+        script = self.root / "fake_pytest_runner.py"
+        script.write_text(
+            "import json, sys\n"
+            f"open({str(record)!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        command = (f'MARK="ok value"; {sys.executable} {script} -n 8 "$MARK" '
+                   f'&& echo first-finished || echo first-failed; echo "second-$MARK"')
+        check = run_shell_check("acceptance", command, self.root, load_threshold=1.0,
+                                scaled_workers=2, loadavg_fn=self.HIGH)
+        self.assertTrue(check.passed, check.output_excerpt)
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8")), ["-n", "2", "ok value"])
+        self.assertIn("first-finished", check.output_excerpt)
+        self.assertNotIn("first-failed", check.output_excerpt)
+        self.assertIn("second-ok value", check.output_excerpt)
+
+
+class ReviewCriticMcpAllowlistTests(CliBase):
+    def setUp(self) -> None:
+        super().setUp()
+        codex_home = self.root / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(CODEX_SERVERS, encoding="utf-8")
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "module.py").write_text("value = 0\n", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "base")
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.db, self.state = self.root / "tasks.db", self.root / "state.json"
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_task(build_contract(
+                task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
+                goal="Handle input", base_ref="main", base_sha=base, tier=2,
+                allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
+            ))
+            machine.transition_task("sample", "candidate", "running", source="test")
+        _git(self.repo, "checkout", "-q", "-b", "candidate")
+        (self.repo / "module.py").write_text("value = 1\n", encoding="utf-8")
+        _git(self.repo, "commit", "-q", "-am", "change")
+        self.commands: list[list[str]] = []
+        critic = patch("ocx.cli.run_critic_review", side_effect=self._critic)
+        critic.start()
+        self.addCleanup(critic.stop)
+        mw = patch.dict(os.environ, {"OCX_AUTO_MW": "0", "PITLOOP_AUTO_MW": "0"})
+        mw.start()
+        self.addCleanup(mw.stop)
+
+    def _critic(self, task, **kwargs):
+        def runner(command, **run_kwargs):
+            self.commands.append(list(command))
+            payload = {"verdict": "approve", "summary": "Checked", "blockers": [], "notes": []}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)
+
+    def _review(self) -> list[str]:
+        code, _, err = self.run_cli(
+            "--db", str(self.db), "--state-out", str(self.state), "review", "candidate",
+            "--reviewer", "codex", "--config-path", str(self.config_path), "--json",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.commands), 1)
+        return self.commands[0]
+
+    def test_review_codex_critic_disables_unlisted_servers(self) -> None:
+        self.config_path.write_text(json.dumps({"projects": {"sample": {"executor_mcp_allowlist": ["pitloop"]}}}),
+                                    encoding="utf-8")
+        command = self._review()
+        self.assertEqual(command[:2], ["codex", "exec"])
+        self.assertIn("mcp_servers.context7.enabled=false", command)
+        self.assertIn("mcp_servers.playwright.enabled=false", command)
+        self.assertNotIn("mcp_servers.pitloop.enabled=false", command)
+
+    def test_review_without_allowlist_keeps_critic_command(self) -> None:
+        self.config_path.write_text("{}", encoding="utf-8")
+        command = self._review()
+        self.assertFalse([tok for tok in command if tok.startswith("mcp_servers.")])
+
+    def test_model_fallback_keeps_allowlist(self) -> None:
+        with TaskStateMachine(self.db, self.state) as machine:
+            task = machine.find_task("candidate", project="sample")
+        calls: list[list[str]] = []
+
+        def runner(command, **kwargs):
+            calls.append(list(command))
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(command, 1, "", "model_not_found: unknown model")
+            payload = {"verdict": "approve", "summary": "ok", "blockers": [], "notes": []}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+        run_critic_review(
+            task, base_sha=task.base_sha, head_sha="HEAD", diff_text="+value = 1\n", round_num=1,
+            reviewer="codex", model="missing-model", runner=runner, load_base_rules=False,
+            mcp_allowlist=["pitloop"], codex_config_path=self.root / "codex-home" / "config.toml",
+        )
+        self.assertEqual(len(calls), 2)
+        for command in calls:
+            self.assertIn("mcp_servers.context7.enabled=false", command)
+            self.assertNotIn("mcp_servers.pitloop.enabled=false", command)
 
 
 class RunMcpAllowlistTests(CliBase):

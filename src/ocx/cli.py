@@ -3416,6 +3416,7 @@ def _review(arguments: argparse.Namespace) -> int:
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
             enforce_opposite_vendor=effective_enforce,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
+            mcp_allowlist=_effective_mcp_allowlist(cfg, task.project),
         )
         review_id = save_critic_review(
             machine.connection, report, diff_chars=len(diff_text),
@@ -6427,6 +6428,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
                 changed_files=[p for p in changed if p not in excluded],
                 enforce_opposite_vendor=True,
+                mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
             )
             save_critic_review(
                 machine.connection, report, diff_chars=len(diff_text),

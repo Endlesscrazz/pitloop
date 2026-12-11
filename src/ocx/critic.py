@@ -836,8 +836,13 @@ def run_critic_review(
     excluded_paths: Sequence[str] = (),
     exclude_globs: Sequence[str] = (),
     allow_explicit_up_to_hard_cap: bool = False,
+    mcp_allowlist: Sequence[str] = (),
+    codex_config_path: Path | None = None,
 ) -> CriticReport:
-    """Run one review; command and response failures never approve a candidate."""
+    """Run one review; command and response failures never approve a candidate.
+
+    `mcp_allowlist` disables every other configured MCP server on a Codex critic.
+    """
     if not diff_text.strip():
         raise CriticError("Empty diff: nothing to review")
     if type(round_num) is not int or round_num < 1:
@@ -903,6 +908,7 @@ def run_critic_review(
         command = build_critic_command(
             chosen_reviewer, chosen_model, worktree, prompt,
             use_stdin=use_stdin, custom_harnesses=custom_harnesses,
+            mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path,
         )
     except CriticError as error:
         return CriticReport(
@@ -966,7 +972,8 @@ def run_critic_review(
         if (result.returncode != 0 and chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
                 and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
             command = build_critic_command(chosen_reviewer, None, worktree, prompt,
-                                           use_stdin=use_stdin, custom_harnesses=custom_harnesses)
+                                           use_stdin=use_stdin, custom_harnesses=custom_harnesses,
+                                           mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path)
             result = exec_runner(command, **run_kwargs)
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
             model_for_record = "auto"

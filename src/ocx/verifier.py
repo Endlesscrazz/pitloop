@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import posixpath
 import re
-import shlex
 import sqlite3
 import subprocess
 import time
@@ -22,8 +21,9 @@ from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
 from .verify_slot import (
-    DEFAULT_SCALED_WORKERS, INTERRUPTED_BY_SLEEP, VerifySlotTimeoutError, acquire_verify_slot,
-    evaluate_sleep_drift, resolve_sleep_drift_threshold, rewrite_worker_flag, verify_slot_disabled,
+    DEFAULT_SCALED_WORKERS, INTERRUPTED_BY_SLEEP, VerifySlotTimeoutError, _find_worker_flag,
+    acquire_verify_slot, compute_load_aware_workers, evaluate_sleep_drift, resolve_sleep_drift_threshold,
+    verify_slot_disabled,
 )
 from .test_guard import (
     TestSlotTimeoutError,
@@ -601,23 +601,104 @@ def _excerpt(text: str) -> str:
     return redact_secret(text)[-_EXCERPT_LIMIT:]
 
 
+_SHELL_OPERATOR_CHARS = frozenset("&|;()<>\n")
+
+
+def _shell_command_segments(command: str) -> list[list[tuple[int, int, str, bool]]]:
+    """Split a shell string into simple-command segments of words.
+
+    Each word is ``(start, end, text, plain)``; ``plain`` is False when the word holds a
+    quote, escape, or ``$``, so callers never rewrite text the shell would expand or unquote.
+    Operators (``&&``, ``||``, ``;``, ``|``, redirects, newlines) end a segment.
+    An unbalanced quote returns no segments, so nothing is rewritten.
+    """
+    segments: list[list[tuple[int, int, str, bool]]] = [[]]
+    index, length = 0, len(command)
+    while index < length:
+        char = command[index]
+        if char in " \t":
+            index += 1
+            continue
+        if char in _SHELL_OPERATOR_CHARS:
+            if segments[-1]:
+                segments.append([])
+            index += 1
+            continue
+        start, plain = index, True
+        while index < length:
+            char = command[index]
+            if char in " \t" or char in _SHELL_OPERATOR_CHARS:
+                break
+            if char == "\\":
+                plain = False
+                index += 2
+                continue
+            if char in "'\"":
+                plain = False
+                close = command.find(char, index + 1)
+                while char == '"' and close != -1 and command[close - 1] == "\\":
+                    close = command.find(char, close + 1)
+                if close == -1:
+                    return []  # unbalanced quote: never rewrite a string the shell will reject
+                index = close + 1
+                continue
+            if char in "$`":
+                plain = False
+            index += 1
+        end = min(index, length)
+        segments[-1].append((start, end, command[start:end], plain))
+    return [segment for segment in segments if segment]
+
+
+def _read_load_1m(loadavg_fn: Callable[[], tuple[float, float, float]] | None) -> float | None:
+    """Return the 1-minute load average, or None when it cannot be read (fail open)."""
+    reader = loadavg_fn if loadavg_fn is not None else getattr(os, "getloadavg", None)
+    if reader is None:
+        return None
+    try:
+        return float(reader()[0])
+    except (OSError, IndexError, TypeError, ValueError):
+        return None
+
+
 def _load_scaled_command(
     command: str, *, load_threshold: float, scaled_workers: int | None,
     loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
 ) -> str:
-    """Return ``command`` with a pytest-xdist worker flag lowered under high host load.
+    """Return ``command`` with a pytest-xdist worker count lowered under high host load.
 
-    A command that cannot be tokenized, or has no numeric worker flag, comes back unchanged.
+    Only the digits of an unquoted ``-n N``, ``-n=N``, ``-nN``, ``--numprocesses N``, or
+    ``--numprocesses=N`` word after a pytest token are replaced in place. Everything else in the
+    string, including ``&&``, ``||``, ``;``, ``|``, quotes, and ``"$VAR"``, is left byte-for-byte.
     """
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return command
     cap = DEFAULT_SCALED_WORKERS if scaled_workers is None else scaled_workers
-    rewritten, _effective, _observed, throttled = rewrite_worker_flag(
-        tokens, load_threshold=load_threshold, scaled_workers=cap, loadavg_fn=loadavg_fn,
-    )
-    return shlex.join(rewritten) if throttled else command
+    observed: list[float | None] = []
+    replacements: list[tuple[int, int, str]] = []
+    for segment in _shell_command_segments(command):
+        located = _find_worker_flag([word[2] for word in segment])
+        if located is None:
+            continue
+        start_index, count, _style, requested = located
+        words = segment[start_index:start_index + count]
+        if not all(word[3] for word in words):
+            continue
+        if not observed:
+            observed.append(_read_load_1m(loadavg_fn))
+        if observed[0] is None:
+            return command
+        effective, _, throttled = compute_load_aware_workers(
+            requested, load_1m=observed[0], load_threshold=load_threshold, scaled_workers=cap,
+        )
+        if not throttled:
+            continue
+        value_start, value_end, value_text, _ = words[-1]
+        digits = re.search(r"\d+$", value_text)
+        if digits is None:
+            continue
+        replacements.append((value_start + digits.start(), value_end, str(effective)))
+    for start, end, text in sorted(replacements, reverse=True):
+        command = command[:start] + text + command[end:]
+    return command
 
 
 def run_shell_check(
