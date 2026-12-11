@@ -14,6 +14,7 @@ import tomllib
 from typing import Any
 
 from .harness_hooks import _atomic_write_text
+from .guardrails import unified_pre_tool_matcher
 
 _MCP_START = "# managed-by:pitloop-mcp:start"
 _MCP_END = "# managed-by:pitloop-mcp:end"
@@ -22,12 +23,7 @@ _EVENTS = {"PreToolUse": "pre-tool", "Stop": "stop", "SessionStart": "session-st
            "PreInvocation": "pre-invocation", "SubagentStart": "subagent-start",
            "SubagentStop": "subagent-stop", "SessionEnd": "session-end",
            "Notification": "notification", "UserPromptSubmit": "user-prompt-submit"}
-_UNIFIED_MATCHERS = {
-    "claude": "Read|Bash|Write|Edit|MultiEdit|SendMessage",
-    "agy": "read_file|view_file|run_command|write_file|edit_file|write_to_file|"
-           "replace_file_content|multi_replace_file_content|send_message",
-    "codex": "Bash|shell|exec_command|Read|Write|Edit|MultiEdit|apply_patch",
-}
+_UNIFIED_MATCHERS = {harness: unified_pre_tool_matcher(harness) for harness in _HARNESSES}
 
 
 def _managed_command(value: Any, pitloop_bin: str) -> bool:

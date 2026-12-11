@@ -361,6 +361,35 @@ class DelegateToolTests(McpTestCase):
         self.assertNotIn("delegation_id", payload)
         self.assertFalse(self.db.exists() and self.rows("SELECT * FROM delegation_events"))
 
+    def test_delegate_without_model_uses_supported_parent_harness(self) -> None:
+        for parent, expected in (("agy", "agy"), (" AGY ", "agy"), ("codex", "codex"),
+                                 ("gemini", "gemini"), ("claude", "claude"), ("", "claude"),
+                                 ("unknown", "claude"), (None, "claude")):
+            for model in (None, ""):
+                with self.subTest(parent=parent, model=model):
+                    args = {"task_class": "bulk-read", "prompt": "Find entry points", "dry_run": True}
+                    if parent is not None:
+                        args["parent_harness"] = parent
+                    if model is not None:
+                        args["model"] = model
+                    payload, is_error = self.call("pitloop_delegate", args)
+                    self.assertFalse(is_error, payload)
+                    self.assertEqual(payload["harness"], expected)
+                    self.assertEqual(payload["command"][0], expected)
+        self.assertFalse(self.db.exists())
+
+    def test_delegate_explicit_model_overrides_parent_harness(self) -> None:
+        for model, expected in (("gpt-5.3-codex", "codex"), ("claude-haiku-4-5", "claude")):
+            with self.subTest(model=model):
+                payload, is_error = self.call("pitloop_delegate", {
+                    "task_class": "research", "prompt": "Find entry points", "dry_run": True,
+                    "parent_harness": "agy", "model": model,
+                })
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["harness"], expected)
+                self.assertEqual(payload["model"], model)
+                self.assertEqual(payload["command"][0], expected)
+
     def test_delegate_worker_failure_is_tool_error(self) -> None:
         from ocx.delegate_runner import DelegationRunError
 

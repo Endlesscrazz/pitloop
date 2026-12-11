@@ -402,7 +402,8 @@ def _guardrail_checks_enabled(spec: Any) -> tuple[bool, bool, bool]:
     roles = bool(getattr(getattr(spec, "role_boundaries", None), "enabled", False))
     gate = bool(getattr(getattr(spec, "escalation_gate", None), "enabled", False))
     pool = getattr(spec, "protect_pool_panes", False) is True
-    return (secrets or git or roles or gate or pool), secrets, git
+    subagent_tier = bool(getattr(spec, "subagent_tier_enabled", False))
+    return (secrets or git or roles or gate or pool or subagent_tier), secrets, git
 
 
 def _fail_closed_denial(harness: str, reason: str) -> dict[str, Any]:
