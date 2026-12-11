@@ -264,8 +264,14 @@ class HarnessAdapterTests(unittest.TestCase):
         )
         self.assertEqual(restricted_codex.env, restricted_claude.env)
         self.assertNotIn("DATABASE_URL", restricted_codex.env)
+        self.assertNotIn("OPENAI_API_KEY", restricted_claude.env)
+        for name, value in {
+            "npm_config_offline": "true", "NPM_CONFIG_OFFLINE": "true",
+            "PIP_NO_INDEX": "1", "UV_OFFLINE": "1",
+        }.items():
+            self.assertEqual(restricted_claude.env[name], value)
         self.assertIn("--sandbox", restricted_codex.argv)
-        self.assertEqual(restricted_claude.argv[restricted_claude.argv.index("--permission-mode") + 1], "acceptEdits")
+        self.assertEqual(restricted_claude.argv[restricted_claude.argv.index("--permission-mode") + 1], "auto")
 
     def test_model_override_and_worktree_for_both_harnesses(self):
         for adapter in (ClaudeAdapter(), CodexAdapter()):

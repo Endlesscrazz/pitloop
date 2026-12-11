@@ -221,7 +221,7 @@ class ClaudeAdapter(HarnessAdapter):
         cwd = contract.worktree or contract.repo_root
         harness_args = (
             *model_cli_args(model), "--effort", effort,
-            "--permission-mode", "acceptEdits" if restricted else "auto",
+            "--permission-mode", "auto",
         )
         prompt_args = (prompt_text,) if prompt_text else ()
         return LaunchPlan(
