@@ -1,0 +1,134 @@
+{
+  "captured_at_utc": "2026-12-11T03:45:19Z",
+  "release": "v1.4.0",
+  "baseline_ref": "docs/benchmarks/s0-baseline.json",
+  "s4_ref": "docs/benchmarks/s4-delta-2026-12-09.json",
+  "method": "pitloop-insights-and-sqlite-ro-aggregate",
+  "anonymized": true,
+  "billing_note": "All USD figures are 7-day weighted API-equivalent list-price values (including prompt cache pricing). Actual marginal API spend was $0 on fixed subscriptions.",
+  "test_suite": {
+    "v1_0_0_python": 822,
+    "v1_0_0_mod": 330,
+    "v1_1_0_python": 1639,
+    "v1_1_0_mod": 330,
+    "v1_2_0_python": 2038,
+    "v1_2_0_mod": 359,
+    "v1_3_0_python": 2167,
+    "v1_3_0_mod": 359,
+    "v1_4_0_python": 2264,
+    "v1_4_0_python_modules": 80,
+    "v1_4_0_mod": 359,
+    "v1_4_0_total": 2623
+  },
+  "baseline_vs_v14": {
+    "review_loops_r3_plus_pct": {
+      "s0_baseline_n63": 33.33,
+      "s4_milestone_n118": 26.27,
+      "live_workspace_a_all_n121": 23.97,
+      "live_workspace_b_native_n53": 18.87,
+      "live_workspace_a_post_s0_n58": 13.79,
+      "delta_post_s0_vs_s0_pp": -19.54,
+      "delta_native_vs_s0_pp": -14.46
+    },
+    "claude_turn1_median_tokens": {
+      "s0_baseline_5d": 56472,
+      "live_v14_n161": 39576,
+      "delta_tokens": -16896,
+      "delta_pct": -29.92
+    },
+    "north_star_human_touches_and_velocity_7d": {
+      "workspace_a_legacy_mix_n103": {
+        "human_touches_per_task": 2.6,
+        "median_wall_sec": 9007.0,
+        "median_human_wait_sec": 3273.5,
+        "median_coding_sec": 1164.0,
+        "median_verify_sec": 59.5,
+        "median_review_sec": 105.5
+      },
+      "workspace_b_pitloop_native_n53": {
+        "human_touches_per_task": 1.23,
+        "median_wall_sec": 1676.0,
+        "median_human_wait_sec": 229.0,
+        "median_coding_sec": 403.0,
+        "median_verify_sec": 126.0,
+        "median_review_sec": 195.0
+      },
+      "human_touches_delta_pct": -52.69,
+      "human_wait_delta_pct": -93.0,
+      "wall_time_speedup_x": 5.37
+    },
+    "deterministic_gates_and_shunt": {
+      "s0_shunt_events": 0,
+      "live_shunt_events_measured": 10,
+      "live_raw_lines_kept_out_of_context": 18358,
+      "stage1_verifications_logged": 320,
+      "stage1_verifications_passed": 263,
+      "stage1_defects_blocked_pre_review": 57
+    }
+  },
+  "tokens_and_api_equiv_cost_7d": {
+    "window_utc": "2026-12-04T03:45:19Z..2026-12-11T03:45:19Z",
+    "total_tokens": 9673205009,
+    "weighted_api_equiv_usd": 8084.74,
+    "actual_marginal_subscription_usd": 0.0,
+    "cache_hit_ratio_pct": 96.51,
+    "by_harness": {
+      "claude": {
+        "total_tokens": 5822504701,
+        "weighted_api_equiv_usd": 6627.13,
+        "cost_share_pct": 81.97
+      },
+      "antigravity": {
+        "total_tokens": 2582155905,
+        "weighted_api_equiv_usd": 979.59,
+        "cost_share_pct": 12.12
+      },
+      "codex": {
+        "total_tokens": 1268544403,
+        "weighted_api_equiv_usd": 478.02,
+        "cost_share_pct": 5.91,
+        "cost_ratio_vs_claude_x": 13.86
+      }
+    },
+    "by_role": {
+      "planner": {
+        "total_tokens": 5591330665,
+        "weighted_api_equiv_usd": 3878.16,
+        "cost_share_pct": 47.97
+      },
+      "executor": {
+        "total_tokens": 4081874344,
+        "weighted_api_equiv_usd": 4206.58,
+        "cost_share_pct": 52.03
+      }
+    }
+  },
+  "opposite_vendor_critic_and_routing": {
+    "total_reviews_7d": 316,
+    "missed_real_defects": 0,
+    "primary_codex_critic_reviews": 211,
+    "primary_codex_critic_real_bugs_fixed": 83,
+    "primary_codex_critic_resolution_rate_range_pct": [73.33, 75.79],
+    "repo_a_calibrate_n82": {
+      "codex_mean_tokens": 6255525.5,
+      "codex_mean_rounds": 1.0,
+      "codex_first_pass_pct": 100.0,
+      "claude_mean_tokens": 36793635.1,
+      "claude_mean_rounds": 2.13,
+      "claude_first_pass_pct": 35.0,
+      "codex_token_efficiency_x": 5.88
+    },
+    "repo_b_calibrate_n39": {
+      "codex_mean_rounds": 1.4,
+      "codex_first_pass_pct": 60.0,
+      "claude_mean_rounds": 2.21,
+      "claude_first_pass_pct": 11.76
+    },
+    "codex_minimal_mcp_v14": {
+      "baseline_eager_mcp_servers": 6,
+      "baseline_turn1_input_tokens_range": [17456, 29305],
+      "disabled_unused_servers_on_executors_and_critics": 4,
+      "kept_allowlisted_servers": 2
+    }
+  }
+}

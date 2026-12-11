@@ -7,12 +7,12 @@
 Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini CLI** across isolated git worktrees and containers with deterministic merge gates, opposite-vendor review, hot-swappable models, and bounded unattended wave loops.
 
 [![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.4.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20%2B%20SQLite)-2ea043.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Quickstart](#quickstart) · [How It Works](#how-it-works) · [What It Stops](#what-it-enforces-in-code) · [Commands](#command-reference) · [Spec](SPEC.md) · [Roadmap](PLAN.md)
+[Measured Impact](#measured-production-impact-s0--v140) · [Compatibility](#works-without-ghostty-or-herdr) · [Quickstart](#quickstart) · [How It Works](#how-it-works) · [Commands](#command-reference) · [Roadmap](PLAN.md)
 
 </div>
 
@@ -22,7 +22,42 @@ Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini
   <img src="docs/assets/pitloop-architecture.svg" alt="Pitloop Architecture" width="100%" />
 </p>
 
-> **Built on Python 3.11+ standard library and SQLite WAL.** Zero external Python runtime dependencies. Supported on **macOS and Linux** (Windows via WSL2).
+> **Built on Python 3.11+ standard library and SQLite WAL.** Zero external Python runtime dependencies. Supported on **macOS and Linux** (Windows via WSL2). **Works in any terminal** — Ghostty and Herdr are completely optional.
+
+---
+
+## Measured Production Impact (`S0 → v1.4.0`)
+
+Pitloop measures itself from its own read-only SQLite ledger (`pitloop insights --json`, `pitloop calibrate --routing --json`). All repository and workspace identifiers are anonymized; full raw records and reproduction commands live in [`docs/benchmarks/METHODOLOGY.md`](docs/benchmarks/METHODOLOGY.md).
+
+<p align="center">
+  <img src="docs/assets/pitloop-benchmarks.svg" alt="Pitloop Measured Production Impact S0 to v1.4.0" width="100%" />
+</p>
+
+| Metric | S0 Baseline | Live `v1.4.0` | Measured Change |
+|---|---:|---:|---|
+| **Heavy review loops (`R3+` share)** | `33.3%` (`n=63`) | `13.8%` post-S0 (`n=58`) · `18.9%` native (`n=53`) | **`-19.5 pp`** / **`-14.5 pp`** fewer multi-round loops |
+| **Turn-1 startup prompt context** | `56,472` tok median | `39,576` tok median (`n=161` sessions) | **`-29.9%`** (`-16,896` tokens leaner) |
+| **Human touches / task (North Star)** | `2.60` (mixed legacy) | `1.23` (Pitloop-native lifecycle) | **`-52.7%`** touches · **`-93%`** wait · **`5.4x`** faster |
+| **7-day token volume & cache hit** | — | `9.67B` tokens · `96.51%` cache-hit | `$8,085` API-equiv value (`$0` marginal on subscriptions) |
+| **Opposite-vendor critic accuracy** | — | `316` reviews · `83` real product bugs fixed | **`0` missed real defects** (`13.8x` lower Codex API-equiv cost) |
+| **Deterministic gates & Shunt Guard** | `0` shunt events | `320` Stage-1 runs · `10` shunted reads | `57` pre-review blocks · `18,358` raw lines kept out of context |
+
+---
+
+## Works Without Ghostty or Herdr
+
+Pitloop is **terminal-agnostic**. Every core workflow (`init`, `cut`, `run`, `verify`, `review`, `clean`, `loop`, `learn`, `calibrate`, `lock`, `doctor`, `insights`, `hook`, `mcp`) runs on any macOS or Linux terminal (iTerm2, Terminal.app, VS Code, Kitty, Alacritty, `tmux`, SSH, or CI) with zero terminal-specific dependencies:
+
+| Execution Mode | Requirements | Best For |
+|---|---|---|
+| **`--backend subprocess`** (default for `loop start --execute`) | Python 3.11+ + any agent CLI | Headless unattended waves, CI, SSH, any terminal |
+| **`--backend inplace`** | Python 3.11+ + any agent CLI | Interactive work in your current terminal or `tmux` pane |
+| **`--backend container`** | Docker / OrbStack | Sandboxed builds & isolated dependencies |
+| **TOML Harness Manifests** (`harnesses/*.toml`) | Any CLI (Aider, OpenCode, Goose, Ollama) | Adding custom/local models with zero Python code |
+| **Optional: `--pool` / `jump` / `tell`** | Ghostty + Herdr | Visual multi-pane parallel executor fleets |
+
+Starter presets ship for `tmux`, `headless`, and `herdr` runtimes via `pitloop profile init <dir> --preset solo|team|fleet --runtime headless|tmux|herdr`.
 
 ---
 
@@ -126,29 +161,35 @@ pitloop delegate-run --class bulk-read --cwd . --prompt "Summarize architecture 
 pitloop exec -- pytest -q
 
 # Goals & portable profiles
+pitloop init --from https://github.com/you/pitloop-profile.git      # dry-run new-machine bootstrap (--apply to write)
 pitloop goal create v1-auth --title "Ship OAuth flow" --project app --planned 3
-pitloop profile init --from /path/to/my-profile         # dry-run by default
+pitloop profile presets                                 # list solo/team/fleet topology presets
+pitloop profile init ./my-profile --preset solo --runtime headless --apply
 pitloop profile status
 pitloop profile eject                                   # byte-exact SHA-256 restore
 
-# Self-learning & subagent-aware rollover
-pitloop learn --mine                                    # surface blockers seen >= 2 tasks
-pitloop learn --match --repo app --paths src/auth.py    # <=3 JIT lessons (<15ms)
+# Self-learning, calibration, locking & harnesses
+pitloop harnesses --include-bundled                     # list built-in + TOML-manifest harnesses
+pitloop learn --mine                                    # surface blockers seen >= 2 tasks (auto-mined by default in v1.4)
+pitloop learn --match --repo app --paths src/auth.py    # <=3 JIT lessons (<15ms; auto-injected on cut in v1.4)
+pitloop learn --prune --days 60                         # dry-run retirement of stale lessons (--apply to retire)
+pitloop calibrate --routing                             # empirical per-repo harness ranking (--apply to update config)
+pitloop lock --slot test-db --load-threshold 6.0 --load-workers 4 -- pytest -n 8
 pitloop rollover status --session-id <id>
 
-# Optional zero-token Claude Code UI strip
+# Optional zero-token Claude Code UI strip (Master-planner scope by default; /ocx show in project planners)
 claude --plugin-dir ./mod/ocx-mod
 ```
 
 </details>
 
 <details>
-<summary><strong>Running the hermetic test suite (1,639 Python + 330 Mod tests)</strong></summary>
+<summary><strong>Running the hermetic test suite (2,264 Python + 359 Mod tests)</strong></summary>
 
 All tests run against isolated temp directories without touching your live SQLite ledger or home config:
 
 ```bash
-# Python suite (1,639 tests, stdlib unittest)
+# Python suite (2,264 tests across 80 modules, stdlib unittest)
 TMPD=$(mktemp -d)
 PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   OCX_DB_PATH="$TMPD/ocx.db" OCX_STATE_PATH="$TMPD/state.json" \
@@ -156,7 +197,7 @@ PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   python3 -m unittest discover -s tests -p 'test_*.py'
 rm -rf "$TMPD"
 
-# Claude Code mod formatter suite (330 tests, Node 22.18+ / 24+)
+# Claude Code mod formatter suite (359 tests, Node 22.18+ / 24+)
 node --test mod/ocx-mod/hooks/format.test.mjs
 ```
 
@@ -168,12 +209,13 @@ node --test mod/ocx-mod/hooks/format.test.mjs
 
 | Doc | What's Inside |
 |---|---|
-| [`SPEC.md`](SPEC.md) | Canonical `v1.0.0` technical specification, CLI surface, and invariants |
-| [`PLAN.md`](PLAN.md) | Shipped `v1.0.0` summary and `v1.0.1` → `v1.3` roadmap |
+| [`SPEC.md`](SPEC.md) | Canonical technical specification, CLI surface, and invariants |
+| [`PLAN.md`](PLAN.md) | Shipped `v1.0.0` → `v1.4.0` changelog and remaining distribution milestones |
+| [`docs/benchmarks/METHODOLOGY.md`](docs/benchmarks/METHODOLOGY.md) | Reproducible `S0 → v1.4.0` anonymized benchmark records & CLI queries |
 | [`REVIEW.md`](REVIEW.md) | Base-commit code review contract loaded via `git show <base>:REVIEW.md` |
 | [`docs/architecture-overview.html`](docs/architecture-overview.html) | Interactive standalone visual system blueprint |
 | [`docs/CONTRACTS.md`](docs/CONTRACTS.md) | Frozen SQLite & `state.json` v1 contracts |
-| [`docs/moonshot/`](docs/moonshot/) | Deep design specs (`01` vision through `05` unattended loop) |
+| [`docs/moonshot/`](docs/moonshot/) | Deep design specs (`01` vision through `06` invisible control plane) |
 
 ## License
 

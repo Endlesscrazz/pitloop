@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 692" width="1200" height="692" role="img" aria-labelledby="pitloop-bench-title pitloop-bench-desc">
+  <title id="pitloop-bench-title">Pitloop Measured Production Impact (S0 Baseline to v1.4.0)</title>
+  <desc id="pitloop-bench-desc">Anonymized multi-agent ledger telemetry across 2,623 automated tests showing heavy review loops dropping from 33.3% to 13.8%, startup prompt context reduced by 29.9%, human touches halved from 2.60 to 1.23, zero missed defects across 316 critic reviews, and 7-day volume of 9.67 billion tokens at zero marginal API spend.</desc>
+
+  <!-- Self-contained rounded canvas card for GitHub Light & Dark readability -->
+  <rect x="2" y="2" width="1196" height="688" rx="14" fill="#f6f8fa" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+
+    <!-- ─── HEADER ─── -->
+    <text x="24" y="46" font-size="22" font-weight="700" fill="#0f172a" letter-spacing="-0.3">Pitloop · Measured Production Impact (S0 Baseline → v1.4.0)</text>
+    <text x="24" y="68" font-size="13" font-weight="400" fill="#475569">Anonymized multi-agent ledger telemetry · 2,623 automated tests (2,264 Python + 359 Mod) · MIT Open Source</text>
+
+    <rect x="952" y="26" width="224" height="28" rx="6" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <circle cx="968" cy="40" r="3.5" fill="#059669"/>
+    <text x="978" y="44" font-size="11" font-weight="600" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">v1.4.0 LEDGER · 2026-12-11</text>
+
+    <line x1="24" y1="84" x2="1176" y2="84" stroke="#e2e8f0" stroke-width="1"/>
+
+    <!-- ─── TOP ROW: 4 HERO BEFORE → AFTER KPI CARDS ─── -->
+    <!-- Card 1: Heavy Review Loops (R3+) -->
+    <rect x="24" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="40" y="120" font-size="12.5" font-weight="600" fill="#334155">Heavy Review Loops (R3+)</text>
+    <text x="40" y="154" font-size="22" font-weight="700" fill="#64748b">33.3% → <tspan fill="#047857">13.8%</tspan></text>
+    <rect x="40" y="166" width="72" height="20" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="76" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">-19.5 pp</text>
+    <text x="120" y="180" font-size="12" font-weight="500" fill="#475569">on post-S0 tasks</text>
+    <text x="40" y="200" font-size="11.5" font-weight="400" fill="#64748b">18.9% in native pool</text>
+
+    <!-- Card 2: Startup Prompt Context (Turn-1 Median) -->
+    <rect x="316" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="332" y="120" font-size="11.8" font-weight="600" fill="#334155">Startup Prompt Context (Turn-1 Median)</text>
+    <text x="332" y="154" font-size="21" font-weight="700" fill="#64748b">56.5k → <tspan fill="#047857">39.6k</tspan><tspan font-size="13" font-weight="600" fill="#64748b"> tok</tspan></text>
+    <rect x="332" y="166" width="60" height="20" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="362" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">-29.9%</text>
+    <text x="400" y="180" font-size="12" font-weight="500" fill="#475569">leaner startup</text>
+    <text x="332" y="200" font-size="11.5" font-weight="400" fill="#64748b">across 161 sessions</text>
+
+    <!-- Card 3: Human Touches / Task (North Star) -->
+    <rect x="608" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
+    <text x="624" y="120" font-size="12" font-weight="700" fill="#0f172a">Human Touches / Task (North Star)</text>
+    <text x="624" y="154" font-size="22" font-weight="700" fill="#64748b">2.60 → <tspan fill="#047857">1.23</tspan></text>
+    <rect x="624" y="166" width="60" height="20" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="654" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">-52.7%</text>
+    <text x="692" y="180" font-size="12" font-weight="500" fill="#475569">fewer touches</text>
+    <text x="624" y="200" font-size="11.5" font-weight="600" fill="#047857">5.4x faster cycle · -93% wait</text>
+
+    <!-- Card 4: Opposite-Vendor Critic Quality -->
+    <rect x="900" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="916" y="120" font-size="12.5" font-weight="600" fill="#334155">Opposite-Vendor Critic Quality</text>
+    <text x="916" y="154" font-size="21" font-weight="700" fill="#047857">0 missed defects</text>
+    <rect x="916" y="166" width="90" height="20" rx="4" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="961" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">316 reviews</text>
+    <text x="1014" y="180" font-size="12" font-weight="500" fill="#475569">83 real product bugs</text>
+    <text x="916" y="200" font-size="11.5" font-weight="400" fill="#64748b">caught &amp; fixed</text>
+
+    <!-- ─── MIDDLE ROW: TWO SIDE-BY-SIDE VISUAL CHARTS ─── -->
+    <!-- LEFT CHART: Review Churn Reduction -->
+    <rect x="24" y="228" width="568" height="304" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="44" y="254" font-size="14.5" font-weight="700" fill="#0f172a">Review Churn Reduction (R3+ Task Share, Lower is Better)</text>
+    <text x="44" y="272" font-size="12" font-weight="400" fill="#64748b">Share of tasks needing 3+ review rounds · 0-based scale</text>
+
+    <!-- Vertical gridlines (0% to 40%, 8px per 1%) -->
+    <line x1="312" y1="286" x2="312" y2="480" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="392" y1="286" x2="392" y2="480" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="472" y1="286" x2="472" y2="480" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="552" y1="286" x2="552" y2="480" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="232" y1="286" x2="232" y2="480" stroke="#94a3b8" stroke-width="1.2"/>
+    <line x1="232" y1="480" x2="552" y2="480" stroke="#94a3b8" stroke-width="1.2"/>
+
+    <!-- X-axis tick labels -->
+    <text x="232" y="498" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">0%</text>
+    <text x="312" y="498" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">10%</text>
+    <text x="392" y="498" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">20%</text>
+    <text x="472" y="498" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">30%</text>
+    <text x="552" y="498" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">40%</text>
+
+    <!-- Bar 1: S0 Baseline (n=63): 33.3% -->
+    <text x="220" y="310" text-anchor="end" font-size="12" font-weight="600" fill="#334155">S0 Baseline (n=63)</text>
+    <rect x="232" y="294" width="266" height="24" rx="4" fill="#cbd5e1" stroke="#64748b" stroke-width="1"/>
+    <rect x="502" y="297" width="46" height="18" fill="#ffffff"/>
+    <text x="506" y="310" font-size="11.5" font-weight="600" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">33.3%</text>
+
+    <!-- Bar 2: S4 Milestone (n=118): 26.3% (-7.1 pp) -->
+    <text x="220" y="348" text-anchor="end" font-size="12" font-weight="500" fill="#334155">S4 Milestone (n=118)</text>
+    <rect x="232" y="332" width="210" height="24" rx="4" fill="#e2e8f0" stroke="#64748b" stroke-width="1"/>
+    <rect x="446" y="335" width="122" height="18" fill="#ffffff"/>
+    <text x="450" y="348" font-size="11.5" font-weight="600" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">26.3% <tspan fill="#047857">(-7.1 pp)</tspan></text>
+
+    <!-- Bar 3: All Work Tasks (n=121): 24.0% (-9.4 pp) -->
+    <text x="220" y="386" text-anchor="end" font-size="12" font-weight="500" fill="#334155">All Work Tasks (n=121)</text>
+    <rect x="232" y="370" width="192" height="24" rx="4" fill="#e2e8f0" stroke="#64748b" stroke-width="1"/>
+    <rect x="428" y="373" width="122" height="18" fill="#ffffff"/>
+    <text x="432" y="386" font-size="11.5" font-weight="600" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">24.0% <tspan fill="#047857">(-9.4 pp)</tspan></text>
+
+    <!-- Bar 4: Pitloop-Native Repo (n=53): 18.9% (-14.5 pp) -->
+    <text x="220" y="424" text-anchor="end" font-size="12" font-weight="500" fill="#334155">Pitloop-Native Repo (n=53)</text>
+    <rect x="232" y="408" width="151" height="24" rx="4" fill="#e2e8f0" stroke="#64748b" stroke-width="1"/>
+    <rect x="387" y="411" width="130" height="18" fill="#ffffff"/>
+    <text x="391" y="424" font-size="11.5" font-weight="600" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">18.9% <tspan fill="#047857">(-14.5 pp)</tspan></text>
+
+    <!-- Bar 5 (Focal): Post-S0 Cohort (n=58): 13.8% (-19.5 pp) -->
+    <text x="220" y="462" text-anchor="end" font-size="12" font-weight="700" fill="#065f46">Post-S0 Cohort (n=58)</text>
+    <rect x="232" y="446" width="110" height="24" rx="4" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+    <rect x="346" y="449" width="132" height="18" fill="#ffffff"/>
+    <text x="350" y="462" font-size="11.5" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">13.8% (-19.5 pp)</text>
+
+    <text x="44" y="518" font-size="11.5" fill="#64748b">0-based horizontal scale · deltas measured relative to S0 Baseline (33.3%)</text>
+
+    <!-- RIGHT CHART: 7-Day Token Volume & API-Equiv Cost -->
+    <rect x="608" y="228" width="568" height="304" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="628" y="254" font-size="14.5" font-weight="700" fill="#0f172a">7-Day Token Volume &amp; API-Equiv Cost</text>
+    <text x="628" y="272" font-size="12" font-weight="500" fill="#475569">9.67B tokens · $8,085 API-equiv · 96.5% cache-hit</text>
+
+    <rect x="628" y="282" width="344" height="24" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="640" y="298" font-size="11.5" font-weight="700" fill="#047857">Actual marginal API spend: $0 on fixed subscriptions</text>
+
+    <!-- Vertical gridlines ($0 to $8k, 32px per $1k) -->
+    <line x1="800" y1="316" x2="800" y2="424" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="864" y1="316" x2="864" y2="424" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="928" y1="316" x2="928" y2="424" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="992" y1="316" x2="992" y2="424" stroke="#f1f5f9" stroke-width="1"/>
+    <line x1="736" y1="316" x2="736" y2="424" stroke="#94a3b8" stroke-width="1.2"/>
+    <line x1="736" y1="424" x2="992" y2="424" stroke="#94a3b8" stroke-width="1.2"/>
+
+    <!-- X-axis tick labels -->
+    <text x="736" y="440" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$0</text>
+    <text x="800" y="440" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$2k</text>
+    <text x="864" y="440" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$4k</text>
+    <text x="928" y="440" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$6k</text>
+    <text x="992" y="440" text-anchor="middle" font-size="11" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$8k</text>
+
+    <!-- Harness 1: Claude (82.0% cost): $6,627 · 5.82B tok -->
+    <text x="726" y="331" text-anchor="end" font-size="12" font-weight="700" fill="#0f172a">Claude</text>
+    <text x="726" y="344" text-anchor="end" font-size="10.5" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">82.0% cost</text>
+    <rect x="736" y="322" width="212" height="22" rx="4" fill="#cbd5e1" stroke="#475569" stroke-width="1"/>
+    <rect x="954" y="324" width="136" height="18" fill="#ffffff"/>
+    <text x="956" y="337" font-size="11.5" font-weight="600" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$6,627 · 5.82B tok</text>
+
+    <!-- Harness 2: Antigravity (12.1% cost): $980 · 2.58B tok -->
+    <text x="726" y="367" text-anchor="end" font-size="12" font-weight="700" fill="#1e3a8a">Antigravity</text>
+    <text x="726" y="380" text-anchor="end" font-size="10.5" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">12.1% cost</text>
+    <rect x="736" y="358" width="31" height="22" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1"/>
+    <rect x="773" y="360" width="124" height="18" fill="#ffffff"/>
+    <text x="775" y="373" font-size="11.5" font-weight="600" fill="#1e40af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$980 · 2.58B tok</text>
+
+    <!-- Harness 3: Codex (5.9% cost): $478 · 1.27B tok (13.8x lower API-equiv) -->
+    <text x="726" y="403" text-anchor="end" font-size="12" font-weight="700" fill="#065f46">Codex</text>
+    <text x="726" y="416" text-anchor="end" font-size="10.5" font-weight="600" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">5.9% cost</text>
+    <rect x="736" y="394" width="15" height="22" rx="4" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+    <rect x="757" y="396" width="122" height="18" fill="#ffffff"/>
+    <text x="759" y="409" font-size="11.5" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">$478 · 1.27B tok</text>
+    <rect x="884" y="395" width="172" height="20" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="970" y="409" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">13.8x lower API-equiv</text>
+
+    <!-- Role Split Strip Underneath -->
+    <line x1="628" y1="454" x2="1156" y2="454" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="628" y="472" font-size="10.5" font-weight="700" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.8">ROLE SPLIT</text>
+    <text x="1156" y="472" text-anchor="end" font-size="11" fill="#64748b">0-based cost share ($8,085 API-equiv · 9.67B tok)</text>
+
+    <rect x="628" y="482" width="252" height="10" rx="3" fill="#2563eb"/>
+    <rect x="882" y="482" width="274" height="10" rx="3" fill="#059669"/>
+
+    <circle cx="633" cy="509" r="4" fill="#2563eb"/>
+    <text x="643" y="513" font-size="11.5" font-weight="600" fill="#1e293b">Planners: 48.0% <tspan font-weight="400" fill="#475569">($3,878 · 5.59B tok)</tspan></text>
+
+    <circle cx="918" cy="509" r="4" fill="#059669"/>
+    <text x="1156" y="513" text-anchor="end" font-size="11.5" font-weight="600" fill="#1e293b">Executors: 52.0% <tspan font-weight="400" fill="#475569">($4,207 · 4.08B tok)</tspan></text>
+
+    <!-- ─── BOTTOM ROW: 3 COMPACT PROOF PILLS ─── -->
+    <!-- Pill 1: Routing Efficiency -->
+    <rect x="24" y="548" width="376" height="120" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="40" y="572" font-size="12.5" font-weight="700" fill="#0f172a">Routing Efficiency (Repo A, n=82)</text>
+    <text x="40" y="596" font-size="11.5" font-weight="500" fill="#334155"><tspan font-weight="700" fill="#047857">Codex 6.26M tok/task</tspan> vs Claude 36.79M tok/task</text>
+    <text x="40" y="617" font-size="12" font-weight="600" fill="#0f172a">1.00 avg rounds · 100% 1st-pass</text>
+    <rect x="40" y="630" width="164" height="22" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+    <text x="122" y="645" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">5.9x fewer tokens/task</text>
+
+    <!-- Pill 2: Deterministic Gates -->
+    <rect x="412" y="548" width="376" height="120" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <text x="428" y="572" font-size="12.5" font-weight="700" fill="#0f172a">Deterministic Gates (320 Stage-1 runs)</text>
+    <text x="428" y="598" font-size="12.5" font-weight="500" fill="#0f172a"><tspan font-weight="700" fill="#047857">57</tspan> defects blocked before review</text>
+    <text x="428" y="622" font-size="12" font-weight="500" fill="#334155"><tspan font-weight="700" fill="#1d4ed8">18,358</tspan> raw lines kept out of context</text>
+    <text x="428" y="646" font-size="11.5" font-weight="400" fill="#64748b">via Shunt Guard</text>
+
+    <!-- Pill 3: v1.4.0 Closed Loop Live -->
+    <rect x="800" y="548" width="376" height="120" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
+    <circle cx="820" cy="568" r="4" fill="#059669"/>
+    <text x="830" y="572" font-size="12.5" font-weight="700" fill="#0f172a">v1.4.0 Closed Loop Live</text>
+    <text x="816" y="594" font-size="12" font-weight="600" fill="#334155">Default-on &lt;50ms Invisible Middleware</text>
+    <rect x="816" y="603" width="210" height="20" rx="4" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
+    <text x="824" y="617" font-size="11" font-weight="600" fill="#1e40af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop init --from &lt;git-url&gt;</text>
+    <text x="816" y="638" font-size="11.5" font-weight="400" fill="#475569">Minimal Codex MCP (4 unused servers stripped)</text>
+    <text x="816" y="656" font-size="11.5" font-weight="400" fill="#64748b">Works without Ghostty/Herdr</text>
+
+  </g>
+</svg>
