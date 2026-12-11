@@ -1,0 +1,7 @@
+{
+  "session_id": "fixture-codex-hook-session",
+  "cwd": "{root}",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "exec",
+  "tool_input": "await tools.exec_command({cmd: \"git reset --hard\"})"
+}

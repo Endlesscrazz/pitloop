@@ -8,6 +8,7 @@ import json
 import re
 import shlex
 from typing import Any, Literal
+import warnings
 
 
 def _unique(values: Iterable[str]) -> tuple[str, ...]:
@@ -52,6 +53,16 @@ HARNESS_CONTRACTS = {
         ("run_shell_command",), (), (), (), ("BeforeTool", "AfterAgent", "SessionStart")),
 }
 
+CODEX_ONLY_TOOL_NAMES = frozenset(HARNESS_CONTRACTS["codex"].unified_pre_tool_tools).difference(
+    tool for name, contract in HARNESS_CONTRACTS.items() if name != "codex"
+    for tool in contract.unified_pre_tool_tools
+)
+
+
+def tool_basename(name: Any) -> str:
+    """Strip a namespace from valid tool names; ignore malformed names."""
+    return name.rsplit(".", 1)[-1] if isinstance(name, str) else ""
+
 
 @dataclass(frozen=True)
 class NormalizedToolCall:
@@ -90,7 +101,11 @@ def _paths(args: Any) -> tuple[str, ...]:
 
 def _js_text(literal: str) -> str:
     try:
-        return json.loads(literal) if literal.startswith('"') else ast.literal_eval(literal)
+        if literal.startswith('"'):
+            return json.loads(literal)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ast.literal_eval(literal)
     except (ValueError, SyntaxError):
         return literal[1:-1].replace(r'\n', '\n').replace(r'\`', '`')
 
@@ -103,8 +118,8 @@ def normalize_tool_call(payload: Mapping[str, Any], *, harness: str | None = Non
     else:
         name = payload.get("tool_name", payload.get("name", ""))
         args = payload.get("tool_input", payload.get("input", payload.get("arguments", {})))
-        inferred = "codex" if str(name).rsplit(".", 1)[-1] in HARNESS_CONTRACTS["codex"].required_shell_tools[1:] else "claude"
-    name = str(name).rsplit(".", 1)[-1]
+        inferred = "codex" if tool_basename(name) in CODEX_ONLY_TOOL_NAMES else "claude"
+    name = tool_basename(name)
     if isinstance(args, str):
         try:
             args = json.loads(args)

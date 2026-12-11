@@ -737,10 +737,17 @@ def sync_harnesses(
         if guardrail_script.is_file():
             has_bash_gd = all(_has_shell_guard(pre_list, t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"])
             if not has_bash_gd:
-                pre_list.append({
-                    "matcher": "|".join(REQUIRED_SHELL_TOOLS["codex"]),
-                    "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex", "timeout": 10}],
-                })
+                for entry in pre_list:
+                    if any(_has_shell_guard([entry], t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"]):
+                        matcher = str(entry.get("matcher", ""))
+                        missing = [t for t in REQUIRED_SHELL_TOOLS["codex"] if not _matcher_covers_tool(matcher, t)]
+                        entry["matcher"] = "|".join((matcher, *missing))
+                        break
+                else:
+                    pre_list.append({
+                        "matcher": "|".join(REQUIRED_SHELL_TOOLS["codex"]),
+                        "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex", "timeout": 10}],
+                    })
             has_patch_gd = all(_has_write_guard(pre_list, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["codex"])
             if not has_patch_gd:
                 pre_list.append({

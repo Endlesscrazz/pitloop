@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 from ocx import guardrails, harness_sync, shunt, universal_setup
 from ocx.harness_contract import (HARNESS_CONTRACTS, harness_capability_matrix, normalize_tool_call,
                                   required_shell_tools_map, required_write_tools_map, unified_pre_tool_matcher)
+from ocx.universal_hook import detect_harness_from_payload
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "harness_payloads"
@@ -81,6 +83,31 @@ class HarnessContractE2E(unittest.TestCase):
         self.assertEqual(self.cli(self.code('await tools.exec_command({cmd: "ls"})'), "codex"), {})
         self.assertEqual(self.cli(self.code('await tools.exec_command({cmd: "ls"})')), {})
 
+    def test_codex_hook_shaped_execution_payload(self):
+        payload = self.fixture("codex_hook")
+        self.assertEqual(self.cli(payload)["decision"], "block")
+        for command, action in (("cat .env", "block"), ("ls", "allow")):
+            payload["tool_input"] = 'await tools.exec_command({cmd: ' + json.dumps(command) + '})'
+            self.assertEqual(self.cli(payload).get("decision", "allow"), action)
+
+    def test_malformed_tool_names_are_safe_and_keep_lifecycle_routing(self):
+        for key in ("tool_name", "name"):
+            for name in (None, 7, ["exec"], {"name": "exec"}):
+                payload = {key: name, "input": "ls"}
+                with self.subTest(key=key, name=name):
+                    self.assertEqual(detect_harness_from_payload(payload), "claude")
+                    self.assertEqual(normalize_tool_call(payload).kind, "other")
+                    self.assertEqual(self.cli(payload), {})
+        self.assertEqual(detect_harness_from_payload({"name": "functions.exec"}), "codex")
+        self.assertEqual(normalize_tool_call({"name": "functions.exec"}).harness, "codex")
+
+    def test_js_escapes_do_not_emit_syntax_warnings(self):
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", SyntaxWarning)
+            op = normalize_tool_call(self.code(r"const expression = '\d';"))
+        self.assertIn(r"\d", op.nested_commands)
+        self.assertEqual([w for w in recorded if issubclass(w.category, SyntaxWarning)], [])
+
     def test_codex_raw_body_scan_and_patch_targets(self):
         for body in ('git reset --hard', 'git push --force', 'git push -f origin main',
                      'git clean -fd', 'git checkout -- tracked.txt',
@@ -140,6 +167,15 @@ class HarnessContractE2E(unittest.TestCase):
         response = self.cli(self.code('await tools.exec_command({cmd: "ls"})'), "codex")
         self.assertEqual(response["decision"], "block")
         self.assertIn("Pitloop config error", response["reason"])
+
+    def test_models_config_error_names_the_failing_source(self):
+        models = Path(self.env["OCX_MODELS_PATH"])
+        models.write_text("[broken")
+        response = self.cli(self.code('await tools.exec_command({cmd: "ls"})'))
+        self.assertEqual(response["decision"], "block")
+        self.assertIn("Fix the broken Pitloop config file first:", response["reason"])
+        self.assertIn(str(models), response["reason"])
+        self.assertNotIn("Fix config.json first", response["reason"])
 
     def test_config_errors_use_each_vendor_denial_schema(self):
         self.config.write_text("{")

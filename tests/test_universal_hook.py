@@ -28,6 +28,25 @@ def setUpModule():
     os.environ.pop("PITLOOP_PROFILE", None)
 
 
+class MissingConfigHookTests(unittest.TestCase):
+    def test_missing_config_preserves_rollover_default_for_stop_and_session_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing = root / "missing-config.json"
+            environment = {"OCX_CONFIG_PATH": str(missing), "OCX_MODELS_PATH": str(root / "models.toml")}
+            with patch.dict(os.environ, environment):
+                for event in ("stop", "session-start"):
+                    with self.subTest(event=event), patch(
+                        "ocx.harness_hooks.handle_rollover_event", return_value={"native": True},
+                    ) as rollover:
+                        response = handle_universal_hook(event, {"session_id": "missing-config"},
+                            harness="claude", cwd=root, env={}, state_dir=root / "state", spawn_clear=False)
+                        self.assertEqual(response, ("claude", {"native": True}))
+                        rollover.assert_called_once()
+                        self.assertEqual(rollover.call_args.kwargs["threshold_pct"], 50)
+            self.assertFalse(missing.exists())
+
+
 class SubagentTierHookTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="subagent-tier-hook-")

@@ -13,7 +13,7 @@ import tempfile
 from typing import Any
 
 from . import harness_hooks
-from .harness_contract import HARNESS_CONTRACTS, normalize_tool_call
+from .harness_contract import CODEX_ONLY_TOOL_NAMES, normalize_tool_call, tool_basename
 from .active_override import load_active_override
 from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT, SessionIdentity
 from .schema import default_db_path
@@ -34,7 +34,8 @@ def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None
             "toolCall", "conversationId", "workspacePaths", "fullyIdle", "terminationReason",
         )):
             return "agy"
-        if "turn-id" in payload or payload.get("client") == "codex" or (payload.get("tool_name", payload.get("name")) or "").rsplit(".", 1)[-1] in HARNESS_CONTRACTS["codex"].required_shell_tools[1:]:
+        if ("turn-id" in payload or payload.get("client") == "codex"
+                or tool_basename(payload.get("tool_name", payload.get("name"))) in CODEX_ONLY_TOOL_NAMES):
             return "codex"
     return "claude"
 
@@ -147,8 +148,8 @@ def handle_universal_hook(
                 if (op.kind in ("shell_exec", "code_exec", "file_write", "subagent_spawn", "peer_message")
                         or (op.kind == "file_read" and any(_env_path(p) for p in op.paths))):
                     return resolved_harness, _fail_closed_denial(resolved_harness,
-                        f"[pitloop:config_error] Pitloop config error ({cfg_error}); refusing tool call "
-                        "so guardrails are not silently disabled. Fix config.json first.")
+                        "[pitloop:config_error] Pitloop config error; refusing tool call "
+                        f"so guardrails are not silently disabled. Fix the broken Pitloop config file first: {cfg_error}")
             if cfg is not None and not cfg.hooks.enabled:
                 return resolved_harness, {}
             if normalized == "session-start":
@@ -180,15 +181,10 @@ def _resolve_hook_profile(effective_cwd: str, env: Mapping[str, str]) -> Workspa
 
 def _load_hook_config_checked(config_path: Path | None) -> tuple[Any, str | None]:
     """Distinguish an unconfigured install from a broken guardrail configuration."""
-    from .config import default_config_path, load_config
+    from .config import load_config
     from .schema import record_diagnostic
 
     try:
-        source = default_config_path() if config_path is None else Path(config_path)
-        try:
-            source.stat()
-        except FileNotFoundError:
-            return None, None
         return load_config(config_path), None
     except Exception as error:
         detail = str(error)

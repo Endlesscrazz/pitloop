@@ -1026,8 +1026,8 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             if decision.action != "allow":
                 return decision
         if spec.git_enabled and re.search(
-                r"\bgit\s+(?:reset\s+[^;\n]*--hard|push\s+[^;\n]*(?:--force\b|-f\b)|"
-                r"clean\s+-[fdx]+|checkout\s+--)", op.command):
+                r"\bgit\s+(?:reset\s+[^;\n]*--hard|push\s+[^;\n]*(?:--force\b(?!-with-lease)|-f\b)|"
+                r"clean\s+-[fdx]+|checkout\s+--(?:\s|$))", op.command):
             return GuardrailDecision("ask", "git_destructive", "Wrapped code contains destructive git operations.")
         if getattr(spec, "protect_pool_panes", False) and re.search(
                 r"\bherdr\b[^;\n]*\bpane\s+close\b", op.command):

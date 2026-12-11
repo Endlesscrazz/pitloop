@@ -414,3 +414,37 @@ class UnifiedSetupTests(unittest.TestCase):
         setup_harnesses(home_dir=self.home, pitloop_bin="pitloop", harnesses=("claude",),
                         with_mcp=False, apply=True, uninstall=True)
         self.assertNotIn("hooks", json.loads((self.home / ".claude/settings.json").read_text()))
+
+
+class HarnessSyncUpgradeTests(unittest.TestCase):
+    def test_codex_managed_shell_matcher_upgrades_in_place_and_is_idempotent(self):
+        from ocx.harness_contract import HARNESS_CONTRACTS
+        from ocx.harness_sync import sync_harnesses
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            agents = home / ".agents"
+            scripts = agents / "hooks"
+            scripts.mkdir(parents=True)
+            (agents / "AGENTS.md").write_text("Fixture instructions\n")
+            guard = scripts / "guardrail_dispatch.py"
+            guard.write_text("# fixture canonical guard\n")
+            command = shlex.join([sys.executable, str(guard), "--harness", "codex"])
+            user_entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user"}]}
+            managed = {"matcher": "Bash|shell", "hooks": [
+                {"type": "command", "command": command, "timeout": 10}]}
+            hooks_path = home / ".codex" / "hooks.json"
+            hooks_path.parent.mkdir()
+            hooks_path.write_text(json.dumps({"hooks": {"PreToolUse": [managed, user_entry]}}))
+            options = dict(home_dir=home, agents_dir=agents, harnesses=("codex",), python_bin=sys.executable)
+            sync_harnesses(**options)
+            first = hooks_path.read_bytes()
+            entries = json.loads(first)["hooks"]["PreToolUse"]
+            self.assertEqual(entries[0]["matcher"], "|".join(HARNESS_CONTRACTS["codex"].required_shell_tools))
+            self.assertEqual(entries[0]["hooks"], managed["hooks"])
+            self.assertEqual(entries[1], user_entry)
+            shell_entries = [entry for entry in entries if any(
+                hook.get("command") == command for hook in entry.get("hooks", []))]
+            self.assertEqual(len(shell_entries), 1)
+            sync_harnesses(**options)
+            self.assertEqual(hooks_path.read_bytes(), first)
