@@ -22,6 +22,7 @@ from ocx.verifier import (
     get_latest_verification, get_unified_diff, redact_secret, resolve_diff_range,
     run_shell_check, run_verification, save_verification, scan_diff_for_secrets,
     resolve_delta_diff_range, format_excluded_manifest,
+    detect_test_runner_count,
 )
 
 
@@ -37,6 +38,33 @@ def added_diff(lines: list[str], path: str = "src/config.py", start: int = 1) ->
     return (f"diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n"
             f"@@ -0,0 +{start},{len(lines)} @@\n"
             + "\n".join("+" + line for line in lines) + "\n")
+
+
+class TestRunnerCountTests(unittest.TestCase):
+    def test_explicit_zero_counts_across_runners(self):
+        for output in ("Ran 0 tests in 0.001s\nOK", "collected 0 items", "NO TESTS RAN",
+                       "No tests found, exiting with code 0", "0 tests ran", "Tests: 0 total",
+                       "? demo [no test files]", "running 0 tests\ntest result: ok. 0 passed"):
+            with self.subTest(output=output):
+                self.assertEqual(detect_test_runner_count(output), 0)
+
+    def test_positive_counts_and_ordinary_output(self):
+        for output, expected in (("Ran 1 test in 0s", 1), ("Ran 7 tests in 0.2s", 7),
+                                 ("=== 12 passed, 2 skipped in 0.1s ===", 12),
+                                 ("\x1b[32mTests  3 passed (3)\x1b[0m", 3),
+                                 ("Tests: 5 passed, 5 total", 5), ("build completed", None)):
+            with self.subTest(output=output):
+                self.assertEqual(detect_test_runner_count(output), expected)
+
+    def test_zero_guard_is_acceptance_only_and_uses_full_output(self):
+        output = "Ran 0 tests\n" + "x" * 10000
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+        result = run_shell_check("acceptance", "test-runner", Path("."), runner=runner)
+        self.assertFalse(result.passed)
+        self.assertIn("--allow-zero-tests", result.summary)
+        self.assertTrue(run_shell_check("lint", "lint", Path("."), runner=runner).passed)
+        self.assertTrue(run_shell_check("acceptance", "test-runner", Path("."),
+                                       runner=runner, allow_zero_tests=True).passed)
 
 
 class SecretScannerTests(unittest.TestCase):
@@ -606,8 +634,38 @@ class GitVerificationTests(unittest.TestCase):
         self.assertIsNotNone(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo)
         self.assertTrue(timestamp.endswith("Z"))
 
+    def test_missing_acceptance_is_required_only_when_requested(self):
+        task = replace(self.task, acceptance_cmd="   ")
+        self.assertTrue(run_verification(task).passed)
+        report = run_verification(task, require_acceptance=True)
+        self.assertFalse(report.passed)
+        self.assertFalse(self.check_named(report, "acceptance").passed)
+        self.assertTrue(run_verification(task, require_acceptance=True, allow_no_acceptance=True).passed)
+        report = run_verification(task, require_acceptance=True, default_acceptance_cmd="true")
+        self.assertTrue(report.passed)
+        self.assertEqual(self.check_named(report, "acceptance").command, "true")
+
 
 class VerificationPersistenceTests(unittest.TestCase):
+    def test_stage1_prerequisite_rejects_absent_stale_and_latest_failed_records(self):
+        from ocx.gate_policy import check_stage1_prerequisite
+
+        def prerequisite(head=None):
+            return check_stage1_prerequisite(
+                self.connection, project=self.report.project, task_id=self.report.task_id,
+                head_sha=head or self.report.head_sha,
+            )
+
+        self.assertFalse(prerequisite().ok)
+        save_verification(self.connection, replace(self.report, passed=True))
+        self.assertTrue(prerequisite().ok)
+        self.assertFalse(prerequisite("c" * 40).ok)
+        save_verification(self.connection, self.report)
+        result = prerequisite()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.latest_verification["passed"], 0)
+        self.assertIn("pitloop verify", result.reason)
+
     def setUp(self):
         self.connection = sqlite3.connect(":memory:")
         self.addCleanup(self.connection.close)

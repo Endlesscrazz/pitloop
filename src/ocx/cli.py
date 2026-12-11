@@ -70,6 +70,10 @@ from .config import (
     default_config_path, load_config, resolve_project_config, resolve_project_defaults, resolve_project_receipts_dir,
     resolve_project_port_config, resolve_project_review_spec, save_default_config,
 )
+from .gate_policy import (
+    _effective_mcp_allowlist, _project_scope_kwargs, _verify_load_kwargs,
+    build_gate_execution_plan, check_stage1_prerequisite,
+)
 from .contracts import (
     build_contract,
     load_contract,
@@ -240,15 +244,6 @@ def _open_store(db_path: Path) -> Any:
     from .store import OcxStore
 
     return OcxStore(db_path)
-
-
-def _project_scope_kwargs(config: Any, project: str) -> dict[str, Any]:
-    """Scope settings from the loaded config, so explicit --config-path never drops hard walls."""
-    entry = config.projects.get(project) or {}
-    return {
-        "scope_mode": entry.get("scope_mode", "allowlist"),
-        "hard_wall_paths": tuple(entry.get("hard_wall_paths", ()) or ()),
-    }
 
 
 def _persist_planner_owner(
@@ -560,6 +555,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--domain", help="Optional task domain hint (e.g. auth-security, migration, visual-ui, docs-config)")
             command.add_argument("--tier", type=int, choices=(1, 2, 3), default=2)
             command.add_argument("--acceptance", help="Deterministic test/check command")
+            command.add_argument("--no-acceptance", "--allow-no-acceptance", dest="allow_no_acceptance", action="store_true", help="Explicitly allow a task without an acceptance command")
             command.add_argument("--allow", action="append", default=[], help="Allowed path boundary (repeatable)")
             command.add_argument("--goal-id", help="Optional goal ID to link the new task to immediately")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -645,6 +641,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--lint", dest="lint_cmd", help="Optional linter/typecheck command")
             command.add_argument("--allow-dirty", action="store_true", help="Allow uncommitted changes")
             command.add_argument("--allow-test-deletion", action="store_true", help="Explicitly override the deleted/skipped-test integrity guard")
+            command.add_argument("--allow-no-acceptance", action="store_true", help="Explicitly allow missing acceptance")
+            command.add_argument("--allow-zero-tests", action="store_true", help="Explicitly allow a runner reporting zero tests")
             command.add_argument("--fast-acceptance", dest="fast_acceptance_cmd", help="Optional fast-tier acceptance command for inner fix loops")
             command.add_argument("--timeout", type=_positive_interval, default=None, help="Per-check timeout in seconds (default: projects.<name>.verify_timeout_sec, else 120)")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -1720,6 +1718,12 @@ def _cut(arguments: argparse.Namespace) -> int:
             raise ValueError("Provide --goal or --prompt-file when cutting a task.")
 
     cut_cfg = load_config(getattr(arguments, "config_path", None))
+    plan = build_gate_execution_plan(cut_cfg, project=project, repo_root=repo_root)
+    acceptance = (arguments.acceptance or "").strip() or plan.default_acceptance_cmd
+    if getattr(arguments, "allow_no_acceptance", False):
+        acceptance = (arguments.acceptance or "").strip() or None
+    elif plan.require_acceptance and not (acceptance or "").strip():
+        raise ValueError("Acceptance command required; pass --acceptance, configure acceptance_cmd, or pass --allow-no-acceptance if intentional.")
     chosen_executor = arguments.executor
     active_override = _override_for(repo_root, cfg=cut_cfg)
     if chosen_executor in (None, "auto"):
@@ -1767,7 +1771,7 @@ def _cut(arguments: argparse.Namespace) -> int:
         base_ref=arguments.base,
         branch=arguments.branch,
         worktree=arguments.worktree,
-        acceptance_cmd=arguments.acceptance,
+        acceptance_cmd=acceptance,
         allowed_paths=tuple(arguments.allow or ()),
         tier=arguments.tier,
         executor=chosen_executor,
@@ -2117,26 +2121,12 @@ def _positive_int_arg(value: str) -> int:
     return parsed
 
 
-def _effective_mcp_allowlist(cfg: Any, project: str | None) -> tuple[str, ...]:
-    """Project `executor_mcp_allowlist` when non-empty, else `defaults.executor_mcp_allowlist`."""
-    return tuple(resolve_project_config(cfg, project).executor_mcp_allowlist)
-
-
 def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, Any]:
     """Launch-plan kwargs that drop unlisted MCP servers; only Codex adapters accept them."""
     if not isinstance(adapter, CodexAdapter):
         return {}
     allowlist = _effective_mcp_allowlist(cfg, project)
     return {"mcp_allowlist": allowlist} if allowlist else {}
-
-
-def _verify_load_kwargs(cfg: Any, project: str | None) -> dict[str, Any]:
-    """Opt-in load-aware acceptance kwargs; empty when the project sets no threshold."""
-    project_cfg = resolve_project_config(cfg, project)
-    if project_cfg.verify_load_threshold is None:
-        return {}
-    return {"load_threshold": project_cfg.verify_load_threshold,
-            "scaled_workers": project_cfg.verify_load_workers}
 
 
 def _run(arguments: argparse.Namespace) -> int:
@@ -2755,20 +2745,17 @@ def _verify(arguments: argparse.Namespace) -> int:
         task = machine.find_task(arguments.task_id, project=arguments.project)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         task = _ensure_transition_ready(machine, task, "verifying", source="verify")
-        verify_timeout = arguments.timeout
-        if verify_timeout is None:
-            verify_timeout = resolve_project_defaults(cfg, task.project).get("verify_timeout_sec") or 120.0
+        plan = build_gate_execution_plan(cfg, task, timeout_sec=arguments.timeout)
         report = run_verification(
             task,
             lint_cmd=arguments.lint_cmd,
             allow_dirty=arguments.allow_dirty,
             base_override=getattr(arguments, "base", None),
-            timeout_sec=verify_timeout,
             allow_test_deletion=bool(getattr(arguments, "allow_test_deletion", False)),
             fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
-            log_dir=resolve_project_receipts_dir(cfg, task.project, task.repo_root),
-            **_project_scope_kwargs(cfg, task.project),
-            **_verify_load_kwargs(cfg, task.project),
+            allow_no_acceptance=bool(getattr(arguments, "allow_no_acceptance", False)),
+            allow_zero_tests=bool(getattr(arguments, "allow_zero_tests", False)),
+            **plan.verification_kwargs(),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
         excluded_paths = match_excluded_paths(report.changed_files, DEFAULT_REVIEW_EXCLUDES)
@@ -2968,12 +2955,13 @@ def _review(arguments: argparse.Namespace) -> int:
         elif tier_cap == 0:
             tier_cap = default_max_rounds_for_tier(task.tier)
         if not run_critic:
-            latest_v = get_latest_verification(machine.connection, task.project, task.task_id)
             _, current_head = resolve_task_diff_range(worktree_path, base_ref=task.base_ref, base_sha=task.base_sha)
-            if latest_v is None or not latest_v.get("passed") or latest_v.get("head_sha") != current_head:
-                raise VerificationError(
-                    "No passing Stage 1 verification for current HEAD. Run 'pitloop verify' first."
-                )
+            prerequisite = check_stage1_prerequisite(
+                machine.connection, project=task.project, task_id=task.task_id, head_sha=current_head,
+            )
+            if not prerequisite.ok:
+                raise VerificationError(prerequisite.reason)
+            latest_v = prerequisite.latest_verification
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -3132,8 +3120,14 @@ def _review(arguments: argparse.Namespace) -> int:
                 'Use pitloop accept <task_id> --reason "<named checks>", git reset and redesign, or --override "<reason>".'
             )
 
+        plan = build_gate_execution_plan(cfg, task)
+        prerequisite = check_stage1_prerequisite(
+            machine.connection, project=task.project, task_id=task.task_id, head_sha=head_sha,
+        )
+        if not prerequisite.ok:
+            raise VerificationError(prerequisite.reason)
         task = _ensure_transition_ready(machine, task, "reviewing", source="review")
-        latest_v = get_latest_verification(machine.connection, task.project, task.task_id)
+        latest_v = prerequisite.latest_verification
         v_summary = ""
         if latest_v is not None:
             v_summary = (
@@ -3166,7 +3160,7 @@ def _review(arguments: argparse.Namespace) -> int:
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
             enforce_opposite_vendor=effective_enforce,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
-            mcp_allowlist=_effective_mcp_allowlist(cfg, task.project),
+            mcp_allowlist=plan.mcp_allowlist,
         )
         review_id = save_critic_review(
             machine.connection, report, diff_chars=len(diff_text),
@@ -3200,6 +3194,13 @@ def _review(arguments: argparse.Namespace) -> int:
             if current_head != head_sha:
                 target_state = "needs_you"
                 target_reason = "HEAD moved during review; re-run verify and review"
+            else:
+                prerequisite = check_stage1_prerequisite(
+                    machine.connection, project=task.project, task_id=task.task_id, head_sha=head_sha,
+                )
+                if not prerequisite.ok:
+                    target_state = "needs_you"
+                    target_reason = prerequisite.reason
         auto_mined_count: int | None = None
         if _auto_mw_enabled():
             auto_mined_count = _apply_auto_mw_on_review(machine, task, report, target_state=target_state)

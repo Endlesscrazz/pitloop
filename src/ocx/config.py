@@ -208,6 +208,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged["defaults"].setdefault("pool_session", "")
     merged["defaults"].setdefault("pool_tab", "")
     merged["defaults"].setdefault("executor_mcp_allowlist", [])
+    merged["defaults"].setdefault("require_acceptance", None)
+    merged["defaults"].setdefault("acceptance_cmd", None)
     merged.setdefault("override", {"exclude_paths": []})
     merged.setdefault("hooks", HooksSpec().to_dict())
     merged.setdefault("mcp", McpSpec().to_dict())
@@ -239,6 +241,15 @@ def _parse_config(payload: Any) -> OcxConfig:
     ui = merged["ui"]
     shunt = merged["shunt"]
     defaults = merged["defaults"]
+    for label, settings in [("defaults", payload.get("defaults", {})), *(
+        (f"projects.{name}", value) for name, value in merged["projects"].items()
+        if isinstance(value, dict)
+    )]:
+        if "require_acceptance" in settings and type(settings["require_acceptance"]) is not bool:
+            raise ValueError(f"{label}.require_acceptance must be a boolean")
+        acceptance = settings.get("acceptance_cmd")
+        if acceptance is not None and not isinstance(acceptance, str):
+            raise ValueError(f"{label}.acceptance_cmd must be a string or null")
     container = merged["container"]
     budgets = merged["budgets"]
     for label, value in (("ui.master_always_on", ui["master_always_on"]),
@@ -297,7 +308,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("projects keys must be non-empty strings")
         overrides = _object(overrides, f"projects.{project}")
-        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "model", "review", "verify_timeout_sec", "receipts_dir", "scope_mode", "hard_wall_paths", *_PROJECT_PORT_KEYS, *_PROJECT_RUNTIME_KEYS}
+        unknown = overrides.keys() - {"executor", "tier", "acceptance_cmd", "require_acceptance", "model", "review", "verify_timeout_sec", "receipts_dir", "scope_mode", "hard_wall_paths", *_PROJECT_PORT_KEYS, *_PROJECT_RUNTIME_KEYS}
         if unknown:
             raise ValueError(f"Unknown projects.{project} setting: {sorted(unknown)[0]}")
         if "executor" in overrides:
@@ -359,6 +370,8 @@ def _parse_config(payload: Any) -> OcxConfig:
         default_tier=defaults["tier"],
         default_pool_session=defaults["pool_session"], default_pool_tab=defaults["pool_tab"],
         default_executor_mcp_allowlist=default_mcp_allowlist,
+        default_require_acceptance=defaults.get("require_acceptance"),
+        default_acceptance_cmd=defaults.get("acceptance_cmd"),
         projects=merged["projects"],
         container=ContainerSpec(**container), budgets=BudgetSpec(**budgets), harnesses=merged["harnesses"],
         allowed_subagent_families=allowed_families,
@@ -476,7 +489,9 @@ def resolve_project_review_spec(config: OcxConfig, project: str | None) -> Revie
 
 def resolve_project_defaults(config: OcxConfig, project: str | None) -> dict[str, Any]:
     resolved = {"executor": config.default_executor, "tier": config.default_tier,
-                "acceptance_cmd": None, "model": None,
+                "acceptance_cmd": config.default_acceptance_cmd, "model": None,
+                "require_acceptance": (config.default_require_acceptance
+                    if config.default_require_acceptance is not None else config.mcp.require_acceptance),
                 "verify_timeout_sec": None, "receipts_dir": None}
     if project is not None:
         resolved.update(deepcopy(config.projects.get(project, {})))

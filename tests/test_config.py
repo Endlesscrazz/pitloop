@@ -39,6 +39,36 @@ def setUpModule():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_acceptance_policy_defaults_and_project_override_roundtrip(self):
+        self.write_config({
+            "defaults": {"require_acceptance": True, "acceptance_cmd": "python3 -m unittest discover -s tests"},
+            "projects": {"demo": {"require_acceptance": False, "acceptance_cmd": "true"}},
+        })
+        cfg = load_config(self.path)
+        self.assertTrue(resolve_project_defaults(cfg, "other")["require_acceptance"])
+        self.assertEqual(resolve_project_defaults(cfg, "other")["acceptance_cmd"],
+                         "python3 -m unittest discover -s tests")
+        self.assertFalse(resolve_project_defaults(cfg, "demo")["require_acceptance"])
+        self.assertEqual(resolve_project_defaults(cfg, "demo")["acceptance_cmd"], "true")
+        save_config(cfg, self.path)
+        self.assertEqual(load_config(self.path), cfg)
+
+    def test_acceptance_policy_inherits_mcp_guard_and_can_override_it(self):
+        self.write_config({"mcp": {"require_acceptance": True}})
+        self.assertTrue(resolve_project_defaults(load_config(self.path), "demo")["require_acceptance"])
+        self.write_config({"mcp": {"require_acceptance": True}, "defaults": {"require_acceptance": False}})
+        self.assertFalse(resolve_project_defaults(load_config(self.path), "demo")["require_acceptance"])
+
+    def test_acceptance_policy_rejects_invalid_types(self):
+        for scope in ("defaults", "projects"):
+            for key, value in (("require_acceptance", "false"), ("require_acceptance", None),
+                               ("require_acceptance", 1), ("acceptance_cmd", 123)):
+                with self.subTest(scope=scope, key=key, value=value):
+                    settings = {key: value}
+                    self.write_config({scope: settings if scope == "defaults" else {"demo": settings}})
+                    with self.assertRaisesRegex(ValueError, key):
+                        load_config(self.path)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="ocx-config-")
         self.addCleanup(temporary.cleanup)
@@ -446,11 +476,11 @@ class ConfigTests(unittest.TestCase):
             "repo-alpha": {"executor": "claude", "model": "worker-model", "acceptance_cmd": "python3 -m unittest"}})
         self.assertEqual(resolve_project_defaults(config, None), {
             "executor": "codex", "tier": 1, "model": None, "acceptance_cmd": None,
-            "verify_timeout_sec": None, "receipts_dir": None})
+            "verify_timeout_sec": None, "receipts_dir": None, "require_acceptance": False})
         self.assertEqual(resolve_project_defaults(config, "missing"), resolve_project_defaults(config, None))
         resolved = resolve_project_defaults(config, "repo-alpha")
         self.assertEqual(resolved, {"executor": "claude", "tier": 1, "model": "worker-model", "acceptance_cmd": "python3 -m unittest",
-                                    "verify_timeout_sec": None, "receipts_dir": None})
+                                    "verify_timeout_sec": None, "receipts_dir": None, "require_acceptance": False})
         resolved["executor"] = "codex"
         self.assertEqual(config.projects["repo-alpha"]["executor"], "claude")
 

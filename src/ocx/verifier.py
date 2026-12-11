@@ -701,6 +701,33 @@ def _load_scaled_command(
     return command
 
 
+def detect_test_runner_count(output: str) -> int | None:
+    """Return an explicit runner count; unrelated command output has no count.
+
+    Zero signals take precedence, including an empty suite within a combined run.
+    Inspect full output rather than the shortened receipt excerpt.
+    """
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    zero_patterns = (
+        r"\bno tests (?:ran|found)\b", r"\bcollected\s+0\s+items?\b",
+        r"\b0\s+tests?\s+(?:ran|run)\b", r"\[no test files\]",
+        r"\bTests:\s+0\s+total\b",
+    )
+    if any(re.search(pattern, output, re.IGNORECASE) for pattern in zero_patterns):
+        return 0
+    counts: list[int] = []
+    for pattern in (
+        r"\bRan\s+(\d+)\s+tests?\b",
+        r"\brunning\s+(\d+)\s+tests?\b",
+        r"\b(\d+)\s+passed\b",
+        r"\bTests:\s+.*?\b(\d+)\s+total\b",
+    ):
+        counts.extend(int(match) for match in re.findall(pattern, output, re.IGNORECASE))
+    if 0 in counts:
+        return 0
+    return max(counts) if counts else None
+
+
 def run_shell_check(
     name: str, command: str, cwd: Path, *, timeout_sec: float = 120.0,
     runner: CommandRunner = subprocess.run, log_path: Path | None = None,
@@ -714,6 +741,7 @@ def run_shell_check(
     load_threshold: float | None = None,
     scaled_workers: int | None = None,
     loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
+    allow_zero_tests: bool = False,
 ) -> CheckResult:
     """Run one declared command, persist redacted full output to disk if requested, and return a concise check.
 
@@ -836,6 +864,16 @@ def run_shell_check(
             )))
             if exit_code == 0:
                 exit_code = 125
+    if name == "acceptance" and exit_code == 0:
+        count = detect_test_runner_count(output)
+        if count == 0 and not allow_zero_tests:
+            exit_code = 1
+            summary = (
+                "Zero tests executed (runner reported 0 tests); pass explicit discovery "
+                "(e.g. python3 -m unittest discover -s tests) or --allow-zero-tests if intentional."
+            )
+        elif count is not None:
+            summary = f"Command passed ({count} tests)."
     saved_log: str | None = None
     if log_path is not None and output:
         try:
@@ -898,6 +936,10 @@ def run_verification(
     scaled_workers: int | None = None,
     scope_mode: str | None = None,
     hard_wall_paths: Sequence[str] | None = None,
+    require_acceptance: bool = False,
+    allow_no_acceptance: bool = False,
+    allow_zero_tests: bool = False,
+    default_acceptance_cmd: str | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
@@ -973,7 +1015,7 @@ def run_verification(
     effective_acceptance = (
         fast_acceptance_cmd
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
-        else task.acceptance_cmd
+        else (task.acceptance_cmd or "").strip() or default_acceptance_cmd
     )
     task_repo_key = task.repo_root or task.project
     task_port_offset = (
@@ -981,7 +1023,7 @@ def run_verification(
         if is_port_offset_enabled()
         else None
     )
-    if effective_acceptance:
+    if effective_acceptance and effective_acceptance.strip():
         acc_log = _check_log_path(log_dir, worktree, task.task_id, "verify-acceptance")
         checks.append(run_shell_check(
             "acceptance", effective_acceptance, worktree,
@@ -992,6 +1034,14 @@ def run_verification(
             wall_clock=wall_clock, mono_clock=mono_clock,
             sleep_drift_threshold_sec=sleep_drift_threshold_sec, sleep_guard=True,
             load_threshold=load_threshold, scaled_workers=scaled_workers,
+            allow_zero_tests=allow_zero_tests,
+        ))
+    elif require_acceptance and not allow_no_acceptance:
+        checks.append(CheckResult(
+            name="acceptance", passed=False, command=None, exit_code=1, duration_sec=0.0,
+            summary="Acceptance command required; set --acceptance on the task, configure "
+                    "a project acceptance_cmd, or pass --allow-no-acceptance if intentional.",
+            output_excerpt="",
         ))
     if lint_cmd:
         lint_log = _check_log_path(log_dir, worktree, task.task_id, "verify-lint")
