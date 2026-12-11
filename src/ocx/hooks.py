@@ -455,7 +455,7 @@ def _spawn_pending_ping_flusher(
             child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
         stderr_path = queue_path.with_suffix(".flusher.stderr.log")
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
-        with stderr_path.open("a", encoding="utf-8") as stderr_log:
+        with stderr_path.open("w", encoding="utf-8") as stderr_log:
             return subprocess.Popen(
                 [sys.executable, "-m", "ocx.hooks", "--flush-pings", "--pane", pane_id,
                  "--session", session, "--queue-path", str(queue_path)],

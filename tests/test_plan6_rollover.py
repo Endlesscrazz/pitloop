@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from ocx.rollover import (
     can_execute_clear,
+    default_identity_state_dir,
     default_rollover_state_dir,
     evaluate_rollover_stop,
     get_rollover_status,
@@ -28,27 +29,46 @@ from ocx.rollover import (
 
 class RolloverProfileDirectoryTests(unittest.TestCase):
     def test_profile_directory_and_explicit_override_precedence(self):
-        from ocx.workspace_profiles import WorkspaceProfile, activate_workspace_profile
+        from ocx.workspace_profiles import activate_workspace_profile, resolve_workspace_profile
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             root = Path(tmp)
             os.environ["XDG_DATA_HOME"] = str(root / "xdg")
+            registry = root / "profiles.toml"
+            registry.write_text(f'[profiles.work]\ndb_path = "{root / "custom/pitloop.db"}"\n')
+            os.environ["PITLOOP_PROFILES_PATH"] = str(registry)
             with activate_workspace_profile(None):
                 self.assertEqual(default_rollover_state_dir(), root / "xdg/ocx/rollover")
                 os.environ["PITLOOP_PROFILE"] = "work"
-                self.assertEqual(default_rollover_state_dir(), root / "xdg/pitloop/profiles/work/rollover")
-            profile = WorkspaceProfile(
-                name="custom", match_paths=(), db_path=root / "custom/pitloop.db",
-                config_path=root / "config.json", models_path=root / "models.toml",
-                state_path=root / "state.json", diagnostics_path=root / "diag.jsonl",
-                override_path=root / "override.json",
-            )
+                self.assertEqual(default_rollover_state_dir(), root / "custom/rollover")
+            profile = resolve_workspace_profile(explicit="work")
             with activate_workspace_profile(profile):
                 self.assertEqual(default_rollover_state_dir(), root / "custom/rollover")
                 os.environ["OCX_ROLLOVER_STATE_DIR"] = str(root / "legacy")
                 self.assertEqual(default_rollover_state_dir(), root / "legacy")
                 os.environ["PITLOOP_ROLLOVER_STATE_DIR"] = str(root / "explicit")
                 self.assertEqual(default_rollover_state_dir(), root / "explicit")
+                self.assertEqual(default_identity_state_dir(), root / "explicit")
+
+    def test_birth_identity_root_is_profile_independent_and_explicit_root_wins(self):
+        from ocx.workspace_profiles import activate_workspace_profile, resolve_workspace_profile
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            registry = root / "profiles.toml"
+            registry.write_text(f'[profiles.work]\ndb_path = "{root / "custom/pitloop.db"}"\n')
+            os.environ.update(XDG_DATA_HOME=str(root / "xdg"), PITLOOP_PROFILES_PATH=str(registry))
+            profile = resolve_workspace_profile(explicit="work")
+            with activate_workspace_profile(profile):
+                birth = record_session_identity("birth", role="planner", launch_cwd="/repo")
+                self.assertEqual(default_identity_state_dir(), root / "xdg/ocx/rollover")
+            with activate_workspace_profile(None):
+                self.assertEqual(load_session_identity("birth"), birth)
+            explicit = root / "isolated"
+            other = record_session_identity("birth", role="executor", launch_cwd="/other", state_dir=explicit)
+            self.assertEqual(load_session_identity("birth", state_dir=explicit), other)
+            self.assertEqual(load_session_identity("birth"), birth)
+            self.assertFalse((root / "custom/rollover/identities").exists())
 
 
 class SessionIdentityTests(unittest.TestCase):

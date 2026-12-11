@@ -158,6 +158,91 @@ if args[:2] == ["pane", "run"]:
                 self.assertEqual(json.loads(path.read_text())["phase"], "HANDOFF_REQUESTED")
         self.assertFalse((self.root / "xdg/ocx/rollover").exists())
 
+    def test_profile_env_and_activation_resolve_the_same_custom_directory(self):
+        script = '''
+from ocx.rollover import default_rollover_state_dir
+from ocx.workspace_profiles import activate_workspace_profile, resolve_workspace_profile
+print(default_rollover_state_dir())
+with activate_workspace_profile(resolve_workspace_profile(explicit="work")):
+    print(default_rollover_state_dir())
+'''
+        result = subprocess.run(
+            [sys.executable, "-c", script], env={**self.env, "PITLOOP_PROFILE": "work"},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [str(self.root / "work/rollover")] * 2)
+
+    def test_birth_identity_keeps_matched_profile_after_cd_to_worktree_or_tmp(self):
+        config = self.root / "work-config.json"
+        config.write_text(json.dumps({"shunt": {"enabled": True}}))
+        other_config = self.root / "personal-config.json"
+        other_config.write_text(json.dumps({"shunt": {"enabled": False}, "rollover": {"enabled": False}}))
+        self.registry.write_text(
+            f'[profiles.work]\nmatch_paths = ["{self.workspace}"]\n'
+            f'db_path = "{self.root / "work/pitloop.db"}"\nconfig_path = "{config}"\n'
+            f'[profiles.personal]\nmatch_paths = ["/tmp"]\n'
+            f'db_path = "{self.root / "personal/pitloop.db"}"\nconfig_path = "{other_config}"\n'
+        )
+        large_file = self.workspace / "large.txt"
+        large_file.write_text("line\n" * 401)
+        worktree = self.workspace / ".claude/worktrees/task-1"
+        worktree.mkdir(parents=True)
+        canonical = self.root / "xdg/ocx/rollover"
+        owned = self.root / "work/rollover"
+        for name, moved_cwd in (("worktree", worktree), ("tmp", Path("/tmp"))):
+            with self.subTest(cwd=moved_cwd):
+                sid = f"birth-{name}"
+                payload = {"session_id": sid, "cwd": str(self.workspace)}
+                start = self.cli("hook", "--event", "session-start", "--harness", "claude", payload=payload)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                identity_path = canonical / "identities" / f"{sid}.json"
+                original = identity_path.read_bytes()
+                identity = json.loads(original)
+                self.assertEqual(identity["role"], "planner")
+                self.assertEqual(identity["launch_cwd"], str(self.workspace))
+                payload["cwd"] = str(moved_cwd)
+                pre_tool = self.cli(
+                    "hook", "--event", "pre-tool", "--harness", "claude",
+                    payload={**payload, "tool_name": "Read", "tool_input": {"file_path": str(large_file)}},
+                )
+                self.assertEqual(pre_tool.returncode, 0, pre_tool.stderr)
+                # Only the birth profile enables planner shunting. A worker role,
+                # or re-selection by /tmp, would silently allow this whole-file read.
+                self.assertEqual(json.loads(pre_tool.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                for event in ("subagent-start", "subagent-stop"):
+                    agent = self.cli(
+                        "hook", "--event", event, "--harness", "claude",
+                        payload={**payload, "agent_id": "child"},
+                    )
+                    self.assertEqual(agent.returncode, 0, agent.stderr)
+                    if event == "subagent-start":
+                        active = json.loads((owned / "subagents" / sid / "child.json").read_text())
+                        self.assertEqual(active["agent_id"], "child")
+                stop = self.cli(
+                    "hook", "--event", "stop", "--harness", "claude", "--no-clear", payload={**payload, "pct": 60},
+                )
+                self.assertEqual(stop.returncode, 0, stop.stderr)
+                self.assertEqual(json.loads(stop.stdout)["decision"], "block")
+                status = json.loads((owned / "sessions" / f"{sid}.json").read_text())
+                self.assertEqual(status["phase"], "HANDOFF_REQUESTED")
+                staged = self.cli(
+                    "hook", "--event", "stop", "--harness", "claude", "--no-clear", payload={**payload, "pct": 60},
+                )
+                self.assertEqual(staged.returncode, 0, staged.stderr)
+                markers = list((owned / "pending").glob("*.json"))
+                self.assertTrue(markers)
+                for path in markers:
+                    owner = json.loads(path.read_text())
+                    self.assertEqual(owner["profile"], "work")
+                    self.assertEqual(owner["cwd"], str(self.workspace))
+                    self.assertEqual(owner["from_session"], sid)
+                self.assertEqual(identity_path.read_bytes(), original)
+                self.assertFalse((owned / "identities").exists())
+                self.assertFalse((self.root / "personal/rollover").exists())
+                self.assertFalse((canonical / "pending").exists())
+                self.assertFalse(list((canonical / "sessions").glob("*.json")))
+
     def pane_clear(self, **env):
         evaluate_rollover_stop("old", context_pct=60, state_dir=self.state)
         evaluate_rollover_stop("old", context_pct=60, state_dir=self.state)
@@ -209,6 +294,8 @@ if args[:2] == ["pane", "run"]:
         queue = self.root / "pings.json"
         message = "[pitloop] sample/task-1 R1 APPROVE (blockers=0 notes=2) -> ready_to_merge"
         self.assertTrue(enqueue_pending_planner_ping("w1:p1", "side", message, queue_path=queue))
+        stderr_log = queue.with_suffix(".flusher.stderr.log")
+        stderr_log.write_text("X" * 70_000)
         environment = {**self.env, "OCX_DISABLE_PLANNER_NOTIFY": "0"}
         child = _spawn_pending_ping_flusher("w1:p1", "side", queue, environment)
         self.assertIsNotNone(child)
@@ -219,6 +306,8 @@ if args[:2] == ["pane", "run"]:
                 child.kill()
             child.wait()
         self.assertEqual(json.loads(queue.read_text()), [])
+        self.assertLess(stderr_log.stat().st_size, 64 * 1024)
+        self.assertNotIn("X", stderr_log.read_text())
         self.assertEqual(self.calls()[-1], ["--session", "side", "agent", "prompt", "w1:p1", message])
 
     def test_flusher_reports_failed_delivery_and_keeps_queue(self):

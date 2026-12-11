@@ -64,6 +64,27 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         self.assertEqual(self.consume()["herdr_session"], "work")
         self.assertEqual(json.loads(sibling.read_text()), foreign)
 
+    def test_corrupt_markers_are_pruned_without_deleting_foreign_valid_owner(self):
+        for pane_body, mtime, pane_survives in (
+            ("{bad-json", 100, True),
+            ("{bad-json", -2000, False),
+            (json.dumps({"profile": "personal", "ts": 100}), -2000, True),
+        ):
+            with self.subTest(pane_body=pane_body, mtime=mtime):
+                pane, cwd = self.paths
+                pane.write_text(pane_body)
+                os.utime(pane, (mtime, mtime))
+                cwd.write_text("[not-an-object")
+                foreign_key = harness_hooks._pending_keys(
+                    self.owner["cwd"], "", profile="personal", harness="codex",
+                )[0]
+                foreign_cwd = self.pending / f"{foreign_key}.json"
+                foreign_cwd.write_text("{foreign-corrupt")
+                self.assertIsNone(self.consume())
+                self.assertEqual(pane.exists(), pane_survives)
+                self.assertFalse(cwd.exists())
+                self.assertEqual(foreign_cwd.read_text(), "{foreign-corrupt")
+
     def test_realpath_cwd_and_default_optional_owners(self):
         alias = self.root / "alias"
         alias.symlink_to(self.root, target_is_directory=True)

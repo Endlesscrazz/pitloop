@@ -158,11 +158,10 @@ def resolve_session_identity(
     cwd: str | None = None, persist: bool = False, now_epoch: float | None = None,
 ) -> SessionIdentity:
     """Resolve immutable birth identity, with explicit worker launch roles first."""
-    root = default_rollover_state_dir() if state_dir is None else state_dir
     session_id = _extract_session_id(payload)
     explicit_role = (env.get("OCX_ROLE") or "").strip().lower()
     if explicit_role not in ("executor", "critic", "delegate") and session_id:
-        existing = load_session_identity(session_id, state_dir=root)
+        existing = load_session_identity(session_id, state_dir=state_dir)
         if existing is not None:
             return existing
     launch_cwd = _extract_launch_cwd(payload, env, fallback_cwd=cwd)
@@ -172,7 +171,7 @@ def resolve_session_identity(
     if persist and session_id:
         try:
             recorded = record_session_identity(
-                session_id, role=role, launch_cwd=launch_cwd, state_dir=root, now_epoch=now_epoch,
+                session_id, role=role, launch_cwd=launch_cwd, state_dir=state_dir, now_epoch=now_epoch,
             )
         except (OSError, ValueError):
             pass  # Keep the banner available when identity persistence fails.
@@ -787,9 +786,18 @@ def _consume_pending_handoff_locked(
             continue
         try:
             data = json.loads(candidate.read_text(encoding="utf-8"))
-        except Exception:
+        except ValueError:
+            data = None
+        except OSError:
             continue
         if not isinstance(data, dict):
+            # Cwd keys include profile/harness/workspace ownership. Pane keys are
+            # shared across those owners, so retain undecidable recent garbage.
+            try:
+                if key.startswith("cwd-") or now - candidate.stat().st_mtime > _PENDING_TTL_SEC:
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
             continue
         if not _pending_owner_matches(
             data, cwd=cwd, profile=profile, herdr_session=herdr_session, harness=harness,
@@ -946,7 +954,7 @@ def handle_rollover_event(
     eff_pending_dir = pending_dir if pending_dir is not None else default_pending_rollover_dir(eff_state_dir)
     cwd = _extract_cwd(payload, eff_env)
     identity = resolve_session_identity(
-        payload, eff_env, state_dir=eff_state_dir, cwd=cwd,
+        payload, eff_env, state_dir=state_dir, cwd=cwd,
         persist=(norm_event == "session-start"), now_epoch=now_epoch,
     )
     if identity.role == "delegate":
@@ -972,7 +980,7 @@ def handle_rollover_event(
     if _is_excluded_cwd(launch_cwd, exclude_paths, eff_env):
         return {}
     if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
-        persisted = load_session_identity(identity.session_id, state_dir=eff_state_dir) if identity.session_id else None
+        persisted = load_session_identity(identity.session_id, state_dir=state_dir) if identity.session_id else None
         if (persisted is not None and identity.role != "planner") or (
             (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic", "delegate")
         ):

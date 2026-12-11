@@ -32,21 +32,28 @@ DEFAULT_HANDOFF_TIMEOUT_SEC = 600.0
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def default_rollover_state_dir() -> Path:
+def default_identity_state_dir() -> Path:
+    """Keep globally unique birth identities reachable before profile selection."""
     env_dir = (os.environ.get("PITLOOP_ROLLOVER_STATE_DIR") or os.environ.get("OCX_ROLLOVER_STATE_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    from .workspace_profiles import get_active_workspace_profile
-
-    profile = get_active_workspace_profile()
-    if profile is not None:
-        return profile.db_path.parent / "rollover"
     xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
-    profile_name = (os.environ.get("PITLOOP_PROFILE") or "").strip()
-    if profile_name:
-        return base / "pitloop" / "profiles" / _safe_key(profile_name) / "rollover"
     return base / "ocx" / "rollover"
+
+
+def default_rollover_state_dir() -> Path:
+    if (os.environ.get("PITLOOP_ROLLOVER_STATE_DIR") or os.environ.get("OCX_ROLLOVER_STATE_DIR") or "").strip():
+        return default_identity_state_dir()
+    from .workspace_profiles import get_active_workspace_profile, resolve_workspace_profile
+
+    profile = get_active_workspace_profile()
+    profile_name = (os.environ.get("PITLOOP_PROFILE") or "").strip()
+    if profile is None and profile_name:
+        profile = resolve_workspace_profile(explicit=profile_name)
+    if profile is not None:
+        return profile.db_path.parent / "rollover"
+    return default_identity_state_dir()
 
 
 def _safe_key(value: str) -> str:
@@ -127,7 +134,7 @@ def load_session_identity(
     session_id: str, *, state_dir: Path | None = None,
 ) -> SessionIdentity | None:
     """Read birth identity without creating state directories or lock files."""
-    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    root = default_identity_state_dir() if state_dir is None else Path(state_dir)
     try:
         data = _read_json(root / "identities" / f"{_safe_key(session_id)}.json")
         role = data.get("role")
@@ -154,7 +161,7 @@ def record_session_identity(
     now_epoch: float | None = None,
 ) -> SessionIdentity:
     """Freeze session birth identity once, independently of rollover transitions."""
-    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    root = default_identity_state_dir() if state_dir is None else Path(state_dir)
     with _session_lock(root, session_id):
         existing = load_session_identity(session_id, state_dir=root)
         if existing is not None:
