@@ -85,30 +85,76 @@ uv tool install git+https://github.com/Endlesscrazz/pitloop.git
 pitloop --help
 ```
 
-Or run directly from a local clone:
+Or install from a local clone:
 
 ```bash
 git clone https://github.com/Endlesscrazz/pitloop.git
 cd pitloop
-PYTHONPATH=src python3 -m pitloop --help
+uv tool install .
+pitloop --help
 ```
 
-### 2. Cut, Verify & Review a Task
+### 2. Bootstrap a Profile, Then Cut, Commit, Verify & Review
+
+Create a starter profile from an absent directory. Add `--dry-run` to preview without writing files.
 
 ```bash
-# Cut an isolated worktree with strict path scope and acceptance command
-pitloop cut add-pkce --repo . --project my-app --goal "Add PKCE verifier" --tier 2 \
-  --allow src/auth/ --allow tests/test_auth.py --acceptance "python3 -m unittest"
-
-# Stage 1: deterministic verify (clean tree, diff secret scan, deleted-test guard, tests)
-pitloop verify add-pkce --project my-app
-
-# Stage 2: opposite-vendor critic reading REVIEW.md from base_commit (hard 2-round cap)
-pitloop review add-pkce --project my-app --enforce-opposite-vendor --require-coverage
-
-# Merge onto a wave branch and remove the worktree cleanly
-pitloop clean add-pkce --project my-app --into wave/v1-auth
+pitloop profile init ./my-profile --preset solo --home "$HOME" --apply
 ```
+
+`profile.toml` controls profile adoption. The generated `topology.toml`, `worktree.toml`, and rollover hook JSON are
+`template_only`: they are not compiled into runtime configuration. Runtime installation reports models, rules, and skills
+separately when the source profile includes them. Existing `profile.toml` is preserved unless you pass `--force`.
+
+For a complete manual example, create a small repository. Git must have your name and email configured.
+
+```bash
+mkdir pitloop-demo
+cd pitloop-demo
+git init -b main
+mkdir tests
+printf '.claude/\n__pycache__/\n' > .gitignore
+printf 'VALUE = 1\n' > app.py
+printf 'Check correctness and test coverage.\n' > REVIEW.md
+cat > tests/test_app.py <<'PYTEST'
+import unittest
+from app import VALUE
+
+class ValueTests(unittest.TestCase):
+    def test_positive(self):
+        self.assertGreater(VALUE, 0)
+PYTEST
+git add .gitignore app.py tests/test_app.py REVIEW.md
+git commit -m "Add demo app and test"
+REPO_ROOT="$PWD"
+
+pitloop cut add-value --repo . --project demo --goal "Set the demo value to 2" --tier 2 \
+  --allow app.py --allow tests/test_app.py \
+  --worktree "$REPO_ROOT/.claude/worktrees/add-value" \
+  --acceptance "python3 -m unittest discover -s tests"
+
+# Enter the worktree printed by cut (the explicit path above).
+cd "$REPO_ROOT/.claude/worktrees/add-value"
+printf 'VALUE = 2\n' > app.py
+python3 -m unittest discover -s tests
+git diff
+git add app.py
+git commit -m "Set demo value to 2"
+
+pitloop verify add-value --project demo
+pitloop review add-value --project demo
+
+# After review passes, merge from the main checkout before cleanup.
+cd "$REPO_ROOT"
+git checkout main
+git merge --no-ff ocx/add-value -m "Merge add-value"
+pitloop clean add-value --project demo --into main
+```
+
+`verify` checks committed `base..HEAD` changes and requires a clean worktree. Commit your edits before verification.
+Tier 1 skips the AI critic after deterministic verification. Tier 2 allows two review rounds; Tier 3 allows three.
+A lower configured cap still applies. Tier 2/3 review needs a working critic harness; fix blockers and commit before retrying.
+`clean --into main` verifies merge ancestry. It does not perform the merge.
 
 ### 3. Run a Bounded Unattended Wave (Dry-Run First)
 
@@ -121,6 +167,28 @@ pitloop catchup
 ```
 
 ---
+
+## How `pitloop learn` Works (End-to-End Lifecycle)
+
+Review blockers repeated across at least two tasks become lesson proposals. Reviews mine them automatically;
+`pitloop learn --mine` also runs mining manually.
+
+```bash
+pitloop learn --mine
+pitloop learn --list --status proposed
+# Replace 7 with a proposed lesson ID after checking its scope and wording.
+pitloop learn --approve 7
+pitloop learn --match --repo demo --paths app.py
+pitloop learn --prune --days 60
+```
+
+Approval updates the local database. Future matching `cut` commands inject the approved lesson into the worker prompt.
+Matching uses the project, paths, and domain. A verbatim `--prompt-file` reports matches but delivers no lessons;
+it records no exposure and earns no catch credit. Successfully delivered lessons earn catch credit once a clean review passes,
+provided their blocker category did not recur during the task's reviews.
+
+`--prune` previews stale or zero-catch retirement candidates. Use `--prune --days 60 --apply` to retire eligible lessons.
+Some prose rules require review rather than automatic retirement. Retired lessons stop matching future tasks.
 
 ## How It Works
 

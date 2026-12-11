@@ -218,7 +218,8 @@ def _apply_auto_mw_on_cut(
                         skill_names.append(sk_name)
                         lines.append(f"- Skill: `{sk_name}` ({sk_path})")
 
-        lesson_ids: list[str] = []
+        matched_ids: list[str] = []
+        lesson_lines: list[tuple[int, int]] = []
         if over_budget():
             skipped.append("lessons")
         else:
@@ -256,31 +257,34 @@ def _apply_auto_mw_on_cut(
                 skipped.append("lessons")
             else:
                 matched_lessons = matched_lessons[:_AUTO_MW_MAX_LESSONS]
-                if matched_lessons:
-                    try:
-                        record_task_lessons(
-                            machine.connection, project=task.project, task_id=task.task_id,
-                            lesson_ids=[les["lesson_id"] for les in matched_lessons],
-                        )
-                    except Exception as exc:
-                        _auto_mw_diagnostic(
-                            "auto_mw_cut_record_error", f"{type(exc).__name__}: {exc}",
-                            diagnostic=diagnostic, command="cut", project=task.project, task_id=task.task_id,
-                        )
                 for les in matched_lessons:
                     l_kind = str(les.get("kind") or "lesson")
                     l_sum = str(les.get("summary") or "").strip()[:140]
-                    lesson_ids.append(str(les.get("lesson_id") or ""))
+                    matched_ids.append(str(les.get("lesson_id") or ""))
                     if l_sum:
+                        lesson_lines.append((len(lines), les["lesson_id"]))
                         lines.append(f"- Lesson [{l_kind}]: {l_sum}")
 
         prompt_injected = False
+        delivered_ids: list[int] = []
         if lines and not verbatim_prompt and prompt_path.is_file():
             cur_text = prompt_path.read_text(encoding="utf-8")
             if _AUTO_MW_MARKER not in cur_text:
                 block = f"\n\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:_AUTO_MW_MAX_LINES]) + "\n"
                 prompt_path.write_text(cur_text.rstrip() + block, encoding="utf-8")
                 prompt_injected = True
+                delivered_ids = [lid for index, lid in lesson_lines if index < _AUTO_MW_MAX_LINES]
+        if prompt_injected and delivered_ids:
+            try:
+                record_task_lessons(
+                    machine.connection, project=task.project, task_id=task.task_id,
+                    lesson_ids=delivered_ids,
+                )
+            except Exception as exc:
+                _auto_mw_diagnostic(
+                    "auto_mw_cut_record_error", f"{type(exc).__name__}: {exc}",
+                    diagnostic=diagnostic, command="cut", project=task.project, task_id=task.task_id,
+                )
 
         mw_ms = elapsed_ms()
         info: dict[str, Any] = {
@@ -289,7 +293,9 @@ def _apply_auto_mw_on_cut(
             "budget_ms": budget_ms,
             "budget_exceeded": bool(skipped) or mw_ms > budget_ms,
             "skills": skill_names,
-            "lessons": lesson_ids,
+            "matched_lessons": matched_ids,
+            "delivered_lessons": [str(lid) for lid in delivered_ids],
+            "lessons": [str(lid) for lid in delivered_ids],
             "prompt_injected": prompt_injected,
         }
         if verbatim_prompt:

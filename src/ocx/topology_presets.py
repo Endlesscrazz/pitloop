@@ -152,6 +152,19 @@ def render_topology_toml(preset: str, *, runtime: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def render_starter_profile_toml(preset: str, *, runtime: str | None = None) -> str:
+    """Render a portable adoption manifest without enabling optional integrations."""
+    effective = resolve_runtime(preset, runtime)
+    return (
+        f'[profile]\nname = "{preset}"\n\n'
+        '[workspace]\nroot = "${HOME}/workspace"\n\n'
+        f'[runtime]\ndefault = "{effective}"\n\n'
+        '[hygiene]\nenabled = true\n\n'
+        '[adoption]\nmanage_claude_md = false\nmanage_agents_md = false\n'
+        'manage_gemini_md = false\n'
+    )
+
+
 def render_worktree_toml(preset: str) -> str:
     """Render a portable starter worktree.toml (flat keys, as the provisioner expects)."""
     _check_preset(preset)

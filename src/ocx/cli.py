@@ -915,6 +915,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--dry-run", action="store_true", help="Report planned config updates without writing files")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "doctor":
+            command.add_argument("--headless", action="store_true", help="Exit successfully when core headless checks pass, regardless of optional integrations")
             command.add_argument("--harnesses", default=_DOCTOR_DEFAULT_HARNESSES, help="Comma-separated harnesses to audit (workspace audit checks installed harnesses unless this differs from the default)")
             command.add_argument("--home-dir", type=lambda v: Path(v).expanduser(), help="Override home directory")
             command.add_argument("--agents-dir", type=lambda v: Path(v).expanduser(), help="Override canonical ~/.agents directory")
@@ -990,7 +991,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             p_init.add_argument("--from", dest="profile_dir", type=lambda v: Path(v).expanduser(), help="Source profile directory")
             p_init.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Target home directory override")
             p_init.add_argument("--apply", action="store_true", help="Apply profile changes (default is dry-run)")
-            p_init.add_argument("--preset", choices=("solo", "team", "fleet"), default=None, help="Write starter topology.toml and worktree.toml from a community preset on --apply")
+            p_init.add_argument("--dry-run", action="store_true", help="Preview source creation and runtime installation without writes")
+            p_init.add_argument("--force", action="store_true", help="Replace existing preset source files, including profile.toml")
+            p_init.add_argument("--preset", choices=("solo", "team", "fleet"), default=None, help="Bootstrap profile.toml and starter templates on --apply; templates do not configure runtime")
             p_init.add_argument("--runtime", choices=("tmux", "herdr", "headless"), default=None, help="Runtime for the preset topology (requires --preset)")
             p_init.add_argument("--rollover-hooks", dest="rollover_hooks", action="store_true", default=None, help="Write the starter Claude rollover hook template (default with --preset)")
             p_init.add_argument("--no-rollover-hooks", dest="no_rollover_hooks", action="store_true", default=False, help="Skip the starter Claude rollover hook template")
@@ -1360,6 +1363,21 @@ def _status(arguments: argparse.Namespace) -> int:
         if arguments.project is None or task.get("project") == arguments.project
     ]
     tasks.sort(key=lambda task: STATE_PRIORITY.get(task.get("state"), 4))
+    awaiting_review = set()
+    if arguments.db.is_file():
+        with contextlib.closing(sqlite3.connect(
+            f"{arguments.db.resolve().as_uri()}?mode=ro", uri=True,
+        )) as conn:
+            awaiting_review = set(conn.execute(
+                "SELECT project, task_id FROM tasks WHERE state = 'verifying'"
+            ))
+    tasks = [
+        {**task, "display_state": "awaiting_review",
+         "lifecycle_state": "verifying",
+         "next_step": f"pitloop review {task['task_id']} --project {task['project']}"}
+        if task.get("state") == "verifying" or (task.get("project"), task.get("task_id")) in awaiting_review else task
+        for task in tasks
+    ]
     raw_goals = state.get("goals")
     goals = [
         g for g in (raw_goals if isinstance(raw_goals, list) else [])
@@ -1368,9 +1386,11 @@ def _status(arguments: argparse.Namespace) -> int:
     if arguments.json:
         counts = {name: 0 for name in ("needs_you", "ready_to_merge", "running", "failed")}
         for task in tasks:
-            if task.get("state") in counts:
-                counts[task["state"]] += 1
-        out = {**state, "tasks": tasks, "counts": counts}
+            label = task.get("display_state", task.get("state"))
+            if label in counts:
+                counts[label] += 1
+        out = {**state, "tasks": tasks, "counts": counts,
+               "awaiting_review_count": sum(task.get("display_state") == "awaiting_review" for task in tasks)}
         if active_override is not None:
             out["active_override"] = active_override.to_dict()
         if goals:
@@ -1401,9 +1421,9 @@ def _status(arguments: argparse.Namespace) -> int:
     if tasks:
         rows = [("STATE", "PROJECT", "TASK", "EXECUTOR", "SUMMARY")]
         rows.extend(
-            tuple(str(task.get(key) or "") for key in (
-                "state", "project", "task_id", "executor", "summary"
-            ))
+            (str(task.get("display_state", task.get("state")) or ""),
+             str(task.get("project") or ""), str(task.get("task_id") or ""),
+             str(task.get("executor") or ""), str(task.get("next_step", task.get("summary")) or ""))
             for task in tasks
         )
         widths = [max(len(row[index]) for row in rows) for index in range(4)]
@@ -4832,16 +4852,51 @@ def _catchup(arguments: argparse.Namespace) -> int:
             since_hours=arguments.since_hours,
             drift_summary=drift_dict,
         )
+        awaiting = [
+            {"project": row[0], "task_id": row[1], "display_state": "awaiting_review",
+             "next_step": f"pitloop review {row[1]} --project {row[0]}"}
+            for row in machine.connection.execute(
+                "SELECT project, task_id FROM tasks WHERE state = 'verifying' ORDER BY project, task_id"
+            )
+        ]
+        proposed_count = machine.connection.execute(
+            "SELECT COUNT(*) FROM lessons WHERE status = 'proposed'"
+        ).fetchone()[0]
+    awaiting_by_project: dict[str, int] = {}
+    for task in awaiting:
+        awaiting_by_project[task["project"]] = awaiting_by_project.get(task["project"], 0) + 1
+    brief = replace(brief, wave_pulse=tuple(
+        replace(pulse, running=pulse.running - awaiting_by_project.get(pulse.project, 0))
+        for pulse in brief.wave_pulse
+    ))
+    review_lines = [f"awaiting_review ({len(awaiting)})"] + [
+        f"  {task['project']}/{task['task_id']} -> {task['next_step']}" for task in awaiting
+    ]
+    if proposed_count:
+        review_lines.append(
+            f"{proposed_count} proposed lesson(s) awaiting review -> pitloop learn --list --status proposed"
+        )
+
     if arguments.visual is not None:
+        import html
+
         arguments.visual.parent.mkdir(parents=True, exist_ok=True)
-        arguments.visual.write_text(render_catchup_html(brief), encoding="utf-8")
+        review_html = "<section><pre>" + html.escape("\n".join(review_lines)) + "</pre></section>"
+        arguments.visual.write_text(
+            render_catchup_html(brief).replace("</body>", review_html + "</body>"), encoding="utf-8",
+        )
     if arguments.json:
         out = brief.to_dict()
+        out["awaiting_review"] = awaiting
+        out["proposed_lessons"] = proposed_count
+        for pulse in out["wave_pulse"]:
+            pulse["awaiting_review"] = awaiting_by_project.get(pulse["project"], 0)
         if arguments.visual is not None:
             out["visual_path"] = str(arguments.visual)
         print(json.dumps(out, ensure_ascii=False))
     else:
         print(render_catchup_text(brief))
+        print("\n".join(review_lines))
         if arguments.visual is not None:
             print(f"\nVisual executive catch-up written to: {arguments.visual}")
     return 0
@@ -5138,14 +5193,59 @@ def _doctor(arguments: argparse.Namespace) -> int:
         harnesses=targets,
         live_mcp=arguments.live_mcp,
     )
+    core_checks = []
+    try:
+        git_probe = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5)
+        core_checks.append({"check": "git", "passed": git_probe.returncode == 0,
+                            "detail": git_probe.stdout.strip() or git_probe.stderr.strip()})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        core_checks.append({"check": "git", "passed": False, "detail": str(exc)})
+    core_checks.append({"check": "python", "passed": sys.version_info >= (3, 11),
+                        "detail": sys.version.split()[0]})
+
+    def writable_parent(path: Path) -> bool:
+        parent = path.expanduser().resolve().parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+
+    try:
+        load_config(getattr(arguments, "config_path", None))
+        config_path = getattr(arguments, "config_path", None) or default_config_path()
+        config_ok = config_path.exists() or writable_parent(config_path)
+        core_checks.append({"check": "local_config", "passed": config_ok,
+                            "detail": "Config loads; defaults apply when absent" if config_ok else "Config parent is not writable"})
+    except (OSError, ValueError) as exc:
+        core_checks.append({"check": "local_config", "passed": False, "detail": str(exc)})
+    try:
+        db_uri = f"{arguments.db.resolve().as_uri()}?mode=ro" if arguments.db.exists() else ":memory:"
+        with contextlib.closing(sqlite3.connect(db_uri, uri=arguments.db.exists())) as conn:
+            db_ok = conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        db_ok = db_ok and writable_parent(arguments.db)
+        core_checks.append({"check": "local_db", "passed": db_ok,
+                            "detail": str(arguments.db) if arguments.db.exists() else "SQLite ready; local DB created on first command"})
+    except (OSError, sqlite3.Error) as exc:
+        core_checks.append({"check": "local_db", "passed": False, "detail": str(exc)})
+    report["core_checks"] = core_checks
+    report["headless_ready"] = all(check["passed"] for check in core_checks)
+    report["optional_integrations_healthy"] = report["healthy"]
+    report["healthy"] = report["healthy"] and report["headless_ready"]
     if arguments.json:
         print(json.dumps(report, ensure_ascii=False))
     else:
         status = "HEALTHY" if report["healthy"] else "DRIFT_DETECTED"
-        print(f"OCX Doctor [{status}] · {report['summary']}")
+        print(f"PITLOOP Doctor [{status}] · {report['summary']}")
+        ready = "READY" if report["headless_ready"] else "NOT READY"
+        print(f"Core headless workflow [{ready}]")
+        for chk in core_checks:
+            mark = "ok" if chk["passed"] else "FAIL"
+            print(f"  [{mark:4s}] {chk['check']} · {chk['detail']}")
+        print("Optional multi-harness / Herdr UI integrations (separate from core headless readiness)")
         for chk in report["checks"]:
             mark = "ok" if chk["passed"] else "FAIL"
             print(f"  [{mark:4s}] {chk['harness']:9s} · {chk['check']:15s} · {chk['detail']}")
+    if arguments.headless:
+        return 0 if report["headless_ready"] else 1
     return 0 if report["healthy"] else 1
 
 
@@ -5436,6 +5536,15 @@ def _workspace_profile_action(arguments: argparse.Namespace) -> int:
     raise ProfileError(f"Unknown profile action: {action}")
 
 
+def _profile_install_summary(result: dict[str, Any]) -> None:
+    for item in result["source_actions"]:
+        print(f"  [source {item['action']}] {item['kind']} · {item['path']}")
+    mode = "installed targets" if result["applied"] else "planned targets"
+    print(f"Runtime-installed files: {len(result['runtime_files'])} ({mode})")
+    for rel in result["template_only"]:
+        print(f"  [template_only] {rel} · source template; not compiled into runtime config")
+
+
 def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
     if action in ("add", "list", "which", "remove"):
@@ -5471,10 +5580,11 @@ def _profile(arguments: argparse.Namespace) -> int:
         result = init_profile(
             source_dir,
             home_dir=arguments.home_dir,
-            apply=bool(arguments.apply),
+            apply=bool(arguments.apply) and not bool(arguments.dry_run),
             preset=arguments.preset,
             runtime=arguments.runtime,
             include_rollover_hooks=include_hooks,
+            force=bool(arguments.force),
         )
         if arguments.json:
             print(json.dumps(result, ensure_ascii=False))
@@ -5484,6 +5594,7 @@ def _profile(arguments: argparse.Namespace) -> int:
                 f"Profile init [{mode}] · source={result['profile_source']} · "
                 f"planned={len(result['planned_actions'])} skipped={len(result['skipped_actions'])}"
             )
+            _profile_install_summary(result)
             for item in result["planned_actions"]:
                 reason = f" ({item['reason']})" if item.get("reason") else ""
                 print(f"  [{item['action']:9s}] {item['kind']:14s} · {item['path']}{reason}")
@@ -5501,6 +5612,7 @@ def _profile(arguments: argparse.Namespace) -> int:
                 f"Profile sync [{mode}] · source={result['profile_source']} · "
                 f"planned={len(result['planned_actions'])} skipped={len(result['skipped_actions'])}"
             )
+            _profile_install_summary(result)
             for item in result["planned_actions"]:
                 reason = f" ({item['reason']})" if item.get("reason") else ""
                 print(f"  [{item['action']:9s}] {item['kind']:14s} · {item['path']}{reason}")
@@ -6425,7 +6537,7 @@ def _learn(arguments: argparse.Namespace) -> int:
             print(json.dumps({"lessons": rows, "count": len(rows)}, ensure_ascii=False))
         else:
             if not rows:
-                print("No lessons found.")
+                print("No lessons found. Next: pitloop learn --mine proposes repeated review blockers for approval.")
             for row in rows:
                 scope = " · ".join(str(row[k]) for k in ("repo", "path_glob", "domain") if row.get(k))
                 print(
@@ -6469,7 +6581,7 @@ def _learn(arguments: argparse.Namespace) -> int:
                 print(json.dumps({"matches": matches}, ensure_ascii=False))
             else:
                 if not matches:
-                    print("No matching approved lessons.")
+                    print("No matching approved lessons. Next: pitloop learn --list --status proposed, then --approve ID for future cuts.")
                 for item in matches:
                     print(f"  [#{item['lesson_id']} {item['kind']}/{item['tier']}] {item['summary']}")
             return 0
@@ -6488,7 +6600,7 @@ def _learn(arguments: argparse.Namespace) -> int:
                 ))
             else:
                 if not candidates:
-                    print("No stale lessons to prune or review.")
+                    print("No stale lessons to prune or review. Next: pitloop learn --list --status approved to inspect catches from clean reviews.")
                 for item in candidates:
                     if not applying:
                         tag = "dry-run"
@@ -6503,7 +6615,7 @@ def _learn(arguments: argparse.Namespace) -> int:
             print(json.dumps({"proposals": proposals}, ensure_ascii=False))
         else:
             if not proposals:
-                print("No repeated review blockers (>=2 tasks) to propose.")
+                print("No repeated review blockers (>=2 tasks) to propose. Next: review more tasks, then pitloop learn --mine and --approve ID.")
             for item in proposals:
                 print(
                     f"  [#{item['lesson_id']} {item['kind']} · seen {item['evidence_count']}x] "

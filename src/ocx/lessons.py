@@ -271,7 +271,11 @@ def attribute_task_lesson_catches(
     conn: sqlite3.Connection, *, project: str, task_id: str,
     blocker_categories: Sequence[str] | None = None, now_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Attribute each injection once, using blocker history from every review round."""
+    """Credit ledgered prompt deliveries once, using every review round's blockers.
+
+    Only IDs in the task_lessons delivery ledger qualify. Matching results
+    are not queried for attribution.
+    """
     result: dict[str, Any] = {"caught": [], "recurred": []}
     if not ensure_lessons_decay_schema(conn) or not ensure_task_lessons_schema(conn):
         return result

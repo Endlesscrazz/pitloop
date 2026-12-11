@@ -246,6 +246,52 @@ class RolloverHookTests(unittest.TestCase):
 
 
 class InitProfilePresetTests(unittest.TestCase):
+    def test_force_reports_only_different_source_files_as_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile, home = root / "profile", root / "home"
+            init_profile(profile, home_dir=home, preset="solo", apply=True)
+            preview = init_profile(profile, home_dir=home, preset="solo", force=True)
+            self.assertTrue(all(item["action"] == "unchanged" for item in preview["source_actions"]))
+            topology = profile / "topology.toml"
+            original = topology.read_text()
+            topology.write_text(original + "\n# User change\n")
+            preview = init_profile(profile, home_dir=home, preset="solo", force=True)
+            self.assertEqual({item["file"]: item["action"] for item in preview["source_actions"]}, {
+                "profile.toml": "unchanged", "topology.toml": "update",
+                "worktree.toml": "unchanged", "hooks/claude-rollover-hooks.json": "unchanged",
+            })
+            self.assertIn("# User change", topology.read_text())
+            applied = init_profile(profile, home_dir=home, preset="solo", force=True, apply=True)
+            self.assertEqual(applied["source_actions"], preview["source_actions"])
+            self.assertEqual(topology.read_text(), original)
+
+    def test_absent_directory_bootstraps_every_preset_without_preview_writes(self) -> None:
+        for preset in VALID_TOPOLOGY_PRESETS:
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                profile, home = root / "nested" / "profile", root / "home"
+                dry = init_profile(profile, home_dir=home, preset=preset)
+                self.assertTrue(dry["validation"]["valid"])
+                self.assertEqual(len(dry["template_only"]), 3)
+                self.assertEqual(dry["runtime_files"], [])
+                self.assertFalse(profile.exists())
+                self.assertFalse(home.exists())
+                applied = init_profile(profile, home_dir=home, preset=preset, apply=True)
+                self.assertTrue(applied["validation"]["valid"])
+                data = tomllib.loads((profile / "profile.toml").read_text())
+                self.assertEqual(data["profile"]["name"], preset)
+                self.assertIn("adoption", data)
+
+    def test_missing_profile_without_preset_provides_next_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "new profile"
+            for exists in (False, True):
+                if exists:
+                    profile.mkdir()
+                with self.assertRaisesRegex(ProfileError, r"Run: pitloop profile init .* --preset solo --apply"):
+                    init_profile(profile, home_dir=Path(tmp) / "home", apply=True)
+
     def test_every_combination_validates_and_applies(self) -> None:
         for preset, runtime in COMBOS:
             with self.subTest(preset=preset, runtime=runtime), tempfile.TemporaryDirectory() as tmp:
@@ -331,10 +377,13 @@ class InitProfilePresetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             profile = root / "profile"
-            profile.mkdir()  # no profile.toml
+            profile.mkdir()
+            invalid = "[workspace]\nroot = 123\n"
+            (profile / "profile.toml").write_text(invalid)
             with self.assertRaises(ProfileError):
                 init_profile(profile, home_dir=root / "home", apply=True, preset="solo")
-            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(profile.iterdir()), [profile / "profile.toml"])
+            self.assertEqual((profile / "profile.toml").read_text(), invalid)
 
     def test_legacy_call_keeps_exact_output_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

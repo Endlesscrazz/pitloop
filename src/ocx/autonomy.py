@@ -311,7 +311,7 @@ def build_catchup_brief(
 
 def render_catchup_text(brief: CatchupBrief) -> str:
     total_attention = len(brief.needs_your_call) + len(brief.blocked_tasks)
-    lines = [f"=== OCX CATCH-UP (last {brief.since_hours:g}h) ==="]
+    lines = [f"=== PITLOOP CATCH-UP (last {brief.since_hours:g}h) ==="]
 
     lines.append(f"1. NEEDS YOUR CALL ({total_attention})")
     if total_attention == 0:
@@ -321,7 +321,7 @@ def render_catchup_text(brief: CatchupBrief) -> str:
             scope = f"{item.project}/{item.task_id}" if item.project and item.task_id else (item.project or "global")
             lines.append(
                 f"   [#{item.decision_id} {item.category}] {scope}: {item.summary}\n"
-                f"      A) {item.option_a}  |  B) {item.option_b}  (rec: {item.recommended} · resolve: ocx2 decision resolve --id {item.decision_id} --choice A)"
+                f"      A) {item.option_a}  |  B) {item.option_b}  (rec: {item.recommended} · resolve: pitloop decision resolve --id {item.decision_id} --choice A)"
             )
         for btask in brief.blocked_tasks[:5]:
             pane_sfx = f" (pane {btask['herdr_pane_id']})" if btask.get("herdr_pane_id") else ""
@@ -329,7 +329,7 @@ def render_catchup_text(brief: CatchupBrief) -> str:
                 f"   [{btask['state']}] {btask['project']}/{btask['task_id']}{pane_sfx}: {btask['reason']}"
             )
 
-    lines.append(f"2. DECIDED WHILE AWAY ({len(brief.decided_while_away)} · silence keeps, 'ocx2 decision undo --id <id>' reverts)")
+    lines.append(f"2. DECIDED WHILE AWAY ({len(brief.decided_while_away)} · silence keeps, 'pitloop decision undo --id <id>' reverts)")
     if not brief.decided_while_away:
         lines.append("   none recorded in this window.")
     else:
@@ -351,7 +351,7 @@ def render_catchup_text(brief: CatchupBrief) -> str:
         rcount = brief.drift_summary.get("repo_count", 0)
         lines.append(
             f"   architecture sync: {rcount} repos checked · "
-            + ("0 drift (North Star & STATUS in sync)" if dcount == 0 else f"{dcount} drift item(s) - run 'ocx2 arch-check'")
+            + ("0 drift (North Star & STATUS in sync)" if dcount == 0 else f"{dcount} drift item(s) - run 'pitloop arch-check'")
         )
     return "\n".join(lines)
 
@@ -365,7 +365,7 @@ def render_catchup_html(brief: CatchupBrief) -> str:
             f"<div class=\"meta\">#{item.decision_id} · {esc(item.category.upper())} · {esc(item.project or 'portfolio')}{('/' + esc(item.task_id)) if item.task_id else ''}</div>"
             f"<div class=\"title\">{esc(item.summary)}</div>"
             f"<div class=\"opts\"><span><strong>A:</strong> {esc(item.option_a or '')}</span><span><strong>B:</strong> {esc(item.option_b or '')}</span></div>"
-            f"<div class=\"rec\">Master Planner recommends: <code>{esc(item.recommended or '')}</code> · Resolve: <code>ocx2 decision resolve --id {item.decision_id} --choice A</code></div>"
+            f"<div class=\"rec\">Master Planner recommends: <code>{esc(item.recommended or '')}</code> · Resolve: <code>pitloop decision resolve --id {item.decision_id} --choice A</code></div>"
             f"</div>"
         )
     for btask in brief.blocked_tasks:
@@ -373,7 +373,7 @@ def render_catchup_html(brief: CatchupBrief) -> str:
             f"<div class=\"card warn\">"
             f"<div class=\"meta\">{esc(str(btask['state']).upper())} · {esc(btask['project'])}/{esc(btask['task_id'])}</div>"
             f"<div class=\"title\">{esc(btask['reason'])}</div>"
-            f"<div class=\"rec\">Inspect: <code>ocx2 status --project {esc(btask['project'])}</code></div>"
+            f"<div class=\"rec\">Inspect: <code>pitloop status --project {esc(btask['project'])}</code></div>"
             f"</div>"
         )
     call_cards = "".join(cards) or "<div class=\"empty\">Zero items waiting on you. All active lanes are moving inside approved boundaries.</div>"
@@ -405,7 +405,7 @@ def render_catchup_html(brief: CatchupBrief) -> str:
 
     total_call = len(brief.needs_your_call) + len(brief.blocked_tasks)
     return (
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OCX Executive Catch-Up</title>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>PITLOOP Executive Catch-Up</title>"
         "<style>:root{color-scheme:dark;--bg:#0f1115;--panel:#171a21;--border:#2a2f3a;--ink:#e6e9ef;--muted:#9aa2b1;--teal:#6ad1c9;--amber:#ebb667}"
         "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:var(--bg);color:var(--ink);max-width:980px;margin:32px auto;padding:0 20px;line-height:1.5}"
         "header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:24px}"
@@ -418,7 +418,7 @@ def render_catchup_html(brief: CatchupBrief) -> str:
         "th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-weight:500;font-size:12px}"
         "code{background:#101319;padding:2px 6px;border-radius:4px;font-size:12px;color:var(--teal)}.pill{background:#1e2633;padding:2px 8px;border-radius:99px;font-size:11px}"
         ".empty-cell{color:var(--muted);font-style:italic}ul.drift{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 18px 14px 34px;font-size:13px}</style>"
-        f"</head><body><header><h1>OCX 90-Second Catch-Up</h1><div class=\"sub\">Window: last {brief.since_hours:g}h · Generated {esc(brief.generated_at)} · Undo: ocx2 decision undo --id &lt;ID&gt;</div></header>"
+        f"</head><body><header><h1>PITLOOP 90-Second Catch-Up</h1><div class=\"sub\">Window: last {brief.since_hours:g}h · Generated {esc(brief.generated_at)} · Undo: pitloop decision undo --id &lt;ID&gt;</div></header>"
         f"<section><h2>1. Needs Your Call ({total_call})</h2>{call_cards}</section>"
         f"<section><h2>2. Decided While Away ({len(brief.decided_while_away)})</h2><table><thead><tr><th>ID</th><th>Decider</th><th>Scope</th><th>Decision</th><th>One-Line Undo</th></tr></thead><tbody>{away_rows}</tbody></table></section>"
         f"<section><h2>3. Wave Pulse</h2><table><thead><tr><th>Project</th><th>Running</th><th>Held</th><th>Ready</th><th>Needs You</th><th>Done</th><th>Failed</th></tr></thead><tbody>{pulse_rows}</tbody></table></section>"
