@@ -3769,6 +3769,9 @@ def _clean(arguments: argparse.Namespace) -> int:
             source="clean",
             reason="worktree removed and archived",
         )
+        from .hooks import purge_pending_planner_pings
+
+        purge_pending_planner_pings(task.project, task.task_id)
         pane_report: dict[str, Any] | None = None
         if task.herdr_pane_id:
             if getattr(arguments, "keep_pane", False):

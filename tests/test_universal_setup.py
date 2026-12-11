@@ -92,6 +92,7 @@ class UniversalSetupTests(unittest.TestCase):
                 self.assertEqual(len(owned), 1)
                 tokens = shlex.split(owned[0])
                 self.assertEqual(tokens[0], self.bin)
+                self.assertEqual(tokens[tokens.index("--harness") + 1], harness)
                 self.assertEqual(tokens[-4:], ["--exclude-path", "/tmp/excluded space", "||", "true"])
                 if event == "PreToolUse":
                     self.assertIn("450", tokens)
@@ -118,6 +119,37 @@ class UniversalSetupTests(unittest.TestCase):
             self.assertEqual(self.read(name), document)
         self.assertEqual((self.home / ".codex/config.toml").read_text(), self.toml)
         self.assertFalse(any(a["changed"] for a in self.setup(apply=True, uninstall=True)["actions"]))
+
+    def test_canonical_matcher_repair_preserves_extra_coverage(self):
+        from ocx.universal_setup import _UNIFIED_MATCHERS
+
+        self.setup(apply=True)
+        path = self.home / ".codex/hooks.json"
+        doc = json.loads(path.read_text())
+        doc["hooks"]["PreToolUse"][0]["matcher"] = "custom_tool|Bash"
+        path.write_text(json.dumps(doc))
+        self.setup(apply=True)
+        repaired = json.loads(path.read_text())
+        self.assertEqual(repaired["hooks"]["PreToolUse"][0]["matcher"],
+                         _UNIFIED_MATCHERS["codex"] + "|custom_tool")
+        self.assertFalse(any(action["changed"] for action in self.setup()["actions"]))
+
+    def test_exclude_rewrite_preserves_explicit_harness(self):
+        self.setup(apply=True, exclude_paths=["/tmp/old"])
+        harness_hooks.install_harness_hooks(
+            home_dir=self.home, pitloop_bin=self.bin, harnesses=self.harnesses,
+            apply=True, exclude_paths=["/tmp/new space"])
+        for harness, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
+                              ("agy", ".gemini/config/hooks.json")):
+            hooks = self.read(path)["pitloop" if harness == "agy" else "hooks"]
+            entries = hooks["Stop"]
+            commands = entries if harness == "agy" else [h for e in entries for h in e["hooks"]]
+            owned = [h["command"] for h in commands if harness_hooks._managed_command(h.get("command"), self.bin)]
+            self.assertEqual(len(owned), 1)
+            words = shlex.split(owned[0])
+            self.assertEqual(words[words.index("--harness") + 1], harness)
+            self.assertEqual(words[words.index("--exclude-path") + 1], "/tmp/new space")
+            self.assertNotIn("/tmp/old", words)
 
     def test_rollover_reconciles_mixed_duplicate_handlers_and_preserves_unified_on_uninstall(self):
         self.setup(apply=True)
@@ -147,6 +179,8 @@ class UniversalSetupTests(unittest.TestCase):
         for binary in ("pitloop", "ocx2", "ocx", self.bin):
             self.assertTrue(harness_hooks._is_pitloop_hook_entry(
                 {"command": shlex.join([binary, "hook", "--event", "stop"])}, self.bin))
+            self.assertTrue(harness_hooks._is_pitloop_hook_entry(
+                {"command": shlex.join([binary, "hook", "--event", "stop", "--harness", "codex"])}, self.bin))
         self.assertFalse(harness_hooks._is_pitloop_hook_entry({"command": "echo 'pitloop rollover handle'"}))
 
     def test_component_selection_and_autodetection(self):
