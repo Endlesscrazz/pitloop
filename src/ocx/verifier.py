@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -21,8 +22,8 @@ from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
 from .verify_slot import (
-    INTERRUPTED_BY_SLEEP, VerifySlotTimeoutError, acquire_verify_slot, evaluate_sleep_drift,
-    resolve_sleep_drift_threshold, verify_slot_disabled,
+    DEFAULT_SCALED_WORKERS, INTERRUPTED_BY_SLEEP, VerifySlotTimeoutError, acquire_verify_slot,
+    evaluate_sleep_drift, resolve_sleep_drift_threshold, rewrite_worker_flag, verify_slot_disabled,
 )
 from .test_guard import (
     TestSlotTimeoutError,
@@ -600,6 +601,25 @@ def _excerpt(text: str) -> str:
     return redact_secret(text)[-_EXCERPT_LIMIT:]
 
 
+def _load_scaled_command(
+    command: str, *, load_threshold: float, scaled_workers: int | None,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
+) -> str:
+    """Return ``command`` with a pytest-xdist worker flag lowered under high host load.
+
+    A command that cannot be tokenized, or has no numeric worker flag, comes back unchanged.
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return command
+    cap = DEFAULT_SCALED_WORKERS if scaled_workers is None else scaled_workers
+    rewritten, _effective, _observed, throttled = rewrite_worker_flag(
+        tokens, load_threshold=load_threshold, scaled_workers=cap, loadavg_fn=loadavg_fn,
+    )
+    return shlex.join(rewritten) if throttled else command
+
+
 def run_shell_check(
     name: str, command: str, cwd: Path, *, timeout_sec: float = 120.0,
     runner: CommandRunner = subprocess.run, log_path: Path | None = None,
@@ -610,12 +630,17 @@ def run_shell_check(
     mono_clock: Callable[[], float] = time.monotonic,
     sleep_drift_threshold_sec: float | None = None,
     sleep_guard: bool = False,
+    load_threshold: float | None = None,
+    scaled_workers: int | None = None,
+    loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
 ) -> CheckResult:
     """Run one declared command, persist redacted full output to disk if requested, and return a concise check.
 
     With ``verify_slot`` the command runs under a kernel flock slot of that name. With
     ``sleep_guard`` a wall-vs-monotonic drift above the threshold fails the check with
-    INTERRUPTED_BY_SLEEP even when the command exited 0.
+    INTERRUPTED_BY_SLEEP even when the command exited 0. With ``load_threshold`` the host load
+    is read after the slot is taken and a pytest-xdist worker flag above ``scaled_workers``
+    is lowered when the load exceeds it (``None`` keeps the command unchanged).
     """
     started = time.perf_counter()
     argv = ["/bin/sh", "-lc", command]
@@ -633,6 +658,12 @@ def run_shell_check(
             slot_stack.enter_context(
                 acquire_verify_slot(verify_slot, timeout_sec=verify_slot_timeout_sec)
             )
+        if load_threshold is not None:
+            command = _load_scaled_command(
+                command, load_threshold=load_threshold, scaled_workers=scaled_workers,
+                loadavg_fn=loadavg_fn,
+            )
+            argv = ["/bin/sh", "-lc", command]
         if runner is subprocess.run:
             slot_cm = (
                 acquire_test_slot(
@@ -782,6 +813,8 @@ def run_verification(
     sleep_drift_threshold_sec: float | None = None,
     use_verify_slot: bool = True,
     verify_slot_timeout_sec: float | None = None,
+    load_threshold: float | None = None,
+    scaled_workers: int | None = None,
     scope_mode: str | None = None,
     hard_wall_paths: Sequence[str] | None = None,
 ) -> VerificationReport:
@@ -877,6 +910,7 @@ def run_verification(
             verify_slot_timeout_sec=verify_slot_timeout_sec,
             wall_clock=wall_clock, mono_clock=mono_clock,
             sleep_drift_threshold_sec=sleep_drift_threshold_sec, sleep_guard=True,
+            load_threshold=load_threshold, scaled_workers=scaled_workers,
         ))
     if lint_cmd:
         lint_log = _check_log_path(log_dir, worktree, task.task_id, "verify-lint")
