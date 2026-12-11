@@ -11,7 +11,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import math
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,7 +21,7 @@ import time
 from typing import Any
 
 from .critic import _is_model_not_found_error
-from .harnesses import infer_harness_from_model, resolve_harness_spec
+from .harnesses import infer_harness_from_model, resolve_harness_spec, resolve_model_for_harness
 from .routing_policy import DelegationPlan, resolve_delegation
 
 SUPPORTED_DELEGATION_HARNESSES: tuple[str, ...] = ("claude", "codex", "gemini", "agy")
@@ -197,6 +199,18 @@ def _compact_output(
     return pointer
 
 
+def build_delegate_env(base_env: Mapping[str, str] | None = None, *, cwd: Path | None = None) -> dict[str, str]:
+    """Build a fresh worker environment without parent task or session identity."""
+    from .workspace_profiles import worker_profile_env
+
+    source = os.environ if base_env is None else base_env
+    worker = {key: value for key, value in source.items() if not key.startswith("OCX_")
+              and key not in ("HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_PROJECT_DIR")}
+    worker.update(worker_profile_env(source))
+    worker.update(OCX_ROLE="delegate", PITLOOP_WORKER_PURPOSE="delegate")
+    return worker
+
+
 def run_delegation(
     task_class: str,
     prompt: str,
@@ -227,9 +241,11 @@ def run_delegation(
     ):
         raise ValueError("timeout_sec must be a positive finite number")
 
+    model = model.strip() if model and model.strip().lower() != "auto" else None
+    model = model or None
     inferred_harness = infer_harness_from_model(model)
     effective_harness = harness or inferred_harness or "claude"
-    if model is not None and model.strip() and model.strip().lower() != "auto":
+    if model is not None:
         target_spec, _ = resolve_harness_spec(effective_harness, custom=custom_harnesses)
         if inferred_harness is not None:
             model_spec, _ = resolve_harness_spec(inferred_harness, custom=custom_harnesses)
@@ -252,7 +268,7 @@ def run_delegation(
         custom_harnesses=custom_harnesses,
     )
     if model is not None:
-        plan = replace(plan, model=model)
+        plan = replace(plan, model=resolve_model_for_harness(effective_harness, model, custom=custom_harnesses))
     argv = build_delegate_command(plan, prompt, cwd=cwd)
 
     if dry_run:
@@ -270,6 +286,12 @@ def run_delegation(
         )
 
     exec_runner = subprocess.run if runner is None else runner
+    worker_env = build_delegate_env(cwd=cwd)
+    runner_kwargs: dict[str, Any] = {"env": worker_env}
+    if runner is not None:
+        parameters = inspect.signature(runner).parameters
+        if "env" not in parameters and not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            runner_kwargs = {}
     started = time.perf_counter()
     notes = ()
     try:
@@ -279,6 +301,7 @@ def run_delegation(
             text=True,
             timeout=timeout_sec,
             cwd=str(cwd) if cwd else None,
+            **runner_kwargs,
         )
         if (completed.returncode != 0 and plan.model and plan.model.strip() and plan.model.strip().lower() != "auto"
                 and _is_model_not_found_error(f"{completed.stderr or ''}\n{completed.stdout or ''}")):
@@ -286,7 +309,7 @@ def run_delegation(
             plan = replace(plan, model="auto")
             argv = build_delegate_command(plan, prompt, cwd=cwd)
             completed = exec_runner(argv, capture_output=True, text=True, timeout=timeout_sec,
-                                    cwd=str(cwd) if cwd else None)
+                                    cwd=str(cwd) if cwd else None, **runner_kwargs)
             if completed.returncode == 0:
                 notes = ({"category": "model_fallback", "detail": f"Model {requested_model!r} failed; fell back to harness default."},)
     except FileNotFoundError as exc:

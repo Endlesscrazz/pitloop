@@ -365,7 +365,7 @@ class DelegateToolTests(McpTestCase):
         for parent, expected in (("agy", "agy"), (" AGY ", "agy"), ("codex", "codex"),
                                  ("gemini", "gemini"), ("claude", "claude"), ("", "claude"),
                                  ("unknown", "claude"), (None, "claude")):
-            for model in (None, ""):
+            for model in (None, "", "auto", "AUTO"):
                 with self.subTest(parent=parent, model=model):
                     args = {"task_class": "bulk-read", "prompt": "Find entry points", "dry_run": True}
                     if parent is not None:

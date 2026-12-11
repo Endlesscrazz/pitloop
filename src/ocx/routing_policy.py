@@ -315,6 +315,19 @@ def bump_profile(profile: str) -> str:
     return PROFILE_LADDER[min(idx + 1, len(PROFILE_LADDER) - 1)]
 
 
+def _native_delegation_hint(harness: str, tool: str, arguments: dict[str, str], *, note: str = "") -> str:
+    """Render native advice only when the same invocation passes the tier guardrail."""
+    from .guardrails import evaluate_guardrails
+    from .schema import GuardrailsSpec
+
+    decision = evaluate_guardrails({"tool_name": tool, "tool_input": arguments},
+                                  harness=harness, cwd="", spec=GuardrailsSpec(subagent_tier_enabled=True))
+    if decision.action != "allow":
+        raise ValueError(f"Delegation advice violates {decision.rule}: {decision.reason}")
+    args = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
+    return f"{tool}({args}){note}"
+
+
 def resolve_delegation(
     task_class: str,
     *,
@@ -367,7 +380,10 @@ def resolve_delegation(
         )
     elif spec.name == "claude":
         extra = ' (include OPUS-REASON: <why>)' if profile == "frontier" and claude_agent != "designer" else ""
-        command_hint = f"Agent(subagent_type={claude_agent!r}, model={model!r}){extra}"
+        arguments = {"subagent_type": claude_agent, "model": model}
+        if extra:
+            arguments["prompt"] = "OPUS-REASON: <why>"
+        command_hint = _native_delegation_hint("claude", "Agent", arguments, note=extra)
     elif spec.name == "codex":
         command_hint = (
             f'codex exec --model {model} -c model_reasoning_effort="{resolved_effort}" '
@@ -375,9 +391,15 @@ def resolve_delegation(
         )
     elif spec.name == "agy":
         agy_model = "flash_lite" if profile == "cheap" and effort == "low" else (
-            "flash" if profile == "cheap" else ("pro" if profile == "frontier" else "inherit")
+            "pro" if profile == "frontier" else "flash"
         )
-        command_hint = f'invoke_subagent(TypeName="research", Model={agy_model!r})  # canonical={model}'
+        arguments = {"TypeName": "research", "Model": agy_model}
+        extra = ""
+        if profile == "frontier":
+            arguments["Prompt"] = "PRO-REASON: <why>"
+            extra = " (include PRO-REASON: <why>)"
+        command_hint = _native_delegation_hint("agy", "invoke_subagent", arguments,
+                                               note=f"{extra}  # canonical={model}")
     else:
         command_hint = f'{spec.executable} --model {model}  # profile={profile} effort={resolved_effort}'
 

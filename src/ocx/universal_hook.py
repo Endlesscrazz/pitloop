@@ -554,6 +554,8 @@ def _handle_event(
         except Exception:
             pass
         return format_shunt_denial(decision, harness)
+    if identity.role == "delegate":
+        return {}
     if normalized in ("notification", "session-end", "stop", "user-prompt-submit"):
         planner_pane = _planner_pane_id(identity, env)
         if planner_pane:

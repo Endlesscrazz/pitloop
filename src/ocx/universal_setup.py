@@ -13,7 +13,7 @@ import shutil
 import tomllib
 from typing import Any
 
-from .harness_hooks import _atomic_write_text
+from .harness_hooks import _atomic_write_text, _managed_command
 from .harness_contract import HARNESS_CONTRACTS, unified_pre_tool_matcher
 
 _MCP_START = "# managed-by:pitloop-mcp:start"
@@ -24,18 +24,6 @@ _EVENTS = {"PreToolUse": "pre-tool", "Stop": "stop", "SessionStart": "session-st
            "SubagentStop": "subagent-stop", "SessionEnd": "session-end",
            "Notification": "notification", "UserPromptSubmit": "user-prompt-submit"}
 _UNIFIED_MATCHERS = {harness: unified_pre_tool_matcher(harness) for harness in _HARNESSES}
-
-
-def _managed_command(value: Any, pitloop_bin: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        words = shlex.split(value)
-    except ValueError:
-        return False
-    return (len(words) >= 3
-            and (words[0] == pitloop_bin or Path(words[0]).name in ("pitloop", "ocx2", "ocx"))
-            and (words[1:3] == ["rollover", "handle"] or words[1:3] == ["hook", "--event"]))
 
 
 def _clean_entries(entries: list[Any], pitloop_bin: str) -> list[Any]:
@@ -55,8 +43,20 @@ def _clean_entries(entries: list[Any], pitloop_bin: str) -> list[Any]:
 
 def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
            uninstall: bool, exclude_paths: Sequence[str], min_lines: int,
-           unified: bool = False) -> dict[str, Any]:
+           unified: bool = True) -> dict[str, Any]:
     updated = copy.deepcopy(document)
+    previous = updated.get("pitloop" if harness == "agy" else "hooks", {})
+    coverage: dict[str, list[str]] = {}
+    if isinstance(previous, dict):
+        for event, entries in previous.items():
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and (
+                        _managed_command(entry.get("command"), pitloop_bin)
+                        or any(_managed_command(h.get("command"), pitloop_bin)
+                               for h in entry.get("hooks", []) if isinstance(h, dict))
+                    ):
+                        coverage.setdefault(event, []).extend(str(entry.get("matcher") or "").split("|"))
     if harness == "agy":
         updated.pop("pitloop-rollover", None)
         updated.pop("pitloop", None)
@@ -89,6 +89,7 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
     default_tools = (contract.shell_tools + contract.read_tools if harness == "codex"
                      else contract.read_tools + contract.shell_tools)
     matcher = _UNIFIED_MATCHERS[harness] if unified else "|".join(default_tools)
+    events = tuple(dict.fromkeys((*events, *(e for e in coverage if e in _EVENTS))))
     for event in events:
         words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
         if event == "PreToolUse":
@@ -100,7 +101,8 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
         if harness == "agy" and event != "PreToolUse":
             entry: dict[str, Any] = command
         else:
-            entry = {"matcher": matcher if event == "PreToolUse" else "", "hooks": [command]}
+            entry = {"matcher": "|".join(dict.fromkeys((*(m for m in coverage.get(event, []) if m),
+                     *matcher.split("|")))) if event == "PreToolUse" else "", "hooks": [command]}
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Expected {event} hooks to be a list")
@@ -139,7 +141,7 @@ def setup_harnesses(*, home_dir: Path | None = None, pitloop_bin: str = "pitloop
                     uninstall: bool = False, with_hooks: bool = True, with_mcp: bool = True,
                     exclude_paths: Sequence[str] = (), min_lines: int = 400,
                     which_fn: Callable[[str], str | None] = shutil.which,
-                    unified: bool = False) -> dict[str, Any]:
+                    unified: bool = True) -> dict[str, Any]:
     """Plan all edits before writing; report an action for every selected target."""
     home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
     selected = list(dict.fromkeys(h.strip().lower() for h in harnesses)) if harnesses else [

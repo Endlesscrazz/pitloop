@@ -100,6 +100,8 @@ BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
         aliases=("antigravity", "hydrogen"),
         alias_models={
             "flash": "gemini-4-flash",
+            "flash_lite": "gemini-4-flash",
+            "pro": "gemini-4-hydrogen-high",
             "hydrogen": "gemini-4-hydrogen-high",
         },
         profile_models={
@@ -463,7 +465,7 @@ def infer_harness_from_model(model: str | None) -> str | None:
         return "claude"
     if token.startswith(("gpt-", "codex", "o1-", "o3-", "o4-")) or token in {"o1", "o3", "o4"}:
         return "codex"
-    if token.startswith("gemini-") or token in {"flash", "hydrogen"}:
+    if token.startswith("gemini-") or token in {"flash", "flash_lite", "pro", "hydrogen"}:
         return "agy"
     return None
 
