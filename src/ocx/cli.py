@@ -30,7 +30,7 @@ from .active_override import (
     override_role_model,
     save_active_override,
 )
-from .adapters import build_headless_argv, ensure_claude_worktree_trusted, get_adapter, model_cli_args
+from .adapters import CodexAdapter, build_headless_argv, ensure_claude_worktree_trusted, get_adapter, model_cli_args
 from .doctor import run_harness_doctor
 from .evals import apply_routing_calibration, calibrate_critic, calibrate_routing, evaluate_harness_suite
 from .harness_sync import sync_harnesses
@@ -67,7 +67,7 @@ from .otel import (
     render_ascii_waterfall,
 )
 from .config import (
-    default_config_path, load_config, resolve_project_defaults, resolve_project_receipts_dir,
+    default_config_path, load_config, resolve_project_config, resolve_project_defaults, resolve_project_receipts_dir,
     resolve_project_port_config, resolve_project_review_spec, save_default_config,
 )
 from .contracts import (
@@ -766,6 +766,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--unified", action="store_true", help="Widen PreToolUse matchers and register SessionEnd/Notification hooks")
             command.add_argument("--models-path", type=lambda value: Path(value).expanduser(), help="Custom models.toml path")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Custom config.json path")
+            command.add_argument("--from", dest="from_source", help="Bootstrap a portable profile from a git URL or local git repo (dry run unless --apply)")
+            command.add_argument("--dest", dest="from_dest", type=lambda value: Path(value).expanduser(),
+                                 help="Local clone path for --from (default: ~/.config/pitloop/profile-repo)")
+            command.add_argument("--no-doctor", action="store_true", help="Skip the doctor check after --from --apply")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "sync":
             command.add_argument("--json", action="store_true", help="Print state.json")
@@ -997,6 +1001,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--slot", required=True, help="Verify slot name shared by contending runs")
             command.add_argument("--timeout", type=_positive_interval, default=None, help="Seconds to wait for the slot (default: wait without limit)")
             command.add_argument("--json", action="store_true", help="Print a JSON result line to stderr after the command ends")
+            command.add_argument("--load-threshold", type=_positive_float_arg, default=None,
+                                 help="Scale pytest-xdist workers down when the 1-minute load average exceeds this value")
+            command.add_argument("--load-workers", type=_positive_int_arg, default=None,
+                                 help="Worker cap used when --load-threshold is exceeded (default: 4)")
             command.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --)")
         elif name == "shunt-guard":
             command.add_argument("--min-lines", type=int, help="Override shunt min_lines threshold")
@@ -2339,6 +2347,48 @@ def _amend(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_float_arg(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected a positive number, got {value!r}") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive number, got {value!r}")
+    return parsed
+
+
+def _positive_int_arg(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return parsed
+
+
+def _effective_mcp_allowlist(cfg: Any, project: str | None) -> tuple[str, ...]:
+    """Project `executor_mcp_allowlist` when non-empty, else `defaults.executor_mcp_allowlist`."""
+    return tuple(resolve_project_config(cfg, project).executor_mcp_allowlist)
+
+
+def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, Any]:
+    """Launch-plan kwargs that drop unlisted MCP servers; only Codex adapters accept them."""
+    if not isinstance(adapter, CodexAdapter):
+        return {}
+    allowlist = _effective_mcp_allowlist(cfg, project)
+    return {"mcp_allowlist": allowlist} if allowlist else {}
+
+
+def _verify_load_kwargs(cfg: Any, project: str | None) -> dict[str, Any]:
+    """Opt-in load-aware acceptance kwargs; empty when the project sets no threshold."""
+    project_cfg = resolve_project_config(cfg, project)
+    if project_cfg.verify_load_threshold is None:
+        return {}
+    return {"load_threshold": project_cfg.verify_load_threshold,
+            "scaled_workers": project_cfg.verify_load_workers}
+
+
 def _run(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
@@ -2498,6 +2548,7 @@ def _run(arguments: argparse.Namespace) -> int:
             state_path=arguments.state_out,
             effort=effective_effort,
             restricted=effective_restricted,
+            **_codex_mcp_kwargs(adapter, run_cfg, task.project),
         )
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
@@ -2967,6 +3018,7 @@ def _verify(arguments: argparse.Namespace) -> int:
             fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
             log_dir=resolve_project_receipts_dir(cfg, task.project, task.repo_root),
             **_project_scope_kwargs(cfg, task.project),
+            **_verify_load_kwargs(cfg, task.project),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
         excluded_paths = match_excluded_paths(report.changed_files, DEFAULT_REVIEW_EXCLUDES)
@@ -3364,6 +3416,7 @@ def _review(arguments: argparse.Namespace) -> int:
             require_coverage=bool(getattr(arguments, "require_coverage", False)),
             enforce_opposite_vendor=effective_enforce,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
+            mcp_allowlist=_effective_mcp_allowlist(cfg, task.project),
         )
         review_id = save_critic_review(
             machine.connection, report, diff_chars=len(diff_text),
@@ -4281,7 +4334,15 @@ def _lock(arguments: argparse.Namespace) -> int:
     if not slot:
         print("error: --slot must be a non-empty name.", file=sys.stderr)
         return 2
-    code = run_with_verify_slot(slot, cmd, timeout_sec=arguments.timeout)
+    load_threshold = getattr(arguments, "load_threshold", None)
+    load_workers = getattr(arguments, "load_workers", None)
+    if load_workers is not None and load_threshold is None:
+        print("error: --load-workers requires --load-threshold.", file=sys.stderr)
+        return 2
+    code = run_with_verify_slot(
+        slot, cmd, timeout_sec=arguments.timeout,
+        load_threshold=load_threshold, scaled_workers=load_workers,
+    )
     if arguments.json:
         print(json.dumps({"slot": slot, "exit_code": code, "timed_out": code == 124 and arguments.timeout is not None},
                          ensure_ascii=False), file=sys.stderr)
@@ -6367,6 +6428,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
                 changed_files=[p for p in changed if p not in excluded],
                 enforce_opposite_vendor=True,
+                mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
             )
             save_critic_review(
                 machine.connection, report, diff_chars=len(diff_text),
@@ -6884,9 +6946,51 @@ def serve_stdio(
     return 0
 
 
+def _init_from_git(arguments: argparse.Namespace) -> int:
+    from .profile_bootstrap import bootstrap_profile_from_git
+
+    dest = getattr(arguments, "from_dest", None) or (Path.home() / ".config" / "pitloop" / "profile-repo")
+    try:
+        result = bootstrap_profile_from_git(
+            arguments.from_source, dest_dir=dest, target_home=arguments.home_dir,
+            apply=bool(arguments.apply) and not bool(arguments.dry_run), run_doctor=not bool(getattr(arguments, "no_doctor", False)),
+        )
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    payload = result.to_dict()
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+        return 0
+    sync = payload.get("sync_report") or {}
+    mode = "applied" if result.applied else "dry-run"
+    planned_n = len(sync.get("planned_actions") or [])
+    written_n = len(sync.get("applied_actions") or [])
+    print(f"Pitloop init --from · mode={mode} · action={result.action} · dest={result.dest_dir}")
+    print(f"  sync: planned={planned_n} written={written_n}")
+    if result.backup_dir:
+        print(f"  backup: {result.backup_dir}")
+    doctor = payload.get("doctor_report")
+    if isinstance(doctor, dict):
+        doctor_warnings = doctor.get("warnings") or []
+        print(f"  doctor: {'ok' if doctor.get('ok') else f'{len(doctor_warnings)} warning(s)'}")
+        for warning in doctor_warnings:
+            print(f"    - {warning}")
+    elif result.applied:
+        print("  doctor: skipped")
+    for warning in result.warnings:
+        print(f"  warning: {warning}")
+    if not result.applied:
+        print("  Dry run only. Rerun with --apply to clone and sync.")
+    return 0
+
+
 def _init(arguments: argparse.Namespace) -> int:
     import shutil
     from .harnesses import BUILTIN_HARNESS_SPECS
+
+    if getattr(arguments, "from_source", None):
+        return _init_from_git(arguments)
 
     models_target = getattr(arguments, "models_path", None) or default_models_path()
     config_target = getattr(arguments, "config_path", None) or default_config_path()

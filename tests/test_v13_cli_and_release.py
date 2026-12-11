@@ -188,16 +188,17 @@ class HarnessesCliTests(CliBase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_versions_agree_at_1_3_0(self) -> None:
+    def test_versions_agree_at_or_after_1_3_0(self) -> None:
         import ocx
         import pitloop
 
-        self.assertEqual(ocx.__version__, "1.3.0")
-        self.assertEqual(pitloop.__version__, "1.3.0")
+        version = ocx.__version__
+        self.assertGreaterEqual(tuple(int(part) for part in version.split(".")), (1, 3, 0))
+        self.assertEqual(pitloop.__version__, version)
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertRegex(pyproject, re.compile(r'^version = "1\.3\.0"$', re.M))
+        self.assertRegex(pyproject, re.compile(rf'^version = "{re.escape(version)}"$', re.M))
         plan = (ROOT / "PLAN.md").read_text(encoding="utf-8")
-        self.assertIn("**Current Release:** `v1.3.0`", plan)
+        self.assertIn(f"**Current Release:** `v{version}`", plan)
         self.assertIn("## Shipped (`v1.3.0`)", plan)
 
 
