@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -569,10 +568,12 @@ def get_adapter(executor: str, *, custom_harnesses: Mapping[str, Any] | None = N
 def _trust_path_keys(path: Path | str, *, ancestors: bool = False) -> list[str]:
     raw = Path(path)
     resolved = raw.resolve()
-    paths = [raw, resolved]
+    paths = [resolved]
     if ancestors:
-        for raw_parent, resolved_parent in zip_longest(raw.parents, resolved.parents):
-            paths.extend(item for item in (raw_parent, resolved_parent) if item is not None)
+        paths.extend(resolved.parents)
+    paths.append(raw)
+    if ancestors:
+        paths.extend(raw.parents)
     return list(dict.fromkeys(str(item) for item in paths))
 
 
@@ -631,8 +632,13 @@ def ensure_claude_worktree_trusted(
     if not isinstance(projects, dict):
         return False
 
-    parent_entry = _nearest_trust_entry(projects, repo_root, "hasTrustDialogAccepted")
-    if parent_entry is None or parent_entry["hasTrustDialogAccepted"] is not True:
+    parent_entry = None
+    for key in _trust_path_keys(repo_root, ancestors=True):
+        entry = projects.get(key)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            parent_entry = entry
+            break
+    if parent_entry is None:
         return False
 
     wt_keys = _trust_path_keys(worktree_path)

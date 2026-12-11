@@ -176,7 +176,7 @@ class ExecutorTrustE2ETests(unittest.TestCase):
         self.cut()
         self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
 
-    def test_explicit_repo_or_intermediate_distrust_overrides_trusted_ancestor(self):
+    def test_claude_default_false_inherits_while_codex_explicit_distrust_blocks(self):
         for denied in (self.repo, self.repo.parent):
             with self.subTest(denied=denied):
                 self.seed_trust()
@@ -185,9 +185,13 @@ class ExecutorTrustE2ETests(unittest.TestCase):
                 self.claude.write_text(json.dumps(data))
                 with self.codex.open("a") as handle:
                     handle.write(f'[projects.{json.dumps(str(denied))}]\ntrust_level = "untrusted"\n')
-                before = self.claude.read_bytes(), self.codex.read_bytes()
-                self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": False, "codex": False})
-                self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
+                before = self.codex.read_bytes()
+                self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": True, "codex": False})
+                projects = json.loads(self.claude.read_text())["projects"]
+                self.assertIs(projects[str(self.worktree)]["hasTrustDialogAccepted"], True)
+                self.assertEqual(projects[str(self.worktree)]["enabledMcpjsonServers"], ["context7"])
+                self.assertEqual(projects[str(denied)], data["projects"][str(denied)])
+                self.assertEqual(self.codex.read_bytes(), before)
 
     def test_resolved_nearer_distrust_precedes_raw_distant_trust(self):
         alias = self.root / "alias"
@@ -198,12 +202,15 @@ class ExecutorTrustE2ETests(unittest.TestCase):
         self.claude.write_text(json.dumps(data))
         with self.codex.open("a") as handle:
             handle.write(f'[projects.{json.dumps(str(self.repo.parent))}]\ntrust_level = "untrusted"\n')
-        before = self.claude.read_bytes(), self.codex.read_bytes()
+        before = self.codex.read_bytes()
         self.assertEqual(
             ensure_worktree_trusted(alias / "nested" / "demo", self.worktree),
-            {"claude": False, "codex": False},
+            {"claude": True, "codex": False},
         )
-        self.assertEqual((self.claude.read_bytes(), self.codex.read_bytes()), before)
+        self.assertEqual(self.codex.read_bytes(), before)
+        entry = json.loads(self.claude.read_text())["projects"][str(self.worktree)]
+        self.assertIs(entry["hasTrustDialogAccepted"], True)
+        self.assertEqual(entry["enabledMcpjsonServers"], ["context7"])
 
     def test_nearest_trust_wins_and_entries_without_trust_do_not_block_inheritance(self):
         self.seed_trust(self.repo)
@@ -222,6 +229,26 @@ class ExecutorTrustE2ETests(unittest.TestCase):
             handle.write(f'[projects.{json.dumps(str(self.repo))}]\ncustom = "keep"\n')
         self.assertEqual(ensure_worktree_trusted(self.repo, self.worktree), {"claude": True, "codex": True})
         self.assert_trusted(self.worktree)
+
+    def test_resolved_chain_precedes_root_from_shorter_raw_symlink_chain(self):
+        target = self.repo.joinpath(*(["deep"] * 12))
+        target.mkdir(parents=True)
+        alias = self.root / "shortcut"
+        alias.symlink_to(target, target_is_directory=True)
+        self.seed_trust(Path("/"))
+        data = json.loads(self.claude.read_text())
+        data["projects"][str(self.ancestor)] = {
+            "hasTrustDialogAccepted": True, "enabledMcpjsonServers": ["resolved"],
+        }
+        self.claude.write_text(json.dumps(data))
+        with self.codex.open("a") as handle:
+            handle.write(f'[projects.{json.dumps(str(self.repo))}]\ntrust_level = "untrusted"\n')
+        before = self.codex.read_bytes()
+        self.assertEqual(ensure_worktree_trusted(alias, self.worktree), {"claude": True, "codex": False})
+        entry = json.loads(self.claude.read_text())["projects"][str(self.worktree)]
+        self.assertIs(entry["hasTrustDialogAccepted"], True)
+        self.assertEqual(entry["enabledMcpjsonServers"], ["resolved"])
+        self.assertEqual(self.codex.read_bytes(), before)
 
     def test_explicit_codex_trust_or_distrust_is_never_overwritten_or_pruned(self):
         for level in ("untrusted", "trusted"):
