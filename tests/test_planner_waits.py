@@ -118,8 +118,7 @@ class HookTests(unittest.TestCase):
 
     def test_notification_types_record_reason_and_refresh_state(self):
         for kind, reason in (("permission_prompt", "permission prompt"),
-                             ("elicitation_dialog", "waiting for your answer"),
-                             ("idle_prompt", "waiting for input")):
+                             ("elicitation_dialog", "waiting for your answer")):
             with self.subTest(kind=kind):
                 self.call("notification", {"notification_type": kind})
                 waits = self.waits()
@@ -127,6 +126,17 @@ class HookTests(unittest.TestCase):
                 self.assertEqual(waits[0]["reason"], reason)
                 self.assertEqual(waits[0]["planner_name"], "billing-planner")
         self.assertEqual(json.loads(self.state.read_text())["planner_waits"][0]["pane_id"], "w3:p1")
+
+    def test_idle_prompt_notification_is_ignored_even_with_waiting_message(self):
+        self.call("notification", {"notification_type": "idle_prompt", "message": "Claude is waiting for your input"})
+        self.assertEqual(self.waits(), [])
+
+    def test_non_ask_stop_clears_existing_planner_wait(self):
+        self.call("notification", {"notification_type": "permission_prompt"})
+        self.assertEqual(len(self.waits()), 1)
+        self.call("stop", {"last_assistant_message": "Done: task marked complete."})
+        self.assertEqual(self.waits(), [])
+        self.assertNotIn("planner_waits", json.loads(self.state.read_text()))
 
     def test_message_regex_matches_and_unrelated_message_is_ignored(self):
         self.call("notification", {"message": "Claude needs your permission to use Bash"})

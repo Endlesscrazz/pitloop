@@ -168,7 +168,6 @@ def _load_hook_config(config_path: Path | None) -> Any:
 _PLANNER_WAIT_TYPES = {
     "permission_prompt": "permission prompt",
     "elicitation_dialog": "waiting for your answer",
-    "idle_prompt": "waiting for input",
 }
 _PLANNER_WAIT_MESSAGE_RE = re.compile(
     r"(?i)\b(permission|approval|waiting for (your )?(input|answer|response)|question|elicitation)\b"
@@ -188,8 +187,11 @@ def _planner_pane_id(effective_cwd: str, env: Mapping[str, str]) -> str:
 def _planner_wait_reason(payload: Mapping[str, Any]) -> str | None:
     """Map a Notification payload to a wait reason, or None when it is not an input request."""
     kind = payload.get("notification_type")
-    if isinstance(kind, str) and kind in _PLANNER_WAIT_TYPES:
-        return _PLANNER_WAIT_TYPES[kind]
+    if isinstance(kind, str):
+        if kind == "idle_prompt":
+            return None  # Passive 60s idle chime; real waits come from permission/elicitation/Stop asks.
+        if kind in _PLANNER_WAIT_TYPES:
+            return _PLANNER_WAIT_TYPES[kind]
     message = payload.get("message")
     if not isinstance(message, str):
         return None
@@ -538,6 +540,8 @@ def _handle_event(
                         effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
                         reason=stop_reason,
                     )
+                else:
+                    _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
             elif normalized == "notification":
                 _record_planner_wait(
                     payload, pane_id=planner_pane, harness=harness, env=env,

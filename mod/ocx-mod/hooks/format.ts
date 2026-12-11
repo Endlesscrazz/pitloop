@@ -31,6 +31,7 @@ export type OcxModViewState = Omit<OcxModState, 'snapshot'> & {
   goalIndex: number
   profileName: string | null
   projectOptIn?: boolean
+  dismissedWaits?: Record<string, string>
 }
 export type ExpandedLine = {
   text: string

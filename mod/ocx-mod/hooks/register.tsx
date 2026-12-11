@@ -275,6 +275,34 @@ function filterDismissed(tasks: OcxTask[], dismissed?: Record<string, string>): 
   })
 }
 
+function filterDismissedWaits(waits: OcxPlannerWait[], dismissed?: Record<string, string>): OcxPlannerWait[] {
+  if (!dismissed) return waits
+  return waits.filter(wait => dismissed[wait.pane_id] !== (wait.updated_at || wait.reason))
+}
+
+async function dismissPlannerWait($: Api, wait: OcxPlannerWait): Promise<string> {
+  const stamp = wait.updated_at || wait.reason
+  await update($, view, latest => ({
+    ...latest,
+    dismissedWaits: { ...latest.dismissedWaits, [wait.pane_id]: stamp },
+  }))
+  await $.ui.invalidate('ui.render')
+  return `Dismissed wait for ${wait.planner_name} (${wait.pane_id}).`
+}
+
+async function dismissAllPlannerWaits($: Api, waits: OcxPlannerWait[]): Promise<string> {
+  const additions: Record<string, string> = {}
+  for (const wait of waits) {
+    additions[wait.pane_id] = wait.updated_at || wait.reason
+  }
+  await update($, view, latest => ({
+    ...latest,
+    dismissedWaits: { ...latest.dismissedWaits, ...additions },
+  }))
+  await $.ui.invalidate('ui.render')
+  return `Cleared ${waits.length} planner wait${waits.length === 1 ? '' : 's'}.`
+}
+
 function commandTasks(current: OcxModState): OcxTask[] {
   if (!current.snapshot) return []
   return current.scope.role === 'executor'
@@ -547,12 +575,23 @@ export const register: Register = on => {
       const { urgent: candidates } = selectAttentionTasks(scoped, undefined, 6, current.paneOwners)
       const urgent = filterDismissed(candidates, current.dismissedKeys)
       const targetQuery = tokens[1]
+      const ownPane = ((await $.env.get('HERDR_PANE_ID')) ?? '').trim()
+      const waiting = filterDismissedWaits(
+        selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs: Date.now(), max: 1000 }),
+        current.dismissedWaits,
+      )
       if (!targetQuery || targetQuery.toLowerCase() === 'all') {
-        if (urgent.length === 0) return { text: 'Nothing to clear.', isTextDisplayOnly: true }
-        return {
-          text: await dismissAll($, urgent, current.scope.role === 'project' ? current.scope.project : null),
-          isTextDisplayOnly: true,
+        if (urgent.length === 0 && waiting.length === 0) return { text: 'Nothing to clear.', isTextDisplayOnly: true }
+        const parts: string[] = []
+        if (waiting.length > 0) parts.push(await dismissAllPlannerWaits($, waiting))
+        if (urgent.length > 0) {
+          parts.push(await dismissAll($, urgent, current.scope.role === 'project' ? current.scope.project : null))
         }
+        return { text: parts.join(' '), isTextDisplayOnly: true }
+      }
+      const waitMatch = waiting.find(w => w.pane_id === targetQuery || w.planner_name.toLowerCase().includes(targetQuery.toLowerCase()))
+      if (waitMatch) {
+        return { text: await dismissPlannerWait($, waitMatch), isTextDisplayOnly: true }
       }
       const match = urgent.find(task => task.task_id === targetQuery)
         || urgent.find(task => task.task_id.includes(targetQuery))
@@ -651,7 +690,10 @@ export const register: Register = on => {
       const ownPane = ((await $.env.get('HERDR_PANE_ID')) ?? '').trim()
       const nowMs = Date.now()
       // Count every waiting planner for the header; only the first three get jump buttons.
-      const waitingAll = selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs, max: 1000 })
+      const waitingAll = filterDismissedWaits(
+        selectPlannerWaits(current.snapshot, { excludePaneId: ownPane, nowMs, max: 1000 }),
+        current.dismissedWaits,
+      )
       const waiting = waitingAll.slice(0, 3)
       const moreWaiting = waitingAll.length - waiting.length
       const goals = selectActiveGoals(sortGoalsForRail(filterGoalsForScope(current.snapshot, current.scope)))
@@ -693,6 +735,11 @@ export const register: Register = on => {
               </Text>
             </Box>
             <Box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+              {waitingAll.length > 0 && (
+                <Button key="ocx-clear-waits" plain dimColor hotkey="x" label="Clear waits" onPress={() => dismissAllPlannerWaits($, waitingAll)}>
+                  <Text color={PALETTE.muted}>clear</Text>
+                </Button>
+              )}
               {goals.length > 1 && (
                 <Button key="ocx-goal-next" plain dimColor hotkey="g" label="Next goal" onPress={() => cycleGoal($, goals.length)}>
                   <Text color={PALETTE.muted}>next</Text>
@@ -706,17 +753,26 @@ export const register: Register = on => {
             </Box>
           </Box>
           {waiting.map((wait, idx) => (
-            <Button
-              key={`planner-wait-${wait.pane_id}`}
-              plain
-              hotkey={String(idx + 1)}
-              label={`Focus ${wait.planner_name}`}
-              onPress={() => focusPlannerPane($, wait)}
-            >
-              <Text color={PALETTE.warn} wrap="truncate-end" maxLines={1}>
-                {formatPlannerWaitRow(wait, nowMs, width)}
-              </Text>
-            </Button>
+            <Box key={`planner-wait-${wait.pane_id}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+              <Button
+                plain
+                hotkey={String(idx + 1)}
+                label={`Focus ${wait.planner_name}`}
+                onPress={() => focusPlannerPane($, wait)}
+              >
+                <Text color={PALETTE.warn} wrap="truncate-end" maxLines={1}>
+                  {formatPlannerWaitRow(wait, nowMs, Math.max(24, width - 6))}
+                </Text>
+              </Button>
+              <Button
+                plain
+                dimColor
+                label={`Dismiss ${wait.planner_name}`}
+                onPress={() => dismissPlannerWait($, wait)}
+              >
+                <Text color={PALETTE.muted}>×</Text>
+              </Button>
+            </Box>
           ))}
           {moreWaiting > 0 && <Text color={PALETTE.muted}>{`+${moreWaiting} more waiting`}</Text>}
           {rows.map((row, idx) => (
