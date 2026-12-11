@@ -28,9 +28,12 @@ from .rollover import (
     DEFAULT_HARD_CAP_PCT,
     DEFAULT_MAX_LEEWAY_SEC,
     DEFAULT_THRESHOLD_PCT,
+    SessionIdentity,
     can_execute_clear,
     default_rollover_state_dir,
     evaluate_rollover_stop,
+    load_session_identity,
+    record_session_identity,
     record_subagent_start,
     record_subagent_stop,
 )
@@ -122,6 +125,53 @@ def _extract_transcript_path(payload: Mapping[str, Any]) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
+
+
+def _extract_launch_cwd(
+    payload: Mapping[str, Any], env: Mapping[str, str], *, fallback_cwd: str | None = None,
+) -> str:
+    """Prefer launch metadata, ignoring ambient project roots outside this workspace."""
+    workspace = payload.get("workspace")
+    if isinstance(workspace, dict):
+        project_dir = workspace.get("project_dir")
+        if isinstance(project_dir, str) and project_dir.strip():
+            return project_dir
+    cwd = fallback_cwd if fallback_cwd is not None else _extract_cwd(payload, env)
+    project_dir = (env.get("CLAUDE_PROJECT_DIR") or "").strip()
+    if project_dir and os.path.isabs(project_dir):
+        if not cwd:
+            return project_dir
+        real_project = os.path.realpath(project_dir)
+        real_cwd = os.path.realpath(cwd)
+        if real_cwd == real_project or real_cwd.startswith(real_project.rstrip(os.sep) + os.sep):
+            return project_dir
+    return cwd
+
+
+def resolve_session_identity(
+    payload: Mapping[str, Any], env: Mapping[str, str], *, state_dir: Path | None = None,
+    cwd: str | None = None, persist: bool = False, now_epoch: float | None = None,
+) -> SessionIdentity:
+    """Resolve immutable birth identity, with explicit executor/critic launch roles first."""
+    root = default_rollover_state_dir() if state_dir is None else state_dir
+    session_id = _extract_session_id(payload)
+    explicit_role = (env.get("OCX_ROLE") or "").strip().lower()
+    if explicit_role not in ("executor", "critic") and session_id:
+        existing = load_session_identity(session_id, state_dir=root)
+        if existing is not None:
+            return existing
+    launch_cwd = _extract_launch_cwd(payload, env, fallback_cwd=cwd)
+    role = explicit_role if explicit_role in ("executor", "critic") else (
+        "executor" if _is_executor_session(launch_cwd, env) else "planner"
+    )
+    if persist and session_id:
+        recorded = record_session_identity(
+            session_id, role=role, launch_cwd=launch_cwd, state_dir=root, now_epoch=now_epoch,
+        )
+        if explicit_role not in ("executor", "critic") or recorded.role == explicit_role:
+            return recorded
+        # Explicit launch roles override a conflicting record without rewriting birth identity.
+    return SessionIdentity(session_id, role, launch_cwd, time.time() if now_epoch is None else float(now_epoch))
 
 
 def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
@@ -775,10 +825,16 @@ def handle_rollover_event(
     eff_state_dir = state_dir if state_dir is not None else default_rollover_state_dir()
     eff_pending_dir = pending_dir if pending_dir is not None else default_pending_rollover_dir(eff_state_dir)
     cwd = _extract_cwd(payload, eff_env)
+    identity = resolve_session_identity(
+        payload, eff_env, state_dir=eff_state_dir, cwd=cwd,
+        persist=(norm_event == "session-start"), now_epoch=now_epoch,
+    )
+    launch_cwd = identity.launch_cwd
     has_explicit_cwd = bool(
         (isinstance(payload.get("cwd"), str) and str(payload.get("cwd")).strip())
         or (isinstance(payload.get("workspacePaths"), list) and payload.get("workspacePaths"))
         or (isinstance(payload.get("workspace"), dict) and payload.get("workspace", {}).get("current_dir"))
+        or (isinstance(payload.get("workspace"), dict) and payload.get("workspace", {}).get("project_dir"))
     )
     pane_id = str(eff_env.get("HERDR_PANE_ID") or "")
 
@@ -786,19 +842,22 @@ def handle_rollover_event(
     # For subagent-start/stop payloads that omit cwd, keep exclude_paths active against
     # the fallback cwd and check explicit OCX_ROLE without falsely skipping on an
     # unrelated process cwd.
-    if _is_excluded_cwd(cwd, exclude_paths, eff_env):
+    if _is_excluded_cwd(launch_cwd, exclude_paths, eff_env):
         return {}
     if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
-        if (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic"):
+        persisted = load_session_identity(identity.session_id, state_dir=eff_state_dir) if identity.session_id else None
+        if (persisted is not None and identity.role != "planner") or (
+            (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic")
+        ):
             return {}
-    elif _is_executor_session(cwd, eff_env):
+    elif identity.role != "planner":
         return {}
 
     # 1. SessionStart / PreInvocation: inject staged handoff synchronously into fresh session
     if norm_event == "session-start":
         current_sid = _extract_session_id(payload)
         pending = _consume_pending_handoff(
-            pending_dir=eff_pending_dir, cwd=cwd, pane_id=pane_id,
+            pending_dir=eff_pending_dir, cwd=launch_cwd, pane_id=pane_id,
             session_id=current_sid, now_epoch=now_epoch,
         )
         budget = int(max_session_start_chars) if int(max_session_start_chars) > 0 else _SESSION_START_MAX_CHARS
@@ -828,7 +887,7 @@ def handle_rollover_event(
         if extra_context_files and _claim_extra_context(
             norm_harness, current_sid, eff_pending_dir,
         ):
-            extras = _load_extra_sections(extra_context_files, cwd)
+            extras = _load_extra_sections(extra_context_files, launch_cwd)
             if extras:
                 banner = _append_extra_sections(banner, extras, budget)
         banner = banner[:budget]
@@ -893,7 +952,7 @@ def handle_rollover_event(
     herdr_session = str(eff_env.get("HERDR_SESSION") or ctx_meta.get("herdr_session") or "")
 
     hpath_candidate = _next_handoff_path(
-        cwd, norm_harness, handoff_dirs=handoff_dirs, role_hint=role_hint,
+        launch_cwd, norm_harness, handoff_dirs=handoff_dirs, role_hint=role_hint,
     )
     decision = evaluate_rollover_stop(
         session_id,
@@ -926,7 +985,7 @@ def handle_rollover_event(
             return {}
         target = Path(decision.handoff_path or str(hpath_candidate))
         found = _find_recent_handoff(
-            cwd=cwd, target_path=target, handoff_dirs=handoff_dirs,
+            cwd=launch_cwd, target_path=target, handoff_dirs=handoff_dirs,
             since_epoch=decision.requested_at, role_hint=role_hint,
         )
         is_fallback = found is None
@@ -935,11 +994,11 @@ def handle_rollover_event(
         else:
             if target.is_file() and target.stat().st_size >= _MIN_HANDOFF_BYTES:
                 target = hpath_candidate  # never overwrite an existing stale handoff
-            _write_fallback_handoff(target, norm_harness, cwd, transcript_path=transcript_path)
+            _write_fallback_handoff(target, norm_harness, launch_cwd, transcript_path=transcript_path)
         _stage_pending_handoff(
             pending_dir=eff_pending_dir,
             harness=norm_harness,
-            cwd=cwd,
+            cwd=launch_cwd,
             pane_id=pane_id,
             handoff_path=target,
             session_id=session_id,

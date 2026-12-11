@@ -3,18 +3,103 @@
 from __future__ import annotations
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError, asdict
+import json
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from ocx.rollover import (
     can_execute_clear,
     evaluate_rollover_stop,
     get_rollover_status,
     list_active_subagents,
+    load_session_identity,
+    record_session_identity,
     record_subagent_start,
     record_subagent_stop,
     render_rollover_hook_config,
 )
+
+
+class SessionIdentityTests(unittest.TestCase):
+    def test_identity_is_frozen_write_once_and_separate_from_rollover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = record_session_identity(
+                "birth", role="planner", launch_cwd=" /repo ", state_dir=root, now_epoch=10,
+            )
+            path = root / "identities" / "birth.json"
+            original_bytes = path.read_bytes()
+            with self.assertRaises(FrozenInstanceError):
+                first.role = "executor"
+            later = record_session_identity(
+                "birth", role="executor", launch_cwd="/repo/.claude/worktrees/t1",
+                state_dir=root, now_epoch=20,
+            )
+            self.assertEqual(later, first)
+            self.assertEqual(first.launch_cwd, "/repo")
+            self.assertEqual(first.recorded_at, 10.0)
+            for now in (30, 40):
+                evaluate_rollover_stop("birth", context_pct=63, state_dir=root, now_epoch=now)
+            self.assertEqual(load_session_identity("birth", state_dir=root), first)
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertNotIn("role", json.loads((root / "sessions" / "birth.json").read_text()))
+
+    def test_load_is_read_only_and_rejects_invalid_or_unreadable_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "absent"
+            self.assertIsNone(load_session_identity("birth", state_dir=root))
+            self.assertFalse(root.exists())
+            self.assertIsNone(load_session_identity("..", state_dir=root))
+            original = record_session_identity(
+                "birth", role="critic", launch_cwd="/repo", state_dir=root, now_epoch=10,
+            )
+            path = root / "identities" / "birth.json"
+            for field, value in (
+                ("role", "unknown"), ("launch_cwd", " "), ("launch_cwd", 5),
+                ("session_id", "other"), ("recorded_at", "10"), ("recorded_at", True),
+                ("recorded_at", float("nan")),
+            ):
+                with self.subTest(field=field, value=value):
+                    path.write_text(json.dumps({**asdict(original), field: value}))
+                    before = sorted(root.rglob("*"))
+                    self.assertIsNone(load_session_identity("birth", state_dir=root))
+                    self.assertEqual(sorted(root.rglob("*")), before)
+            for body in ("{", "[]", "{}"):
+                path.write_text(body)
+                self.assertIsNone(load_session_identity("birth", state_dir=root))
+            path.write_text(json.dumps(asdict(original)))
+            with patch("pathlib.Path.read_text", side_effect=PermissionError):
+                self.assertIsNone(load_session_identity("birth", state_dir=root))
+
+    def test_invalid_record_can_be_replaced_and_new_inputs_are_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for role, cwd in (("other", "/repo"), ("planner", " "), ("executor", None)):
+                with self.subTest(role=role, cwd=cwd), self.assertRaises(ValueError):
+                    record_session_identity("birth", role=role, launch_cwd=cwd, state_dir=root)
+            path = root / "identities" / "birth.json"
+            path.parent.mkdir()
+            path.write_text("invalid")
+            identity = record_session_identity("birth", role="executor", launch_cwd="/repo", state_dir=root)
+            self.assertEqual(load_session_identity("birth", state_dir=root), identity)
+
+    def test_concurrent_birth_writers_return_the_same_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            barrier = threading.Barrier(8)
+            def record(index):
+                barrier.wait(timeout=5)
+                return record_session_identity(
+                    "race", role="planner" if index % 2 else "executor",
+                    launch_cwd=f"/repo/{index}", state_dir=Path(tmp), now_epoch=index,
+                )
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                records = list(pool.map(record, range(8)))
+            self.assertEqual(records, [records[0]] * 8)
+            self.assertEqual(load_session_identity("race", state_dir=Path(tmp)), records[0])
 
 
 class RolloverSubagentLeewayTests(unittest.TestCase):
