@@ -322,6 +322,52 @@ class AutoMwCutTests(unittest.TestCase):
         self.assertIn("auth-guard", info["skills"])
         self.assertEqual(Path(payload["prompt_path"]).read_text(encoding="utf-8"), original)
         self.assertEqual(packet.read_text(encoding="utf-8"), original)
+        self.assertEqual(len(info["matched_lessons"]), 1)
+        self.assertEqual(info["delivered_lessons"], [])
+        self.assertEqual(info["lessons"], [])
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
+            self.assertIsNone(conn.execute("SELECT last_triggered_at FROM lessons").fetchone()[0])
+
+    def test_existing_context_marker_does_not_record_new_delivery(self) -> None:
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch("ocx.middleware._AUTO_MW_MARKER", "# Task"):
+            payload = self.cut("t-existing-marker", unset_auto_mw=True)
+        info = payload["auto_mw"]
+        self.assertTrue(info["matched_lessons"])
+        self.assertFalse(info["prompt_injected"])
+        self.assertEqual(info["delivered_lessons"], [])
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
+            self.assertIsNone(conn.execute("SELECT last_triggered_at FROM lessons").fetchone()[0])
+
+    def test_truncated_context_does_not_record_omitted_lesson(self) -> None:
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch("ocx.middleware._AUTO_MW_MAX_LINES", 1):
+            payload = self.cut("t-truncated", unset_auto_mw=True)
+        info = payload["auto_mw"]
+        self.assertTrue(info["prompt_injected"])
+        self.assertTrue(info["matched_lessons"])
+        self.assertEqual(info["delivered_lessons"], [])
+        self.assertNotIn("Validate OAuth state nonce", Path(payload["prompt_path"]).read_text())
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
+
+    def test_failed_prompt_write_does_not_record_delivery(self) -> None:
+        original_write = Path.write_text
+
+        def write_text(path, text, *args, **kwargs):
+            if path.name.endswith(".prompt.md") and MARKER in text:
+                raise PermissionError("prompt is read-only")
+            return original_write(path, text, *args, **kwargs)
+
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch.object(Path, "write_text", write_text):
+            payload = self.cut("t-write-failed", unset_auto_mw=True)
+        self.assertIn("prompt is read-only", payload["auto_mw"]["error"])
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
+            self.assertIsNone(conn.execute("SELECT last_triggered_at FROM lessons").fetchone()[0])
 
     def test_kill_switch_values_skip_injection(self) -> None:
         for i, value in enumerate(("0", "false", "no", "off")):

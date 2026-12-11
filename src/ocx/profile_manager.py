@@ -8,11 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import tempfile
 import tomllib
 from typing import Any
 
-from ocx.topology_presets import render_preset_files, render_starter_rollover_hooks, resolve_runtime
+from ocx.topology_presets import (
+    render_preset_files, render_starter_profile_toml, render_starter_rollover_hooks, resolve_runtime,
+)
 
 FENCE_START = "<!-- managed-by:pitloop:start -->"
 FENCE_END = "<!-- managed-by:pitloop:end -->"
@@ -252,6 +255,7 @@ def validate_profile_dir(
     profile_dir: Path | str,
     *,
     home_dir: Path | str | None = None,
+    _starter_profile: str | None = None,
 ) -> dict[str, Any]:
     """Validate a portable profile directory fail-closed without writing to disk."""
     profile_path = Path(profile_dir).expanduser().resolve()
@@ -259,8 +263,11 @@ def validate_profile_dir(
     errors: list[str] = []
     warnings: list[str] = []
 
-    if not profile_path.exists() or not profile_path.is_dir():
-        errors.append(f"Profile directory does not exist: {profile_path}")
+    next_step = f"Run: pitloop profile init {shlex.quote(str(profile_path))} --preset solo --apply"
+    if (profile_path.exists() and not profile_path.is_dir()) or (
+        not profile_path.exists() and _starter_profile is None
+    ):
+        errors.append(f"Profile directory does not exist: {profile_path}. {next_step}")
         return {
             "valid": False,
             "profile_dir": str(profile_path),
@@ -282,8 +289,10 @@ def validate_profile_dir(
     profile_toml_path = profile_path / "profile.toml"
     adoption: dict[str, bool] = {}
     workspace_root_raw: str | None = None
-    if not profile_toml_path.is_file():
-        errors.append("Missing required profile.toml")
+    if _starter_profile is not None:
+        profile_data = tomllib.loads(_starter_profile)
+    elif not profile_toml_path.is_file():
+        errors.append(f"Missing required profile.toml. {next_step}")
         profile_data: dict[str, Any] | None = None
     else:
         profile_data = _load_toml_file(profile_toml_path, "profile.toml", errors)
@@ -790,12 +799,13 @@ def init_profile(
     preset: str | None = None,
     runtime: str | None = None,
     include_rollover_hooks: bool | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Validate and dry-run (default) or apply a portable profile into home_dir.
 
     When `preset` is given, starter topology/worktree files (and rollover hook
     templates, by default) are written into the profile source directory on
-    apply. Existing files are never overwritten with different content.
+    apply. Existing profile.toml is preserved unless force is requested.
     """
     home = _resolve_home(home_dir)
     profile_path = Path(profile_dir).expanduser().resolve()
@@ -819,6 +829,8 @@ def init_profile(
             )
         except ValueError as exc:
             raise ProfileError(str(exc)) from exc
+        if force or not (profile_path / "profile.toml").exists():
+            preset_files["profile.toml"] = render_starter_profile_toml(preset, runtime=effective_runtime)
     if preset_files and profile_path.is_dir():
         for rel in preset_files:
             escape = _symlink_or_escaping_component(profile_path, rel)
@@ -826,17 +838,26 @@ def init_profile(
                 raise ProfileSafetyError(f"Refusing to write preset file {rel}: {escape}")
         for rel, content in preset_files.items():
             existing = profile_path / rel
-            if existing.exists() and (
-                not existing.is_file() or existing.read_text(encoding="utf-8") != content
-            ):
+            if existing.exists() and (not existing.is_file() or (
+                not force and existing.read_text(encoding="utf-8") != content
+            )):
                 raise ProfileError(
-                    f"Refusing to overwrite existing {rel} in {profile_path}; remove it first"
+                    f"Refusing to overwrite existing {rel} in {profile_path}; use --force to replace it"
                 )
-    validation = validate_profile_dir(profile_path, home_dir=home)
+    source_actions = [
+        {"path": str(profile_path / rel), "file": rel,
+         "action": "update" if (profile_path / rel).exists() and force else
+                   "unchanged" if (profile_path / rel).exists() else "create",
+         "kind": "profile_manifest" if rel == "profile.toml" else "template_only"}
+        for rel in sorted(preset_files)
+    ]
+    validation = validate_profile_dir(
+        profile_path, home_dir=home, _starter_profile=preset_files.get("profile.toml"),
+    )
     if validation["valid"] and apply and preset_files:
         for rel, content in preset_files.items():
             target = profile_path / rel
-            if not target.exists():
+            if force or not target.exists():
                 _atomic_write_bytes(target, content.encode("utf-8"))
         validation = validate_profile_dir(profile_path, home_dir=home)
     if not validation["valid"]:
@@ -852,6 +873,14 @@ def init_profile(
 
     planned_actions = [_public_plan_item(op) for op in operations]
     skipped_actions = [item for item in planned_actions if item["action"] == "skip"]
+    delivery_summary = {
+        "source_actions": source_actions,
+        "template_only": sorted({
+            rel for rel in (*validation["optional_configs"], *preset_files)
+            if rel not in ("profile.toml", "models.toml")
+        } | ({ROLLOVER_HOOKS_REL_PATH} if (profile_path / ROLLOVER_HOOKS_REL_PATH).is_file() else set())),
+        "runtime_files": [item for item in planned_actions if item["action"] != "skip"],
+    }
 
     if not apply:
         dry = {
@@ -865,6 +894,7 @@ def init_profile(
             "planned_actions": planned_actions,
             "applied_actions": [],
             "skipped_actions": skipped_actions,
+            **delivery_summary,
         }
         if preset is not None or preset_files:
             dry.update(_preset_summary(preset, effective_runtime, preset_files))
@@ -1000,6 +1030,7 @@ def init_profile(
         "applied_actions": applied_actions,
         "skipped_actions": skipped_actions,
         "manifest": manifest_payload,
+        **delivery_summary,
     }
     if preset is not None or preset_files:
         result.update(_preset_summary(preset, effective_runtime, preset_files))
