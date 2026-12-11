@@ -1,0 +1,8 @@
+{
+  "session_id": "fixture-claude-session",
+  "cwd": "{root}",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {"file_path": "{root}/.env"},
+  "tool_use_id": "fixture-tool-use"
+}

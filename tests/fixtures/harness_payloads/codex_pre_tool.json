@@ -1,0 +1,7 @@
+{
+  "type": "custom_tool_call",
+  "turn-id": "fixture-codex-turn",
+  "cwd": "{root}",
+  "name": "functions.exec",
+  "input": "await tools.exec_command({cmd: \"git reset --hard\"})"
+}

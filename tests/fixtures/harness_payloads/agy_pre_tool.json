@@ -1,0 +1,5 @@
+{
+  "conversationId": "fixture-agy-conversation",
+  "workspacePaths": ["{root}"],
+  "toolCall": {"name": "view_file", "args": {"AbsolutePath": "{root}/.env"}}
+}

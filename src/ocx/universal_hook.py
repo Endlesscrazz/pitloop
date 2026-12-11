@@ -1,4 +1,4 @@
-"""Fail-open runtime hook routing for all supported harnesses."""
+"""Native hook routing with fail-closed guardrail configuration errors."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import tempfile
 from typing import Any
 
 from . import harness_hooks
+from .harness_contract import CODEX_ONLY_TOOL_NAMES, normalize_tool_call, tool_basename
 from .active_override import load_active_override
 from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT, SessionIdentity
 from .schema import default_db_path
@@ -33,7 +34,8 @@ def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None
             "toolCall", "conversationId", "workspacePaths", "fullyIdle", "terminationReason",
         )):
             return "agy"
-        if "turn-id" in payload or payload.get("client") == "codex" or payload.get("tool_name") in ("shell", "exec_command"):
+        if ("turn-id" in payload or payload.get("client") == "codex"
+                or tool_basename(payload.get("tool_name", payload.get("name"))) in CODEX_ONLY_TOOL_NAMES):
             return "codex"
     return "claude"
 
@@ -115,7 +117,7 @@ def handle_universal_hook(
     config_path: Path | None = None,
     override_path: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Return the resolved harness and its native response; errors allow the tool."""
+    """Return native responses; broken configurations deny security-sensitive tools."""
     resolved_harness = "claude"
     try:
         resolved_harness = detect_harness_from_payload(payload, harness)
@@ -138,7 +140,16 @@ def handle_universal_hook(
         )
         profile = _resolve_hook_profile(identity.launch_cwd, eff_env)
         with activate_workspace_profile(profile):
-            cfg = _load_hook_config(config_path)
+            cfg, cfg_error = _load_hook_config_checked(config_path)
+            if normalized == "pre-tool" and cfg_error is not None:
+                from .guardrails import _env_path
+
+                op = normalize_tool_call(payload, harness=resolved_harness)
+                if (op.kind in ("shell_exec", "code_exec", "file_write", "subagent_spawn", "peer_message")
+                        or (op.kind == "file_read" and any(_env_path(p) for p in op.paths))):
+                    return resolved_harness, _fail_closed_denial(resolved_harness,
+                        "[pitloop:config_error] Pitloop config error; refusing tool call "
+                        f"so guardrails are not silently disabled. Fix the broken Pitloop config file first: {cfg_error}")
             if cfg is not None and not cfg.hooks.enabled:
                 return resolved_harness, {}
             if normalized == "session-start":
@@ -168,14 +179,17 @@ def _resolve_hook_profile(effective_cwd: str, env: Mapping[str, str]) -> Workspa
         return None
 
 
-def _load_hook_config(config_path: Path | None) -> Any:
-    """Load the active profile's config; None (defaults apply) when it cannot be read."""
-    try:
-        from .config import load_config
+def _load_hook_config_checked(config_path: Path | None) -> tuple[Any, str | None]:
+    """Distinguish an unconfigured install from a broken guardrail configuration."""
+    from .config import load_config
+    from .schema import record_diagnostic
 
-        return load_config(config_path)
-    except Exception:
-        return None
+    try:
+        return load_config(config_path), None
+    except Exception as error:
+        detail = str(error)
+        record_diagnostic("hook_config_error", detail)
+        return None, detail
 
 
 _PLANNER_WAIT_TYPES = {

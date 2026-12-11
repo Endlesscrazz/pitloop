@@ -15,19 +15,11 @@ import tempfile
 import tomllib
 from typing import Any
 
-SUPPORTED_SYNC_HARNESSES = ("claude", "codex", "agy", "gemini")
-REQUIRED_SHELL_TOOLS = {
-    "claude": ("Bash",),
-    "codex": ("Bash", "shell"),
-    "agy": ("run_command",),
-    "gemini": ("run_shell_command",),
-}
-REQUIRED_WRITE_TOOLS = {
-    "claude": ("Write", "Edit", "MultiEdit"),
-    "codex": ("Write", "Edit", "MultiEdit", "apply_patch"),
-    "agy": ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"),
-    "gemini": ("write_file", "replace"),
-}
+from .harness_contract import HARNESS_CONTRACTS, required_shell_tools_map, required_write_tools_map
+
+SUPPORTED_SYNC_HARNESSES = tuple(HARNESS_CONTRACTS)
+REQUIRED_SHELL_TOOLS = required_shell_tools_map()
+REQUIRED_WRITE_TOOLS = required_write_tools_map()
 HARNESS_SPECIFIC_SKILL_EXCLUDES = frozenset({
     "ocx-mod",
     "retro-workspace",
@@ -667,13 +659,13 @@ def sync_harnesses(
             )
             if not has_shell_gd:
                 cl_pre.append({
-                    "matcher": "Bash",
+                    "matcher": "|".join(REQUIRED_SHELL_TOOLS["claude"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness claude", "timeout": 10}],
                 })
             has_write_gd = all(_has_write_guard(cl_pre, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["claude"])
             if not has_write_gd:
                 cl_pre.append({
-                    "matcher": "Write|Edit|MultiEdit",
+                    "matcher": "|".join(REQUIRED_WRITE_TOOLS["claude"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness claude --only role-boundary", "timeout": 10}],
                 })
         for ev in ("Stop", "Notification", "SessionEnd"):
@@ -745,14 +737,21 @@ def sync_harnesses(
         if guardrail_script.is_file():
             has_bash_gd = all(_has_shell_guard(pre_list, t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"])
             if not has_bash_gd:
-                pre_list.append({
-                    "matcher": "Bash|shell",
-                    "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex", "timeout": 10}],
-                })
+                for entry in pre_list:
+                    if any(_has_shell_guard([entry], t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"]):
+                        matcher = str(entry.get("matcher", ""))
+                        missing = [t for t in REQUIRED_SHELL_TOOLS["codex"] if not _matcher_covers_tool(matcher, t)]
+                        entry["matcher"] = "|".join((matcher, *missing))
+                        break
+                else:
+                    pre_list.append({
+                        "matcher": "|".join(REQUIRED_SHELL_TOOLS["codex"]),
+                        "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex", "timeout": 10}],
+                    })
             has_patch_gd = all(_has_write_guard(pre_list, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["codex"])
             if not has_patch_gd:
                 pre_list.append({
-                    "matcher": "Write|Edit|MultiEdit|apply_patch",
+                    "matcher": "|".join(REQUIRED_WRITE_TOOLS["codex"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex --only role-boundary", "timeout": 10}],
                 })
         stop_list = c_hooks.setdefault("Stop", [])
@@ -844,7 +843,7 @@ def sync_harnesses(
             if not isinstance(ag_pre, list):
                 raise ValueError(f"Expected PreToolUse array at {target_guard_key} in {g_hooks_path}")
             ag_pre.append({
-                "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+                "matcher": "|".join(REQUIRED_SHELL_TOOLS["agy"] + REQUIRED_WRITE_TOOLS["agy"]),
                 "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness agy", "timeout": 10}],
             })
         stop_cmd = (
@@ -917,7 +916,7 @@ def sync_harnesses(
             hooks[event].append({"matcher": matcher, "hooks": [desired]})
 
         if guardrail_script.is_file():
-            ensure_gemini_hook("BeforeTool", "run_shell_command|write_file|replace", "ocx-guardrails",
+            ensure_gemini_hook("BeforeTool", "|".join(REQUIRED_SHELL_TOOLS["gemini"] + REQUIRED_WRITE_TOOLS["gemini"]), "ocx-guardrails",
                 f"{q_py} {q_gem_hook} --guardrail {q_gd}", 10000)
         for event, normalized_event in (("AfterAgent", "Stop"), ("Notification", "Notification"), ("SessionEnd", "SessionEnd")):
             ensure_gemini_hook(event, "*", f"ocx-{normalized_event.lower()}",

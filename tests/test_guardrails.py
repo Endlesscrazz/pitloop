@@ -23,6 +23,19 @@ class GuardrailTests(unittest.TestCase):
             return {"toolCall": {"name": name, "args": args}}
         return {"tool_name": name, "tool_input": args}
 
+    def test_wrapped_git_option_prefixes_preserve_shell_policy(self):
+        spec = GuardrailsSpec(git_enabled=True)
+        for command in ("git checkout --track origin/feature", "git push --force-with-lease origin feature",
+                        "git push --force-with-lease=feature:old origin feature"):
+            with self.subTest(command=command):
+                direct = evaluate_guardrails(self.payload("codex", "exec_command", {"cmd": command}),
+                                             harness="codex", cwd=str(self.root), spec=spec)
+                wrapped = evaluate_guardrails(self.payload("codex", "exec",
+                    'await tools.exec_command({cmd: ' + json.dumps(command) + '})'),
+                    harness="codex", cwd=str(self.root), spec=spec)
+                self.assertEqual(wrapped, direct)
+                self.assertNotEqual(wrapped.rule, "git_destructive")
+
     def check_all(self, args, spec, rule="", action=None, kind="shell", cwd=None):
         names = {"shell": ("Bash", "run_command", "exec_command"),
                  "write": ("Write", "write_to_file", "apply_patch"),
