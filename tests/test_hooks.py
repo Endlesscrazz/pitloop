@@ -798,5 +798,44 @@ class FixUpStopTests(unittest.TestCase):
                 runner.assert_not_called()
 
 
+class PendingPingFlusherTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.queue = Path(temporary.name) / "pings.json"
+
+    def test_busy_then_idle_delivers_only_target_session(self):
+        from ocx.hooks import enqueue_pending_planner_ping, run_pending_ping_flusher
+
+        for session in ("side", "other"):
+            enqueue_pending_planner_ping("w1:p1", session, f"verdict for {session}", queue_path=self.queue)
+        statuses = iter([False, True])
+        prompts = Mock(return_value=subprocess.CompletedProcess([], 0))
+        result = run_pending_ping_flusher(
+            "w1:p1", session="side", queue_path=self.queue, max_attempts=2, interval_sec=0,
+            runner=prompts, is_pane_idle_fn=lambda *_: next(statuses), env={},
+        )
+        self.assertEqual(result, 0)
+        prompts.assert_called_once()
+        self.assertEqual(prompts.call_args.args[0][-1], "verdict for side")
+        remaining = json.loads(self.queue.read_text())
+        self.assertEqual([entry["session"] for entry in remaining], ["other"])
+
+    def test_empty_queue_exits_successfully_without_prompting(self):
+        from ocx.hooks import run_pending_ping_flusher
+
+        runner = Mock()
+        self.assertEqual(run_pending_ping_flusher("w1:p1", queue_path=self.queue, runner=runner, env={}), 0)
+        runner.assert_not_called()
+
+    def test_bad_queue_reports_error(self):
+        from ocx.hooks import run_pending_ping_flusher
+
+        self.queue.write_text("{bad-json")
+        with patch("sys.stderr") as stderr:
+            self.assertEqual(run_pending_ping_flusher("w1:p1", queue_path=self.queue, env={}), 1)
+        stderr.write.assert_called()
+
+
 if __name__ == "__main__":
     unittest.main()

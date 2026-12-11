@@ -134,6 +134,8 @@ def handle_universal_hook(
             normalized = "session-start"
         eff_env = os.environ if env is None else env
         effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
+        # Preserve None for the canonical birth-identity root. Resolve the profile
+        # from that frozen identity before using any profile-owned rollover state.
         identity = harness_hooks.resolve_session_identity(
             payload, eff_env, state_dir=state_dir, cwd=effective_cwd,
             persist=False, now_epoch=now_epoch,
@@ -154,7 +156,7 @@ def handle_universal_hook(
                 return resolved_harness, {}
             if normalized == "session-start":
                 identity = harness_hooks.resolve_session_identity(
-                    payload, eff_env, state_dir=state_dir, cwd=effective_cwd,
+                    payload, eff_env, state_dir=state_dir, cwd=identity.launch_cwd,
                     persist=True, now_epoch=now_epoch,
                 )
             return resolved_harness, _handle_event(

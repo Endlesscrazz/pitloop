@@ -1143,6 +1143,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
                     sp.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
                     sp.add_argument("--uninstall", action="store_true", help="Remove only Pitloop-managed rollover hooks")
                 if sub_name == "pane-clear":
+                    sp.add_argument("--session-id", default="", help="Source session to re-check before clearing")
+                    sp.add_argument("--cwd", default="", help="Source workspace for pending handoff ownership")
                     sp.add_argument("--harness", required=True, choices=("claude", "agy", "codex"), help="Target harness")
                     sp.add_argument("--pane", required=True, help="Target Herdr pane ID")
                     sp.add_argument("--handoff", required=True, help="Saved handoff markdown path")
@@ -6591,10 +6593,14 @@ def _rollover(arguments: argparse.Namespace) -> int:
             handoff_path=arguments.handoff,
             herdr_session=getattr(arguments, "herdr_session", "") or "",
             pending_dir=default_pending_rollover_dir(getattr(arguments, "state_dir", None)),
+            session_id=arguments.session_id,
+            state_dir=arguments.state_dir,
+            cwd=arguments.cwd,
+            profile=(get_active_workspace_profile().name if get_active_workspace_profile() is not None else ""),
         )
         if arguments.json:
             print(json.dumps(res, ensure_ascii=False))
-        return 0
+        return 0 if res.get("ok") else 1
 
     stdin_data: dict[str, Any] = {}
     if (

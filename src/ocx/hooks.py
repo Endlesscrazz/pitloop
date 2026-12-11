@@ -351,7 +351,7 @@ def flush_pending_planner_pings(
         target_pane = (pane_id or "").strip()
         target_session = (session or "").strip()
         idle_fn = is_pane_idle_fn or (
-            lambda pid, sess: _herdr_pane_is_idle(pid, sess)
+            lambda pid, sess: _herdr_pane_is_idle(pid, sess, runner=runner)
         )
         idle_cache: dict[tuple[str, str], bool] = {}
         to_deliver: list[dict[str, Any]] = []
@@ -364,6 +364,9 @@ def flush_pending_planner_pings(
                 e_pane = entry["pane_id"]
                 e_sess = entry["session"] or target_session
                 if target_pane and e_pane != target_pane:
+                    remaining.append(entry)
+                    continue
+                if target_session and e_sess != target_session:
                     remaining.append(entry)
                     continue
                 if assume_idle:
@@ -403,31 +406,65 @@ def flush_pending_planner_pings(
         return 0
 
 
+def run_pending_ping_flusher(
+    pane_id: str, *, session: str = "", queue_path: Path | None = None,
+    max_attempts: int = 15, interval_sec: float = 1.0,
+    runner: Callable[..., Any] | None = None,
+    is_pane_idle_fn: Callable[[str, str], bool] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Flush one planner's queued pings, returning nonzero if delivery remains pending."""
+    try:
+        if not pane_id.strip() or max_attempts < 1 or interval_sec < 0:
+            raise ValueError("pane, positive max_attempts, and nonnegative interval_sec are required")
+        environment = os.environ if env is None else env
+        target_queue = Path(queue_path) if queue_path is not None else default_pending_pings_path(environment)
+        for attempt in range(max_attempts):
+            flush_pending_planner_pings(
+                pane_id, session=session, queue_path=target_queue, env=environment,
+                runner=runner, is_pane_idle_fn=is_pane_idle_fn,
+            )
+            # Unlike hook callers, this process must report queue read errors.
+            if target_queue.exists():
+                raw = json.loads(target_queue.read_text(encoding="utf-8"))
+                if not isinstance(raw, list):
+                    raise ValueError("pending ping queue must contain a JSON list")
+            pending = _read_pending_entries(target_queue, time.time())
+            if not any(
+                e["pane_id"] == pane_id and (not session or not e["session"] or e["session"] == session)
+                for e in pending
+            ):
+                return 0
+            if attempt + 1 < max_attempts:
+                time.sleep(interval_sec)
+        print(f"Pending planner pings remain for {session}:{pane_id} after {max_attempts} attempts", file=sys.stderr)
+    except Exception as exc:
+        print(f"Pending planner ping flusher failed: {exc}", file=sys.stderr)
+    return 1
+
+
 def _spawn_pending_ping_flusher(
     pane_id: str, session: str, queue_path: Path, env: Mapping[str, str],
-) -> None:
-    """Spawn a bounded (<=15s) one-shot helper that flushes once Herdr reports idle/done."""
+) -> subprocess.Popen | None:
+    """Spawn a bounded one-shot helper that flushes once Herdr reports idle/done."""
     try:
-        script = (
-            "import sys, time; from pathlib import Path; from ocx.hooks import flush_pending_planner_pings, _read_pending_entries; "
-            "pane, sess, qp = sys.argv[1], sys.argv[2], Path(sys.argv[3]); "
-            "for _ in range(15):\n"
-            "  time.sleep(1.0)\n"
-            "  flush_pending_planner_pings(pane, session=sess, queue_path=qp)\n"
-            "  if not any(e['pane_id'] == pane for e in _read_pending_entries(qp, time.time())): break\n"
-        )
         child_env = dict(env)
         src_dir = str(Path(__file__).resolve().parent.parent)
         existing_pp = child_env.get("PYTHONPATH", "")
         if src_dir not in existing_pp.split(os.pathsep):
             child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
-        subprocess.Popen(
-            [sys.executable, "-c", script, pane_id, session, str(queue_path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, env=child_env,
-        )
-    except Exception:
-        pass
+        stderr_path = queue_path.with_suffix(".flusher.stderr.log")
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        with stderr_path.open("w", encoding="utf-8") as stderr_log:
+            return subprocess.Popen(
+                [sys.executable, "-m", "ocx.hooks", "--flush-pings", "--pane", pane_id,
+                 "--session", session, "--queue-path", str(queue_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_log,
+                start_new_session=True, env=child_env,
+            )
+    except Exception as exc:
+        print(f"Could not spawn pending planner ping flusher: {exc}", file=sys.stderr)
+        return None
 
 
 def notify_planner_review_verdict(
@@ -802,3 +839,20 @@ def process_codex_notify(
         apply_action=apply_action,
         notify_runner=notify_runner,
     )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Flush queued planner review pings")
+    parser.add_argument("--flush-pings", action="store_true", required=True)
+    parser.add_argument("--pane", required=True)
+    parser.add_argument("--session", default="")
+    parser.add_argument("--queue-path", type=Path)
+    parser.add_argument("--max-attempts", type=int, default=15)
+    parser.add_argument("--interval-sec", type=float, default=1.0)
+    args = parser.parse_args()
+    raise SystemExit(run_pending_ping_flusher(
+        args.pane, session=args.session, queue_path=args.queue_path,
+        max_attempts=args.max_attempts, interval_sec=args.interval_sec,
+    ))
