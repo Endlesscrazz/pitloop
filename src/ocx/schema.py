@@ -1143,6 +1143,17 @@ CREATE TABLE IF NOT EXISTS lessons (
     last_triggered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status, repo, domain);
+
+CREATE TABLE IF NOT EXISTS task_lessons (
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    lesson_id INTEGER NOT NULL,
+    injected_at TEXT NOT NULL,
+    attributed_at TEXT,
+    outcome TEXT,
+    PRIMARY KEY (project, task_id, lesson_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_lessons_lesson ON task_lessons(lesson_id, attributed_at);
 """
 
 

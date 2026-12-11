@@ -512,6 +512,24 @@ class HookPolicyConfigTests(UniversalHookTests):
             with self.subTest(event=event):
                 self.assertEqual(self.call({"cwd": str(self.root)}, event, config_path=config)[1], {})
 
+    def test_disabled_hooks_create_no_identity_files_or_state(self):
+        config = self.write_config({"hooks": {"enabled": False}})
+        state = self.root / "disabled-state"
+        before = set(self.root.rglob("*"))
+        for event in ("session-start", "SessionStart", "PreInvocation", "stop", "subagent-start"):
+            with self.subTest(event=event):
+                response = self.call(
+                    {"cwd": str(self.root), "session_id": "disabled"}, event,
+                    config_path=config, state_dir=state,
+                )[1]
+                self.assertEqual(response, {})
+                self.assertFalse(state.exists())
+        self.assertEqual(set(self.root.rglob("*")), before)
+        config.write_text(json.dumps({"hooks": {"enabled": True, "rollover_enabled": False}}))
+        self.call({"cwd": str(self.root), "session_id": "enabled"}, "session-start",
+                  config_path=config, state_dir=state)
+        self.assertIsNotNone(load_session_identity("enabled", state_dir=state))
+
     def test_shunt_disabled_in_config_allows_the_read(self):
         config = self.write_config({"shunt": {"enabled": False}})
         self.assertEqual(self.call(self.read(), config_path=config)[1], {})

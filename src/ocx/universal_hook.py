@@ -134,13 +134,18 @@ def handle_universal_hook(
         effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
         identity = harness_hooks.resolve_session_identity(
             payload, eff_env, state_dir=state_dir, cwd=effective_cwd,
-            persist=(normalized == "session-start"), now_epoch=now_epoch,
+            persist=False, now_epoch=now_epoch,
         )
         profile = _resolve_hook_profile(identity.launch_cwd, eff_env)
         with activate_workspace_profile(profile):
             cfg = _load_hook_config(config_path)
             if cfg is not None and not cfg.hooks.enabled:
                 return resolved_harness, {}
+            if normalized == "session-start":
+                identity = harness_hooks.resolve_session_identity(
+                    payload, eff_env, state_dir=state_dir, cwd=effective_cwd,
+                    persist=True, now_epoch=now_epoch,
+                )
             return resolved_harness, _handle_event(
                 normalized, payload, harness=resolved_harness, env=eff_env, effective_cwd=effective_cwd,
                 identity=identity,

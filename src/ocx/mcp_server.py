@@ -49,7 +49,8 @@ from .delegate_runner import run_delegation
 from .active_override import load_active_override, override_role_model
 from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
-from .lessons import match_lessons
+from .lessons import match_lessons, record_task_lessons
+from .middleware import _auto_mw_enabled, _apply_auto_mw_on_review
 from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
 from .skill_match import match_skills
@@ -949,6 +950,14 @@ class PitloopMcpServer:
                     )
                 except Exception as exc:
                     warnings.append(f"lesson-match failed: {type(exc).__name__}: {exc}")
+                if _auto_mw_enabled() and matched_lessons:
+                    try:
+                        record_task_lessons(
+                            machine.connection, project=task.project, task_id=task.task_id,
+                            lesson_ids=[lesson["lesson_id"] for lesson in matched_lessons],
+                        )
+                    except Exception as exc:
+                        warnings.append(f"lesson-record failed: {type(exc).__name__}: {exc}")
                 self._append_context(prompt_path, task, route_rec, matched_skills, matched_lessons)
                 machine.publish_state()
         except BaseException as failure:
@@ -1445,6 +1454,8 @@ class PitloopMcpServer:
         except Exception as exc:
             self._review_error(machine, task, exc)
 
+        if _auto_mw_enabled():
+            _apply_auto_mw_on_review(machine, task, critic)
         target_state, target_reason = next_state_from_critic(critic, max_rounds=max_rounds, tier=task.tier)
         drift_after = self._head_drift(task, head_sha)
         if drift_after is not None and target_state == "ready_to_merge":

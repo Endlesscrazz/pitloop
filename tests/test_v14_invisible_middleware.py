@@ -168,6 +168,52 @@ class AutoMwCutTests(unittest.TestCase):
         self.assertLessEqual(len(section), 15)
         self.assertIn("Validate OAuth state nonce", prompt)
 
+    def test_cut_and_clean_review_approval_credit_injected_lessons_once(self) -> None:
+        # Freeze only the middleware clock to prove the default 50ms path deterministically.
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)):
+            payload = self.cut("t-catch", unset_auto_mw=True)
+        self.assertEqual(payload["auto_mw"]["budget_ms"], 50.0)
+        self.assertFalse(payload["auto_mw"]["budget_exceeded"])
+        lid = int(payload["auto_mw"]["lessons"][0])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT lesson_id, outcome FROM task_lessons WHERE task_id = 't-catch'"
+            ).fetchall(), [(lid, None)])
+            self.assertIsNotNone(conn.execute("SELECT last_triggered_at FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0])
+            self.assertEqual(conn.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 0)
+        worktree = Path(payload["task"]["worktree"])
+        (worktree / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        _git(worktree, "add", ".")
+        _git(worktree, "commit", "-m", "change")
+        config = self.root / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        with TaskStateMachine(self.db, self.st) as sm:
+            sm.transition_task("mw14-repo", "t-catch", "running", source="test")
+        report = CriticReport(
+            "mw14-repo", "t-catch", 1, "codex", "test-model", payload["task"]["base_sha"],
+            _git(worktree, "rev-parse", "HEAD"), "approve", (), (), "ok", 0.1, "2026-12-11T00:00:00Z",
+        )
+        with mock.patch.object(ocx_cli, "run_critic_review", return_value=report):
+            code, out, err = _run_cli(
+                ["--db", str(self.db), "--state-out", str(self.st), "review", "t-catch",
+                 "--project", "mw14-repo", "--config-path", str(config), "--json"], unset_auto_mw=True,
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["report"]["verdict"], "approve")
+        with TaskStateMachine(self.db, self.st) as sm:
+            self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+            self.assertEqual(sm.connection.execute("SELECT outcome FROM task_lessons WHERE task_id = 't-catch'").fetchone()[0], "caught")
+            ocx_cli._apply_auto_mw_on_review(sm, sm.get_task("mw14-repo", "t-catch"), report)
+            self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+
+    def test_record_failure_keeps_matching_lessons_and_prompt(self) -> None:
+        with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)), \
+                mock.patch("ocx.lessons.record_task_lessons", side_effect=sqlite3.OperationalError("readonly")):
+            payload = self.cut("t-readonly", unset_auto_mw=True)
+        self.assertTrue(payload["auto_mw"]["lessons"])
+        self.assertNotIn("error", payload["auto_mw"])
+        self.assertIn("Validate OAuth state nonce", Path(payload["prompt_path"]).read_text())
+
     def test_prompt_file_stays_verbatim_by_default(self) -> None:
         packet = self.root / "packet.md"
         original = "# Fix OAuth PKCE token validation\n\nExact gates:\n1. keep API stable\n"

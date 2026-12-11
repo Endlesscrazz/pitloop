@@ -100,6 +100,39 @@ class SessionBirthRolloverTests(unittest.TestCase):
         identity = harness_hooks.resolve_session_identity(payload, {}, state_dir=self.state)
         self.assertEqual((identity.role, identity.launch_cwd), ("planner", str(self.repo)))
 
+    def test_workspace_project_dir_is_stripped(self):
+        identity = harness_hooks.resolve_session_identity(
+            {"cwd": str(self.worktree), "workspace": {"project_dir": f"  {self.repo}  "}},
+            {}, state_dir=self.state,
+        )
+        self.assertEqual((identity.role, identity.launch_cwd), ("planner", str(self.repo)))
+
+    def test_unwritable_identity_state_keeps_session_start_banner(self):
+        self.state.write_text("a file cannot contain identity directories")
+        context = self.repo / "context.md"
+        context.write_text("Resume the active task.")
+        response = handle_rollover_event(
+            "claude", "session-start", {"session_id": "birth", "cwd": str(self.repo)},
+            env={}, state_dir=self.state, pending_dir=self.root / "pending",
+            extra_context_files=("context.md",), now_epoch=100,
+        )
+        self.assertIn("Resume the active task.", response["hookSpecificOutput"]["additionalContext"])
+        identity = harness_hooks.resolve_session_identity(
+            {"session_id": "birth", "cwd": str(self.repo)}, {},
+            state_dir=self.state, persist=True, now_epoch=100,
+        )
+        self.assertEqual((identity.role, identity.launch_cwd, identity.recorded_at),
+                         ("planner", str(self.repo), 100.0))
+
+    def test_invalid_identity_key_falls_back_in_memory(self):
+        with unittest.mock.patch.object(harness_hooks, "record_session_identity", side_effect=ValueError("invalid key")):
+            identity = harness_hooks.resolve_session_identity(
+                {"session_id": "birth", "cwd": str(self.repo)}, {},
+                state_dir=self.state, persist=True, now_epoch=100,
+            )
+        self.assertEqual((identity.session_id, identity.role, identity.launch_cwd),
+                         ("birth", "planner", str(self.repo)))
+
     def test_launch_cwd_project_dir_guard_handles_empty_relative_and_symlink_paths(self):
         alias = self.root / "alias"
         alias.symlink_to(self.repo, target_is_directory=True)

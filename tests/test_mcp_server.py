@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from ocx import mcp_server
-from ocx.critic import CriticError, default_max_rounds_for_tier, save_critic_review
+from ocx.critic import CriticFinding, CriticError, default_max_rounds_for_tier, save_critic_review
 from ocx.delegate_runner import DelegationRunResult
 from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
@@ -1030,6 +1030,100 @@ class DispatchBlockerTests(McpTestCase):
         self.assertIn("Skill: \x60lint-fixer\x60", prompt)
         self.assertIn("Lesson [repo_rule]: Keep helpers pure and side-effect free", prompt)
         self.assertEqual(prompt.count("## Pitloop Context (auto)"), 1)
+
+
+class SelfLearningMcpTests(McpTestCase):
+    def seed_lesson(self) -> int:
+        with self.server._machine() as machine:
+            cur = machine.connection.execute(
+                "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, created_at, updated_at) "
+                "VALUES ('demo-repo', 'auth', 'closed-loop', 'check', 'Validate credentials', "
+                "'approved', 'pinned', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+            )
+            machine.connection.commit()
+            return cur.lastrowid
+
+    def gate_approval(self):
+        self.server.critic_runner = mock.Mock(return_value=subprocess.CompletedProcess(
+            [], 0, stdout=critic_json(["src/helper.py"]), stderr=""))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        return payload
+
+    def test_dispatch_and_gate_close_catch_loop(self):
+        repo = self.make_repo()
+        lid = self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            task = self.dispatch_task(repo)
+            self.assertEqual(task["lessons"], [str(lid)])
+            self.assertEqual(self.rows("SELECT lesson_id, attributed_at FROM task_lessons"), [(lid, None)])
+            self.assertIsNotNone(self.rows("SELECT last_triggered_at FROM lessons")[0][0])
+            self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+            self.assertTrue(self.gate_approval()["passed"])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(1,)])
+        self.assertEqual(self.rows("SELECT outcome FROM task_lessons"), [("caught",)])
+
+    def test_gate_mines_blockers_and_later_approval_keeps_recurrence(self):
+        repo = self.make_repo()
+        lid = self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
+            task = self.dispatch_task(repo)
+            worktree = Path(task["task"]["worktree"])
+            self.commit_change(worktree, "src/helper.py")
+            blocker = {
+                "category": "secrets", "file_path": "src/helper.py", "line_number": 1,
+                "title": "Validate credentials before authorizing the request",
+                "detail": "Reject invalid credentials", "suggested_fix": "Validate first",
+            }
+            prior = CriticReport(
+                "demo-repo", "prior", 1, "codex", "test-model", "a" * 40, "b" * 40,
+                "changes_requested", (CriticFinding(severity="blocker", **blocker),), (),
+                "checked", 0.1, "2026-12-01T00:00:00Z",
+            )
+            with self.server._machine() as machine:
+                save_critic_review(machine.connection, prior)
+                machine.connection.commit()
+            response = json.loads(critic_json(["src/helper.py"], verdict="changes_requested"))
+            response["blockers"] = [blocker]
+            self.server.critic_runner = mock.Mock(return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(response), stderr=""))
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+            self.assertFalse(is_error, payload)
+            self.assertEqual(payload["stage2"]["verdict"], "changes_requested")
+            self.assertTrue(self.rows("SELECT lesson_id FROM lessons WHERE status = 'proposed'"))
+            self.assertEqual(self.rows("SELECT attributed_at FROM task_lessons"), [(None,)])
+            self.assertTrue(self.gate_approval()["passed"])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)), [(0,)])
+        self.assertEqual(self.rows("SELECT outcome FROM task_lessons"), [("recurred",)])
+
+    def test_disabled_middleware_neither_records_nor_attributes(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "0"}):
+            task = self.dispatch_task(repo)
+            self.assertEqual(self.rows("SELECT * FROM task_lessons"), [])
+        from ocx.lessons import record_task_lessons
+        with self.server._machine() as machine:
+            record_task_lessons(machine.connection, project="demo-repo", task_id="task-one", lesson_ids=[1])
+        self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "0"}):
+            self.assertTrue(self.gate_approval()["passed"])
+        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(0,)])
+        self.assertEqual(self.rows("SELECT attributed_at FROM task_lessons"), [(None,)])
+
+    def test_record_and_attribution_errors_fail_open(self):
+        repo = self.make_repo()
+        self.seed_lesson()
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}), \
+                mock.patch.object(mcp_server, "record_task_lessons", side_effect=sqlite3.OperationalError("readonly")):
+            task = self.dispatch_task(repo)
+        self.assertTrue(task["lessons"])
+        self.assertTrue(any("lesson-record failed" in warning for warning in task["warnings"]))
+        self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
+        with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}), \
+                mock.patch("ocx.lessons.attribute_task_lesson_catches", side_effect=sqlite3.OperationalError("locked")):
+            self.assertTrue(self.gate_approval()["passed"])
 
 
 class GateBlockerTests(McpTestCase):

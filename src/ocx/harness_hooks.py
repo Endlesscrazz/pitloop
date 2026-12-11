@@ -135,7 +135,7 @@ def _extract_launch_cwd(
     if isinstance(workspace, dict):
         project_dir = workspace.get("project_dir")
         if isinstance(project_dir, str) and project_dir.strip():
-            return project_dir
+            return project_dir.strip()
     cwd = fallback_cwd if fallback_cwd is not None else _extract_cwd(payload, env)
     project_dir = (env.get("CLAUDE_PROJECT_DIR") or "").strip()
     if project_dir and os.path.isabs(project_dir):
@@ -165,11 +165,15 @@ def resolve_session_identity(
         "executor" if _is_executor_session(launch_cwd, env) else "planner"
     )
     if persist and session_id:
-        recorded = record_session_identity(
-            session_id, role=role, launch_cwd=launch_cwd, state_dir=root, now_epoch=now_epoch,
-        )
-        if explicit_role not in ("executor", "critic") or recorded.role == explicit_role:
-            return recorded
+        try:
+            recorded = record_session_identity(
+                session_id, role=role, launch_cwd=launch_cwd, state_dir=root, now_epoch=now_epoch,
+            )
+        except (OSError, ValueError):
+            pass  # Keep the banner available when identity persistence fails.
+        else:
+            if explicit_role not in ("executor", "critic") or recorded.role == explicit_role:
+                return recorded
         # Explicit launch roles override a conflicting record without rewriting birth identity.
     return SessionIdentity(session_id, role, launch_cwd, time.time() if now_epoch is None else float(now_epoch))
 
