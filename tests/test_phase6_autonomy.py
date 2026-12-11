@@ -16,6 +16,9 @@ from ocx import cli
 from ocx.adapters import build_worker_env
 from ocx.arch_sync import check_architecture_sync
 from ocx.autofix import run_autofix_loop
+from ocx.autonomy import (
+    build_catchup_brief, record_autonomous_decision, render_catchup_html, render_catchup_text,
+)
 from ocx.contracts import build_contract
 from ocx.critic import CriticFinding, CriticReport, run_critic_review, save_critic_review
 from ocx.dag import DagTaskNode, DagValidationError, MergeQueueError, build_wave_plan, run_wave_merge_queue
@@ -41,6 +44,24 @@ def _init_repo(parent: Path, name: str = "alpha") -> Path:
 
 
 class Phase6AutonomyTests(unittest.TestCase):
+    def test_catchup_renderers_use_canonical_branding_without_rewriting_user_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with TaskStateMachine(root / "ocx.db", root / "state.json") as machine:
+                summary = "OCX CATCH-UP used ocx2 decision in the previous version"
+                record_autonomous_decision(
+                    machine.connection, actor="test", summary=summary, undo_cmd="echo unchanged",
+                )
+                brief = build_catchup_brief(machine.connection)
+            text, html = render_catchup_text(brief), render_catchup_html(brief)
+            self.assertTrue(text.startswith("=== PITLOOP CATCH-UP"))
+            self.assertIn("PITLOOP Executive Catch-Up", html)
+            self.assertIn("PITLOOP 90-Second Catch-Up", html)
+            self.assertIn("pitloop decision undo --id <id>", text)
+            self.assertIn("pitloop decision undo --id &lt;ID&gt;", html)
+            self.assertIn(summary, text)
+            self.assertIn(summary, html)
+
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -104,9 +125,9 @@ class Phase6AutonomyTests(unittest.TestCase):
                 "catchup", "--visual", str(html_path),
             ])
             self.assertEqual(code, 0, err)
-            self.assertIn("ocx2 decision undo --id <id>", text_out)
+            self.assertIn("pitloop decision undo --id <id>", text_out)
             html_body = html_path.read_text(encoding="utf-8")
-            self.assertIn(f"ocx2 decision resolve --id {esc_id} --choice A", html_body)
+            self.assertIn(f"pitloop decision resolve --id {esc_id} --choice A", html_body)
 
             # Both --id and positional ID work
             code, _, err = self._run_cli([

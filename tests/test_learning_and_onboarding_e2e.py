@@ -162,8 +162,10 @@ class LearningAndOnboardingE2E(unittest.TestCase):
         self.assertIn("pitloop review lifecycle", status)
         self.assertNotIn("ocx2", status)
         status_json = json.loads(self.cli("status", "--json").stdout)
-        self.assertEqual(status_json["counts"]["awaiting_review"], 1)
-        self.assertEqual(status_json["counts"]["running"], 0)
+        self.assertEqual(status_json["awaiting_review_count"], 1)
+        self.assertEqual(status_json["counts"], {
+            "needs_you": 0, "ready_to_merge": 0, "running": 0, "failed": 0,
+        })
         self.assertEqual(status_json["tasks"][0]["lifecycle_state"], "verifying")
         self.assertEqual(status_json["tasks"][0]["state"], "running")
         visual = self.root / "catchup.html"
@@ -219,6 +221,12 @@ class LearningAndOnboardingE2E(unittest.TestCase):
         report = json.loads(self.cli("doctor", "--json", expected=1).stdout)
         self.assertTrue(report["headless_ready"])
         self.assertFalse(report["optional_integrations_healthy"])
+        headless = self.cli("doctor", "--headless").stdout
+        self.assertIn("Core headless workflow [READY]", headless)
+        report = json.loads(self.cli("doctor", "--headless", "--json").stdout)
+        self.assertTrue(report["headless_ready"])
+        self.assertFalse(report["healthy"])
+        self.assertFalse(report["optional_integrations_healthy"])
 
     def test_empty_learning_hints_preserve_json(self) -> None:
         for args, key in ((["--list"], "lessons"), (["--mine"], "proposals"),
@@ -230,10 +238,12 @@ class LearningAndOnboardingE2E(unittest.TestCase):
 
     def test_doctor_reports_corrupt_core_database(self) -> None:
         self.db.write_text("not a SQLite database")
-        report = json.loads(self.cli("doctor", "--json", expected=1).stdout)
-        self.assertFalse(report["headless_ready"])
-        check = next(item for item in report["core_checks"] if item["check"] == "local_db")
-        self.assertFalse(check["passed"])
+        for flags in ([], ["--headless"]):
+            with self.subTest(flags=flags):
+                report = json.loads(self.cli("doctor", *flags, "--json", expected=1).stdout)
+                self.assertFalse(report["headless_ready"])
+                check = next(item for item in report["core_checks"] if item["check"] == "local_db")
+                self.assertFalse(check["passed"])
 
 
 if __name__ == "__main__":

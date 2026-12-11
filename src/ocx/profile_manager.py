@@ -846,8 +846,8 @@ def init_profile(
                 )
     source_actions = [
         {"path": str(profile_path / rel), "file": rel,
-         "action": "update" if (profile_path / rel).exists() and force else
-                   "unchanged" if (profile_path / rel).exists() else "create",
+         "action": "create" if not (profile_path / rel).exists() else
+                   "unchanged" if (profile_path / rel).read_text(encoding="utf-8") == preset_files[rel] else "update",
          "kind": "profile_manifest" if rel == "profile.toml" else "template_only"}
         for rel in sorted(preset_files)
     ]

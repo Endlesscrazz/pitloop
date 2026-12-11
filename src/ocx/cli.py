@@ -916,6 +916,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--dry-run", action="store_true", help="Report planned config updates without writing files")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "doctor":
+            command.add_argument("--headless", action="store_true", help="Exit successfully when core headless checks pass, regardless of optional integrations")
             command.add_argument("--harnesses", default=_DOCTOR_DEFAULT_HARNESSES, help="Comma-separated harnesses to audit (workspace audit checks installed harnesses unless this differs from the default)")
             command.add_argument("--home-dir", type=lambda v: Path(v).expanduser(), help="Override home directory")
             command.add_argument("--agents-dir", type=lambda v: Path(v).expanduser(), help="Override canonical ~/.agents directory")
@@ -1382,12 +1383,13 @@ def _status(arguments: argparse.Namespace) -> int:
         if isinstance(g, dict) and (arguments.project is None or g.get("project") == arguments.project)
     ]
     if arguments.json:
-        counts = {name: 0 for name in ("needs_you", "ready_to_merge", "running", "failed", "awaiting_review")}
+        counts = {name: 0 for name in ("needs_you", "ready_to_merge", "running", "failed")}
         for task in tasks:
             label = task.get("display_state", task.get("state"))
             if label in counts:
                 counts[label] += 1
-        out = {**state, "tasks": tasks, "counts": counts}
+        out = {**state, "tasks": tasks, "counts": counts,
+               "awaiting_review_count": sum(task.get("display_state") == "awaiting_review" for task in tasks)}
         if active_override is not None:
             out["active_override"] = active_override.to_dict()
         if goals:
@@ -4870,20 +4872,13 @@ def _catchup(arguments: argparse.Namespace) -> int:
             f"{proposed_count} proposed lesson(s) awaiting review -> pitloop learn --list --status proposed"
         )
 
-    def branded(text: str) -> str:
-        return (text.replace("OCX CATCH-UP", "PITLOOP CATCH-UP")
-                .replace("OCX Executive Catch-Up", "PITLOOP Executive Catch-Up")
-                .replace("OCX 90-Second Catch-Up", "PITLOOP 90-Second Catch-Up")
-                .replace("ocx2 decision", "pitloop decision")
-                .replace("ocx2 status", "pitloop status").replace("ocx2 arch-check", "pitloop arch-check"))
-
     if arguments.visual is not None:
         import html
 
         arguments.visual.parent.mkdir(parents=True, exist_ok=True)
         review_html = "<section><pre>" + html.escape("\n".join(review_lines)) + "</pre></section>"
         arguments.visual.write_text(
-            branded(render_catchup_html(brief)).replace("</body>", review_html + "</body>"), encoding="utf-8",
+            render_catchup_html(brief).replace("</body>", review_html + "</body>"), encoding="utf-8",
         )
     if arguments.json:
         out = brief.to_dict()
@@ -4895,7 +4890,7 @@ def _catchup(arguments: argparse.Namespace) -> int:
             out["visual_path"] = str(arguments.visual)
         print(json.dumps(out, ensure_ascii=False))
     else:
-        print(branded(render_catchup_text(brief)))
+        print(render_catchup_text(brief))
         print("\n".join(review_lines))
         if arguments.visual is not None:
             print(f"\nVisual executive catch-up written to: {arguments.visual}")
@@ -5244,6 +5239,8 @@ def _doctor(arguments: argparse.Namespace) -> int:
         for chk in report["checks"]:
             mark = "ok" if chk["passed"] else "FAIL"
             print(f"  [{mark:4s}] {chk['harness']:9s} · {chk['check']:15s} · {chk['detail']}")
+    if arguments.headless:
+        return 0 if report["headless_ready"] else 1
     return 0 if report["healthy"] else 1
 
 

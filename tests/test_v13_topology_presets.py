@@ -246,6 +246,26 @@ class RolloverHookTests(unittest.TestCase):
 
 
 class InitProfilePresetTests(unittest.TestCase):
+    def test_force_reports_only_different_source_files_as_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile, home = root / "profile", root / "home"
+            init_profile(profile, home_dir=home, preset="solo", apply=True)
+            preview = init_profile(profile, home_dir=home, preset="solo", force=True)
+            self.assertTrue(all(item["action"] == "unchanged" for item in preview["source_actions"]))
+            topology = profile / "topology.toml"
+            original = topology.read_text()
+            topology.write_text(original + "\n# User change\n")
+            preview = init_profile(profile, home_dir=home, preset="solo", force=True)
+            self.assertEqual({item["file"]: item["action"] for item in preview["source_actions"]}, {
+                "profile.toml": "unchanged", "topology.toml": "update",
+                "worktree.toml": "unchanged", "hooks/claude-rollover-hooks.json": "unchanged",
+            })
+            self.assertIn("# User change", topology.read_text())
+            applied = init_profile(profile, home_dir=home, preset="solo", force=True, apply=True)
+            self.assertEqual(applied["source_actions"], preview["source_actions"])
+            self.assertEqual(topology.read_text(), original)
+
     def test_absent_directory_bootstraps_every_preset_without_preview_writes(self) -> None:
         for preset in VALID_TOPOLOGY_PRESETS:
             with self.subTest(preset=preset), tempfile.TemporaryDirectory() as tmp:
