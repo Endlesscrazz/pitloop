@@ -110,7 +110,7 @@ def _subagent_file(state_dir: Path, session_id: str, agent_id: str) -> Path:
 @dataclass(frozen=True)
 class SessionIdentity:
     session_id: str
-    role: Literal["planner", "executor", "critic"]
+    role: Literal["planner", "executor", "critic", "delegate"]
     launch_cwd: str
     recorded_at: float
 
@@ -127,14 +127,14 @@ def load_session_identity(
         recorded_at = data.get("recorded_at")
         if (
             data.get("session_id") != session_id
-            or role not in ("planner", "executor", "critic")
+            or role not in ("planner", "executor", "critic", "delegate")
             or not isinstance(launch_cwd, str) or not launch_cwd.strip()
             or isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float))
             or not math.isfinite(recorded_at)
         ):
             return None
         return SessionIdentity(
-            session_id, cast(Literal["planner", "executor", "critic"], role),
+            session_id, cast(Literal["planner", "executor", "critic", "delegate"], role),
             launch_cwd, float(recorded_at),
         )
     except (OSError, ValueError, OverflowError):
@@ -151,7 +151,7 @@ def record_session_identity(
         existing = load_session_identity(session_id, state_dir=root)
         if existing is not None:
             return existing
-        if role not in ("planner", "executor", "critic"):
+        if role not in ("planner", "executor", "critic", "delegate"):
             raise ValueError(f"Invalid session role: {role!r}")
         if not isinstance(launch_cwd, str) or not launch_cwd.strip():
             raise ValueError("Session launch_cwd must be a non-empty string")
@@ -159,7 +159,7 @@ def record_session_identity(
         if not math.isfinite(recorded_at):
             raise ValueError("Session recorded_at must be finite")
         identity = SessionIdentity(
-            session_id, cast(Literal["planner", "executor", "critic"], role),
+            session_id, cast(Literal["planner", "executor", "critic", "delegate"], role),
             launch_cwd.strip(), recorded_at,
         )
         _atomic_write_json(root / "identities" / f"{_safe_key(session_id)}.json", asdict(identity))

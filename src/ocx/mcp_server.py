@@ -623,15 +623,19 @@ class PitloopMcpServer:
         prompt = a["prompt"]
         if paths:
             prompt = prompt.rstrip() + "\n\nFiles in scope:\n" + "\n".join(f"- {p}" for p in paths)
-        if a.get("model"):
-            harness = infer_harness_from_model(a.get("model"))
-        else:
-            parent = str(a.get("parent_harness") or "").strip().lower()
-            harness = parent if parent in SUPPORTED_DELEGATION_HARNESSES else "claude"
+        parent = str(a.get("parent_harness") or "").strip().lower()
+        harness = parent if parent in SUPPORTED_DELEGATION_HARNESSES else "claude"
+        model = (a.get("model") or "").strip()
+        model = model if model.lower() != "auto" else ""
+        inferred = infer_harness_from_model(model)
+        if inferred is not None:
+            from .harnesses import resolve_harness_spec
+            if resolve_harness_spec(harness)[0].family != resolve_harness_spec(inferred)[0].family:
+                harness = inferred
         result = run_delegation(
             a["task_class"],
             prompt,
-            model=a.get("model"),
+            model=model or None,
             harness=harness,
             cwd=cwd,
             files=len(paths) or None,

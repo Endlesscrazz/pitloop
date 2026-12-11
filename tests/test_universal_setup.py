@@ -75,7 +75,7 @@ class UniversalSetupTests(unittest.TestCase):
         self.assertNotIn("pitloop-rollover", agy)
         self.assertEqual(agy["guardrails"], self.documents[".gemini/config/hooks.json"]["guardrails"])
         for harness, path, events in (
-            ("claude", ".claude/settings.json", {"PreToolUse", "Stop", "SessionStart", "SubagentStart", "SubagentStop", "UserPromptSubmit"}),
+            ("claude", ".claude/settings.json", {"PreToolUse", "Stop", "SessionStart", "SubagentStart", "SubagentStop", "UserPromptSubmit", "SessionEnd", "Notification"}),
             ("agy", ".gemini/config/hooks.json", {"PreToolUse", "Stop", "SessionStart", "PreInvocation"}),
             ("codex", ".codex/hooks.json", {"PreToolUse", "Stop", "SessionStart"}),
         ):
@@ -86,7 +86,7 @@ class UniversalSetupTests(unittest.TestCase):
                 is_flat_agy = harness == "agy" and event != "PreToolUse"
                 commands = entries if is_flat_agy else [c for e in entries for c in e["hooks"]]
                 if harness == "agy" and event == "PreToolUse":
-                    self.assertEqual(entries[0]["matcher"], "read_file|view_file|run_command")
+                    self.assertIn("invoke_subagent", entries[0]["matcher"])
                     self.assertIsInstance(entries[0]["hooks"], list)
                 owned = [c["command"] for c in commands if " hook --event " in c["command"]]
                 self.assertEqual(len(owned), 1)
@@ -118,6 +118,36 @@ class UniversalSetupTests(unittest.TestCase):
             self.assertEqual(self.read(name), document)
         self.assertEqual((self.home / ".codex/config.toml").read_text(), self.toml)
         self.assertFalse(any(a["changed"] for a in self.setup(apply=True, uninstall=True)["actions"]))
+
+    def test_rollover_reconciles_mixed_duplicate_handlers_and_preserves_unified_on_uninstall(self):
+        self.setup(apply=True)
+        for harness, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json")):
+            document = self.read(path)
+            document["hooks"]["Stop"][0:0] = [
+                {"matcher": "", "hooks": [{"command": "guard stop"},
+                    {"command": "ocx2 rollover handle --event stop"}]},
+                {"matcher": "", "hooks": [{"command": "ocx hook --event stop || true"}]}]
+            (self.home / path).write_text(json.dumps(document))
+        harness_hooks.install_harness_hooks(home_dir=self.home, pitloop_bin=self.bin,
+            harnesses=self.harnesses, apply=True, exclude_paths=["/tmp/excluded space"])
+        for harness, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json")):
+            hooks = self.read(path)["hooks"]
+            commands = [h["command"] for e in hooks["Stop"] for h in e["hooks"]]
+            owned = [c for c in commands if harness_hooks._managed_command(c, self.bin)]
+            self.assertEqual(len(owned), 1)
+            self.assertIn("hook --event stop", owned[0])
+            self.assertIn("/tmp/excluded space", owned[0])
+            self.assertIn("guard stop", commands)
+        harness_hooks.install_harness_hooks(home_dir=self.home, pitloop_bin=self.bin,
+            harnesses=self.harnesses, apply=True, uninstall=True)
+        for harness, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
+                              ("agy", ".gemini/config/hooks.json")):
+            hooks = self.read(path)["pitloop" if harness == "agy" else "hooks"]
+            self.assertIn("hook --event stop", json.dumps(hooks["Stop"]))
+        for binary in ("pitloop", "ocx2", "ocx", self.bin):
+            self.assertTrue(harness_hooks._is_pitloop_hook_entry(
+                {"command": shlex.join([binary, "hook", "--event", "stop"])}, self.bin))
+        self.assertFalse(harness_hooks._is_pitloop_hook_entry({"command": "echo 'pitloop rollover handle'"}))
 
     def test_component_selection_and_autodetection(self):
         result = setup_harnesses(home_dir=self.home, which_fn=lambda h: "/bin/agy" if h == "agy" else None,
@@ -266,7 +296,7 @@ class UniversalCliTests(unittest.TestCase):
         plain.mkdir()
         self.run_cli(["init", "--home", str(plain), "--harnesses", "claude", "--apply", "--no-mcp", "--json",
                       "--models-path", str(plain / "m.toml"), "--config-path", str(plain / "c.json")])
-        self.assertNotIn("SessionEnd", json.loads((plain / ".claude/settings.json").read_text())["hooks"])
+        self.assertIn("SessionEnd", json.loads((plain / ".claude/settings.json").read_text())["hooks"])
 
     def test_init_dry_run_apply_and_uninstall(self):
         args = ["init", "--home", str(self.home), "--harnesses", "claude,agy,codex", "--json",
@@ -371,8 +401,8 @@ class UnifiedSetupTests(unittest.TestCase):
             "codex": json.loads((self.home / ".codex/hooks.json").read_text())["hooks"],
         }
 
-    def test_default_install_is_unchanged(self):
-        docs = self.install()
+    def test_explicit_minimal_install(self):
+        docs = self.install(unified=False)
         self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash")
         self.assertNotIn("SessionEnd", docs["claude"])
         self.assertNotIn("Notification", docs["claude"])

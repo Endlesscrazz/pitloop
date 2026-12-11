@@ -7,12 +7,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ocx.delegate_runner import (
     DelegationRunError,
     DelegationRunResult,
     build_delegate_command,
+    build_delegate_env,
     run_delegation,
 )
 from ocx.harnesses import use_custom_harnesses
@@ -130,6 +131,44 @@ class RunDelegationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp_dir = Path(tmp.name).resolve()
         self.output_dir = self.tmp_dir / "artifacts"
+
+    def test_worker_environment_is_fresh_and_fallback_reuses_isolated_identity(self):
+        parent = {"OCX_ROLE": "executor", "OCX_TASK_ID": "parent", "OCX_SESSION_ID": "session",
+                  "HERDR_PANE_ID": "test:p1", "HERDR_SESSION": "parent", "CLAUDE_PROJECT_DIR": "root",
+                  "PATH": "/bin", "PITLOOP_PROFILE": "personal", "PITLOOP_PROFILES_PATH": "/tmp/profiles.toml"}
+        original = dict(parent)
+        worker = build_delegate_env(parent, cwd=self.tmp_dir)
+        self.assertEqual(parent, original)
+        self.assertEqual({k for k in worker if k.startswith("OCX_")}, {"OCX_ROLE"})
+        self.assertEqual(worker["OCX_ROLE"], "delegate")
+        self.assertEqual(worker["PITLOOP_PROFILE"], "personal")
+        self.assertEqual(worker["PITLOOP_PROFILES_PATH"], "/tmp/profiles.toml")
+        self.assertNotIn("HERDR_PANE_ID", worker)
+        seen = []
+        def runner(argv, **kwargs):
+            seen.append(kwargs["env"])
+            return subprocess.CompletedProcess(argv, 1 if len(seen) == 1 else 0,
+                                               "" if len(seen) == 1 else "ok", "model not found")
+        with patch.dict("os.environ", parent, clear=True):
+            result = run_delegation("research", "Read source", harness="agy", model="flash",
+                                    runner=runner, output_dir=self.output_dir)
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], seen[1])
+        self.assertEqual(seen[0], worker)
+        self.assertEqual(result.notes[0]["category"], "model_fallback")
+
+    def test_optional_models_aliases_and_family_fences(self):
+        for model in (None, "", "auto", " AUTO ", "flash", "flash_lite", "pro", "standard"):
+            with self.subTest(model=model):
+                result = run_delegation("research", "Read source", harness="agy", model=model, dry_run=True)
+                self.assertEqual(result.plan.harness, "agy")
+                self.assertTrue(result.plan.model.startswith("gemini-"))
+                self.assertIn(result.plan.model, result.command)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            run_delegation("research", "Read source", harness="agy", model="haiku", dry_run=True)
+        with self.assertRaisesRegex(ValueError, "allowed_subagent_families"):
+            run_delegation("research", "Read source", harness="agy", model="flash",
+                           allowed_families=["anthropic"], dry_run=True)
 
     def test_dry_run_never_invokes_runner(self) -> None:
         runner = Mock(side_effect=AssertionError("runner must not be called in dry_run"))

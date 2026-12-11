@@ -74,7 +74,7 @@ class SessionBirthRolloverTests(unittest.TestCase):
         self.assertEqual(self.call("stop", self.worktree, env=env, pct=63), {})
 
     def test_executor_birth_remains_executor_after_cd_out_of_worktree(self):
-        for role in (None, "executor", "critic"):
+        for role in (None, "executor", "critic", "delegate"):
             with self.subTest(role=role):
                 sid = role or "inferred"
                 self.call("session-start", self.worktree, session_id=sid,
@@ -145,7 +145,7 @@ class SessionBirthRolloverTests(unittest.TestCase):
 
     def test_explicit_birth_role_wins_without_rewriting_planner_record(self):
         self.call("session-start", self.repo)
-        for role in (" Executor ", " CRITIC "):
+        for role in (" Executor ", " CRITIC ", " DELEGATE "):
             env = {"OCX_ROLE": role}
             for persist in (False, True):
                 identity = harness_hooks.resolve_session_identity(

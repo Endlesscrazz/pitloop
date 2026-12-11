@@ -906,3 +906,24 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
             self.call({"session_id": "s"}, event="stop")
             for key in ("ctx_file_prefixes", "handoff_dirs", "context_window_tokens"):
                 self.assertNotIn(key, rollover.call_args.kwargs)
+
+
+class DelegateLifecycleIsolationTests(unittest.TestCase):
+    def test_delegate_never_enters_parent_lifecycle_even_with_stale_task_markers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {"OCX_ROLE": "delegate", "OCX_TASK_ID": "parent", "HERDR_PANE_ID": "test:p1"}
+            config = root / "config.json"
+            config.write_text("{}")
+            for event in ("session-start", "stop", "subagent-start", "subagent-stop", "notification",
+                          "session-end", "user-prompt-submit", "pre-invocation"):
+                with self.subTest(event=event), patch("ocx.universal_hook._run_executor_lifecycle") as executor, \
+                        patch("ocx.universal_hook._record_planner_wait") as record, \
+                        patch("ocx.universal_hook._clear_planner_wait_for_pane") as clear, \
+                        patch("ocx.hooks.flush_pending_planner_pings") as flush, \
+                        patch("ocx.harness_hooks.handle_rollover_event") as rollover:
+                    _, response = handle_universal_hook(event, {"cwd": str(root), "session_id": "delegate"},
+                        env=env, state_dir=root / "rollover", config_path=config)
+                    self.assertEqual(response, {})
+                    for call in (executor, record, clear, flush, rollover):
+                        call.assert_not_called()

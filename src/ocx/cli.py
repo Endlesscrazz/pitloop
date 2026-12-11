@@ -508,7 +508,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--min-lines", type=int, default=400)
             command.add_argument("--no-hooks", action="store_true")
             command.add_argument("--no-mcp", action="store_true")
-            command.add_argument("--unified", action="store_true", help="Widen PreToolUse matchers and register SessionEnd/Notification hooks")
+            command.add_argument("--unified", action="store_true", default=True, help="Widen PreToolUse matchers and register SessionEnd/Notification hooks")
             command.add_argument("--models-path", type=lambda value: Path(value).expanduser(), help="Custom models.toml path")
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Custom config.json path")
             command.add_argument("--from", dest="from_source", help="Bootstrap a portable profile from a git URL or local git repo (dry run unless --apply)")
@@ -780,6 +780,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "delegate-run":
+            command.add_argument("--model", help="Optional worker model alias or canonical ID")
             command.add_argument("--class", dest="task_class", required=True, choices=VALID_DELEGATION_CLASSES, help="Planner delegation class")
             command.add_argument("--prompt", required=True, help="Read-only prompt for the delegated worker")
             command.add_argument("--harness", default=None, help="Preferred harness override (claude, codex, agy, gemini)")
@@ -4259,6 +4260,7 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
         arguments.task_class,
         arguments.prompt,
         harness=arguments.harness,
+        model=arguments.model,
         cwd=arguments.cwd,
         files=arguments.files,
         max_loc=arguments.max_loc,
@@ -6785,7 +6787,7 @@ def _init(arguments: argparse.Namespace) -> int:
             apply=arguments.apply and not arguments.dry_run, uninstall=arguments.uninstall,
             with_hooks=not arguments.no_hooks, with_mcp=not arguments.no_mcp,
             exclude_paths=arguments.exclude_paths, min_lines=arguments.min_lines,
-            unified=bool(getattr(arguments, "unified", False)),
+            unified=bool(getattr(arguments, "unified", True)),
         )
     force = bool(getattr(arguments, "force", False))
 

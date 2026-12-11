@@ -50,7 +50,6 @@ HARNESS_CLEAR_COMMANDS: dict[str, str] = {
     "agy": "/clear",
     "codex": "/new",
 }
-_PITLOOP_HOOK_SIGNATURE = "rollover handle"
 _AGY_HOOK_GROUP_NAME = "pitloop-rollover"
 _PENDING_TTL_SEC = 1800.0
 _CTX_FILE_TTL_SEC = 3600.0
@@ -152,16 +151,16 @@ def resolve_session_identity(
     payload: Mapping[str, Any], env: Mapping[str, str], *, state_dir: Path | None = None,
     cwd: str | None = None, persist: bool = False, now_epoch: float | None = None,
 ) -> SessionIdentity:
-    """Resolve immutable birth identity, with explicit executor/critic launch roles first."""
+    """Resolve immutable birth identity, with explicit worker launch roles first."""
     root = default_rollover_state_dir() if state_dir is None else state_dir
     session_id = _extract_session_id(payload)
     explicit_role = (env.get("OCX_ROLE") or "").strip().lower()
-    if explicit_role not in ("executor", "critic") and session_id:
+    if explicit_role not in ("executor", "critic", "delegate") and session_id:
         existing = load_session_identity(session_id, state_dir=root)
         if existing is not None:
             return existing
     launch_cwd = _extract_launch_cwd(payload, env, fallback_cwd=cwd)
-    role = explicit_role if explicit_role in ("executor", "critic") else (
+    role = explicit_role if explicit_role in ("executor", "critic", "delegate") else (
         "executor" if _is_executor_session(launch_cwd, env) else "planner"
     )
     if persist and session_id:
@@ -172,7 +171,7 @@ def resolve_session_identity(
         except (OSError, ValueError):
             pass  # Keep the banner available when identity persistence fails.
         else:
-            if explicit_role not in ("executor", "critic") or recorded.role == explicit_role:
+            if explicit_role not in ("executor", "critic", "delegate") or recorded.role == explicit_role:
                 return recorded
         # Explicit launch roles override a conflicting record without rewriting birth identity.
     return SessionIdentity(session_id, role, launch_cwd, time.time() if now_epoch is None else float(now_epoch))
@@ -180,6 +179,8 @@ def resolve_session_identity(
 
 def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
     role = (env.get("OCX_ROLE") or "").strip().lower()
+    if role == "delegate":
+        return False
     if role in ("executor", "critic"):
         return True
     if not cwd:
@@ -833,6 +834,8 @@ def handle_rollover_event(
         payload, eff_env, state_dir=eff_state_dir, cwd=cwd,
         persist=(norm_event == "session-start"), now_epoch=now_epoch,
     )
+    if identity.role == "delegate":
+        return {}
     launch_cwd = identity.launch_cwd
     has_explicit_cwd = bool(
         (isinstance(payload.get("cwd"), str) and str(payload.get("cwd")).strip())
@@ -851,7 +854,7 @@ def handle_rollover_event(
     if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
         persisted = load_session_identity(identity.session_id, state_dir=eff_state_dir) if identity.session_id else None
         if (persisted is not None and identity.role != "planner") or (
-            (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic")
+            (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic", "delegate")
         ):
             return {}
     elif identity.role != "planner":
@@ -1041,15 +1044,71 @@ def handle_rollover_event(
     return {}
 
 
-def _is_pitloop_hook_entry(entry: Any) -> bool:
+def _managed_command(value: Any, pitloop_bin: str = "pitloop") -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return False
+    return (len(words) >= 3
+            and (words[0] == pitloop_bin or Path(words[0]).name in ("pitloop", "ocx2", "ocx"))
+            and words[1:3] in (["rollover", "handle"], ["hook", "--event"]))
+
+
+def _is_pitloop_hook_entry(entry: Any, pitloop_bin: str = "pitloop") -> bool:
     if isinstance(entry, dict):
-        cmd = str(entry.get("command") or "")
-        if _PITLOOP_HOOK_SIGNATURE in cmd:
+        if _managed_command(entry.get("command"), pitloop_bin):
             return True
         nested = entry.get("hooks")
-        if isinstance(nested, list) and nested and all(_is_pitloop_hook_entry(h) for h in nested):
-            return True
+        return bool(isinstance(nested, list) and nested
+                    and all(_is_pitloop_hook_entry(h, pitloop_bin) for h in nested))
     return False
+
+
+def _reconcile_event(entries: list[Any], command: str, *, pitloop_bin: str,
+                     uninstall: bool, exclude_paths: Sequence[str], flat: bool = False) -> list[Any]:
+    """Keep user commands and exactly one managed handler, preferring unified hooks."""
+    managed: list[dict[str, Any]] = []
+    def clean(items: list[Any]) -> list[Any]:
+        kept = []
+        for item in items:
+            if isinstance(item, dict) and _managed_command(item.get("command"), pitloop_bin):
+                if uninstall and shlex.split(item["command"])[1:3] == ["hook", "--event"]:
+                    kept.append(item)
+                else:
+                    managed.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("hooks"), list):
+                nested = clean(item["hooks"])
+                if nested or not item["hooks"]:
+                    kept.append({**item, "hooks": nested})
+            else:
+                kept.append(item)
+        return kept
+    kept = clean(entries)
+    if uninstall:
+        return kept
+    unified = next((item for item in managed
+                    if shlex.split(item["command"])[1:3] == ["hook", "--event"]), None)
+    handler = dict(unified) if unified else {"type": "command", "command": command, "timeout": 10}
+    if unified and exclude_paths:
+        words = shlex.split(handler["command"])
+        stripped = []
+        index = 0
+        while index < len(words):
+            if words[index] == "--exclude-path":
+                index += 2
+            elif words[index].startswith("--exclude-path="):
+                index += 1
+            else:
+                stripped.append(words[index])
+                index += 1
+        suffix = stripped[-2:] == ["||", "true"]
+        if suffix:
+            stripped = stripped[:-2]
+        handler["command"] = shlex.join(stripped) + _format_exclude_flags(exclude_paths) + (" || true" if suffix else "")
+    kept.append(handler if flat else {"matcher": "", "hooks": [handler]})
+    return kept
 
 
 def _format_exclude_flags(exclude_paths: Sequence[str]) -> str:
@@ -1087,22 +1146,16 @@ def _merge_claude_or_codex_hooks(
         "SessionStart": "session-start",
     }
     ex_flags = _format_exclude_flags(exclude_paths)
-
+    pitloop_bin = shlex.split(pitloop_cmd)[0]
     for ev in events:
-        current = hooks.get(ev)
-        cleaned: list[Any] = []
-        if isinstance(current, list):
-            cleaned = [item for item in current if not _is_pitloop_hook_entry(item)]
-        if not uninstall:
-            cmd = f"{pitloop_cmd} rollover handle --harness {harness} --event {event_flag[ev]}{ex_flags} || true"
-            cleaned.append({
-                "matcher": "",
-                "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
-            })
+        current = hooks.get(ev, [])
+        cmd = f"{pitloop_cmd} rollover handle --harness {harness} --event {event_flag[ev]}{ex_flags} || true"
+        cleaned = _reconcile_event(current if isinstance(current, list) else [], cmd,
+                                   pitloop_bin=pitloop_bin, uninstall=uninstall, exclude_paths=exclude_paths)
         if cleaned:
             hooks[ev] = cleaned
-        elif ev in hooks:
-            del hooks[ev]
+        else:
+            hooks.pop(ev, None)
     return updated
 
 
@@ -1114,34 +1167,29 @@ def _merge_agy_hooks(
     exclude_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     updated = json.loads(json.dumps(existing)) if existing else {}
-    if uninstall:
-        updated.pop(_AGY_HOOK_GROUP_NAME, None)
-        return updated
+    updated.pop(_AGY_HOOK_GROUP_NAME, None)
+    group = updated.get("pitloop")
+    if not isinstance(group, dict):
+        if uninstall:
+            return updated
+        group = {"enabled": True}
+        updated[_AGY_HOOK_GROUP_NAME] = group
     ex_flags = _format_exclude_flags(exclude_paths)
-    updated[_AGY_HOOK_GROUP_NAME] = {
-        "enabled": True,
-        "Stop": [
-            {
-                "type": "command",
-                "command": f"{pitloop_cmd} rollover handle --harness agy --event stop{ex_flags} || true",
-                "timeout": 10,
-            }
-        ],
-        "SessionStart": [
-            {
-                "type": "command",
-                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start{ex_flags} || true",
-                "timeout": 10,
-            }
-        ],
-        "PreInvocation": [
-            {
-                "type": "command",
-                "command": f"{pitloop_cmd} rollover handle --harness agy --event session-start{ex_flags} || true",
-                "timeout": 10,
-            }
-        ],
-    }
+    for event, flag in (("Stop", "stop"), ("SessionStart", "session-start"), ("PreInvocation", "session-start")):
+        cmd = f"{pitloop_cmd} rollover handle --harness agy --event {flag}{ex_flags} || true"
+        entries = group.get(event, [])
+        # Removing rollover integration must preserve unified lifecycle handlers.
+        if uninstall:
+            entries = [e for e in entries if not (isinstance(e, dict)
+                       and _managed_command(e.get("command"), shlex.split(pitloop_cmd)[0])
+                       and shlex.split(e["command"])[1:3] == ["rollover", "handle"])]
+        else:
+            entries = _reconcile_event(entries, cmd, pitloop_bin=shlex.split(pitloop_cmd)[0],
+                                       uninstall=False, exclude_paths=exclude_paths, flat=True)
+        if entries:
+            group[event] = entries
+        else:
+            group.pop(event, None)
     return updated
 
 
