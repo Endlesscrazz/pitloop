@@ -8,12 +8,13 @@ import shlex
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from ocx.active_override import build_override_from_args, save_active_override
 from ocx.schema import SQLITE_DDL
-from ocx.rollover import list_active_subagents
+from ocx.rollover import list_active_subagents, load_session_identity
 from ocx.shunt import evaluate_pre_tool_use
 from ocx.universal_hook import detect_harness_from_payload, handle_universal_hook
 
@@ -221,6 +222,108 @@ class UniversalHookTests(unittest.TestCase):
         unusual.write_text("line\n" * 401)
         _, response = self.call({"tool_name": "shell", "tool_input": {"command": ["cat", str(unusual)]}})
         self.assertEqual(response["decision"], "block")
+
+
+class SessionBirthUniversalHookTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.now = time.time()
+        self.repo = self.root / "repo"
+        self.worktree = self.repo / ".claude" / "worktrees" / "t1"
+        self.worktree.mkdir(parents=True)
+        self.state = self.root / "rollover"
+        self.database = self.root / "ocx.db"
+        self.config = self.root / "config.json"
+        self.override = self.root / "override.json"
+        self.snapshot = self.root / "state.json"
+        self.snapshot.write_text('{"projects": []}')
+        self.env = {"HERDR_PANE_ID": "w1:p2", "HERDR_PANE_LABEL": "planner",
+                    "HERDR_SESSION": "side", "OCX_STATE_PATH": str(self.snapshot)}
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.executescript(SQLITE_DDL)
+
+    def call(self, event, cwd=None, *, env=None, **payload):
+        target = cwd or self.repo
+        return handle_universal_hook(
+            event, {"session_id": "birth", "cwd": str(target), **payload},
+            harness="claude", env=self.env if env is None else env, cwd=target,
+            state_dir=self.state, db_path=self.database, config_path=self.config,
+            override_path=self.override, spawn_clear=False, now_epoch=self.now,
+        )[1]
+
+    def test_planner_shunt_and_relative_read_use_current_shell_directory(self):
+        self.call("session-start")
+        (self.repo / "source.txt").write_text("small\n")
+        target = self.worktree / "source.txt"
+        target.write_text("large\n" * 401)
+        response = self.call("pre-tool", self.worktree, tool_name="Read",
+                             tool_input={"file_path": "source.txt"})
+        self.assertEqual(response.get("decision"), "block")
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT file_path, line_count FROM shunt_events").fetchone(),
+                             (str(target), 401))
+
+    def test_guardrails_keep_mutable_cwd_after_planner_cd(self):
+        from types import SimpleNamespace
+        self.call("session-start")
+        self.config.write_text(json.dumps({"guardrails": {"secrets_enabled": True}}))
+        with patch("ocx.guardrails.evaluate_guardrails", return_value=SimpleNamespace(action="allow")) as guard:
+            self.call("pre-tool", self.worktree, tool_name="Edit", tool_input={"file_path": "source.txt"})
+        guard.assert_called_once()
+        self.assertEqual(guard.call_args.kwargs["cwd"], str(self.worktree))
+
+    def test_planner_stop_records_wait_and_flushes_verdicts_after_cd(self):
+        self.call("session-start")
+        with patch("ocx.hooks.flush_pending_planner_pings") as flush:
+            self.call("stop", self.worktree, last_assistant_message="Which option should I use?")
+        flush.assert_called_once()
+        self.assertEqual(flush.call_args.args, ("w1:p2",))
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT pane_id, reason FROM planner_waits").fetchone(),
+                             ("w1:p2", "waiting for your reply"))
+        self.assertEqual(json.loads(self.snapshot.read_text())["planner_waits"][0]["pane_id"], "w1:p2")
+        self.call("pre-tool", self.worktree, tool_name="Read", tool_input={"file_path": "missing.txt"})
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM planner_waits").fetchone()[0], 0)
+        self.assertNotIn("planner_waits", json.loads(self.snapshot.read_text()))
+
+    def test_repeated_preinvocation_uses_birth_root_for_profile_and_override(self):
+        self.call("PreInvocation")
+        save_active_override(build_override_from_args("codex", scope=str(self.repo)), self.override)
+        with patch("ocx.universal_hook._resolve_hook_profile", return_value=None) as profile:
+            response = self.call("PreInvocation", self.worktree)
+        profile.assert_called_once_with(str(self.repo), self.env)
+        self.assertIn("Pitloop override active", response["hookSpecificOutput"]["additionalContext"])
+        identity = load_session_identity("birth", state_dir=self.state)
+        self.assertEqual((identity.role, identity.launch_cwd), ("planner", str(self.repo)))
+        # A shell can also move outside the launch workspace entirely.
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        with patch("ocx.universal_hook._resolve_hook_profile", return_value=None) as profile:
+            self.call("notification", elsewhere, notification_type="permission_prompt")
+        profile.assert_called_once_with(str(self.repo), self.env)
+
+    def test_executor_cd_out_never_shunts_or_records_planner_wait(self):
+        self.call("session-start", self.worktree)
+        (self.repo / "source.txt").write_text("large\n" * 401)
+        self.assertEqual(self.call("pre-tool", tool_name="Read", tool_input={"file_path": "source.txt"}), {})
+        with patch("ocx.hooks.flush_pending_planner_pings") as flush:
+            self.assertEqual(self.call("stop", last_assistant_message="Please confirm?", pct=63), {})
+        flush.assert_not_called()
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM planner_waits").fetchone()[0], 0)
+        save_active_override(build_override_from_args("codex"), self.override)
+        self.assertEqual(self.call("session-start"), {})
+
+    def test_default_identity_directory_respects_rollover_environment(self):
+        with patch.dict(os.environ, {"PITLOOP_ROLLOVER_STATE_DIR": str(self.state)}):
+            handle_universal_hook(
+                "session-start", {"session_id": "default-birth", "cwd": str(self.repo)},
+                env={}, config_path=self.config, override_path=self.override,
+            )
+        self.assertEqual(load_session_identity("default-birth", state_dir=self.state).launch_cwd, str(self.repo))
 
 
 class SessionStartOverrideReminderTests(unittest.TestCase):

@@ -14,7 +14,7 @@ from typing import Any
 
 from . import harness_hooks
 from .active_override import load_active_override
-from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT
+from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT, SessionIdentity
 from .schema import default_db_path
 from .workspace_profiles import WorkspaceProfile, activate_workspace_profile, resolve_workspace_profile
 from .shunt import evaluate_pre_tool_use, format_shunt_denial, record_shunt_event
@@ -40,7 +40,7 @@ def detect_harness_from_payload(payload: Mapping[str, Any], explicit: str | None
 
 def _compute_override_reminder(
     *,
-    cwd: str,
+    identity: SessionIdentity,
     exclude_paths: Sequence[str],
     env: Mapping[str, str],
     config_path: Path | None,
@@ -49,7 +49,8 @@ def _compute_override_reminder(
     profile_name: str | None = None,
 ) -> str:
     """Return the one-line active-override reminder, or "" when none applies."""
-    if harness_hooks._is_excluded_cwd(cwd, exclude_paths, env) or harness_hooks._is_executor_session(cwd, env):
+    cwd = identity.launch_cwd
+    if harness_hooks._is_excluded_cwd(cwd, exclude_paths, env) or identity.role != "planner":
         return ""
     try:
         from .config import load_config
@@ -127,15 +128,22 @@ def handle_universal_hook(
             "subagentstart": "subagent-start", "subagentstop": "subagent-stop",
             "sessionend": "session-end",
         }.get(normalized, normalized)
+        if normalized == "pre-invocation":
+            normalized = "session-start"
         eff_env = os.environ if env is None else env
         effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
-        profile = _resolve_hook_profile(effective_cwd, eff_env)
+        identity = harness_hooks.resolve_session_identity(
+            payload, eff_env, state_dir=state_dir, cwd=effective_cwd,
+            persist=(normalized == "session-start"), now_epoch=now_epoch,
+        )
+        profile = _resolve_hook_profile(identity.launch_cwd, eff_env)
         with activate_workspace_profile(profile):
             cfg = _load_hook_config(config_path)
             if cfg is not None and not cfg.hooks.enabled:
                 return resolved_harness, {}
             return resolved_harness, _handle_event(
                 normalized, payload, harness=resolved_harness, env=eff_env, effective_cwd=effective_cwd,
+                identity=identity,
                 cfg=cfg, profile=profile, min_lines=min_lines, enabled=enabled, db_path=db_path,
                 exclude_paths=exclude_paths, state_dir=state_dir, threshold_pct=threshold_pct,
                 hard_cap_pct=hard_cap_pct, max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
@@ -174,12 +182,10 @@ _PLANNER_WAIT_MESSAGE_RE = re.compile(
 )
 
 
-def _planner_pane_id(effective_cwd: str, env: Mapping[str, str]) -> str:
+def _planner_pane_id(identity: SessionIdentity, env: Mapping[str, str]) -> str:
     """Pane id for a planner session, or "" for executors and sessions outside a herdr pane."""
     pane_id = (env.get("HERDR_PANE_ID") or "").strip()
-    if not pane_id or (env.get("OCX_ROLE") or "").strip().lower() == "executor":
-        return ""
-    if harness_hooks._is_executor_session(effective_cwd, env):
+    if not pane_id or identity.role != "planner":
         return ""
     return pane_id
 
@@ -477,6 +483,7 @@ def _handle_event(
     harness: str,
     env: Mapping[str, str],
     effective_cwd: str,
+    identity: SessionIdentity,
     cfg: Any,
     profile: WorkspaceProfile | None,
     min_lines: int,
@@ -498,9 +505,9 @@ def _handle_event(
         guarded = _guardrail_response(payload, cfg=cfg, harness=harness, effective_cwd=effective_cwd)
         if guarded is not None:
             return guarded
-        if harness_hooks._is_excluded_cwd(effective_cwd, exclude_paths, env):
+        if harness_hooks._is_excluded_cwd(identity.launch_cwd, exclude_paths, env):
             return {}
-        if harness_hooks._is_executor_session(effective_cwd, env):
+        if identity.role != "planner":
             return {}
         planner_pane = (env.get("HERDR_PANE_ID") or "").strip()
         if planner_pane:
@@ -527,17 +534,15 @@ def _handle_event(
         except Exception:
             pass
         return format_shunt_denial(decision, harness)
-    if normalized == "pre-invocation":
-        normalized = "session-start"
     if normalized in ("notification", "session-end", "stop", "user-prompt-submit"):
-        planner_pane = _planner_pane_id(effective_cwd, env)
+        planner_pane = _planner_pane_id(identity, env)
         if planner_pane:
             if normalized == "stop":
                 stop_reason = _planner_stop_wait_reason(payload)
                 if stop_reason:
                     _record_planner_wait(
                         payload, pane_id=planner_pane, harness=harness, env=env,
-                        effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
+                        effective_cwd=identity.launch_cwd, db_path=db_path, now_epoch=now_epoch,
                         reason=stop_reason,
                     )
                 else:
@@ -556,7 +561,7 @@ def _handle_event(
             elif normalized == "notification":
                 _record_planner_wait(
                     payload, pane_id=planner_pane, harness=harness, env=env,
-                    effective_cwd=effective_cwd, db_path=db_path, now_epoch=now_epoch,
+                    effective_cwd=identity.launch_cwd, db_path=db_path, now_epoch=now_epoch,
                 )
             else:
                 _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
@@ -589,7 +594,7 @@ def _handle_event(
             # Reserve the reminder's exact length first so the combined output stays under the cap.
             try:
                 reminder = _compute_override_reminder(
-                    cwd=effective_cwd, exclude_paths=exclude_paths, env=env,
+                    identity=identity, exclude_paths=exclude_paths, env=env,
                     config_path=config_path, override_path=override_path, now_epoch=now_epoch,
                     profile_name=profile.name if profile is not None else None,
                 )

@@ -20,6 +20,135 @@ from ocx.harness_hooks import (
     install_harness_hooks,
     run_pane_clear,
 )
+from ocx.rollover import list_active_subagents, load_session_identity, record_session_identity
+
+
+class SessionBirthRolloverTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "repo"
+        self.worktree = self.repo / ".claude" / "worktrees" / "t1"
+        self.worktree.mkdir(parents=True)
+        self.state = self.root / "state"
+
+    def call(self, event, cwd, *, env=None, session_id="birth", **payload):
+        return handle_rollover_event(
+            "claude", event, {"session_id": session_id, "cwd": str(cwd), **payload},
+            env={} if env is None else env, state_dir=self.state, spawn_clear=False,
+            now_epoch=100,
+        )
+
+    def assert_rollover_targets_repo(self, env):
+        request = self.call("stop", self.worktree, env=env, pct=63)
+        self.assertEqual(request.get("decision"), "block")
+        state = json.loads((self.state / "sessions" / "birth.json").read_text())
+        self.assertEqual(state["phase"], "HANDOFF_REQUESTED")
+        target = Path(state["handoff_path"])
+        self.assertTrue(target.is_relative_to(self.repo))
+        self.assertFalse(target.is_relative_to(self.worktree))
+        self.call("stop", self.worktree, env=env, pct=63)
+        self.assertTrue(target.is_file())
+        self.assertIn(str(self.repo), target.read_text())
+        pending = self.state / "pending"
+        keys = harness_hooks._pending_keys(str(self.repo), "")
+        markers = list(pending.glob("*.json"))
+        self.assertEqual({p.stem for p in markers}, set(keys))
+        self.assertEqual(json.loads(markers[0].read_text())["cwd"], str(self.repo))
+
+    def test_planner_cd_keeps_handoff_and_pending_marker_at_birth_root(self):
+        self.call("session-start", self.repo)
+        self.assert_rollover_targets_repo({})
+        injected = self.call("session-start", self.repo, session_id="fresh")
+        self.assertIn("handoff loaded", injected["hookSpecificOutput"]["additionalContext"])
+
+    def test_existing_session_uses_claude_project_dir_without_birth_record(self):
+        self.assert_rollover_targets_repo({"CLAUDE_PROJECT_DIR": str(self.repo)})
+
+    def test_unrelated_ambient_project_dir_does_not_reclassify_executor(self):
+        env = {"CLAUDE_PROJECT_DIR": str(self.root / "other")}
+        identity = harness_hooks.resolve_session_identity({"cwd": str(self.worktree)}, env, state_dir=self.state)
+        self.assertEqual(identity.role, "executor")
+        self.assertEqual(identity.launch_cwd, str(self.worktree))
+        self.assertEqual(self.call("stop", self.worktree, env=env, pct=63), {})
+
+    def test_executor_birth_remains_executor_after_cd_out_of_worktree(self):
+        for role in (None, "executor", "critic"):
+            with self.subTest(role=role):
+                sid = role or "inferred"
+                self.call("session-start", self.worktree, session_id=sid,
+                          env={"OCX_ROLE": role} if role else {})
+                identity = load_session_identity(sid, state_dir=self.state)
+                self.assertEqual(identity.role, role or "executor")
+                self.assertEqual(self.call("stop", self.repo, session_id=sid, pct=63), {})
+                self.assertEqual(load_session_identity(sid, state_dir=self.state), identity)
+
+    def test_repeated_session_start_does_not_change_birth_identity(self):
+        for harness in ("claude", "agy", "codex"):
+            for cwd in (self.repo, self.worktree):
+                handle_rollover_event(harness, "session-start", {"session_id": harness, "cwd": str(cwd)},
+                                      env={}, state_dir=self.state, now_epoch=100 if cwd == self.repo else 200)
+            identity = load_session_identity(harness, state_dir=self.state)
+            self.assertEqual((identity.role, identity.launch_cwd, identity.recorded_at),
+                             ("planner", str(self.repo), 100.0))
+
+    def test_workspace_project_dir_wins_over_mutable_cwd(self):
+        payload = {"cwd": str(self.worktree), "workspace": {
+            "project_dir": str(self.repo), "current_dir": str(self.worktree),
+        }}
+        identity = harness_hooks.resolve_session_identity(payload, {}, state_dir=self.state)
+        self.assertEqual((identity.role, identity.launch_cwd), ("planner", str(self.repo)))
+
+    def test_launch_cwd_project_dir_guard_handles_empty_relative_and_symlink_paths(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        env = {"CLAUDE_PROJECT_DIR": str(alias)}
+        for cwd in ("", str(self.repo), str(self.repo / "sub"), str(self.worktree)):
+            self.assertEqual(harness_hooks._extract_launch_cwd({}, env, fallback_cwd=cwd), str(alias))
+        for project in ("relative", str(self.root / "repo-other"), ""):
+            self.assertEqual(harness_hooks._extract_launch_cwd(
+                {}, {"CLAUDE_PROJECT_DIR": project}, fallback_cwd=str(self.repo)), str(self.repo))
+
+    def test_explicit_birth_role_wins_without_rewriting_planner_record(self):
+        self.call("session-start", self.repo)
+        for role in (" Executor ", " CRITIC "):
+            env = {"OCX_ROLE": role}
+            for persist in (False, True):
+                identity = harness_hooks.resolve_session_identity(
+                    {"session_id": "birth", "cwd": str(self.repo)}, env,
+                    state_dir=self.state, persist=persist,
+                )
+                self.assertEqual(identity.role, role.strip().lower())
+            self.assertEqual(self.call("stop", self.repo, env=env, pct=63), {})
+        self.assertEqual(load_session_identity("birth", state_dir=self.state).role, "planner")
+
+    def test_subagent_without_cwd_uses_record_or_explicit_role_only(self):
+        for role in (None, "planner", "executor", "critic"):
+            with self.subTest(role=role):
+                sid = role or "unrecorded"
+                if role:
+                    record_session_identity(sid, role=role, launch_cwd=str(self.repo), state_dir=self.state)
+                payload = {"session_id": sid, "agent_id": "child"}
+                for event in ("subagent-start", "subagent-stop"):
+                    handle_rollover_event("claude", event, payload, env={"PWD": str(self.worktree)},
+                                          state_dir=self.state)
+                    expected = ["child"] if event == "subagent-start" and role in (None, "planner") else []
+                    self.assertEqual([a["agent_id"] for a in list_active_subagents(sid, state_dir=self.state)], expected)
+
+    def test_launch_root_controls_exclusions_and_extra_context(self):
+        self.call("session-start", self.repo)
+        (self.repo / "note.txt").write_text("launch root context")
+        (self.worktree / "note.txt").write_text("shell context")
+        response = handle_rollover_event(
+            "claude", "session-start", {"session_id": "birth", "cwd": str(self.worktree)},
+            env={}, state_dir=self.state, extra_context_files=("note.txt",),
+        )
+        self.assertIn("launch root context", response["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(handle_rollover_event(
+            "claude", "stop", {"session_id": "birth", "cwd": str(self.root / "elsewhere"), "pct": 63},
+            env={}, state_dir=self.state, exclude_paths=(str(self.repo),),
+        ), {})
 
 
 class NativeHarnessRolloverTests(unittest.TestCase):

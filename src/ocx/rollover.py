@@ -6,12 +6,13 @@ from collections.abc import Iterator
 import contextlib
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 try:
     import fcntl as _fcntl
@@ -104,6 +105,65 @@ def _subagent_dir(state_dir: Path, session_id: str) -> Path:
 
 def _subagent_file(state_dir: Path, session_id: str, agent_id: str) -> Path:
     return _subagent_dir(state_dir, session_id) / f"{_safe_key(agent_id)}.json"
+
+
+@dataclass(frozen=True)
+class SessionIdentity:
+    session_id: str
+    role: Literal["planner", "executor", "critic"]
+    launch_cwd: str
+    recorded_at: float
+
+
+def load_session_identity(
+    session_id: str, *, state_dir: Path | None = None,
+) -> SessionIdentity | None:
+    """Read birth identity without creating state directories or lock files."""
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    try:
+        data = _read_json(root / "identities" / f"{_safe_key(session_id)}.json")
+        role = data.get("role")
+        launch_cwd = data.get("launch_cwd")
+        recorded_at = data.get("recorded_at")
+        if (
+            data.get("session_id") != session_id
+            or role not in ("planner", "executor", "critic")
+            or not isinstance(launch_cwd, str) or not launch_cwd.strip()
+            or isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float))
+            or not math.isfinite(recorded_at)
+        ):
+            return None
+        return SessionIdentity(
+            session_id, cast(Literal["planner", "executor", "critic"], role),
+            launch_cwd, float(recorded_at),
+        )
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def record_session_identity(
+    session_id: str, *, role: str, launch_cwd: str, state_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> SessionIdentity:
+    """Freeze session birth identity once, independently of rollover transitions."""
+    root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
+    with _session_lock(root, session_id):
+        existing = load_session_identity(session_id, state_dir=root)
+        if existing is not None:
+            return existing
+        if role not in ("planner", "executor", "critic"):
+            raise ValueError(f"Invalid session role: {role!r}")
+        if not isinstance(launch_cwd, str) or not launch_cwd.strip():
+            raise ValueError("Session launch_cwd must be a non-empty string")
+        recorded_at = time.time() if now_epoch is None else float(now_epoch)
+        if not math.isfinite(recorded_at):
+            raise ValueError("Session recorded_at must be finite")
+        identity = SessionIdentity(
+            session_id, cast(Literal["planner", "executor", "critic"], role),
+            launch_cwd.strip(), recorded_at,
+        )
+        _atomic_write_json(root / "identities" / f"{_safe_key(session_id)}.json", asdict(identity))
+        return identity
 
 
 @dataclass(frozen=True)
