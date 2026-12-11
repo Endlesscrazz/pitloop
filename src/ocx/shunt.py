@@ -132,14 +132,19 @@ def evaluate_pre_tool_use(
 
 def format_shunt_denial(decision: ShuntDecision, harness: str) -> dict[str, Any]:
     """Format a native denial while preserving the legacy decision command."""
+    if harness == "agy":
+        reason = (
+            f"Whole-file read has {decision.line_count} lines. "
+            "Use invoke_subagent(TypeName='research', Model='flash_lite') or pitloop_delegate (MCP) "
+            "to answer a focused question. For a specific section, pass StartLine/EndLine."
+        )
+        return {"decision": "deny", "reason": reason}
     reason = (
         f"Whole-file read has {decision.line_count} lines. "
         "Use pitloop_delegate (MCP) or "
         "pitloop delegate-run --class bulk-read to answer a focused question. "
         "For a specific section, pass offset/limit or StartLine/EndLine."
     )
-    if harness == "agy":
-        return {"decision": "deny", "reason": reason}
     return {
         "decision": "block", "reason": reason,
         "hookSpecificOutput": {

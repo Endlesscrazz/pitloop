@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from ocx.schema import SQLITE_DDL
 from ocx.shunt import (ShuntError, build_bulk_read_command, count_file_lines,
                        evaluate_pre_tool_use, get_shunt_stats, get_shunt_summary,
-                       record_shunt_event, run_bulk_read)
+                       format_shunt_denial, record_shunt_event, run_bulk_read)
 
 
 class ShuntTests(unittest.TestCase):
@@ -27,6 +27,21 @@ class ShuntTests(unittest.TestCase):
 
     def decision(self, tool_name="Read", **tool_input):
         return evaluate_pre_tool_use({"tool_name": tool_name, "tool_input": tool_input}, cwd=self.root)
+
+    def test_agy_denial_prefers_native_async_worker(self):
+        decision = evaluate_pre_tool_use({"toolCall": {"name": "read_file", "args": {"Path": str(self.large)}}})
+        response = format_shunt_denial(decision, "agy")
+        self.assertEqual(response, {
+            "decision": "deny",
+            "reason": "Whole-file read has 401 lines. Use invoke_subagent(TypeName='research', Model='flash_lite') "
+                      "or pitloop_delegate (MCP) to answer a focused question. "
+                      "For a specific section, pass StartLine/EndLine.",
+        })
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                response = format_shunt_denial(decision, harness)
+                self.assertIn("pitloop delegate-run --class bulk-read", response["reason"])
+                self.assertNotIn("invoke_subagent", response["reason"])
 
     def test_count_empty_newline_and_final_unterminated_line(self):
         for content, expected in ((b"", 0), (b"one", 1), (b"one\n", 1), (b"one\ntwo", 2), (b"one\r\ntwo\r\n", 2)):

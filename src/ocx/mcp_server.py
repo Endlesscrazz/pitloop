@@ -45,7 +45,7 @@ from .critic import (
     save_critic_review,
     should_run_critic,
 )
-from .delegate_runner import run_delegation
+from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, run_delegation
 from .active_override import load_active_override, override_role_model
 from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
@@ -623,11 +623,16 @@ class PitloopMcpServer:
         prompt = a["prompt"]
         if paths:
             prompt = prompt.rstrip() + "\n\nFiles in scope:\n" + "\n".join(f"- {p}" for p in paths)
+        if a.get("model"):
+            harness = infer_harness_from_model(a.get("model"))
+        else:
+            parent = str(a.get("parent_harness") or "").strip().lower()
+            harness = parent if parent in SUPPORTED_DELEGATION_HARNESSES else "claude"
         result = run_delegation(
             a["task_class"],
             prompt,
             model=a.get("model"),
-            harness=infer_harness_from_model(a.get("model")),
+            harness=harness,
             cwd=cwd,
             files=len(paths) or None,
             allowed_families=cfg.allowed_subagent_families,

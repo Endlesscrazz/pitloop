@@ -28,6 +28,82 @@ def setUpModule():
     os.environ.pop("PITLOOP_PROFILE", None)
 
 
+class SubagentTierHookTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="subagent-tier-hook-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.config = self.root / "config.json"
+        self.configure(True)
+
+    def configure(self, enabled):
+        self.config.write_text(json.dumps({"guardrails": {"subagent_tier_enabled": enabled}}))
+
+    def check_spawn(self, payload, denied):
+        for role in ("planner", "executor"):
+            with self.subTest(role=role):
+                harness, response = handle_universal_hook(
+                    "PreToolUse", payload, env={"OCX_ROLE": role}, cwd=self.root, config_path=self.config,
+                    db_path=self.root / "absent.db", state_dir=self.root / "state",
+                )
+                if not denied:
+                    self.assertEqual(response, {})
+                elif harness == "agy":
+                    self.assertEqual(response["decision"], "deny")
+                    self.assertIn("[pitloop:subagent_tier]", response["reason"])
+                else:
+                    output = response["hookSpecificOutput"]
+                    self.assertEqual(output["permissionDecision"], "deny")
+                    self.assertIn("[pitloop:subagent_tier]", output["permissionDecisionReason"])
+        self.assertFalse((self.root / "absent.db").exists())
+
+    def test_agy_tiers_when_only_subagent_guardrail_is_enabled(self):
+        cases = (
+            ({"TypeName": "research"}, True),
+            ({"TypeName": "research", "Model": "inherit"}, True),
+            ({"TypeName": "research", "Model": "flash_lite"}, False),
+            ({"TypeName": "research", "Model": "flash"}, False),
+            ({"TypeName": "research", "Model": "pro"}, True),
+            ({"TypeName": "research", "Model": "pro", "Prompt": "PRO-REASON: detailed synthesis"}, False),
+            ({"TypeName": "research", "Model": "pro", "Prompt": "PRO-REASON: \t"}, True),
+            ({"TypeName": "self", "Model": "flash"}, True),
+            ({"TypeName": "self", "Model": "flash", "Prompt": "FRONTIER-REASON: shared context"}, False),
+            ({"TypeName": "self", "Model": "inherit", "Prompt": "FRONTIER-REASON: justified"}, False),
+            ({"TypeName": "self", "Model": "inherit", "Prompt": "FRONTIER-REASON:\njustified"}, True),
+            ({"TypeName": "image-generator"}, False),
+            ({"TypeName": "image-generator", "Model": "inherit"}, False),
+        )
+        for args, denied in cases:
+            with self.subTest(args=args):
+                self.check_spawn({"toolCall": {"name": "invoke_subagent", "args": args}}, denied)
+
+    def test_claude_agent_and_task_tiers_through_hook(self):
+        cases = (
+            ({"subagent_type": "general-purpose"}, True),
+            ({"subagent_type": "general-purpose", "model": "opus"}, True),
+            ({"subagent_type": "general-purpose", "model": "opus", "prompt": "OPUS-REASON: judgment"}, False),
+            ({"subagent_type": "reader-haiku"}, False),
+            ({"subagent_type": "designer-opus", "model": "opus"}, False),
+            ({"model": "claude-sonnet-5.5"}, True),
+            ({"subagent_type": "Explore", "model": "sonnet"}, True),
+            ({"subagent_type": "Explore", "model": "haiku"}, False),
+        )
+        for name in ("Agent", "Task"):
+            for args, denied in cases:
+                with self.subTest(name=name, args=args):
+                    self.check_spawn({"tool_name": name, "tool_input": args}, denied)
+
+    def test_disabled_subagent_guardrail_preserves_opt_in(self):
+        self.configure(False)
+        for payload in (
+            {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self"}}},
+            {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose"}},
+            {"tool_name": "Task", "tool_input": {"model": "opus"}},
+        ):
+            with self.subTest(payload=payload):
+                self.check_spawn(payload, False)
+
+
 class UniversalHookTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="universal-hook-")
@@ -71,7 +147,12 @@ class UniversalHookTests(unittest.TestCase):
                 self.assertEqual(resolved, harness)
                 self.assertEqual(response["decision"], "deny" if harness == "agy" else "block")
                 self.assertIn("pitloop_delegate", response["reason"])
-                self.assertIn("pitloop delegate-run --class bulk-read", response["reason"])
+                if harness == "agy":
+                    self.assertIn("invoke_subagent", response["reason"])
+                    self.assertIn("flash_lite", response["reason"])
+                    self.assertIn("StartLine/EndLine", response["reason"])
+                else:
+                    self.assertIn("pitloop delegate-run --class bulk-read", response["reason"])
                 if harness != "agy":
                     self.assertEqual(response["hookSpecificOutput"], {
                         "hookEventName": "PreToolUse", "permissionDecision": "deny",

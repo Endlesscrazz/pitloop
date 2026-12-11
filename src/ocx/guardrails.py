@@ -22,10 +22,46 @@ class GuardrailDecision:
 
 
 _ALLOW = GuardrailDecision("allow", "", "")
-_SHELL = {"Bash", "shell", "exec_command", "run_command"}
-_WRITE = {"Write", "Edit", "MultiEdit", "write_file", "edit_file", "write_to_file",
-          "replace_file_content", "multi_replace_file_content", "apply_patch"}
-_MESSAGE = {"SendMessage", "send_message"}
+_PRE_TOOL_TOOLS = {
+    "claude": {
+        "read": ("Read",), "shell": ("Bash",), "write": ("Write", "Edit", "MultiEdit"),
+        "message": ("SendMessage",), "subagent": ("Agent", "Task"),
+    },
+    "agy": {
+        "read": ("read_file", "view_file"), "shell": ("run_command",),
+        "write": ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"),
+        "message": ("send_message",), "subagent": ("invoke_subagent",),
+    },
+    "codex": {
+        "shell": ("Bash", "shell", "exec_command"), "read": ("Read",),
+        "write": ("Write", "Edit", "MultiEdit", "apply_patch"),
+    },
+}
+
+
+def unified_pre_tool_matcher(harness: str) -> str:
+    """Return the ordered matcher from the same registry used by the evaluators."""
+    return "|".join(name for names in _PRE_TOOL_TOOLS[harness].values() for name in names)
+
+
+def _tool_names(kind: str) -> set[str]:
+    return {name for groups in _PRE_TOOL_TOOLS.values() for name in groups.get(kind, ())}
+
+
+_SHELL = _tool_names("shell")
+_WRITE = _tool_names("write")
+_MESSAGE = _tool_names("message")
+_SUBAGENT = _tool_names("subagent")
+_FRONTIER_REASON = re.compile(r"(?:OPUS|FRONTIER)-REASON:[ \t]*\S")
+_STANDARD_REASON = re.compile(r"(?:SONNET|PRO)-REASON:[ \t]*\S")
+_ROUTINE = re.compile(r"\b(?:grep|read|search|inventory|extract|count|research|list|scan|find|locate|trace)\b", re.I)
+_JUDGMENT = re.compile(
+    r"\b(?:review|diff|draft|fold|checklist|simplify|write|rewrite|build|fix|adapt|merge|design|"
+    r"root[- ]cause|judge|frame|packet|runbook|script|harness|tests?|cross-review|cut|bisect|"
+    r"replay|amend|guard|audit|assertion|triage|mock|visual|verify)\b", re.I)
+_DOT_MODEL = re.compile(r"^(?:claude-)?(?:sonnet|opus|haiku|fable)-\d+\.\d+$", re.I)
+_FRONTIER_MODEL = re.compile(r"(?:^|-)(?:opus|fable)(?:-|$)", re.I)
+_HAIKU_MODEL = re.compile(r"(?:^|-)haiku(?:-|$)", re.I)
 _SECRET_VAR = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)|(API|SECRET|PRIVATE|ACCESS)KEY$"
                          r"|(AUTH|GH|ACCESS|API)TOKEN$", re.I)
 _SHELLS = {"sh", "bash", "zsh", "dash"}
@@ -934,6 +970,61 @@ def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallba
                              "Use a required escalation tag only for genuine escalations." + _ask_hint(body))
 
 
+def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str) -> GuardrailDecision:
+    """Require cheap routine workers or a reason for a more expensive tier."""
+    def deny(reason: str) -> GuardrailDecision:
+        return GuardrailDecision("deny", "subagent_tier", reason)
+
+    if name == "invoke_subagent":
+        type_name = str(data.get("TypeName") or "").strip().lower()
+        model = str(data.get("Model") or "").strip().lower()
+        prompt = str(data.get("Prompt") or "").strip()
+        frontier = bool(_FRONTIER_REASON.search(prompt))
+        standard = bool(_STANDARD_REASON.search(prompt))
+        if type_name == "image-generator":
+            return _ALLOW  # Dedicated image models do not inherit the text planner tier.
+        if (not model or model == "inherit") and not frontier:
+            return deny("Explicit Model required on invoke_subagent (do not inherit the frontier planner model): "
+                        "use Model='flash_lite' for bulk reads/inventories, Model='flash' for simple research, "
+                        "or pass FRONTIER-REASON: <why> in Prompt.")
+        if type_name == "self" and not frontier:
+            return deny("Avoid cloning the frontier planner via TypeName='self': dispatch code/PR work with "
+                        "pitloop_dispatch (isolated worktree executor) or use TypeName='research' with "
+                        "Model='flash_lite'/'flash'; pass FRONTIER-REASON: <why> only when a self-clone "
+                        "is strictly required.")
+        if type_name == "research" and model == "pro" and not (frontier or standard):
+            return deny("Routine research subagents must use Model='flash_lite' or Model='flash', not 'pro' "
+                        "(unless PRO-REASON: <why> is given).")
+        return _ALLOW
+
+    atype = str(data.get("subagent_type") or "").strip()
+    model = str(data.get("model") or "").strip().split("[", 1)[0]
+    description = str(data.get("description") or "").strip()
+    prompt = str(data.get("prompt") or "").strip()
+    frontier = bool(_FRONTIER_REASON.search(prompt))
+    standard = bool(_STANDARD_REASON.search(prompt))
+    routine = bool(_ROUTINE.search(description))
+    if _DOT_MODEL.fullmatch(model):
+        return deny("Malformed Claude model ID: use a model alias or a hyphenated version, not a dot version.")
+    if _FRONTIER_MODEL.search(model) and not atype.startswith("designer") and not frontier:
+        return deny("Frontier subagents require OPUS-REASON: <why> or FRONTIER-REASON: <why> in prompt.")
+    if atype == "fork" and routine and not frontier:
+        return deny("Routine fork subagents inherit the frontier planner; use a cheap worker or "
+                    "pass FRONTIER-REASON: <why> in prompt.")
+    if not model:
+        if atype in ("", "general-purpose", "claude", "Explore", "Plan"):
+            return deny("Explicit model required for inheriting Claude agents; use model='haiku' for routine work.")
+        return _ALLOW  # Named tier agents obtain their model from the agent file.
+    if not _HAIKU_MODEL.search(model) and not standard:
+        if atype == "Explore" or (atype in ("", "general-purpose") and routine):
+            return deny("Routine exploration must use model='haiku' unless SONNET-REASON: <why> "
+                        "or PRO-REASON: <why> is given in prompt.")
+        if atype.startswith("lens") and routine and not _JUDGMENT.search(description):
+            return deny("Routine lens reads must use model='haiku'; reserve higher tiers for judgment work "
+                        "or pass SONNET-REASON: <why> in prompt.")
+    return _ALLOW
+
+
 def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
     try:
         line = (f"{datetime.now(timezone.utc).date().isoformat()} "
@@ -960,7 +1051,7 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
               spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
               pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
               ) -> GuardrailDecision:
-    """Evaluate enabled rules in secrets, git, role, escalation, pool-pane order."""
+    """Evaluate enabled secrets, git, role, escalation, pool-pane, and subagent rules."""
     name, args = _normalize(payload)
     base = Path(cwd).expanduser().resolve()
     data = args if isinstance(args, Mapping) else {}
@@ -1022,6 +1113,8 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
         decision = _pool_pane_decision(str(command), pool_tab, pool_session, pool_panes_fn)
         if decision.action != "allow":
             return decision
+    if getattr(spec, "subagent_tier_enabled", False) is True and name in _SUBAGENT:
+        return _subagent_tier_decision(name, data, harness)
     return _ALLOW
 
 

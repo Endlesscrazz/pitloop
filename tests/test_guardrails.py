@@ -47,6 +47,124 @@ class GuardrailTests(unittest.TestCase):
             self.check_all({"command": "git push origin main"}, GuardrailsSpec())
             run.assert_not_called()
 
+    def check_subagent(self, harness, name, args, action, enabled=True):
+        result = evaluate_guardrails(self.payload(harness, name, args), harness=harness,
+                                     cwd=str(self.root), spec=GuardrailsSpec(subagent_tier_enabled=enabled))
+        self.assertEqual(result.action, action)
+        self.assertEqual(result.rule, "subagent_tier" if action == "deny" else "")
+        return result
+
+    def test_agy_subagent_tiers(self):
+        cases = (
+            ({}, "deny"),
+            ({"TypeName": "research"}, "deny"),
+            ({"TypeName": "research", "Model": "inherit"}, "deny"),
+            ({"TypeName": "research", "Model": "flash_lite"}, "allow"),
+            ({"TypeName": "research", "Model": "flash"}, "allow"),
+            ({"TypeName": "research", "Model": "pro"}, "deny"),
+            ({"TypeName": "research", "Model": "pro", "Prompt": "Need PRO-REASON: complex evidence"}, "allow"),
+            ({"TypeName": "research", "Model": "pro", "Prompt": "SONNET-REASON:\tcomplex evidence"}, "allow"),
+            ({"TypeName": "research", "Model": "pro", "Prompt": "FRONTIER-REASON: difficult"}, "allow"),
+            ({"TypeName": "self", "Model": "flash"}, "deny"),
+            ({"TypeName": "self", "Model": "flash", "Prompt": "FRONTIER-REASON: fork context"}, "allow"),
+            ({"TypeName": "self", "Model": "inherit", "Prompt": "FRONTIER-REASON: justified"}, "allow"),
+            ({"TypeName": "self", "Prompt": "OPUS-REASON: justified"}, "allow"),
+            ({"TypeName": "self", "Model": "flash", "Prompt": "PRO-REASON: standard"}, "deny"),
+            ({"TypeName": "research", "Prompt": "PRO-REASON: standard"}, "deny"),
+            ({"TypeName": "image-generator"}, "allow"),
+            ({"TypeName": "image-generator", "Model": "inherit"}, "allow"),
+            ({"TypeName": "image-generator", "Model": "pro"}, "allow"),
+            ({"TypeName": " Research ", "Model": " FLASH_LITE ", "Role": " reader "}, "allow"),
+        )
+        for args, action in cases:
+            with self.subTest(args=args):
+                self.check_subagent("agy", "invoke_subagent", args, action)
+                self.check_subagent("agy", "invoke_subagent", args, "allow", enabled=False)
+
+    def test_subagent_escape_requires_reason_on_same_line(self):
+        for tag in ("OPUS", "FRONTIER", "SONNET", "PRO"):
+            for suffix in ("", " ", "\t", "\nreason", " \t\nreason"):
+                prompt = f"Context {tag}-REASON:{suffix}"
+                with self.subTest(prompt=prompt):
+                    args = {"TypeName": "self", "Model": "inherit", "Prompt": prompt}
+                    self.check_subagent("agy", "invoke_subagent", args, "deny")
+                    args = {"TypeName": "research", "Model": "pro", "Prompt": prompt}
+                    self.check_subagent("agy", "invoke_subagent", args, "deny")
+                    args = {"subagent_type": "Explore", "model": "sonnet", "prompt": prompt}
+                    self.check_subagent("claude", "Agent", args, "deny")
+
+    def test_claude_subagent_tiers_for_agent_and_task(self):
+        cases = (
+            ({}, "deny"),
+            ({"subagent_type": "general-purpose"}, "deny"),
+            ({"subagent_type": "claude"}, "deny"),
+            ({"subagent_type": "Explore"}, "deny"),
+            ({"subagent_type": "Plan"}, "deny"),
+            ({"subagent_type": "general-purpose", "model": "opus"}, "deny"),
+            ({"subagent_type": "general-purpose", "model": "claude-fable-5-1"}, "deny"),
+            ({"subagent_type": "general-purpose", "model": "opus", "prompt": "OPUS-REASON: judgment"}, "allow"),
+            ({"subagent_type": "general-purpose", "model": "opus", "prompt": "FRONTIER-REASON: judgment"}, "allow"),
+            ({"subagent_type": "reader-haiku"}, "allow"),
+            ({"subagent_type": "lens-sonnet", "description": "Read source"}, "allow"),
+            ({"subagent_type": "designer-opus"}, "allow"),
+            ({"subagent_type": "ruling-opus"}, "allow"),
+            ({"subagent_type": "designer-opus", "model": "opus"}, "allow"),
+            ({"subagent_type": "designer-opus", "model": "claude-opus-5-1[1m]"}, "allow"),
+            ({"model": "claude-sonnet-5.5"}, "deny"),
+            ({"model": "SONNET-5.5[1m]"}, "deny"),
+            ({"subagent_type": "designer", "model": "opus-5.5", "prompt": "OPUS-REASON: needed"}, "deny"),
+            ({"model": "claude-sonnet-5-5", "description": "Design architecture"}, "allow"),
+            ({"subagent_type": "fork", "description": "Read files", "model": "haiku"}, "deny"),
+            ({"subagent_type": "fork", "description": "Read files", "prompt": "FRONTIER-REASON: context"}, "allow"),
+            ({"subagent_type": "fork", "description": "Design architecture"}, "allow"),
+            ({"subagent_type": "Explore", "model": "sonnet"}, "deny"),
+            ({"subagent_type": "Explore", "model": "claude-haiku-4-5[1m]"}, "allow"),
+            ({"subagent_type": "Explore", "model": "sonnet", "prompt": "SONNET-REASON: complex"}, "allow"),
+            ({"model": "sonnet", "description": "Inventory files"}, "deny"),
+            ({"model": "haiku", "description": "Inventory files"}, "allow"),
+            ({"model": "sonnet", "description": "Inventory files", "prompt": "PRO-REASON: complex"}, "allow"),
+            ({"subagent_type": "lens-sonnet", "model": "sonnet", "description": "Search sources"}, "deny"),
+            ({"subagent_type": "lens-sonnet", "model": "haiku", "description": "Search sources"}, "allow"),
+            ({"subagent_type": "lens-sonnet", "model": "sonnet", "description": "Search and review diff"}, "allow"),
+            ({"subagent_type": "lens-sonnet", "model": "sonnet", "description": "Read sources",
+              "prompt": "SONNET-REASON: complex"}, "allow"),
+        )
+        for name in ("Agent", "Task"):
+            for args, action in cases:
+                with self.subTest(name=name, args=args):
+                    self.check_subagent("claude", name, args, action)
+                    self.check_subagent("claude", name, args, "allow", enabled=False)
+
+    def test_subagent_keywords_and_model_segments(self):
+        for word in ("grep", "read", "search", "inventory", "extract", "count", "research", "list",
+                     "scan", "find", "locate", "trace"):
+            with self.subTest(routine=word):
+                self.check_subagent("claude", "Agent", {"model": "sonnet", "description": word.upper()}, "deny")
+        for word in ("review", "diff", "draft", "fold", "checklist", "simplify", "write", "rewrite", "build",
+                     "fix", "adapt", "merge", "design", "root-cause", "root cause", "judge", "frame", "packet",
+                     "runbook", "script", "harness", "test", "tests", "cross-review", "cut", "bisect", "replay",
+                     "amend", "guard", "audit", "assertion", "triage", "mock", "visual", "verify"):
+            with self.subTest(judgment=word):
+                self.check_subagent("claude", "Agent", {"subagent_type": "lens", "model": "sonnet",
+                                                      "description": "read and " + word}, "allow")
+        self.check_subagent("claude", "Agent", {"model": "notopus", "description": "Design"}, "allow")
+        self.check_subagent("claude", "Agent", {"model": "nothaiku", "description": "Read"}, "deny")
+
+    def test_subagent_config_round_trip_and_type_validation(self):
+        from ocx.config import load_config
+        config = self.root / "config.json"
+        self.assertFalse(GuardrailsSpec().subagent_tier_enabled)
+        config.write_text(json.dumps({"guardrails": {"subagent_tier_enabled": True}}))
+        loaded = load_config(config)
+        self.assertTrue(loaded.guardrails.subagent_tier_enabled)
+        config.write_text(json.dumps(loaded.to_dict()))
+        self.assertEqual(load_config(config).guardrails, loaded.guardrails)
+        for value in ("true", 1, None):
+            with self.subTest(value=value):
+                config.write_text(json.dumps({"guardrails": {"subagent_tier_enabled": value}}))
+                with self.assertRaises(ValueError):
+                    load_config(config)
+
     def test_secret_commands_across_harnesses(self):
         spec = GuardrailsSpec(secrets_enabled=True)
         for command in ("cat .env", "head -n 2 config/.env", "tail .env.local", "less .env",
