@@ -75,9 +75,20 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ## Next Milestones
 
-### Release & Distribution
-- [x] Cut GitHub Release `v1.3.0` from green `main` and fill the Homebrew `sha256`.
-- [ ] Publish PyPI package (`uv tool install pitloop`) and Homebrew formula tap (`brew install Endlesscrazz/tap/pitloop`).
-- [ ] Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo as the single canonical source once active sessions are idle.
+### `v1.5.0` — Closed Self-Learning Loop, Shared Middleware, Tmux Parity & Public Distribution
+1. **Piece 1 + 2 — Closed Self-Learning Loop & Shared Middleware (`v15-p1-self-learning-and-middleware`):**
+   - Extract shared `src/ocx/middleware.py` used by both `cli.py` (`cut`) and `mcp_server.py` (`pitloop_dispatch`), eliminating duplicated auto-injection logic.
+   - Persist `injected_lesson_ids` on tasks (`tasks` schema migration), stamp `last_triggered_at` on default-on injection (`record_trigger=True`), and attribute `catch_count` when a task passes review cleanly without recurring an injected lesson's canonical blocker category.
+   - Add `pitloop learn --list [--status all|proposed|approved|dismissed|retired]` and scope overrides (`--repo`, `--domain`, `--path-glob`, including clearing with `""`) on `pitloop learn --approve`.
+   - Fold in 2 review-hardening notes from `session-identity-at-birth`: fail-open `record_session_identity` (never drop SessionStart banner on read-only state dir; skip persisting when `cfg.hooks.enabled` is false) and `.strip()` `workspace.project_dir`.
+2. **Piece 3 — First-Class `TmuxBackend` (`v15-p2-tmux-backend`):**
+   - Implement `TmuxBackend(RuntimeBackend)` in `src/ocx/backends.py` (wire `--backend tmux` in `select_backend` to match `topology_presets.py` `solo`/`team` presets), forwarding `OCX_*` / `PITLOOP_*` env vars and probing pane liveness.
+   - Add tmux planner wake-up in `src/ocx/hooks.py` (`tmux send-keys` when `planner_pane_id` starts with `%`).
+3. **Piece 4 — Public Distribution (`v15-p3-release-distribution`):**
+   - Add `.github/workflows/release.yml` on `v*` tags using PyPI Trusted Publishing (OIDC, zero long-lived tokens) so users can install via `uv tool install pitloop`.
+   - Publish `Endlesscrazz/homebrew-tap` (`Formula/pitloop.rb`) with automated tag bump so users can run `brew install Endlesscrazz/tap/pitloop`.
+   - Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo once active sessions are idle.
+
+### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
 
