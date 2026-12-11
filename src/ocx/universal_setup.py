@@ -14,7 +14,7 @@ import tomllib
 from typing import Any
 
 from .harness_hooks import _atomic_write_text
-from .guardrails import unified_pre_tool_matcher
+from .harness_contract import HARNESS_CONTRACTS, unified_pre_tool_matcher
 
 _MCP_START = "# managed-by:pitloop-mcp:start"
 _MCP_END = "# managed-by:pitloop-mcp:end"
@@ -64,7 +64,7 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
             return updated
         hooks: dict[str, Any] = {"enabled": True}
         updated["pitloop"] = hooks
-        events = ("PreToolUse", "Stop", "SessionStart", "PreInvocation")
+        events = HARNESS_CONTRACTS[harness].supported_events
     else:
         hooks = updated.get("hooks", {})
         if not isinstance(hooks, dict):
@@ -82,14 +82,13 @@ def _hooks(document: dict[str, Any], harness: str, pitloop_bin: str,
                 updated.pop("hooks", None)
             return updated
         updated["hooks"] = hooks
-        events = ("PreToolUse", "Stop", "SessionStart")
-        if harness == "claude":
-            events += ("SubagentStart", "SubagentStop", "UserPromptSubmit")
-            if unified:
-                events += ("SessionEnd", "Notification")
-    matcher = _UNIFIED_MATCHERS[harness] if unified else {
-        "claude": "Read|Bash", "agy": "read_file|view_file|run_command",
-        "codex": "Bash|shell|exec_command|Read"}[harness]
+        events = HARNESS_CONTRACTS[harness].supported_events
+        if harness == "claude" and not unified:
+            events = tuple(e for e in events if e not in ("SessionEnd", "Notification"))
+    contract = HARNESS_CONTRACTS[harness]
+    default_tools = (contract.shell_tools + contract.read_tools if harness == "codex"
+                     else contract.read_tools + contract.shell_tools)
+    matcher = _UNIFIED_MATCHERS[harness] if unified else "|".join(default_tools)
     for event in events:
         words = [pitloop_bin, "hook", "--event", _EVENTS[event]]
         if event == "PreToolUse":

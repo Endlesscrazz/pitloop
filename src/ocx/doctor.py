@@ -19,6 +19,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from .harness_contract import HARNESS_CONTRACTS, harness_capability_matrix
 from .harness_sync import (
     REQUIRED_SHELL_TOOLS, REQUIRED_WRITE_TOOLS, SUPPORTED_SYNC_HARNESSES,
     _canonical_to_codex_mcp_dict, _matcher_covers_tool, _try_load_json_dict, list_canonical_skill_dirs,
@@ -571,6 +572,9 @@ def run_harness_doctor(
                     if h == "agy"
                     else {"cwd": str(home), "tool_name": st, "tool_input": {"command": bad_git_cmd}}
                 )
+                if st in HARNESS_CONTRACTS[h].code_exec_tools:
+                    allow_sample["tool_input"] = 'await tools.exec_command({cmd: "echo ok"})'
+                    deny_sample["tool_input"] = 'await tools.exec_command({cmd: ' + json.dumps(bad_git_cmd) + '})'
                 if h == "gemini":
                     allow_sample["hook_event_name"] = "BeforeTool"
                     deny_sample["hook_event_name"] = "BeforeTool"
@@ -639,6 +643,8 @@ def run_harness_doctor(
             "instructions_ok": inst_ok,
             "skills_ok": skills_ok,
             "hooks_ok": hooks_ok,
+            "missing_shell_tools": [t for t in req_shell_tools if not shell_by_tool[t]],
+            "missing_write_tools": [t for t in req_write_tools if not write_by_tool[t]],
             "herdr_ok": herdr_ok,
             "guardrail_probe_ok": probe_ok,
             "mcp_parity_ok": mcp_parity_ok,
@@ -669,6 +675,7 @@ def run_harness_doctor(
     passed_count = sum(1 for c in checks if c["passed"])
     return {
         "healthy": healthy,
+        "capability_matrix": harness_capability_matrix(),
         "passed_checks": passed_count,
         "total_checks": len(checks),
         "harnesses": per_harness,

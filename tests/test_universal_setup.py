@@ -384,7 +384,7 @@ class UnifiedSetupTests(unittest.TestCase):
         self.assertEqual(docs["claude"]["PreToolUse"][0]["matcher"], "Read|Bash|Write|Edit|MultiEdit|SendMessage|Agent|Task")
         self.assertIn("send_message", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
         self.assertIn("replace_file_content", docs["agy"]["PreToolUse"][0]["matcher"].split("|"))
-        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Bash|shell|exec_command|Read|Write|Edit|MultiEdit|apply_patch")
+        self.assertEqual(docs["codex"]["PreToolUse"][0]["matcher"], "Read|Bash|shell|exec_command|exec|Write|Edit|MultiEdit|apply_patch")
         for event, flag in (("SessionEnd", "session-end"), ("Notification", "notification")):
             command = docs["claude"][event][0]["hooks"][0]["command"]
             self.assertEqual(shlex.split(command)[:4], ["pitloop", "hook", "--event", flag])
@@ -397,7 +397,7 @@ class UnifiedSetupTests(unittest.TestCase):
             "claude": "Read|Bash|Write|Edit|MultiEdit|SendMessage|Agent|Task",
             "agy": "read_file|view_file|run_command|write_file|edit_file|write_to_file|"
                    "replace_file_content|multi_replace_file_content|send_message|invoke_subagent",
-            "codex": "Bash|shell|exec_command|Read|Write|Edit|MultiEdit|apply_patch",
+            "codex": "Read|Bash|shell|exec_command|exec|Write|Edit|MultiEdit|apply_patch",
         }
         docs = self.install(unified=True)
         for harness, matcher in expected.items():

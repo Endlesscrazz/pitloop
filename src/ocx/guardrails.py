@@ -12,6 +12,7 @@ import subprocess
 from typing import Any, Literal
 
 from .schema import GuardrailsSpec, RoleBoundariesSpec
+from .harness_contract import HARNESS_CONTRACTS, normalize_tool_call, unified_pre_tool_matcher
 
 
 @dataclass(frozen=True)
@@ -22,30 +23,11 @@ class GuardrailDecision:
 
 
 _ALLOW = GuardrailDecision("allow", "", "")
-_PRE_TOOL_TOOLS = {
-    "claude": {
-        "read": ("Read",), "shell": ("Bash",), "write": ("Write", "Edit", "MultiEdit"),
-        "message": ("SendMessage",), "subagent": ("Agent", "Task"),
-    },
-    "agy": {
-        "read": ("read_file", "view_file"), "shell": ("run_command",),
-        "write": ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"),
-        "message": ("send_message",), "subagent": ("invoke_subagent",),
-    },
-    "codex": {
-        "shell": ("Bash", "shell", "exec_command"), "read": ("Read",),
-        "write": ("Write", "Edit", "MultiEdit", "apply_patch"),
-    },
-}
-
-
-def unified_pre_tool_matcher(harness: str) -> str:
-    """Return the ordered matcher from the same registry used by the evaluators."""
-    return "|".join(name for names in _PRE_TOOL_TOOLS[harness].values() for name in names)
 
 
 def _tool_names(kind: str) -> set[str]:
-    return {name for groups in _PRE_TOOL_TOOLS.values() for name in groups.get(kind, ())}
+    return {name for contract in HARNESS_CONTRACTS.values()
+            for name in getattr(contract, kind + "_tools")}
 
 
 _SHELL = _tool_names("shell")
@@ -72,40 +54,6 @@ _PUNCT = re.compile(r"&&|\|\||>\||>>|&>>|&>|>&|[;&|<>()\n]")
 _READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "print", "sed", "awk",
             "source", "bat", "nl", "tac", "cut", "sort", "strings", "xxd", "od"}
 _PG_CLIENTS = {"psql", "pg_dump", "pg_restore", "pg_dumpall", "pgcli"}
-
-
-def _normalize(payload: Mapping[str, Any]) -> tuple[str, Any]:
-    call = payload.get("toolCall")
-    if isinstance(call, Mapping):
-        name, args = call.get("name", ""), call.get("args", {})
-    else:
-        name, args = payload.get("tool_name", ""), payload.get("tool_input", {})
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except ValueError:
-            pass  # apply_patch accepts raw patch text.
-    return str(name).rsplit(".", 1)[-1], args
-
-
-def _paths(name: str, args: Any) -> list[str]:
-    if name == "apply_patch":
-        patch = args
-        if isinstance(args, Mapping):
-            patch = args.get("patch", args.get("input", ""))
-        if not isinstance(patch, str):
-            return []
-        return [a or b for a, b in re.findall(
-            r"^\*\*\* (?:Update|Add|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", patch, re.M)]
-    if not isinstance(args, Mapping):
-        return []
-    result = [args[k] for k in ("file_path", "path", "Path", "target_file", "TargetFile")
-              if isinstance(args.get(k), str)]
-    for key in ("edits", "files", "replacements"):
-        if isinstance(args.get(key), list):
-            for item in args[key]:
-                result.extend(_paths("Edit", item))
-    return result
 
 
 def _tokens(command: str) -> list[str]:
@@ -998,11 +946,12 @@ def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str) ->
         return _ALLOW
 
     atype = str(data.get("subagent_type") or "").strip()
+    atype = atype.casefold()
     model = str(data.get("model") or "").strip().split("[", 1)[0]
     description = str(data.get("description") or "").strip()
     prompt = str(data.get("prompt") or "").strip()
     frontier = bool(_FRONTIER_REASON.search(prompt))
-    standard = bool(_STANDARD_REASON.search(prompt))
+    standard = bool(_STANDARD_REASON.search(prompt)) or frontier
     routine = bool(_ROUTINE.search(description))
     if _DOT_MODEL.fullmatch(model):
         return deny("Malformed Claude model ID: use a model alias or a hyphenated version, not a dot version.")
@@ -1012,11 +961,11 @@ def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str) ->
         return deny("Routine fork subagents inherit the frontier planner; use a cheap worker or "
                     "pass FRONTIER-REASON: <why> in prompt.")
     if not model:
-        if atype in ("", "general-purpose", "claude", "Explore", "Plan"):
+        if atype in ("", "general-purpose", "claude", "explore", "plan"):
             return deny("Explicit model required for inheriting Claude agents; use model='haiku' for routine work.")
         return _ALLOW  # Named tier agents obtain their model from the agent file.
     if not _HAIKU_MODEL.search(model) and not standard:
-        if atype == "Explore" or (atype in ("", "general-purpose") and routine):
+        if atype == "explore" or (atype in ("", "general-purpose") and routine):
             return deny("Routine exploration must use model='haiku' unless SONNET-REASON: <why> "
                         "or PRO-REASON: <why> is given in prompt.")
         if atype.startswith("lens") and routine and not _JUDGMENT.search(description):
@@ -1052,17 +1001,45 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
               pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
               ) -> GuardrailDecision:
     """Evaluate enabled secrets, git, role, escalation, pool-pane, and subagent rules."""
-    name, args = _normalize(payload)
+    op = normalize_tool_call(payload, harness=harness)
+    name, args = op.raw_name, op.raw_args
     base = Path(cwd).expanduser().resolve()
     data = args if isinstance(args, Mapping) else {}
-    command = next((data[k] for k in ("command", "cmd", "CommandLine", "commandLine") if k in data), "") if name in _SHELL else ""
-    if isinstance(command, list):
-        command = shlex.join(str(item) for item in command)
-    paths = _paths(name, args) if name in _WRITE or name in {"Read", "read_file"} else []
+    command = op.command if op.kind == "shell_exec" else ""
+    paths = list(op.paths)
+    if op.kind == "code_exec":
+        pending = _ALLOW
+        for nested in op.nested_commands:
+            decision = _evaluate({"tool_name": "exec_command", "tool_input": {"cmd": nested}},
+                harness="codex", cwd=cwd, spec=spec, pool_tab=pool_tab, pool_session=pool_session,
+                pool_panes_fn=pool_panes_fn)
+            if decision.action == "deny":
+                return decision
+            if decision.action == "ask":
+                pending = decision
+        secret_vars = any(_SECRET_VAR.search(var) for var in re.findall(r"\b[A-Z][A-Z_0-9]*\b", op.command))
+        if spec.secrets_enabled and (any(_env_path(p) for p in op.nested_paths)
+                or (secret_vars and ("process.env" in op.command or "$" in op.command))):
+            return GuardrailDecision("deny", "secrets", "Wrapped code may expose secret values.")
+        if spec.role_boundaries.enabled:
+            decision = _role_decision(list(op.nested_paths), base, spec.role_boundaries)
+            if decision.action != "allow":
+                return decision
+        if spec.git_enabled and re.search(
+                r"\bgit\s+(?:reset\s+[^;\n]*--hard|push\s+[^;\n]*(?:--force\b|-f\b)|"
+                r"clean\s+-[fdx]+|checkout\s+--)", op.command):
+            return GuardrailDecision("ask", "git_destructive", "Wrapped code contains destructive git operations.")
+        if getattr(spec, "protect_pool_panes", False) and re.search(
+                r"\bherdr\b[^;\n]*\bpane\s+close\b", op.command):
+            decision = _pool_pane_decision(op.command, pool_tab, pool_session, pool_panes_fn)
+            if decision.action != "allow":
+                return decision
+            return GuardrailDecision("deny", "pool_pane", "Cannot safely resolve a wrapped pane close.")
+        return pending
     if spec.secrets_enabled:
         if command and _secret_command(str(command), base):
             return GuardrailDecision("deny", "secrets", "This command may expose secret values in the transcript.")
-        if name in {"Read", "read_file"} and any(_env_path(p) for p in paths):
+        if op.kind == "file_read" and any(_env_path(p) for p in paths):
             return GuardrailDecision("deny", "secrets", "Reading this file exposes secret values in the transcript.")
     if spec.git_enabled and command:
         decision = _git_decision(str(command), base, spec)
@@ -1114,7 +1091,7 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
         if decision.action != "allow":
             return decision
     if getattr(spec, "subagent_tier_enabled", False) is True and name in _SUBAGENT:
-        return _subagent_tier_decision(name, data, harness)
+        return evaluate_subagent_tier(payload, harness=harness)
     return _ALLOW
 
 
@@ -1130,3 +1107,11 @@ def format_guardrail_response(decision: GuardrailDecision, harness: str) -> dict
     if harness == "codex":
         return {"decision": "block", "reason": reason}
     raise ValueError(f"Unsupported guardrail harness: {harness}")
+
+
+def evaluate_subagent_tier(payload: Mapping[str, Any], *, harness: str) -> GuardrailDecision:
+    """Evaluate the shared subagent policy independently of other guardrails."""
+    op = normalize_tool_call(payload, harness=harness)
+    if op.raw_name not in _SUBAGENT:
+        return _ALLOW
+    return _subagent_tier_decision(op.raw_name, op.raw_args if isinstance(op.raw_args, Mapping) else {}, harness)

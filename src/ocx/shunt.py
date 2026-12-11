@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from ocx.schema import ShuntDecision
+from .harness_contract import normalize_tool_call
 
 
 class ShuntError(RuntimeError):
@@ -45,13 +46,8 @@ def evaluate_pre_tool_use(
     hook_payload: Mapping[str, Any], *, min_lines: int = 400,
     enabled: bool = True, cwd: Path | None = None, harness: str | None = None,
 ) -> ShuntDecision:
-    tool_call = hook_payload.get("toolCall") if isinstance(hook_payload, Mapping) else None
-    is_agy = isinstance(tool_call, Mapping)
-    source = tool_call if is_agy else hook_payload
-    tool_name = source.get("name" if is_agy else "tool_name", "") if isinstance(source, Mapping) else ""
-    if not isinstance(tool_name, str):
-        tool_name = ""
-
+    op = normalize_tool_call(hook_payload, harness=harness) if isinstance(hook_payload, Mapping) else None
+    tool_name = op.raw_name if op else ""
     def allow(reason: str, file_path: str | None = None, line_count: int = 0) -> ShuntDecision:
         return ShuntDecision(True, "pass", tool_name, file_path, line_count, reason)
 
@@ -59,31 +55,22 @@ def evaluate_pre_tool_use(
         return allow("read shunt disabled")
     if not isinstance(hook_payload, Mapping):
         return allow("invalid hook payload")
-    tool_input = source.get("args" if is_agy else "tool_input") or {}
+    tool_input = op.raw_args
     if not isinstance(tool_input, Mapping):
         return allow("invalid tool input")
-    if tool_name == "Read" and (tool_input.get("offset") is not None or tool_input.get("limit") is not None):
-        return allow("targeted read with offset/limit")
     candidates = []
-    if is_agy and tool_name in ("read_file", "view_file"):
-        if any(key in tool_input for key in ("StartLine", "EndLine", "ByteOffset")):
-            return allow("targeted read with line/byte bounds")
-        file_path = tool_input.get("Path") or tool_input.get("AbsolutePath")
-        if not isinstance(file_path, str) or not file_path:
+    if op.kind == "file_read" and (op.paths or "command" not in tool_input):
+        if op.read_bounded:
+            return allow("targeted read with line/byte bounds" if op.harness == "agy" else "targeted read with offset/limit")
+        if not op.paths:
             return allow("missing file path")
-        candidates = [file_path]
-    elif tool_name == "Read" and ("file_path" in tool_input or "command" not in tool_input):
-        file_path = tool_input.get("file_path")
-        if not isinstance(file_path, str) or not file_path:
-            return allow("missing file path")
-        candidates = [file_path]
-    elif tool_name in ("Bash", "shell", "exec_command", "Read") or (is_agy and tool_name == "run_command"):
-        if is_agy:
-            command = tool_input.get("CommandLine")
-        else:
-            command = tool_input.get("command")
-            if command is None:
-                command = tool_input.get("cmd")  # Codex exec_command
+        candidates = list(op.paths)
+    elif op.kind == "shell_exec" or tool_name == "Read":
+        command = op.command if op.kind == "shell_exec" else tool_input.get("command")
+        # Preserve native argv handling, including shell -c cat commands.
+        native = tool_input.get("command", tool_input.get("cmd"))
+        if isinstance(native, list):
+            command = native
         if isinstance(command, list):
             if not all(isinstance(part, str) for part in command):
                 return allow("invalid shell command")

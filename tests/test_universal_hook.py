@@ -776,7 +776,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         module.format_guardrail_response = lambda decision, harness: {"decision": "block", "reason": "guard"}
         cfg = self.guard_cfg(secrets_enabled=True)
         with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
-            "ocx.universal_hook._load_hook_config", return_value=cfg,
+            "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
         ), patch("ocx.universal_hook.evaluate_pre_tool_use") as shunt:
             result = self.call(self.read(), env={"OCX_ROLE": "executor"})
             self.assertEqual(result, ("claude", {"decision": "block", "reason": "guard"}))
@@ -799,7 +799,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         for harness, flag in (("claude", "secrets_enabled"), ("agy", "git_enabled")):
             cfg = self.guard_cfg(**{flag: True})
             with self.subTest(flag=flag), patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
-                "ocx.universal_hook._load_hook_config", return_value=cfg,
+                "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
             ):
                 _, response = self.call(self.read(), harness=harness)
                 self.assertIn("fail closed", response["reason"])
@@ -807,7 +807,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         from types import SimpleNamespace as NS
         cfg = self.guard_cfg(role_boundaries=NS(enabled=True))
         with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
-            "ocx.universal_hook._load_hook_config", return_value=cfg,
+            "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
         ):
             self.assertEqual(self.call(self.small_read())[1], {})
 
@@ -822,7 +822,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         def bash(command):
             return {"tool_name": "Bash", "tool_input": {"command": command}}
 
-        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None)), patch(
             "ocx.guardrails._default_pool_panes", return_value={"w1:p32"},
         ) as inspect:
             harness, result = self.call(bash("herdr --session side pane close w1:p32"))
@@ -839,7 +839,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
     def test_pool_pane_protect_fails_closed_on_guardrail_exception(self):
         cfg = self.guard_cfg(protect_pool_panes=True)
         payload = {"tool_name": "Bash", "tool_input": {"command": "herdr --session side pane close w1:p32"}}
-        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None)), patch(
             "ocx.guardrails.evaluate_guardrails", side_effect=RuntimeError("boom"),
         ):
             _, result = self.call(payload)
@@ -849,16 +849,16 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
     def test_guardrails_absent_or_all_disabled_keep_standalone_behaviour(self):
         self.assertEqual(self.call(self.read())[1]["decision"], "block")
         cfg = self.guard_cfg()
-        with patch("ocx.universal_hook._load_hook_config", return_value=cfg):
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None)):
             self.assertEqual(self.call(self.read())[1]["decision"], "block")
         cfg = self.guard_cfg(secrets_enabled=True)
-        with patch("ocx.universal_hook._load_hook_config", return_value=cfg):
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None)):
             self.assertEqual(self.call(self.small_read())[1], {})  # module missing -> skipped
 
     def test_rollover_profile_settings_are_applied(self):
         from types import SimpleNamespace as NS
         cfg = self.make_cfg(rollover=NS(threshold_pct=33, extra_context_files=("notes.md",)))
-        with patch("ocx.universal_hook._load_hook_config", return_value=cfg), patch(
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None)), patch(
             "ocx.harness_hooks.handle_rollover_event", return_value={},
         ) as rollover:
             self.call({"session_id": "s"}, event="stop")
@@ -871,7 +871,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         from types import SimpleNamespace as NS
         spec = NS(threshold_pct=40, extra_context_files=(), ctx_file_prefixes=("custom-ctx-",),
                   handoff_dirs=("docs/handoffs",), context_window_tokens=620000)
-        with patch("ocx.universal_hook._load_hook_config", return_value=self.make_cfg(rollover=spec)), patch(
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(self.make_cfg(rollover=spec), None)), patch(
             "ocx.harness_hooks.handle_rollover_event", return_value={},
         ) as rollover:
             self.call({"session_id": "s"}, event="stop")
@@ -881,7 +881,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
             self.assertEqual(kwargs["context_window_tokens"], 620000)
         bare = NS(threshold_pct=40, extra_context_files=(), ctx_file_prefixes=(),
                   handoff_dirs=(), context_window_tokens=0)
-        with patch("ocx.universal_hook._load_hook_config", return_value=self.make_cfg(rollover=bare)), patch(
+        with patch("ocx.universal_hook._load_hook_config_checked", return_value=(self.make_cfg(rollover=bare), None)), patch(
             "ocx.harness_hooks.handle_rollover_event", return_value={},
         ) as rollover:
             self.call({"session_id": "s"}, event="stop")
