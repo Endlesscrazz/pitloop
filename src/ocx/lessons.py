@@ -23,6 +23,7 @@ MAX_ACTIVE_LESSONS_PER_REPO = 10
 MAX_MANAGED_PROFILE_LINES = 15
 LESSON_TTL_DAYS = 30
 NET_NEGATIVE_MIN_INVOCATIONS = 5
+_UNSET = object()
 
 CANONICAL_BLOCKER_CATEGORIES = (
     "runtime_defect",
@@ -204,6 +205,152 @@ def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
         # Read-only database, or a concurrent writer already added the column.
         return bool(_has_column())
     return True
+
+
+def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
+    """Create the injection ledger without committing a caller's transaction."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
+    ).fetchone() is not None:
+        return True
+    try:
+        with _write_tx(conn):
+            conn.execute("""CREATE TABLE IF NOT EXISTS task_lessons (
+                project TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                lesson_id INTEGER NOT NULL,
+                injected_at TEXT NOT NULL,
+                attributed_at TEXT,
+                outcome TEXT,
+                PRIMARY KEY (project, task_id, lesson_id)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_lessons_lesson "
+                "ON task_lessons(lesson_id, attributed_at)"
+            )
+    except sqlite3.OperationalError:
+        return False
+    return True
+
+
+def reset_task_lessons(conn: sqlite3.Connection, *, project: str, task_id: str) -> None:
+    """Clear a task's injection ledger before reuse or after a failed cut."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
+    ).fetchone() is None:
+        return
+    with _write_tx(conn):
+        conn.execute("DELETE FROM task_lessons WHERE project = ? AND task_id = ?", (project, task_id))
+
+
+def record_task_lessons(
+    conn: sqlite3.Connection, *, project: str, task_id: str,
+    lesson_ids: Sequence[int], now_iso: str | None = None,
+) -> int:
+    """Record injected IDs once per task and refresh approved lessons' triggers."""
+    ids = sorted({lid for lid in lesson_ids if isinstance(lid, int) and not isinstance(lid, bool)})
+    if not ids or not ensure_lessons_decay_schema(conn) or not ensure_task_lessons_schema(conn):
+        return 0
+    ts = now_iso or _utc_now_iso()
+    inserted = 0
+    with _write_tx(conn):
+        for lid in ids:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO task_lessons (project, task_id, lesson_id, injected_at) "
+                "VALUES (?, ?, ?, ?)", (project, task_id, lid, ts),
+            )
+            inserted += cur.rowcount
+            conn.execute(
+                "UPDATE lessons SET last_triggered_at = ?, updated_at = ? "
+                "WHERE lesson_id = ? AND status = 'approved'", (ts, ts, lid),
+            )
+    return inserted
+
+
+def attribute_task_lesson_catches(
+    conn: sqlite3.Connection, *, project: str, task_id: str,
+    blocker_categories: Sequence[str] | None = None, now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Attribute each injection once, using blocker history from every review round."""
+    result: dict[str, Any] = {"caught": [], "recurred": []}
+    if not ensure_lessons_decay_schema(conn) or not ensure_task_lessons_schema(conn):
+        return result
+    ts = now_iso or _utc_now_iso()
+    with _write_tx(conn):
+        rows = _fetch_dicts(conn.execute(
+            "SELECT tl.lesson_id, l.category FROM task_lessons tl "
+            "JOIN lessons l ON l.lesson_id = tl.lesson_id "
+            "WHERE tl.project = ? AND tl.task_id = ? AND tl.attributed_at IS NULL "
+            "ORDER BY tl.lesson_id", (project, task_id),
+        ))
+        if not rows:
+            return result
+        categories = list(blocker_categories or ())
+        if blocker_categories is None:
+            # Current reviews store all severities in findings_json. Other producers
+            # can supply a separate blockers_json column; both contribute to history.
+            columns = _table_columns(conn, "critic_reviews")
+            active_filter = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
+            for column in ("blockers_json", "findings_json"):
+                if column not in columns:
+                    continue
+                for (raw,) in conn.execute(
+                    f"SELECT {column} FROM critic_reviews WHERE project = ? AND task_id = ?{active_filter}",
+                    (project, task_id),
+                ):
+                    try:
+                        findings = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(findings, list):
+                        continue
+                    for finding in findings:
+                        if not isinstance(finding, dict):
+                            continue
+                        if column == "findings_json" and finding.get("severity") != "blocker":
+                            continue
+                        category = finding.get("category")
+                        if isinstance(category, str):
+                            categories.append(category)
+        recurred_buckets = {canonical_blocker_category(c) for c in categories}
+        for row in rows:
+            lid = row["lesson_id"]
+            outcome = "recurred" if canonical_blocker_category(row["category"]) in recurred_buckets else "caught"
+            conn.execute(
+                "UPDATE task_lessons SET attributed_at = ?, outcome = ? "
+                "WHERE project = ? AND task_id = ? AND lesson_id = ? AND attributed_at IS NULL",
+                (ts, outcome, project, task_id, lid),
+            )
+            if outcome == "caught":
+                conn.execute(
+                    "UPDATE lessons SET catch_count = catch_count + 1, last_triggered_at = ?, updated_at = ? "
+                    "WHERE lesson_id = ? AND status = 'approved'", (ts, ts, lid),
+                )
+            result[outcome].append(lid)
+    return result
+
+
+def list_lessons(
+    conn: sqlite3.Connection, *, status: str | None = None, repo: str | None = None,
+) -> list[dict[str, Any]]:
+    """List lessons without creating tables, migrating schemas, or recording triggers."""
+    if status not in (None, "all", *LESSON_STATUSES):
+        raise ValueError(f"Invalid lesson status {status!r}; expected one of {LESSON_STATUSES}")
+    if not _lessons_table_exists(conn):
+        return []
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status not in (None, "all"):
+        clauses.append("status = ?")
+        params.append(status)
+    if repo is not None:
+        clauses.append("repo = ? COLLATE NOCASE")
+        params.append(repo.strip())
+    query = "SELECT * FROM lessons"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'proposed' THEN 1 WHEN 'retired' THEN 2 ELSE 3 END, lesson_id"
+    return _fetch_dicts(conn.execute(query, params))
 
 
 def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
@@ -642,6 +789,9 @@ def approve_lesson(
     kind: str | None = None,
     summary: str | None = None,
     review_days: int = 90,
+    repo: Any = _UNSET,
+    domain: Any = _UNSET,
+    path_glob: Any = _UNSET,
     now_iso: str | None = None,
 ) -> dict[str, Any]:
     """Approve a lesson with an explicit tier and optional review date."""
@@ -671,14 +821,25 @@ def approve_lesson(
         if not rows:
             raise ValueError(f"Lesson {lesson_id} not found")
         current = rows[0]
-        if current["status"] != "approved":
+        scope_values = {}
+        for column, value in (("repo", repo), ("domain", domain), ("path_glob", path_glob)):
+            if value is _UNSET:
+                scope_values[column] = current[column]
+            elif value is None or isinstance(value, str):
+                normalized = (value or "").strip()
+                if column == "path_glob":
+                    normalized = _normalize_rel_path(normalized)
+                scope_values[column] = normalized or None
+            else:
+                raise ValueError(f"{column} must be a string or None")
+        if current["status"] != "approved" or scope_values["repo"] != current["repo"]:
             peers = _fetch_dicts(conn.execute(
                 "SELECT lesson_id FROM lessons WHERE status = 'approved' AND lesson_id != ? "
                 "AND COALESCE(repo, '') = COALESCE(?, '')",
-                (lesson_id, current["repo"]),
+                (lesson_id, scope_values["repo"]),
             ))
             if len(peers) >= MAX_ACTIVE_LESSONS_PER_REPO:
-                scope = current["repo"] or "global scope"
+                scope = scope_values["repo"] or "global scope"
                 raise ValueError(
                     f"Cannot approve lesson {lesson_id}: {scope} already has "
                     f"{len(peers)} active lessons (cap {MAX_ACTIVE_LESSONS_PER_REPO}). "
@@ -692,10 +853,14 @@ def approve_lesson(
                    tier = ?,
                    kind = ?,
                    summary = ?,
+                   repo = ?,
+                   domain = ?,
+                   path_glob = ?,
                    review_by = ?,
                    updated_at = ?
              WHERE lesson_id = ?""",
-            (tier, next_kind, next_summary, review_by, ts, lesson_id),
+            (tier, next_kind, next_summary, scope_values["repo"], scope_values["domain"],
+             scope_values["path_glob"], review_by, ts, lesson_id),
         )
         updated = _fetch_dicts(
             conn.execute("SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))

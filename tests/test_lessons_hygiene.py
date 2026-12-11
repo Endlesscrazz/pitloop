@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+from pathlib import Path
+import tempfile
+from unittest import mock
 import sqlite3
 import unittest
 
@@ -12,6 +17,11 @@ from ocx.lessons import (
     MAX_JIT_LESSONS,
     approve_lesson,
     auto_maintain_lessons,
+    attribute_task_lesson_catches,
+    ensure_task_lessons_schema,
+    list_lessons,
+    record_task_lessons,
+    reset_task_lessons,
     canonical_blocker_category,
     match_lessons,
     mine_repeated_blockers,
@@ -45,6 +55,258 @@ class HygieneBase(unittest.TestCase):
             (project, task_id, json.dumps(findings)),
         )
         self.conn.commit()
+
+
+class TaskLessonTests(HygieneBase):
+    def record(self, ids, task="t1", now=NOW):
+        return record_task_lessons(self.conn, project="repo-a", task_id=task, lesson_ids=ids, now_iso=now)
+
+    def attribute(self, task="t1", **kwargs):
+        return attribute_task_lesson_catches(self.conn, project="repo-a", task_id=task, now_iso=NOW, **kwargs)
+
+    def test_record_deduplicates_ids_and_stamps_only_approved(self):
+        approved = self.add_lesson("approved", status="approved")
+        proposed = self.add_lesson("proposed")
+        self.assertEqual(self.record([approved, approved, True, False, "2", None, 1.5, proposed]), 2)
+        self.assertEqual(self.conn.execute(
+            "SELECT lesson_id, injected_at FROM task_lessons ORDER BY lesson_id"
+        ).fetchall(), [(approved, NOW), (proposed, NOW)])
+        self.assertEqual(self.conn.execute(
+            "SELECT lesson_id, last_triggered_at FROM lessons ORDER BY lesson_id"
+        ).fetchall(), [(approved, NOW), (proposed, None)])
+        self.assertEqual(self.record([approved], now="2026-12-09T00:00:00Z"), 0)
+        self.assertEqual(self.conn.execute("SELECT injected_at FROM task_lessons LIMIT 1").fetchone()[0], NOW)
+        self.assertEqual(self.conn.execute(
+            "SELECT updated_at, last_triggered_at FROM lessons WHERE lesson_id = ?", (approved,)
+        ).fetchone(), ("2026-12-09T00:00:00Z",) * 2)
+
+    def test_legacy_migrations_and_writes_roll_back_with_outer_transaction(self):
+        lid = self.add_lesson("legacy", status="approved")
+        self.conn.execute("DROP TABLE task_lessons")
+        self.conn.execute("ALTER TABLE lessons DROP COLUMN last_triggered_at")
+        self.conn.execute("BEGIN")
+        self.assertEqual(self.record([lid]), 1)
+        self.assertTrue(ensure_task_lessons_schema(self.conn))
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertFalse(self.conn.execute("PRAGMA table_info(task_lessons)").fetchall())
+        self.assertNotIn("last_triggered_at", [r[1] for r in self.conn.execute("PRAGMA table_info(lessons)")])
+        self.assertEqual(self.record([lid]), 1)
+        self.assertEqual(self.conn.execute("SELECT last_triggered_at FROM lessons").fetchone()[0], NOW)
+
+    def test_empty_invalid_ids_do_not_migrate(self):
+        self.conn.execute("DROP TABLE task_lessons")
+        self.assertEqual(self.record([True, None, "1"]), 0)
+        self.assertFalse(self.conn.execute("PRAGMA table_info(task_lessons)").fetchall())
+
+    def test_unavailable_schema_is_readonly_safe(self):
+        self.conn.execute("DROP TABLE task_lessons")
+        self.conn.execute("PRAGMA query_only=ON")
+        self.assertFalse(ensure_task_lessons_schema(self.conn))
+        self.assertEqual(self.record([1]), 0)
+        self.assertEqual(self.attribute(), {"caught": [], "recurred": []})
+
+    def test_catches_are_canonical_idempotent_and_task_scoped(self):
+        security = self.add_lesson("auth", status="approved", category="auth")
+        runtime = self.add_lesson("runtime", status="approved", category="null_safety")
+        self.record([security, runtime])
+        self.record([runtime], task="other")
+        self.assertEqual(self.attribute(blocker_categories=["secrets"]), {"caught": [runtime], "recurred": [security]})
+        self.assertEqual(self.attribute(blocker_categories=[]), {"caught": [], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons ORDER BY lesson_id").fetchall(), [(0,), (1,)])
+        self.assertEqual(self.conn.execute(
+            "SELECT outcome, attributed_at FROM task_lessons WHERE task_id = 't1' ORDER BY lesson_id"
+        ).fetchall(), [("recurred", NOW), ("caught", NOW)])
+        self.assertEqual(self.conn.execute(
+            "SELECT last_triggered_at, updated_at FROM lessons WHERE lesson_id = ?", (runtime,)
+        ).fetchone(), (NOW, NOW))
+        self.assertIsNone(self.conn.execute(
+            "SELECT attributed_at FROM task_lessons WHERE task_id = 'other'"
+        ).fetchone()[0])
+        self.conn.execute("BEGIN")
+        self.assertEqual(self.attribute(task="other", blocker_categories=[])["caught"], [runtime])
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (runtime,)).fetchone()[0], 1)
+
+    def test_all_rounds_and_both_review_formats_ignore_notes_and_bad_json(self):
+        security = self.add_lesson("security", status="approved", category="security")
+        runtime = self.add_lesson("runtime", status="approved", category="runtime")
+        tests = self.add_lesson("tests", status="approved", category="tests")
+        self.record([security, runtime, tests])
+        self.conn.execute("ALTER TABLE critic_reviews ADD COLUMN blockers_json TEXT")
+        self.add_review("t1", [{"category": "auth", "severity": "blocker"},
+                               {"category": "boundary", "severity": "note"}, None])
+        self.conn.execute("UPDATE critic_reviews SET blockers_json = ?", (json.dumps([{"category": "test_coverage"}]),))
+        self.conn.commit()
+        self.add_review("t1", [])  # A later clean round must not hide prior blockers.
+        self.add_review("other", [{"category": "runtime", "severity": "blocker"}])
+        for raw in ("invalid", "null", "{}", '["invalid"]'):
+            self.add_review("t1", [])
+            self.conn.execute("UPDATE critic_reviews SET findings_json = ? WHERE review_id = (SELECT MAX(review_id) FROM critic_reviews)", (raw,))
+            self.conn.commit()
+        self.assertEqual(self.attribute(), {"caught": [runtime], "recurred": [security, tests]})
+
+    def test_explicit_empty_categories_override_review_history(self):
+        lid = self.add_lesson("no-scan", status="approved", category="auth")
+        self.record([lid])
+        self.add_review("t1", [{"category": "security", "severity": "blocker"}])
+        self.assertEqual(self.attribute(blocker_categories=[]), {"caught": [lid], "recurred": []})
+
+    def test_missing_reviews_table_and_retired_lesson_do_not_raise_or_gain_credit(self):
+        lid = self.add_lesson("retired", status="approved")
+        self.record([lid])
+        self.conn.execute("DROP TABLE critic_reviews")
+        self.conn.execute("UPDATE lessons SET status = 'retired'")
+        self.conn.commit()
+        self.assertEqual(self.attribute(), {"caught": [lid], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 0)
+
+    def test_ledger_and_trigger_updates_are_atomic(self):
+        lid = self.add_lesson("atomic", status="approved")
+        self.conn.execute("""CREATE TRIGGER fail_trigger BEFORE UPDATE ON lessons
+                             BEGIN SELECT RAISE(ABORT, 'cannot update'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.record([lid])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 0)
+
+
+    def test_existing_ledger_schema_is_readonly_and_lock_free(self):
+        statements = []
+        self.conn.execute("PRAGMA query_only=ON")
+        self.conn.set_trace_callback(statements.append)
+        self.assertTrue(ensure_task_lessons_schema(self.conn))
+        self.assertFalse(self.conn.in_transaction)
+        self.assertFalse(any(sql.startswith(("BEGIN", "CREATE")) for sql in statements))
+
+    def test_reset_is_scoped_transactional_and_missing_table_safe(self):
+        lid = self.add_lesson("reset", status="approved")
+        self.record([lid])
+        self.record([lid], task="other")
+        record_task_lessons(self.conn, project="repo-b", task_id="t1", lesson_ids=[lid], now_iso=NOW)
+        self.conn.execute("BEGIN")
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 3)
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertEqual(self.conn.execute("SELECT project, task_id FROM task_lessons ORDER BY project").fetchall(),
+                         [("repo-a", "other"), ("repo-b", "t1")])
+        self.conn.execute("DROP TABLE task_lessons")
+        self.conn.execute("PRAGMA query_only=ON")
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.assertFalse(self.conn.execute("PRAGMA table_info(task_lessons)").fetchall())
+
+    def test_superseded_blockers_do_not_mark_new_run_recurred(self):
+        lid = self.add_lesson("superseded", status="approved", category="security")
+        self.record([lid])
+        self.add_review("t1", [{"category": "auth", "severity": "blocker"}])
+        self.conn.execute("ALTER TABLE critic_reviews ADD COLUMN blockers_json TEXT")
+        self.conn.execute("UPDATE critic_reviews SET superseded = 1, blockers_json = ?",
+                          (json.dumps([{"category": "secrets"}]),))
+        self.conn.commit()
+        self.add_review("t1", [])
+        self.assertEqual(self.attribute(), {"caught": [lid], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 1)
+
+    def test_legacy_reviews_without_superseded_still_prevent_false_credit(self):
+        lid = self.add_lesson("legacy-review", status="approved", category="security")
+        self.record([lid])
+        self.add_review("t1", [{"category": "auth", "severity": "blocker"}])
+        self.conn.execute("ALTER TABLE critic_reviews DROP COLUMN superseded")
+        self.assertEqual(self.attribute(), {"caught": [], "recurred": [lid]})
+
+
+class LessonScopeAndListTests(HygieneBase):
+    def test_scope_overrides_preserve_clear_and_normalize(self):
+        lid = self.add_lesson("scope", path_glob="old/*")
+        self.conn.execute("UPDATE lessons SET domain = 'python'")
+        self.conn.commit()
+        row = approve_lesson(self.conn, lid, now_iso=NOW)
+        self.assertEqual((row["repo"], row["domain"], row["path_glob"]), ("repo-a", "python", "old/*"))
+        row = approve_lesson(self.conn, lid, domain=" ", path_glob=" ./src\\* ", now_iso=NOW)
+        self.assertEqual((row["repo"], row["domain"], row["path_glob"]), ("repo-a", None, "src/*"))
+        row = approve_lesson(self.conn, lid, repo=None, domain=" security ", path_glob="", now_iso=NOW)
+        self.assertEqual((row["repo"], row["domain"], row["path_glob"]), (None, "security", None))
+        for field in ("repo", "domain", "path_glob"):
+            row = approve_lesson(self.conn, lid, **{field: None}, now_iso=NOW)
+            self.assertIsNone(row[field])
+
+    def test_moving_scope_respects_destination_cap(self):
+        for i in range(MAX_ACTIVE_LESSONS_PER_REPO):
+            self.add_lesson(f"cap-{i}", status="approved")
+        for status in ("approved", "proposed"):
+            lid = self.add_lesson(f"move-{status}", repo="repo-b", status=status)
+            with self.assertRaisesRegex(ValueError, "1-in-1-out"):
+                approve_lesson(self.conn, lid, repo="repo-a", now_iso=NOW)
+            self.assertEqual(list_lessons(self.conn, repo="repo-b")[-1]["repo"], "repo-b")
+
+    def test_listing_is_readonly_filtered_and_ordered(self):
+        expected = {}
+        for status in ("dismissed", "proposed", "retired", "approved"):
+            expected[status] = self.add_lesson(status, status=status)
+        self.add_lesson("other", repo="elsewhere")
+        self.conn.execute("PRAGMA query_only=ON")
+        before = self.conn.total_changes
+        self.assertEqual([r["lesson_id"] for r in list_lessons(self.conn, repo="REPO-A")],
+                         [expected[k] for k in ("approved", "proposed", "retired", "dismissed")])
+        self.assertEqual(list_lessons(self.conn, status="approved")[0]["lesson_id"], expected["approved"])
+        self.assertEqual(list_lessons(self.conn), list_lessons(self.conn, status="all"))
+        with self.assertRaises(ValueError):
+            list_lessons(self.conn, status="invalid")
+        self.assertEqual(self.conn.total_changes, before)
+
+    def test_missing_table_listing_does_not_create_schema(self):
+        self.conn.execute("DROP TABLE lessons")
+        self.conn.execute("PRAGMA query_only=ON")
+        self.assertEqual(list_lessons(self.conn), [])
+        self.assertFalse(self.conn.execute("PRAGMA table_info(lessons)").fetchall())
+
+    def test_cli_list_uses_readonly_connection_and_never_opens_machine(self):
+        from ocx import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            db, state = Path(tmp) / "lessons.db", Path(tmp) / "state.json"
+            with contextlib.closing(sqlite3.connect(db)) as disk:
+                self.conn.backup(disk)
+            before = db.read_bytes()
+            argv = ["--db", str(db), "--state-out", str(state), "learn", "--list", "--json"]
+            with mock.patch.object(cli, "_open_machine", side_effect=AssertionError("must be read-only")), \
+                    mock.patch.object(cli, "mine_repeated_blockers", side_effect=AssertionError("must not mine")):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(cli.main(argv), 0)
+                self.assertEqual(json.loads(output.getvalue()), {"lessons": [], "count": 0})
+                self.assertEqual(db.read_bytes(), before)
+                db.unlink()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(argv), 0)
+                self.assertFalse(db.exists())
+                self.assertFalse(state.exists())
+
+    def test_cli_list_filters_formats_and_approve_scope(self):
+        from ocx import cli
+        approved = self.add_lesson("approved", status="approved", path_glob="src/*", catches=2)
+        proposed = self.add_lesson("proposed", path_glob="old/*")
+        self.conn.execute("UPDATE lessons SET domain = 'python'")
+        self.conn.commit()
+        with tempfile.TemporaryDirectory() as tmp:
+            db, state = Path(tmp) / "lessons.db", Path(tmp) / "state.json"
+            with contextlib.closing(sqlite3.connect(db)) as disk:
+                self.conn.backup(disk)
+            base = ["--db", str(db), "--state-out", str(state), "learn"]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(base + ["--list", "--status", "approved", "--repo", "REPO-A", "--json"]), 0)
+            self.assertEqual([r["lesson_id"] for r in json.loads(output.getvalue())["lessons"]], [approved])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(base + ["--list", "--status", "approved"]), 0)
+            self.assertIn(f"[#{approved} approved check/aging catches=2] (repo-a · src/* · python)", output.getvalue())
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(base + ["--approve", str(proposed), "--domain", "", "--path-glob", "src/*", "--json"]), 0)
+            row = json.loads(output.getvalue())
+            self.assertEqual((row["repo"], row["domain"], row["path_glob"]), ("repo-a", None, "src/*"))
 
 
 class ApprovalCapTests(HygieneBase):
