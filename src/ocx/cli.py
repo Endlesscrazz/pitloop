@@ -4429,15 +4429,18 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
                 command="delegate-run",
                 project=arguments.project,
             )
+    banner = payload["banner"]
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     elif result.dry_run:
+        print(banner)
         print(
             f"[dry-run] delegate [{result.plan.task_class}] -> harness={result.plan.harness} "
             f"model={result.plan.model} (profile={result.plan.profile} effort={result.plan.effort})"
         )
         print("Command: " + " ".join(result.command))
     else:
+        print(banner)
         print(result.summary)
         if result.output_path:
             print(

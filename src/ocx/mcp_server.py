@@ -47,7 +47,7 @@ from .critic import (
     save_critic_review,
     should_run_critic,
 )
-from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, run_delegation
+from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, format_delegate_banner, run_delegation
 from .active_override import load_active_override, override_role_model
 from .harnesses import infer_harness_from_model, resolve_model_for_harness
 from .herdr import inspect_executor_pool, resolve_pool_tab
@@ -648,7 +648,10 @@ class PitloopMcpServer:
             custom_harnesses=cfg.harnesses,
             dry_run=bool(a.get("dry_run", False)),
         )
+        banner = format_delegate_banner(result)
+        _log(banner)
         payload: dict[str, Any] = {
+            "banner": banner,
             "task_class": result.plan.task_class,
             "harness": result.plan.harness,
             "model": result.plan.model,
