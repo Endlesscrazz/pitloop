@@ -647,6 +647,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--allow-no-acceptance", action="store_true", help="Explicitly allow missing acceptance")
             command.add_argument("--allow-zero-tests", action="store_true", help="Explicitly allow a runner reporting zero tests")
             command.add_argument("--fast-acceptance", dest="fast_acceptance_cmd", help="Optional fast-tier acceptance command for inner fix loops")
+            command.add_argument("--scope-exception", dest="scope_exception", help="SHA-pinned scope-boundary exception JSON outside the worktree; exempts only its exact named paths (fails closed)")
             command.add_argument("--timeout", type=_positive_interval, default=None, help="Per-check timeout in seconds (default: projects.<name>.verify_timeout_sec, else 120)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "review":
@@ -2781,6 +2782,7 @@ def _verify(arguments: argparse.Namespace) -> int:
             fast_acceptance_cmd=getattr(arguments, "fast_acceptance_cmd", None),
             allow_no_acceptance=bool(getattr(arguments, "allow_no_acceptance", False)),
             allow_zero_tests=bool(getattr(arguments, "allow_zero_tests", False)),
+            scope_exception=getattr(arguments, "scope_exception", None),
             **plan.verification_kwargs(),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
@@ -2839,23 +2841,26 @@ def _verify(arguments: argparse.Namespace) -> int:
             )
 
     receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
+    receipt_section = {
+        "verification_id": verification_id,
+        "base_sha": report.base_sha,
+        "head_sha": report.head_sha,
+        "patch_id": report.patch_id,
+        "passed": report.passed,
+        "secret_count": len(report.secret_findings),
+        "scope_violation_count": len(report.scope_violations),
+        "checks": [item.to_dict() for item in report.checks],
+        "created_at": report.created_at,
+    }
+    if getattr(report, "scope_exception", None) is not None:
+        receipt_section["scope_exception"] = dict(report.scope_exception)
     _write_receipt_atomic(
         receipt_target,
         project=updated.project,
         task_id=updated.task_id,
         tier=updated.tier,
         section="verify",
-        section_payload={
-            "verification_id": verification_id,
-            "base_sha": report.base_sha,
-            "head_sha": report.head_sha,
-            "patch_id": report.patch_id,
-            "passed": report.passed,
-            "secret_count": len(report.secret_findings),
-            "scope_violation_count": len(report.scope_violations),
-            "checks": [item.to_dict() for item in report.checks],
-            "created_at": report.created_at,
-        },
+        section_payload=receipt_section,
     )
     import hashlib as _hashlib
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()

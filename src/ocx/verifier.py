@@ -6,7 +6,9 @@ import ast
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from datetime import datetime, timezone
+import dataclasses
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,134 @@ from .test_guard import (
 
 class VerificationError(RuntimeError):
     """Verification could not read the repository or resolve its commits."""
+
+
+class ScopeExceptionError(VerificationError):
+    """A scope-boundary exception file is missing, invalid, or does not match the task."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ScopeException:
+    """A validated, SHA-pinned exemption for exact changed paths."""
+
+    path: str
+    sha256: str
+    paths: tuple[str, ...]
+    reason: str
+    approved_by: str | None = None
+    reference: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path, "sha256": self.sha256, "paths": list(self.paths),
+            "reason": self.reason, "approved_by": self.approved_by, "reference": self.reference,
+        }
+
+
+_SCOPE_EXCEPTION_KEYS = frozenset(
+    {"project", "task_id", "head_sha", "paths", "reason", "approved_by", "reference"}
+)
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _validate_exception_path(entry: object) -> str:
+    if not isinstance(entry, str) or not entry:
+        raise ScopeExceptionError("scope exception paths must be non-empty strings")
+    if any(char in entry for char in "*?[") or "\\" in entry or "\x00" in entry:
+        raise ScopeExceptionError(f"scope exception path must be exact, not a pattern: {entry!r}")
+    if entry.startswith("/"):
+        raise ScopeExceptionError(f"scope exception path must be relative: {entry!r}")
+    if ".." in entry.split("/"):
+        raise ScopeExceptionError(f"scope exception path must not traverse upward: {entry!r}")
+    if entry == "." or posixpath.normpath(entry) != entry:
+        raise ScopeExceptionError(f"scope exception path must be a normalized file path: {entry!r}")
+    return entry
+
+
+def load_scope_exception(
+    exception_path: str | Path, *, project: str, task_id: str, head_sha: str, worktree: str | Path,
+) -> ScopeException:
+    """Load and validate a scope exception; raise ScopeExceptionError on any defect (fail closed).
+
+    The file must live outside the task worktree so an executor cannot author its own exception,
+    and it must pin the exact project, task id, and full 40-hex head SHA being verified.
+    """
+    try:
+        resolved = Path(exception_path).expanduser().resolve()
+        resolved_worktree = Path(worktree).resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ScopeExceptionError(f"scope exception path cannot be resolved: {error}") from error
+    inside_message = f"scope exception file must live outside the task worktree: {resolved}"
+    if resolved == resolved_worktree or resolved.is_relative_to(resolved_worktree):
+        raise ScopeExceptionError(inside_message)
+    if not resolved.is_file():
+        raise ScopeExceptionError(f"scope exception file not found: {resolved}")
+    # Textual containment is bypassable on case-insensitive filesystems (alternate capitalization),
+    # so also compare filesystem identity of the file and every ancestor against the worktree.
+    for candidate in (resolved, *resolved.parents):
+        try:
+            same = os.path.samefile(candidate, resolved_worktree)
+        except OSError as error:
+            raise ScopeExceptionError(
+                f"cannot confirm scope exception file is outside the task worktree: {error}"
+            ) from error
+        if same:
+            raise ScopeExceptionError(inside_message)
+    try:
+        raw = resolved.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ScopeExceptionError(f"scope exception file is not valid JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise ScopeExceptionError("scope exception must be a JSON object")
+    unknown = sorted(set(data) - _SCOPE_EXCEPTION_KEYS)
+    if unknown:
+        raise ScopeExceptionError(f"scope exception has unknown field(s): {', '.join(unknown)}")
+    if data.get("project") != project:
+        raise ScopeExceptionError(
+            f"scope exception project {data.get('project')!r} does not match {project!r}"
+        )
+    if data.get("task_id") != task_id:
+        raise ScopeExceptionError(
+            f"scope exception task_id {data.get('task_id')!r} does not match {task_id!r}"
+        )
+    pinned = data.get("head_sha")
+    if not isinstance(pinned, str) or not _FULL_SHA.fullmatch(pinned):
+        raise ScopeExceptionError("scope exception head_sha must be a full 40-hex commit SHA")
+    if pinned != head_sha:
+        raise ScopeExceptionError(
+            f"scope exception head_sha {pinned} does not match verified HEAD {head_sha}"
+        )
+    entries = data.get("paths")
+    if not isinstance(entries, list) or not entries:
+        raise ScopeExceptionError("scope exception paths must be a non-empty list")
+    paths = tuple(dict.fromkeys(_validate_exception_path(entry) for entry in entries))
+    reason = data.get("reason")
+    if not isinstance(reason, str) or len("".join(reason.split())) < 8:
+        raise ScopeExceptionError("scope exception reason must have at least 8 non-space characters")
+    optional: dict[str, str | None] = {}
+    for key in ("approved_by", "reference"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ScopeExceptionError(f"scope exception {key} must be a string when present")
+        optional[key] = value
+    return ScopeException(
+        path=str(resolved), sha256=hashlib.sha256(raw).hexdigest(), paths=paths, reason=reason,
+        approved_by=optional["approved_by"], reference=optional["reference"],
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class ScopedVerificationReport(VerificationReport):
+    """VerificationReport that also records the scope exception in play, if any."""
+
+    scope_exception: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        if self.scope_exception is not None:
+            payload["scope_exception"] = dict(self.scope_exception)
+        return payload
 
 
 SECRET_RULES: dict[str, re.Pattern[str]] = {
@@ -575,19 +705,22 @@ def check_allowed_paths(
 def check_scope_boundary(
     changed_files: Sequence[str], allowed_paths: Sequence[str] = (), *,
     scope_mode: str = "allowlist", hard_wall_paths: Sequence[str] = (),
+    excepted_paths: Sequence[str] = (),
 ) -> list[str]:
     """Return scope violations.
 
     Allowlist mode (default): files outside ``allowed_paths`` plus any hard-wall match.
     Denylist mode: only files that match ``hard_wall_paths``.
+    ``excepted_paths`` exempts only those exact changed paths; everything else stays blocked.
     """
     if scope_mode not in ("allowlist", "denylist"):
         raise VerificationError(f"Unknown scope_mode: {scope_mode!r}")
     wall_rules = [posixpath.normpath(rule) for rule in hard_wall_paths if rule]
     walled = {path for path in changed_files if wall_rules and _path_matches_rules(path, wall_rules)}
+    excepted = set(excepted_paths)
     if scope_mode == "denylist":
-        return sorted(walled)
-    return sorted(set(check_allowed_paths(changed_files, allowed_paths)) | walled)
+        return sorted(walled - excepted)
+    return sorted((set(check_allowed_paths(changed_files, allowed_paths)) | walled) - excepted)
 
 
 def _as_text(output: str | bytes | None) -> str:
@@ -963,6 +1096,7 @@ def run_verification(
     allow_no_acceptance: bool = False,
     allow_zero_tests: bool = False,
     default_acceptance_cmd: str | None = None,
+    scope_exception: str | Path | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
@@ -1010,12 +1144,45 @@ def run_verification(
     violations = check_scope_boundary(
         changed_files, task.allowed_paths, scope_mode=scope_mode, hard_wall_paths=hard_wall_paths,
     )
+    exception_error: str | None = None
+    exception_meta: dict[str, Any] | None = None
+    loaded_exception: ScopeException | None = None
+    if scope_exception is not None:
+        try:
+            loaded_exception = load_scope_exception(
+                scope_exception, project=task.project, task_id=task.task_id,
+                head_sha=head_sha, worktree=worktree,
+            )
+        except ScopeExceptionError as error:
+            exception_error = str(error)
+            exception_meta = {"path": str(scope_exception), "valid": False, "error": exception_error}
+    if loaded_exception is not None:
+        remaining = check_scope_boundary(
+            changed_files, task.allowed_paths, scope_mode=scope_mode,
+            hard_wall_paths=hard_wall_paths, excepted_paths=loaded_exception.paths,
+        )
+        applied = sorted(set(violations) - set(remaining))
+        exception_meta = {**loaded_exception.to_dict(), "valid": True, "applied_paths": applied}
+        violations = remaining
+    base_summary = (f"{len(violations)} file(s) touch a hard wall." if scope_mode == "denylist"
+                    else f"{len(violations)} file(s) outside allowed paths.")
+    if exception_error is not None:
+        summary = f"Scope exception rejected (fail closed): {exception_error}"
+        excerpt_lines = [summary, *violations]
+    elif exception_meta is not None:
+        summary = (f"{base_summary} {len(exception_meta['applied_paths'])} path(s) excepted by "
+                   f"SHA-pinned scope exception (file={exception_meta['path']}, "
+                   f"sha256={exception_meta['sha256']}, paths={exception_meta['paths']}, "
+                   f"reason={exception_meta['reason']!r}, approved_by={exception_meta['approved_by']}, "
+                   f"reference={exception_meta['reference']}).")
+        excerpt_lines = [*violations]
+    else:
+        summary, excerpt_lines = base_summary, [*violations]
+    scope_ok = not violations and exception_error is None
     checks.append(CheckResult(
-        name="scope_boundary", passed=not violations, command=None,
-        exit_code=1 if violations else 0, duration_sec=time.perf_counter() - check_started,
-        summary=(f"{len(violations)} file(s) touch a hard wall." if scope_mode == "denylist"
-                 else f"{len(violations)} file(s) outside allowed paths."),
-        output_excerpt=_excerpt("\n".join(violations)),
+        name="scope_boundary", passed=scope_ok, command=None,
+        exit_code=0 if scope_ok else 1, duration_sec=time.perf_counter() - check_started,
+        summary=summary, output_excerpt=_excerpt("\n".join(excerpt_lines)),
     ))
 
     check_started = time.perf_counter()
@@ -1075,14 +1242,14 @@ def run_verification(
             repo_key=task_repo_key, port_offset=task_port_offset,
         ))
     patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
-    return VerificationReport(
+    return ScopedVerificationReport(
         project=task.project, task_id=task.task_id, base_sha=base_sha, head_sha=head_sha,
         passed=all(check.passed for check in checks), checks=tuple(checks),
         secret_findings=tuple(findings), scope_violations=tuple(violations),
         changed_files=tuple(changed_files), duration_sec=time.perf_counter() - started,
         created_at=(now_iso if now_iso is not None else
                     datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
-        patch_id=patch_id,
+        patch_id=patch_id, scope_exception=exception_meta,
     )
 
 
