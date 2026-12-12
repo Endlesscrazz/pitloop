@@ -11,7 +11,8 @@ import shlex
 
 from ocx.backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, RuntimeBackend, SubprocessBackend, TmuxBackend,
-    build_tmux_shell_command, list_tmux_live_pane_ids, select_backend,
+    build_tmux_shell_command, list_tmux_live_pane_ids, make_tmux_address, select_backend,
+    split_tmux_address, tmux_command, tmux_socket_from_env,
 )
 from ocx.adapters import ClaudeAdapter
 from ocx.schema import LaunchPlan, TaskContract
@@ -450,30 +451,84 @@ class BackendSelectionTests(unittest.TestCase):
 
 
 
-def tmux_runner(*, created="%7", display="%7 0", list_out="%7 0\n", fail=None):
-    """Return a Mock runner that answers tmux sub-commands by name."""
-    fail = fail or {}
+class FakeTmux:
+    """Answers tmux argv without a binary and records every call (socket flag split off)."""
 
-    def run(command, **kwargs):
-        sub = command[1]
-        if sub in fail:
-            return response(returncode=1, stderr=fail[sub])
+    def __init__(self, *, created="%7", register=True, fail=None, raises=None, panes=None,
+                 socket_path="/run/tmux/default"):
+        self.created, self.register, self.fail = created, register, fail or {}
+        self.raises = raises or {}
+        self.panes = dict(panes or {})
+        self.socket_path = socket_path
+        self.calls = []
+
+    def sub(self, index):
+        return self.sockets_and_args(self.calls[index])[1][0]
+
+    @staticmethod
+    def sockets_and_args(command):
+        args = list(command[1:])
+        if args[:1] == ["-S"]:
+            return args[1], args[2:]
+        return None, args
+
+    def subs(self):
+        return [self.sockets_and_args(call)[1][0] for call in self.calls]
+
+    def __call__(self, command, **kwargs):
+        self.calls.append(list(command))
+        socket, args = self.sockets_and_args(command)
+        sub = args[0]
+        if sub in self.raises:
+            raise self.raises[sub]
+        if sub in self.fail:
+            return response(returncode=1, stderr=self.fail[sub])
         if sub in ("split-window", "new-window"):
-            return response(stdout=created + "\n")
+            if self.register:
+                self.panes[self.created] = 0
+            return response(stdout=self.created + "\n")
         if sub == "display-message":
-            return response(stdout=display + "\n")
+            pane = args[args.index("-t") + 1]
+            if pane not in self.panes:
+                return response(returncode=1, stderr="can't find pane")
+            return response(stdout=f"{pane} {self.panes[pane]} {self.socket_path}\n")
         if sub == "list-panes":
-            return response(stdout=list_out)
+            return response(stdout="".join(f"{p} {d}\n" for p, d in self.panes.items()))
+        if sub == "kill-pane":
+            self.panes.pop(args[args.index("-t") + 1], None)
         return response()
 
-    return Mock(side_effect=run)
+
+SOCK = "/tmp/tmux-1/default"
+SECRET_MARKER = "SECRET-PROMPT-MARKER-9f3a"
+
+
+class TmuxAddressTests(unittest.TestCase):
+    def test_socket_comes_from_first_comma_field_of_tmux_env(self):
+        self.assertEqual(tmux_socket_from_env({"TMUX": f"{SOCK},123,0"}), SOCK)
+        self.assertEqual(tmux_socket_from_env({"TMUX": "relative,1,0"}), "")
+        self.assertEqual(tmux_socket_from_env({"TMUX": ""}), "")
+        self.assertEqual(tmux_socket_from_env({}), "")
+
+    def test_address_round_trip_and_unknown_server(self):
+        address = make_tmux_address("%3", SOCK)
+        self.assertEqual(address, f"%3@{SOCK}")
+        self.assertEqual(split_tmux_address(address), ("%3", SOCK))
+        self.assertEqual(make_tmux_address("%3", ""), "%3")
+        self.assertEqual(split_tmux_address("%3"), ("%3", ""))
+        self.assertEqual(split_tmux_address(""), ("", ""))
+        self.assertEqual(split_tmux_address("%3@/a b/c@d"), ("%3", "/a b/c@d"))
+
+    def test_tmux_command_targets_server_only_when_socket_known(self):
+        self.assertEqual(tmux_command("", "list-panes"), ["tmux", "list-panes"])
+        self.assertEqual(tmux_command(SOCK, "list-panes"), ["tmux", "-S", SOCK, "list-panes"])
 
 
 class TmuxBackendTests(unittest.TestCase):
     def backend(self, runner=None, **kwargs):
         kwargs.setdefault("which", Mock(return_value="/usr/bin/tmux"))
-        kwargs.setdefault("env", {"TMUX": "/tmp/tmux-1/default,1,0"})
-        return TmuxBackend(runner=runner or tmux_runner(), **kwargs)
+        kwargs.setdefault("env", {"TMUX": f"{SOCK},1,0"})
+        return TmuxBackend(runner=runner if runner is not None else FakeTmux(), **kwargs)
 
     def test_availability_needs_binary_and_a_session(self):
         for binary, environment, session, has_session, expected in (
@@ -496,35 +551,49 @@ class TmuxBackendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TmuxBackend(direction="left")
 
-    def test_split_launch_builds_command_and_probes_pane(self):
-        runner = tmux_runner()
+    def test_split_launch_targets_server_socket_and_returns_socket_qualified_address(self):
+        runner = FakeTmux()
         handle = self.backend(runner).launch(launch_plan(), task_id="task-001")
-        self.assertEqual((handle.backend, handle.pane_id), ("tmux", "%7"))
-        create = runner.call_args_list[0].args[0]
-        self.assertEqual(create[:7], ["tmux", "split-window", "-d", "-P", "-F", "#{pane_id}", "-h"])
+        self.assertEqual((handle.backend, handle.pane_id), ("tmux", f"%7@{SOCK}"))
+        create = runner.calls[0]
+        self.assertEqual(create[:4], ["tmux", "-S", SOCK, "split-window"])
+        self.assertEqual(create[4:9], ["-d", "-P", "-F", "#{pane_id}", "-h"])
         self.assertEqual(create[create.index("-c") + 1], "/work/repo-alpha")
         self.assertNotIn("-t", create)
-        probe = runner.call_args_list[1].args[0]
-        self.assertEqual(probe[:5], ["tmux", "display-message", "-p", "-t", "%7"])
-        self.assertEqual(len(runner.call_args_list), 2)
+        self.assertEqual(runner.subs(), ["split-window", "display-message"])
+        self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK] for call in runner.calls))
 
-    def test_window_mode_and_session_and_direction_down(self):
-        runner = tmux_runner()
+    def test_window_mode_session_and_direction_down(self):
+        runner = FakeTmux()
         self.backend(runner, mode="window", session_name="side").launch(
             launch_plan(), task_id="task 001/x")
-        create = runner.call_args_list[0].args[0]
-        self.assertEqual(create[1], "new-window")
+        create = runner.calls[0]
+        self.assertEqual(create[3], "new-window")
         self.assertEqual(create[create.index("-n") + 1], "task-001-x")
         self.assertEqual(create[create.index("-t") + 1], "side:")
-        runner = tmux_runner()
+        runner = FakeTmux()
         self.backend(runner, direction="down", session_name="side").launch(launch_plan(), task_id="t")
-        create = runner.call_args_list[0].args[0]
-        self.assertEqual(create[1], "split-window")
+        create = runner.calls[0]
+        self.assertEqual(create[3], "split-window")
         self.assertIn("-v", create)
         self.assertEqual(create[create.index("-t") + 1], "side:")
 
+    def test_outside_tmux_the_socket_is_learned_from_tmux_itself(self):
+        runner = FakeTmux(socket_path="/run/user/1/tmux-default")
+        backend = self.backend(
+            runner, env={}, session_name="side",
+        )
+        handle = backend.launch(launch_plan(), task_id="t")
+        self.assertEqual(handle.pane_id, "%7@/run/user/1/tmux-default")
+        self.assertEqual(runner.calls[0][:2], ["tmux", "split-window"])  # no -S without a known socket
+
+    def test_unreported_socket_leaves_server_unknown(self):
+        runner = FakeTmux(socket_path="")
+        handle = self.backend(runner, env={}, session_name="s").launch(launch_plan(), task_id="t")
+        self.assertEqual(handle.pane_id, "%7")
+
     def test_shell_command_forwards_only_ocx_and_pitloop_env_with_exact_quoting(self):
-        nasty = "it's a \"test\" $(touch x) `id` ; && \\n\nline2"
+        nasty = "it's a \"test\" $(touch x) " + chr(96) + "id" + chr(96) + " ; && \\n\nline2"
         plan = launch_plan(
             env={"PATH": "/bin", "SECRET_TOKEN": "no", "OCX_TASK_ID": "task-001", "PITLOOP_PROFILE": nasty,
                  "OCX_BAD NAME": "x", "9OCX_X": "y"},
@@ -545,56 +614,156 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertNotIn("SECRET_TOKEN", joined)
         self.assertNotIn("OCX_BAD", joined)
 
+    def test_restricted_shell_command_uses_env_i_with_the_whole_plan_env(self):
+        plan = launch_plan(
+            env={"PATH": "/safe/bin", "HOME": "/h", "SECRET_TOKEN": "approved-by-plan",
+                 "npm_config_offline": "true", "NPM_CONFIG_OFFLINE": "true", "PIP_NO_INDEX": "1",
+                 "UV_OFFLINE": "1", "OCX_TASK_ID": "t", "bad name": "x"},
+            argv=("codex", "run"), cwd="/w")
+        inner = shlex.split(shlex.split(build_tmux_shell_command(plan, restricted=True))[2])
+        self.assertEqual(inner[:6], ["cd", "/w", "&&", "exec", "env", "-i"])
+        assignments = inner[6:-2]
+        self.assertEqual(inner[-2:], ["codex", "run"])
+        self.assertEqual(
+            sorted(assignments),
+            sorted(["HOME=/h", "NPM_CONFIG_OFFLINE=true", "OCX_TASK_ID=t", "PATH=/safe/bin",
+                    "PIP_NO_INDEX=1", "SECRET_TOKEN=approved-by-plan", "UV_OFFLINE=1",
+                    "npm_config_offline=true", "TMUX=$TMUX", "TMUX_PANE=$TMUX_PANE"]),
+        )
+
+    def test_restricted_launch_pins_the_harness_binary_from_the_plan_path(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "harness"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            plan = launch_plan(env={"PATH": tmp, "OCX_TASK_ID": "t"}, argv=("harness", "go"))
+            runner = FakeTmux()
+            self.backend(runner, restricted=True).launch(plan, task_id="t")
+            inner = shlex.split(shlex.split(runner.calls[0][-1])[2])
+            self.assertEqual(inner[-2:], [str(binary), "go"])
+            runner = FakeTmux()
+            self.backend(runner, restricted=False).launch(plan, task_id="t")
+            inner = shlex.split(shlex.split(runner.calls[0][-1])[2])
+            self.assertEqual(inner[-2:], ["harness", "go"])
+
     def test_launch_command_is_one_quoted_string_argument(self):
-        runner = tmux_runner()
+        runner = FakeTmux()
         self.backend(runner).launch(launch_plan(env={"OCX_X": "a b"}), task_id="t")
-        create = runner.call_args_list[0].args[0]
+        create = runner.calls[0]
         self.assertTrue(create[-1].startswith("sh -c "))
         self.assertIn("OCX_X=a b", shlex.split(shlex.split(create[-1])[2]))
 
     def test_creation_failure_and_bad_pane_id_raise(self):
         with self.assertRaisesRegex(BackendError, "pane creation failed: no server"):
-            self.backend(tmux_runner(fail={"split-window": "no server"})).launch(
-                launch_plan(), task_id="t")
+            self.backend(FakeTmux(fail={"split-window": "no server"})).launch(launch_plan(), task_id="t")
         for bad in ("", "w1:p5", "%x", "7"):
             with self.subTest(bad=bad), self.assertRaisesRegex(BackendError, "no valid pane ID"):
-                self.backend(tmux_runner(created=bad)).launch(launch_plan(), task_id="t")
+                self.backend(FakeTmux(created=bad)).launch(launch_plan(), task_id="t")
 
-    def test_runner_oserror_becomes_backend_error(self):
-        with self.assertRaisesRegex(BackendError, "tmux command failed"):
-            self.backend(Mock(side_effect=FileNotFoundError("tmux"))).launch(launch_plan(), task_id="t")
+    def test_runner_oserror_becomes_backend_error_without_the_command(self):
+        plan = launch_plan(env={"OCX_X": SECRET_MARKER}, argv=("codex", SECRET_MARKER))
+        error = FileNotFoundError(2, "No such file or directory", "tmux")
+        with self.assertRaises(BackendError) as caught:
+            self.backend(Mock(side_effect=error)).launch(plan, task_id="t")
+        self.assertIn("tmux split-window failed: No such file or directory", str(caught.exception))
+        self.assertNotIn(SECRET_MARKER, str(caught.exception))
 
-    def test_dead_pane_is_killed_and_reported(self):
-        for display, list_out in (("%7 1", "%7 1\n"), ("", ""),):
-            with self.subTest(display=display):
-                runner = tmux_runner(display=display, list_out=list_out,
-                                     fail={"display-message": "can't find pane"} if not display else None)
+    def timeout(self, command):
+        return subprocess.TimeoutExpired(cmd=command, timeout=15, output=SECRET_MARKER, stderr=SECRET_MARKER)
+
+    def test_timeout_error_reports_subcommand_and_duration_only(self):
+        import traceback
+
+        plan = launch_plan(env={"OCX_X": SECRET_MARKER, "PITLOOP_Y": SECRET_MARKER},
+                           argv=("codex", "--prompt", SECRET_MARKER))
+
+        def hang(command, **kwargs):
+            raise self.timeout(command)
+
+        for env in ({"TMUX": f"{SOCK},1,0"}, {}):
+            with self.subTest(env=env), self.assertRaises(BackendError) as caught:
+                self.backend(Mock(side_effect=hang), env=env, session_name="s").launch(plan, task_id="t")
+            message = str(caught.exception)
+            self.assertIn("tmux split-window timed out after 15s", message)
+            rendered = "".join(traceback.format_exception(caught.exception))
+            self.assertNotIn(SECRET_MARKER, rendered)
+            self.assertNotIn("OCX_X", rendered)
+            self.assertIsNone(caught.exception.__cause__)
+
+    def test_probe_timeouts_still_kill_the_new_pane_and_redact(self):
+        plan = launch_plan(env={"OCX_X": SECRET_MARKER}, argv=("codex", SECRET_MARKER))
+        runner = FakeTmux()
+
+        def slow(command, **kwargs):
+            sub = runner.sockets_and_args(command)[1][0]
+            if sub in ("display-message", "list-panes"):
+                runner.calls.append(list(command))
+                raise self.timeout(command)
+            return runner(command, **kwargs)
+
+        with self.assertRaises(BackendError) as caught:
+            self.backend(Mock(side_effect=slow)).launch(plan, task_id="t")
+        self.assertEqual(runner.subs()[-1], "kill-pane")
+        self.assertIn("No live codex process in tmux pane %7", str(caught.exception))
+        self.assertNotIn(SECRET_MARKER, str(caught.exception))
+        self.assertNotIn("%7", runner.panes)
+
+    def test_cleanup_failure_still_reports_the_launch_error(self):
+        plan = launch_plan(env={"OCX_X": SECRET_MARKER})
+        runner = FakeTmux()
+
+        def everything_after_create_hangs(command, **kwargs):
+            sub = runner.sockets_and_args(command)[1][0]
+            if sub in ("split-window", "new-window"):
+                return runner(command, **kwargs)
+            runner.calls.append(list(command))
+            raise self.timeout(command)
+
+        with self.assertRaisesRegex(BackendError, "No live codex process"):
+            self.backend(Mock(side_effect=everything_after_create_hangs)).launch(plan, task_id="t")
+        self.assertEqual(runner.subs()[-1], "kill-pane")
+
+    def test_dead_or_missing_pane_is_killed_and_reported(self):
+        for label, runner in (
+            ("dead", FakeTmux(panes={"%7": 1}, register=False)),
+            ("vanished", FakeTmux(register=False)),
+        ):
+            with self.subTest(label=label):
                 with self.assertRaisesRegex(BackendError, "No live codex process in tmux pane %7"):
                     self.backend(runner).launch(launch_plan(), task_id="t")
-                subs = [call.args[0][1] for call in runner.call_args_list]
-                self.assertEqual(subs[-1], "kill-pane")
-                self.assertIn("list-panes", subs)
+                self.assertEqual(runner.subs()[-1], "kill-pane")
+                self.assertIn("list-panes", runner.subs())
 
     def test_list_panes_confirms_pane_when_display_message_fails(self):
-        runner = tmux_runner(fail={"display-message": "boom"}, list_out="%3 0\n%7 0\n")
+        runner = FakeTmux(fail={"display-message": "boom"}, panes={"%3": 0})
         handle = self.backend(runner).launch(launch_plan(), task_id="t")
-        self.assertEqual(handle.pane_id, "%7")
-        self.assertNotIn("kill-pane", [call.args[0][1] for call in runner.call_args_list])
+        self.assertEqual(handle.pane_id, f"%7@{SOCK}")
+        self.assertNotIn("kill-pane", runner.subs())
 
-    def test_pane_alive_checks_id_and_dead_flag(self):
-        for display, expected in (("%7 0", True), ("%7 1", False), ("%8 0", False), ("", False)):
-            with self.subTest(display=display):
-                self.assertIs(self.backend(tmux_runner(display=display)).pane_alive("%7"), expected)
-        self.assertIs(self.backend().pane_alive("w1:p5"), False)
-        self.assertIs(self.backend(tmux_runner(fail={"display-message": "x"})).pane_alive("%7"), False)
+    def test_pane_alive_checks_id_dead_flag_and_address_form(self):
+        self.assertTrue(self.backend(FakeTmux(panes={"%7": 0})).pane_alive("%7"))
+        self.assertTrue(self.backend(FakeTmux(panes={"%7": 0})).pane_alive(f"%7@{SOCK}"))
+        self.assertFalse(self.backend(FakeTmux(panes={"%7": 1})).pane_alive("%7"))
+        self.assertFalse(self.backend(FakeTmux(panes={})).pane_alive("%7"))
+        self.assertFalse(self.backend().pane_alive("w1:p5"))
+        self.assertFalse(self.backend(FakeTmux(fail={"display-message": "x"}, panes={"%7": 0})).pane_alive("%7"))
+        runner = FakeTmux(panes={"%7": 0})
+        self.backend(runner).pane_alive("%7@/other/server.sock")
+        self.assertEqual(runner.calls[0][:3], ["tmux", "-S", "/other/server.sock"])
 
-    def test_list_tmux_live_pane_ids_parses_and_fails_closed(self):
-        runner = tmux_runner(list_out="%1 0\n%2 1\nbad 0\n%3 0\n")
-        self.assertEqual(list_tmux_live_pane_ids(runner=runner), {"%1", "%3"})
+    def test_list_tmux_live_pane_ids_parses_targets_server_and_fails_closed(self):
+        runner = Mock(return_value=response(stdout="%1 0\n%2 1\nbad 0\n%3 0\n"))
+        self.assertEqual(list_tmux_live_pane_ids(runner=runner, socket=SOCK), {"%1", "%3"})
         self.assertEqual(
-            runner.call_args.args[0], ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"])
-        self.assertIsNone(list_tmux_live_pane_ids(runner=tmux_runner(fail={"list-panes": "no server"})))
+            runner.call_args.args[0],
+            ["tmux", "-S", SOCK, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"])
+        self.assertIsNone(list_tmux_live_pane_ids(runner=Mock(return_value=response(returncode=1))))
         self.assertIsNone(list_tmux_live_pane_ids(runner=Mock(side_effect=OSError("gone"))))
+        self.assertIsNone(list_tmux_live_pane_ids(
+            runner=Mock(side_effect=subprocess.TimeoutExpired(["tmux"], 3))))
 
     def test_select_backend_tmux(self):
         backend = self.backend()
@@ -617,9 +786,8 @@ class TmuxBackendTests(unittest.TestCase):
         from ocx.topology_presets import render_topology_toml
 
         for preset in ("solo", "team"):
-            text = render_topology_toml(preset)
-            self.assertIn('backend = "tmux"', text)
-        self.assertIs(select_backend("tmux", tmux_backend=self.backend()).name, "tmux")
+            self.assertIn('backend = "tmux"', render_topology_toml(preset))
+        self.assertEqual(select_backend("tmux", tmux_backend=self.backend()).name, "tmux")
 
 
 if __name__ == "__main__":

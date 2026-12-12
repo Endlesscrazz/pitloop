@@ -1,5 +1,6 @@
 """End-to-end tmux backend tests: real CLI subprocesses against a hermetic fake tmux on PATH."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,14 +10,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
-FAKE_TMUX = "#!__PY__\n\"\"\"Hermetic fake tmux: records argv, keeps panes in a JSON file, optionally runs pane commands.\"\"\"\nimport json, os, subprocess, sys\n\nargs = sys.argv[1:]\nstate_path = os.environ[\"FAKE_TMUX_STATE\"]\nlog_path = os.environ[\"FAKE_TMUX_LOG\"]\nwith open(log_path, \"a\") as log:\n    log.write(json.dumps(args) + \"\\n\")\ntry:\n    with open(state_path) as handle:\n        state = json.load(handle)\nexcept FileNotFoundError:\n    state = {\"next\": 1, \"panes\": {}}\n\ndef save():\n    with open(state_path, \"w\") as handle:\n        json.dump(state, handle)\n\ndef fail(message, code=1):\n    sys.stderr.write(message + \"\\n\")\n    raise SystemExit(code)\n\ndef opt(flag):\n    return args[args.index(flag) + 1] if flag in args else None\n\nif os.environ.get(\"FAKE_TMUX_FAIL\") == (args[0] if args else \"\"):\n    fail(\"fake tmux: forced failure\")\ncmd = args[0] if args else \"\"\nif cmd in (\"split-window\", \"new-window\"):\n    pane = \"%\" + str(state[\"next\"])\n    state[\"next\"] += 1\n    shell_command = args[-1]\n    if os.environ.get(\"FAKE_TMUX_DIE_AT_CREATE\") != \"1\":\n        state[\"panes\"][pane] = {\"dead\": 0, \"cwd\": opt(\"-c\"), \"cmd\": shell_command, \"keys\": []}\n    if os.environ.get(\"FAKE_TMUX_RUN_COMMAND\") == \"1\":\n        # The tmux server's own environment: no variables from the caller.\n        server_env = {\"PATH\": os.environ[\"PATH\"], \"HOME\": os.environ.get(\"HOME\", \"/\")}\n        subprocess.run(shell_command, shell=True, env=server_env, cwd=opt(\"-c\"), check=False)\n    save()\n    if \"-P\" in args:\n        print(pane)\nelif cmd == \"display-message\":\n    pane = opt(\"-t\")\n    if pane not in state[\"panes\"]:\n        fail(\"can't find pane: \" + str(pane))\n    fmt = args[-1]\n    print(fmt.replace(\"#{pane_id}\", pane).replace(\"#{pane_dead}\", str(state[\"panes\"][pane][\"dead\"])))\nelif cmd == \"list-panes\":\n    fmt = opt(\"-F\")\n    for pane, info in state[\"panes\"].items():\n        print(fmt.replace(\"#{pane_id}\", pane).replace(\"#{pane_dead}\", str(info[\"dead\"])))\nelif cmd == \"kill-pane\":\n    state[\"panes\"].pop(opt(\"-t\"), None)\n    save()\nelif cmd == \"send-keys\":\n    pane = opt(\"-t\")\n    if pane not in state[\"panes\"]:\n        state[\"panes\"][pane] = {\"dead\": 0, \"cwd\": None, \"cmd\": \"\", \"keys\": []}\n    state[\"panes\"][pane][\"keys\"].append(args[args.index(\"-t\") + 2:])\n    save()\nelif cmd == \"has-session\":\n    if opt(\"-t\") not in os.environ.get(\"FAKE_TMUX_SESSIONS\", \"\").split(\",\"):\n        fail(\"can't find session: \" + str(opt(\"-t\")))\nelse:\n    fail(\"fake tmux: unsupported command \" + cmd)\n".replace("__PY__", sys.executable)
-FAKE_CLAUDE = "#!__PY__\nimport json, os, sys\nwith open(os.environ.get(\"FAKE_CLAUDE_OUT\", \"/dev/null\") if False else os.path.join(os.getcwd(), \".fake-claude-out.json\"), \"w\") as out:\n    json.dump({\"argv\": sys.argv[1:], \"env\": dict(os.environ), \"cwd\": os.getcwd()}, out)\n".replace("__PY__", sys.executable)
+FAKE_TMUX = "#!__PY__\n\"\"\"Hermetic fake tmux: per-server panes in JSON files, optional real execution of pane commands.\"\"\"\nimport hashlib, json, os, subprocess, sys\n\nargs = sys.argv[1:]\nexplicit = None\nif args[:1] == [\"-S\"]:\n    explicit, args = args[1], args[2:]\nif explicit:\n    socket = explicit\nelif os.environ.get(\"TMUX\"):\n    socket = os.environ[\"TMUX\"].split(\",\")[0]\nelse:\n    socket = os.environ.get(\"FAKE_TMUX_DEFAULT_SOCKET\", \"/tmp/fake-default.sock\")\nstate_dir = os.environ[\"FAKE_TMUX_STATE\"]\nos.makedirs(state_dir, exist_ok=True)\nstate_path = os.path.join(state_dir, hashlib.md5(socket.encode()).hexdigest() + \".json\")\nwith open(os.environ[\"FAKE_TMUX_LOG\"], \"a\") as log:\n    log.write(json.dumps({\"explicit_socket\": explicit, \"socket\": socket, \"args\": args}) + \"\\n\")\ntry:\n    with open(state_path) as handle:\n        state = json.load(handle)\nexcept FileNotFoundError:\n    state = {\"next\": 1, \"panes\": {}}\n\ndef save():\n    with open(state_path, \"w\") as handle:\n        json.dump(state, handle)\n\ndef fail(message, code=1):\n    sys.stderr.write(message + \"\\n\")\n    raise SystemExit(code)\n\ndef opt(flag):\n    return args[args.index(flag) + 1] if flag in args else None\n\ndef render(fmt, pane, info):\n    return (fmt.replace(\"#{pane_id}\", pane).replace(\"#{pane_dead}\", str(info[\"dead\"]))\n            .replace(\"#{pane_current_command}\", info.get(\"command\", \"claude\"))\n            .replace(\"#{socket_path}\", socket))\n\nif os.environ.get(\"FAKE_TMUX_FAIL\") == (args[0] if args else \"\"):\n    fail(\"fake tmux: forced failure\")\ncmd = args[0] if args else \"\"\nif cmd in (\"split-window\", \"new-window\"):\n    pane = \"%\" + str(state[\"next\"])\n    state[\"next\"] += 1\n    shell_command = args[-1]\n    if os.environ.get(\"FAKE_TMUX_DIE_AT_CREATE\") != \"1\":\n        state[\"panes\"][pane] = {\"dead\": 0, \"cwd\": opt(\"-c\"), \"cmd\": shell_command, \"keys\": [], \"command\": \"claude\"}\n    save()\n    if os.environ.get(\"FAKE_TMUX_RUN_COMMAND\") == \"1\":\n        server_env = {\"PATH\": os.environ[\"PATH\"], \"HOME\": os.environ.get(\"HOME\", \"/\"),\n                      \"TMUX\": socket + \",1,0\", \"TMUX_PANE\": pane}\n        server_env.update(json.loads(os.environ.get(\"FAKE_TMUX_SERVER_ENV\", \"{}\")))\n        subprocess.run(shell_command, shell=True, env=server_env, cwd=opt(\"-c\"), check=False)\n    if \"-P\" in args:\n        print(pane)\nelif cmd == \"display-message\":\n    pane = opt(\"-t\")\n    if pane not in state[\"panes\"]:\n        fail(\"can't find pane: \" + str(pane))\n    print(render(args[-1], pane, state[\"panes\"][pane]))\nelif cmd == \"list-panes\":\n    hook = os.environ.get(\"FAKE_TMUX_LIST_HOOK\")\n    if hook:\n        subprocess.run([sys.executable, hook], check=False)\n    for pane, info in state[\"panes\"].items():\n        print(render(opt(\"-F\"), pane, info))\nelif cmd == \"kill-pane\":\n    state[\"panes\"].pop(opt(\"-t\"), None)\n    save()\nelif cmd == \"send-keys\":\n    pane = opt(\"-t\")\n    if pane not in state[\"panes\"]:\n        fail(\"can't find pane: \" + str(pane))\n    state[\"panes\"][pane][\"keys\"].append(args[args.index(\"-t\") + 2:])\n    save()\nelif cmd == \"has-session\":\n    if opt(\"-t\") not in os.environ.get(\"FAKE_TMUX_SESSIONS\", \"\").split(\",\"):\n        fail(\"can't find session: \" + str(opt(\"-t\")))\nelse:\n    fail(\"fake tmux: unsupported command \" + cmd)\n".replace("__PY__", sys.executable)
+FAKE_CLAUDE = "#!__PY__\nimport json, os, sys\nwith open(os.path.join(os.getcwd(), \".fake-claude-out.json\"), \"w\") as out:\n    json.dump({\"argv\": sys.argv[1:], \"env\": dict(os.environ), \"cwd\": os.getcwd()}, out)\n".replace("__PY__", sys.executable)
 
-WEIRD_VALUE = "odd dir/it's \"quoted\" $(touch pwned) `id`; && | > out\nsecond line\\n"
+# Quotes, command substitution, backticks, pipes, redirects, and a newline: all must stay literal.
+WEIRD_VALUE = (
+    "odd dir/it's \"quoted\" $(touch pwned) " + chr(96) + "id" + chr(96) + "; && | > out\nsecond line\\n"
+)
 
 
 class FakeTmuxCliTests(unittest.TestCase):
@@ -34,8 +39,10 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.home.mkdir()
         self.repo = self.root / "repo"
         self.repo.mkdir()
-        self.state = self.root / "tmux-state.json"
+        self.state_dir = self.root / "tmux-state"
         self.log = self.root / "tmux.log"
+        self.sock_a = str(self.root / "server-a.sock")
+        self.sock_b = str(self.root / "server-b.sock")
         self.env = {
             "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
             "HOME": str(self.home),
@@ -48,7 +55,7 @@ class FakeTmuxCliTests(unittest.TestCase):
             "PITLOOP_PROFILES_PATH": str(self.root / "no-profiles.toml"),
             "XDG_DATA_HOME": str(self.root / "xdg"),
             "XDG_CONFIG_HOME": str(self.root / "cfg"),
-            "FAKE_TMUX_STATE": str(self.state),
+            "FAKE_TMUX_STATE": str(self.state_dir),
             "FAKE_TMUX_LOG": str(self.log),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -58,12 +65,44 @@ class FakeTmuxCliTests(unittest.TestCase):
         (self.repo / "README.md").write_text("demo\n")
         self.git("add", "README.md")
         self.git("commit", "-q", "-m", "init")
+        # The planner's own pane, alive and running an agent, on server A.
+        self.seed_pane(self.sock_a, "%1", "claude", next_id=10)
 
+    # ---- plumbing -------------------------------------------------------------------
     def git(self, *args):
         return subprocess.run(
             ["git", "-C", str(self.repo), *args], env=self.env,
             capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
+
+    def state_file(self, socket):
+        return self.state_dir / (hashlib.md5(socket.encode()).hexdigest() + ".json")
+
+    def seed_pane(self, socket, pane, command, next_id=None):
+        path = self.state_file(socket)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state = json.loads(path.read_text()) if path.exists() else {"next": 1, "panes": {}}
+        state["panes"][pane] = {"dead": 0, "cwd": None, "cmd": "", "keys": [], "command": command}
+        if next_id is not None:
+            state["next"] = next_id
+        path.write_text(json.dumps(state))
+
+    def remove_pane(self, socket, pane):
+        path = self.state_file(socket)
+        state = json.loads(path.read_text())
+        state["panes"].pop(pane)
+        path.write_text(json.dumps(state))
+
+    def panes(self, socket):
+        path = self.state_file(socket)
+        return json.loads(path.read_text())["panes"] if path.exists() else {}
+
+    def tmux_env(self, socket=None, pane=None, **extra):
+        env = {"TMUX": f"{socket or self.sock_a},1,0"}
+        if pane:
+            env["TMUX_PANE"] = pane
+        env.update(extra)
+        return env
 
     def run_cli(self, *args, extra_env=None, stdin=None, check=True):
         env = {**self.env, **(extra_env or {})}
@@ -83,68 +122,155 @@ class FakeTmuxCliTests(unittest.TestCase):
         )
         return json.loads(done.stdout)["task"]
 
-    def tmux_calls(self):
+    def tmux_logs(self):
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines() if line]
 
-    def panes(self):
-        return json.loads(self.state.read_text())["panes"] if self.state.exists() else {}
+    def tmux_calls(self):
+        return [entry["args"] for entry in self.tmux_logs()]
+
+    def sent_keys(self, since=0, socket=None):
+        return [
+            entry for entry in self.tmux_logs()[since:]
+            if entry["args"][0] == "send-keys" and (socket is None or entry["socket"] == socket)
+        ]
 
     def db_row(self, task_id="tmux-task"):
         connection = sqlite3.connect(self.root / "ocx.db")
         try:
             return connection.execute(
-                "SELECT state, backend, herdr_pane_id, herdr_state, planner_pane_id FROM tasks "
-                "WHERE task_id = ?", (task_id,),
+                "SELECT state, backend, herdr_pane_id, herdr_state, planner_pane_id, planner_session "
+                "FROM tasks WHERE task_id = ?", (task_id,),
             ).fetchone()
         finally:
             connection.close()
 
-    def test_run_backend_tmux_splits_pane_and_forwards_env_without_leaking_secrets(self):
-        task = self.cut()
-        env = {
-            "TMUX": "/tmp/fake-tmux,1,0", "TMUX_PANE": "%1", "OCX_PLANNER_PANE": "%1",
-            "FAKE_TMUX_RUN_COMMAND": "1",
-            "OCX_PLANNER_SESSION": WEIRD_VALUE,
-            "SECRET_TOKEN": "must-not-leak",
+    def db_update(self, sql, params=()):
+        connection = sqlite3.connect(self.root / "ocx.db")
+        try:
+            with connection:
+                connection.execute(sql, params)
+        finally:
+            connection.close()
+
+    def project(self):
+        connection = sqlite3.connect(self.root / "ocx.db")
+        try:
+            return connection.execute(
+                "SELECT project FROM tasks WHERE task_id = 'tmux-task'").fetchone()[0]
+        finally:
+            connection.close()
+
+    def launch_task(self):
+        """Cut and run a task from the planner pane %1 on server A; return the worker address."""
+        self.cut()
+        self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--json",
+            extra_env=self.tmux_env(pane="%1"),
+        )
+        return self.db_row()[2]
+
+    def worker_hook_env(self, pane="%10", socket=None, **changes):
+        base = {
+            "OCX_ROLE": "executor", "OCX_PROJECT": self.project(), "OCX_TASK_ID": "tmux-task",
+            "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "0",
+            **self.tmux_env(socket, pane),
         }
+        return {**base, **changes}
+
+    STOP = json.dumps({"hook_event_name": "Stop"})
+
+    # ---- launch ----------------------------------------------------------------------
+    def test_run_backend_tmux_targets_server_by_socket_and_forwards_env(self):
+        task = self.cut()
+        env = self.tmux_env(
+            pane="%1", OCX_PLANNER_PANE=WEIRD_VALUE, OCX_PLANNER_SESSION=WEIRD_VALUE,
+            FAKE_TMUX_RUN_COMMAND="1", SECRET_TOKEN="must-not-leak")
         done = self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--inline-prompt", "--json", extra_env=env)
         payload = json.loads(done.stdout)
         self.assertEqual(payload["backend"], "tmux")
-        self.assertRegex(payload["pane_id"], r"^%[0-9]+$")
+        self.assertEqual(payload["pane_id"], f"%10@{self.sock_a}")
         self.assertEqual(payload["task"]["state"], "running")
-        self.assertEqual(self.db_row()[:4], ("running", "tmux", payload["pane_id"], "working"))
+        self.assertEqual(self.db_row()[:4], ("running", "tmux", f"%10@{self.sock_a}", "working"))
 
-        create = next(call for call in self.tmux_calls() if call[0] == "split-window")
-        self.assertIn("-P", create)
-        self.assertEqual(create[create.index("-F") + 1], "#{pane_id}")
-        self.assertEqual(create[create.index("-c") + 1], task["worktree"])
-        self.assertNotIn("-t", create)  # inside tmux the current session is the default
-        outer = shlex.split(create[-1])
-        self.assertEqual(outer[:2], ["sh", "-c"])
+        create = next(e for e in self.tmux_logs() if e["args"][0] == "split-window")
+        self.assertEqual(create["explicit_socket"], self.sock_a)
+        args = create["args"]
+        self.assertEqual(args[args.index("-F") + 1], "#{pane_id}")
+        self.assertEqual(args[args.index("-c") + 1], task["worktree"])
+        self.assertNotIn("-t", args)
+        self.assertEqual(shlex.split(args[-1])[:2], ["sh", "-c"])
+        for entry in self.tmux_logs():
+            if entry["args"][0] in ("display-message", "list-panes"):
+                self.assertEqual(entry["explicit_socket"], self.sock_a)
 
-        # The fake tmux server really ran the command with an empty env: only quoted forwards arrive.
+        # The fake server really ran the command with its own env: only quoted forwards arrive.
         record = json.loads((Path(task["worktree"]) / ".fake-claude-out.json").read_text())
         self.assertEqual(Path(record["cwd"]).resolve(), Path(task["worktree"]).resolve())
         self.assertEqual(record["env"]["OCX_TASK_ID"], "tmux-task")
         self.assertEqual(record["env"]["OCX_ROLE"], "executor")
-        self.assertEqual(record["env"]["OCX_PLANNER_PANE"], "%1")
+        self.assertEqual(record["env"]["OCX_PLANNER_PANE"], WEIRD_VALUE)
         self.assertEqual(record["env"]["OCX_PLANNER_SESSION"], WEIRD_VALUE)
+        self.assertEqual(record["env"]["TMUX_PANE"], "%10")
         self.assertNotIn("SECRET_TOKEN", record["env"])
         self.assertFalse((self.repo / "pwned").exists())
         self.assertFalse((Path(task["worktree"]) / "pwned").exists())
-        self.assertEqual(self.db_row()[4], "%1")
 
-    def test_window_mode_and_named_session_target(self):
+    def test_planner_address_records_pane_and_server_socket(self):
+        self.launch_task()
+        row = self.db_row()
+        self.assertEqual((row[4], row[5]), ("%1", self.sock_a))
+
+    def test_restricted_worker_gets_env_i_with_plan_env_and_no_server_secrets(self):
+        task = self.cut()
+        env = self.tmux_env(
+            pane="%1", FAKE_TMUX_RUN_COMMAND="1", SECRET_TOKEN="client-secret",
+            FAKE_TMUX_SERVER_ENV=json.dumps({
+                "SERVER_SECRET_TOKEN": "contaminated", "AWS_SECRET_ACCESS_KEY": "contaminated",
+                "npm_config_offline": "false", "PIP_NO_INDEX": "0", "UV_OFFLINE": "0",
+            }))
+        self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--restricted", "--inline-prompt",
+            "--json", extra_env=env)
+        create = next(c for c in self.tmux_calls() if c[0] == "split-window")
+        inner = shlex.split(shlex.split(create[-1])[2])
+        self.assertEqual(inner[:5], ["cd", task["worktree"], "&&", "exec", "env"])
+        self.assertEqual(inner[5], "-i")
+        record = json.loads((Path(task["worktree"]) / ".fake-claude-out.json").read_text())
+        worker_env = record["env"]
+        for name in ("SERVER_SECRET_TOKEN", "AWS_SECRET_ACCESS_KEY", "SECRET_TOKEN"):
+            self.assertNotIn(name, worker_env)
+        self.assertEqual(worker_env["npm_config_offline"], "true")
+        self.assertEqual(worker_env["NPM_CONFIG_OFFLINE"], "true")
+        self.assertEqual(worker_env["PIP_NO_INDEX"], "1")
+        self.assertEqual(worker_env["UV_OFFLINE"], "1")
+        self.assertEqual(worker_env["OCX_TASK_ID"], "tmux-task")
+        self.assertEqual(worker_env["OCX_PLANNER_PANE"], "%1")
+        self.assertEqual(worker_env["TMUX_PANE"], "%10")
+        self.assertEqual(worker_env["TMUX"], f"{self.sock_a},1,0")
+
+    def test_unrestricted_worker_keeps_server_env_but_still_gets_ocx(self):
+        task = self.cut()
+        env = self.tmux_env(
+            pane="%1", FAKE_TMUX_RUN_COMMAND="1",
+            FAKE_TMUX_SERVER_ENV=json.dumps({"SERVER_ONLY_MARKER": "kept"}))
+        self.run_cli("run", "tmux-task", "--backend", "tmux", "--json", extra_env=env)
+        record = json.loads((Path(task["worktree"]) / ".fake-claude-out.json").read_text())
+        self.assertEqual(record["env"]["SERVER_ONLY_MARKER"], "kept")
+        self.assertEqual(record["env"]["OCX_TASK_ID"], "tmux-task")
+
+    def test_window_mode_named_session_without_tmux_env_learns_socket_from_tmux(self):
         self.cut()
         done = self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--tmux-session", "side",
             "--tmux-mode", "window", "--json",
-            extra_env={"FAKE_TMUX_SESSIONS": "side,other"},
+            extra_env={"FAKE_TMUX_SESSIONS": "side,other", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b},
         )
-        self.assertEqual(json.loads(done.stdout)["backend"], "tmux")
+        payload = json.loads(done.stdout)
+        self.assertEqual(payload["backend"], "tmux")
+        self.assertTrue(payload["pane_id"].endswith(f"@{self.sock_b}"), payload["pane_id"])
         calls = self.tmux_calls()
         self.assertIn(["has-session", "-t", "side"], calls)
         create = next(call for call in calls if call[0] == "new-window")
@@ -155,8 +281,7 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.cut()
         self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--direction", "down", "--json",
-            extra_env={"TMUX": "/tmp/fake-tmux,1,0"},
-        )
+            extra_env=self.tmux_env())
         create = next(call for call in self.tmux_calls() if call[0] == "split-window")
         self.assertIn("-v", create)
         self.assertNotIn("-h", create)
@@ -172,106 +297,202 @@ class FakeTmuxCliTests(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("tmux is unavailable", done.stderr + done.stdout)
                 self.assertNotEqual(self.db_row()[0], "running")
-                self.assertEqual(self.panes(), {})
 
     def test_pane_that_dies_at_launch_is_reported_and_task_not_running(self):
         self.cut()
         done = self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--json",
-            extra_env={"TMUX": "/tmp/fake-tmux,1,0", "FAKE_TMUX_DIE_AT_CREATE": "1"}, check=False,
-        )
+            extra_env=self.tmux_env(FAKE_TMUX_DIE_AT_CREATE="1"), check=False)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("No live claude process in tmux pane", done.stderr + done.stdout)
         self.assertNotEqual(self.db_row()[0], "running")
         probes = [call[0] for call in self.tmux_calls()]
-        self.assertIn("display-message", probes)
-        self.assertIn("list-panes", probes)
-        self.assertIn("kill-pane", probes)
+        for expected in ("display-message", "list-panes", "kill-pane"):
+            self.assertIn(expected, probes)
 
     def test_creation_failure_surfaces_tmux_error(self):
         self.cut()
         done = self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--json",
-            extra_env={"TMUX": "/tmp/fake-tmux,1,0", "FAKE_TMUX_FAIL": "split-window"}, check=False,
-        )
+            extra_env=self.tmux_env(FAKE_TMUX_FAIL="split-window"), check=False)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("forced failure", done.stderr + done.stdout)
 
-    def stop_payload(self):
-        return json.dumps({"hook_event_name": "Stop"})
-
-    def executor_env(self, **changes):
-        base = {
-            "OCX_ROLE": "executor", "OCX_PROJECT": "repo", "OCX_TASK_ID": "tmux-task",
-            "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "0",
-        }
-        return {**base, **changes}
-
-    def launch_task(self):
+    # ---- dry-run ownership -----------------------------------------------------------
+    def test_dry_run_never_writes_planner_owner_and_real_run_claims_it(self):
         self.cut()
+        self.assertEqual(self.db_row()[4:], (None, None))
+        preview = self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--dry-run", "--json",
+            extra_env=self.tmux_env(pane="%1"))
+        self.assertEqual(json.loads(preview.stdout)["task_id"], "tmux-task")
+        self.assertEqual(self.db_row()[4:], (None, None))
+        self.assertNotEqual(self.db_row()[0], "running")
         self.run_cli(
-            "run", "tmux-task", "--backend", "tmux", "--json",
-            extra_env={"TMUX": "/tmp/fake-tmux,1,0", "TMUX_PANE": "%1"},
-        )
-        project = self.db_project()
-        return project
+            "run", "tmux-task", "--backend", "tmux", "--json", extra_env=self.tmux_env(pane="%2"))
+        row = self.db_row()
+        self.assertEqual((row[4], row[5]), ("%2", self.sock_a))
 
-    def db_project(self):
-        connection = sqlite3.connect(self.root / "ocx.db")
-        try:
-            return connection.execute(
-                "SELECT project FROM tasks WHERE task_id = 'tmux-task'").fetchone()[0]
-        finally:
-            connection.close()
-
-    def test_executor_stop_hook_wakes_tmux_planner_with_send_keys_then_enter(self):
-        project = self.launch_task()
-        pane_count_before = len(self.tmux_calls())
-        env = self.executor_env(
-            OCX_PROJECT=project, OCX_PLANNER_PANE="%1", TMUX_PANE="%2",
-        )
-        done = self.run_cli("hook-event", "--json", stdin=self.stop_payload(), extra_env=env)
+    # ---- planner wake-up -------------------------------------------------------------
+    def test_executor_stop_hook_wakes_tmux_planner_via_its_server_socket(self):
+        address = self.launch_task()
+        before = len(self.tmux_logs())
+        done = self.run_cli(
+            "hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
         self.assertTrue(json.loads(done.stdout)["matched"])
-        sent = [call for call in self.tmux_calls()[pane_count_before:] if call[0] == "send-keys"]
-        self.assertEqual(len(sent), 2, sent)
-        self.assertEqual(sent[0][:4], ["send-keys", "-t", "%1", "-l"])
-        self.assertIn(f"[pitloop] {project}/tmux-task -> needs_you", sent[0][4])
-        self.assertEqual(sent[1], ["send-keys", "-t", "%1", "Enter"])
+        logs = self.tmux_logs()[before:]
+        self.assertEqual([e["args"][0] for e in logs], ["display-message", "send-keys", "send-keys"])
+        self.assertTrue(all(e["explicit_socket"] == self.sock_a for e in logs))
+        typed, enter = logs[1]["args"], logs[2]["args"]
+        self.assertEqual(typed[:4], ["send-keys", "-t", "%1", "-l"])
+        self.assertIn(f"[pitloop] {self.project()}/tmux-task -> needs_you", typed[4])
+        self.assertEqual(enter, ["send-keys", "-t", "%1", "Enter"])
         self.assertEqual(self.db_row()[0], "needs_you")
+        self.assertEqual(address, f"%10@{self.sock_a}")
+
+    def test_planner_pane_running_a_shell_is_never_typed_into(self):
+        self.launch_task()
+        for command in ("zsh", "bash", "-zsh", "login", ""):
+            with self.subTest(command=command):
+                self.seed_pane(self.sock_a, "%1", command)
+                before = len(self.tmux_logs())
+                self.db_update("UPDATE tasks SET state = 'running' WHERE task_id = 'tmux-task'")
+                self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+                self.assertEqual(self.sent_keys(before), [])
+                self.assertIn("display-message", [e["args"][0] for e in self.tmux_logs()[before:]])
+
+    def test_dead_or_missing_planner_pane_is_not_typed_into(self):
+        self.launch_task()
+        self.remove_pane(self.sock_a, "%1")
+        before = len(self.tmux_logs())
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+        self.assertEqual(self.sent_keys(before), [])
 
     def test_executor_in_planner_pane_never_pings_itself(self):
-        project = self.launch_task()
-        before = len(self.tmux_calls())
-        env = self.executor_env(OCX_PROJECT=project, OCX_PLANNER_PANE="%1", TMUX_PANE="%1")
-        self.run_cli("hook-event", "--json", stdin=self.stop_payload(), extra_env=env)
-        self.assertEqual([c for c in self.tmux_calls()[before:] if c[0] == "send-keys"], [])
+        self.launch_task()
+        before = len(self.tmux_logs())
+        env = self.worker_hook_env(OCX_PLANNER_PANE="%10", OCX_PLANNER_SESSION=self.sock_a)
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        self.assertEqual(self.sent_keys(before), [])
         self.assertEqual(self.db_row()[0], "needs_you")
 
+    def test_overlapping_pane_ids_on_two_servers_ping_the_planner_server_only(self):
+        self.launch_task()
+        # Server B has a %10 too, running an agent; server A's %1 is the persisted planner.
+        self.seed_pane(self.sock_b, "%10", "claude", next_id=50)
+        self.seed_pane(self.sock_b, "%1", "claude")
+        before = len(self.tmux_logs())
+        env = self.worker_hook_env(OCX_PLANNER_PANE="%10", OCX_PLANNER_SESSION=self.sock_b)
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        sent = self.sent_keys(before)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(all(e["explicit_socket"] == self.sock_b for e in sent))
+        self.assertEqual(sent[0]["args"][2], "%10")
+        self.assertEqual(self.panes(self.sock_a)["%10"]["keys"], [])
+        self.assertEqual(len(self.panes(self.sock_b)["%10"]["keys"]), 2)
+
     def test_persisted_planner_pane_is_used_when_hook_env_lacks_address(self):
-        project = self.launch_task()
-        before = len(self.tmux_calls())
-        env = self.executor_env(OCX_PROJECT=project, TMUX_PANE="%2")
-        self.run_cli("hook-event", "--json", stdin=self.stop_payload(), extra_env=env)
-        sent = [c for c in self.tmux_calls()[before:] if c[0] == "send-keys"]
-        self.assertEqual([c[2] for c in sent], ["%1", "%1"])
+        self.launch_task()
+        before = len(self.tmux_logs())
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+        self.assertEqual([e["args"][2] for e in self.sent_keys(before)], ["%1", "%1"])
 
     def test_disabled_notify_sends_nothing(self):
-        project = self.launch_task()
-        before = len(self.tmux_calls())
-        env = self.executor_env(
-            OCX_PROJECT=project, OCX_PLANNER_PANE="%1", TMUX_PANE="%2", OCX_DISABLE_PLANNER_NOTIFY="1")
-        self.run_cli("hook-event", "--json", stdin=self.stop_payload(), extra_env=env)
-        self.assertEqual([c for c in self.tmux_calls()[before:] if c[0] == "send-keys"], [])
-
-    def test_sync_fails_running_task_whose_tmux_pane_vanished(self):
         self.launch_task()
-        pane = self.db_row()[2]
-        state = json.loads(self.state.read_text())
-        state["panes"].pop(pane)
-        self.state.write_text(json.dumps(state))
-        self.run_cli("status", "--json", extra_env={"TMUX": "/tmp/fake-tmux,1,0"})
+        before = len(self.tmux_logs())
+        env = self.worker_hook_env(OCX_PLANNER_PANE="%1", OCX_DISABLE_PLANNER_NOTIFY="1")
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        self.assertEqual(self.sent_keys(before), [])
+
+    # ---- stale hooks -----------------------------------------------------------------
+    def test_delayed_hooks_from_a_replaced_pane_are_rejected(self):
+        self.launch_task()
+        replacement = f"%11@{self.sock_a}"
+        self.seed_pane(self.sock_a, "%11", "claude")
+        self.db_update("UPDATE tasks SET herdr_pane_id = ? WHERE task_id = 'tmux-task'", (replacement,))
+        before = len(self.tmux_logs())
+        for payload in (self.STOP, json.dumps({"hook_event_name": "SessionEnd", "reason": "other"})):
+            self.run_cli("hook-event", "--json", stdin=payload, extra_env=self.worker_hook_env(pane="%10"))
+        row = self.db_row()
+        self.assertEqual((row[0], row[2]), ("running", replacement))
+        self.assertEqual(self.sent_keys(before), [])
+        # The replacement's own hook is accepted.
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env(pane="%11"))
+        self.assertEqual(self.db_row()[0], "needs_you")
+        self.assertEqual(len(self.sent_keys(before)), 2)
+
+    def test_session_end_from_the_live_pane_clears_its_address(self):
+        self.launch_task()
+        payload = json.dumps({"hook_event_name": "SessionEnd", "reason": "other"})
+        self.run_cli("hook-event", "--json", stdin=payload, extra_env=self.worker_hook_env())
+        row = self.db_row()
+        self.assertEqual((row[2], row[3]), (None, "closed"))
+        self.assertNotEqual(row[0], "running")
+
+    def test_hook_from_a_different_server_with_the_same_pane_id_is_rejected(self):
+        self.launch_task()
+        before = len(self.tmux_logs())
+        env = self.worker_hook_env(pane="%10", socket=self.sock_b)
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        self.assertEqual(self.db_row()[0], "running")
+        self.assertEqual(self.sent_keys(before), [])
+
+    # ---- reconcile -------------------------------------------------------------------
+    def test_status_fails_running_task_whose_pane_vanished_on_its_own_server(self):
+        self.launch_task()
+        self.remove_pane(self.sock_a, "%10")
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_b))
         self.assertEqual(self.db_row()[0], "failed")
-        self.assertIn("list-panes", [c[0] for c in self.tmux_calls()])
+        lists = [e for e in self.tmux_logs() if e["args"][0] == "list-panes"]
+        self.assertTrue(lists and all(e["explicit_socket"] == self.sock_a for e in lists))
+
+    def test_same_pane_id_alive_on_another_server_does_not_keep_a_dead_task_alive(self):
+        self.launch_task()
+        self.remove_pane(self.sock_a, "%10")
+        self.seed_pane(self.sock_b, "%10", "claude")
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_b))
+        self.assertEqual(self.db_row()[0], "failed")
+
+    def test_status_keeps_task_alive_when_its_pane_is_live_on_its_server(self):
+        self.launch_task()
+        self.seed_pane(self.sock_b, "%77", "claude")
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_b))
+        self.assertEqual(self.db_row()[0], "running")
+
+    def test_unknown_server_ownership_is_never_reconciled_destructively(self):
+        self.launch_task()
+        self.db_update("UPDATE tasks SET herdr_pane_id = '%10' WHERE task_id = 'tmux-task'")
+        self.remove_pane(self.sock_a, "%10")
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_a))
+        row = self.db_row()
+        self.assertEqual((row[0], row[2]), ("running", "%10"))
+        self.assertNotIn("list-panes", [c[0] for c in self.tmux_calls()])
+
+    def test_unreachable_server_does_not_fail_tasks(self):
+        self.launch_task()
+        self.run_cli(
+            "status", "--json",
+            extra_env=self.tmux_env(FAKE_TMUX_FAIL="list-panes"))
+        self.assertEqual(self.db_row()[0], "running")
+
+    def test_replacement_worker_installed_during_probe_is_not_failed_by_stale_view(self):
+        self.launch_task()
+        self.remove_pane(self.sock_a, "%10")  # the old worker's pane is gone
+        replacement = f"%20@{self.sock_a}"
+        hook = self.root / "swap_worker.py"
+        hook.write_text(textwrap.dedent(f"""
+            import sqlite3
+            connection = sqlite3.connect({str(self.root / "ocx.db")!r}, timeout=10)
+            with connection:
+                connection.execute(
+                    "UPDATE tasks SET herdr_pane_id = ?, state = 'running' WHERE task_id = 'tmux-task'",
+                    ({replacement!r},))
+        """))
+        self.run_cli(
+            "status", "--json",
+            extra_env=self.tmux_env(FAKE_TMUX_LIST_HOOK=str(hook)))
+        row = self.db_row()
+        self.assertEqual((row[0], row[2]), ("running", replacement))
 
 
 if __name__ == "__main__":

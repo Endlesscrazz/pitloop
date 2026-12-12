@@ -61,7 +61,7 @@ from .autonomy import (
 from .dag import DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue
 from .backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, TmuxBackend,
-    list_tmux_live_pane_ids, select_backend,
+    list_tmux_live_pane_ids, select_backend, split_tmux_address,
 )
 from .budgets import BudgetExceededError, enforce_task_budget, evaluate_task_budget, sync_budget_tokens
 from .containers import ContainerBackend, build_unattended_harness_argv, reap_stale_containers, stop_task_containers
@@ -255,12 +255,14 @@ def _open_store(db_path: Path) -> Any:
 
 def _persist_planner_owner(
     machine: TaskStateMachine, project: str, task_id: str, *, backend: str | None = None,
+    persist: bool = True,
 ) -> tuple[str, str]:
     """Store the launching planner's return address; return the (pane, session) now saved.
 
     An explicit OCX_PLANNER_PANE always wins. A bare HERDR_PANE_ID is only a candidate when
     nothing is saved yet and the process is not an executor (OCX_ROLE=executor, the inplace
     backend, or the task's own executor pane), so an executor pane never replaces the planner.
+    With persist=False (a dry-run preview) it resolves the same address but writes nothing.
     Never raises.
     """
     saved, executor_pane = ("", ""), ""
@@ -284,6 +286,8 @@ def _persist_planner_owner(
             )
             if saved[0] or in_executor:
                 pane = ""
+        if pane and not persist:
+            return pane, session
         if pane and set_task_planner_owner(
             machine.connection, project, task_id, planner_pane_id=pane, planner_session=session,
         ):
@@ -1228,7 +1232,13 @@ def _tasks(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _reconcile_dead_tmux_panes(db_path: Path, state_path: Path) -> None:
-    """Fail running tasks whose tmux pane is gone; do nothing when tmux cannot answer."""
+    """Fail running tasks whose tmux pane is gone; never act on a server we cannot identify.
+
+    A worker's address is `%N@<socket>`: pane ids repeat across tmux servers, so a bare `%N`
+    (unknown server) is left alone. The update runs through transition_task with the stored
+    address as the hook origin, so a replacement worker that took over the task while we were
+    probing is never failed by our stale view.
+    """
     with _open_machine(db_path, state_path) as machine:
         tmux_tasks = [
             t for t in machine.list_tasks(include_archived=False)
@@ -1236,30 +1246,36 @@ def _reconcile_dead_tmux_panes(db_path: Path, state_path: Path) -> None:
         ]
         if not tmux_tasks:
             return
-        live = list_tmux_live_pane_ids()
-        if live is None:
-            return
+        live_by_socket: dict[str, set[str] | None] = {}
         for task in tmux_tasks:
-            if task.herdr_pane_id in live:
+            address = task.herdr_pane_id
+            pane, socket = split_tmux_address(address)
+            if not socket:
                 continue
-            dead_pane = task.herdr_pane_id
+            if socket not in live_by_socket:
+                live_by_socket[socket] = list_tmux_live_pane_ids(socket=socket)
+            live = live_by_socket[socket]
+            if live is None or pane in live:
+                continue
             if task.state == "running":
                 record_diagnostic(
                     "dead_pane_reconcile",
-                    f"no live process in tmux pane {dead_pane}",
+                    f"no live process in tmux pane {pane}",
                     command="reconcile",
                     project=task.project,
                     task_id=task.task_id,
                 )
                 machine.transition_task(
-                    task.project, task.task_id, "failed", source="reconcile:tmux",
-                    reason=f"no live process in tmux pane {dead_pane} (exited or closed)",
+                    task.project, task.task_id, "failed", source="hook:reconcile-tmux",
+                    reason=f"no live process in tmux pane {pane} (exited or closed)",
                     herdr_pane_id="", herdr_state="closed",
+                    expected_from_states=("running",), origin_pane_id=address,
                 )
             else:
                 machine.transition_task(
-                    task.project, task.task_id, task.state, source="reconcile:tmux",
+                    task.project, task.task_id, task.state, source="hook:reconcile-tmux",
                     herdr_pane_id="", herdr_state="closed",
+                    expected_from_states=(task.state,), origin_pane_id=address,
                 )
 
 
@@ -2208,7 +2224,8 @@ def _run(arguments: argparse.Namespace) -> int:
         prompt_path = worktree_path.parent / f"{task.task_id}.prompt.md"
         run_cfg = load_config(getattr(arguments, "config_path", None))
         saved_owner = _persist_planner_owner(
-            machine, task.project, task.task_id, backend=getattr(arguments, "backend", None))
+            machine, task.project, task.task_id, backend=getattr(arguments, "backend", None),
+            persist=not getattr(arguments, "dry_run", False))
 
         if contract_path.exists():
             contract = load_contract(contract_path)
@@ -2490,6 +2507,7 @@ def _run(arguments: argparse.Namespace) -> int:
             session_name=getattr(arguments, "tmux_session", None),
             mode=getattr(arguments, "tmux_mode", "split"),
             direction=getattr(arguments, "direction", "right"),
+            restricted=effective_restricted,
         )
         try:
             backend = select_backend(

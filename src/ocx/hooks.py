@@ -23,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
+from ocx.backends import make_tmux_address, split_tmux_address, tmux_command, tmux_socket_from_env
 from ocx.schema import LifecycleState, default_db_path, default_state_path
 
 
@@ -63,6 +64,11 @@ def classify_claude_hook(
     event_name = payload.get("hook_event_name")
     herdr_pane_id = env.get("HERDR_PANE_ID") or None
     origin_pane_id = herdr_pane_id
+    if origin_pane_id is None:
+        tmux_pane = (env.get("TMUX_PANE") or "").strip()
+        if tmux_pane.startswith("%"):
+            # The worker's tmux address; the task row stores the same form at launch.
+            origin_pane_id = make_tmux_address(tmux_pane, tmux_socket_from_env(env))
     to_state: LifecycleState
     if event_name == "Notification":
         notification_type = payload.get("notification_type")
@@ -127,14 +133,27 @@ def _is_tmux_pane(pane: str) -> bool:
     return (pane or "").strip().startswith("%")
 
 
-def _own_panes(env: Mapping[str, str]) -> frozenset[str]:
-    """Pane ids this process runs in (Herdr or tmux); used to stop self-pings."""
-    return frozenset(
-        value for value in (
-            (env.get("HERDR_PANE_ID") or "").strip(),
-            (env.get("TMUX_PANE") or "").strip(),
-        ) if value
-    )
+def _tmux_socket_of(session: str) -> str:
+    """A planner session slot holds a tmux socket path for tmux panes; anything else is ignored."""
+    value = (session or "").strip()
+    return value if value.startswith("/") else ""
+
+
+def _is_own_pane(pane: str, session: str, env: Mapping[str, str]) -> bool:
+    """True when (pane, session) names the pane this process runs in.
+
+    tmux pane ids repeat across servers, so two known and different sockets mean another pane.
+    """
+    pane = (pane or "").strip()
+    if not pane:
+        return False
+    if _is_tmux_pane(pane):
+        own = (env.get("TMUX_PANE") or "").strip()
+        if not own or pane != own:
+            return False
+        wanted, mine = _tmux_socket_of(session), tmux_socket_from_env(env)
+        return not (wanted and mine and wanted != mine)
+    return pane == (env.get("HERDR_PANE_ID") or "").strip()
 
 
 def current_pane_from_env(env: Mapping[str, str] | None = None) -> str:
@@ -147,35 +166,68 @@ def _is_executor_env(env: Mapping[str, str]) -> bool:
     return (env.get("OCX_ROLE") or "").strip().lower() == "executor"
 
 
-def _tmux_send_prompt(pane: str, message: str, runner: Callable[..., Any] | None = None) -> bool:
-    """Type `message` literally into a tmux pane, then press Enter."""
+# A pane whose foreground process is a shell would run injected text as commands.
+_SHELL_COMMANDS = frozenset({
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "login",
+})
+
+
+def _is_shell_command(command: str) -> bool:
+    name = os.path.basename((command or "").strip().split(None, 1)[0] if (command or "").strip() else "")
+    return name.lstrip("-").lower() in _SHELL_COMMANDS
+
+
+def _tmux_pane_info(
+    pane: str, socket: str = "", *, runner: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Return (alive, foreground command) from `display-message`; (False, '') on any error."""
+    try:
+        result = (runner or subprocess.run)(
+            tmux_command(socket, "display-message", "-p", "-t", pane,
+                         "#{pane_id} #{pane_dead} #{pane_current_command}"),
+            capture_output=True, text=True, timeout=5,
+        )
+        if getattr(result, "returncode", 1) != 0:
+            return False, ""
+        parts = str(getattr(result, "stdout", "") or "").strip().split(None, 2)
+        if len(parts) < 2 or parts[0] != pane or parts[1] != "0":
+            return False, ""
+        return True, parts[2].strip() if len(parts) > 2 else ""
+    except Exception:
+        return False, ""
+
+
+def _tmux_send_prompt(
+    pane: str, message: str, runner: Callable[..., Any] | None = None, socket: str = "",
+) -> bool:
+    """Type `message` literally into a tmux pane, then press Enter.
+
+    Refuses when the pane is gone, its foreground command is unknown, or it is a shell:
+    typed text would run as shell commands there.
+    """
+    alive, command = _tmux_pane_info(pane, socket, runner=runner)
+    if not alive or not command or _is_shell_command(command):
+        return False
     run = runner or subprocess.run
     typed = run(
-        ["tmux", "send-keys", "-t", pane, "-l", message],
+        tmux_command(socket, "send-keys", "-t", pane, "-l", message),
         capture_output=True, text=True, timeout=5,
     )
     if getattr(typed, "returncode", 1) != 0:
         return False
     submitted = run(
-        ["tmux", "send-keys", "-t", pane, "Enter"],
+        tmux_command(socket, "send-keys", "-t", pane, "Enter"),
         capture_output=True, text=True, timeout=5,
     )
     return getattr(submitted, "returncode", 1) == 0
 
 
-def _tmux_pane_is_idle(pane: str, *, runner: Callable[..., Any] | None = None) -> bool:
-    """tmux reports no agent status, so a live (not dead) pane counts as ready for input."""
-    try:
-        result = (runner or subprocess.run)(
-            ["tmux", "display-message", "-p", "-t", pane, "#{pane_id} #{pane_dead}"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if getattr(result, "returncode", 1) != 0:
-            return False
-        parts = str(getattr(result, "stdout", "") or "").split()
-        return len(parts) >= 2 and parts[0] == pane and parts[1] == "0"
-    except Exception:
-        return False
+def _tmux_pane_is_idle(
+    pane: str, socket: str = "", *, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """tmux reports no agent status, so a live pane running a non-shell program is ready for input."""
+    alive, command = _tmux_pane_info(pane, socket, runner=runner)
+    return alive and bool(command) and not _is_shell_command(command)
 
 
 def _send_planner_prompt(
@@ -183,7 +235,8 @@ def _send_planner_prompt(
 ) -> bool:
     """Wake a planner pane: tmux `send-keys` for `%N` panes, `herdr agent prompt` otherwise."""
     if _is_tmux_pane(pane):
-        return _tmux_send_prompt(pane.strip(), message, runner=runner)
+        return _tmux_send_prompt(
+            pane.strip(), message, runner=runner, socket=_tmux_socket_of(session))
     return _send_herdr_prompt(pane, session, message, runner=runner)
 
 
@@ -191,7 +244,7 @@ def _pane_is_idle(
     pane: str, session: str = "", *, runner: Callable[..., Any] | None = None,
 ) -> bool:
     if _is_tmux_pane(pane):
-        return _tmux_pane_is_idle(pane.strip(), runner=runner)
+        return _tmux_pane_is_idle(pane.strip(), _tmux_socket_of(session), runner=runner)
     return _herdr_pane_is_idle(pane, session, runner=runner)
 
 
@@ -213,7 +266,7 @@ def notify_planner_message(
         if not planner_pane and fallback_owner:
             planner_pane = (fallback_owner[0] or "").strip()
             session = (fallback_owner[1] or "").strip()
-        if not planner_pane or planner_pane in _own_panes(env):
+        if not planner_pane or _is_own_pane(planner_pane, session, env):
             return False
         if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
@@ -303,8 +356,9 @@ def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, s
     herdr_pane = (source.get("HERDR_PANE_ID") or "").strip()
     if herdr_pane:
         return herdr_pane, (source.get("HERDR_SESSION") or "").strip()
-    # tmux pane ids are unique per server, so no session is needed to address them.
-    return (source.get("TMUX_PANE") or "").strip(), ""
+    # tmux pane ids repeat across servers: the session slot carries the server's socket path.
+    tmux_pane = (source.get("TMUX_PANE") or "").strip()
+    return tmux_pane, (tmux_socket_from_env(source) if tmux_pane else "")
 
 
 def resolve_review_planner(task: Any, env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -499,7 +553,7 @@ def flush_pending_planner_pings(
         idle_fn = is_pane_idle_fn or (
             lambda pid, sess: _pane_is_idle(pid, sess, runner=runner)
         )
-        own_panes = _own_panes(environment) if _is_executor_env(environment) else frozenset()
+        executor_env = _is_executor_env(environment)
         idle_cache: dict[tuple[str, str], bool] = {}
         to_deliver: list[dict[str, Any]] = []
         with _pending_queue_lock(target_queue):
@@ -512,7 +566,7 @@ def flush_pending_planner_pings(
                     continue
                 e_pane = entry["pane_id"]
                 e_sess = entry["session"] or target_session
-                if _is_tmux_pane(e_pane) and e_pane in own_panes:
+                if executor_env and _is_tmux_pane(e_pane) and _is_own_pane(e_pane, e_sess, environment):
                     continue  # an executor never types into its own pane
                 if target_pane and e_pane != target_pane:
                     remaining.append(entry)
@@ -658,14 +712,15 @@ def notify_planner_review_verdict(
         environment = os.environ if env is None else env
         if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
-        if _is_tmux_pane(pane) and _is_executor_env(environment) and pane in _own_panes(environment):
-            return False  # an executor never types into its own pane
         session = (planner_session or "").strip()
+        own_pane = _is_own_pane(pane, session, environment)
+        if _is_tmux_pane(pane) and _is_executor_env(environment) and own_pane:
+            return False  # an executor never types into its own pane
         message = (
             f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
             f"(blockers={blockers} notes={notes}) -> {to_state}"
         )
-        if pane == (current_pane or "").strip():
+        if pane == (current_pane or "").strip() and (own_pane or not _is_tmux_pane(pane)):
             idle_fn = is_pane_idle_fn or (
                 lambda pane_id, session_name: _pane_is_idle(pane_id, session_name)
             )
@@ -768,6 +823,19 @@ def _worktree_has_no_changes(task: Any) -> bool:
         return False
 
 
+def _align_tmux_origin(action: HookAction, task: Any) -> HookAction:
+    """Match the hook's tmux origin to the stored address form (with or without a socket)."""
+    origin = action.origin_pane_id or ""
+    stored = (getattr(task, "herdr_pane_id", None) or "").strip()
+    if not origin.startswith("%") or not stored.startswith("%"):
+        return action
+    origin_pane, origin_socket = split_tmux_address(origin)
+    stored_pane, stored_socket = split_tmux_address(stored)
+    if origin_pane == stored_pane and origin_socket and not stored_socket:
+        return replace(action, origin_pane_id=stored)
+    return action
+
+
 def _executor_stop_is_premature(
     task: Any, action: HookAction, env: Mapping[str, str], *,
     now_epoch: float | None = None, grace_sec: float | None = None,
@@ -795,8 +863,8 @@ def _executor_stop_is_premature(
     if 0 <= elapsed < grace:
         return True
     pane = action.herdr_pane_id or task.herdr_pane_id
-    if not pane:
-        return False
+    if not pane or _is_tmux_pane(pane):
+        return False  # tmux reports no agent status
     try:
         session = env.get("HERDR_SESSION", "")
         if is_pane_working_fn is not None:
@@ -861,6 +929,7 @@ def process_hook_stdin(
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
                 before = machine.get_task(action.project, action.task_id)
                 if before is not None:
+                    action = _align_tmux_origin(action, before)
                     persisted_owner = (
                         (getattr(before, "planner_pane_id", None) or "").strip(),
                         (getattr(before, "planner_session", None) or "").strip(),
