@@ -24,7 +24,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
@@ -1516,10 +1516,13 @@ class PitloopMcpServer:
         max_rounds = ctx["max_rounds"]
         head_sha = ctx["head_sha"]
         try:
-            review_id = save_critic_review(
-                machine.connection, critic,
-                attempt_id=ctx.get("attempt_id"), contract_fingerprint=ctx.get("contract_fingerprint"),
-            )
+            if ctx.get("contract_fingerprint") is not None and is_dataclass(critic):
+                # Bind the review to the identity captured before the critic started.
+                critic = replace(
+                    critic, attempt_id=ctx.get("attempt_id"),
+                    contract_fingerprint=ctx.get("contract_fingerprint"),
+                )
+            review_id = save_critic_review(machine.connection, critic)
             machine.connection.commit()
         except Exception as exc:
             self._review_error(machine, task, exc)
