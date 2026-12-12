@@ -170,7 +170,7 @@ class LoadScopeExceptionTests(unittest.TestCase):
     def test_alternate_case_path_cannot_bypass_worktree_check(self):
         swapped = self.worktree.parent / self.worktree.name.swapcase()
         if not swapped.exists() or not os.path.samefile(swapped, self.worktree):
-            self.skipTest("filesystem is case-sensitive")
+            return  # case-sensitive filesystem: the portable identity tests below cover this logic
         target = self.worktree / "exception.json"
         target.write_text(json.dumps(self.good()), encoding="utf-8")
         with self.assertRaises(ScopeExceptionError) as raised:
@@ -180,6 +180,45 @@ class LoadScopeExceptionTests(unittest.TestCase):
         with self.assertRaises(ScopeExceptionError):
             load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
                                  worktree=swapped)
+
+    def test_ancestor_identity_match_is_rejected_via_mocked_samefile(self):
+        # Portable on case-sensitive filesystems: pretend one ancestor of the exception file
+        # is the worktree (as an alternate-case path would be on APFS) and expect rejection.
+        target = self.outside / "exception.json"
+        target.write_text(json.dumps(self.good()), encoding="utf-8")
+        real_samefile = os.path.samefile
+        seen: list[str] = []
+
+        def fake_samefile(first, second):
+            seen.append(str(first))
+            if Path(first) == self.outside.resolve():
+                return True
+            return real_samefile(first, second)
+
+        with mock.patch("os.path.samefile", side_effect=fake_samefile):
+            with self.assertRaises(ScopeExceptionError) as raised:
+                load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
+                                     worktree=self.worktree)
+        self.assertIn("outside the task worktree", str(raised.exception))
+        self.assertEqual(seen[0], str(target.resolve()))  # file checked first, then ancestors
+        self.assertIn(str(self.outside.resolve()), seen)
+
+    def test_identity_check_passes_for_unrelated_file_and_checks_every_ancestor(self):
+        target = self.outside / "exception.json"
+        target.write_text(json.dumps(self.good()), encoding="utf-8")
+        real_samefile = os.path.samefile
+        seen: list[str] = []
+
+        def spy(first, second):
+            seen.append(str(first))
+            return real_samefile(first, second)
+
+        with mock.patch("os.path.samefile", side_effect=spy):
+            loaded = load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
+                                          worktree=self.worktree)
+        self.assertEqual(loaded.paths, ("walled/a.py",))
+        resolved = target.resolve()
+        self.assertEqual(seen, [str(resolved), *(str(parent) for parent in resolved.parents)])
 
     def test_identity_check_oserror_fails_closed(self):
         target = self.outside / "exception.json"
