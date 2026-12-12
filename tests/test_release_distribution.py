@@ -93,8 +93,8 @@ class FormulaRenderTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("uv"), "uv not installed")
     def test_uv_build_produces_wheel_and_sdist(self):
+        self.assertIsNotNone(shutil.which("uv"), "uv is required to run this test")
         out = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, out, True)
         res = subprocess.run(
