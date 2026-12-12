@@ -179,7 +179,8 @@ class Phase4CliEndToEndTests(unittest.TestCase):
                 "cut", "auto-task", "--repo", str(repo), "--goal", "Test auto route", "--base", "main", "--json",
             ])
             self.assertEqual(code, 0, err)
-            self.assertIn(json.loads(out)["task"]["executor"], ("claude", "codex"))
+            cut_task = json.loads(out)["task"]
+            self.assertIn(cut_task["executor"], ("claude", "codex"))
 
             # Attach a live pane via event, then test tell and logs
             code, _, err = self._run_cli([
@@ -196,6 +197,12 @@ class Phase4CliEndToEndTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertTrue(json.loads(out)["ok"])
 
+            # The executor commits real work before its turn ends (0-commit Stop guard).
+            wt = Path(cut_task["worktree"])
+            (wt / "work.txt").write_text("done\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-m", "work"], check=True, capture_output=True)
+
             # Codex turn-complete notification transitions running -> ready_to_merge
             with mock.patch.dict(os.environ, {"OCX_ROLE": "executor", "OCX_PROJECT": "repo-gamma", "OCX_TASK_ID": "auto-task"}, clear=False):
                 code, out, err = self._run_cli([
@@ -203,7 +210,7 @@ class Phase4CliEndToEndTests(unittest.TestCase):
                     "codex-notify", '{"type":"agent-turn-complete"}', "--json",
                 ])
             self.assertEqual(code, 0, err)
-            self.assertEqual(json.loads(out)["to_state"], "ready_to_merge")
+            self.assertEqual(json.loads(out).get("to_state"), "ready_to_merge", (out, err))
 
             with mock.patch("ocx.cli.read_agent_output", return_value=(True, "All 12 tests passed.\n")):
                 code, out, err = self._run_cli([

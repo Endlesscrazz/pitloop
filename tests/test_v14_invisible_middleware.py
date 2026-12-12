@@ -194,6 +194,7 @@ class AutoMwCutTests(unittest.TestCase):
             "mw14-repo", "t-catch", 1, "codex", "test-model", payload["task"]["base_sha"],
             _git(worktree, "rev-parse", "HEAD"), "approve", (), (), "ok", 0.1, "2026-12-11T00:00:00Z",
         )
+        self.verify_stage1("t-catch", config)
         with mock.patch.object(ocx_cli, "run_critic_review", return_value=report):
             code, out, err = _run_cli(
                 ["--db", str(self.db), "--state-out", str(self.st), "review", "t-catch",
@@ -208,6 +209,14 @@ class AutoMwCutTests(unittest.TestCase):
                 sm, sm.get_task("mw14-repo", "t-catch"), report, target_state="ready_to_merge",
             )
             self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+
+    def verify_stage1(self, task_id, config):
+        # Stage 1 must pass on the current HEAD before review approval (mandatory gate).
+        code, _, err = _run_cli(
+            ["--db", str(self.db), "--state-out", str(self.st), "verify", task_id,
+             "--project", "mw14-repo", "--config-path", str(config), "--json"], unset_auto_mw=True,
+        )
+        self.assertEqual(code, 0, err)
 
     def approve_cut(self, payload, task_id, *, advance_head=False):
         worktree = Path(payload["task"]["worktree"])
@@ -230,6 +239,7 @@ class AutoMwCutTests(unittest.TestCase):
                 _git(worktree, "commit", "-m", "late change")
             return report
 
+        self.verify_stage1(task_id, config)
         with mock.patch.object(ocx_cli, "run_critic_review", side_effect=review), \
                 mock.patch.object(ocx_cli, "_notify_review_verdict"):
             code, out, err = _run_cli(
@@ -671,6 +681,11 @@ class AutoMwClosedLoopTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
                 return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)
 
+            code, _, err = _run_cli(
+                ["--db", str(db), "--state-out", str(st), "verify", "t-loop", "--project", "loop-repo",
+                 "--config-path", str(config), "--json"], unset_auto_mw=True,
+            )  # Stage 1 must pass on the current HEAD before review
+            self.assertEqual(code, 0, err)
             with mock.patch("ocx.cli.run_critic_review", side_effect=fake_critic):
                 code, out, err = _run_cli(
                     ["--db", str(db), "--state-out", str(st), "review", "t-loop", "--project", "loop-repo",

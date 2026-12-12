@@ -19,11 +19,37 @@ from tests.test_critic import managed_task, response_payload
 from tests.test_mcp_server import McpTestCase
 
 
+NATIVE_DEFAULT_MODELS = """
+[roles]
+executor = "standard"
+
+[tiers.claude]
+default = "auto"
+cheap = "auto"
+standard = "auto"
+frontier = "auto"
+
+[tiers.codex]
+default = "auto"
+cheap = "auto"
+standard = "auto"
+frontier = "auto"
+
+[tiers.agy]
+default = "auto"
+cheap = "auto"
+standard = "auto"
+frontier = "auto"
+"""
+
+
 class ModelContracts(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        # Isolated native-default tiers ("auto" = each harness CLI's live default), never the host file.
+        (self.root / "models.toml").write_text(NATIVE_DEFAULT_MODELS, encoding="utf-8")
         env = patch.dict(os.environ, {"HOME": str(self.root),
                                      "OCX_MODELS_PATH": str(self.root / "models.toml"),
                                      "OCX_CONFIG_PATH": str(self.root / "config.json")})

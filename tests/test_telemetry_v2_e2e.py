@@ -85,7 +85,8 @@ class TelemetryV2E2ETests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = cli.main([*args, *([] if text else ["--json"])], prog="pitloop")
-        self.assertEqual(code, expected, stderr.getvalue() or stdout.getvalue())
+        if expected is not None:
+            self.assertEqual(code, expected, stderr.getvalue() or stdout.getvalue())
         return stdout.getvalue() if text else json.loads(stdout.getvalue())
 
     def cut(self, task_id):
@@ -107,6 +108,7 @@ class TelemetryV2E2ETests(unittest.TestCase):
     def review(self, task_id, *findings):
         self.responses.append({"verdict": "changes_requested" if findings else "approve",
                                "summary": "Checked input", "blockers": list(findings), "notes": []})
+        self.invoke("verify", task_id)  # Stage 1 must exit 0 on current HEAD
         return self.invoke("review", task_id, expected=1 if findings else 0)
 
     def logs(self, worktree):

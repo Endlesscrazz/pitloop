@@ -336,6 +336,11 @@ class ReviewCriticMcpAllowlistTests(CliBase):
 
     def _review(self) -> list[str]:
         code, _, err = self.run_cli(
+            "--db", str(self.db), "--state-out", str(self.state), "verify", "candidate",
+            "--config-path", str(self.config_path), "--json",
+        )  # Stage 1 must pass on the current HEAD before review
+        self.assertEqual(code, 0, err)
+        code, _, err = self.run_cli(
             "--db", str(self.db), "--state-out", str(self.state), "review", "candidate",
             "--reviewer", "codex", "--config-path", str(self.config_path), "--json",
         )

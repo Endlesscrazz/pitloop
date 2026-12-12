@@ -3009,6 +3009,11 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
             start_args = tuple(start[start.index("--") + 1:])
             extract = executor not in ("unknown", "config") and (
               "\n" in prompt or executor in ("claude", "codex", "default", "positional"))
+            # Live Codex plans end with an unknown flag (--dangerously-bypass-hook-trust) directly
+            # before the prompt. Slot-less inference must keep that ambiguous pair intact (the
+            # conservative contract); the explicit slot still extracts the prompt.
+            if not explicit_slot and executor == "codex" and plan.herdr_args[-2].startswith("--dangerously-"):
+              extract = False
             sent = [cmd[-1] for cmd in calls if cmd[1:3] == ["agent", "prompt"]]
             self.assertEqual(sent, [prompt] if extract else [])
             if extract:

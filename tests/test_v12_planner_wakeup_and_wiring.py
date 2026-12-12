@@ -525,6 +525,8 @@ class CliReviewWakeupTests(GitCliBase):
 
     def review(self, response) -> tuple[int, dict | str, str]:
         self.responses.append(response)
+        code, _, error = self.invoke("verify", self.plain_config)
+        self.assertEqual(code, 0, error)  # Stage 1 must exit 0 on the current HEAD first
         return self.invoke("review", self.plain_config)
 
     def set_owner(self, pane: str, session: str) -> None:
@@ -615,9 +617,10 @@ class PoolRunOwnerRegressionTests(GitCliBase):
     def setUp(self) -> None:
         super().setUp()
         self.commit_file("module.py", "value = 1\n")
-        trusted = patch("ocx.cli.ensure_claude_worktree_trusted", return_value=None)
-        trusted.start()
-        self.addCleanup(trusted.stop)
+        for name in ("ensure_claude_worktree_trusted", "ensure_worktree_trusted"):
+            trusted = patch(f"ocx.cli.{name}", return_value=None)  # never touch host trust files
+            trusted.start()
+            self.addCleanup(trusted.stop)
 
     def owner(self) -> tuple:
         return sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks")[0]
@@ -678,11 +681,25 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         self.assertEqual(self.owner(), (None, None))
 
     def test_bare_planner_shell_pane_is_saved_only_when_nothing_is_saved(self) -> None:
+        from ocx.backends import ExecutorPoolBackend
+        from ocx.schema import BackendHandle
+
+        # A dry-run preview resolves the address but never writes it.
         with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w5:p1")):
             self.assertEqual(self.run_cli("--dry-run"), 0)
+        self.assertEqual(self.owner(), (None, None))
+
+        def launch_from(pane: str) -> None:
+            launched = Mock(return_value=BackendHandle(backend="pool", pane_id=self.EXECUTOR))
+            with patch.object(ExecutorPoolBackend, "launch", autospec=True,
+                              side_effect=lambda backend, plan, **kw: launched(plan, **kw)), \
+                    patch.dict(os.environ, clean_env(HERDR_PANE_ID=pane)):
+                self.assertEqual(self.run_cli("--pool"), 0)
+            launched.assert_called_once()
+
+        launch_from("w5:p1")
         self.assertEqual(self.owner(), ("w5:p1", None))
-        with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w6:p6")):
-            self.assertEqual(self.run_cli("--dry-run"), 0)
+        launch_from("w6:p6")
         self.assertEqual(self.owner(), ("w5:p1", None))  # a different bare pane never replaces it
 
     def test_stop_and_review_still_target_the_planner(self) -> None:
@@ -708,6 +725,8 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         with patch("ocx.cli.run_critic_review", side_effect=report), \
                 patch.dict(os.environ, clean_env(HERDR_PANE_ID="w9:p9")), \
                 patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
+            code, _, error = self.invoke("verify", self.plain_config)
+            self.assertEqual(code, 0, error)  # Stage 1 must exit 0 on the current HEAD first
             code, _, error = self.invoke("review", self.plain_config)
         self.assertEqual(code, 0, error)
         kwargs = notify.call_args.kwargs
