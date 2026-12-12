@@ -101,7 +101,7 @@ class CriticGateV2E2ETests(unittest.TestCase):
     def review(self, response=None, *args, text=False):
         self.responses.append(response if response is not None else self.response())
         if "--dry-run" not in args:
-            self.invoke("verify")  # Stage 1 must pass on current HEAD before review
+            self.verify()  # Stage 1 must exit 0 on current HEAD before review
         return self.invoke("review", *args, text=text)
 
     def verify(self):

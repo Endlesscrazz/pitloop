@@ -108,7 +108,7 @@ class TelemetryV2E2ETests(unittest.TestCase):
     def review(self, task_id, *findings):
         self.responses.append({"verdict": "changes_requested" if findings else "approve",
                                "summary": "Checked input", "blockers": list(findings), "notes": []})
-        self.invoke("verify", task_id, expected=None)  # Stage 1 must pass on current HEAD
+        self.invoke("verify", task_id)  # Stage 1 must exit 0 on current HEAD
         return self.invoke("review", task_id, expected=1 if findings else 0)
 
     def logs(self, worktree):
