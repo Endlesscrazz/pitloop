@@ -682,7 +682,8 @@ class RebaseAndRollbackTests(_GateCase):
         self.assertEqual(_git(queue_wt, "status", "--porcelain", "--untracked-files=all"), "")
 
     def test_combined_wave_regression_rolls_back_only_the_breaking_task(self) -> None:
-        check = f"{shlex.quote(sys.executable)} -c 'import core, sys; sys.exit(0 if core.BASE == 1 else 1)'"
+        # -B: never write __pycache__ into the temp worktrees, which must stay clean.
+        check = f"{shlex.quote(sys.executable)} -B -c 'import core, sys; sys.exit(0 if core.BASE == 1 else 1)'"
         wt1 = self.cut("t1", tier=1, acceptance=check)
         head1 = self.commit(wt1, "one.py")
         wt2 = self.cut("t2", tier=1)
