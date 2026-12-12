@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,18 @@ import unittest
 from unittest import mock
 
 from ocx import cli
+
+
+_REAL_RUN = subprocess.run
+
+
+def _critic_only(proc):
+    """Return only the critic command; pass git and other calls to the real runner."""
+    def run(command, *args, **kwargs):
+        if isinstance(command, (list, tuple)) and command and Path(str(command[0])).name == "git":
+            return _REAL_RUN(command, *args, **kwargs)
+        return proc
+    return run
 
 
 def _git(repo_root: Path, *args: str) -> str:
@@ -39,6 +52,16 @@ def _make_repo(parent: Path) -> Path:
 
 
 class Phase3CliEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Never read the developer's live ~/.config/ocx/config.json (hermetic review caps).
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        config = Path(config_dir.name) / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"OCX_CONFIG_PATH": str(config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -184,18 +207,19 @@ class Phase3CliEndToEndTests(unittest.TestCase):
                     "notes": [],
                 }),
             )
-            with mock.patch("ocx.critic.subprocess.run", return_value=r1_proc):
+            with mock.patch("ocx.critic.subprocess.run", side_effect=_critic_only(r1_proc)):
                 code, out, err = self._run_cli([
                     "--db", str(db_path), "--state-out", str(state_path),
                     "review", "feat-auth", "--json",
                 ])
-            self.assertEqual(code, 1)
+            self.assertEqual(code, 1, (out, err))
+            self.assertTrue(out.strip(), err)
             r1_data = json.loads(out)
             self.assertEqual(r1_data["report"]["round_num"], 1)
-            self.assertEqual(r1_data["task"]["state"], "running")
+            self.assertEqual(r1_data["task"]["state"], "running", r1_data)
 
             # Round 2: critic STILL finds a blocker -> hits cap -> needs_you (flips mod strip!)
-            with mock.patch("ocx.critic.subprocess.run", return_value=r1_proc):
+            with mock.patch("ocx.critic.subprocess.run", side_effect=_critic_only(r1_proc)):
                 code, out, err = self._run_cli([
                     "--db", str(db_path), "--state-out", str(state_path),
                     "review", "feat-auth", "--json",
@@ -228,7 +252,7 @@ class Phase3CliEndToEndTests(unittest.TestCase):
                     }],
                 }),
             )
-            with mock.patch("ocx.critic.subprocess.run", return_value=r3_proc):
+            with mock.patch("ocx.critic.subprocess.run", side_effect=_critic_only(r3_proc)):
                 code, out, err = self._run_cli([
                     "--db", str(db_path), "--state-out", str(state_path),
                     "review", "feat-auth", "--override", "human approved final pass", "--json",

@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,16 @@ def _init_repo(parent: Path, name: str = "alpha") -> Path:
 
 
 class Phase6AutonomyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Never read the developer's live ~/.config/ocx/config.json (hermetic review caps).
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        config = Path(config_dir.name) / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"OCX_CONFIG_PATH": str(config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_catchup_renderers_use_canonical_branding_without_rewriting_user_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
