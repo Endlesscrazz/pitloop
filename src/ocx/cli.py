@@ -104,7 +104,7 @@ from .critic import (
     save_critic_review,
     should_run_critic,
 )
-from .delegate_runner import DelegationRunError, run_delegation
+from .delegate_runner import DelegationRunError, format_delegate_banner, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
@@ -4429,15 +4429,18 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
                 command="delegate-run",
                 project=arguments.project,
             )
+    banner = format_delegate_banner(result)
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     elif result.dry_run:
+        print(banner)
         print(
             f"[dry-run] delegate [{result.plan.task_class}] -> harness={result.plan.harness} "
             f"model={result.plan.model} (profile={result.plan.profile} effort={result.plan.effort})"
         )
         print("Command: " + " ".join(result.command))
     else:
+        print(banner)
         print(result.summary)
         if result.output_path:
             print(

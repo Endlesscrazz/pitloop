@@ -49,7 +49,28 @@ class DelegationRunResult:
         payload = asdict(self)
         payload["plan"] = self.plan.to_dict()
         payload["command"] = list(self.command)
+        payload["banner"] = format_delegate_banner(self)
         return payload
+
+
+def format_delegate_banner(result: DelegationRunResult) -> str:
+    """Return one visible line naming the worker that handled a delegation."""
+    plan = result.plan
+    parts = [
+        "[pitloop:delegate]",
+        f"task_class={plan.task_class}",
+        f"harness={plan.harness}",
+        f"model={plan.model}",
+        f"profile={plan.profile}",
+        f"effort={plan.effort}",
+    ]
+    if result.dry_run:
+        parts.append("dry-run")
+    else:
+        parts.append(f"duration_ms={result.duration_ms}")
+        if result.output_path:
+            parts.append(f"output_path={result.output_path}")
+    return " ".join(parts)
 
 
 def build_delegate_command(
