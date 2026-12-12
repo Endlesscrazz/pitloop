@@ -59,7 +59,10 @@ from .autonomy import (
     resolve_decision,
 )
 from .dag import DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue
-from .backends import BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, select_backend
+from .backends import (
+    BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, TmuxBackend,
+    list_tmux_live_pane_ids, select_backend,
+)
 from .budgets import BudgetExceededError, enforce_task_budget, evaluate_task_budget, sync_budget_tokens
 from .containers import ContainerBackend, build_unattended_harness_argv, reap_stale_containers, stop_task_containers
 from .otel import (
@@ -106,6 +109,7 @@ from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_po
 from .insights import build_insights_report, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import (
+    current_pane_from_env,
     notify_planner_review_verdict,
     planner_owner_from_env,
     process_codex_notify,
@@ -297,7 +301,7 @@ def _notify_review_verdict(task: Any, report: Any, to_state: str) -> None:
             project=task.project, task_id=task.task_id, round_num=report.round_num,
             verdict=report.verdict, blockers=len(report.blockers), notes=len(report.notes),
             to_state=to_state, planner_pane=pane, planner_session=session,
-            current_pane=(os.environ.get("HERDR_PANE_ID") or "").strip(),
+            current_pane=current_pane_from_env(),
         )
     except Exception:
         pass
@@ -596,7 +600,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
             command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
-            command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "subprocess", "container"), default="auto")
+            command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "tmux", "subprocess", "container"), default="auto")
             command.add_argument("--pool", action="store_true", help="Launch into a free pre-split pane in the configured executor pool tab")
             command.add_argument("--pool-tab", default=None, help="Tab label substring for executor pool (default: $PITLOOP_POOL_TAB or executor-sessions)")
             command.add_argument("--pool-session", default=None, help="Herdr session name(s) to scope the executor pool (comma-separated; default: defaults.pool_session or $PITLOOP_POOL_SESSION)")
@@ -606,6 +610,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--direction", choices=("right", "down"), default="right")
             command.add_argument("--workspace", help="Optional Herdr workspace ID")
             command.add_argument("--herdr-session", help="Optional named Herdr session (e.g. work)")
+            command.add_argument("--tmux-session", help="Optional running tmux session for --backend tmux (default: the current session)")
+            command.add_argument("--tmux-mode", choices=("split", "window"), default="split", help="Open the tmux worker as a split pane or a new window")
             command.add_argument("--wait", action="store_true", help="Wait for subprocess exit")
             command.add_argument("--dry-run", action="store_true", help="Print launch plan without starting")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -1221,6 +1227,42 @@ def _tasks(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 
+def _reconcile_dead_tmux_panes(db_path: Path, state_path: Path) -> None:
+    """Fail running tasks whose tmux pane is gone; do nothing when tmux cannot answer."""
+    with _open_machine(db_path, state_path) as machine:
+        tmux_tasks = [
+            t for t in machine.list_tasks(include_archived=False)
+            if t.backend == "tmux" and t.herdr_pane_id
+        ]
+        if not tmux_tasks:
+            return
+        live = list_tmux_live_pane_ids()
+        if live is None:
+            return
+        for task in tmux_tasks:
+            if task.herdr_pane_id in live:
+                continue
+            dead_pane = task.herdr_pane_id
+            if task.state == "running":
+                record_diagnostic(
+                    "dead_pane_reconcile",
+                    f"no live process in tmux pane {dead_pane}",
+                    command="reconcile",
+                    project=task.project,
+                    task_id=task.task_id,
+                )
+                machine.transition_task(
+                    task.project, task.task_id, "failed", source="reconcile:tmux",
+                    reason=f"no live process in tmux pane {dead_pane} (exited or closed)",
+                    herdr_pane_id="", herdr_state="closed",
+                )
+            else:
+                machine.transition_task(
+                    task.project, task.task_id, task.state, source="reconcile:tmux",
+                    herdr_pane_id="", herdr_state="closed",
+                )
+
+
 def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
     """Reap stale containers (even without Herdr) and reconcile vanished Herdr panes."""
     if not db_path.exists():
@@ -1234,14 +1276,16 @@ def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
             }
             reap_stale_containers(active_tasks=active_keys)
 
+    _reconcile_dead_tmux_panes(db_path, state_path)
+
     live_pane_ids = list_all_live_pane_ids()
     if live_pane_ids is None:
         return
     live_agent_panes = {agent.pane_id for agent in list_herdr_agents()}
     with _open_machine(db_path, state_path) as machine:
         for task in machine.list_tasks(include_archived=False):
-            if not task.herdr_pane_id:
-                continue
+            if not task.herdr_pane_id or task.backend == "tmux":
+                continue  # tmux panes are not Herdr panes; _reconcile_dead_tmux_panes owns them
             if task.state == "running" and task.herdr_pane_id not in live_agent_panes:
                 dead_pane = task.herdr_pane_id
                 record_diagnostic(
@@ -1348,7 +1392,7 @@ def _use(arguments: argparse.Namespace) -> int:
 
 def _planner_pane_line(prompt_path: Path) -> None:
     """Tell the executor which pane owns it, unless the prompt already names it."""
-    pane_id = (os.environ.get("HERDR_PANE_ID") or "").strip()
+    pane_id = current_pane_from_env()
     if not pane_id or not prompt_path.is_file():
         return
     text = prompt_path.read_text(encoding="utf-8")
@@ -2442,6 +2486,11 @@ def _run(arguments: argparse.Namespace) -> int:
             mode=arguments.herdr_mode,
             direction=arguments.direction,
         )
+        tmux_backend = TmuxBackend(
+            session_name=getattr(arguments, "tmux_session", None),
+            mode=getattr(arguments, "tmux_mode", "split"),
+            direction=getattr(arguments, "direction", "right"),
+        )
         try:
             backend = select_backend(
                 preferred_backend,
@@ -2450,12 +2499,14 @@ def _run(arguments: argparse.Namespace) -> int:
                 subprocess_backend=SubprocessBackend(),
                 inplace_backend=InPlaceBackend(),
                 container_backend=ContainerBackend(cfg.container),
+                tmux_backend=tmux_backend,
             )
         except TypeError:
             backend = select_backend(
                 preferred_backend,
                 herdr_backend=herdr_backend,
                 subprocess_backend=SubprocessBackend(),
+                tmux_backend=tmux_backend,
             )
 
         from .containers import ContainerBackend as _RealContainerBackend

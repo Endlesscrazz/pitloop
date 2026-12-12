@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -328,6 +329,177 @@ class HerdrBackend(RuntimeBackend):
             backend=self.name,
             pane_id=pane_id,
             message=f"Started task {task_id} in pane {pane_id} with {launch_method}.",
+        )
+
+_TMUX_PANE_ID = re.compile(r"^%[0-9]+$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TMUX_FORWARD_PREFIXES = ("OCX_", "PITLOOP_")
+
+
+def tmux_forwarded_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Pick the OCX_*/PITLOOP_* variables a tmux pane must receive (new panes do not inherit ours)."""
+    return {
+        name: str(value)
+        for name, value in env.items()
+        if name.startswith(_TMUX_FORWARD_PREFIXES) and _ENV_NAME.match(name)
+    }
+
+
+def build_tmux_shell_command(plan: LaunchPlan, extra_env: Mapping[str, str] | None = None) -> str:
+    """Return one `sh -c` line that cds, sets the forwarded env, and execs the harness.
+
+    Every value is quoted with shlex.quote, so spaces, quotes, `$`, and newlines stay literal.
+    """
+    forwarded = tmux_forwarded_env({**(extra_env or {}), **plan.env})
+    assignments = [f"{name}={shlex.quote(value)}" for name, value in sorted(forwarded.items())]
+    argv = [shlex.quote(token) for token in plan.argv]
+    inner = f"cd {shlex.quote(plan.cwd)} && exec env {' '.join([*assignments, *argv])}"
+    return f"sh -c {shlex.quote(inner)}"
+
+
+def list_tmux_live_pane_ids(
+    *, runner: Callable[..., Any] = subprocess.run, timeout_sec: float = 3.0,
+    env: Mapping[str, str] | None = None,
+) -> set[str] | None:
+    """Return live (not dead) tmux pane ids on the server, or None when tmux cannot answer."""
+    try:
+        result = runner(
+            ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"],
+            capture_output=True, text=True, timeout=timeout_sec,
+            **({} if env is None else {"env": dict(env)}),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    live: set[str] = set()
+    for line in str(result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and _TMUX_PANE_ID.match(parts[0]) and parts[1] == "0":
+            live.add(parts[0])
+    return live
+
+
+class TmuxBackend(RuntimeBackend):
+    """Start a harness in a new tmux pane (split) or window and verify the pane is alive."""
+
+    name = "tmux"
+
+    def __init__(
+        self,
+        *,
+        runner: Callable[..., Any] = subprocess.run,
+        which: Callable[[str], str | None] = shutil.which,
+        env: Mapping[str, str] | None = None,
+        session_name: str | None = None,
+        mode: Literal["split", "window"] = "split",
+        direction: Literal["right", "down"] = "right",
+        timeout_sec: float = 15.0,
+    ) -> None:
+        if mode not in ("split", "window"):
+            raise ValueError(f"Unknown tmux mode: {mode!r}")
+        if direction not in ("right", "down"):
+            raise ValueError(f"Unknown tmux direction: {direction!r}")
+        self._runner = runner
+        self._which = which
+        self._env = dict(os.environ if env is None else env)
+        self.session_name = (session_name or "").strip() or None
+        self.mode = mode
+        self.direction = direction
+        self.timeout_sec = timeout_sec
+
+    def _run(self, command: list[str]) -> Any:
+        try:
+            return self._runner(
+                command, capture_output=True, text=True, timeout=self.timeout_sec, env=self._env,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise BackendError(f"tmux command failed: {error}") from error
+
+    @staticmethod
+    def _failure_reason(result: Any) -> str:
+        return (
+            (result.stderr or "").strip()
+            or (result.stdout or "").strip()
+            or f"exit code {result.returncode}"
+        )
+
+    def is_available(self) -> bool:
+        if self._which("tmux") is None:
+            return False
+        if (self._env.get("TMUX") or "").strip():
+            return True
+        if self.session_name is None:
+            return False
+        try:
+            return self._run(["tmux", "has-session", "-t", self.session_name]).returncode == 0
+        except BackendError:
+            return False
+
+    def pane_alive(self, pane_id: str) -> bool:
+        """Return True when `display-message` finds the pane and it has not exited."""
+        if not _TMUX_PANE_ID.match(pane_id or ""):
+            return False
+        try:
+            probe = self._run([
+                "tmux", "display-message", "-p", "-t", pane_id, "#{pane_id} #{pane_dead}",
+            ])
+        except BackendError:
+            return False
+        if probe.returncode != 0:
+            return False
+        parts = str(probe.stdout or "").split()
+        return len(parts) >= 2 and parts[0] == pane_id and parts[1] == "0"
+
+    def live_pane_ids(self) -> set[str] | None:
+        """List every live pane on the tmux server (None when tmux cannot answer)."""
+        return list_tmux_live_pane_ids(
+            runner=lambda command, **kwargs: self._run(command), timeout_sec=self.timeout_sec,
+        )
+
+    def _create_command(self, plan: LaunchPlan, task_id: str) -> list[str]:
+        # The pane must write back to the same workspace profile's database.
+        shell_command = build_tmux_shell_command(plan, worker_profile_env())
+        if self.mode == "window":
+            label = re.sub(r"[^A-Za-z0-9_.-]", "-", task_id)[:32] or "task"
+            command = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-n", label]
+            if self.session_name:
+                command.extend(["-t", f"{self.session_name}:"])
+        else:
+            command = [
+                "tmux", "split-window", "-d", "-P", "-F", "#{pane_id}",
+                "-h" if self.direction == "right" else "-v",
+            ]
+            if self.session_name:
+                command.extend(["-t", f"{self.session_name}:"])
+        command.extend(["-c", plan.cwd, shell_command])
+        return command
+
+    def launch(
+        self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+    ) -> BackendHandle:
+        """Create the pane with the forwarded env, then probe it before reporting success."""
+        created = self._run(self._create_command(plan, task_id))
+        if created.returncode != 0:
+            raise BackendError(f"tmux pane creation failed: {self._failure_reason(created)}")
+        pane_id = str(created.stdout or "").strip()
+        if not _TMUX_PANE_ID.match(pane_id):
+            raise BackendError(f"tmux pane creation returned no valid pane ID: {pane_id!r}")
+        if not self.pane_alive(pane_id):
+            live = self.live_pane_ids()
+            if live is None or pane_id not in live:
+                try:
+                    self._run(["tmux", "kill-pane", "-t", pane_id])
+                except BackendError:
+                    pass
+                raise BackendError(
+                    f"No live {plan.herdr_kind} process in tmux pane {pane_id} after launch "
+                    "(the command exited at once; check the harness binary and its arguments)."
+                )
+        return BackendHandle(
+            backend=self.name,
+            pane_id=pane_id,
+            message=f"Started task {task_id} in tmux pane {pane_id}.",
         )
 
 
@@ -739,9 +911,18 @@ def select_backend(
     subprocess_backend: SubprocessBackend | None = None,
     inplace_backend: InPlaceBackend | None = None,
     container_backend: RuntimeBackend | None = None,
+    tmux_backend: TmuxBackend | None = None,
 ) -> RuntimeBackend:
-    if preferred not in ("auto", "inplace", "pool", "herdr", "subprocess", "container"):
+    if preferred not in ("auto", "inplace", "pool", "herdr", "tmux", "subprocess", "container"):
         raise ValueError(f"Unknown backend: {preferred!r}")
+    if preferred == "tmux":
+        tmux = tmux_backend if tmux_backend is not None else TmuxBackend()
+        if not tmux.is_available():
+            raise BackendError(
+                "tmux is unavailable. Run inside a tmux session, pass --tmux-session <name> "
+                "for a running session, or select another backend."
+            )
+        return tmux
     if preferred == "container":
         if container_backend is None:
             from .containers import ContainerBackend

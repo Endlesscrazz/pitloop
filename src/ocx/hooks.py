@@ -122,6 +122,106 @@ def classify_claude_hook(
 _NOTIFY_STATES = frozenset({"ready_to_merge", "needs_you", "failed"})
 
 
+def _is_tmux_pane(pane: str) -> bool:
+    """tmux pane ids look like `%12`; Herdr ids look like `w1:p2`."""
+    return (pane or "").strip().startswith("%")
+
+
+def _own_panes(env: Mapping[str, str]) -> frozenset[str]:
+    """Pane ids this process runs in (Herdr or tmux); used to stop self-pings."""
+    return frozenset(
+        value for value in (
+            (env.get("HERDR_PANE_ID") or "").strip(),
+            (env.get("TMUX_PANE") or "").strip(),
+        ) if value
+    )
+
+
+def current_pane_from_env(env: Mapping[str, str] | None = None) -> str:
+    """Return the pane this process runs in: HERDR_PANE_ID first, then TMUX_PANE."""
+    source = os.environ if env is None else env
+    return (source.get("HERDR_PANE_ID") or "").strip() or (source.get("TMUX_PANE") or "").strip()
+
+
+def _is_executor_env(env: Mapping[str, str]) -> bool:
+    return (env.get("OCX_ROLE") or "").strip().lower() == "executor"
+
+
+def _tmux_send_prompt(pane: str, message: str, runner: Callable[..., Any] | None = None) -> bool:
+    """Type `message` literally into a tmux pane, then press Enter."""
+    run = runner or subprocess.run
+    typed = run(
+        ["tmux", "send-keys", "-t", pane, "-l", message],
+        capture_output=True, text=True, timeout=5,
+    )
+    if getattr(typed, "returncode", 1) != 0:
+        return False
+    submitted = run(
+        ["tmux", "send-keys", "-t", pane, "Enter"],
+        capture_output=True, text=True, timeout=5,
+    )
+    return getattr(submitted, "returncode", 1) == 0
+
+
+def _tmux_pane_is_idle(pane: str, *, runner: Callable[..., Any] | None = None) -> bool:
+    """tmux reports no agent status, so a live (not dead) pane counts as ready for input."""
+    try:
+        result = (runner or subprocess.run)(
+            ["tmux", "display-message", "-p", "-t", pane, "#{pane_id} #{pane_dead}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        parts = str(getattr(result, "stdout", "") or "").split()
+        return len(parts) >= 2 and parts[0] == pane and parts[1] == "0"
+    except Exception:
+        return False
+
+
+def _send_planner_prompt(
+    pane: str, session: str, message: str, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Wake a planner pane: tmux `send-keys` for `%N` panes, `herdr agent prompt` otherwise."""
+    if _is_tmux_pane(pane):
+        return _tmux_send_prompt(pane.strip(), message, runner=runner)
+    return _send_herdr_prompt(pane, session, message, runner=runner)
+
+
+def _pane_is_idle(
+    pane: str, session: str = "", *, runner: Callable[..., Any] | None = None,
+) -> bool:
+    if _is_tmux_pane(pane):
+        return _tmux_pane_is_idle(pane.strip(), runner=runner)
+    return _herdr_pane_is_idle(pane, session, runner=runner)
+
+
+def notify_planner_message(
+    message: str,
+    env: Mapping[str, str],
+    *,
+    runner: Callable[..., Any] | None = None,
+    fallback_owner: tuple[str, str] | None = None,
+) -> bool:
+    """Send `message` to the owning planner pane (Herdr or tmux); never raises, never self-pings.
+
+    The env address wins; when it is absent, the address persisted on the task
+    (`fallback_owner` = pane, session) is used.
+    """
+    try:
+        planner_pane = (env.get("OCX_PLANNER_PANE") or "").strip()
+        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
+        if not planner_pane and fallback_owner:
+            planner_pane = (fallback_owner[0] or "").strip()
+            session = (fallback_owner[1] or "").strip()
+        if not planner_pane or planner_pane in _own_panes(env):
+            return False
+        if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
+            return False
+        return _send_planner_prompt(planner_pane, session, message, runner=runner)
+    except Exception:
+        return False
+
+
 def notify_planner_pane(
     action: HookAction,
     env: Mapping[str, str],
@@ -129,35 +229,15 @@ def notify_planner_pane(
     runner: Callable[..., Any] | None = None,
     fallback_owner: tuple[str, str] | None = None,
 ) -> bool:
-    """Ping the owning planner pane through herdr; never raises, never self-pings.
-
-    The env address wins; when it is absent, the address persisted on the task
-    (`fallback_owner` = pane, session) is used.
-    """
+    """Ping the owning planner pane for a lifecycle transition; never raises, never self-pings."""
     try:
         if action.to_state not in _NOTIFY_STATES:
             return False
-        planner_pane = (env.get("OCX_PLANNER_PANE") or "").strip()
-        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
-        if not planner_pane and fallback_owner:
-            planner_pane = (fallback_owner[0] or "").strip()
-            session = (fallback_owner[1] or "").strip()
-        if not planner_pane or planner_pane == (env.get("HERDR_PANE_ID") or "").strip():
-            return False
-        if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
-            return False
-        command = ["herdr"]
-        if session:
-            command.extend(["--session", session])
         reason = (action.reason or "").strip()
         message = f"[pitloop] {action.project}/{action.task_id} -> {action.to_state}"
         if reason:
             message += f" ({reason})"
-        command.extend(["agent", "prompt", planner_pane, message])
-        result = (runner or subprocess.run)(
-            command, capture_output=True, text=True, timeout=5,
-        )
-        return getattr(result, "returncode", 1) == 0
+        return notify_planner_message(message, env, runner=runner, fallback_owner=fallback_owner)
     except Exception:
         return False
 
@@ -212,12 +292,19 @@ def _herdr_pane_is_idle(
 
 
 def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, str]:
-    """Return (pane, session) of the planner from env; an explicit OCX_PLANNER_* address wins."""
+    """Return (pane, session) of the planner from env.
+
+    Order: explicit OCX_PLANNER_*, then HERDR_PANE_ID/HERDR_SESSION, then TMUX_PANE.
+    """
     source = os.environ if env is None else env
     pane = (source.get("OCX_PLANNER_PANE") or "").strip()
     if pane:
         return pane, (source.get("OCX_PLANNER_SESSION") or "").strip()
-    return (source.get("HERDR_PANE_ID") or "").strip(), (source.get("HERDR_SESSION") or "").strip()
+    herdr_pane = (source.get("HERDR_PANE_ID") or "").strip()
+    if herdr_pane:
+        return herdr_pane, (source.get("HERDR_SESSION") or "").strip()
+    # tmux pane ids are unique per server, so no session is needed to address them.
+    return (source.get("TMUX_PANE") or "").strip(), ""
 
 
 def resolve_review_planner(task: Any, env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -410,8 +497,9 @@ def flush_pending_planner_pings(
         target_pane = (pane_id or "").strip()
         target_session = (session or "").strip()
         idle_fn = is_pane_idle_fn or (
-            lambda pid, sess: _herdr_pane_is_idle(pid, sess, runner=runner)
+            lambda pid, sess: _pane_is_idle(pid, sess, runner=runner)
         )
+        own_panes = _own_panes(environment) if _is_executor_env(environment) else frozenset()
         idle_cache: dict[tuple[str, str], bool] = {}
         to_deliver: list[dict[str, Any]] = []
         with _pending_queue_lock(target_queue):
@@ -424,6 +512,8 @@ def flush_pending_planner_pings(
                     continue
                 e_pane = entry["pane_id"]
                 e_sess = entry["session"] or target_session
+                if _is_tmux_pane(e_pane) and e_pane in own_panes:
+                    continue  # an executor never types into its own pane
                 if target_pane and e_pane != target_pane:
                     remaining.append(entry)
                     continue
@@ -452,7 +542,7 @@ def flush_pending_planner_pings(
             if _pending_ping_is_stale(entry, environment):
                 continue
             try:
-                if _send_herdr_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
+                if _send_planner_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
                     delivered += 1
                 else:
                     failed.append(entry)
@@ -568,6 +658,8 @@ def notify_planner_review_verdict(
         environment = os.environ if env is None else env
         if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
+        if _is_tmux_pane(pane) and _is_executor_env(environment) and pane in _own_panes(environment):
+            return False  # an executor never types into its own pane
         session = (planner_session or "").strip()
         message = (
             f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
@@ -575,7 +667,7 @@ def notify_planner_review_verdict(
         )
         if pane == (current_pane or "").strip():
             idle_fn = is_pane_idle_fn or (
-                lambda pane_id, session_name: _herdr_pane_is_idle(pane_id, session_name)
+                lambda pane_id, session_name: _pane_is_idle(pane_id, session_name)
             )
             try:
                 idle = bool(idle_fn(pane, session))
@@ -594,7 +686,7 @@ def notify_planner_review_verdict(
                     if enqueued and should_spawn:
                         _spawn_pending_ping_flusher(pane, session, target_queue, environment)
                 return False
-        return _send_herdr_prompt(pane, session, message, runner=runner)
+        return _send_planner_prompt(pane, session, message, runner=runner)
     except Exception:
         return False
 
