@@ -977,11 +977,12 @@ SOCK_B = "/run/tmux/server-b.sock"
 
 
 class FakeTmux:
-    """Fake tmux for hook tests: panes map id -> (dead flag, foreground command)."""
+    """Fake tmux for hook tests: panes map id -> (dead flag, foreground command[, @pitloop_planner])."""
 
-    def __init__(self, panes=None, fail=None):
+    def __init__(self, panes=None, fail=None, fail_enter=False):
         self.panes = dict(panes or {})
         self.fail = fail or {}
+        self.fail_enter = fail_enter
         self.calls = []
 
     @staticmethod
@@ -1003,13 +1004,23 @@ class FakeTmux:
         sub = args[0]
         if sub in self.fail:
             return subprocess.CompletedProcess([], 1, stdout="", stderr="no")
+        if sub == "send-keys" and self.fail_enter and args[-1] == "Enter":
+            return subprocess.CompletedProcess([], 1, stdout="", stderr="no")
         if sub == "display-message":
             pane = args[args.index("-t") + 1]
             if pane not in self.panes:
                 return subprocess.CompletedProcess([], 1, stdout="", stderr="can't find pane")
-            dead, name = self.panes[pane]
-            return subprocess.CompletedProcess([], 0, stdout=f"{pane} {dead} {name}\n")
+            entry = self.panes[pane]
+            dead, name = entry[0], entry[1]
+            option = entry[2] if len(entry) > 2 else ""
+            out = (args[-1].replace("#{pane_id}", pane).replace("#{pane_dead}", str(dead))
+                   .replace("#{@pitloop_planner}", option).replace("#{pane_current_command}", name))
+            return subprocess.CompletedProcess([], 0, stdout=out + "\n")
         return subprocess.CompletedProcess([], 0, stdout="")
+
+
+def live(*panes, command="claude", option=""):
+    return {pane: (0, command, option) for pane in panes}
 
 
 def replace_action(origin):
@@ -1018,12 +1029,11 @@ def replace_action(origin):
         herdr_pane_id=None, herdr_state=None, origin_pane_id=origin)
 
 
-def live(*panes, command="claude"):
-    return {pane: (0, command) for pane in panes}
-
-
 def _ok(*_args, **_kwargs):
     return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+
+PLANNER = {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_A}
 
 
 class TmuxPlannerWakeTests(unittest.TestCase):
@@ -1056,6 +1066,22 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.assertEqual(planner_owner_from_env({"TMUX": f"{SOCK_A},9,0"}), ("", ""))
         self.assertEqual(planner_owner_from_env({}), ("", ""))
 
+    def test_explicit_tmux_planner_pane_without_session_takes_the_ambient_server(self):
+        from ocx.hooks import planner_owner_from_env
+
+        for socket in (SOCK_A, SOCK_B):  # the same %1 resolves to whichever server runs the planner
+            with self.subTest(socket=socket):
+                self.assertEqual(
+                    planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "TMUX": f"{socket},9,0"}),
+                    ("%1", socket))
+        self.assertEqual(planner_owner_from_env({"OCX_PLANNER_PANE": "%1"}), ("%1", ""))
+        self.assertEqual(
+            planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_B,
+                                    "TMUX": f"{SOCK_A},9,0"}), ("%1", SOCK_B))
+        self.assertEqual(  # a Herdr pane never takes a tmux socket
+            planner_owner_from_env({"OCX_PLANNER_PANE": "w1:p2", "TMUX": f"{SOCK_A},9,0"}),
+            ("w1:p2", ""))
+
     def test_resolve_review_planner_prefers_persisted_then_tmux_env(self):
         from types import SimpleNamespace
         from ocx.hooks import resolve_review_planner
@@ -1086,8 +1112,6 @@ class TmuxPlannerWakeTests(unittest.TestCase):
                 action = classify_claude_hook(payload, env)
                 self.assertEqual(action.origin_pane_id, f"%10@{SOCK_A}")
                 self.assertIsNone(action.herdr_pane_id)
-        no_socket = classify_claude_hook({"hook_event_name": "Stop"}, {**env, "TMUX": ""})
-        self.assertEqual(no_socket.origin_pane_id, "%10")
         herdr_first = classify_claude_hook(
             {"hook_event_name": "Stop"}, {**env, "HERDR_PANE_ID": "w1:p5"})
         self.assertEqual((herdr_first.origin_pane_id, herdr_first.herdr_pane_id), ("w1:p5", "w1:p5"))
@@ -1095,18 +1119,14 @@ class TmuxPlannerWakeTests(unittest.TestCase):
             {"hook_event_name": "Stop"}, {k: v for k, v in env.items() if k != "TMUX_PANE"}
         ).origin_pane_id)
 
-    def test_origin_is_aligned_with_the_stored_address_form(self):
-        from types import SimpleNamespace
-        from ocx.hooks import _align_tmux_origin
-
-        action = replace_action(origin=f"%10@{SOCK_A}")
-        self.assertEqual(
-            _align_tmux_origin(action, SimpleNamespace(herdr_pane_id="%10")).origin_pane_id, "%10")
-        for stored in (f"%10@{SOCK_A}", f"%10@{SOCK_B}", "%11", "w1:p2", None):
-            with self.subTest(stored=stored):
-                self.assertEqual(
-                    _align_tmux_origin(action, SimpleNamespace(herdr_pane_id=stored)).origin_pane_id,
-                    f"%10@{SOCK_A}")
+    def test_hooks_with_an_ambiguous_bare_tmux_origin_are_ignored(self):
+        env = {"OCX_ROLE": "executor", "OCX_PROJECT": "p", "OCX_TASK_ID": "t", "TMUX_PANE": "%10"}
+        for tmux_value in (None, "", "relative,1,0"):
+            with self.subTest(tmux=tmux_value):
+                scoped = dict(env) if tmux_value is None else {**env, "TMUX": tmux_value}
+                for payload in ({"hook_event_name": "Stop"},
+                                {"hook_event_name": "SessionEnd", "reason": "other"}):
+                    self.assertIsNone(classify_claude_hook(payload, scoped))
 
     # ---- sending -------------------------------------------------------------------
     def test_notify_checks_the_pane_then_types_literally_then_presses_enter(self):
@@ -1114,24 +1134,47 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
         tmux = FakeTmux(live("%1"))
         message = "[pitloop] demo/t1 -> needs_you (it's $(x) \"q\")"
-        self.assertTrue(notify_planner_message(
-            message, {"OCX_PLANNER_PANE": "%1", "TMUX_PANE": "%2"}, runner=tmux))
-        self.assertEqual(tmux.calls[0][:5], ["tmux", "display-message", "-p", "-t", "%1"])
-        self.assertEqual(tmux.calls[1], ["tmux", "send-keys", "-t", "%1", "-l", message])
-        self.assertEqual(tmux.calls[2], ["tmux", "send-keys", "-t", "%1", "Enter"])
+        self.assertTrue(notify_planner_message(message, {**PLANNER, "TMUX_PANE": "%2"}, runner=tmux))
+        self.assertEqual(tmux.calls[0][:6], ["tmux", "-S", SOCK_A, "display-message", "-p", "-t"])
+        self.assertEqual(tmux.calls[1], ["tmux", "-S", SOCK_A, "send-keys", "-t", "%1", "-l", message])
+        self.assertEqual(tmux.calls[2], ["tmux", "-S", SOCK_A, "send-keys", "-t", "%1", "Enter"])
 
-    def test_socket_session_targets_that_server_and_other_sessions_are_ignored(self):
+    def test_delivery_without_an_explicit_server_socket_is_refused(self):
+        from ocx.hooks import notify_planner_message, notify_planner_pane
+
+        for env in (
+            {"OCX_PLANNER_PANE": "%1"},
+            {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "side"},  # a name, not a socket path
+            {"OCX_PLANNER_PANE": "%1", "TMUX": f"{SOCK_A},1,0"},  # the executor's server is not the planner's
+        ):
+            with self.subTest(env=env):
+                tmux = FakeTmux(live("%1"))
+                self.assertFalse(notify_planner_message("hi", env, runner=tmux))
+                self.assertFalse(notify_planner_pane(self.action(), env, runner=tmux))
+                self.assertEqual(tmux.calls, [])
+
+    def test_persisted_owner_supplies_the_server_for_an_env_pane_without_one(self):
         from ocx.hooks import notify_planner_message
 
         tmux = FakeTmux(live("%1"))
         self.assertTrue(notify_planner_message(
-            "hi", {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_B}, runner=tmux))
+            "hi", {"OCX_PLANNER_PANE": "%1"}, runner=tmux, fallback_owner=("%1", SOCK_B)))
         self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK_B] for call in tmux.calls))
+        other = FakeTmux(live("%1"))
+        self.assertFalse(notify_planner_message(  # a different persisted pane says nothing about this one
+            "hi", {"OCX_PLANNER_PANE": "%1"}, runner=other, fallback_owner=("%2", SOCK_B)))
+        self.assertEqual(other.calls, [])
+
+    def test_two_servers_with_the_same_pane_id_only_the_named_server_is_touched(self):
+        from ocx.hooks import notify_planner_message, planner_owner_from_env
+
+        # Planner side: the same explicit %1 resolves against the planner's own server.
+        pane, session = planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "TMUX": f"{SOCK_B},1,0"})
         tmux = FakeTmux(live("%1"))
         self.assertTrue(notify_planner_message(
-            "hi", {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "side"}, runner=tmux))
-        self.assertTrue(all(call[:2] == ["tmux", "display-message"] or call[:2] == ["tmux", "send-keys"]
-                            for call in tmux.calls))
+            "hi", {"OCX_PLANNER_PANE": pane, "OCX_PLANNER_SESSION": session,
+                   "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}, runner=tmux))
+        self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK_B] for call in tmux.calls))
 
     def test_notify_keeps_herdr_path_for_herdr_panes(self):
         from ocx.hooks import notify_planner_message
@@ -1142,48 +1185,80 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         runner.assert_called_once()
         self.assertEqual(runner.call_args.args[0], ["herdr", "--session", "side", "agent", "prompt", "w1:p2", "hi"])
 
-    def test_shell_dead_missing_or_unknown_panes_are_never_typed_into(self):
+    def test_only_recognised_coding_agents_receive_text(self):
         from ocx.hooks import notify_planner_message, notify_planner_pane
 
-        cases = {}
-        for shell in ("sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "login",
-                      "-zsh", "-bash", "/bin/zsh", "ZSH"):
-            cases[f"shell {shell}"] = {"%1": (0, shell)}
-        cases["dead"] = {"%1": (1, "claude")}
-        cases["missing"] = {}
-        cases["unknown command"] = {"%1": (0, "")}
-        for label, panes in cases.items():
-            with self.subTest(label=label):
-                tmux = FakeTmux(panes)
-                env = {"OCX_PLANNER_PANE": "%1"}
-                self.assertFalse(notify_planner_message("hi", env, runner=tmux))
-                self.assertFalse(notify_planner_pane(self.action(), env, runner=tmux))
+        refused = (
+            "pwsh", "pwsh-preview", "nu", "ssh", "vim", "nvim", "emacs", "less", "top", "htop", "python3",
+            "node", "2.1.5", "herdr", "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh",
+            "login", "-zsh", "/bin/zsh", "ZSH", "claude-evil", "myclaude", "",
+        )
+        for command in refused:
+            with self.subTest(command=command):
+                tmux = FakeTmux({"%1": (0, command)})
+                self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+                self.assertFalse(notify_planner_pane(self.action(), PLANNER, runner=tmux))
                 self.assertEqual(tmux.sends(), [])
+        for command in ("claude", "codex", "agy", "gemini", "Claude", "/usr/local/bin/claude"):
+            with self.subTest(command=command):
+                tmux = FakeTmux({"%1": (0, command)})
+                self.assertTrue(notify_planner_message("hi", PLANNER, runner=tmux))
+                self.assertEqual(len(tmux.sends()), 2)
 
-    def test_agent_foreground_commands_are_accepted(self):
+    def test_explicit_pane_option_opts_in_an_agent_with_another_name(self):
         from ocx.hooks import notify_planner_message
 
-        for command in ("claude", "node", "2.1.5", "codex", "python3", "herdr"):
+        for command in ("2.1.5", "node", "weird-agent"):
             with self.subTest(command=command):
-                tmux = FakeTmux(live("%1", command=command))
-                self.assertTrue(notify_planner_message("hi", {"OCX_PLANNER_PANE": "%1"}, runner=tmux))
-                self.assertEqual(len(tmux.sends()), 2)
+                tmux = FakeTmux(live("%1", command=command, option="1"))
+                self.assertTrue(notify_planner_message("hi", PLANNER, runner=tmux))
+        for option in ("0", "yes", "true"):
+            with self.subTest(option=option):
+                tmux = FakeTmux(live("%1", command="node", option=option))
+                self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+                self.assertEqual(tmux.sends(), [])
+        tmux = FakeTmux({"%1": (1, "claude", "1")})  # a dead pane is never a recipient
+        self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+        self.assertEqual(tmux.sends(), [])
+
+    def test_missing_pane_is_never_typed_into(self):
+        from ocx.hooks import notify_planner_message
+
+        tmux = FakeTmux({})
+        self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+        self.assertEqual(tmux.sends(), [])
+
+    def test_probe_asks_for_the_option_and_the_command_in_one_query(self):
+        from ocx.hooks import notify_planner_message
+
+        tmux = FakeTmux(live("%1"))
+        notify_planner_message("hi", PLANNER, runner=tmux)
+        self.assertEqual(
+            tmux.calls[0][-1], "#{pane_id}\t#{pane_dead}\t#{@pitloop_planner}\t#{pane_current_command}")
 
     def test_enter_is_not_sent_when_typing_fails(self):
         from ocx.hooks import notify_planner_message
 
         tmux = FakeTmux(live("%1"), fail={"send-keys": True})
-        self.assertFalse(notify_planner_message("hi", {"OCX_PLANNER_PANE": "%1"}, runner=tmux))
+        self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
         self.assertEqual(len(tmux.sends()), 1)
+
+    def test_failed_enter_after_successful_typing_reports_failure(self):
+        from ocx.hooks import notify_planner_message, notify_planner_pane
+
+        tmux = FakeTmux(live("%1"), fail_enter=True)
+        self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+        self.assertEqual([call[-1] for call in tmux.sends()], ["hi", "Enter"])
+        tmux = FakeTmux(live("%1"), fail_enter=True)
+        self.assertFalse(notify_planner_pane(self.action(), PLANNER, runner=tmux))
+        self.assertEqual(len(tmux.sends()), 2)
 
     def test_self_ping_prevention_is_socket_aware(self):
         from ocx.hooks import notify_planner_message, notify_planner_pane
 
         suppressed = (
-            {"OCX_PLANNER_PANE": "%1", "TMUX_PANE": "%1"},
-            {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_A, "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"},
-            {"OCX_PLANNER_PANE": "%1", "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"},  # planner server unknown
-            {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_A, "TMUX_PANE": "%1"},  # own server unknown
+            {**PLANNER, "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"},
+            {**PLANNER, "TMUX_PANE": "%1"},  # own server unknown
             {"OCX_PLANNER_PANE": "w1:p2", "HERDR_PANE_ID": "w1:p2"},
         )
         for env in suppressed:
@@ -1192,6 +1267,25 @@ class TmuxPlannerWakeTests(unittest.TestCase):
                 self.assertFalse(notify_planner_message("hi", env, runner=tmux))
                 self.assertFalse(notify_planner_pane(self.action(), env, runner=tmux))
                 self.assertEqual(tmux.calls, [])
+
+    def test_fallback_owner_matching_own_pane_and_socket_makes_no_calls(self):
+        from ocx.hooks import notify_planner_message, notify_planner_pane
+
+        env = {"TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
+        for name, send in (
+            ("pane", lambda tmux: notify_planner_pane(
+                self.action(), env, runner=tmux, fallback_owner=("%1", SOCK_A))),
+            ("message", lambda tmux: notify_planner_message(
+                "hi", env, runner=tmux, fallback_owner=("%1", SOCK_A))),
+        ):
+            with self.subTest(name=name):
+                tmux = FakeTmux(live("%1"))
+                self.assertFalse(send(tmux))
+                self.assertEqual(tmux.calls, [])
+        tmux = FakeTmux(live("%1"))  # same pane id, other server: delivered
+        self.assertTrue(notify_planner_pane(
+            self.action(), env, runner=tmux, fallback_owner=("%1", SOCK_B)))
+        self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK_B] for call in tmux.calls))
 
     def test_same_pane_id_on_another_server_is_not_a_self_ping(self):
         from ocx.hooks import notify_planner_message
@@ -1212,14 +1306,13 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.assertEqual(typed[:6], ["tmux", "-S", SOCK_A, "send-keys", "-t", "%1"])
         self.assertEqual(typed[-1], "[pitloop] demo/t1 -> ready_to_merge (done)")
         quiet = FakeTmux(live("%1"))
-        self.assertFalse(notify_planner_pane(
-            self.action("running"), {"OCX_PLANNER_PANE": "%1"}, runner=quiet))
+        self.assertFalse(notify_planner_pane(self.action("running"), PLANNER, runner=quiet))
         self.assertEqual(quiet.calls, [])
 
     def test_disable_flag_only_applies_without_injected_runner(self):
         from ocx.hooks import notify_planner_message
 
-        env = {"OCX_PLANNER_PANE": "%1", "OCX_DISABLE_PLANNER_NOTIFY": "1"}
+        env = {**PLANNER, "OCX_DISABLE_PLANNER_NOTIFY": "1"}
         with patch("ocx.hooks.subprocess.run") as real:
             self.assertFalse(notify_planner_message("hi", env))
             real.assert_not_called()
@@ -1229,10 +1322,10 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         from ocx.hooks import notify_planner_message
 
         self.assertFalse(notify_planner_message(
-            "hi", {"OCX_PLANNER_PANE": "%1"}, runner=Mock(side_effect=OSError("no tmux"))))
+            "hi", PLANNER, runner=Mock(side_effect=OSError("no tmux"))))
 
     # ---- queue / flush -------------------------------------------------------------
-    def queue_ping(self, pane="%1", session="", message="verdict"):
+    def queue_ping(self, pane="%1", session=SOCK_A, message="verdict"):
         from ocx.hooks import enqueue_pending_planner_ping
 
         self.assertTrue(enqueue_pending_planner_ping(pane, session, message, queue_path=self.queue))
@@ -1245,15 +1338,18 @@ class TmuxPlannerWakeTests(unittest.TestCase):
             runner=tmux, **kwargs)
 
     def test_flush_delivers_when_the_pane_runs_an_agent(self):
-        self.queue_ping(session=SOCK_A)
+        self.queue_ping()
         tmux = FakeTmux(live("%1"))
         self.assertEqual(self.flush(tmux), 1)
         self.assertEqual(tmux.subs(), ["display-message", "display-message", "send-keys", "send-keys"])
         self.assertEqual(tmux.sends()[0], ["tmux", "-S", SOCK_A, "send-keys", "-t", "%1", "-l", "verdict"])
         self.assertEqual(json.loads(self.queue.read_text()), [])
 
-    def test_flush_keeps_entries_for_shell_dead_or_missing_panes(self):
-        for label, panes in (("shell", {"%1": (0, "zsh")}), ("dead", {"%1": (1, "claude")}), ("missing", {})):
+    def test_flush_keeps_entries_for_unrecognised_dead_or_missing_panes(self):
+        for label, panes in (
+            ("shell", {"%1": (0, "zsh")}), ("pwsh", {"%1": (0, "pwsh")}), ("ssh", {"%1": (0, "ssh")}),
+            ("dead", {"%1": (1, "claude")}), ("missing", {}),
+        ):
             with self.subTest(label=label):
                 self.queue.unlink(missing_ok=True)
                 self.queue_ping()
@@ -1261,6 +1357,13 @@ class TmuxPlannerWakeTests(unittest.TestCase):
                 self.assertEqual(self.flush(tmux), 0)
                 self.assertEqual(tmux.sends(), [])
                 self.assertEqual(len(json.loads(self.queue.read_text())), 1)
+
+    def test_flush_never_types_into_a_server_less_entry(self):
+        self.queue_ping(session="")
+        tmux = FakeTmux(live("%1"))
+        self.assertEqual(self.flush(tmux, assume_idle=True), 0)
+        self.assertEqual(tmux.calls, [])
+        self.assertEqual(len(json.loads(self.queue.read_text())), 1)
 
     def test_flush_refuses_a_pane_that_turns_into_a_shell_after_the_idle_check(self):
         self.queue_ping()
@@ -1273,7 +1376,7 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.queue_ping("%1", message="mine")
         self.queue_ping("%2", message="theirs")
         tmux = FakeTmux(live("%1", "%2"))
-        env = {"OCX_ROLE": "executor", "TMUX_PANE": "%1"}
+        env = {"OCX_ROLE": "executor", "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
         self.assertEqual(self.flush(tmux, env, assume_idle=True), 1)
         self.assertEqual([call[call.index("-t") + 1] for call in tmux.sends()], ["%2", "%2"])
         self.assertEqual(json.loads(self.queue.read_text()), [])
@@ -1288,7 +1391,7 @@ class TmuxPlannerWakeTests(unittest.TestCase):
     def test_planner_flushing_its_own_pane_still_delivers(self):
         self.queue_ping("%1")
         tmux = FakeTmux(live("%1"))
-        env = {"OCX_ROLE": "planner", "TMUX_PANE": "%1"}
+        env = {"OCX_ROLE": "planner", "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
         self.assertEqual(self.flush(tmux, env, assume_idle=True), 1)
 
     def test_flush_mixed_herdr_and_tmux_entries_use_their_own_transport(self):
@@ -1296,7 +1399,7 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.queue_ping("w1:p2", "side", "herdr one")
         tmux = FakeTmux(live("%1"))
         self.assertEqual(self.flush(tmux, assume_idle=True), 2)
-        self.assertIn(["tmux", "send-keys", "-t", "%1", "-l", "tmux one"], tmux.calls)
+        self.assertIn(["tmux", "-S", SOCK_A, "send-keys", "-t", "%1", "-l", "tmux one"], tmux.calls)
         self.assertIn(["herdr", "--session", "side", "agent", "prompt", "w1:p2", "herdr one"], tmux.calls)
 
     # ---- review verdict ------------------------------------------------------------
@@ -1305,52 +1408,60 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
         args = dict(
             project="demo", task_id="t1", round_num=1, verdict="pass", blockers=0, notes=2,
-            to_state="ready_to_merge", planner_pane="%1", current_pane="%5", env={},
-            queue_path=self.queue, spawn_flusher=False)
+            to_state="ready_to_merge", planner_pane="%1", planner_session=SOCK_A, current_pane="%5",
+            env={}, queue_path=self.queue, spawn_flusher=False)
         args.update(overrides)
         return notify_planner_review_verdict(**args)
 
     def test_review_verdict_to_tmux_planner_sends_keys_with_the_planner_socket(self):
         tmux = FakeTmux(live("%1"))
-        self.assertTrue(self.verdict(runner=tmux, planner_session=SOCK_A))
+        self.assertTrue(self.verdict(runner=tmux))
         self.assertEqual(tmux.subs(), ["display-message", "send-keys", "send-keys"])
         self.assertIn("R1 PASS", tmux.sends()[0][-1])
         self.assertEqual(tmux.sends()[1][-3:], ["-t", "%1", "Enter"])
         self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK_A] for call in tmux.calls))
 
-    def test_review_verdict_to_a_shell_pane_is_not_typed(self):
-        tmux = FakeTmux({"%1": (0, "bash")})
-        self.assertFalse(self.verdict(runner=tmux))
-        self.assertEqual(tmux.sends(), [])
+    def test_review_verdict_to_an_unrecognised_pane_or_unknown_server_is_not_typed(self):
+        for command in ("bash", "pwsh", "ssh", "vim"):
+            with self.subTest(command=command):
+                tmux = FakeTmux({"%1": (0, command)})
+                self.assertFalse(self.verdict(runner=tmux))
+                self.assertEqual(tmux.sends(), [])
+        tmux = FakeTmux(live("%1"))
+        self.assertFalse(self.verdict(runner=tmux, planner_session=""))
+        self.assertEqual(tmux.calls, [])
 
     def test_review_verdict_in_planner_own_tmux_pane_checks_liveness_then_sends(self):
         tmux = FakeTmux(live("%1"))
+        env = {"TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
         with patch("ocx.hooks.subprocess.run", side_effect=tmux):
-            self.assertTrue(self.verdict(current_pane="%1", env={"TMUX_PANE": "%1"}))
+            self.assertTrue(self.verdict(current_pane="%1", env=env))
         self.assertEqual(tmux.subs(), ["display-message", "display-message", "send-keys", "send-keys"])
 
     def test_review_verdict_queues_when_own_tmux_pane_is_not_ready(self):
-        for label, panes in (("dead", {"%1": (1, "claude")}), ("shell", {"%1": (0, "zsh")}), ("gone", {})):
+        env = {"TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
+        for label, panes in (("dead", {"%1": (1, "claude")}), ("shell", {"%1": (0, "zsh")}),
+                             ("pwsh", {"%1": (0, "pwsh")}), ("gone", {})):
             with self.subTest(label=label):
                 self.queue.unlink(missing_ok=True)
                 tmux = FakeTmux(panes)
                 with patch("ocx.hooks.subprocess.run", side_effect=tmux):
-                    self.assertFalse(self.verdict(current_pane="%1", env={"TMUX_PANE": "%1"}))
+                    self.assertFalse(self.verdict(current_pane="%1", env=env))
                 self.assertEqual(tmux.sends(), [])
                 self.assertEqual(len(json.loads(self.queue.read_text())), 1)
 
     def test_review_verdict_never_types_into_an_executors_own_pane(self):
         tmux = FakeTmux(live("%1"))
         self.assertFalse(self.verdict(
-            current_pane="%1", env={"OCX_ROLE": "executor", "TMUX_PANE": "%1"}, runner=tmux))
+            current_pane="%1",
+            env={"OCX_ROLE": "executor", "TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}, runner=tmux))
         self.assertEqual(tmux.calls, [])
         self.assertFalse(self.queue.exists())
 
     def test_review_verdict_same_pane_id_on_another_server_is_sent_not_queued(self):
         tmux = FakeTmux(live("%1"))
         env = {"TMUX_PANE": "%1", "TMUX": f"{SOCK_A},1,0"}
-        self.assertTrue(self.verdict(
-            current_pane="%1", planner_session=SOCK_B, env=env, runner=tmux))
+        self.assertTrue(self.verdict(current_pane="%1", planner_session=SOCK_B, env=env, runner=tmux))
         self.assertTrue(all(call[:3] == ["tmux", "-S", SOCK_B] for call in tmux.calls))
         self.assertFalse(self.queue.exists())
 

@@ -11,7 +11,7 @@ import shlex
 
 from ocx.backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, RuntimeBackend, SubprocessBackend, TmuxBackend,
-    build_tmux_shell_command, list_tmux_live_pane_ids, make_tmux_address, select_backend,
+    build_tmux_shell_command, list_tmux_live_pane_ids, list_tmux_panes, make_tmux_address, select_backend,
     split_tmux_address, tmux_command, tmux_socket_from_env,
 )
 from ocx.adapters import ClaudeAdapter
@@ -493,13 +493,16 @@ class FakeTmux:
                 return response(returncode=1, stderr="can't find pane")
             return response(stdout=f"{pane} {self.panes[pane]} {self.socket_path}\n")
         if sub == "list-panes":
-            return response(stdout="".join(f"{p} {d}\n" for p, d in self.panes.items()))
+            return response(stdout="".join(
+                f"{p} {d} {self.socket_path}\n".replace("  ", " ") for p, d in self.panes.items()))
         if sub == "kill-pane":
             self.panes.pop(args[args.index("-t") + 1], None)
         return response()
 
 
 SOCK = "/tmp/tmux-1/default"
+HERDR_VARS = ("HERDR_PANE_ID", "HERDR_SESSION", "HERDR_ENV", "HERDR_SOCKET_PATH",
+              "HERDR_WORKSPACE_ID", "HERDR_TAB_ID")
 SECRET_MARKER = "SECRET-PROMPT-MARKER-9f3a"
 
 
@@ -587,10 +590,31 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(handle.pane_id, "%7@/run/user/1/tmux-default")
         self.assertEqual(runner.calls[0][:2], ["tmux", "split-window"])  # no -S without a known socket
 
-    def test_unreported_socket_leaves_server_unknown(self):
+    def test_unknown_server_cancels_the_launch_instead_of_storing_a_bare_pane_id(self):
         runner = FakeTmux(socket_path="")
+        with self.assertRaisesRegex(BackendError, "Could not determine which tmux server owns pane %7"):
+            self.backend(runner, env={}, session_name="s").launch(launch_plan(), task_id="t")
+        self.assertEqual(runner.subs()[-1], "kill-pane")
+        self.assertNotIn("%7", runner.panes)
+
+    def test_failed_display_message_falls_back_to_list_panes_for_the_server_socket(self):
+        runner = FakeTmux(fail={"display-message": "boom"}, socket_path="/run/user/1/tmux-default")
         handle = self.backend(runner, env={}, session_name="s").launch(launch_plan(), task_id="t")
-        self.assertEqual(handle.pane_id, "%7")
+        self.assertEqual(handle.pane_id, "%7@/run/user/1/tmux-default")
+        self.assertEqual(runner.subs(), ["split-window", "display-message", "list-panes"])
+        self.assertNotIn("kill-pane", runner.subs())
+
+    def test_overlapping_pane_ids_across_servers_are_never_stored_bare(self):
+        # Outside tmux, display-message fails, and list-panes names only the server that was used.
+        for socket in ("/run/a/default", "/run/b/default"):
+            with self.subTest(socket=socket):
+                runner = FakeTmux(fail={"display-message": "boom"}, socket_path=socket,
+                                  panes={"%7": 0})
+                runner.register = False
+                handle = self.backend(runner, env={}, session_name="s").launch(
+                    launch_plan(), task_id="t")
+                self.assertEqual(handle.pane_id, f"%7@{socket}")
+                self.assertEqual(split_tmux_address(handle.pane_id), ("%7", socket))
 
     def test_shell_command_forwards_only_ocx_and_pitloop_env_with_exact_quoting(self):
         nasty = "it's a \"test\" $(touch x) " + chr(96) + "id" + chr(96) + " ; && \\n\nline2"
@@ -605,8 +629,10 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(outer[:2], ["sh", "-c"])
         inner = shlex.split(outer[2])
         self.assertEqual(inner[:5], ["cd", "/work/dir with space", "&&", "exec", "env"])
+        unset = [token for name in HERDR_VARS for token in ("-u", name)]
+        self.assertEqual(inner[5:5 + len(unset)], unset)
         self.assertEqual(
-            inner[5:],
+            inner[5 + len(unset):],
             ["OCX_TASK_ID=task-001", f"PITLOOP_PROFILE={nasty}",
              "claude", "--model", "m", "prompt with spaces; rm -rf /"],
         )
@@ -618,7 +644,10 @@ class TmuxBackendTests(unittest.TestCase):
         plan = launch_plan(
             env={"PATH": "/safe/bin", "HOME": "/h", "SECRET_TOKEN": "approved-by-plan",
                  "npm_config_offline": "true", "NPM_CONFIG_OFFLINE": "true", "PIP_NO_INDEX": "1",
-                 "UV_OFFLINE": "1", "OCX_TASK_ID": "t", "bad name": "x"},
+                 "UV_OFFLINE": "1", "OCX_TASK_ID": "t", "bad name": "x",
+                 "OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "/run/a.sock",
+                 "HERDR_PANE_ID": "w1:p2", "HERDR_ENV": "1", "HERDR_SESSION": "s",
+                 "HERDR_SOCKET_PATH": "/run/herdr.sock"},
             argv=("codex", "run"), cwd="/w")
         inner = shlex.split(shlex.split(build_tmux_shell_command(plan, restricted=True))[2])
         self.assertEqual(inner[:6], ["cd", "/w", "&&", "exec", "env", "-i"])
@@ -627,6 +656,7 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(
             sorted(assignments),
             sorted(["HOME=/h", "NPM_CONFIG_OFFLINE=true", "OCX_TASK_ID=t", "PATH=/safe/bin",
+                    "OCX_PLANNER_PANE=%1", "OCX_PLANNER_SESSION=/run/a.sock",
                     "PIP_NO_INDEX=1", "SECRET_TOKEN=approved-by-plan", "UV_OFFLINE=1",
                     "npm_config_offline=true", "TMUX=$TMUX", "TMUX_PANE=$TMUX_PANE"]),
         )
@@ -759,11 +789,32 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(list_tmux_live_pane_ids(runner=runner, socket=SOCK), {"%1", "%3"})
         self.assertEqual(
             runner.call_args.args[0],
-            ["tmux", "-S", SOCK, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"])
+            ["tmux", "-S", SOCK, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{socket_path}"])
         self.assertIsNone(list_tmux_live_pane_ids(runner=Mock(return_value=response(returncode=1))))
         self.assertIsNone(list_tmux_live_pane_ids(runner=Mock(side_effect=OSError("gone"))))
         self.assertIsNone(list_tmux_live_pane_ids(
             runner=Mock(side_effect=subprocess.TimeoutExpired(["tmux"], 3))))
+
+    def test_herdr_identity_is_removed_from_unrestricted_and_restricted_workers(self):
+        env = {"OCX_TASK_ID": "t", "OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "/run/a.sock",
+               **{name: "stale" for name in HERDR_VARS}}
+        plan = launch_plan(env=env, argv=("claude",), cwd="/w")
+        unrestricted = shlex.split(shlex.split(build_tmux_shell_command(plan))[2])
+        restricted = shlex.split(shlex.split(build_tmux_shell_command(plan, restricted=True))[2])
+        for name in HERDR_VARS:
+            self.assertEqual(unrestricted[5:].count(name), 1)  # only as the operand of -u
+            self.assertIn(unrestricted[unrestricted.index(name) - 1], ("-u",))
+            self.assertFalse([t for t in restricted if t.startswith(name + "=")])
+            self.assertNotIn(name, restricted)
+        self.assertIn("OCX_PLANNER_PANE=%1", unrestricted)
+        self.assertIn("OCX_PLANNER_SESSION=/run/a.sock", restricted)
+        self.assertFalse([t for t in unrestricted if t.startswith("HERDR_") and "=" in t])
+
+    def test_list_tmux_panes_reports_liveness_and_server_per_pane(self):
+        runner = Mock(return_value=response(stdout="%1 0 /run/a.sock\n%2 1 /run/a.sock\n%3 0\nbad 0 /x\n"))
+        self.assertEqual(
+            list_tmux_panes(runner=runner),
+            {"%1": (True, "/run/a.sock"), "%2": (False, "/run/a.sock"), "%3": (True, "")})
 
     def test_select_backend_tmux(self):
         backend = self.backend()

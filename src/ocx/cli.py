@@ -1231,13 +1231,42 @@ def _tasks(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 
+def _close_tmux_task_if_unchanged(
+    machine: TaskStateMachine, task: Any, address: str, *, fail_reason: str | None,
+) -> bool:
+    """Close a tmux worker's pane binding only if the row still says exactly what we probed.
+
+    The (backend, herdr_pane_id, state) comparison and the write share one BEGIN IMMEDIATE
+    transaction, so a replacement worker that took the task while we were asking tmux (another
+    tmux pane, or a pane-less in-place run) never matches and is left untouched. With
+    `fail_reason` a running task becomes failed; otherwise only the binding is cleared.
+    """
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    connection = machine.connection
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = machine.get_task(task.project, task.task_id)
+        if current is None or (current.backend, current.herdr_pane_id, current.state) != (
+            "tmux", address, task.state,
+        ):
+            return False
+        changes: dict[str, Any] = {
+            "herdr_pane_id": None, "herdr_state": "closed", "updated_at": timestamp,
+        }
+        if fail_reason is not None:
+            changes.update(state="failed", reason=fail_reason, completed_at=timestamp)
+        updated = replace(current, **changes)
+        machine._store_task(updated)
+        machine._record_event(updated, current.state, "reconcile:tmux")
+    machine.publish_state(now_iso=timestamp)
+    return True
+
+
 def _reconcile_dead_tmux_panes(db_path: Path, state_path: Path) -> None:
     """Fail running tasks whose tmux pane is gone; never act on a server we cannot identify.
 
     A worker's address is `%N@<socket>`: pane ids repeat across tmux servers, so a bare `%N`
-    (unknown server) is left alone. The update runs through transition_task with the stored
-    address as the hook origin, so a replacement worker that took over the task while we were
-    probing is never failed by our stale view.
+    (unknown server) is left alone.
     """
     with _open_machine(db_path, state_path) as machine:
         tmux_tasks = [
@@ -1257,25 +1286,16 @@ def _reconcile_dead_tmux_panes(db_path: Path, state_path: Path) -> None:
             live = live_by_socket[socket]
             if live is None or pane in live:
                 continue
-            if task.state == "running":
+            reason = f"no live process in tmux pane {pane} (exited or closed)"
+            if _close_tmux_task_if_unchanged(
+                machine, task, address, fail_reason=reason if task.state == "running" else None,
+            ) and task.state == "running":
                 record_diagnostic(
                     "dead_pane_reconcile",
                     f"no live process in tmux pane {pane}",
                     command="reconcile",
                     project=task.project,
                     task_id=task.task_id,
-                )
-                machine.transition_task(
-                    task.project, task.task_id, "failed", source="hook:reconcile-tmux",
-                    reason=f"no live process in tmux pane {pane} (exited or closed)",
-                    herdr_pane_id="", herdr_state="closed",
-                    expected_from_states=("running",), origin_pane_id=address,
-                )
-            else:
-                machine.transition_task(
-                    task.project, task.task_id, task.state, source="hook:reconcile-tmux",
-                    herdr_pane_id="", herdr_state="closed",
-                    expected_from_states=(task.state,), origin_pane_id=address,
                 )
 
 
@@ -2381,12 +2401,19 @@ def _run(arguments: argparse.Namespace) -> int:
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
         # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
-        if saved_owner[0] and not (os.environ.get("OCX_PLANNER_PANE") or "").strip():
+        explicit_pane = (os.environ.get("OCX_PLANNER_PANE") or "").strip()
+        if saved_owner[0] and not explicit_pane:
             plan.env["OCX_PLANNER_PANE"] = saved_owner[0]
             if saved_owner[1]:
                 plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
             else:
                 plan.env.pop("OCX_PLANNER_SESSION", None)
+        elif (
+            explicit_pane.startswith("%") and saved_owner[0] == explicit_pane and saved_owner[1]
+            and not (os.environ.get("OCX_PLANNER_SESSION") or "").strip()
+        ):
+            # An explicit tmux pane without a server: the planner's own socket completes it.
+            plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
 
         if run_override_note and not arguments.json:
             print(f"override active: {run_override_note}")

@@ -337,6 +337,12 @@ _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TMUX_FORWARD_PREFIXES = ("OCX_", "PITLOOP_")
 # Variables tmux itself sets in a pane; a restricted (env -i) worker still needs them to find its pane.
 _TMUX_PANE_ENV = ("TMUX", "TMUX_PANE")
+# A tmux worker must never inherit another runtime's pane identity (a stale one would
+# misroute hooks and pings), so these are unset for every tmux launch.
+_HERDR_WORKER_VARS = (
+    "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_ENV", "HERDR_SOCKET_PATH",
+    "HERDR_WORKSPACE_ID", "HERDR_TAB_ID",
+)
 
 
 def tmux_socket_from_env(env: Mapping[str, str]) -> str:
@@ -381,15 +387,17 @@ def build_tmux_shell_command(
 ) -> str:
     """Return one `sh -c` line that cds, sets the env, and execs the harness.
 
-    Default: the pane keeps the tmux server's environment and gets the OCX_*/PITLOOP_* variables
-    on top. Restricted: `env -i` starts from nothing, so the worker sees exactly the plan's
-    scrubbed environment (plus the pane's own TMUX/TMUX_PANE) and never the server's secrets.
+    Default: the pane keeps the tmux server's environment (minus any HERDR_* identity) and gets
+    the OCX_*/PITLOOP_* variables on top. Restricted: `env -i` starts from nothing, so the worker sees exactly the plan's
+    scrubbed environment (plus the pane's own TMUX/TMUX_PANE) and never the server's secrets or
+    a HERDR_* identity.
     Every value is quoted with shlex.quote, so spaces, quotes, `$`, and newlines stay literal.
     """
     if restricted:
         forwarded = {
             name: str(value) for name, value in plan.env.items()
             if _ENV_NAME.match(name) and name not in _TMUX_PANE_ENV
+            and not name.startswith("HERDR_")
         }
     else:
         forwarded = tmux_forwarded_env({**(extra_env or {}), **plan.env})
@@ -398,19 +406,22 @@ def build_tmux_shell_command(
         # Expanded by the pane's own sh, before env -i clears the environment.
         assignments.extend(f'"{name}=${name}"' for name in _TMUX_PANE_ENV)
     argv = [shlex.quote(token) for token in plan.argv]
-    clear = "env -i" if restricted else "env"
+    if restricted:
+        clear = "env -i"
+    else:
+        clear = "env " + " ".join(f"-u {name}" for name in _HERDR_WORKER_VARS)
     inner = f"cd {shlex.quote(plan.cwd)} && exec {clear} {' '.join([*assignments, *argv])}"
     return f"sh -c {shlex.quote(inner)}"
 
 
-def list_tmux_live_pane_ids(
+def list_tmux_panes(
     *, runner: Callable[..., Any] = subprocess.run, timeout_sec: float = 3.0,
     env: Mapping[str, str] | None = None, socket: str = "",
-) -> set[str] | None:
-    """Return live (not dead) pane ids on one tmux server, or None when tmux cannot answer."""
+) -> dict[str, tuple[bool, str]] | None:
+    """Map every pane id on one tmux server to (alive, server socket path); None if tmux is silent."""
     try:
         result = runner(
-            tmux_command(socket, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"),
+            tmux_command(socket, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{socket_path}"),
             capture_output=True, text=True, timeout=timeout_sec,
             **({} if env is None else {"env": dict(env)}),
         )
@@ -418,12 +429,24 @@ def list_tmux_live_pane_ids(
         return None
     if result.returncode != 0:
         return None
-    live: set[str] = set()
+    panes: dict[str, tuple[bool, str]] = {}
     for line in str(result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and _TMUX_PANE_ID.match(parts[0]) and parts[1] == "0":
-            live.add(parts[0])
-    return live
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and _TMUX_PANE_ID.match(parts[0]):
+            reported = parts[2].strip() if len(parts) > 2 else ""
+            panes[parts[0]] = (parts[1] == "0", reported if reported.startswith("/") else "")
+    return panes
+
+
+def list_tmux_live_pane_ids(
+    *, runner: Callable[..., Any] = subprocess.run, timeout_sec: float = 3.0,
+    env: Mapping[str, str] | None = None, socket: str = "",
+) -> set[str] | None:
+    """Return live (not dead) pane ids on one tmux server, or None when tmux cannot answer."""
+    panes = list_tmux_panes(runner=runner, timeout_sec=timeout_sec, env=env, socket=socket)
+    if panes is None:
+        return None
+    return {pane for pane, (alive, _socket) in panes.items() if alive}
 
 
 class TmuxBackend(RuntimeBackend):
@@ -523,7 +546,14 @@ class TmuxBackend(RuntimeBackend):
 
     def live_pane_ids(self, socket: str = "") -> set[str] | None:
         """List every live pane on one tmux server (None when tmux cannot answer)."""
-        return list_tmux_live_pane_ids(
+        panes = self.list_panes(socket)
+        if panes is None:
+            return None
+        return {pane for pane, (alive, _socket) in panes.items() if alive}
+
+    def list_panes(self, socket: str = "") -> dict[str, tuple[bool, str]] | None:
+        """Map each pane id to (alive, socket path) via `list-panes -a` (None when tmux is silent)."""
+        return list_tmux_panes(
             runner=lambda command, **kwargs: self._run(command),
             timeout_sec=self.timeout_sec, socket=socket or self.socket,
         )
@@ -570,21 +600,35 @@ class TmuxBackend(RuntimeBackend):
         if not _TMUX_PANE_ID.match(pane_id):
             raise BackendError(f"tmux pane creation returned no valid pane ID: {pane_id!r}")
         # From here the pane exists, so any failure must still reach kill-pane.
+        problem = ""
         reported_socket = ""
         try:
             alive, reported_socket = self._probe(pane_id)
+            if not alive or not (self.socket or reported_socket):
+                # display-message failed or could not name the server: ask list-panes instead.
+                panes = self.list_panes()
+                row = (panes or {}).get(pane_id)
+                alive = bool(row and row[0])
+                reported_socket = row[1] if row and row[1] else reported_socket
             if not alive:
-                live = self.live_pane_ids()
-                alive = live is not None and pane_id in live
+                problem = (
+                    f"No live {plan.herdr_kind} process in tmux pane {pane_id} after launch "
+                    "(the command exited at once, or tmux did not answer in time; "
+                    "check the harness binary and its arguments)."
+                )
+            elif not (self.socket or reported_socket):
+                problem = (
+                    f"Could not determine which tmux server owns pane {pane_id}; "
+                    "a pane id alone is ambiguous across servers, so the launch was cancelled."
+                )
         except Exception:
-            alive = False
-        if not alive:
-            self._kill_quietly(pane_id)
-            raise BackendError(
+            problem = (
                 f"No live {plan.herdr_kind} process in tmux pane {pane_id} after launch "
-                "(the command exited at once, or tmux did not answer in time; "
-                "check the harness binary and its arguments)."
+                "(tmux did not answer in time)."
             )
+        if problem:
+            self._kill_quietly(pane_id, reported_socket)
+            raise BackendError(problem)
         address = make_tmux_address(pane_id, self.socket or reported_socket)
         return BackendHandle(
             backend=self.name,
