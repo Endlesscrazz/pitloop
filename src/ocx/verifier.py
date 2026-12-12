@@ -94,12 +94,22 @@ def load_scope_exception(
         resolved_worktree = Path(worktree).resolve()
     except (OSError, RuntimeError, ValueError) as error:
         raise ScopeExceptionError(f"scope exception path cannot be resolved: {error}") from error
+    inside_message = f"scope exception file must live outside the task worktree: {resolved}"
     if resolved == resolved_worktree or resolved.is_relative_to(resolved_worktree):
-        raise ScopeExceptionError(
-            f"scope exception file must live outside the task worktree: {resolved}"
-        )
+        raise ScopeExceptionError(inside_message)
     if not resolved.is_file():
         raise ScopeExceptionError(f"scope exception file not found: {resolved}")
+    # Textual containment is bypassable on case-insensitive filesystems (alternate capitalization),
+    # so also compare filesystem identity of the file and every ancestor against the worktree.
+    for candidate in (resolved, *resolved.parents):
+        try:
+            same = os.path.samefile(candidate, resolved_worktree)
+        except OSError as error:
+            raise ScopeExceptionError(
+                f"cannot confirm scope exception file is outside the task worktree: {error}"
+            ) from error
+        if same:
+            raise ScopeExceptionError(inside_message)
     try:
         raw = resolved.read_bytes()
         data = json.loads(raw.decode("utf-8"))
@@ -1161,8 +1171,10 @@ def run_verification(
         excerpt_lines = [summary, *violations]
     elif exception_meta is not None:
         summary = (f"{base_summary} {len(exception_meta['applied_paths'])} path(s) excepted by "
-                   f"SHA-pinned scope exception (sha256={exception_meta['sha256']}, "
-                   f"reason={exception_meta['reason']!r}).")
+                   f"SHA-pinned scope exception (file={exception_meta['path']}, "
+                   f"sha256={exception_meta['sha256']}, paths={exception_meta['paths']}, "
+                   f"reason={exception_meta['reason']!r}, approved_by={exception_meta['approved_by']}, "
+                   f"reference={exception_meta['reference']}).")
         excerpt_lines = [*violations]
     else:
         summary, excerpt_lines = base_summary, [*violations]

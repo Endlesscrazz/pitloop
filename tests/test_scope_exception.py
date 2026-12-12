@@ -156,6 +156,40 @@ class LoadScopeExceptionTests(unittest.TestCase):
                 self.load(self.good(), where=where)
             self.assertIn("outside the task worktree", str(raised.exception))
 
+    def test_identity_check_rejects_even_when_textual_containment_misses(self):
+        # Simulates the case-insensitive bypass on any filesystem: the textual check says
+        # "outside", so only the (st_dev, st_ino) identity check can catch the worktree ancestor.
+        target = self.worktree / "exception.json"
+        target.write_text(json.dumps(self.good()), encoding="utf-8")
+        with mock.patch("pathlib.Path.is_relative_to", return_value=False):
+            with self.assertRaises(ScopeExceptionError) as raised:
+                load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
+                                     worktree=self.worktree)
+        self.assertIn("outside the task worktree", str(raised.exception))
+
+    def test_alternate_case_path_cannot_bypass_worktree_check(self):
+        swapped = self.worktree.parent / self.worktree.name.swapcase()
+        if not swapped.exists() or not os.path.samefile(swapped, self.worktree):
+            self.skipTest("filesystem is case-sensitive")
+        target = self.worktree / "exception.json"
+        target.write_text(json.dumps(self.good()), encoding="utf-8")
+        with self.assertRaises(ScopeExceptionError) as raised:
+            load_scope_exception(swapped / "exception.json", project="proj", task_id="t1",
+                                 head_sha=SHA_A, worktree=self.worktree)
+        self.assertIn("outside the task worktree", str(raised.exception))
+        with self.assertRaises(ScopeExceptionError):
+            load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
+                                 worktree=swapped)
+
+    def test_identity_check_oserror_fails_closed(self):
+        target = self.outside / "exception.json"
+        target.write_text(json.dumps(self.good()), encoding="utf-8")
+        with mock.patch("os.path.samefile", side_effect=OSError("denied")):
+            with self.assertRaises(ScopeExceptionError) as raised:
+                load_scope_exception(target, project="proj", task_id="t1", head_sha=SHA_A,
+                                     worktree=self.worktree)
+        self.assertIn("cannot confirm", str(raised.exception))
+
     def test_symlink_into_worktree_rejected(self):
         real = self.worktree / "exception.json"
         real.write_text(json.dumps(self.good()), encoding="utf-8")
@@ -311,7 +345,9 @@ class CliScopeExceptionE2ETests(GitFixtureMixin, unittest.TestCase):
         self.assertEqual(meta["approved_by"], "planner")
         self.assertEqual(meta["reference"], "ref-9")
         self.assertEqual(meta["applied_paths"], ["walled/guard.py"])
-        self.assertIn(meta["sha256"], check["summary"])
+        for fragment in (meta["sha256"], str(exception.resolve()), "walled/guard.py",
+                         "approved_by=planner", "reference=ref-9", REASON):
+            self.assertIn(fragment, check["summary"])
         self.assertEqual(payload["report"]["scope_violations"], [])
         receipt_meta = self.receipt()["verify"]["scope_exception"]
         self.assertEqual(receipt_meta["sha256"], meta["sha256"])
@@ -422,10 +458,10 @@ class McpScopeExceptionTests(GitFixtureMixin, McpTestCase):
         self.exc_dir = self.tmp / "exceptions"
         self.exc_dir.mkdir()
 
-    def exception(self, head, paths=("src/walled/guard.py",), **overrides):
+    def exception(self, head, paths=("src/walled/guard.py",), name="exception.json", **overrides):
         body = exception_body(self.repo.name, "task-one", head, paths)
         body.update(overrides)
-        target = self.exc_dir / "exception.json"
+        target = self.exc_dir / name
         target.write_text(json.dumps(body), encoding="utf-8")
         return str(target)
 
@@ -448,12 +484,16 @@ class McpScopeExceptionTests(GitFixtureMixin, McpTestCase):
 
     def test_sequential_gate_passes_with_exception_and_reviews(self):
         head = self.commit_files(self.worktree, {"src/walled/guard.py": "G = 2\n"})
-        payload, is_error, critic = self.gate(run_review=True, scope_exception=self.exception(head))
+        path = self.exception(head, approved_by="planner", reference="ref-9")
+        payload, is_error, critic = self.gate(run_review=True, scope_exception=path)
         self.assertFalse(is_error, payload)
         self.assertTrue(payload["stage1"]["passed"], payload)
         self.assertEqual(critic.call_count, 1)
         self.assertEqual(payload["stage2"]["verdict"], "approve")
-        self.assertIn("excepted", self.scope_summary(payload)["summary"])
+        summary = self.scope_summary(payload)["summary"]
+        for fragment in ("excepted", str(Path(path).resolve()), "src/walled/guard.py",
+                         "approved_by=planner", "reference=ref-9"):
+            self.assertIn(fragment, summary)
         self.assertEqual(payload["stage1"]["scope_exception"]["paths"], ["src/walled/guard.py"])
         receipt = json.loads(Path(payload["receipt_path"]).read_text())
         self.assertEqual(receipt["verify"]["scope_exception"]["reason"], REASON)
@@ -516,17 +556,36 @@ class McpScopeExceptionTests(GitFixtureMixin, McpTestCase):
 
     def test_parallel_gate_fails_closed_without_valid_exception(self):
         head = self.commit_files(self.worktree, {"src/walled/guard.py": "G = 2\n"})
-        for label, args in (
-            ("none", {}),
-            ("wrong sha", {"scope_exception": self.exception(SHA_A)}),
-            ("wrong task", {"scope_exception": self.exception(head, task_id="other")}),
-            ("wildcard", {"scope_exception": self.exception(head, paths=["src/walled/*"])}),
-        ):
+        # Each case builds its own distinctly named file lazily, so no case can reuse another's file.
+        cases = (
+            ("none", None, "1 file(s) outside allowed paths"),
+            ("wrong sha", lambda: self.exception(SHA_A, name="wrong-sha.json"),
+             "does not match verified HEAD"),
+            ("wrong task", lambda: self.exception(head, name="wrong-task.json", task_id="other"),
+             "task_id 'other' does not match"),
+            ("wrong project", lambda: self.exception(head, name="wrong-project.json", project="elsewhere"),
+             "project 'elsewhere' does not match"),
+            ("wildcard", lambda: self.exception(head, name="wildcard.json", paths=["src/walled/*"]),
+             "must be exact, not a pattern"),
+            ("short sha", lambda: self.exception(head, name="short-sha.json", head_sha=head[:10]),
+             "40-hex"),
+        )
+        for label, build, expected in cases:
             with self.subTest(label):
+                args = {} if build is None else {"scope_exception": build()}
                 payload, _e, critic = self.gate(parallel_review=True, **args)
                 self.assertFalse(payload["stage1"]["passed"], payload)
                 self.assertEqual(critic.call_count, 0)
                 self.assertFalse(payload["passed"])
+                check = self.scope_summary(payload)
+                self.assertFalse(check["passed"])
+                if build is None:
+                    self.assertNotIn("Scope exception", check["summary"])
+                else:
+                    self.assertIn("Scope exception rejected", check["summary"])
+                self.assertIn(expected, check["summary"])
+        self.assertEqual(sorted(p.name for p in self.exc_dir.iterdir()),
+                         ["short-sha.json", "wildcard.json", "wrong-project.json", "wrong-sha.json", "wrong-task.json"])
 
 
 if __name__ == "__main__":
