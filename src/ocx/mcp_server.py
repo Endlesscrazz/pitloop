@@ -219,6 +219,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "allow_dirty": {"type": "boolean", "default": False, "description": "Allow uncommitted changes in the worktree."},
                 "allow_no_acceptance": {"type": "boolean", "default": False, "description": "Explicitly allow missing acceptance."},
                 "allow_zero_tests": {"type": "boolean", "default": False, "description": "Explicitly allow a runner reporting zero tests."},
+                "scope_exception": {**_STR, "description": "Path to a SHA-pinned scope-boundary exception JSON outside the worktree; exempts only its exact named paths and fails closed when invalid."},
                 "parallel_review": {
                     "type": "boolean", "default": False,
                     "description": (
@@ -1183,25 +1184,37 @@ class PitloopMcpServer:
     @staticmethod
     def _write_verify_receipt(ocx_cli: Any, task: Any, report: Any, verification_id: int) -> Path:
         receipt = ocx_cli._default_receipt_path(task)
+        section = {
+            "verification_id": verification_id,
+            "base_sha": report.base_sha,
+            "head_sha": report.head_sha,
+            "patch_id": report.patch_id,
+            "passed": report.passed,
+            "secret_count": len(report.secret_findings),
+            "scope_violation_count": len(report.scope_violations),
+            "checks": [c.to_dict() for c in report.checks],
+            "created_at": report.created_at,
+        }
+        if getattr(report, "scope_exception", None) is not None:
+            section["scope_exception"] = dict(report.scope_exception)
         ocx_cli._write_receipt_atomic(
             receipt, project=task.project, task_id=task.task_id, tier=task.tier, section="verify",
-            section_payload={
-                "verification_id": verification_id,
-                "base_sha": report.base_sha,
-                "head_sha": report.head_sha,
-                "patch_id": report.patch_id,
-                "passed": report.passed,
-                "secret_count": len(report.secret_findings),
-                "scope_violation_count": len(report.scope_violations),
-                "checks": [c.to_dict() for c in report.checks],
-                "created_at": report.created_at,
-            },
+            section_payload=section,
         )
         return receipt
 
     @staticmethod
+    def _scope_exception_arg(a: dict[str, Any]) -> str | None:
+        value = a.get("scope_exception")
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ToolFailure("scope_exception must be a string path")
+        return value
+
+    @staticmethod
     def _stage1_payload(task: Any, report: Any, verification_id: int, receipt: Path) -> dict[str, Any]:
-        return {
+        payload = {
             "task_id": task.task_id,
             "project": task.project,
             "stage1": {
@@ -1214,6 +1227,9 @@ class PitloopMcpServer:
             "receipt_path": str(receipt),
             "stage2": None,
         }
+        if getattr(report, "scope_exception", None) is not None:
+            payload["stage1"]["scope_exception"] = dict(report.scope_exception)
+        return payload
 
     def _gate_locked(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
                      cfg: Any, ocx_cli: Any) -> dict[str, Any]:
@@ -1234,6 +1250,7 @@ class PitloopMcpServer:
                 task, allow_dirty=bool(a.get("allow_dirty", False)),
                 allow_no_acceptance=bool(a.get("allow_no_acceptance", False)),
                 allow_zero_tests=bool(a.get("allow_zero_tests", False)),
+                scope_exception=self._scope_exception_arg(a),
                 **plan.verification_kwargs(),
             )
         verification_id = save_verification(machine.connection, report)
@@ -1313,6 +1330,7 @@ class PitloopMcpServer:
             **plan.verification_kwargs(),
             "allow_no_acceptance": bool(a.get("allow_no_acceptance", False)),
             "allow_zero_tests": bool(a.get("allow_zero_tests", False)),
+            "scope_exception": self._scope_exception_arg(a),
         }
         # Fast checks intentionally omit acceptance; the full plan runs before approval.
         fast_kwargs = {**verify_kwargs, "require_acceptance": False, "default_acceptance_cmd": None}
