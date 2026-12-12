@@ -642,11 +642,15 @@ class Phase6AutonomyTests(unittest.TestCase):
             self.assertIn("changes_requested", err)
 
             # Case B: Newer overridden R2 approve (review_id=3) -> now latest review IS approve -> queue succeeds!
+            # The approval must be bound to the task's active attempt and contract to count.
+            from ocx.admission import contract_fingerprint_for_task
+
             with TaskStateMachine(db, st) as machine:
+                task = machine.get_task("sym-repo", "t-ord")
                 save_critic_review(machine.connection, CriticReport(
                     "sym-repo", "t-ord", 2, "codex", "gpt-6-astra", base_sha, cand_sha,
                     "approve", (), (), "newest R2 ok", 1.0, "2026-12-03T00:00:20Z"
-                ))
+                ), attempt_id=task.attempt_id, contract_fingerprint=contract_fingerprint_for_task(task))
                 machine.connection.commit()
             code, _, err = self._run_cli(["--db", str(db), "--state-out", str(st), "queue", "wave/w-ord", "--repo", str(repo), "--tasks", "t-ord"])
             self.assertEqual(code, 0, err)

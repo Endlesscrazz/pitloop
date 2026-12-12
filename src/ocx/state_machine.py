@@ -15,10 +15,11 @@ from typing import Any
 from .contracts import build_contract
 from .harnesses import HARNESS_NAME_RE, is_canonical_harness
 from .reconciler import STATE_PRIORITY, state_snapshot_lock, write_state_atomic
+from .admission import supersede_task_evidence
 from .schema import (
     ALLOWED_TRANSITIONS, LIFECYCLE_TO_UI_STATE, SQLITE_DDL, STATE_VERSION,
     GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
-    TaskEventRecord, TaskSnapshot,
+    TaskEventRecord, TaskSnapshot, ensure_admission_schema,
 )
 
 
@@ -248,12 +249,17 @@ AMENDED_EVENT_SOURCE = "amended"
 def is_task_accepted_for_head(
     conn: sqlite3.Connection, project: str, task_id: str, head_sha: str,
 ) -> bool:
-    """True when the latest `accepted` audit event names exactly `head_sha` (fail-closed)."""
+    """True when the latest live `accepted` audit event names exactly `head_sha` (fail-closed).
+
+    Audit-only: integration decisions go through `admission.admit_candidate`.
+    """
     if not head_sha:
         return False
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(task_events)")}
+    live = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
     row = conn.execute(
-        "SELECT reason FROM task_events WHERE project = ? AND task_id = ? AND source = ? "
-        "ORDER BY event_id DESC LIMIT 1",
+        "SELECT reason FROM task_events WHERE project = ? AND task_id = ? AND source = ?"
+        + live + " ORDER BY event_id DESC LIMIT 1",
         (project, task_id, ACCEPTED_EVENT_SOURCE),
     ).fetchone()
     if row is None or not row[0]:
@@ -277,6 +283,7 @@ _TASK_TABLE_COLUMNS = (
     "goal", "acceptance_cmd", "allowed_paths_json", "tier", "executor", "model",
     "state", "herdr_pane_id", "herdr_agent", "herdr_state", "backend", "review_rounds",
     "last_review_lane", "reason", "created_at", "updated_at", "started_at", "completed_at",
+    "attempt_id",
 )
 _ROUTING_FIELDS = ("domain", "complexity_score", "profile", "effort", "routing_reason")
 _PLANNER_COLUMNS = ("planner_pane_id", "planner_session")
@@ -385,6 +392,7 @@ class TaskStateMachine:
             if "owner_planner" not in goal_columns:
                 self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
             _ensure_planner_columns(self.connection)
+            ensure_admission_schema(self.connection)
             cuts: dict[tuple[str, str], list[sqlite3.Row]] = {}
             for row in self.connection.execute(
                 "SELECT event_id, project, task_id, created_at FROM task_events WHERE from_state IS NULL"
@@ -485,17 +493,17 @@ class TaskStateMachine:
             # Lock before reading so two writers cannot both accept the same task.
             self.connection.execute("BEGIN IMMEDIATE")
             current = self.get_task(contract.project, contract.task_id)
+            max_seen = self._max_seen_attempt(contract.project, contract.task_id)
+            if current is not None or max_seen > 0:
+                # Never reuse an attempt number, even after the prior row was deleted.
+                prior_attempt = int(current.attempt_id or 1) if current is not None else 0
+                task = replace(task, attempt_id=max(prior_attempt, max_seen) + 1)
             if current is not None:
                 if current.state != "archived":
                     raise ValueError(f"Active task already exists: {contract.project}/{contract.task_id}")
-                for table in ("critic_reviews", "verifications", "token_turns"):
-                    try:
-                        self.connection.execute(
-                            f"UPDATE {table} SET superseded = 1 WHERE project = ? AND task_id = ?",
-                            (contract.project, contract.task_id),
-                        )
-                    except sqlite3.OperationalError:
-                        pass
+                supersede_task_evidence(
+                    self.connection, contract.project, contract.task_id, include_tokens=True,
+                )
                 try:
                     self.connection.execute(
                         "DELETE FROM task_goals WHERE project = ? AND task_id = ?",
@@ -512,6 +520,25 @@ class TaskStateMachine:
         if publish:
             self.publish_state(now_iso=timestamp)
         return task
+
+    def _max_seen_attempt(self, project: str, task_id: str) -> int:
+        """Highest attempt any evidence row has recorded for this task identity (0 when none)."""
+        highest = 0
+        for table, expression in (
+            ("verifications", "COALESCE(attempt_id, 1)"),
+            ("critic_reviews", "COALESCE(attempt_id, 1)"),
+            ("waivers", "attempt_id"),
+        ):
+            try:
+                row = self.connection.execute(
+                    f"SELECT MAX({expression}) FROM {table} WHERE project = ? AND task_id = ?",
+                    (project, task_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            if row is not None and row[0] is not None:
+                highest = max(highest, int(row[0]))
+        return highest
 
     def _get_routing_row(self, project: str, task_id: str) -> sqlite3.Row | None:
         try:
@@ -1073,27 +1100,45 @@ class TaskStateMachine:
     def record_accepted_event(
         self, project: str, task_id: str, *, reason: str, head_sha: str,
         downgraded_blockers: int = 0, now_iso: str | None = None,
+        attempt_id: int | None = None, contract_fingerprint: str | None = None,
+        actor: str | None = None, expires_at: str | None = None,
     ) -> int:
-        """Audit `accept` with the branch head it covered; a later commit invalidates it."""
+        """Audit `accept` and record a structured waiver bound to one attempt, head, and contract.
+
+        Returns the audit event id; the waiver row carries the same id so admission can name it.
+        """
         timestamp = now_iso if now_iso is not None else _now_iso()
         task = self.get_task(project, task_id)
         if task is None:
             raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+        attempt = int(attempt_id if attempt_id is not None else (task.attempt_id or 1))
+        who = (actor or "").strip() or "planner"
         detail = json.dumps({
             "reason": reason, "head_sha": head_sha, "downgraded_blockers": downgraded_blockers,
+            "attempt_id": attempt, "contract_fingerprint": contract_fingerprint,
+            "actor": who, "expires_at": expires_at,
         }, ensure_ascii=False)
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             cursor = self.connection.execute(
                 "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (project, task_id, task.state, task.state, ACCEPTED_EVENT_SOURCE, detail, timestamp),
             )
-        assert cursor.lastrowid is not None
+            assert cursor.lastrowid is not None
+            self.connection.execute(
+                "INSERT INTO waivers (project, task_id, attempt_id, head_sha, contract_fingerprint, tier, "
+                "actor, reason, downgraded_blockers, accepted_at, expires_at, event_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (project, task_id, attempt, head_sha, contract_fingerprint, task.tier, who, reason,
+                 int(downgraded_blockers), timestamp, expires_at, cursor.lastrowid),
+            )
         return cursor.lastrowid
 
     def discard_event(self, event_id: int) -> None:
-        """Remove an audit row whose paired transition failed, so it can never count as acceptance."""
+        """Remove an audit row whose paired step failed, so it can never count as acceptance."""
         with self.connection:
+            self.connection.execute("UPDATE waivers SET superseded = 1 WHERE event_id = ?", (event_id,))
             self.connection.execute("DELETE FROM task_events WHERE event_id = ?", (event_id,))
 
     def amend_task_contract(
@@ -1148,12 +1193,22 @@ class TaskStateMachine:
                 "allowed_paths": list(updated.allowed_paths), "acceptance_cmd": updated.acceptance_cmd,
                 "base_sha": updated.base_sha, "base_ref": updated.base_ref,
             }
-            diff = {"reason": reason.strip(), "before": before, "after": after}
+            diff: dict[str, Any] = {"reason": reason.strip(), "before": before, "after": after}
+            if before != after:
+                # Evidence gathered under the old terms can never admit the amended contract.
+                supersede_task_evidence(self.connection, project, task_id)
+                diff["superseded_evidence"] = True
+                if current.state == "ready_to_merge":
+                    updated = replace(
+                        updated, state="running", completed_at=None,
+                        reason=f"Contract amended; re-run verify and review: {reason.strip()}",
+                    )
+                    diff["reopened_from"] = "ready_to_merge"
             self._store_task(updated)
             self.connection.execute(
                 "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (project, task_id, current.state, current.state, AMENDED_EVENT_SOURCE,
+                (project, task_id, current.state, updated.state, AMENDED_EVENT_SOURCE,
                  json.dumps(diff, ensure_ascii=False), timestamp),
             )
             if contract_path is not None and contract_path.is_file():
@@ -1198,7 +1253,9 @@ class TaskStateMachine:
             "SELECT * FROM task_events WHERE project = ? AND task_id = ? ORDER BY event_id",
             (project, task_id),
         )
-        return [TaskEventRecord(**dict(row)) for row in rows]
+        known = {item.name for item in fields(TaskEventRecord)}
+        # Additive columns (e.g. superseded) never break older record shapes.
+        return [TaskEventRecord(**{k: v for k, v in dict(row).items() if k in known}) for row in rows]
 
     def build_snapshot(self, *, now_iso: str | None = None) -> StateSnapshot:
         timestamp = now_iso if now_iso is not None else _now_iso()

@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -21,6 +22,29 @@ import uuid
 
 from .dag import _task_walls_overlap
 from .schema import SQLITE_DDL
+
+
+def _accepts_candidate(fn: Callable[..., Any]) -> bool:
+    """True when a callback takes the verified candidate (legacy callbacks keep their old call)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "candidate" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _verified_candidate(verify_result: dict[str, Any]) -> dict[str, Any] | None:
+    """The exact commit, attempt, and contract that Stage 1 verified, when the callback says."""
+    sha = str(verify_result.get("candidate_sha") or "").strip()
+    if not sha:
+        return None
+    return {
+        "candidate_sha": sha,
+        "attempt_id": verify_result.get("attempt_id"),
+        "contract_fingerprint": verify_result.get("contract_fingerprint"),
+    }
 
 
 def _now_iso() -> str:
@@ -1622,6 +1646,8 @@ def run_unattended_loop(
 
             # Stage 1: Deterministic verification
             verify_result = verify_fn(active_task)
+            # Carried to the critic and the merge so both act on exactly this commit.
+            candidate = _verified_candidate(verify_result) if verify_result.get("passed") else None
             _advance_clock()
             now_iso = get_now_iso()
 
@@ -1679,7 +1705,23 @@ def run_unattended_loop(
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
                     break
-                critic_result = critic_fn(active_task, round_num)
+                if candidate is not None and _accepts_candidate(critic_fn):
+                    critic_result = critic_fn(active_task, round_num, candidate=candidate)
+                else:
+                    critic_result = critic_fn(active_task, round_num)
+                reviewed_sha = critic_result.get("candidate_sha")
+                if (
+                    candidate is not None and reviewed_sha
+                    and reviewed_sha != candidate["candidate_sha"]
+                    and critic_result.get("verdict") == "approve"
+                ):
+                    critic_result = {
+                        **critic_result, "verdict": "error",
+                        "summary": (
+                            f"critic reviewed {str(reviewed_sha)[:12]}, not the verified "
+                            f"{candidate['candidate_sha'][:12]}"
+                        ),
+                    }
                 _advance_clock()
                 critic_cost = float(critic_result.get("cost_usd") or 0.0)
                 if critic_cost > 0:
@@ -1771,7 +1813,10 @@ def run_unattended_loop(
                 raise LoopBreakerTripped(
                     f"Refused merge to forbidden target {envelope.wave_branch!r}"
                 )
-            merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch)
+            if candidate is not None and _accepts_candidate(merge_fn):
+                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch, candidate=candidate)
+            else:
+                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch)
             _advance_clock()
             if merged_ok:
                 task_merged = True

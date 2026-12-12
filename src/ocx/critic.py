@@ -815,6 +815,20 @@ def _is_model_not_found_error(text: str) -> bool:
 
 
 def run_critic_review(
+    task: ManagedTask, *args: Any, attempt_id: int | None = None,
+    contract_fingerprint: str | None = None, **kwargs: Any,
+) -> CriticReport:
+    """Run one review bound to the attempt and contract captured before it starts.
+
+    A review that returns after the task's contract or attempt changed keeps its old
+    identity, so admission can refuse it. All other arguments go to the critic as-is.
+    """
+    bound_attempt = int(attempt_id if attempt_id is not None else (getattr(task, "attempt_id", 1) or 1))
+    report = _run_critic_review_unbound(task, *args, **kwargs)
+    return replace(report, attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint)
+
+
+def _run_critic_review_unbound(
     task: ManagedTask, *, base_sha: str, head_sha: str, diff_text: str,
     round_num: int, max_rounds: int = MAX_AUTO_ROUNDS,
     reviewer: ExecutorKind | None = None, model: str | None = None,
@@ -1052,11 +1066,18 @@ def save_critic_review(
     connection: sqlite3.Connection, report: CriticReport, *,
     diff_chars: int = 0, product_files: int = 0, excluded_files: int = 0,
     excluded_paths: Sequence[str] = (),
+    attempt_id: int | None = None, contract_fingerprint: str | None = None,
 ) -> int:
-    """Insert a review in the caller's transaction and return its audit ID."""
+    """Insert a review in the caller's transaction and return its audit ID.
+
+    Identity defaults to what the report captured when the review started.
+    """
     from .finding_tracker import record_review_findings
 
     ensure_telemetry_v2_schema(connection)
+    attempt = attempt_id if attempt_id is not None else getattr(report, "attempt_id", None)
+    fingerprint = contract_fingerprint if contract_fingerprint is not None else getattr(
+        report, "contract_fingerprint", None)
     findings_json = json.dumps([
         finding.to_dict() for finding in (*report.blockers, *report.notes)
     ])
@@ -1065,14 +1086,16 @@ def save_critic_review(
             project, task_id, round_num, reviewer, model, base_sha, head_sha,
             verdict, blocker_count, note_count, findings_json, summary,
             duration_sec, override_reason, created_at,
-            diff_chars, product_files, excluded_files, review_mode, downgraded_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            diff_chars, product_files, excluded_files, review_mode, downgraded_count,
+            attempt_id, contract_fingerprint
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             report.project, report.task_id, report.round_num, report.reviewer,
             report.model, report.base_sha, report.head_sha, report.verdict,
             len(report.blockers), len(report.notes), findings_json, report.summary,
             report.duration_sec, report.override_reason, report.created_at,
             diff_chars, product_files, excluded_files, report.review_mode, report.downgraded_count,
+            int(attempt) if attempt is not None else None, fingerprint,
         ),
     )
     assert cursor.lastrowid is not None

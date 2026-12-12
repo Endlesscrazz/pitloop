@@ -206,6 +206,7 @@ class ManagedTask:
     routing_reason: str | None = None
     planner_pane_id: str | None = None
     planner_session: str | None = None
+    attempt_id: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -354,6 +355,9 @@ class CriticReport:
     review_mode: Literal["full", "delta"] = "full"
     prior_head_sha: str | None = None
     downgraded_count: int = 0
+    # Captured when the review started, so a review that outlives a contract change cannot count.
+    attempt_id: int | None = None
+    contract_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -380,6 +384,10 @@ class CriticReport:
             payload["prior_head_sha"] = self.prior_head_sha
         if self.downgraded_count > 0:
             payload["downgraded_count"] = self.downgraded_count
+        if self.attempt_id is not None:
+            payload["attempt_id"] = self.attempt_id
+        if self.contract_fingerprint is not None:
+            payload["contract_fingerprint"] = self.contract_fingerprint
         return payload
 
 
@@ -543,6 +551,8 @@ class ReviewSpec:
     evidence_bloat_ratio: float = 5.0
     evidence_bloat_min_files: int = 25
     enforce_opposite_vendor: bool = False
+    # Tiers a human `pitloop accept` waiver may admit; Tier 3 only when configured explicitly.
+    allow_human_waiver_tiers: tuple[int, ...] = (1, 2)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -552,6 +562,8 @@ class ReviewSpec:
         }
         if self.enforce_opposite_vendor:  # emitted only when set, so default configs round-trip unchanged
             payload["enforce_opposite_vendor"] = True
+        if tuple(self.allow_human_waiver_tiers) != (1, 2):  # same round-trip rule as above
+            payload["allow_human_waiver_tiers"] = [int(t) for t in self.allow_human_waiver_tiers]
         return payload
 
 
@@ -922,6 +934,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     completed_at TEXT,
     planner_pane_id TEXT,
     planner_session TEXT,
+    attempt_id INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (project, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
@@ -963,7 +976,11 @@ CREATE TABLE IF NOT EXISTS verifications (
     scope_violation_count INTEGER NOT NULL DEFAULT 0,
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     duration_sec REAL NOT NULL DEFAULT 0.0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    attempt_id INTEGER,
+    contract_fingerprint TEXT,
+    strict_checks INTEGER,
+    relaxed_flags_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verifications_task ON verifications(project, task_id, verification_id);
 
@@ -989,9 +1006,29 @@ CREATE TABLE IF NOT EXISTS critic_reviews (
     product_files INTEGER DEFAULT 0,
     excluded_files INTEGER DEFAULT 0,
     review_mode TEXT DEFAULT 'full',
-    downgraded_count INTEGER DEFAULT 0
+    downgraded_count INTEGER DEFAULT 0,
+    attempt_id INTEGER,
+    contract_fingerprint TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_critic_reviews_task ON critic_reviews(project, task_id, review_id);
+
+CREATE TABLE IF NOT EXISTS waivers (
+    waiver_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL DEFAULT 1,
+    head_sha TEXT NOT NULL,
+    contract_fingerprint TEXT,
+    tier INTEGER,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    downgraded_blockers INTEGER NOT NULL DEFAULT 0,
+    accepted_at TEXT NOT NULL,
+    expires_at TEXT,
+    event_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_waivers_task ON waivers(project, task_id, waiver_id);
 
 CREATE TABLE IF NOT EXISTS token_watermarks (
     file_path TEXT PRIMARY KEY,
@@ -1300,3 +1337,49 @@ def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
     for statement in TELEMETRY_V2_DDL.split(";"):
         if statement.strip():
             connection.execute(statement)
+    ensure_admission_schema(connection)
+
+
+# Additive columns that bind evidence to one task attempt and one strict contract.
+_ADMISSION_COLUMNS: dict[str, dict[str, str]] = {
+    "tasks": {"attempt_id": "INTEGER NOT NULL DEFAULT 1"},
+    "verifications": {
+        "superseded": "INTEGER NOT NULL DEFAULT 0",
+        "attempt_id": "INTEGER",
+        "contract_fingerprint": "TEXT",
+        "strict_checks": "INTEGER",
+        "relaxed_flags_json": "TEXT",
+    },
+    "critic_reviews": {
+        "superseded": "INTEGER NOT NULL DEFAULT 0",
+        "attempt_id": "INTEGER",
+        "contract_fingerprint": "TEXT",
+    },
+    "task_events": {"superseded": "INTEGER NOT NULL DEFAULT 0"},
+}
+_WAIVERS_DDL = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS waivers", 1)[1].split(";", 1)[0]
+
+
+def ensure_admission_schema(connection: sqlite3.Connection) -> None:
+    """Add admission columns and the waivers table to an existing database; idempotent.
+
+    Runs inside the caller's transaction and never commits. A table that does not exist
+    yet is skipped (its CREATE TABLE already carries the columns).
+    """
+    connection.execute("CREATE TABLE IF NOT EXISTS waivers" + _WAIVERS_DDL)
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_waivers_task ON waivers(project, task_id, waiver_id)"
+    )
+    for table, wanted in _ADMISSION_COLUMNS.items():
+        present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if not present:
+            continue
+        for name, definition in wanted.items():
+            if name in present:
+                continue
+            try:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            except sqlite3.OperationalError:
+                # Another writer may have added it first.
+                if name not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                    raise

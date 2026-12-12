@@ -46,6 +46,33 @@ class HookAction:
     herdr_pane_id: str | None
     herdr_state: str | None
     origin_pane_id: str | None = None
+    # The attempt that launched this executor (OCX_ATTEMPT_ID); None for legacy workers.
+    attempt_id: int | None = None
+
+
+def _attempt_from_env(env: Mapping[str, str]) -> int | None:
+    raw = (env.get("OCX_ATTEMPT_ID") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 1 else None
+
+
+def is_stale_attempt_event(action: HookAction, task: Any) -> bool:
+    """True when a Stop/SessionEnd comes from an attempt older than the task's active one.
+
+    Late completions from a superseded attempt must never move the active attempt's
+    state, review, or lease, nor schedule planner work.
+    """
+    if task is None or action.attempt_id is None:
+        return False
+    if action.reason not in _COMPLETION_REASONS and action.to_state not in ("ready_to_merge", "failed"):
+        return False
+    current = int(getattr(task, "attempt_id", 1) or 1)
+    return action.attempt_id < current
 
 
 def classify_claude_hook(
@@ -125,9 +152,14 @@ def classify_claude_hook(
         herdr_pane_id=herdr_pane_id,
         herdr_state=herdr_state,
         origin_pane_id=origin_pane_id,
+        attempt_id=_attempt_from_env(env),
     )
 
 
+_COMPLETION_REASONS = frozenset({
+    "executor turn finished", "executor session ended",
+    "executor session crashed", "executor session error",
+})
 _NOTIFY_STATES = frozenset({"ready_to_merge", "needs_you", "failed"})
 
 
@@ -938,6 +970,9 @@ def process_hook_stdin(
                     )
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
                 before = machine.get_task(action.project, action.task_id)
+                if is_stale_attempt_event(action, before):
+                    # A superseded attempt's late Stop/SessionEnd: no transition, no ping.
+                    return None
                 if before is not None:
                     persisted_owner = (
                         (getattr(before, "planner_pane_id", None) or "").strip(),

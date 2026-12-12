@@ -125,7 +125,7 @@ class WorkerEnvironmentTests(unittest.TestCase):
         )
         self.assertEqual(environment, {
             "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
-            "OCX_TASK_ID": "task-001", "OCX_TIER": "3",
+            "OCX_TASK_ID": "task-001", "OCX_TIER": "3", "OCX_ATTEMPT_ID": "1",
             "OCX_DB_PATH": "/state/ocx.db", "OCX_STATE_PATH": "/state/state.json",
         })
 
@@ -165,7 +165,7 @@ class WorkerEnvironmentTests(unittest.TestCase):
         environment = build_worker_env(task_contract(), base_env=parent, scrub=True)
         self.assertEqual(environment, {
             **safe, "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
-            "OCX_TASK_ID": "task-001", "OCX_TIER": "2",
+            "OCX_TASK_ID": "task-001", "OCX_TIER": "2", "OCX_ATTEMPT_ID": "1",
         })
         self.assertEqual(parent, original)
         for name in secrets:

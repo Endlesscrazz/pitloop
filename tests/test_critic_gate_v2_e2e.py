@@ -162,9 +162,13 @@ class CriticGateV2E2ETests(unittest.TestCase):
         self.assertEqual(accepted["downgraded_blockers"], 1)
         receipt = json.loads(self.receipt.read_text())
         self.assertTrue(receipt["verify"]["passed"])
-        self.assertTrue(receipt["review"]["accepted_on_named_checks"])
-        self.assertEqual(receipt["review"]["verdict"], "approve")
+        # The critic's review section is preserved verbatim; the override is a separate waiver.
+        self.assertEqual(receipt["review"]["verdict"], "changes_requested")
         self.assertEqual(receipt["review"]["review_id"], 1)
+        self.assertNotIn("accepted_on_named_checks", receipt["review"])
+        self.assertTrue(receipt["waiver"]["accepted_on_named_checks"])
+        self.assertEqual(receipt["waiver"]["downgraded_blockers"], 1)
+        self.assertEqual(receipt["waiver"]["head_sha"], receipt["verify"]["head_sha"])
         with self.machine() as machine:
             self.assertEqual(machine.get_events("sample", "candidate")[-1].source, "accept:planner")
 

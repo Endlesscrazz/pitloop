@@ -79,13 +79,45 @@ class Stage1Prerequisite(NamedTuple):
 
 def check_stage1_prerequisite(
     connection: sqlite3.Connection, *, project: str, task_id: str, head_sha: str,
+    attempt_id: int | None = None, contract_fingerprint: str | None = None,
 ) -> Stage1Prerequisite:
-    latest = get_latest_verification(connection, project, task_id)
-    if latest is not None and latest.get("passed") and latest.get("head_sha") == head_sha:
-        return Stage1Prerequisite(True, "Stage 1 passed on current HEAD.", latest)
-    return Stage1Prerequisite(
-        False,
-        f"Stage 1 verification must pass on HEAD {head_sha} before review approval; "
-        f"run pitloop verify {task_id} first.",
-        latest,
-    )
+    """Require a passing Stage 1 on `head_sha`.
+
+    With `attempt_id` and `contract_fingerprint`, apply the admission rule: the latest live
+    verification of that attempt must be on `head_sha`, under that contract, passing, and
+    strict (no relaxed flags). Never searches back past a later result.
+    """
+    if attempt_id is None or contract_fingerprint is None:
+        latest = get_latest_verification(connection, project, task_id)
+        if latest is not None and latest.get("passed") and latest.get("head_sha") == head_sha:
+            return Stage1Prerequisite(True, "Stage 1 passed on current HEAD.", latest)
+        return Stage1Prerequisite(
+            False,
+            f"Stage 1 verification must pass on HEAD {head_sha} before review approval; "
+            f"run pitloop verify {task_id} first.",
+            latest,
+        )
+    from .admission import flags_are_strict, latest_verification_for_attempt
+
+    try:
+        latest = latest_verification_for_attempt(connection, project, task_id, attempt_id)
+    except sqlite3.Error:
+        latest = None
+    problem: str | None = None
+    if latest is None or latest.get("head_sha") != head_sha or not latest.get("passed"):
+        problem = f"Stage 1 verification must pass on HEAD {head_sha} before review approval"
+    elif (latest.get("contract_fingerprint") or "") != contract_fingerprint:
+        problem = "Stage 1 verification was run under a different contract or attempt"
+    else:
+        flags = None
+        try:
+            import json
+
+            flags = json.loads(latest.get("relaxed_flags_json") or "null")
+        except ValueError:
+            flags = None
+        if int(latest.get("strict_checks") or 0) != 1 or not flags_are_strict(flags):
+            problem = "Stage 1 verification used relaxed checks; a strict run is required"
+    if problem is None:
+        return Stage1Prerequisite(True, "Strict Stage 1 passed on current HEAD under the current contract.", latest)
+    return Stage1Prerequisite(False, f"{problem}; run pitloop verify {task_id} first.", latest)

@@ -99,6 +99,14 @@ def _restricted_planner_kwargs(restricted: bool, base_env: Mapping[str, str] | N
     return {"planner_pane_id": pane, "planner_session": session}
 
 
+def _attempt_marker(value: object) -> str:
+    try:
+        attempt = int(str(value).strip()) if value is not None else 1
+    except ValueError:
+        attempt = 1
+    return str(attempt if attempt >= 1 else 1)
+
+
 def build_worker_env(
     contract: TaskContract,
     *,
@@ -109,11 +117,13 @@ def build_worker_env(
     offline_packages: bool = False,
     planner_pane_id: str | None = None,
     planner_session: str | None = None,
+    attempt_id: int | str | None = None,
 ) -> dict[str, str]:
     """Copy the chosen environment and replace inherited OCX task markers.
 
     The launching pane becomes the executor's return address (OCX_PLANNER_PANE) so a
-    finished turn can notify the planner that owns the task.
+    finished turn can notify the planner that owns the task. OCX_ATTEMPT_ID always names
+    the active attempt (default "1" for legacy contracts); an inherited value never leaks.
     """
     source = os.environ if base_env is None else base_env
     if scrub:
@@ -140,6 +150,9 @@ def build_worker_env(
         "OCX_PROJECT": contract.project,
         "OCX_TASK_ID": contract.task_id,
         "OCX_TIER": str(contract.tier),
+        "OCX_ATTEMPT_ID": _attempt_marker(
+            attempt_id if attempt_id is not None else getattr(contract, "attempt_id", None)
+        ),
     })
     # A scrubbed environment only carries a return address that the caller names
     # explicitly; the inherited allowlist stays exactly as it was. Otherwise an
