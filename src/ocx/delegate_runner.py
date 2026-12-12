@@ -53,23 +53,35 @@ class DelegationRunResult:
         return payload
 
 
+def _banner_value(value: object) -> str:
+    """Escape line breaks and control characters so a banner value stays on one line."""
+    out: list[str] = []
+    for ch in str(value):
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F or code in (0x2028, 0x2029):
+            out.append(f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def format_delegate_banner(result: DelegationRunResult) -> str:
     """Return one visible line naming the worker that handled a delegation."""
     plan = result.plan
     parts = [
         "[pitloop:delegate]",
-        f"task_class={plan.task_class}",
-        f"harness={plan.harness}",
-        f"model={plan.model}",
-        f"profile={plan.profile}",
-        f"effort={plan.effort}",
+        f"task_class={_banner_value(plan.task_class)}",
+        f"harness={_banner_value(plan.harness)}",
+        f"model={_banner_value(plan.model)}",
+        f"profile={_banner_value(plan.profile)}",
+        f"effort={_banner_value(plan.effort)}",
     ]
     if result.dry_run:
         parts.append("dry-run")
     else:
         parts.append(f"duration_ms={result.duration_ms}")
         if result.output_path:
-            parts.append(f"output_path={result.output_path}")
+            parts.append(f"output_path={_banner_value(result.output_path)}")
     return " ".join(parts)
 
 

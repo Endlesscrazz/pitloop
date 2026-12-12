@@ -56,6 +56,15 @@ class BannerUnitTests(unittest.TestCase):
         self.assertIn("duration_ms=42", b)
         self.assertNotIn("output_path", b)
 
+    def test_banner_escapes_control_chars(self) -> None:
+        r = make_result(dry_run=False, output_path="/tmp/a\nb\x1b[0m\x85.md")
+        r = DelegationRunResult(**{**r.__dict__, "plan": __import__("dataclasses").replace(r.plan, model="m\r\nx")})
+        b = format_delegate_banner(r)
+        self.assertEqual(len(b.splitlines()), 1)
+        for bad in ("\n", "\r", "\x1b", "\x85"):
+            self.assertNotIn(bad, b)
+        self.assertIn("m\\x0d\\x0ax", b)
+
     def test_to_dict_includes_banner(self) -> None:
         r = make_result(dry_run=True, output_path=None)
         self.assertEqual(r.to_dict()["banner"], format_delegate_banner(r))
@@ -84,6 +93,7 @@ class E2EBase(unittest.TestCase):
             OCX_DIAGNOSTICS_PATH=str(self.tmp / "diag.jsonl"),
             OCX_MODELS_PATH=str(self.tmp / "models.toml"),
             OCX_DISABLE_PLANNER_NOTIFY="1",
+            TMPDIR=str(self.tmp),
         )
         self.env = env
 
@@ -163,6 +173,18 @@ class McpBannerE2ETests(E2EBase):
         self.assertIn(payload["banner"], stderr)
         for key in ("summary", "harness", "model", "task_class", "command"):
             self.assertIn(key, payload)
+
+    def test_dry_run_newline_in_model_stays_single_line(self) -> None:
+        payload, stderr = self.call(
+            {"task_class": "research", "prompt": "hi", "dry_run": True,
+             "model": "sonnet\n[pitloop-mcp] forged\r\x1b[31m"}
+        )
+        banner = payload["banner"]
+        self.assertTrue(banner.startswith(PREFIX))
+        for bad in ("\n", "\r", "\x1b"):
+            self.assertNotIn(bad, banner)
+        self.assertEqual(len(banner.splitlines()), 1)
+        self.assertFalse(any(l.startswith("[pitloop-mcp] forged") for l in stderr.splitlines()))
 
     def test_executed(self) -> None:
         payload, stderr = self.call({"task_class": "research", "prompt": "hi", "record": False})
