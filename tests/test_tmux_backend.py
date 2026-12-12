@@ -519,9 +519,14 @@ class FakeTmuxCliTests(unittest.TestCase):
             extra_env=self.tmux_env(ambient, pane="%9", OCX_PLANNER_PANE="%1", OCX_ROLE="executor"))
         row = self.db_row()
         self.assertEqual((row[4], row[5] or ""), ("%1", ""))
+        pane, _, socket_of_worker = row[2].partition("@")
+        self.assertEqual(socket_of_worker, ambient)  # the worker was launched on the ambient server
         before = len(self.tmux_logs())
-        env = self.worker_hook_env(OCX_PLANNER_PANE="%1", OCX_PLANNER_SESSION="")
-        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        env = self.worker_hook_env(
+            pane=pane, socket=socket_of_worker, OCX_PLANNER_PANE="%1", OCX_PLANNER_SESSION="")
+        done = self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        self.assertTrue(json.loads(done.stdout)["matched"])
+        self.assertEqual(self.db_row()[0], "needs_you")  # the hook was accepted, then nothing was typed
         self.assertEqual(self.sent_keys(before), [])
         for socket in (self.sock_a, self.sock_b):
             self.assertEqual(self.panes(socket)["%1"]["keys"], [])
@@ -531,6 +536,33 @@ class FakeTmuxCliTests(unittest.TestCase):
 
     def test_executor_launch_on_server_b_never_infers_it_for_an_explicit_planner_pane(self):
         self._executor_launch_with_explicit_planner_pane(self.sock_b)
+
+    def test_unrestricted_worker_never_inherits_a_stale_planner_address_from_the_server(self):
+        task = self.cut()
+        out = Path(task["worktree"]) / ".fake-claude-out.json"
+        self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--inline-prompt", "--json",
+            extra_env=self.tmux_env(
+                self.sock_b, pane="%9", OCX_ROLE="executor", FAKE_TMUX_RUN_COMMAND="1",
+                FAKE_TMUX_SERVER_ENV=json.dumps({
+                    "OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": self.sock_a, "KEEP_ME": "yes"})))
+        worker = json.loads(out.read_text())["env"]
+        self.assertNotIn("OCX_PLANNER_PANE", worker)  # nothing resolved one, and the server's is dropped
+        self.assertNotIn("OCX_PLANNER_SESSION", worker)
+        self.assertEqual(worker["KEEP_ME"], "yes")  # unrestricted workers still keep the server env
+        row = self.db_row()
+        self.assertEqual(row[4:], (None, None))
+        pane, _, socket = row[2].partition("@")
+        before = len(self.tmux_logs())
+        done = self.run_cli(
+            "hook-event", "--json", stdin=self.STOP,
+            extra_env=self.worker_hook_env(pane=pane, socket=socket))
+        self.assertTrue(json.loads(done.stdout)["matched"])
+        # The fake worker committed, so the accepted Stop is ready_to_merge, not still running.
+        self.assertEqual(self.db_row()[0], "ready_to_merge")
+        self.assertEqual(self.sent_keys(before), [])
+        for server in (self.sock_a, self.sock_b):
+            self.assertTrue(all(p["keys"] == [] for p in self.panes(server).values()))
 
     def test_executor_restating_the_planner_pane_keeps_the_saved_server(self):
         self.launch_task()  # saves ("%1", socket A) from the planner

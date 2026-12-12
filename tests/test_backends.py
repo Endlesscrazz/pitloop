@@ -629,7 +629,8 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(outer[:2], ["sh", "-c"])
         inner = shlex.split(outer[2])
         self.assertEqual(inner[:5], ["cd", "/work/dir with space", "&&", "exec", "env"])
-        unset = [token for name in HERDR_VARS for token in ("-u", name)]
+        unset = [token for name in (*HERDR_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION")
+                 for token in ("-u", name)]
         self.assertEqual(inner[5:5 + len(unset)], unset)
         self.assertEqual(
             inner[5 + len(unset):],
