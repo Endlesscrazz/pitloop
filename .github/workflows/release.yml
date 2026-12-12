@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify tag matches pyproject.toml version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+          tag = os.environ["GITHUB_REF_NAME"]
+          with open("pyproject.toml", "rb") as fh:
+              version = tomllib.load(fh)["project"]["version"]
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag} does not match pyproject version v{version}")
+          print(f"tag {tag} matches pyproject version {version}")
+          PY
+      - name: Configure git identity for hermetic tests
+        shell: bash
+        run: |
+          git config --global user.name "Pitloop CI"
+          git config --global user.email "ci@pitloop.dev"
+          git config --global init.defaultBranch main
+      - name: Run hermetic Python test suite
+        shell: bash
+        run: |
+          TMPD="$(mktemp -d)"
+          export PYTHONPATH="${PWD}/src"
+          export XDG_DATA_HOME="${TMPD}/xdg"
+          export XDG_CONFIG_HOME="${TMPD}/cfg"
+          export OCX_DB_PATH="${TMPD}/ocx.db"
+          export OCX_STATE_PATH="${TMPD}/state.json"
+          export OCX_DIAGNOSTICS_PATH="${TMPD}/diag.jsonl"
+          export OCX_MODELS_PATH="${TMPD}/models.toml"
+          python -m unittest discover -s tests -p "test_*.py"
+      - name: Run ocx-mod Node test suite
+        run: node --test mod/ocx-mod/hooks/format.test.mjs
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Build wheel and sdist
+        run: uv build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+
+  update-homebrew-tap:
+    needs: github-release
+    runs-on: ubuntu-latest
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Check tap token
+        id: gate
+        run: |
+          if [ -n "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping tap update."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+      - name: Render and push formula
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          curl -fsSL "${URL}" -o source.tar.gz
+          SHA="$(sha256sum source.tar.gz | cut -d' ' -f1)"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Endlesscrazz/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          python3 scripts/render_homebrew_formula.py \
+            --version "${VERSION}" --url "${URL}" --sha256 "${SHA}" \
+            --output tap/Formula/pitloop.rb
+          cd tap
+          git config user.name "pitloop-release[bot]"
+          git config user.email "noreply@users.noreply.github.com"
+          git add Formula/pitloop.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged."
+          else
+            git commit -m "pitloop ${VERSION}"
+            git push origin HEAD
+          fi
