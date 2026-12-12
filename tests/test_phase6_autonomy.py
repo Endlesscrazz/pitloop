@@ -412,6 +412,8 @@ class Phase6AutonomyTests(unittest.TestCase):
                     base_ref="main",
                     task_candidates=[("pkt-c", cand_c, "sleep 10")],
                     check_runner=lambda *_a: (_ for _ in ()).throw(subprocess.TimeoutExpired("sleep", 1)),
+                    # This case exercises check-timeout rollback, so admission is granted explicitly.
+                    admission_fn=lambda tid, sha: (True, "timeout rollback fixture"),
                 )
             self.assertEqual(_git(q_wt, "rev-parse", "HEAD"), sha_after_b)
             self.assertEqual(_git(q_wt, "status", "--porcelain"), "")

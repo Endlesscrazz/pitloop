@@ -553,6 +553,8 @@ class ReviewSpec:
     enforce_opposite_vendor: bool = False
     # Tiers a human `pitloop accept` waiver may admit; Tier 3 only when configured explicitly.
     allow_human_waiver_tiers: tuple[int, ...] = (1, 2)
+    # Contract-level minimum: every critic run must report coverage of all changed files.
+    require_coverage: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -564,6 +566,8 @@ class ReviewSpec:
             payload["enforce_opposite_vendor"] = True
         if tuple(self.allow_human_waiver_tiers) != (1, 2):  # same round-trip rule as above
             payload["allow_human_waiver_tiers"] = [int(t) for t in self.allow_human_waiver_tiers]
+        if self.require_coverage:
+            payload["require_coverage"] = True
         return payload
 
 
@@ -980,7 +984,9 @@ CREATE TABLE IF NOT EXISTS verifications (
     attempt_id INTEGER,
     contract_fingerprint TEXT,
     strict_checks INTEGER,
-    relaxed_flags_json TEXT
+    relaxed_flags_json TEXT,
+    pending INTEGER NOT NULL DEFAULT 0,
+    policy_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verifications_task ON verifications(project, task_id, verification_id);
 
@@ -1008,7 +1014,9 @@ CREATE TABLE IF NOT EXISTS critic_reviews (
     review_mode TEXT DEFAULT 'full',
     downgraded_count INTEGER DEFAULT 0,
     attempt_id INTEGER,
-    contract_fingerprint TEXT
+    contract_fingerprint TEXT,
+    prior_head_sha TEXT,
+    pending INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_critic_reviews_task ON critic_reviews(project, task_id, review_id);
 
@@ -1026,7 +1034,8 @@ CREATE TABLE IF NOT EXISTS waivers (
     downgraded_blockers INTEGER NOT NULL DEFAULT 0,
     accepted_at TEXT NOT NULL,
     expires_at TEXT,
-    event_id INTEGER
+    event_id INTEGER,
+    pending INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_waivers_task ON waivers(project, task_id, waiver_id);
 
@@ -1349,12 +1358,18 @@ _ADMISSION_COLUMNS: dict[str, dict[str, str]] = {
         "contract_fingerprint": "TEXT",
         "strict_checks": "INTEGER",
         "relaxed_flags_json": "TEXT",
+        # 0 published, 1 pending (receipt not yet written), 2 receipt persistence failed.
+        "pending": "INTEGER NOT NULL DEFAULT 0",
+        "policy_json": "TEXT",
     },
     "critic_reviews": {
         "superseded": "INTEGER NOT NULL DEFAULT 0",
         "attempt_id": "INTEGER",
         "contract_fingerprint": "TEXT",
+        "prior_head_sha": "TEXT",
+        "pending": "INTEGER NOT NULL DEFAULT 0",
     },
+    "waivers": {"pending": "INTEGER NOT NULL DEFAULT 0"},
     "task_events": {"superseded": "INTEGER NOT NULL DEFAULT 0"},
 }
 _WAIVERS_DDL = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS waivers", 1)[1].split(";", 1)[0]

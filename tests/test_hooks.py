@@ -285,7 +285,7 @@ class ProcessHookStdinTests(unittest.TestCase):
         factory.return_value.transition_task.assert_called_once_with(
             "repo-alpha", "task-001", "ready_to_merge", source=action.source,
             reason=action.reason, herdr_pane_id="w1:p5", herdr_state="done",
-            origin_pane_id="w1:p5", preserve_held=True,
+            origin_pane_id="w1:p5", preserve_held=True, expected_attempt_id=None,
         )
 
     def test_default_handler_tolerates_missing_machine(self):

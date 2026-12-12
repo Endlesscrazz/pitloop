@@ -363,7 +363,11 @@ class RelaxedChecksTests(_GateCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(payload["head_sha"], head)
                 self.assertFalse(payload["report"]["strict_checks"])
-                self.assertEqual(payload["task"]["state"], "ready_to_merge")  # state alone is not trusted
+                # A complete Tier 1 gate never reports readiness for an inadmissible run.
+                self.assertNotEqual(payload["task"]["state"], "ready_to_merge")
+                self.assertEqual(payload["admission"]["code"], "relaxed_checks")
+                with self.machine() as machine:  # even a stale ready_to_merge state is not trusted
+                    machine.transition_task(self.project(), "t1", "ready_to_merge", source="test:stale-lifecycle")
                 decision = self.admit("t1")
                 self.assertFalse(decision.admitted)
                 self.assertEqual(decision.code, "relaxed_checks")
@@ -417,8 +421,9 @@ class AmendmentTests(_GateCase):
                 )
 
         code, payload, err = self.review("t1", "approve", during=amend_mid_review)
-        self.assertEqual(code, 0, err)  # the critic verdict itself was approve
+        self.assertEqual(code, 1, err)  # the raw verdict was approve, but the gate did not pass
         self.assertEqual(payload["verdict"], "approve")
+        self.assertFalse(payload["passed"])
         self.assertNotEqual(payload["task"]["state"], "ready_to_merge")
         self.assertFalse(payload["admission"]["admitted"])
         self.assertEqual(self.verify("t1")[0], 0)  # strict Stage 1 under C3 on the same SHA
@@ -426,10 +431,11 @@ class AmendmentTests(_GateCase):
             machine.transition_task(self.project(), "t1", "ready_to_merge", source="test:stale-lifecycle")
         decision = self.admit("t1")
         self.assertFalse(decision.admitted)
-        self.assertEqual(decision.code, "review_contract_mismatch")
+        self.assertEqual(decision.code, "review_missing")
+        self.assertIn("different or unrecorded contract", decision.reason)
         code, _, err = self.queue("wave/w1", "t1")
         self.assertEqual(code, 1)
-        self.assertIn("review_contract_mismatch", err)
+        self.assertIn("review_missing", err)
         self.assertIsNone(self.ref("wave/w1"))
 
 
@@ -712,9 +718,10 @@ class ReceiptPersistenceTests(_GateCase):
         code, _, err = self.verify("t1", "--receipt-out", bad)
         self.assertEqual(code, 1)
         self.assertIn("withdrawn", err)
-        self.assertEqual(self.live_rows("verifications", "t1"), [])
+        rows = self.live_rows("verifications", "t1")
+        self.assertEqual([r["pending"] for r in rows], [2])  # kept as a durable, blocking result
         self.assertEqual(self.task("t1").state, "needs_you")
-        self.assertEqual(self.admit("t1").code, "no_verification")
+        self.assertEqual(self.admit("t1").code, "evidence_pending")
         self.assertEqual(self.queue("wave/w1", "t1")[0], 1)
 
         wt2 = self.cut("t2")
@@ -723,9 +730,9 @@ class ReceiptPersistenceTests(_GateCase):
         code, _, err = self.review("t2", "approve", "--receipt-out", bad)
         self.assertEqual(code, 1)
         self.assertIn("withdrawn", err)
-        self.assertEqual(self.live_rows("critic_reviews", "t2"), [])
+        self.assertEqual([r["pending"] for r in self.live_rows("critic_reviews", "t2")], [2])
         self.assertEqual(self.task("t2").state, "needs_you")
-        self.assertEqual(self.admit("t2").code, "review_missing")
+        self.assertEqual(self.admit("t2").code, "evidence_pending")
 
         wt3 = self.cut("t3")
         head3 = self.commit(wt3, "c.py")
@@ -742,6 +749,549 @@ class ReceiptPersistenceTests(_GateCase):
         self.assertIsNone(self.ref("wave/w1"))
         logged = self.diag.read_text(encoding="utf-8")
         self.assertIn("receipt_persistence_failed", logged)
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 2 regressions: one class per review item (R2-1 .. R2-15).
+# ---------------------------------------------------------------------------------------------
+
+from ocx import mcp_server  # noqa: E402
+from ocx.admission import (  # noqa: E402
+    PENDING, resolve_contract_policy, stage1_evidence_problem,
+)
+from ocx.critic import save_critic_review  # noqa: E402
+from ocx.gate_policy import check_stage1_prerequisite  # noqa: E402
+from ocx.state_machine import StaleAttemptError  # noqa: E402
+from ocx.worktree import remove_worktree  # noqa: E402
+from tests.test_mcp_server import McpTestCase  # noqa: E402
+
+
+def _bound_review(task, cfg, base_sha, head_sha, verdict, *, review_mode="full", prior_head_sha=None,
+                  fingerprint=None, round_num=1):
+    return CriticReport(
+        task.project, task.task_id, round_num, "codex", "fixture-model", base_sha, head_sha, verdict,
+        (CriticFinding("blocker", "Bug", "Detail", "a.py", 1, None),) if verdict == "changes_requested" else (),
+        (), f"seeded {verdict}", 0.1, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        review_mode=review_mode, prior_head_sha=prior_head_sha, attempt_id=task.attempt_id,
+        contract_fingerprint=fingerprint or contract_fingerprint_for_task(task, cfg),
+    )
+
+
+class R2AdmissionAuthorityTests(_GateCase):
+    """R2-1: a non-empty merge queue requires admission authority."""
+
+    def test_queue_without_admission_fn_refuses_before_any_mutation(self) -> None:
+        wt = self.cut("t1", tier=1)
+        head = self.commit(wt, "a.py")  # never verified
+        before = (_git(self.repo, "for-each-ref"), _git(self.repo, "worktree", "list", "--porcelain"))
+        with self.assertRaisesRegex(MergeQueueError, "admission authority"):
+            run_wave_merge_queue(self.repo, wave_branch="wave/x", base_ref="main",
+                                 task_candidates=[("t1", head, None)])
+        self.assertEqual((_git(self.repo, "for-each-ref"), _git(self.repo, "worktree", "list", "--porcelain")), before)
+        self.assertFalse((self.repo / ".claude" / "worktrees" / "_queue-wave-x").exists())
+
+        def real_admission(task_id, sha):
+            return self.admit(task_id, sha)
+
+        with self.assertRaisesRegex(MergeQueueError, "no_verification"):
+            run_wave_merge_queue(self.repo, wave_branch="wave/x", base_ref="main",
+                                 task_candidates=[("t1", head, None)], admission_fn=real_admission)
+        self.assertFalse(_git_ok(self.repo, "merge-base", "--is-ancestor", head, "wave/x"))
+
+
+class R2ReviewRangeTests(_GateCase):
+    """R2-2: an approval must cover the exact range Stage 1 verified."""
+
+    def test_review_base_override_cannot_authorize_a_wider_range(self) -> None:
+        wt = self.cut("t1")
+        head_a = self.commit(wt, "a.py")
+        head_b = self.commit(wt, "b.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        code, _, err = self.review("t1", "approve", "--base", head_a)
+        self.assertEqual(code, 1)
+        self.assertIn("does not match the verified range", err)
+        code, _, err = self.review("t1", "approve", "--exclude", "b.py")
+        self.assertEqual(code, 1)
+        self.assertIn("--exclude", err)
+        self.assertEqual(self.all_rows("critic_reviews", "t1"), [])
+
+        cfg = load_config(self.config)
+        task = self.task("t1")
+        with self.machine() as machine:  # a narrowed approval (A..B only) that reached the store anyway
+            save_critic_review(machine.connection, _bound_review(task, cfg, head_a, head_b, "approve"))
+            machine.connection.commit()
+        decision = self.admit("t1")
+        self.assertFalse(decision.admitted)
+        self.assertEqual(decision.code, "review_range_mismatch")
+
+    def test_delta_review_counts_only_with_a_covering_prior_review(self) -> None:
+        wt = self.cut("t2")
+        head_a = self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t2")[0], 0)
+        self.assertEqual(self.review("t2", "changes_requested")[0], 1)
+        head_b = self.commit(wt, "a.py", "X = 2\n")
+        self.assertEqual(self.verify("t2")[0], 0)
+        code, payload, err = self.review("t2", "approve")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(payload["review_mode"], "delta")
+        self.assertTrue(self.admit("t2").admitted)
+
+        cfg = load_config(self.config)
+        task = self.task("t2")
+        base = self.all_rows("verifications", "t2")[-1]["base_sha"]
+        with self.machine() as machine:  # a delta whose prior head no review of this contract covers
+            save_critic_review(machine.connection, _bound_review(
+                task, cfg, base, head_b, "approve", review_mode="delta", prior_head_sha="f" * 40, round_num=3))
+            machine.connection.commit()
+        decision = self.admit("t2")
+        self.assertFalse(decision.admitted)
+        self.assertEqual(decision.code, "review_range_mismatch")
+        self.assertIsNotNone(head_a)
+
+
+class R2EffectivePolicyTests(_GateCase):
+    """R2-3: every effective term is in the fingerprint, resolved at one boundary."""
+
+    def test_fingerprint_covers_base_ref_default_acceptance_and_review_policy(self) -> None:
+        self.cut("t1", start=False)
+        task = self.task("t1")
+        bare = replace_task(task, acceptance_cmd=None)
+        cfg = load_config(self.config)
+        base_fp = contract_fingerprint_for_task(bare, cfg)
+        self.assertNotEqual(contract_fingerprint_for_task(replace_task(bare, base_ref="develop"), cfg), base_fp)
+        variants = (
+            {"projects": {self.project(): {"acceptance_cmd": "make check"}}},
+            {"projects": {self.project(): {"require_acceptance": True}}},
+            {"review": {"require_coverage": True}},
+            {"review": {"enforce_opposite_vendor": True}},
+        )
+        seen = {base_fp}
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.config.write_text(json.dumps(variant), encoding="utf-8")
+                fp = contract_fingerprint_for_task(bare, load_config(self.config))
+                self.assertNotIn(fp, seen)
+                seen.add(fp)
+        self.config.write_text(json.dumps(variants[0]), encoding="utf-8")
+        policy = resolve_contract_policy(bare, load_config(self.config))
+        self.assertEqual(policy.acceptance_cmd, "make check")  # effective fallback, not the raw column
+
+    def test_base_ref_amendment_and_policy_tightening_refuse_old_evidence(self) -> None:
+        self.ready_tier2("t1")
+        self.assertTrue(self.admit("t1").admitted)
+        self.config.write_text(json.dumps({"review": {"require_coverage": True}}), encoding="utf-8")
+        decision = self.admit("t1")
+        self.assertFalse(decision.admitted)
+        self.assertEqual(decision.code, "verification_contract_mismatch")
+        self.config.unlink()
+        self.assertTrue(self.admit("t1").admitted)
+        _git(self.repo, "branch", "develop", "main")  # same commit, different ref name
+        code, _, err = self.cli("amend", "t1", "--base-ref", "develop", "--reason", "retarget base ref")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.admit("t1").admitted)
+        self.assertEqual(self.live_rows("verifications", "t1"), [])
+
+
+def replace_task(task, **changes):
+    from dataclasses import replace as _replace
+
+    return _replace(task, **changes)
+
+
+class R2PublicationBoundaryTests(_GateCase):
+    """R2-4: evidence stays inadmissible until its receipt and state are persisted."""
+
+    def test_concurrent_reader_never_sees_unpublished_evidence(self) -> None:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        seen: list = []
+        real = cli._write_receipt_atomic
+
+        def observing_write(path, **kwargs):
+            seen.append((self.admit("t1").code, self.task("t1").state))  # a separate connection
+            return real(path, **kwargs)
+
+        with patch.object(cli, "_write_receipt_atomic", side_effect=observing_write):
+            self.assertEqual(self.verify("t1")[0], 0)
+        self.assertEqual(seen, [("evidence_pending", "verifying")])
+        self.assertTrue(self.admit("t1").admitted)
+        self.assertEqual(self.task("t1").state, "ready_to_merge")
+
+    def test_loop_verify_persists_receipt_and_fails_closed(self) -> None:
+        wt = self.cut("t2", tier=1)
+        self.commit(wt, "a.py")
+        envelope = SimpleNamespace(
+            repo_root=str(self.repo), project=self.project(), wave_branch="wave/loop",
+            base_sha=_git(self.repo, "rev-parse", "main"), hook_set_hash="h", isolation="auto",
+        )
+        arguments = argparse.Namespace(config_path=self.config, db=self.db, state_out=self.state)
+        spec = SimpleNamespace(task_id="t2", tier=1, executor="claude", goal="t2", allowed_paths=(),
+                               acceptance_cmd="true", depends_on=())
+        receipt = wt.parent / "t2.receipt.json"
+        receipt.mkdir()  # unwritable receipt path
+        with self.machine() as machine:
+            result = cli._build_loop_callbacks(machine, envelope, arguments)["verify_fn"](spec)
+        self.assertFalse(result["passed"])
+        self.assertIn("persistence failed", result["summary"])
+        self.assertEqual([r["pending"] for r in self.live_rows("verifications", "t2")], [2])
+        self.assertNotEqual(self.task("t2").state, "ready_to_merge")
+        receipt.rmdir()
+        with self.machine() as machine:
+            result = cli._build_loop_callbacks(machine, envelope, arguments)["verify_fn"](spec)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(json.loads(receipt.read_text())["verify"]["head_sha"], result["candidate_sha"])
+
+
+class R2NoResurrectionTests(_GateCase):
+    """R2-5: a failed receipt never resurrects an older pass or approval."""
+
+    def test_failed_rejection_receipt_keeps_refusing(self) -> None:
+        self.ready_tier2("t1")
+        self.assertTrue(self.admit("t1").admitted)
+        bad = str(self._blocker() / "r.json")
+        self.assertEqual(self.review("t1", "changes_requested", "--receipt-out", bad)[0], 1)
+        decision = self.admit("t1")
+        self.assertFalse(decision.admitted)
+        self.assertEqual(decision.code, "evidence_pending")
+
+    def test_failed_verify_receipt_keeps_refusing(self) -> None:
+        flag = self.root / "flag"
+        flag.write_text("ok", encoding="utf-8")
+        wt = self.cut("t2", tier=1, acceptance=f"test -f {shlex.quote(str(flag))}")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t2")[0], 0)
+        self.assertTrue(self.admit("t2").admitted)
+        flag.unlink()
+        self.assertEqual(self.verify("t2", "--receipt-out", str(self._blocker() / "r.json"))[0], 1)
+        decision = self.admit("t2")
+        self.assertFalse(decision.admitted)
+        self.assertEqual(decision.code, "evidence_pending")
+
+    def _blocker(self) -> Path:
+        blocker = self.root / "blocker"
+        if not blocker.exists():
+            blocker.write_text("file", encoding="utf-8")
+        return blocker
+
+
+class R2ContractChangeTests(_GateCase):
+    """R2-7: update and amend share one supersession rule; going back never revives evidence."""
+
+    def test_update_away_and_back_keeps_old_evidence_superseded(self) -> None:
+        _, head = self.ready_tier2("t1")
+        self.assertEqual(self.cli("accept", "t1", "--reason", "named checks pass")[0], 0)
+        cfg = load_config(self.config)
+        original_fp = contract_fingerprint_for_task(self.task("t1"), cfg)
+        self.assertEqual(self.cli("update", "t1", "--tier", "3")[0], 0)
+        self.assertEqual(self.task("t1").state, "running")
+        self.assertEqual(self.cli("update", "t1", "--tier", "2")[0], 0)
+        self.assertEqual(contract_fingerprint_for_task(self.task("t1"), cfg), original_fp)
+        for table in ("verifications", "critic_reviews", "waivers"):
+            self.assertEqual(self.live_rows(table, "t1"), [], table)
+        with self.machine() as machine:
+            self.assertFalse(is_task_accepted_for_head(machine.connection, self.project(), "t1", head))
+        self.assertEqual(self.admit("t1").code, "no_verification")
+
+
+class R2StaleAttemptTests(_GateCase):
+    """R2-8: a pending completion from attempt 1 never touches attempt 2."""
+
+    def test_review_completing_after_recreation_changes_nothing(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        code, verified, _ = self.verify("t1")
+        self.assertEqual(code, 0)
+        receipt = Path(verified["receipt_path"])
+        receipt_before = receipt.read_bytes()
+        old = self.task("t1")
+
+        def recreate_mid_review() -> None:
+            with self.machine() as machine:
+                machine.transition_task(self.project(), "t1", "archived", source="test")
+                machine.create_task(TaskContract(
+                    task_id="t1", project=old.project, repo_root=old.repo_root, goal=old.goal,
+                    base_ref=old.base_ref, base_sha=old.base_sha, branch=old.branch, worktree=old.worktree,
+                    acceptance_cmd=old.acceptance_cmd, tier=old.tier,
+                ))
+                machine.transition_task(self.project(), "t1", "running", source="test")
+
+        with patch.object(cli, "_notify_review_verdict") as notify:
+            code, _, err = self.review("t1", "approve", during=recreate_mid_review)
+        self.assertEqual(code, 1)
+        self.assertIn("superseded", err)
+        notify.assert_not_called()
+        active = self.task("t1")
+        self.assertEqual((active.attempt_id, active.state, active.review_rounds, active.last_review_lane),
+                         (2, "running", 0, None))
+        self.assertEqual(receipt.read_bytes(), receipt_before)
+        with self.machine() as machine:
+            with self.assertRaises(StaleAttemptError):
+                machine.transition_task(self.project(), "t1", "verifying", source="late", expected_attempt_id=1)
+        self.assertEqual(self.task("t1").state, "running")
+
+
+class R2ReviewTupleTests(_GateCase):
+    """R2-9: a late old-contract review never shadows a newer valid approval."""
+
+    def test_old_contract_review_returning_late_does_not_shadow(self) -> None:
+        _, head = self.ready_tier2("t1")
+        cfg = load_config(self.config)
+        task = self.task("t1")
+        base = self.all_rows("verifications", "t1")[-1]["base_sha"]
+        with self.machine() as machine:
+            save_critic_review(machine.connection, _bound_review(
+                task, cfg, base, head, "changes_requested", fingerprint="0" * 64, round_num=2))
+            machine.connection.commit()
+        self.assertTrue(self.admit("t1").admitted)
+        with self.machine() as machine:  # a later rejection inside the exact tuple still wins
+            save_critic_review(machine.connection, _bound_review(task, cfg, base, head, "changes_requested", round_num=3))
+            machine.connection.commit()
+        self.assertEqual(self.admit("t1").code, "review_not_approved")
+
+
+class R2LoopTierTests(_GateCase):
+    """R2-10: a stored tier edit mid-loop is never masked by the envelope."""
+
+    def test_mid_loop_tier_raise_refuses_merge(self) -> None:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        envelope = SimpleNamespace(
+            repo_root=str(self.repo), project=self.project(), wave_branch="wave/loop",
+            base_sha=_git(self.repo, "rev-parse", "main"), hook_set_hash="h", isolation="auto",
+        )
+        arguments = argparse.Namespace(config_path=self.config, db=self.db, state_out=self.state)
+        spec = SimpleNamespace(task_id="t1", tier=1, executor="claude", goal="t1", allowed_paths=(),
+                               acceptance_cmd="true", depends_on=())
+        with self.machine() as machine:
+            callbacks = cli._build_loop_callbacks(machine, envelope, arguments)
+            verified = callbacks["verify_fn"](spec)
+            self.assertTrue(verified["passed"], verified)
+            self.assertEqual(self.cli("update", "t1", "--tier", "3")[0], 0)
+            ok, message = callbacks["merge_fn"](spec, "wave/loop", candidate=verified)
+        self.assertFalse(ok)
+        self.assertIn("tier 3 != 1", message)
+        self.assertIsNone(self.ref("wave/loop"))
+
+
+class R2PolicyReloadTests(_GateCase):
+    """R2-11: the pre-merge boundary reloads policy and refuses a revoked waiver tier."""
+
+    def test_revoking_waiver_tier_between_candidates_refuses_the_second(self) -> None:
+        allow = json.dumps({"review": {"allow_human_waiver_tiers": [1, 2, 3]}})
+        revoke = json.dumps({"review": {"allow_human_waiver_tiers": [1, 2]}})
+        self.config.write_text(allow, encoding="utf-8")
+        revoker = f"printf '%s' {shlex.quote(revoke)} > {shlex.quote(str(self.config))}"
+        wt1 = self.cut("t1", acceptance=revoker)
+        head1 = self.commit(wt1, "one.py")
+        self.assertEqual(self.verify("t1")[0], 0)  # its check revokes the tier once already
+        self.config.write_text(allow, encoding="utf-8")
+        self.assertEqual(self.review("t1", "approve")[0], 0)
+        wt2 = self.cut("t2", tier=3)
+        head2 = self.commit(wt2, "two.py")
+        self.assertEqual(self.verify("t2")[0], 0)
+        self.assertEqual(self.review("t2", "changes_requested")[0], 1)
+        self.assertEqual(self.cli("accept", "t2", "--reason", "named checks pass")[0], 0)
+        self.assertTrue(self.admit("t2").admitted)
+
+        code, _, err = self.queue("wave/w1", "t1", "t2")
+        self.assertEqual(code, 1)
+        self.assertIn("waiver policy changed", err)
+        self.assertTrue(_git_ok(self.repo, "merge-base", "--is-ancestor", head1, "wave/w1"))
+        self.assertFalse(_git_ok(self.repo, "merge-base", "--is-ancestor", head2, "wave/w1"))
+
+
+class R2NestedRefTests(_GateCase):
+    """R2-12: invalid nested refs and slug collisions fail before any mutation."""
+
+    def _queued_worktree(self, wave: str) -> tuple[Path, str]:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        self.assertEqual(self.queue(wave, "t1")[0], 0)
+        queue_wt = self.repo / ".claude" / "worktrees" / f"_queue-{wave.replace('/', '-')}"
+        return queue_wt, _git(queue_wt, "rev-parse", "HEAD")
+
+    def test_lock_component_and_slug_collision_leave_worktree_untouched(self) -> None:
+        allow = lambda tid, sha: (True, "fixture")  # noqa: E731
+        lock_wt, lock_head = self._queued_worktree("wave/sprint.lock-task")
+        self.assertEqual(self.queue("wave/a-b", "t1")[0], 0)
+        slug_wt = self.repo / ".claude" / "worktrees" / "_queue-wave-a-b"
+        cases = (
+            ("wave/sprint.lock/task", lock_wt, "wave/sprint.lock-task"),  # invalid .lock component
+            ("wave/a/b", slug_wt, "wave/a-b"),                            # valid name, same slug
+        )
+        for target, existing, owner in cases:
+            with self.subTest(target=target):
+                head = _git(existing, "rev-parse", "HEAD")
+                files = sorted(p.name for p in existing.iterdir())
+                with self.assertRaises(MergeQueueError):
+                    run_wave_merge_queue(self.repo, wave_branch=target, base_ref="main", reset=True,
+                                         task_candidates=[("t1", lock_head, None)], admission_fn=allow)
+                self.assertTrue(existing.is_dir())
+                self.assertEqual(_git(existing, "rev-parse", "HEAD"), head)
+                self.assertEqual(sorted(p.name for p in existing.iterdir()), files)
+                self.assertEqual(_git(existing, "symbolic-ref", "--short", "HEAD"), owner)
+                self.assertIsNone(self.ref(target))
+
+
+class R2McpGateTests(McpTestCase):
+    """R2-4, R2-6, R2-13 through the real MCP gate."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = self.make_repo()
+
+    def dispatch(self, tier: int = 2) -> Path:
+        task = self.dispatch_task(self.repo, tier=tier)["task"]
+        worktree = Path(task["worktree"])
+        self.commit_change(worktree, "src/helper.py")
+        return worktree
+
+    def critic(self, *, during=None):
+        def review(task, **kwargs):
+            if during is not None:
+                during()
+            return self.critic_report(task, kwargs)
+
+        return patch.object(mcp_server, "run_critic_review", side_effect=review)
+
+    def task_row(self):
+        with self.server._machine() as machine:
+            return machine.get_task("demo-repo", "task-one")
+
+    def test_complete_gates_are_decided_by_admission(self) -> None:
+        self.dispatch(tier=1)
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "allow_dirty": True})
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["stage1"]["passed"])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "relaxed_checks")
+        self.assertNotEqual(payload["state"], "ready_to_merge")
+        payload, _ = self.call("pitloop_gate", {"task_id": "task-one"})
+        self.assertTrue(payload["passed"], payload)
+        self.assertEqual(payload["state"], "ready_to_merge")
+
+    def test_sequential_and_parallel_review_with_relaxed_stage1_do_not_pass(self) -> None:
+        self.dispatch()
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel), self.critic():
+                payload, is_error = self.call("pitloop_gate", {
+                    "task_id": "task-one", "run_review": True, "parallel_review": parallel, "allow_dirty": True,
+                })
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["stage2"]["verdict"], "approve")
+                self.assertFalse(payload["passed"])
+                self.assertNotEqual(payload["state"], "ready_to_merge")
+        payload, _ = self.call("pitloop_gate", {"task_id": "task-one"})  # verify-only keeps Stage 1 semantics
+        self.assertTrue(payload["passed"], payload)
+
+    def test_late_amendment_during_review_fails_the_gate(self) -> None:
+        self.dispatch()
+
+        def amend() -> None:
+            with self.server._machine() as machine:
+                machine.amend_task_contract("demo-repo", "task-one", reason="late change", acceptance_cmd="true")
+
+        with self.critic(during=amend):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertFalse(payload["passed"])
+        self.assertNotEqual(payload["state"], "ready_to_merge")
+
+    def test_receipt_failure_in_sequential_and_parallel_gates(self) -> None:
+        worktree = self.dispatch()
+        receipt = worktree.parent / "task-one.receipt.json"
+        receipt.mkdir()
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel), self.critic():
+                payload, is_error = self.call("pitloop_gate", {
+                    "task_id": "task-one", "run_review": True, "parallel_review": parallel,
+                })
+                self.assertTrue(is_error, payload)
+                self.assertNotEqual(self.task_row().state, "ready_to_merge")
+                latest = self.rows("SELECT pending FROM verifications ORDER BY verification_id DESC LIMIT 1")
+                self.assertEqual(latest, [(2,)])
+                self.assertEqual(self.rows("SELECT COUNT(*) FROM critic_reviews WHERE pending = 0"), [(0,)])
+
+    def test_failed_redispatch_restores_acceptance_evidence(self) -> None:
+        worktree = self.dispatch()
+        head = git(worktree, "rev-parse", "HEAD")
+        with self.server._machine() as machine:
+            machine.record_accepted_event("demo-repo", "task-one", reason="named checks pass", head_sha=head,
+                                          contract_fingerprint="c" * 64)
+            machine.transition_task("demo-repo", "task-one", "archived", source="test")
+        remove_worktree(self.repo, worktree, branch="ocx/task-one", base_ref="HEAD", force=True, delete_branch=True)
+        snapshot = self.rows("SELECT event_id, superseded FROM task_events WHERE source = 'accepted'")
+        waivers = self.rows("SELECT waiver_id, superseded, pending FROM waivers")
+        with patch.object(mcp_server.TaskStateMachine, "publish_state", side_effect=RuntimeError("publish failed")):
+            payload, is_error = self.call(
+                "pitloop_dispatch", {"task_id": "task-one", "repo": str(self.repo), "goal": "again", "executor": "codex"})
+        self.assertTrue(is_error)
+        self.assertEqual(self.rows("SELECT event_id, superseded FROM task_events WHERE source = 'accepted'"), snapshot)
+        self.assertEqual(self.rows("SELECT waiver_id, superseded, pending FROM waivers"), waivers)
+        with contextlib.closing(__import__("sqlite3").connect(self.db)) as conn:
+            self.assertTrue(is_task_accepted_for_head(conn, "demo-repo", "task-one", head))
+
+
+def git(repo: Path, *args: str) -> str:
+    return _git(repo, *args)
+
+
+class R2LaunchAttemptTests(_GateCase):
+    """R2-14: the real launch-plan path carries the recreated attempt."""
+
+    def test_run_dry_run_plan_carries_attempt_two(self) -> None:
+        wt = self.cut("t1", start=False)
+        old = self.task("t1")
+        with self.machine() as machine:
+            machine.transition_task(self.project(), "t1", "archived", source="test")
+            machine.create_task(TaskContract(
+                task_id="t1", project=old.project, repo_root=old.repo_root, goal=old.goal,
+                base_ref=old.base_ref, base_sha=old.base_sha, branch=old.branch, worktree=old.worktree,
+                acceptance_cmd=old.acceptance_cmd, tier=old.tier,
+            ))
+        with patch.dict(os.environ, {"OCX_ATTEMPT_ID": "1"}):
+            code, out, err = self.cli("run", "t1", "--dry-run", "--json", "--executor", "claude")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["attempt_id"], "2")
+        from ocx.adapters import get_adapter
+        from ocx.contracts import build_contract
+
+        contract = build_contract(task_id="t1", project=old.project, repo_root=old.repo_root, goal=old.goal,
+                                  branch=old.branch, worktree=str(wt), acceptance_cmd="true", tier=2)
+        for executor in ("claude", "codex", "agy", "gemini"):
+            with self.subTest(executor=executor):
+                plan = get_adapter(executor).build_launch_plan(contract, prompt_text="x", attempt_id=2)
+                self.assertEqual(plan.env["OCX_ATTEMPT_ID"], "2")
+
+
+class R2SharedStage1Tests(_GateCase):
+    """R2-15: review prerequisites and admission share one Stage 1 rule."""
+
+    def test_prerequisite_and_admission_agree_and_never_weaken(self) -> None:
+        wt = self.cut("t1")
+        head = self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1", "--allow-dirty")[0], 0)
+        cfg = load_config(self.config)
+        task = self.task("t1")
+        fp = contract_fingerprint_for_task(task, cfg)
+        with self.machine() as machine:
+            problem, _ = stage1_evidence_problem(machine.connection, project=self.project(), task_id="t1",
+                                                 attempt_id=1, head_sha=head, contract_fingerprint=fp)
+            bare = check_stage1_prerequisite(machine.connection, project=self.project(), task_id="t1", head_sha=head)
+            full = check_stage1_prerequisite(machine.connection, project=self.project(), task_id="t1", head_sha=head,
+                                             attempt_id=1, contract_fingerprint=fp)
+        self.assertEqual(problem[0], "relaxed_checks")
+        self.assertEqual(self.admit("t1").code, "relaxed_checks")
+        for result in (bare, full):
+            self.assertFalse(result.ok)
+            self.assertIn("relaxed_checks", result.reason)
+        self.assertEqual(self.verify("t1")[0], 0)
+        with self.machine() as machine:
+            self.assertTrue(check_stage1_prerequisite(
+                machine.connection, project=self.project(), task_id="t1", head_sha=head).ok)
+            self.assertEqual(PENDING, 1)
 
 
 if __name__ == "__main__":

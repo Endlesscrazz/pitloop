@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import contextlib
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timezone
 import errno
 import functools
@@ -58,7 +58,7 @@ from .autonomy import (
     render_catchup_text,
     resolve_decision,
 )
-from .admission import admit_candidate, allowed_waiver_tiers, contract_fingerprint_for_task
+from .admission import admit_candidate, allowed_waiver_tiers, contract_fingerprint_for_task, resolve_contract_policy
 from .dag import (
     DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue,
     validate_wave_branch,
@@ -196,6 +196,7 @@ from .process_utils import terminate_process_group
 from .state_machine import (
     GoalNotFoundError,
     InvalidTransitionError,
+    StaleAttemptError,
     TaskNotFoundError,
     TaskStateMachine,
     VALID_GOAL_STATUSES,
@@ -2405,9 +2406,9 @@ def _run(arguments: argparse.Namespace) -> int:
             state_path=arguments.state_out,
             effort=effective_effort,
             restricted=effective_restricted,
+            attempt_id=_attempt_value(task),
             **_codex_mcp_kwargs(adapter, run_cfg, task.project),
         )
-        plan.env["OCX_ATTEMPT_ID"] = _attempt_marker(getattr(task, "attempt_id", None))
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
         # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
@@ -2443,6 +2444,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 "argv": list(plan.argv),
                 "herdr_kind": plan.herdr_kind,
                 "herdr_args": list(plan.herdr_args),
+                "attempt_id": plan.env.get("OCX_ATTEMPT_ID"),
             }
             if arguments.json:
                 print(json.dumps(preview, ensure_ascii=False))
@@ -2875,37 +2877,113 @@ class EvidencePersistenceError(VerificationError):
     """Gate evidence or its receipt could not be persisted; the run never counts for admission."""
 
 
-def _withdraw_evidence(
-    arguments: argparse.Namespace, task: Any, *, table: str, key: str, row_id: int | None,
-    detail: str,
-) -> None:
-    """Supersede one evidence row whose receipt failed and park the task for a human."""
-    with _open_machine(arguments.db, arguments.state_out) as machine:
-        if row_id is not None:
-            with machine.connection:
-                machine.connection.execute(
-                    f"UPDATE {table} SET superseded = 1 WHERE {key} = ?", (row_id,),
+def _attempt_value(task: Any) -> int:
+    """The active attempt of a task row for launch plans (1 for legacy or unknown rows)."""
+    return int(_attempt_marker(getattr(task, "attempt_id", None)))
+
+
+def _publish_gate_evidence(
+    machine: Any, task: Any, *, evidence: tuple[str, str, int] | None, receipt_target: Path,
+    section: str, section_payload: dict[str, Any], to_state: str, source: str, reason: str,
+    command: str, on_failure: str = "block", **transition_kwargs: Any,
+) -> Any:
+    """The one evidence publication boundary for every gate (CLI, MCP, and loop).
+
+    The row was saved pending. Write the receipt first; then publish the row and the new
+    state in one transaction bound to the attempt that produced them. A receipt failure
+    keeps the row as a durable, blocking latest result ("block") or retires a waiver
+    ("discard"), parks the task, and raises. A completion from a superseded attempt
+    changes nothing for the active attempt.
+    """
+    label = f"{task.project}/{task.task_id}"
+    attempt = int(getattr(task, "attempt_id", 1) or 1)
+    fresh = machine.get_task(task.project, task.task_id)
+    if fresh is None or int(fresh.attempt_id or 1) != attempt:
+        if evidence is not None:
+            machine.supersede_evidence_row(*evidence)
+        raise StaleAttemptError(
+            f"{label}: attempt {attempt} was superseded while this {section} ran; its result is ignored"
+        )
+    try:
+        _write_receipt_atomic(
+            receipt_target, project=task.project, task_id=task.task_id, tier=task.tier,
+            section=section, section_payload=section_payload,
+        )
+    except Exception as error:
+        detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
+        if evidence is not None:
+            if on_failure == "discard":
+                machine.discard_event(evidence[2])
+            else:
+                machine.mark_evidence_failed(*evidence)
+        try:
+            current = machine.get_task(task.project, task.task_id)
+            if current is not None and current.state not in ("needs_you", "held", "archived"):
+                machine.transition_task(
+                    task.project, task.task_id, "needs_you", source="receipt:failed",
+                    reason=f"Receipt persistence failed; evidence is not admissible: {detail}"[:300],
+                    expected_attempt_id=attempt,
                 )
-        current = machine.get_task(task.project, task.task_id)
-        if current is not None and current.state not in ("needs_you", "held", "archived"):
-            machine.transition_task(
-                task.project, task.task_id, "needs_you", source="receipt:failed",
-                reason=f"Receipt persistence failed; evidence withdrawn: {detail}"[:300],
-            )
-    record_diagnostic(
-        "receipt_persistence_failed", detail, command=getattr(arguments, "command", None),
-        project=task.project, task_id=task.task_id, extra={"table": table, "row_id": row_id},
+        except StaleAttemptError:
+            pass  # the active attempt is someone else's; leave it alone
+        record_diagnostic(
+            "receipt_persistence_failed", detail, command=command, project=task.project,
+            task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
+        )
+        kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
+        raise EvidencePersistenceError(
+            f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
+        ) from error
+    return machine.transition_task(
+        task.project, task.task_id, to_state, source=source, reason=reason,
+        expected_attempt_id=attempt, publish_evidence=[evidence] if evidence is not None else (),
+        **transition_kwargs,
     )
 
 
-def _admission_snapshot(machine: Any, task: Any, cfg: Any, candidate_sha: str | None) -> dict[str, Any]:
-    """Report (never act on) whether `candidate_sha` would pass the shared admission gate now."""
+def _gate_head_sha(task: Any) -> str | None:
+    """The commit the task's worktree points at right now (what a gate actually verified)."""
+    location = Path(task.worktree) if task.worktree else Path(task.repo_root)
+    result = subprocess.run(
+        ["git", "-C", str(location), "rev-parse", "--verify", "HEAD^{commit}"],
+        capture_output=True, text=True,
+    )
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _prospective_admission(
+    machine: Any, task: Any, cfg: Any, candidate_sha: str, contract_fp: str,
+    evidence: tuple[str, str, int] | None, head_ref_sha: str | None = None,
+) -> Any:
+    """Admission as it will stand once `evidence` is published (decides a gate's final state).
+
+    The gate pins the candidate to the worktree HEAD it re-reads now; every integration path
+    (queue, loop merge, pre-merge recheck) instead requires the branch ref itself to match.
+    """
+    head = head_ref_sha if head_ref_sha is not None else _gate_head_sha(task)
+    return admit_candidate(
+        machine.connection, task, candidate_sha, repo_root=Path(task.repo_root),
+        contract_fingerprint=contract_fp,
+        allow_human_waiver_tiers=allowed_waiver_tiers(cfg, task.project),
+        assume_published=[(evidence[0], evidence[2])] if evidence is not None else (),
+        head_ref_sha=head if head is not None else None,
+    )
+
+
+def _admission_snapshot(
+    machine: Any, task: Any, cfg: Any, candidate_sha: str | None, head_ref_sha: str | None = None,
+) -> dict[str, Any]:
+    """Report (never act on) whether `candidate_sha` passes the shared admission gate now.
+
+    Gate outputs pin the candidate to the worktree HEAD (see _prospective_admission).
+    """
     try:
         decision = admit_candidate(
             machine.connection, task, candidate_sha or "",
             repo_root=Path(task.repo_root),
             contract_fingerprint=contract_fingerprint_for_task(task, cfg),
             allow_human_waiver_tiers=allowed_waiver_tiers(cfg, task.project),
+            head_ref_sha=head_ref_sha if head_ref_sha is not None else _gate_head_sha(task),
         )
         return decision.to_dict()
     except Exception as error:  # reporting only: a failure here is shown, never trusted
@@ -2919,7 +2997,8 @@ def _verify(arguments: argparse.Namespace) -> int:
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         task = _ensure_transition_ready(machine, task, "verifying", source="verify")
         # Bind this run to the attempt and contract as they are when it starts.
-        contract_fp = contract_fingerprint_for_task(task, cfg)
+        policy = resolve_contract_policy(task, cfg)
+        contract_fp = policy.fingerprint()
         plan = build_gate_execution_plan(cfg, task, timeout_sec=arguments.timeout)
         report = run_verification(
             task,
@@ -2933,6 +3012,7 @@ def _verify(arguments: argparse.Namespace) -> int:
             scope_exception=getattr(arguments, "scope_exception", None),
             attempt_id=task.attempt_id,
             contract_fingerprint=contract_fp,
+            contract_policy=policy,
             **plan.verification_kwargs(),
         )
         review_spec = resolve_project_review_spec(cfg, task.project)
@@ -2959,71 +3039,58 @@ def _verify(arguments: argparse.Namespace) -> int:
                     "code": "small_diff_consider_tier1", "product_files": len(product_files), "changed_lines": changed_lines,
                     "message": f"Small non-risk diff ({len(product_files)} file(s), {changed_lines} line(s)) cut as Tier 2; consider Tier 1 next time to skip AI review overhead.",
                 }
-        verification_id = save_verification(machine.connection, report)
+        verification_id = save_verification(machine.connection, report, pending=True)
         machine.connection.commit()
+        evidence = ("verifications", "verification_id", verification_id)
 
+        admission: dict[str, Any] | None = None
         if report.passed:
             run_critic, skip_reason = should_run_critic(task.tier)
             if not run_critic:
-                updated = machine.transition_task(
-                    task.project,
-                    task.task_id,
-                    "ready_to_merge",
-                    source="verify:tier1",
-                    reason="Stage 1 checks passed (Tier 1 skips AI critic)",
-                )
+                # Tier 1 is a complete gate: only an admissible run may become ready_to_merge.
+                decision = _prospective_admission(machine, task, cfg, report.head_sha, contract_fp, evidence)
+                admission = decision.to_dict()
+                if decision.admitted:
+                    target, source, reason = (
+                        "ready_to_merge", "verify:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)",
+                    )
+                else:
+                    target, source, reason = (
+                        "verifying", "verify:tier1:inadmissible",
+                        f"Stage 1 passed but is not admissible [{decision.code}]: {decision.reason}"[:300],
+                    )
             else:
-                updated = machine.transition_task(
-                    task.project,
-                    task.task_id,
-                    "verifying",
-                    source="verify:pass",
-                    reason=f"Stage 1 passed ({len(report.checks)} checks) · ready for review",
+                target, source, reason = (
+                    "verifying", "verify:pass",
+                    f"Stage 1 passed ({len(report.checks)} checks) · ready for review",
                 )
         else:
             failed_names = ", ".join(check.name for check in report.checks if not check.passed)
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "failed",
-                source="verify:fail",
-                reason=f"Stage 1 failed: {failed_names}",
-            )
+            target, source, reason = "failed", "verify:fail", f"Stage 1 failed: {failed_names}"
 
-    receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
-    receipt_section = {
-        "verification_id": verification_id,
-        "base_sha": report.base_sha,
-        "head_sha": report.head_sha,
-        "patch_id": report.patch_id,
-        "passed": report.passed,
-        "secret_count": len(report.secret_findings),
-        "scope_violation_count": len(report.scope_violations),
-        "checks": [item.to_dict() for item in report.checks],
-        "created_at": report.created_at,
-        "attempt_id": getattr(report, "attempt_id", None),
-        "contract_fingerprint": getattr(report, "contract_fingerprint", None),
-        "strict_checks": getattr(report, "strict_checks", None),
-        "relaxed_flags": getattr(report, "relaxed_flags", None),
-    }
-    if getattr(report, "scope_exception", None) is not None:
-        receipt_section["scope_exception"] = dict(report.scope_exception)
-    try:
-        _write_receipt_atomic(
-            receipt_target,
-            project=updated.project,
-            task_id=updated.task_id,
-            tier=updated.tier,
-            section="verify",
-            section_payload=receipt_section,
+        receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
+        receipt_section = {
+            "verification_id": verification_id,
+            "base_sha": report.base_sha,
+            "head_sha": report.head_sha,
+            "patch_id": report.patch_id,
+            "passed": report.passed,
+            "secret_count": len(report.secret_findings),
+            "scope_violation_count": len(report.scope_violations),
+            "checks": [item.to_dict() for item in report.checks],
+            "created_at": report.created_at,
+            "attempt_id": getattr(report, "attempt_id", None),
+            "contract_fingerprint": getattr(report, "contract_fingerprint", None),
+            "strict_checks": getattr(report, "strict_checks", None),
+            "relaxed_flags": getattr(report, "relaxed_flags", None),
+        }
+        if getattr(report, "scope_exception", None) is not None:
+            receipt_section["scope_exception"] = dict(report.scope_exception)
+        updated = _publish_gate_evidence(
+            machine, task, evidence=evidence, receipt_target=receipt_target, section="verify",
+            section_payload=receipt_section, to_state=target, source=source, reason=reason,
+            command="verify",
         )
-    except Exception as error:
-        detail = f"verify receipt {receipt_target}: {type(error).__name__}: {error}"
-        _withdraw_evidence(arguments, updated, table="verifications", key="verification_id",
-                           row_id=verification_id, detail=detail)
-        raise EvidencePersistenceError(
-            f"Verification {verification_id} withdrawn; it cannot admit this task: {detail}"
-        ) from error
     import hashlib as _hashlib
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
     payload = {
@@ -3036,6 +3103,8 @@ def _verify(arguments: argparse.Namespace) -> int:
         "report": report.to_dict(),
         "task": updated.to_dict(),
     }
+    if admission is not None:
+        payload["admission"] = admission
     payload.update(warnings)
     if not arguments.json:
         for warning in warnings.values():
@@ -3158,20 +3227,15 @@ def _review(arguments: argparse.Namespace) -> int:
             if not prerequisite.ok:
                 raise VerificationError(prerequisite.reason)
             latest_v = prerequisite.latest_verification
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "ready_to_merge",
-                source="review:tier1-skip",
-                reason=tier_note,
+            skip_admission = _prospective_admission(machine, task, cfg, current_head, contract_fp, None)
+            skip_state, skip_reason = (
+                ("ready_to_merge", tier_note) if skip_admission.admitted else
+                ("needs_you", f"No critic ran and admission refused [{skip_admission.code}]: {skip_admission.reason}"[:300])
             )
-            receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
-            _write_receipt_atomic(
-                receipt_target,
-                project=updated.project,
-                task_id=updated.task_id,
-                tier=updated.tier,
-                section="review",
+            receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
+            updated = _publish_gate_evidence(
+                machine, task, evidence=None, receipt_target=receipt_target, section="review",
+                to_state=skip_state, source="review:tier1-skip", reason=skip_reason, command="review",
                 section_payload={
                     "skipped": True,
                     "verdict": "approve",
@@ -3182,12 +3246,16 @@ def _review(arguments: argparse.Namespace) -> int:
                     "truncated": False,
                 },
             )
-            payload = {"skipped": True, "receipt_path": str(receipt_target), "reason": tier_note, "task": updated.to_dict()}
+            payload = {
+                "skipped": True, "receipt_path": str(receipt_target), "reason": tier_note,
+                "task": updated.to_dict(), "admission": skip_admission.to_dict(),
+                "passed": bool(skip_admission.admitted),
+            }
             if arguments.json:
                 print(json.dumps(payload, ensure_ascii=False))
             else:
                 print(f"Review skipped ({tier_note}) · {updated.project}/{updated.task_id} -> {updated.state}")
-            return 0
+            return 0 if skip_admission.admitted else 1
 
         base_sha, head_sha = resolve_task_diff_range(
             worktree_path,
@@ -3323,6 +3391,19 @@ def _review(arguments: argparse.Namespace) -> int:
         )
         if not prerequisite.ok:
             raise VerificationError(prerequisite.reason)
+        verified_base = (prerequisite.latest_verification or {}).get("base_sha")
+        if base_sha != verified_base:
+            # A review must cover the whole range Stage 1 verified; --base may not narrow it.
+            raise VerificationError(
+                f"Review range {base_sha[:12]}..{head_sha[:12]} does not match the verified range "
+                f"{str(verified_base)[:12]}..{head_sha[:12]}; drop --base (or re-verify with the same base)."
+            )
+        custom_excludes = [p.strip() for p in (getattr(arguments, "exclude", None) or []) if p and p.strip()]
+        if custom_excludes:
+            raise VerificationError(
+                f"--exclude {custom_excludes} would hide changed files from the required review; "
+                "only the default evidence exclusions are allowed for an admissible review."
+            )
         task = _ensure_transition_ready(machine, task, "reviewing", source="review")
         latest_v = prerequisite.latest_verification
         v_summary = ""
@@ -3354,20 +3435,27 @@ def _review(arguments: argparse.Namespace) -> int:
             prior_blockers=prior_blockers, review_mode=review_mode, prior_head_sha=prior_head_sha,
             excluded_paths=excluded_paths, exclude_globs=effective_excludes,
             changed_files=reviewable_files,
-            require_coverage=bool(getattr(arguments, "require_coverage", False)),
+            require_coverage=bool(getattr(arguments, "require_coverage", False)) or bool(review_spec.require_coverage),
             enforce_opposite_vendor=effective_enforce,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
             mcp_allowlist=plan.mcp_allowlist,
             attempt_id=task.attempt_id,
             contract_fingerprint=contract_fp,
         )
+        # Persist exactly the range and identity this gate sent to the critic.
+        if is_dataclass(report):
+            report = replace(
+                report, base_sha=base_sha, head_sha=head_sha, review_mode=review_mode,
+                prior_head_sha=prior_head_sha, attempt_id=task.attempt_id, contract_fingerprint=contract_fp,
+            )
         review_id = save_critic_review(
             machine.connection, report, diff_chars=len(diff_text),
             product_files=len(product_files), excluded_files=len(excluded_paths),
             excluded_paths=excluded_paths,
-            attempt_id=task.attempt_id, contract_fingerprint=contract_fp,
+            attempt_id=task.attempt_id, contract_fingerprint=contract_fp, pending=True,
         )
         machine.connection.commit()
+        evidence = ("critic_reviews", "review_id", review_id)
         if report.round_num >= 2 and prior_head_sha and prior_head_sha != head_sha:
             _passive_telemetry(machine.connection, "review", lambda: attribute_fold_churn(
                 machine.connection, worktree_path, task.project, task.task_id,
@@ -3387,6 +3475,7 @@ def _review(arguments: argparse.Namespace) -> int:
             report, max_rounds=effective_max_rounds, tier=task.tier,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
         )
+        prospective = None
         if target_state == "ready_to_merge":
             _, current_head = resolve_task_diff_range(
                 worktree_path, base_ref=task.base_ref, base_sha=task.base_sha,
@@ -3400,36 +3489,17 @@ def _review(arguments: argparse.Namespace) -> int:
                 target_state = "needs_you"
                 target_reason = "Task contract or attempt changed during review; re-run verify and review"
             else:
-                prerequisite = check_stage1_prerequisite(
-                    machine.connection, project=task.project, task_id=task.task_id, head_sha=head_sha,
-                    attempt_id=task.attempt_id, contract_fingerprint=contract_fp,
+                # The critic approved; the shared admission gate decides readiness.
+                prospective = _prospective_admission(
+                    machine, task, cfg, head_sha, contract_fp, evidence, head_ref_sha=head_sha,
                 )
-                if not prerequisite.ok:
+                if not prospective.admitted:
                     target_state = "needs_you"
-                    target_reason = prerequisite.reason
-        auto_mined_count: int | None = None
-        if _auto_mw_enabled():
-            auto_mined_count = _apply_auto_mw_on_review(machine, task, report, target_state=target_state)
-        updated = machine.transition_task(
-            task.project,
-            task.task_id,
-            target_state,
-            source=f"review:{report.reviewer}",
-            reason=target_reason,
-            review_rounds=task.review_rounds if report.verdict == "error" else max(task.review_rounds, report.round_num),
-            last_review_lane=report.reviewer,
-        )
-        # The critic verdict and the admission decision are reported separately.
-        admission = _admission_snapshot(machine, updated, cfg, report.head_sha)
+                    target_reason = f"Critic approved but admission refused [{prospective.code}]: {prospective.reason}"[:300]
 
-    receipt_target = arguments.receipt_out or _default_receipt_path(updated, cfg)
-    try:
-        _write_receipt_atomic(
-            receipt_target,
-            project=updated.project,
-            task_id=updated.task_id,
-            tier=updated.tier,
-            section="review",
+        receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
+        updated = _publish_gate_evidence(
+            machine, task, evidence=evidence, receipt_target=receipt_target, section="review",
             section_payload={
                 "review_mode": report.review_mode,
                 "prior_head_sha": report.prior_head_sha,
@@ -3459,20 +3529,25 @@ def _review(arguments: argparse.Namespace) -> int:
                 **({"same_family_override": True} if same_family_override else {}),
                 **({"active_override": review_override_note} if review_override_note else {}),
             },
+            to_state=target_state, source=f"review:{report.reviewer}", reason=target_reason,
+            command="review",
+            review_rounds=task.review_rounds if report.verdict == "error" else max(task.review_rounds, report.round_num),
+            last_review_lane=report.reviewer,
         )
-    except Exception as error:
-        detail = f"review receipt {receipt_target}: {type(error).__name__}: {error}"
-        _withdraw_evidence(arguments, updated, table="critic_reviews", key="review_id",
-                           row_id=review_id, detail=detail)
-        raise EvidencePersistenceError(
-            f"Critic review {review_id} withdrawn; it cannot admit this task: {detail}"
-        ) from error
+        auto_mined_count: int | None = None
+        if _auto_mw_enabled():
+            auto_mined_count = _apply_auto_mw_on_review(machine, task, report, target_state=updated.state)
+        # The critic verdict and the admission decision for the reviewed commit are reported
+        # separately; a HEAD that moved on is reported through the task state instead.
+        admission = _admission_snapshot(machine, updated, cfg, report.head_sha, head_ref_sha=head_sha)
+    gate_passed = report.verdict == "approve" and bool(admission.get("admitted"))
     import hashlib as _hashlib
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
     payload = {
         **({"active_override": review_override_note} if review_override_note else {}),
         "verdict": report.verdict,
         "admission": admission,
+        "passed": gate_passed,
         "review_mode": report.review_mode,
         "prior_head_sha": report.prior_head_sha,
         "downgraded_count": report.downgraded_count,
@@ -3506,8 +3581,10 @@ def _review(arguments: argparse.Namespace) -> int:
         for item in report.notes:
             loc = f"{item.file_path}:{item.line_number}" if item.file_path and item.line_number else (item.file_path or "-")
             print(f"  [note]    {loc} · {item.title}")
+    if report.verdict == "approve" and not gate_passed and not arguments.json:
+        print(f"  [admission] refused: {admission.get('reason')}", file=sys.stderr)
     _notify_review_verdict(updated, report, updated.state)
-    return 0 if report.verdict == "approve" else 1
+    return 0 if gate_passed else 1
 
 def _parse_expires_at(raw: str | None) -> str | None:
     """Normalize --expires-at to a UTC ISO timestamp in the future; None means no expiry."""
@@ -3567,7 +3644,7 @@ def _accept(arguments: argparse.Namespace) -> int:
         accepted_event_id = machine.record_accepted_event(
             task.project, task.task_id, reason=reason, head_sha=head_sha,
             downgraded_blockers=downgraded_blockers, attempt_id=task.attempt_id,
-            contract_fingerprint=contract_fp, actor=actor, expires_at=expires_at,
+            contract_fingerprint=contract_fp, actor=actor, expires_at=expires_at, pending=True,
         )
         # The critic's review section stays exactly as the critic wrote it.
         waiver_section = {
@@ -3587,30 +3664,23 @@ def _accept(arguments: argparse.Namespace) -> int:
             "critic_head_sha": latest.get("head_sha") if latest else None,
         }
         try:
-            _write_receipt_atomic(
-                receipt_target, project=task.project, task_id=task.task_id, tier=task.tier,
-                section="waiver", section_payload=waiver_section,
-            )
-        except Exception as error:
-            machine.discard_event(accepted_event_id)
-            detail = f"waiver receipt {receipt_target}: {type(error).__name__}: {error}"
-            record_diagnostic(
-                "receipt_persistence_failed", detail, command="accept",
-                project=task.project, task_id=task.task_id,
-            )
-            raise EvidencePersistenceError(f"Waiver withdrawn; it cannot admit this task: {detail}") from error
-        try:
-            updated = machine.transition_task(
-                task.project, task.task_id, "ready_to_merge", source="accept:planner",
+            updated = _publish_gate_evidence(
+                machine, task, evidence=("waivers", "event_id", accepted_event_id),
+                receipt_target=receipt_target, section="waiver", section_payload=waiver_section,
+                to_state="ready_to_merge", source="accept:planner",
                 reason=f"Accepted on named checks (downgraded {downgraded_blockers} blocker(s)): {reason}",
+                command="accept", on_failure="discard",
             )
+        except EvidencePersistenceError:
+            raise
         except Exception:
             machine.discard_event(accepted_event_id)
             raise
+        admission = _admission_snapshot(machine, updated, cfg, head_sha)
     payload = {
         "task": updated.to_dict(), "receipt_path": str(receipt_target), "waiver": waiver_section,
         "accepted_on_named_checks": True, "accept_reason": reason, "accepted_at": accepted_at,
-        "downgraded_blockers": downgraded_blockers, "head_sha": head_sha,
+        "downgraded_blockers": downgraded_blockers, "head_sha": head_sha, "admission": admission,
     }
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
@@ -5213,8 +5283,8 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 db_path=arguments.db,
                 state_path=arguments.state_out,
                 restricted=effective_restricted,
+                attempt_id=_attempt_value(current),
             )
-            base_plan.env["OCX_ATTEMPT_ID"] = _attempt_marker(getattr(current, "attempt_id", None))
 
             if current.backend == "container":
                 c_backend = ContainerBackend(cfg.container, custom_harnesses=cfg.harnesses)
@@ -5346,7 +5416,9 @@ def _queue(arguments: argparse.Namespace) -> int:
             if not decision.admitted:
                 _admission_refused("queue", t, decision)
                 raise MergeQueueError(f"Admission refused [{decision.code}]: {decision.reason}")
-            admitted_identity[t.task_id] = (t.attempt_id, contract_fp)
+            admitted_identity[t.task_id] = (
+                t.attempt_id, contract_fp, tuple(sorted(allowed_waiver_tiers(cfg, t.project))),
+            )
             proj_name = t.project
             queued_projects.append((t.task_id, t.project))
             entries.append((t.task_id, cand_sha, t.acceptance_cmd))
@@ -5361,15 +5433,27 @@ def _queue(arguments: argparse.Namespace) -> int:
             machine.publish_state()
 
         def _recheck(task_id: str, cand_sha: str) -> Any:
-            """Re-run admission right before this candidate's git merge."""
+            """Re-run admission right before this candidate's git merge, on fresh policy."""
             fresh = machine.find_task(task_id, project=project_by_task.get(task_id))
-            fresh_fp = contract_fingerprint_for_task(fresh, cfg)
-            if admitted_identity.get(task_id) != (fresh.attempt_id, fresh_fp):
+            try:
+                # The authoritative policy may have changed since the initial admission.
+                cfg_now = load_config(getattr(arguments, "config_path", None))
+                fresh_fp = contract_fingerprint_for_task(fresh, cfg_now)
+                tiers_now = tuple(sorted(allowed_waiver_tiers(cfg_now, fresh.project)))
+            except Exception as error:
+                return False, f"{fresh.project}/{task_id}: policy unreadable at integration: {error}"
+            captured = admitted_identity.get(task_id)
+            if captured is None or captured[:2] != (fresh.attempt_id, fresh_fp):
                 return False, f"{fresh.project}/{task_id}: contract or attempt changed after admission"
+            if captured[2] != tiers_now:
+                return False, (
+                    f"{fresh.project}/{task_id}: waiver policy changed after admission "
+                    f"(allowed tiers {list(captured[2])} -> {list(tiers_now)})"
+                )
             decision = admit_candidate(
                 machine.connection, fresh, cand_sha, repo_root=resolved_repo,
                 contract_fingerprint=fresh_fp,
-                allow_human_waiver_tiers=allowed_waiver_tiers(cfg, fresh.project),
+                allow_human_waiver_tiers=tiers_now,
                 require_ready_state=True,
             )
             if not decision.admitted:
@@ -5385,7 +5469,7 @@ def _queue(arguments: argparse.Namespace) -> int:
                 reset=bool(getattr(arguments, "reset", False)),
                 conn=machine.connection,
                 project=proj_name,
-                admit_fn=_recheck,
+                admission_fn=_recheck,
             )
         except MergeQueueError:
             # Earlier candidates stay merged on the wave branch when a later one rolls back.
@@ -6418,8 +6502,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 prompt_path=prompt_path,
                 db_path=arguments.db,
                 state_path=arguments.state_out,
+                attempt_id=_attempt_value(row),
             )
-            plan.env["OCX_ATTEMPT_ID"] = _attempt_marker(getattr(row, "attempt_id", None))
             plan = replace(plan, argv=_headless_loop_argv(plan, worktree))
 
             def _capturing_popen(argv: Any, **kwargs: Any) -> Any:
@@ -6484,13 +6568,16 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 if captured.get(key) is not None:
                     captured[key].close()
 
-    def _loop_fingerprint(row: Any) -> str:
-        """The loop binds evidence to its own envelope (hook set and isolation)."""
-        return contract_fingerprint_for_task(
-            row, cfg,
+    def _loop_policy(row: Any, config: Any = None) -> Any:
+        """The loop binds evidence to the stored contract plus its envelope (hooks, isolation)."""
+        return resolve_contract_policy(
+            row, config if config is not None else cfg,
             hook_set_hash=str(getattr(envelope, "hook_set_hash", "") or ""),
             isolation=str(getattr(envelope, "isolation", "") or ""),
         )
+
+    def _loop_fingerprint(row: Any, config: Any = None) -> str:
+        return _loop_policy(row, config).fingerprint()
 
     def _persist_failure(row: Any, stage: str, error: BaseException) -> str:
         detail = f"{stage} state persistence failed: {type(error).__name__}: {error}"
@@ -6500,20 +6587,19 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         return detail
 
     def verify_fn(spec: Any) -> dict[str, Any]:
-        row = machine.get_task(project, spec.task_id)
-        if row is None:
+        stored = machine.get_task(project, spec.task_id)
+        if stored is None:
             return {"passed": False, "summary": "task row missing", "checks": []}
-        row = replace(row, tier=spec.tier)  # the envelope, not a stored row, decides critic policy
-        row = _set_state(row, "verifying", "loop:verify", "loop verification")
-        contract_fp = _loop_fingerprint(row)
-        attempt_id = int(row.attempt_id or 1)
+        stored = _set_state(stored, "verifying", "loop:verify", "loop verification")
+        # Identity comes from the stored contract; the envelope never masks a stored edit.
+        policy = _loop_policy(stored)
+        contract_fp = policy.fingerprint()
+        attempt_id = int(stored.attempt_id or 1)
         try:
-            timeout = resolve_project_defaults(cfg, row.project).get("verify_timeout_sec") or 120.0
+            plan = build_gate_execution_plan(cfg, stored)
             report = run_verification(
-                row, timeout_sec=timeout,
-                log_dir=resolve_project_receipts_dir(cfg, row.project, row.repo_root),
-                attempt_id=attempt_id, contract_fingerprint=contract_fp,
-                **_project_scope_kwargs(cfg, row.project),
+                stored, attempt_id=attempt_id, contract_fingerprint=contract_fp, contract_policy=policy,
+                **plan.verification_kwargs(),
             )
         except Exception as error:
             return {
@@ -6522,8 +6608,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 "error_text": f"{type(error).__name__}: {error}",
                 "checks": [],
             }
-        save_verification(machine.connection, report)
+        verification_id = save_verification(machine.connection, report, pending=True)
         machine.connection.commit()
+        evidence = ("verifications", "verification_id", verification_id)
         passed = bool(report.passed)
         summary = f"{sum(1 for c in report.checks if c.passed)}/{len(report.checks)} checks passed"
         error_text = None
@@ -6532,11 +6619,16 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             summary = "worker produced no commits"
             error_text = "worker produced no commits past base_sha; commit the change on the task branch"
         if passed:
-            target, source, reason = (
-                ("ready_to_merge", "loop:verify:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)")
-                if not should_run_critic(spec.tier)[0]
-                else ("verifying", "loop:verify:pass", "Stage 1 passed - ready for review")
-            )
+            if not should_run_critic(stored.tier)[0]:
+                decision = _prospective_admission(machine, stored, cfg, report.head_sha, contract_fp, evidence)
+                target, source, reason = (
+                    ("ready_to_merge", "loop:verify:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)")
+                    if decision.admitted else
+                    ("verifying", "loop:verify:inadmissible",
+                     f"Stage 1 passed but is not admissible [{decision.code}]: {decision.reason}"[:300])
+                )
+            else:
+                target, source, reason = "verifying", "loop:verify:pass", "Stage 1 passed - ready for review"
         else:
             failed = ", ".join(c.name for c in report.checks if not c.passed) or summary
             target, source, reason = "failed", "loop:verify:fail", f"Stage 1 failed: {failed}"
@@ -6544,12 +6636,24 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 f"{c.name}: {c.summary}" for c in report.checks if not c.passed
             )
         try:
-            machine.transition_task(row.project, row.task_id, target, source=source, reason=reason)
+            _publish_gate_evidence(
+                machine, stored, evidence=evidence,
+                receipt_target=_default_receipt_path(stored, cfg), section="verify",
+                section_payload={
+                    "verification_id": verification_id, "base_sha": report.base_sha,
+                    "head_sha": report.head_sha, "passed": report.passed,
+                    "checks": [c.to_dict() for c in report.checks], "created_at": report.created_at,
+                    "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+                    "strict_checks": getattr(report, "strict_checks", None),
+                    "relaxed_flags": getattr(report, "relaxed_flags", None), "source": "loop",
+                },
+                to_state=target, source=source, reason=reason, command="loop",
+            )
         except Exception as error:
-            # Evidence the store did not accept never lets the loop move on.
-            detail = _persist_failure(row, "verify", error)
+            # Evidence the store or receipt did not accept never lets the loop move on.
+            detail = _persist_failure(stored, "verify", error)
             passed = False
-            summary = "state persistence failed"
+            summary = "evidence persistence failed"
             error_text = detail
         return {
             "passed": passed,
@@ -6562,15 +6666,15 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         }
 
     def critic_fn(spec: Any, round_num: int, candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        row = machine.get_task(project, spec.task_id)
-        if row is None:
+        stored = machine.get_task(project, spec.task_id)
+        if stored is None:
             return {"verdict": "error", "summary": "task row missing", "findings": []}
-        row = replace(row, tier=spec.tier)
+        row = replace(stored, tier=spec.tier)  # envelope tier drives critic policy only
         needs_critic, note = should_run_critic(row.tier)
         if not needs_critic:
             return {"verdict": "approve", "summary": note, "findings": []}
-        contract_fp = _loop_fingerprint(row)
-        attempt_id = int(row.attempt_id or 1)
+        contract_fp = _loop_fingerprint(stored)
+        attempt_id = int(stored.attempt_id or 1)
         if candidate is not None and (
             candidate.get("attempt_id") not in (None, attempt_id)
             or candidate.get("contract_fingerprint") not in (None, contract_fp)
@@ -6619,6 +6723,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 excluded_paths=excluded,
                 exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
                 changed_files=[p for p in changed if p not in excluded],
+                require_coverage=bool(resolve_project_review_spec(cfg, row.project).require_coverage),
                 enforce_opposite_vendor=True,
                 mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
                 attempt_id=attempt_id,
@@ -6626,24 +6731,39 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             )
             # The review covers exactly the range the loop sent, bound to the identity captured above.
             report = replace(
-                report, base_sha=base_sha, head_sha=head_sha,
+                report, base_sha=base_sha, head_sha=head_sha, review_mode="full", prior_head_sha=None,
                 attempt_id=attempt_id, contract_fingerprint=contract_fp,
             )
-            save_critic_review(
+            review_id = save_critic_review(
                 machine.connection, report, diff_chars=len(diff_text),
                 product_files=len([p for p in changed if p not in excluded]),
                 excluded_files=len(excluded), excluded_paths=excluded,
-                attempt_id=attempt_id, contract_fingerprint=contract_fp,
+                attempt_id=attempt_id, contract_fingerprint=contract_fp, pending=True,
             )
             machine.connection.commit()
+            evidence = ("critic_reviews", "review_id", review_id)
             ask_items = [item for item in (*report.blockers, *report.notes) if item.action == "ask"]
             target_state, target_reason = next_state_from_critic(report, max_rounds=tier_cap, tier=row.tier)
             if ask_items:
                 target_state, target_reason = "needs_you", f"critic needs a human answer: {ask_items[0].title}"[:300]
+            if target_state == "ready_to_merge":
+                decision = _prospective_admission(machine, stored, cfg, head_sha, contract_fp, evidence)
+                if not decision.admitted:
+                    target_state = "needs_you"
+                    target_reason = f"Critic approved but admission refused [{decision.code}]: {decision.reason}"[:300]
             try:
-                machine.transition_task(
-                    row.project, row.task_id, target_state,
-                    source=f"loop:review:{report.reviewer}", reason=target_reason,
+                _publish_gate_evidence(
+                    machine, stored, evidence=evidence,
+                    receipt_target=_default_receipt_path(stored, cfg), section="review",
+                    section_payload={
+                        "review_id": review_id, "round_num": report.round_num, "reviewer": report.reviewer,
+                        "model": report.model, "base_sha": base_sha, "head_sha": head_sha,
+                        "verdict": report.verdict, "summary": report.summary,
+                        "blocker_count": len(report.blockers), "note_count": len(report.notes),
+                        "attempt_id": attempt_id, "contract_fingerprint": contract_fp, "source": "loop",
+                    },
+                    to_state=target_state, source=f"loop:review:{report.reviewer}", reason=target_reason,
+                    command="loop",
                     review_rounds=row.review_rounds if report.verdict == "error" else max(row.review_rounds, report.round_num),
                     last_review_lane=report.reviewer,
                 )
@@ -6672,15 +6792,35 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             "contract_fingerprint": contract_fp,
         }
 
-    def _loop_admission(spec: Any, cand_sha: str) -> Any:
+    def _loop_admission(spec: Any, cand_sha: str, captured: dict[str, Any]) -> Any:
+        """Admission on the freshly stored contract and freshly loaded policy.
+
+        Refuses when the stored contract no longer matches the envelope, or when the
+        attempt, contract fingerprint, or waiver policy differ from the captured identity.
+        """
         fresh = machine.get_task(project, spec.task_id)
         if fresh is None:
             return False, "task row missing"
-        fresh = replace(fresh, tier=spec.tier)
+        try:
+            _check_contract(fresh, spec)
+        except _LoopContractMismatch as error:
+            return False, f"[contract_mismatch] stored contract no longer matches the envelope: {error}"
+        try:
+            cfg_now = load_config(getattr(arguments, "config_path", None))
+            fp_now = _loop_fingerprint(fresh, cfg_now)
+            tiers_now = tuple(sorted(allowed_waiver_tiers(cfg_now, fresh.project)))
+        except Exception as error:
+            return False, f"[policy_unreadable] policy unreadable at integration: {error}"
+        if int(fresh.attempt_id or 1) != captured["attempt_id"] or fp_now != captured["contract_fingerprint"]:
+            return False, "[contract_changed] contract or attempt changed after verification"
+        if tiers_now != captured["waiver_tiers"]:
+            return False, (
+                f"[policy_changed] waiver policy changed after admission "
+                f"(allowed tiers {list(captured['waiver_tiers'])} -> {list(tiers_now)})"
+            )
         return admit_candidate(
             machine.connection, fresh, cand_sha, repo_root=repo_root,
-            contract_fingerprint=_loop_fingerprint(fresh),
-            allow_human_waiver_tiers=allowed_waiver_tiers(cfg, fresh.project),
+            contract_fingerprint=fp_now, allow_human_waiver_tiers=tiers_now,
         )
 
     def merge_fn(spec: Any, wave_branch: str, candidate: Mapping[str, Any] | None = None) -> tuple[bool, str]:
@@ -6691,22 +6831,23 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         row = machine.get_task(project, spec.task_id)
         if row is None:
             return False, "task row missing"
-        row = replace(row, tier=spec.tier)
         try:
             cand_sha = str((candidate or {}).get("candidate_sha") or "") or resolve_ref_sha(repo_root, row.branch)
-            expected_fp = _loop_fingerprint(row)
-            if candidate is not None and (
-                candidate.get("attempt_id") not in (None, int(row.attempt_id or 1))
-                or candidate.get("contract_fingerprint") not in (None, expected_fp)
-            ):
-                return False, "admission refused [contract_changed]: contract or attempt changed after verification"
-            decision = _loop_admission(spec, cand_sha)
+            # The identity Stage 1 verified travels to the final pre-merge check unchanged.
+            captured = {
+                "attempt_id": int((candidate or {}).get("attempt_id") or row.attempt_id or 1),
+                "contract_fingerprint": str((candidate or {}).get("contract_fingerprint") or _loop_fingerprint(row)),
+                "waiver_tiers": tuple(sorted(allowed_waiver_tiers(cfg, row.project))),
+            }
+            decision = _loop_admission(spec, cand_sha, captured)
+            if isinstance(decision, tuple):
+                return False, f"admission refused {decision[1]}"
             if not decision.admitted:
                 _admission_refused("loop:merge", row, decision)
                 return False, f"admission refused [{decision.code}]: {decision.reason}"
 
             def _recheck(task_id: str, sha: str) -> Any:
-                late = _loop_admission(spec, sha)
+                late = _loop_admission(spec, sha, captured)
                 if not getattr(late, "admitted", False) and hasattr(late, "code"):
                     _admission_refused("loop:recheck", row, late)
                 return late
@@ -6718,7 +6859,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 task_candidates=[(row.task_id, cand_sha, row.acceptance_cmd)],
                 conn=machine.connection,
                 project=row.project,
-                admit_fn=_recheck,
+                admission_fn=_recheck,
             )
         except Exception as error:
             return False, f"{type(error).__name__}: {error}"

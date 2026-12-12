@@ -712,21 +712,49 @@ class VerificationPersistenceTests(unittest.TestCase):
     def test_stage1_prerequisite_rejects_absent_stale_and_latest_failed_records(self):
         from ocx.gate_policy import check_stage1_prerequisite
 
-        def prerequisite(head=None):
+        from dataclasses import fields
+
+        from ocx.admission import flags_are_strict, relaxed_check_flags
+        from ocx.verifier import ScopedVerificationReport
+
+        fingerprint = "f" * 64
+
+        def bound(report, **flags):
+            base = {item.name: getattr(report, item.name) for item in fields(VerificationReport)}
+            relaxed = relaxed_check_flags(**flags)
+            return ScopedVerificationReport(
+                **base, attempt_id=1, contract_fingerprint=fingerprint,
+                strict_checks=flags_are_strict(relaxed), relaxed_flags=relaxed,
+            )
+
+        def prerequisite(head=None, contract=fingerprint):
             return check_stage1_prerequisite(
                 self.connection, project=self.report.project, task_id=self.report.task_id,
-                head_sha=head or self.report.head_sha,
+                head_sha=head or self.report.head_sha, attempt_id=1, contract_fingerprint=contract,
             )
 
         self.assertFalse(prerequisite().ok)
-        save_verification(self.connection, replace(self.report, passed=True))
+        save_verification(self.connection, bound(replace(self.report, passed=True)))
         self.assertTrue(prerequisite().ok)
         self.assertFalse(prerequisite("c" * 40).ok)
-        save_verification(self.connection, self.report)
+        self.assertFalse(prerequisite(contract="e" * 64).ok)
+        # A weaker legacy record (no identity, no strictness) never satisfies the shared rule.
+        save_verification(self.connection, replace(self.report, passed=True))
+        self.assertFalse(prerequisite().ok)
+        save_verification(self.connection, bound(replace(self.report, passed=True), allow_dirty=True))
+        self.assertIn("relaxed_checks", prerequisite().reason)
+        save_verification(self.connection, bound(self.report))
         result = prerequisite()
         self.assertFalse(result.ok)
         self.assertEqual(result.latest_verification["passed"], 0)
         self.assertIn("pitloop verify", result.reason)
+        # Omitting identity never falls back to a head-only check.
+        untracked = check_stage1_prerequisite(
+            self.connection, project=self.report.project, task_id=self.report.task_id,
+            head_sha=self.report.head_sha,
+        )
+        self.assertFalse(untracked.ok)
+        self.assertIn("not tracked", untracked.reason)
 
     def setUp(self):
         self.connection = sqlite3.connect(":memory:")

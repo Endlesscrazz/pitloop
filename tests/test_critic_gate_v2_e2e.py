@@ -266,8 +266,13 @@ class CriticGateV2E2ETests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.verify()
         code, payload, error = self.invoke("review")
-        self.assertEqual(code, 0, error)
+        # A zero-round cap skips the critic, but Tier 2 still needs an approval or a waiver to be
+        # admissible, so the complete gate does not pass and the task never becomes ready_to_merge.
+        self.assertEqual(code, 1, error)
         self.assertTrue(payload["skipped"])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "review_missing")
+        self.assertNotEqual(payload["task"]["state"], "ready_to_merge")
         self.assertEqual(self.calls, [])
 
     def test_zero_cap_force_runs_critic(self):

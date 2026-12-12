@@ -1067,10 +1067,12 @@ def save_critic_review(
     diff_chars: int = 0, product_files: int = 0, excluded_files: int = 0,
     excluded_paths: Sequence[str] = (),
     attempt_id: int | None = None, contract_fingerprint: str | None = None,
+    pending: bool = False,
 ) -> int:
     """Insert a review in the caller's transaction and return its audit ID.
 
-    Identity defaults to what the report captured when the review started.
+    Identity defaults to what the report captured when the review started. A gate saves
+    with `pending=True` and publishes the row only after its receipt is written.
     """
     from .finding_tracker import record_review_findings
 
@@ -1087,8 +1089,8 @@ def save_critic_review(
             verdict, blocker_count, note_count, findings_json, summary,
             duration_sec, override_reason, created_at,
             diff_chars, product_files, excluded_files, review_mode, downgraded_count,
-            attempt_id, contract_fingerprint
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            attempt_id, contract_fingerprint, prior_head_sha, pending
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             report.project, report.task_id, report.round_num, report.reviewer,
             report.model, report.base_sha, report.head_sha, report.verdict,
@@ -1096,6 +1098,7 @@ def save_critic_review(
             report.duration_sec, report.override_reason, report.created_at,
             diff_chars, product_files, excluded_files, report.review_mode, report.downgraded_count,
             int(attempt) if attempt is not None else None, fingerprint,
+            getattr(report, "prior_head_sha", None), 1 if pending else 0,
         ),
     )
     assert cursor.lastrowid is not None

@@ -164,6 +164,7 @@ class ScopedVerificationReport(VerificationReport):
     contract_fingerprint: str | None = None
     strict_checks: bool | None = None
     relaxed_flags: dict[str, Any] | None = None
+    contract_policy: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = super().to_dict()
@@ -1112,6 +1113,7 @@ def run_verification(
     scope_exception: str | Path | None = None,
     attempt_id: int | None = None,
     contract_fingerprint: str | None = None,
+    contract_policy: Any = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
@@ -1276,19 +1278,26 @@ def run_verification(
         created_at=(now_iso if now_iso is not None else
                     datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
         patch_id=patch_id, scope_exception=exception_meta,
-        attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint,
+        attempt_id=bound_attempt,
+        contract_fingerprint=(
+            contract_policy.fingerprint() if contract_policy is not None and contract_fingerprint is None
+            else contract_fingerprint
+        ),
         strict_checks=flags_are_strict(flags), relaxed_flags=flags,
+        contract_policy=contract_policy.to_dict() if contract_policy is not None else None,
     )
 
 
 def save_verification(
     connection: sqlite3.Connection, report: VerificationReport, *,
     attempt_id: int | None = None, contract_fingerprint: str | None = None,
+    pending: bool = False,
 ) -> int:
     """Insert and commit a report using the shared verifications table.
 
     Identity defaults to what the report captured at its start. A report that carries no
-    strictness record is stored as non-strict, so it can never satisfy admission.
+    strictness record is stored as non-strict, so it can never satisfy admission. A gate
+    saves with `pending=True` and publishes the row only after its receipt is written.
     """
     from .schema import ensure_admission_schema
 
@@ -1303,15 +1312,18 @@ def save_verification(
             "INSERT INTO verifications "
             "(project, task_id, base_sha, head_sha, passed, checks_json, secret_count, "
             "scope_violation_count, changed_files_json, duration_sec, created_at, "
-            "attempt_id, contract_fingerprint, strict_checks, relaxed_flags_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "attempt_id, contract_fingerprint, strict_checks, relaxed_flags_json, pending, policy_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (report.project, report.task_id, report.base_sha, report.head_sha,
              int(report.passed), json.dumps([check.to_dict() for check in report.checks]),
              len(report.secret_findings), len(report.scope_violations),
              json.dumps(list(report.changed_files)), report.duration_sec, report.created_at,
              int(attempt) if attempt is not None else None, fingerprint,
              1 if strict is True else 0,
-             json.dumps(flags, sort_keys=True) if flags is not None else None),
+             json.dumps(flags, sort_keys=True) if flags is not None else None,
+             1 if pending else 0,
+             json.dumps(getattr(report, "contract_policy", None), sort_keys=True)
+             if getattr(report, "contract_policy", None) is not None else None),
         )
     assert cursor.lastrowid is not None
     return cursor.lastrowid

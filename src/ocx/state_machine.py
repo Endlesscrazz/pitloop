@@ -15,7 +15,7 @@ from typing import Any
 from .contracts import build_contract
 from .harnesses import HARNESS_NAME_RE, is_canonical_harness
 from .reconciler import STATE_PRIORITY, state_snapshot_lock, write_state_atomic
-from .admission import supersede_task_evidence
+from .admission import FAILED, PUBLISHED, set_evidence_state, supersede_task_evidence
 from .schema import (
     ALLOWED_TRANSITIONS, LIFECYCLE_TO_UI_STATE, SQLITE_DDL, STATE_VERSION,
     GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
@@ -29,6 +29,14 @@ class InvalidTransitionError(ValueError):
 
 class TaskNotFoundError(LookupError):
     """No task matches the requested identity."""
+
+
+class StaleAttemptError(InvalidTransitionError):
+    """A completion from a superseded attempt tried to change the active attempt."""
+
+
+# Contract terms whose change voids all earlier gate evidence.
+MATERIAL_CONTRACT_TERMS = ("tier", "acceptance_cmd", "allowed_paths", "base_sha", "base_ref")
 
 
 class GoalNotFoundError(LookupError):
@@ -268,7 +276,18 @@ def is_task_accepted_for_head(
         detail = json.loads(row[0])
     except (TypeError, ValueError):
         return False
-    return isinstance(detail, dict) and detail.get("head_sha") == head_sha
+    if not (isinstance(detail, dict) and detail.get("head_sha") == head_sha):
+        return False
+    try:
+        waiver = conn.execute(
+            "SELECT pending FROM waivers WHERE event_id = (SELECT event_id FROM task_events "
+            "WHERE project = ? AND task_id = ? AND source = ?" + live + " ORDER BY event_id DESC LIMIT 1)",
+            (project, task_id, ACCEPTED_EVENT_SOURCE),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        waiver = None
+    # An acceptance whose receipt is not yet (or never) persisted is not an acceptance.
+    return waiver is None or int(waiver[0] or 0) == 0
 
 
 def _timestamp(value: str) -> float:
@@ -521,6 +540,48 @@ class TaskStateMachine:
             self.publish_state(now_iso=timestamp)
         return task
 
+    def _apply_contract_change(
+        self, current: ManagedTask, updated: ManagedTask, *, reason: str,
+    ) -> tuple[ManagedTask, tuple[str, ...]]:
+        """Shared supersession rule for amend and update (call inside their transaction).
+
+        Any change to a material term voids every earlier verification, review, waiver, and
+        accepted event, and moves a ready_to_merge task back to running. Changing a term
+        away and back again never revives the voided evidence.
+        """
+        def norm(task: ManagedTask, term: str) -> Any:
+            value = getattr(task, term)
+            if term == "allowed_paths":
+                return tuple(value or ())
+            if term == "acceptance_cmd":
+                return (value or "").strip()
+            return value
+
+        changed = tuple(t for t in MATERIAL_CONTRACT_TERMS if norm(current, t) != norm(updated, t))
+        if not changed:
+            return updated, ()
+        supersede_task_evidence(self.connection, current.project, current.task_id)
+        if current.state == "ready_to_merge":
+            updated = replace(
+                updated, state="running", completed_at=None,
+                reason=f"Contract changed ({', '.join(changed)}); re-run verify and review: {reason}"[:300],
+            )
+        return updated, changed
+
+    def mark_evidence_failed(self, table: str, key: str, row_id: int) -> None:
+        """Keep a row whose receipt could not be written as a durable, blocking latest result."""
+        with self.connection:
+            set_evidence_state(self.connection, table, key, int(row_id), FAILED)
+
+    def supersede_evidence_row(self, table: str, key: str, row_id: int) -> None:
+        """Retire one evidence row (for example a completion from a superseded attempt)."""
+        from .admission import EVIDENCE_KEYS
+
+        if key not in EVIDENCE_KEYS.get(table, frozenset()):
+            raise ValueError(f"not an evidence row: {table}.{key}")
+        with self.connection:
+            self.connection.execute(f"UPDATE {table} SET superseded = 1 WHERE {key} = ?", (int(row_id),))
+
     def _max_seen_attempt(self, project: str, task_id: str) -> int:
         """Highest attempt any evidence row has recorded for this task identity (0 when none)."""
         highest = 0
@@ -704,8 +765,11 @@ class TaskStateMachine:
                 base_sha=base_sha if base_sha is not None else current.base_sha,
                 updated_at=timestamp,
             )
+            updated, changed = self._apply_contract_change(current, updated, reason=audit_note or source)
             self._store_task(updated)
             note = audit_note or f"allow={list(updated.allowed_paths)}"
+            if changed:
+                note = f"{note} · superseded evidence ({', '.join(changed)})"
             self.connection.execute(
                 "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -813,7 +877,16 @@ class TaskStateMachine:
         preserve_held: bool = False,
         origin_pane_id: str | None = None,
         publish: bool = True, now_iso: str | None = None,
+        expected_attempt_id: int | None = None,
+        publish_evidence: Collection[tuple[str, str, int]] = (),
     ) -> ManagedTask:
+        """Change a task's lifecycle state in one IMMEDIATE transaction.
+
+        `expected_attempt_id` makes the change conditional on the task still being that
+        attempt (checked inside the transaction); a mismatch raises StaleAttemptError and
+        changes nothing. `publish_evidence` rows (table, key, id) become admissible in the
+        same transaction, so readiness and its evidence appear together.
+        """
         if to_state not in ALLOWED_TRANSITIONS:
             raise InvalidTransitionError(f"Unknown lifecycle state: {to_state}")
         if not isinstance(source, str) or not source.strip():
@@ -842,6 +915,13 @@ class TaskStateMachine:
             current = self.get_task(project, task_id)
             if current is None:
                 raise TaskNotFoundError(f"Task not found: {project}/{task_id}")
+            if expected_attempt_id is not None and int(current.attempt_id or 1) != int(expected_attempt_id):
+                raise StaleAttemptError(
+                    f"{project}/{task_id}: attempt {expected_attempt_id} is superseded by attempt "
+                    f"{current.attempt_id}; its completion is ignored"
+                )
+            for table, key, row_id in publish_evidence:
+                set_evidence_state(self.connection, table, key, int(row_id), PUBLISHED)
             if expected_from_states is not None and current.state not in expected_from_states:
                 return current
             effective_to_state: LifecycleState = to_state
@@ -1101,7 +1181,7 @@ class TaskStateMachine:
         self, project: str, task_id: str, *, reason: str, head_sha: str,
         downgraded_blockers: int = 0, now_iso: str | None = None,
         attempt_id: int | None = None, contract_fingerprint: str | None = None,
-        actor: str | None = None, expires_at: str | None = None,
+        actor: str | None = None, expires_at: str | None = None, pending: bool = False,
     ) -> int:
         """Audit `accept` and record a structured waiver bound to one attempt, head, and contract.
 
@@ -1128,10 +1208,10 @@ class TaskStateMachine:
             assert cursor.lastrowid is not None
             self.connection.execute(
                 "INSERT INTO waivers (project, task_id, attempt_id, head_sha, contract_fingerprint, tier, "
-                "actor, reason, downgraded_blockers, accepted_at, expires_at, event_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "actor, reason, downgraded_blockers, accepted_at, expires_at, event_id, pending) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project, task_id, attempt, head_sha, contract_fingerprint, task.tier, who, reason,
-                 int(downgraded_blockers), timestamp, expires_at, cursor.lastrowid),
+                 int(downgraded_blockers), timestamp, expires_at, cursor.lastrowid, 1 if pending else 0),
             )
         return cursor.lastrowid
 
@@ -1194,16 +1274,12 @@ class TaskStateMachine:
                 "base_sha": updated.base_sha, "base_ref": updated.base_ref,
             }
             diff: dict[str, Any] = {"reason": reason.strip(), "before": before, "after": after}
-            if before != after:
-                # Evidence gathered under the old terms can never admit the amended contract.
-                supersede_task_evidence(self.connection, project, task_id)
+            updated, changed = self._apply_contract_change(current, updated, reason=reason.strip())
+            if changed:
                 diff["superseded_evidence"] = True
-                if current.state == "ready_to_merge":
-                    updated = replace(
-                        updated, state="running", completed_at=None,
-                        reason=f"Contract amended; re-run verify and review: {reason.strip()}",
-                    )
-                    diff["reopened_from"] = "ready_to_merge"
+                diff["changed_terms"] = list(changed)
+                if current.state != updated.state:
+                    diff["reopened_from"] = current.state
             self._store_task(updated)
             self.connection.execute(
                 "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "

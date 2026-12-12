@@ -1,24 +1,27 @@
 """Shared fail-closed admission gate for wave integration candidates.
 
-One contract decides whether a commit may enter a ``wave/*`` integration branch. The
-interactive ``pitloop queue``, the MCP gate, and the unattended loop all call
-:func:`admit_candidate`, and the merge queue calls it again right before each ``git merge``.
+One contract decides whether a commit may enter a wave/* integration branch. The
+interactive 'pitloop queue', the MCP gate, and the unattended loop all call
+admit_candidate(), and the merge queue calls it again right before each git merge.
 
 A candidate is admitted only when every rule below holds; any mismatch refuses it:
 
-* the task branch still points at exactly ``candidate_sha`` (no reuse across a rebase);
+* the task branch still points at exactly the candidate SHA (no reuse across a rebase);
 * the latest live Stage 1 verification for the active attempt ran on that SHA, under the
-  same contract fingerprint, passed, and used no relaxed check flags;
-* for critic tiers, the latest live completed review of that SHA for the active attempt
-  approved it under the same contract, or a live, unexpired human waiver covers the same
-  attempt, SHA, and contract and the tier allows waivers.
+  same contract fingerprint, passed, used no relaxed check flags, and is published;
+* for critic tiers, the latest completed review of that SHA within the exact
+  (attempt, contract) tuple is published and approved the same range Stage 1 verified,
+  or a live, published, unexpired human waiver covers the same attempt, SHA, and
+  contract and the tier allows waivers.
 
-Evidence is "live" when it is not superseded. Recreating a task or amending its contract
-supersedes earlier evidence.
+Evidence is "live" when it is not superseded, and "published" once its receipt and state
+were persisted. A pending or failed row is still the latest result, so it blocks admission
+until a newer successful run replaces it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -26,7 +29,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from .schema import ensure_admission_schema
 
@@ -42,8 +45,12 @@ RELAXED_CHECK_KEYS: tuple[str, ...] = (
 # Recorded for audit; a SHA-pinned scope exception is an approved artefact, not a relaxation.
 RECORDED_CHECK_KEYS: tuple[str, ...] = (*RELAXED_CHECK_KEYS, "scope_exception_sha256")
 DEFAULT_WAIVER_TIERS: tuple[int, ...] = (1, 2)
-FINGERPRINT_VERSION = 1
+FINGERPRINT_VERSION = 2
+# Evidence publication states (the "pending" column).
+PUBLISHED, PENDING, FAILED = 0, 1, 2
+MAX_DELTA_CHAIN = 16
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+EvidenceRef = tuple[str, int]
 
 
 class AdmissionError(RuntimeError):
@@ -52,13 +59,14 @@ class AdmissionError(RuntimeError):
 
 @dataclass(frozen=True)
 class CandidateIdentity:
-    """The exact commit, attempt, and contract that a gate run is bound to."""
+    """The exact commit, attempt, contract, and waiver policy a gate run is bound to."""
 
     project: str
     task_id: str
     attempt_id: int
     candidate_sha: str
     contract_fingerprint: str
+    waiver_tiers: tuple[int, ...] = DEFAULT_WAIVER_TIERS
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -80,6 +88,70 @@ class AdmissionDecision:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ContractPolicy:
+    """Every effective term that decides what a gate run proves, resolved in one place."""
+
+    repo_root: str
+    project: str
+    task_id: str
+    attempt_id: int
+    base_ref: str
+    base_sha: str
+    acceptance_cmd: str
+    require_acceptance: bool
+    allowed_paths: tuple[str, ...]
+    scope_mode: str
+    hard_wall_paths: tuple[str, ...]
+    tier: int
+    require_coverage: bool
+    enforce_opposite_vendor: bool
+    hook_set_hash: str
+    isolation: str
+
+    def fingerprint(self) -> str:
+        return compute_contract_fingerprint(**asdict(self))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["allowed_paths"] = list(self.allowed_paths)
+        payload["hard_wall_paths"] = list(self.hard_wall_paths)
+        return payload
+
+
+# Terms that come from the task row itself (the rest are resolved from configuration).
+TASK_OWNED_TERMS = (
+    "repo_root", "project", "task_id", "attempt_id", "base_ref", "base_sha", "allowed_paths", "tier",
+)
+
+
+def policy_from_record(task: Any, recorded: Mapping[str, Any]) -> ContractPolicy:
+    """Rebuild a policy from the stored task's own terms plus recorded configuration terms.
+
+    Used only by callers that omit identity: any change to the task contract still changes
+    the fingerprint, while configuration terms are taken from what the run recorded.
+    """
+    raw_acceptance = (task.acceptance_cmd or "").strip()
+    return ContractPolicy(
+        repo_root=str(task.repo_root),
+        project=str(task.project),
+        task_id=str(task.task_id),
+        attempt_id=int(getattr(task, "attempt_id", 1) or 1),
+        base_ref=str(task.base_ref or ""),
+        base_sha=str(task.base_sha or ""),
+        acceptance_cmd=raw_acceptance or str(recorded.get("acceptance_cmd") or ""),
+        require_acceptance=bool(recorded.get("require_acceptance", False)),
+        allowed_paths=tuple(task.allowed_paths or ()),
+        scope_mode=str(recorded.get("scope_mode") or "allowlist"),
+        hard_wall_paths=tuple(recorded.get("hard_wall_paths") or ()),
+        tier=int(task.tier),
+        require_coverage=bool(recorded.get("require_coverage", False)),
+        enforce_opposite_vendor=bool(recorded.get("enforce_opposite_vendor", False)),
+        hook_set_hash=str(recorded.get("hook_set_hash") or ""),
+        isolation=str(recorded.get("isolation") or ""),
+    )
 
 
 def relaxed_check_flags(
@@ -117,8 +189,10 @@ def compute_contract_fingerprint(
     project: str,
     task_id: str,
     attempt_id: int,
+    base_ref: str | None,
     base_sha: str | None,
     acceptance_cmd: str | None,
+    require_acceptance: bool,
     allowed_paths: Sequence[str],
     scope_mode: str,
     hard_wall_paths: Sequence[str],
@@ -128,7 +202,7 @@ def compute_contract_fingerprint(
     hook_set_hash: str,
     isolation: str,
 ) -> str:
-    """SHA-256 over canonical JSON of every term that decides what a gate run proves."""
+    """SHA-256 over canonical JSON of every effective term of the contract."""
     try:
         root = str(Path(repo_root).expanduser().resolve())
     except (OSError, RuntimeError):
@@ -139,8 +213,10 @@ def compute_contract_fingerprint(
         "project": str(project),
         "task_id": str(task_id),
         "attempt_id": int(attempt_id),
+        "base_ref": (base_ref or "").strip(),
         "base_sha": (base_sha or "").strip(),
         "acceptance_cmd": (acceptance_cmd or "").strip(),
+        "require_acceptance": bool(require_acceptance),
         "allowed_paths": sorted(str(path) for path in allowed_paths),
         "scope_mode": str(scope_mode or "allowlist"),
         "hard_wall_paths": sorted(str(path) for path in hard_wall_paths),
@@ -155,82 +231,68 @@ def compute_contract_fingerprint(
 
 
 def _load_cfg(cfg: Any) -> Any:
+    """The configuration to resolve policy from; an unreadable file raises (fail closed)."""
     if cfg is not None:
         return cfg
-    try:
-        from .config import load_config
+    from .config import load_config
 
-        return load_config()
-    except Exception:
-        return None
+    return load_config()
+
+
+def resolve_contract_policy(
+    task: Any, cfg: Any = None, *, hook_set_hash: str = "", isolation: str = "",
+) -> ContractPolicy:
+    """Resolve every effective contract term for a task row from one configuration.
+
+    CLI, MCP, and the loop all call this, so the same task and configuration always give
+    the same fingerprint. A surface may run a stricter critic (for example the MCP gate
+    always enforces an opposite-vendor reviewer), but never a weaker one than this policy.
+    """
+    from .config import resolve_project_defaults, resolve_project_review_spec
+
+    config = _load_cfg(cfg)
+    entry = config.projects.get(task.project) or {}
+    if not isinstance(entry, Mapping):
+        entry = {}
+    mode = entry.get("scope_mode", "allowlist")
+    walls = entry.get("hard_wall_paths", ()) or ()
+    if mode not in ("allowlist", "denylist") or isinstance(walls, (str, bytes)):
+        mode, walls = "allowlist", ()
+    defaults = resolve_project_defaults(config, task.project)
+    review = resolve_project_review_spec(config, task.project)
+    acceptance = (task.acceptance_cmd or "").strip() or str(defaults.get("acceptance_cmd") or "").strip()
+    return ContractPolicy(
+        repo_root=str(task.repo_root),
+        project=str(task.project),
+        task_id=str(task.task_id),
+        attempt_id=int(getattr(task, "attempt_id", 1) or 1),
+        base_ref=str(task.base_ref or ""),
+        base_sha=str(task.base_sha or ""),
+        acceptance_cmd=acceptance,
+        require_acceptance=bool(defaults.get("require_acceptance", config.mcp.require_acceptance)),
+        allowed_paths=tuple(task.allowed_paths or ()),
+        scope_mode=str(mode),
+        hard_wall_paths=tuple(str(w) for w in walls),
+        tier=int(task.tier),
+        require_coverage=bool(review.require_coverage),
+        enforce_opposite_vendor=bool(review.enforce_opposite_vendor),
+        hook_set_hash=str(hook_set_hash or ""),
+        isolation=str(isolation or ""),
+    )
 
 
 def contract_fingerprint_for_task(
-    task: Any,
-    cfg: Any = None,
-    *,
-    require_coverage: bool = False,
-    enforce_opposite_vendor: bool | None = None,
-    hook_set_hash: str = "",
-    isolation: str = "",
-    scope_mode: str | None = None,
-    hard_wall_paths: Sequence[str] | None = None,
+    task: Any, cfg: Any = None, *, hook_set_hash: str = "", isolation: str = "",
 ) -> str:
-    """Fingerprint a task row's active contract, filling policy terms from configuration.
-
-    Interactive and MCP gates use the defaults; the unattended loop passes its envelope's
-    hook_set_hash and isolation so loop evidence is bound to that envelope.
-    """
-    config = _load_cfg(cfg)
-    entry: Mapping[str, Any] = {}
-    if config is not None:
-        candidate = getattr(config, "projects", {}).get(task.project)
-        if isinstance(candidate, Mapping):
-            entry = candidate
-    mode = scope_mode if scope_mode is not None else entry.get("scope_mode", "allowlist")
-    walls = hard_wall_paths if hard_wall_paths is not None else entry.get("hard_wall_paths", ())
-    if mode not in ("allowlist", "denylist") or isinstance(walls, (str, bytes)):
-        mode, walls = "allowlist", ()
-    if enforce_opposite_vendor is None:
-        enforce_opposite_vendor = False
-        if config is not None:
-            try:
-                from .config import resolve_project_review_spec
-
-                enforce_opposite_vendor = bool(
-                    resolve_project_review_spec(config, task.project).enforce_opposite_vendor
-                )
-            except Exception:
-                enforce_opposite_vendor = False
-    return compute_contract_fingerprint(
-        repo_root=task.repo_root,
-        project=task.project,
-        task_id=task.task_id,
-        attempt_id=int(getattr(task, "attempt_id", 1) or 1),
-        base_sha=task.base_sha,
-        acceptance_cmd=task.acceptance_cmd,
-        allowed_paths=tuple(task.allowed_paths or ()),
-        scope_mode=str(mode),
-        hard_wall_paths=tuple(walls or ()),
-        tier=int(task.tier),
-        require_coverage=require_coverage,
-        enforce_opposite_vendor=bool(enforce_opposite_vendor),
-        hook_set_hash=hook_set_hash,
-        isolation=isolation,
-    )
+    """Fingerprint a task row's effective contract (see resolve_contract_policy)."""
+    return resolve_contract_policy(task, cfg, hook_set_hash=hook_set_hash, isolation=isolation).fingerprint()
 
 
 def allowed_waiver_tiers(cfg: Any, project: str | None) -> tuple[int, ...]:
     """Tiers a human may waive for this project; Tier 3 only when configured explicitly."""
-    config = _load_cfg(cfg)
-    if config is None:
-        return DEFAULT_WAIVER_TIERS
-    try:
-        from .config import resolve_project_review_spec
+    from .config import resolve_project_review_spec
 
-        return tuple(resolve_project_review_spec(config, project).allow_human_waiver_tiers)
-    except Exception:
-        return DEFAULT_WAIVER_TIERS
+    return tuple(resolve_project_review_spec(_load_cfg(cfg), project).allow_human_waiver_tiers)
 
 
 def get_task_attempt_id(conn: sqlite3.Connection, project: str, task_id: str) -> int | None:
@@ -250,6 +312,7 @@ def get_task_attempt_id(conn: sqlite3.Connection, project: str, task_id: str) ->
 
 def capture_candidate_identity(
     conn: sqlite3.Connection, task: Any, candidate_sha: str, contract_fingerprint: str,
+    waiver_tiers: Sequence[int] = DEFAULT_WAIVER_TIERS,
 ) -> CandidateIdentity:
     attempt = get_task_attempt_id(conn, task.project, task.task_id)
     return CandidateIdentity(
@@ -258,6 +321,7 @@ def capture_candidate_identity(
         attempt_id=int(attempt if attempt is not None else getattr(task, "attempt_id", 1) or 1),
         candidate_sha=candidate_sha,
         contract_fingerprint=contract_fingerprint,
+        waiver_tiers=tuple(sorted(int(t) for t in waiver_tiers)),
     )
 
 
@@ -267,10 +331,21 @@ def _rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any]) -> list[dic
     return [dict(zip(names, row)) for row in cursor.fetchall()]
 
 
+def _published(row: Mapping[str, Any], table: str, key: str, assume: Collection[EvidenceRef]) -> bool:
+    state = int(row.get("pending") or 0)
+    if state == PUBLISHED:
+        return True
+    return state == PENDING and (table, int(row.get(key) or 0)) in assume
+
+
+def _unpublished_text(row: Mapping[str, Any]) -> str:
+    return "failed to persist its receipt" if int(row.get("pending") or 0) == FAILED else "is not published yet"
+
+
 def latest_verification_for_attempt(
     conn: sqlite3.Connection, project: str, task_id: str, attempt_id: int,
 ) -> dict[str, Any] | None:
-    """The newest live verification of one attempt, whatever its head or result."""
+    """The newest live verification of one attempt, whatever its head, result, or publication."""
     rows = _rows(
         conn,
         "SELECT * FROM verifications WHERE project = ? AND task_id = ? "
@@ -283,14 +358,20 @@ def latest_verification_for_attempt(
 
 def latest_review_for_candidate(
     conn: sqlite3.Connection, project: str, task_id: str, attempt_id: int, candidate_sha: str,
+    contract_fingerprint: str,
 ) -> dict[str, Any] | None:
-    """The newest live, completed (non-error) review of exactly this candidate."""
+    """The newest live, completed review within the exact (attempt, SHA, contract) tuple.
+
+    A late review started under another contract never shadows a valid approval, while a
+    later rejection inside the tuple still wins.
+    """
     rows = _rows(
         conn,
         "SELECT * FROM critic_reviews WHERE project = ? AND task_id = ? AND head_sha = ? "
-        "AND COALESCE(superseded, 0) = 0 AND COALESCE(attempt_id, 1) = ? AND verdict != 'error' "
+        "AND COALESCE(superseded, 0) = 0 AND COALESCE(attempt_id, 1) = ? "
+        "AND contract_fingerprint = ? AND verdict != 'error' "
         "ORDER BY review_id DESC LIMIT 1",
-        (project, task_id, candidate_sha, int(attempt_id)),
+        (project, task_id, candidate_sha, int(attempt_id), contract_fingerprint),
     )
     return rows[0] if rows else None
 
@@ -308,53 +389,6 @@ def latest_waiver_for_candidate(
     return rows[0] if rows else None
 
 
-def supersede_task_evidence(
-    conn: sqlite3.Connection, project: str, task_id: str, *, include_tokens: bool = False,
-) -> None:
-    """Mark every earlier verification, review, and waiver of a task as superseded.
-
-    Runs in the caller's transaction. Accepted audit events are flagged too, so a
-    legacy reader of ``task_events`` cannot count them either.
-    """
-    ensure_admission_schema(conn)
-    tables = ["critic_reviews", "verifications", "waivers"]
-    if include_tokens:
-        tables.append("token_turns")
-    for table in tables:
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        if "superseded" not in columns:
-            continue
-        conn.execute(
-            f"UPDATE {table} SET superseded = 1 WHERE project = ? AND task_id = ?",
-            (project, task_id),
-        )
-    conn.execute(
-        "UPDATE task_events SET superseded = 1 WHERE project = ? AND task_id = ? AND source = 'accepted'",
-        (project, task_id),
-    )
-
-
-def _parse_time(value: str) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def waiver_is_expired(waiver: Mapping[str, Any], now: datetime | None = None) -> bool:
-    raw = waiver.get("expires_at")
-    if raw in (None, ""):
-        return False
-    expires = _parse_time(str(raw))
-    if expires is None:
-        return True  # an unreadable expiry never extends a waiver
-    current = now if now is not None else datetime.now(timezone.utc)
-    return current >= expires
-
-
 def _relaxed_flags_of(row: Mapping[str, Any]) -> dict[str, Any] | None:
     raw = row.get("relaxed_flags_json")
     if not raw:
@@ -364,6 +398,96 @@ def _relaxed_flags_of(row: Mapping[str, Any]) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         return None
     return flags if isinstance(flags, dict) else None
+
+
+def stage1_evidence_problem(
+    conn: sqlite3.Connection, *, project: str, task_id: str, attempt_id: int, head_sha: str,
+    contract_fingerprint: str, assume_published: Collection[EvidenceRef] = (),
+) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+    """The one Stage 1 rule shared by admission and review prerequisites.
+
+    Returns ((code, reason) or None, latest row). The latest live verification of the
+    attempt must be published, on head_sha, under the contract, passing, and strict.
+    It never searches back past a later result.
+    """
+    label = f"{project}/{task_id}"
+    if not contract_fingerprint or attempt_id is None:
+        return ("missing_contract", f"{label}: Stage 1 identity (attempt and contract) is required"), None
+    row = latest_verification_for_attempt(conn, project, task_id, attempt_id)
+    if row is None:
+        return ("no_verification",
+                f"{label} has no passing Stage 1 verification on branch head {head_sha[:12]} "
+                f"(no live verification for attempt {attempt_id})"), None
+    if not _published(row, "verifications", "verification_id", assume_published):
+        return ("evidence_pending",
+                f"{label}: latest Stage 1 verification {row.get('verification_id')} {_unpublished_text(row)}; "
+                "re-run verify"), row
+    if row.get("head_sha") != head_sha:
+        return ("verification_head_mismatch",
+                f"{label} has no passing Stage 1 verification on branch head {head_sha[:12]} "
+                f"(branch moved since Stage 1 verified {str(row.get('head_sha'))[:12]}; "
+                "re-run verify and review on the new head)"), row
+    if (row.get("contract_fingerprint") or "") != contract_fingerprint:
+        return ("verification_contract_mismatch",
+                f"{label}: latest Stage 1 verification was run under a different contract or attempt; "
+                "re-run verify"), row
+    if not row.get("passed"):
+        return ("verification_failed",
+                f"{label} has no passing Stage 1 verification on branch head {head_sha[:12]} "
+                "(latest run failed)"), row
+    flags = _relaxed_flags_of(row)
+    if int(row.get("strict_checks") or 0) != 1 or not flags_are_strict(flags):
+        relaxed = sorted(key for key in RELAXED_CHECK_KEYS if (flags or {}).get(key)) or ["unrecorded"]
+        return ("relaxed_checks",
+                f"{label}: latest Stage 1 verification used relaxed checks ({', '.join(relaxed)}); "
+                "run a strict 'pitloop verify'"), row
+    return None, row
+
+
+def _review_range_problem(
+    conn: sqlite3.Connection, review: Mapping[str, Any], verification: Mapping[str, Any],
+    *, attempt_id: int, contract_fingerprint: str,
+) -> str | None:
+    """Check an approval covers the whole range Stage 1 verified (full, or a valid delta chain)."""
+    verified_base = verification.get("base_sha")
+    current: Mapping[str, Any] = review
+    for _ in range(MAX_DELTA_CHAIN):
+        if current.get("base_sha") != verified_base:
+            return (f"review {current.get('review_id')} covered base {str(current.get('base_sha'))[:12]}, "
+                    f"not the verified base {str(verified_base)[:12]}")
+        if (current.get("review_mode") or "full") != "delta":
+            return None
+        prior_head = current.get("prior_head_sha")
+        if not prior_head:
+            return f"delta review {current.get('review_id')} has no recorded prior head"
+        prior = _rows(
+            conn,
+            "SELECT * FROM critic_reviews WHERE project = ? AND task_id = ? AND head_sha = ? "
+            "AND COALESCE(superseded, 0) = 0 AND COALESCE(attempt_id, 1) = ? AND contract_fingerprint = ? "
+            "AND verdict != 'error' AND COALESCE(pending, 0) = 0 AND review_id < ? "
+            "ORDER BY review_id DESC LIMIT 1",
+            (review.get("project"), review.get("task_id"), prior_head, int(attempt_id),
+             contract_fingerprint, int(current.get("review_id") or 0)),
+        )
+        if not prior:
+            return (f"delta review {current.get('review_id')} builds on {str(prior_head)[:12]}, which no "
+                    "published review of this attempt and contract covers")
+        current = prior[0]
+    return "delta review chain is too long to validate"
+
+
+def waiver_is_expired(waiver: Mapping[str, Any], now: datetime | None = None) -> bool:
+    raw = waiver.get("expires_at")
+    if raw in (None, ""):
+        return False
+    try:
+        expires = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True  # an unreadable expiry never extends a waiver
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    current = now if now is not None else datetime.now(timezone.utc)
+    return current >= expires
 
 
 def admit_candidate(
@@ -376,8 +500,16 @@ def admit_candidate(
     allow_human_waiver_tiers: Sequence[int] = DEFAULT_WAIVER_TIERS,
     require_ready_state: bool = False,
     now: datetime | None = None,
+    assume_published: Collection[EvidenceRef] = (),
+    head_ref_sha: str | None = None,
 ) -> AdmissionDecision:
-    """Decide, fail-closed, whether ``candidate_sha`` may enter a wave branch."""
+    """Decide, fail-closed, whether candidate_sha may enter a wave branch.
+
+    assume_published names pending rows the caller publishes in the same step, so a gate
+    can decide its final state before it exposes the evidence. head_ref_sha lets a gate pin
+    the candidate to the worktree HEAD it just re-read instead of the branch ref; every
+    integration path leaves it None so the branch ref itself must match.
+    """
     from .critic import should_run_critic
     from .worktree import resolve_ref_sha
 
@@ -385,6 +517,7 @@ def admit_candidate(
     sha = (candidate_sha or "").strip()
     fingerprint = (contract_fingerprint or "").strip()
     found: dict[str, Any] = {}
+    assume = {(str(t), int(i)) for t, i in assume_published}
 
     def decide(admitted: bool, code: str, reason: str, basis: str | None = None) -> AdmissionDecision:
         return AdmissionDecision(
@@ -417,10 +550,13 @@ def admit_candidate(
                 False, "not_ready",
                 f"{label} is in state {getattr(task, 'state', None)!r} (must be 'ready_to_merge')",
             )
-        try:
-            branch_sha = resolve_ref_sha(Path(repo_root), task.branch)
-        except Exception as error:
-            return decide(False, "branch_unresolvable", f"{label}: cannot resolve branch {task.branch!r}: {error}")
+        if head_ref_sha is not None:
+            branch_sha = head_ref_sha.strip()
+        else:
+            try:
+                branch_sha = resolve_ref_sha(Path(repo_root), task.branch)
+            except Exception as error:
+                return decide(False, "branch_unresolvable", f"{label}: cannot resolve branch {task.branch!r}: {error}")
         found["branch_sha"] = branch_sha
         if branch_sha != sha:
             return decide(
@@ -428,67 +564,57 @@ def admit_candidate(
                 f"{label}: branch {task.branch!r} drifted; candidate {sha[:12]} but branch head is "
                 f"{branch_sha[:12]} (re-run verify and review on the new head)",
             )
-        verification = latest_verification_for_attempt(conn, task.project, task.task_id, attempt)
-        if verification is None:
-            return decide(
-                False, "no_verification",
-                f"{label} has no passing Stage 1 verification on branch head {sha[:12]} "
-                f"(no live verification for attempt {attempt})",
-            )
-        found["verification_id"] = verification.get("verification_id")
-        if verification.get("head_sha") != sha:
-            return decide(
-                False, "verification_head_mismatch",
-                f"{label} has no passing Stage 1 verification on branch head {sha[:12]} "
-                f"(branch moved since Stage 1 verified {str(verification.get('head_sha'))[:12]}; "
-                "re-run verify and review on the new head)",
-            )
-        if (verification.get("contract_fingerprint") or "") != fingerprint:
-            return decide(
-                False, "verification_contract_mismatch",
-                f"{label}: latest Stage 1 verification was run under a different contract; re-run verify",
-            )
-        if not verification.get("passed"):
-            return decide(
-                False, "verification_failed",
-                f"{label} has no passing Stage 1 verification on branch head {sha[:12]} (latest run failed)",
-            )
-        flags = _relaxed_flags_of(verification)
-        if int(verification.get("strict_checks") or 0) != 1 or not flags_are_strict(flags):
-            relaxed = sorted(key for key in RELAXED_CHECK_KEYS if (flags or {}).get(key)) or ["unrecorded"]
-            return decide(
-                False, "relaxed_checks",
-                f"{label}: latest Stage 1 verification used relaxed checks ({', '.join(relaxed)}); "
-                "run a strict 'pitloop verify'",
-            )
+        problem, verification = stage1_evidence_problem(
+            conn, project=task.project, task_id=task.task_id, attempt_id=attempt, head_sha=sha,
+            contract_fingerprint=fingerprint, assume_published=assume,
+        )
+        if verification is not None:
+            found["verification_id"] = verification.get("verification_id")
+        if problem is not None:
+            return decide(False, problem[0], problem[1])
+        assert verification is not None
         if not should_run_critic(int(task.tier))[0]:
             return decide(True, "admitted", f"{label}: Tier {task.tier} strict Stage 1 passed on {sha[:12]}", "tier1_verified")
 
-        review = latest_review_for_candidate(conn, task.project, task.task_id, attempt, sha)
+        review = latest_review_for_candidate(conn, task.project, task.task_id, attempt, sha, fingerprint)
         review_problem: tuple[str, str]
         if review is None:
-            review_problem = ("review_missing", f"no completed critic review of {sha[:12]}")
+            hint = ""
+            other = _rows(
+                conn,
+                "SELECT verdict, review_id FROM critic_reviews WHERE project = ? AND task_id = ? AND head_sha = ? "
+                "AND COALESCE(superseded, 0) = 0 AND COALESCE(attempt_id, 1) = ? AND verdict != 'error' "
+                "ORDER BY review_id DESC LIMIT 1",
+                (task.project, task.task_id, sha, attempt),
+            )
+            if other:
+                # Diagnostic only: a review outside the (attempt, contract) tuple never counts.
+                hint = (f"; the latest review of this head (review {other[0]['review_id']}, verdict "
+                        f"{other[0]['verdict']!r}) was bound to a different or unrecorded contract")
+            review_problem = ("review_missing", f"no completed critic review of {sha[:12]} under the current contract{hint}")
         else:
             found["review_id"] = review.get("review_id")
-            if review.get("verdict") != "approve":
+            if not _published(review, "critic_reviews", "review_id", assume):
+                review_problem = ("evidence_pending", f"latest critic review {review.get('review_id')} {_unpublished_text(review)}")
+            elif review.get("verdict") != "approve":
                 review_problem = (
                     "review_not_approved",
                     f"latest critic verdict on {sha[:12]} is {review.get('verdict')!r}",
                 )
-            elif (review.get("contract_fingerprint") or "") != fingerprint:
-                review_problem = (
-                    "review_contract_mismatch",
-                    f"critic review {review.get('review_id')} approved {sha[:12]} under a different "
-                    "contract or attempt",
-                )
             else:
-                return decide(
-                    True, "admitted",
-                    f"{label}: strict Stage 1 and critic approval on {sha[:12]}", "review_approved",
+                range_problem = _review_range_problem(
+                    conn, review, verification, attempt_id=attempt, contract_fingerprint=fingerprint,
                 )
+                if range_problem is not None:
+                    review_problem = ("review_range_mismatch", range_problem)
+                else:
+                    return decide(
+                        True, "admitted",
+                        f"{label}: strict Stage 1 and critic approval on {sha[:12]}", "review_approved",
+                    )
 
         waiver = latest_waiver_for_candidate(conn, task.project, task.task_id, attempt, sha)
-        if waiver is not None:
+        if waiver is not None and _published(waiver, "waivers", "event_id", assume):
             found["waiver_event_id"] = waiver.get("event_id") or waiver.get("waiver_id")
             if int(task.tier) not in tuple(int(t) for t in allow_human_waiver_tiers):
                 return decide(
@@ -518,3 +644,43 @@ def admit_candidate(
         )
     except sqlite3.Error as error:
         return decide(False, "evidence_unreadable", f"{label}: admission evidence unreadable: {error}")
+
+
+def supersede_task_evidence(
+    conn: sqlite3.Connection, project: str, task_id: str, *, include_tokens: bool = False,
+) -> None:
+    """Mark every earlier verification, review, waiver, and accepted event as superseded.
+
+    Runs in the caller's transaction.
+    """
+    ensure_admission_schema(conn)
+    tables = ["critic_reviews", "verifications", "waivers"]
+    if include_tokens:
+        tables.append("token_turns")
+    for table in tables:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "superseded" not in columns:
+            continue
+        conn.execute(
+            f"UPDATE {table} SET superseded = 1 WHERE project = ? AND task_id = ?",
+            (project, task_id),
+        )
+    conn.execute(
+        "UPDATE task_events SET superseded = 1 WHERE project = ? AND task_id = ? AND source = 'accepted'",
+        (project, task_id),
+    )
+
+
+# Evidence tables and the key columns by which a row may be published or marked failed.
+EVIDENCE_KEYS: dict[str, frozenset[str]] = {
+    "verifications": frozenset({"verification_id"}),
+    "critic_reviews": frozenset({"review_id"}),
+    "waivers": frozenset({"waiver_id", "event_id"}),
+}
+
+
+def set_evidence_state(conn: sqlite3.Connection, table: str, key: str, row_id: int, state: int) -> None:
+    """Set one evidence row's publication state in the caller's transaction."""
+    if key not in EVIDENCE_KEYS.get(table, frozenset()) or state not in (PUBLISHED, PENDING, FAILED):
+        raise ValueError(f"not an evidence row: {table}.{key} state={state}")
+    conn.execute(f"UPDATE {table} SET pending = ? WHERE {key} = ?", (int(state), int(row_id)))

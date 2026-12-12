@@ -80,44 +80,62 @@ class Stage1Prerequisite(NamedTuple):
 def check_stage1_prerequisite(
     connection: sqlite3.Connection, *, project: str, task_id: str, head_sha: str,
     attempt_id: int | None = None, contract_fingerprint: str | None = None,
+    assume_published: tuple[tuple[str, int], ...] = (),
 ) -> Stage1Prerequisite:
-    """Require a passing Stage 1 on `head_sha`.
+    """Require strict, published Stage 1 on `head_sha` under the task's current contract.
 
-    With `attempt_id` and `contract_fingerprint`, apply the admission rule: the latest live
-    verification of that attempt must be on `head_sha`, under that contract, passing, and
-    strict (no relaxed flags). Never searches back past a later result.
+    Uses the same rule as admission (admission.stage1_evidence_problem). Gate callers pass
+    the identity they captured; a caller that omits it gets the identity resolved from the
+    stored task and the default configuration, never a weaker head-only check.
     """
+    from .admission import (
+        contract_fingerprint_for_task, latest_verification_for_attempt, policy_from_record,
+        stage1_evidence_problem,
+    )
+
     if attempt_id is None or contract_fingerprint is None:
-        latest = get_latest_verification(connection, project, task_id)
-        if latest is not None and latest.get("passed") and latest.get("head_sha") == head_sha:
-            return Stage1Prerequisite(True, "Stage 1 passed on current HEAD.", latest)
-        return Stage1Prerequisite(
-            False,
-            f"Stage 1 verification must pass on HEAD {head_sha} before review approval; "
-            f"run pitloop verify {task_id} first.",
-            latest,
-        )
-    from .admission import flags_are_strict, latest_verification_for_attempt
+        from .state_machine import _managed_task
 
+        cursor = connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        row = cursor.execute(
+            "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (project, task_id),
+        ).fetchone()
+        if row is None:
+            latest = get_latest_verification(connection, project, task_id)
+            return Stage1Prerequisite(
+                False, f"Task {project}/{task_id} is not tracked; run pitloop verify {task_id} first.", latest,
+            )
+        task = _managed_task(row)
+        attempt_id = int(task.attempt_id or 1) if attempt_id is None else attempt_id
+        if contract_fingerprint is None:
+            # The stored task's own terms always come from the live row, so any contract edit
+            # still invalidates the run; configuration terms come from what the run recorded.
+            latest_row = latest_verification_for_attempt(connection, project, task_id, int(attempt_id))
+            recorded = None
+            if latest_row is not None and latest_row.get("policy_json"):
+                try:
+                    import json
+
+                    recorded = json.loads(latest_row["policy_json"])
+                except ValueError:
+                    recorded = None
+            contract_fingerprint = (
+                policy_from_record(task, recorded).fingerprint() if isinstance(recorded, dict)
+                else contract_fingerprint_for_task(task)
+            )
     try:
-        latest = latest_verification_for_attempt(connection, project, task_id, attempt_id)
-    except sqlite3.Error:
-        latest = None
-    problem: str | None = None
-    if latest is None or latest.get("head_sha") != head_sha or not latest.get("passed"):
-        problem = f"Stage 1 verification must pass on HEAD {head_sha} before review approval"
-    elif (latest.get("contract_fingerprint") or "") != contract_fingerprint:
-        problem = "Stage 1 verification was run under a different contract or attempt"
-    else:
-        flags = None
-        try:
-            import json
-
-            flags = json.loads(latest.get("relaxed_flags_json") or "null")
-        except ValueError:
-            flags = None
-        if int(latest.get("strict_checks") or 0) != 1 or not flags_are_strict(flags):
-            problem = "Stage 1 verification used relaxed checks; a strict run is required"
+        problem, latest = stage1_evidence_problem(
+            connection, project=project, task_id=task_id, attempt_id=int(attempt_id), head_sha=head_sha,
+            contract_fingerprint=contract_fingerprint, assume_published=assume_published,
+        )
+    except sqlite3.Error as error:
+        problem, latest = ("evidence_unreadable", f"Stage 1 evidence unreadable: {error}"), None
     if problem is None:
         return Stage1Prerequisite(True, "Strict Stage 1 passed on current HEAD under the current contract.", latest)
-    return Stage1Prerequisite(False, f"{problem}; run pitloop verify {task_id} first.", latest)
+    return Stage1Prerequisite(
+        False,
+        f"Stage 1 verification must pass on HEAD {head_sha} before review approval "
+        f"[{problem[0]}]: {problem[1]}; run pitloop verify {task_id} first.",
+        latest,
+    )

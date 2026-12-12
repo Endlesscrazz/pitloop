@@ -1037,6 +1037,7 @@ def process_hook_stdin(
                         herdr_pane_id=action.herdr_pane_id,
                         origin_pane_id=action.origin_pane_id,
                         preserve_held=True,
+                        expected_attempt_id=action.attempt_id,
                     )
                 updated = machine.transition_task(
                     action.project,
@@ -1048,6 +1049,7 @@ def process_hook_stdin(
                     herdr_state=action.herdr_state,
                     origin_pane_id=action.origin_pane_id,
                     preserve_held=True,
+                    expected_attempt_id=action.attempt_id,
                 )
                 if not already_at_state and _transition_applied(
                     before, updated, effective_to_state,
@@ -1070,6 +1072,9 @@ def process_hook_stdin(
                 if _transition_applied(None, result, action.to_state):
                     notify_action = action
     except Exception as error:
+        if type(error).__name__ == "StaleAttemptError":
+            # A superseded attempt finished late: change nothing and notify no one.
+            return None
         # Hooks must never block Claude, but log transition failures for pilot observability.
         if db_path is None and apply_action is None:
             from ocx.schema import record_diagnostic

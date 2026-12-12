@@ -445,8 +445,11 @@ def validate_wave_branch(wave_branch: Any) -> str:
         problems.append("whitespace, control, or ref-special character")
     if suffix.startswith(("-", ".", "/")) or suffix.endswith(("/", ".", ".lock")):
         problems.append("invalid leading or trailing character")
-    if any(part.startswith(".") for part in suffix.split("/")):
-        problems.append("hidden path component")
+    for part in suffix.split("/"):
+        if part.startswith("."):
+            problems.append("hidden path component")
+        if part.endswith(".lock") or part.endswith("."):
+            problems.append(f"invalid ref component {part!r}")
     if problems:
         raise MergeQueueError(f"Refused merge target {wave_branch!r}: {', '.join(problems)}")
     return wave_branch
@@ -470,21 +473,50 @@ def run_wave_merge_queue(
     check_runner: Any = _run_guarded_check,
     conn: Any | None = None,
     project: str | None = None,
-    admit_fn: Any | None = None,
+    admission_fn: Any | None = None,
 ) -> WaveMergeReport:
     """Merge candidates one by one into a wave/* branch, rolling back any that fail checks.
 
-    ``admit_fn(task_id, candidate_sha)`` re-runs the admission gate right before each
-    ``git merge``; a refusal stops the queue before that candidate touches the wave branch.
-    It returns an AdmissionDecision-like object or an ``(admitted, reason)`` tuple.
+    ``admission_fn(task_id, candidate_sha)`` is mandatory for any non-empty queue. It
+    re-runs the admission gate right before each ``git merge``; a refusal stops the queue
+    before that candidate touches the wave branch. It returns an AdmissionDecision-like
+    object or an ``(admitted, reason)`` tuple.
     """
-    # Validate the target before any git or filesystem change.
+    # Everything below up to the first mkdir is read-only: refuse before any mutation.
     validate_wave_branch(wave_branch)
+    if task_candidates and admission_fn is None:
+        raise MergeQueueError(
+            "Refused merge queue without admission authority: every candidate must pass the "
+            "shared admission gate right before it is merged"
+        )
     repo = Path(repo_root).resolve()
+    ref_check = subprocess.run(
+        ["git", "-C", str(repo), "check-ref-format", "--branch", wave_branch],
+        capture_output=True, text=True,
+    )
+    if ref_check.returncode != 0 or ref_check.stdout.strip() != wave_branch:
+        raise MergeQueueError(f"Refused merge target {wave_branch!r}: git rejects it as a branch name")
     base_sha = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
     safe_slug = wave_branch.replace("/", "-")
     queue_wt = repo / ".claude" / "worktrees" / f"_queue-{safe_slug}"
     checks_sidecar = queue_wt.parent / f"_queue-{safe_slug}.checks.json"
+    if queue_wt.exists() or queue_wt.is_symlink():
+        owner = subprocess.run(
+            ["git", "-C", str(queue_wt), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            capture_output=True, text=True,
+        )
+        top = subprocess.run(
+            ["git", "-C", str(queue_wt), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+        )
+        is_own_worktree = (
+            not queue_wt.is_symlink() and top.returncode == 0
+            and Path(top.stdout.strip()).resolve() == queue_wt.resolve()
+        )
+        if not is_own_worktree or owner.stdout.strip() != wave_branch:
+            raise MergeQueueError(
+                f"Refused merge target {wave_branch!r}: integration worktree {queue_wt} belongs to "
+                f"{owner.stdout.strip() or 'something else'!r} (slug collision); it was left untouched"
+            )
     queue_wt.parent.mkdir(parents=True, exist_ok=True)
 
     branch_exists = subprocess.run(
@@ -543,9 +575,9 @@ def run_wave_merge_queue(
                     _write_checks_atomic(checks_sidecar, accumulated_checks)
             continue
 
-        if admit_fn is not None:
+        if admission_fn is not None:
             try:
-                admitted, admit_reason = _admission_verdict(admit_fn(task_id, cand_sha))
+                admitted, admit_reason = _admission_verdict(admission_fn(task_id, cand_sha))
             except Exception as exc:
                 admitted, admit_reason = False, f"admission recheck failed: {type(exc).__name__}: {exc}"
             if not admitted:

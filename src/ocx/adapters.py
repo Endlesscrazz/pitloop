@@ -201,6 +201,7 @@ class HarnessAdapter(ABC):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         """Return the command, environment, and working directory."""
         raise NotImplementedError
@@ -229,6 +230,7 @@ class ClaudeAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -246,6 +248,7 @@ class ClaudeAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -277,6 +280,7 @@ class CodexAdapter(HarnessAdapter):
         restricted: bool = False,
         mcp_allowlist: Sequence[str] = (),
         codex_config_path: Path | None = None,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -303,6 +307,7 @@ class CodexAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -338,6 +343,7 @@ class AgyAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -353,6 +359,7 @@ class AgyAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -388,6 +395,7 @@ class GeminiAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
@@ -403,6 +411,7 @@ class GeminiAdapter(HarnessAdapter):
             env=build_worker_env(
                 contract, base_env=base_env, db_path=db_path, state_path=state_path,
                 scrub=restricted, **_restricted_planner_kwargs(restricted, base_env), offline_packages=restricted,
+                attempt_id=attempt_id,
             ),
             cwd=contract.worktree or contract.repo_root,
             prompt_path=str(prompt_path) if prompt_path is not None else None,
@@ -436,6 +445,7 @@ class CustomHarnessAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -485,6 +495,7 @@ class CustomHarnessAdapter(HarnessAdapter):
             herdr_args=herdr_args,
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
