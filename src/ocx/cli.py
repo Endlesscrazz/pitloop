@@ -286,6 +286,8 @@ def _persist_planner_owner(
             )
             if saved[0] or in_executor:
                 pane = ""
+        if pane and not session and pane == saved[0]:
+            session = saved[1]  # never erase a known server with an incomplete re-statement
         if pane and not persist:
             return pane, session
         if pane and set_task_planner_owner(

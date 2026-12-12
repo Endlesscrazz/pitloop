@@ -231,6 +231,13 @@ class FakeTmuxCliTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def db_value(self, sql, params=()):
+        connection = sqlite3.connect(self.root / "ocx.db")
+        try:
+            return connection.execute(sql, params).fetchone()[0]
+        finally:
+            connection.close()
+
     def db_update(self, sql, params=()):
         connection = sqlite3.connect(self.root / "ocx.db")
         try:
@@ -477,20 +484,62 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
         self.assertEqual(self.sent_keys(before), [])
 
-    def test_pwsh_nu_ssh_and_editors_are_refused_but_the_option_opts_in(self):
+    def test_pwsh_nu_ssh_and_editors_are_refused_even_when_the_pane_is_marked(self):
         self.launch_task()
-        for command in ("pwsh", "nu", "ssh", "vim"):
+        for command in ("pwsh", "nu", "ssh", "vim", "2.1.5"):
+            for option in ("", "1"):
+                with self.subTest(command=command, option=option):
+                    self.seed_pane(self.sock_a, "%1", command, option=option)
+                    self.db_update("UPDATE tasks SET state = 'running' WHERE task_id = 'tmux-task'")
+                    before = len(self.tmux_logs())
+                    self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+                    self.assertEqual(self.sent_keys(before), [])
+
+    def test_marked_agent_pane_that_returns_to_a_shell_stops_receiving(self):
+        self.launch_task()
+        self.seed_pane(self.sock_a, "%1", "claude", option="1")
+        before = len(self.tmux_logs())
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+        self.assertEqual(len(self.sent_keys(before)), 2)
+        for command in ("zsh", "ssh", "pwsh"):
             with self.subTest(command=command):
-                self.seed_pane(self.sock_a, "%1", command)
+                self.seed_pane(self.sock_a, "%1", command, option="1")
                 self.db_update("UPDATE tasks SET state = 'running' WHERE task_id = 'tmux-task'")
                 before = len(self.tmux_logs())
                 self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
                 self.assertEqual(self.sent_keys(before), [])
-        self.seed_pane(self.sock_a, "%1", "2.1.5", option="1")
-        self.db_update("UPDATE tasks SET state = 'running' WHERE task_id = 'tmux-task'")
+
+    def _executor_launch_with_explicit_planner_pane(self, ambient):
+        # %1 exists on both servers; the executor may not guess which one is the planner's.
+        self.seed_pane(self.sock_a, "%1", "claude")
+        self.seed_pane(self.sock_b, "%1", "claude", next_id=60)
+        self.cut()
+        self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--json",
+            extra_env=self.tmux_env(ambient, pane="%9", OCX_PLANNER_PANE="%1", OCX_ROLE="executor"))
+        row = self.db_row()
+        self.assertEqual((row[4], row[5] or ""), ("%1", ""))
         before = len(self.tmux_logs())
-        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
-        self.assertEqual(len(self.sent_keys(before)), 2)
+        env = self.worker_hook_env(OCX_PLANNER_PANE="%1", OCX_PLANNER_SESSION="")
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=env)
+        self.assertEqual(self.sent_keys(before), [])
+        for socket in (self.sock_a, self.sock_b):
+            self.assertEqual(self.panes(socket)["%1"]["keys"], [])
+
+    def test_executor_launch_on_server_a_never_infers_it_for_an_explicit_planner_pane(self):
+        self._executor_launch_with_explicit_planner_pane(self.sock_a)
+
+    def test_executor_launch_on_server_b_never_infers_it_for_an_explicit_planner_pane(self):
+        self._executor_launch_with_explicit_planner_pane(self.sock_b)
+
+    def test_executor_restating_the_planner_pane_keeps_the_saved_server(self):
+        self.launch_task()  # saves ("%1", socket A) from the planner
+        self.db_update("UPDATE tasks SET state = 'queued', backend = NULL, herdr_pane_id = NULL")
+        self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--json",
+            extra_env=self.tmux_env(self.sock_b, pane="%9", OCX_PLANNER_PANE="%1", OCX_ROLE="executor"))
+        row = self.db_row()
+        self.assertEqual((row[4], row[5]), ("%1", self.sock_a))
 
     # ---- bare / ambiguous addresses --------------------------------------------------
     def test_outside_tmux_launch_with_failed_display_message_stores_a_qualified_address(self):
@@ -663,6 +712,24 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.assertEqual(self.db_row()[0], "failed")
         lists = [e for e in self.tmux_logs() if e["args"][0] == "list-panes"]
         self.assertTrue(lists and all(e["explicit_socket"] == self.sock_a for e in lists))
+
+    def test_status_keeps_needs_you_and_its_reason_but_clears_a_vanished_pane(self):
+        address = self.launch_task()
+        self.run_cli("hook-event", "--json", stdin=self.STOP, extra_env=self.worker_hook_env())
+        self.assertEqual(self.db_row()[0], "needs_you")
+        reason = self.db_value("SELECT reason FROM tasks WHERE task_id = 'tmux-task'")
+        self.assertTrue(reason)
+        self.assertEqual(self.db_row()[2], address)
+        self.remove_pane(self.sock_a, "%10")
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_b))
+        row = self.db_row()
+        self.assertEqual((row[0], row[2], row[3]), ("needs_you", None, "closed"))
+        self.assertEqual(self.db_value("SELECT reason FROM tasks WHERE task_id = 'tmux-task'"), reason)
+        self.assertIsNone(self.db_value("SELECT completed_at FROM tasks WHERE task_id = 'tmux-task'"))
+        events = self.db_value("SELECT COUNT(*) FROM task_events WHERE task_id = 'tmux-task' AND source = 'reconcile:tmux'")
+        self.assertEqual(events, 1)
+        self.run_cli("status", "--json", extra_env=self.tmux_env(self.sock_b))  # idempotent
+        self.assertEqual(self.db_row()[0], "needs_you")
 
     def test_same_pane_id_alive_on_another_server_does_not_keep_a_dead_task_alive(self):
         self.launch_task()

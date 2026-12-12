@@ -1082,6 +1082,45 @@ class TmuxPlannerWakeTests(unittest.TestCase):
             planner_owner_from_env({"OCX_PLANNER_PANE": "w1:p2", "TMUX": f"{SOCK_A},9,0"}),
             ("w1:p2", ""))
 
+    def test_an_executor_never_infers_its_own_server_for_an_explicit_planner_pane(self):
+        from ocx.hooks import planner_owner_from_env
+
+        for role in ("executor", "Executor", " EXECUTOR "):
+            for socket in (SOCK_A, SOCK_B):
+                with self.subTest(role=role, socket=socket):
+                    self.assertEqual(
+                        planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "OCX_ROLE": role,
+                                                "TMUX": f"{socket},9,0", "TMUX_PANE": "%7"}),
+                        ("%1", ""))
+        # An executor that was told the planner's server keeps it; planners and role-less callers infer.
+        self.assertEqual(
+            planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": SOCK_B,
+                                    "OCX_ROLE": "executor", "TMUX": f"{SOCK_A},9,0"}), ("%1", SOCK_B))
+        self.assertEqual(
+            planner_owner_from_env({"OCX_PLANNER_PANE": "%1", "OCX_ROLE": "planner",
+                                    "TMUX": f"{SOCK_A},9,0"}), ("%1", SOCK_A))
+
+    def test_review_verdict_fallback_in_an_executor_never_targets_its_own_server(self):
+        from types import SimpleNamespace
+        from ocx.hooks import notify_planner_review_verdict, resolve_review_planner
+
+        task = SimpleNamespace(planner_pane_id="", planner_session="")
+        for socket in (SOCK_A, SOCK_B):  # two servers, both with a %1: neither may be guessed
+            env = {"OCX_PLANNER_PANE": "%1", "OCX_ROLE": "executor", "TMUX_PANE": "%5",
+                   "TMUX": f"{socket},9,0"}
+            with self.subTest(socket=socket):
+                pane, session = resolve_review_planner(task, env)
+                self.assertEqual((pane, session), ("%1", ""))
+                tmux = FakeTmux(live("%1"))
+                self.assertFalse(notify_planner_review_verdict(
+                    project="demo", task_id="t1", round_num=1, verdict="pass", blockers=0,
+                    notes=0, to_state="ready_to_merge", planner_pane=pane, planner_session=session,
+                    current_pane="%5", env=env, runner=tmux, queue_path=self.queue,
+                    spawn_flusher=False))
+                self.assertEqual(tmux.sends(), [])
+        planner_env = {"OCX_PLANNER_PANE": "%1", "OCX_ROLE": "planner", "TMUX": f"{SOCK_B},9,0"}
+        self.assertEqual(resolve_review_planner(task, planner_env), ("%1", SOCK_B))
+
     def test_resolve_review_planner_prefers_persisted_then_tmux_env(self):
         from types import SimpleNamespace
         from ocx.hooks import resolve_review_planner
@@ -1205,21 +1244,33 @@ class TmuxPlannerWakeTests(unittest.TestCase):
                 self.assertTrue(notify_planner_message("hi", PLANNER, runner=tmux))
                 self.assertEqual(len(tmux.sends()), 2)
 
-    def test_explicit_pane_option_opts_in_an_agent_with_another_name(self):
-        from ocx.hooks import notify_planner_message
+    def test_pane_marker_does_not_bypass_the_foreground_command_check(self):
+        from ocx.hooks import notify_planner_message, notify_planner_pane
 
-        for command in ("2.1.5", "node", "weird-agent"):
+        # A pane once marked as a planner that has dropped back to a shell, ssh or pwsh is refused.
+        for command in ("zsh", "bash", "ssh", "pwsh", "nu", "vim", "node", "2.1.5", ""):
             with self.subTest(command=command):
                 tmux = FakeTmux(live("%1", command=command, option="1"))
-                self.assertTrue(notify_planner_message("hi", PLANNER, runner=tmux))
-        for option in ("0", "yes", "true"):
-            with self.subTest(option=option):
-                tmux = FakeTmux(live("%1", command="node", option=option))
                 self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
+                self.assertFalse(notify_planner_pane(self.action(), PLANNER, runner=tmux))
                 self.assertEqual(tmux.sends(), [])
         tmux = FakeTmux({"%1": (1, "claude", "1")})  # a dead pane is never a recipient
         self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
         self.assertEqual(tmux.sends(), [])
+        tmux = FakeTmux(live("%1", command="claude", option="1"))  # the allowlist alone decides
+        self.assertTrue(notify_planner_message("hi", PLANNER, runner=tmux))
+
+    def test_a_marked_pane_that_returns_to_a_shell_is_refused_on_the_next_delivery(self):
+        from ocx.hooks import notify_planner_message
+
+        tmux = FakeTmux(live("%1", command="claude", option="1"))
+        self.assertTrue(notify_planner_message("first", PLANNER, runner=tmux))
+        for command in ("zsh", "ssh", "pwsh"):
+            with self.subTest(command=command):
+                tmux.panes["%1"] = (0, command, "1")
+                tmux.calls.clear()
+                self.assertFalse(notify_planner_message("second", PLANNER, runner=tmux))
+                self.assertEqual(tmux.sends(), [])
 
     def test_missing_pane_is_never_typed_into(self):
         from ocx.hooks import notify_planner_message
@@ -1228,13 +1279,13 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.assertFalse(notify_planner_message("hi", PLANNER, runner=tmux))
         self.assertEqual(tmux.sends(), [])
 
-    def test_probe_asks_for_the_option_and_the_command_in_one_query(self):
+    def test_probe_asks_for_liveness_and_the_command_in_one_query(self):
         from ocx.hooks import notify_planner_message
 
         tmux = FakeTmux(live("%1"))
         notify_planner_message("hi", PLANNER, runner=tmux)
         self.assertEqual(
-            tmux.calls[0][-1], "#{pane_id}\t#{pane_dead}\t#{@pitloop_planner}\t#{pane_current_command}")
+            tmux.calls[0][-1], "#{pane_id}\t#{pane_dead}\t#{pane_current_command}")
 
     def test_enter_is_not_sent_when_typing_fails(self):
         from ocx.hooks import notify_planner_message

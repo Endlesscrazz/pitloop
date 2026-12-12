@@ -169,47 +169,45 @@ def _is_executor_env(env: Mapping[str, str]) -> bool:
     return (env.get("OCX_ROLE") or "").strip().lower() == "executor"
 
 
-# Only a pane that is known to host a coding agent may receive typed text. Anything else
+# Only a pane that is running a known coding agent may receive typed text. Anything else
 # (a shell, ssh, an editor, an unrelated program) would treat the text as input to run.
+# There is deliberately no opt-in marker: the foreground command is checked on every delivery,
+# so a pane that once hosted an agent and has since dropped to a shell is refused.
 _PLANNER_COMMANDS = frozenset({"claude", "codex", "agy", "gemini"})
-# Set `tmux set-option -p @pitloop_planner 1` in a planner pane whose agent shows another name
-# (for example a version string such as 2.1.5) to opt that pane in explicitly.
-_PLANNER_OPTION = "@pitloop_planner"
 
 
-def _is_planner_recipient(command: str, marker: str) -> bool:
-    if (marker or "").strip() == "1":
-        return True
-    name = os.path.basename((command or "").strip().split(None, 1)[0] if (command or "").strip() else "")
+def _is_planner_recipient(command: str) -> bool:
+    text = (command or "").strip()
+    name = os.path.basename(text.split(None, 1)[0] if text else "")
     return name.lower() in _PLANNER_COMMANDS
 
 
 def _tmux_pane_info(
     pane: str, socket: str = "", *, runner: Callable[..., Any] | None = None,
-) -> tuple[bool, str, str]:
-    """Return (alive, foreground command, opt-in marker) from `display-message`."""
+) -> tuple[bool, str]:
+    """Return (alive, foreground command) from `display-message`; (False, '') on any error."""
     try:
         result = (runner or subprocess.run)(
             tmux_command(socket, "display-message", "-p", "-t", pane,
-                         f"#{{pane_id}}\t#{{pane_dead}}\t#{{{_PLANNER_OPTION}}}\t#{{pane_current_command}}"),
+                         "#{pane_id}\t#{pane_dead}\t#{pane_current_command}"),
             capture_output=True, text=True, timeout=5,
         )
         if getattr(result, "returncode", 1) != 0:
-            return False, "", ""
+            return False, ""
         fields = str(getattr(result, "stdout", "") or "").rstrip("\r\n").split("\t")
-        if len(fields) != 4 or fields[0] != pane or fields[1] != "0":
-            return False, "", ""
-        return True, fields[3].strip(), fields[2].strip()
+        if len(fields) != 3 or fields[0] != pane or fields[1] != "0":
+            return False, ""
+        return True, fields[2].strip()
     except Exception:
-        return False, "", ""
+        return False, ""
 
 
 def _tmux_may_receive(pane: str, socket: str, runner: Callable[..., Any] | None) -> bool:
     """True only for a live pane on a known server whose program is a recognised planner agent."""
     if not socket:
         return False  # never fall back to whatever tmux server happens to be ambient
-    alive, command, marker = _tmux_pane_info(pane, socket, runner=runner)
-    return alive and _is_planner_recipient(command, marker)
+    alive, command = _tmux_pane_info(pane, socket, runner=runner)
+    return alive and _is_planner_recipient(command)
 
 
 def _tmux_send_prompt(
@@ -217,7 +215,7 @@ def _tmux_send_prompt(
 ) -> bool:
     """Type `message` literally into a tmux pane, then press Enter.
 
-    Requires an explicit server socket and positive proof that the pane runs a coding agent.
+    Requires an explicit server socket and a foreground command that is a known coding agent.
     """
     if not _tmux_may_receive(pane, socket, runner):
         return False
@@ -370,8 +368,13 @@ def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, s
     pane = (source.get("OCX_PLANNER_PANE") or "").strip()
     if pane:
         session = (source.get("OCX_PLANNER_SESSION") or "").strip()
-        if not session and _is_tmux_pane(pane):
-            session = tmux_socket_from_env(source)  # the planner's own server, when we run in it
+        if (
+            not session and _is_tmux_pane(pane)
+            and (source.get("OCX_ROLE") or "").strip().lower() != "executor"
+        ):
+            # Only a planner may say its own server holds the explicit pane; an executor's
+            # server is just where it happens to run, so the address stays incomplete.
+            session = tmux_socket_from_env(source)
         return pane, session
     herdr_pane = (source.get("HERDR_PANE_ID") or "").strip()
     if herdr_pane:
