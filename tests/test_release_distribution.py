@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,15 +50,56 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(needle, self.text)
 
-    def test_publish_depends_on_tests_and_build(self):
-        self.assertLess(self.text.index("  test:"), self.text.index("  build:"))
-        self.assertIn("needs: test", self.text)
-        self.assertIn("needs: build", self.text)
+    def jobs(self):
+        body = self.text.split("\njobs:\n", 1)[1]
+        parts = re.split(r"^  ([\w-]+):\n", body, flags=re.M)
+        return {parts[i]: parts[i + 1] for i in range(1, len(parts), 2)}
 
-    def test_version_matches_pyproject(self):
-        with open(ROOT / "pyproject.toml", "rb") as fh:
-            version = tomllib.load(fh)["project"]["version"]
-        self.assertRegex(version, r"^\d+\.\d+")
+    def test_job_needs_chain(self):
+        jobs = self.jobs()
+        self.assertEqual(
+            set(jobs), {"test", "build", "publish-pypi", "github-release", "update-homebrew-tap"}
+        )
+        self.assertNotIn("needs:", jobs["test"])
+        for job, dep in (
+            ("build", "test"), ("publish-pypi", "build"),
+            ("github-release", "publish-pypi"), ("update-homebrew-tap", "github-release"),
+        ):
+            self.assertRegex(jobs[job], rf"(?m)^    needs: {dep}$")
+
+    def test_job_permissions_are_least_privilege(self):
+        jobs = self.jobs()
+        self.assertIn("id-token: write", jobs["publish-pypi"])
+        self.assertNotIn("contents: write", jobs["publish-pypi"])
+        self.assertIn("contents: write", jobs["github-release"])
+        self.assertNotIn("id-token", jobs["github-release"])
+        for name in ("test", "build", "update-homebrew-tap"):
+            self.assertNotIn("id-token", jobs[name])
+            self.assertNotIn("contents: write", jobs[name])
+        self.assertRegex(self.text.split("\njobs:", 1)[0], r"(?m)^permissions:\n  contents: read$")
+
+    def test_test_job_installs_uv_for_build_tests(self):
+        self.assertIn("astral-sh/setup-uv@v5", self.jobs()["test"])
+
+    def run_tag_gate(self, tag, version="1.2.3"):
+        script = re.search(r"python3 - <<'PY'\n(.*?)\n\s*PY\n", self.text, re.S).group(1)
+        script = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in script.split("\n"))
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work, True)
+        (work / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
+        env = {**os.environ, "GITHUB_REF_NAME": tag}
+        return subprocess.run(
+            [sys.executable, "-c", script], cwd=work, env=env, capture_output=True, text=True
+        )
+
+    def test_tag_gate_accepts_matching_tag(self):
+        res = self.run_tag_gate("v1.2.3")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_tag_gate_rejects_mismatching_tag(self):
+        res = self.run_tag_gate("v1.2.4")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("does not match", res.stderr)
 
 
 class FormulaRenderTests(unittest.TestCase):
@@ -77,6 +120,15 @@ class FormulaRenderTests(unittest.TestCase):
         text = out.read_text(encoding="utf-8")
         self.assertIn("/refs/tags/v9.8.7.tar.gz", text)
         self.assertIn(f'sha256 "{SHA}"', text)
+        self.assertIn('version "9.8.7"', text)
+
+    def test_versionless_custom_url_keeps_explicit_version_idempotently(self):
+        a, b = self.tmp / "a.rb", self.tmp / "b.rb"
+        args = ("--version", "3.1.4", "--url", "https://example.com/download", "--sha256", SHA)
+        self.assertEqual(render(a, *args).returncode, 0)
+        self.assertEqual(render(b, "--template", str(a), *args).returncode, 0)
+        self.assertEqual(a.read_text(), b.read_text())
+        self.assertEqual(a.read_text().count('version "3.1.4"'), 1)
 
     def test_explicit_url_and_idempotent(self):
         a, b = self.tmp / "a.rb", self.tmp / "b.rb"

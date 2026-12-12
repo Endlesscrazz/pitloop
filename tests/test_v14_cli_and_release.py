@@ -434,17 +434,19 @@ class RunMcpAllowlistTests(CliBase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_versions_agree_at_1_4_0(self) -> None:
+    def test_versions_are_synchronized_and_at_least_1_4_0(self) -> None:
         import ocx
         import pitloop
 
-        self.assertEqual(ocx.__version__, "1.4.0")
-        self.assertEqual(pitloop.__version__, "1.4.0")
-        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertRegex(pyproject, re.compile(r'^version = "1\.4\.0"$', re.M))
+        match = re.search(r'^version = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(match)
+        version = match.group(1)
+        self.assertGreaterEqual(tuple(int(p) for p in version.split(".")[:3]), (1, 4, 0))
+        self.assertEqual(ocx.__version__, version)
+        self.assertEqual(pitloop.__version__, version)
         plan = (ROOT / "PLAN.md").read_text(encoding="utf-8")
-        self.assertIn("**Current Release:** `v1.4.0`", plan)
-        self.assertIn("## Shipped (`v1.4.0`)", plan)
+        self.assertIn(f"**Current Release:** `v{version}`", plan)
+        self.assertIn(f"## Shipped (`v{version}`)", plan)
 
 
 if __name__ == "__main__":

@@ -18,8 +18,13 @@ SHA_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"\d+(?:\.\d+)*(?:[-.+]?[0-9A-Za-z.]+)?")
 
 
-def render(text: str, url: str, sha256: str) -> str:
-    text, n_url = re.subn(r'^(\s*)url ".*"$', lambda m: f'{m.group(1)}url "{url}"', text, count=1, flags=re.M)
+def render(text: str, url: str, sha256: str, version: str) -> str:
+    text = re.sub(r'^\s*version ".*"\n', "", text, flags=re.M)
+    text, n_url = re.subn(
+        r'^(\s*)url ".*"$',
+        lambda m: f'{m.group(1)}url "{url}"\n{m.group(1)}version "{version}"',
+        text, count=1, flags=re.M,
+    )
     text, n_sha = re.subn(r'^(\s*)sha256 ".*"$', lambda m: f'{m.group(1)}sha256 "{sha256}"', text, count=1, flags=re.M)
     if n_url != 1 or n_sha != 1:
         raise ValueError("template must contain exactly one url and one sha256 line")
@@ -44,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     url = args.url or URL_TEMPLATE.format(version=version)
 
     try:
-        rendered = render(Path(args.template).read_text(encoding="utf-8"), url, sha)
+        rendered = render(Path(args.template).read_text(encoding="utf-8"), url, sha, version)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

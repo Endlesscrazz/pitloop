@@ -22,7 +22,12 @@ The workflow uses no long-lived PyPI token.
 Without the secret, the workflow skips the tap update.
 
 ## Release steps
-1. Set `version` in `pyproject.toml` and merge to `main`.
+1. Set the same version in all of these files and merge to `main`:
+   - `pyproject.toml`
+   - `src/pitloop/__init__.py`
+   - `src/ocx/__init__.py`
+   - `PLAN.md` (Current Release and Shipped heading)
+   - `README.md` (any version mention)
 2. Tag and push: `git tag v<version> && git push origin v<version>`.
 3. The workflow then:
    - checks the tag equals `v<version>` from `pyproject.toml`;
