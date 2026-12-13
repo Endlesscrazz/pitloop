@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from .outcomes import RESOLVED, collect_outcomes, summarize_outcomes
 from .router import _lane
 from .worktree import WorktreeError, is_branch_merged, resolve_ref_sha
 
@@ -610,18 +611,7 @@ def evaluate_harness_suite(
         normalized_harnesses.append(resolved)
     normalized_harnesses = list(dict.fromkeys(normalized_harnesses))
 
-    has_tasks = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
-    ).fetchone()
-    task_rows = (
-        connection.execute(
-            "SELECT project, task_id, tier, executor, model, state, review_rounds, "
-            "repo_root, branch, base_ref, base_sha FROM tasks "
-            "WHERE state IN ('ready_to_merge', 'archived', 'failed')"
-        ).fetchall()
-        if has_tasks is not None else []
-    )
-    archive_events = _load_archive_events(connection)
+    task_rows = collect_outcomes(connection)
 
     has_tokens = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_turns'"
@@ -644,42 +634,25 @@ def evaluate_harness_suite(
     for h in normalized_harnesses:
         matched = []
         for r in task_rows:
-            (r_proj, r_tid, r_tier, r_exec, _r_mod, r_state, r_rounds,
-             r_repo, r_branch, r_base_ref, r_base_sha) = r
-            r_proj_s = str(r_proj)
-            r_tid_s = str(r_tid)
-            r_tier_i = int(r_tier or 2)
-            lane = _lane(r_exec, custom=custom_harnesses) or str(r_exec)
+            lane = _lane(r.get("executor"), custom=custom_harnesses) or str(r.get("executor"))
             if lane != h:
                 continue
-            if project is not None and r_proj_s != project:
+            if project is not None and r["project"] != project:
                 continue
-            if tier is not None and r_tier_i != tier:
+            if tier is not None and r.get("tier", 2) != tier:
                 continue
-            if validated_tasks and not _matches_suite_tasks(r_proj_s, r_tid_s, r_tier_i, validated_tasks):
+            if validated_tasks and not _matches_suite_tasks(r["project"], r["task_id"], r.get("tier", 2), validated_tasks):
                 continue
-            effective_state = str(r_state)
-            if r_state == "archived":
-                arch_ev = archive_events.get((r_proj_s, r_tid_s))
-                arch_src = arch_ev[1] if arch_ev else ""
-                if is_archived_task_merged(r_repo, r_branch, r_base_ref, r_base_sha, arch_src,
-                                           connection=connection, project=r_proj_s, task_id=r_tid_s):
-                    effective_state = "ready_to_merge"
-                elif arch_ev is not None:
-                    if arch_ev[0] == "failed":
-                        effective_state = "failed"
-                    elif arch_ev[0] not in ("ready_to_merge", None):
-                        continue
-            matched.append((r_proj_s, r_tid_s, effective_state, int(r_rounds or 0)))
+            matched.append(r)
 
-        n = len(matched)
-        passed = sum(1 for m in matched if m[2] != "failed")
-        first_pass = sum(1 for m in matched if m[2] != "failed" and m[3] <= 1)
-        toks = [tok_by_task[(m[0], m[1], h)] for m in matched if tok_by_task[(m[0], m[1], h)] > 0]
+        counts = summarize_outcomes(matched)
+        n = counts["resolved_count"]
+        toks = [tok_by_task[(m["project"], m["task_id"], h)] for m in matched
+                if m["disposition"] in RESOLVED and tok_by_task[(m["project"], m["task_id"], h)] > 0]
         raw_stats[h] = {
+            **counts,
             "n_runs": n,
-            "pass_rate": round(passed / n, 4) if n else None,
-            "first_pass_rate": round(first_pass / n, 4) if n else None,
+            "pass_rate": round(counts["verified_passes"] / n, 4) if n else None,
             "mean_tokens": round(sum(toks) / len(toks), 1) if toks else None,
         }
 
@@ -695,7 +668,7 @@ def evaluate_harness_suite(
             tok_eff = (best_tok / st["mean_tokens"]) if (best_tok and st["mean_tokens"]) else 0.5
             composite = round(
                 0.55 * float(st["pass_rate"] or 0.0)
-                + 0.30 * float(st["first_pass_rate"] or 0.0)
+                + 0.30 * (st["first_pass_rate"] if st["first_pass_rate"] is not None else 0.5)
                 + 0.15 * tok_eff,
                 4,
             )

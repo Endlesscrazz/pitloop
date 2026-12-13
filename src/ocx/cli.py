@@ -5922,9 +5922,13 @@ def _calibrate_routing(arguments: argparse.Namespace) -> int:
             f"n={rec['total_runs']} · {mode}"
         )
         for row in rec["scores"]:
+            sc = f"{row['composite_score']:.3f}" if row["composite_score"] is not None else "n/a"
+            pr = f"{row['pass_rate'] * 100:.0f}%" if row["pass_rate"] is not None else "n/a"
+            rounds = f"{row['mean_review_rounds']:.2f}" if row["mean_review_rounds"] is not None else "n/a"
             print(
-                f"  {row['harness']:8s} · score={row['composite_score']:.3f} · pass={row['pass_rate'] * 100:.0f}% · "
-                f"rounds={row['mean_review_rounds']:.2f} · runs={row['n_runs']}"
+                f"  {row['harness']:8s} · score={sc} · pass={pr} · "
+                f"rounds={rounds} · runs={row['n_runs']} · "
+                f"pending={row['pending_count']} · unknown={row['unknown_count']}"
                 + ("" if row["eligible"] else " · below min-runs")
             )
     for change in apply_result["changes"]:

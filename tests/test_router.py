@@ -7,6 +7,7 @@ import unittest
 from ocx.router import audit_rules, suggest_route
 from ocx.schema import OcxConfig, SQLITE_DDL
 from ocx.shunt import record_shunt_event
+from tests.test_outcomes import seed_verified
 
 
 NOW = "2026-12-01T12:00:00Z"
@@ -71,6 +72,12 @@ class LedgerTests(unittest.TestCase):
 
 
 class RouteTests(LedgerTests):
+    def task(self, *args, **kwargs):
+        tid = super().task(*args, **kwargs)
+        if kwargs.get("state", "ready_to_merge") in ("ready_to_merge", "archived"):
+            seed_verified(self.connection, kwargs.get("project", "repo-alpha"), tid, rounds=kwargs.get("rounds", 1))
+        return tid
+
     def test_cold_start_tier_policy_and_configuration(self):
         for tier, expected in ((1, "codex"), (2, "claude"), (3, "claude")):
             with self.subTest(tier=tier):
@@ -137,10 +144,13 @@ class RouteTests(LedgerTests):
         default_res = suggest_route(self.connection)
         self.assertEqual((default_res.claude_runs, default_res.codex_runs), (0, 0))
         result = suggest_route(self.connection, include_legacy=True, min_parity_runs=0)
-        self.assertEqual((result.claude_runs, result.codex_runs), (1, 2))
+        self.assertEqual((result.claude_runs, result.codex_runs), (1, 0))
+        self.assertEqual(result.metrics["codex"]["unknown_count"], 2)
         self.assertEqual(result.metrics["claude"]["avg_reviews"], 2)
         self.assertEqual(result.metrics["claude"]["success_rate"], 0)
         self.assertEqual(result.recommended, "codex")
+        self.assertTrue(result.metrics["fallback"])
+        self.assertIsNone(result.metrics["winner"])
 
     def test_legacy_launch_can_supply_missing_lane(self):
         self.legacy_run("task-001", lane=None)
@@ -148,7 +158,8 @@ class RouteTests(LedgerTests):
             (line_hash, ts, project, task_id, executor, model)
             VALUES ('launch-001', ?, 'repo-alpha', 'task-001', 'gpt', 'gpt-model')""", (NOW,))
         result = suggest_route(self.connection, include_legacy=True)
-        self.assertEqual(result.codex_runs, 1)
+        self.assertEqual(result.codex_runs, 0)
+        self.assertEqual(result.metrics["codex"]["unknown_count"], 1)
 
     def test_legacy_does_not_duplicate_managed_tasks_or_include_planners(self):
         self.task("task-001", executor="codex")
