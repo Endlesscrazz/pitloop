@@ -934,12 +934,19 @@ class TaskStateMachine:
                     f"{project}/{task_id}: the contract changed while this run was in flight; "
                     "its completion is ignored"
                 )
-            if before_commit is not None:
-                before_commit(current)
-            for table, key, row_id in publish_evidence:
-                set_evidence_state(self.connection, table, key, int(row_id), PUBLISHED)
-            if expected_from_states is not None and current.state not in expected_from_states:
+            publishing = before_commit is not None or bool(publish_evidence)
+
+            def skipped() -> ManagedTask:
+                # A publication never silently skips: its evidence and receipt would be orphaned.
+                if publishing:
+                    raise InvalidTransitionError(
+                        f"{project}/{task_id}: transition to {to_state} was skipped from {current.state}; "
+                        "evidence not published"
+                    )
                 return current
+
+            if expected_from_states is not None and current.state not in expected_from_states:
+                return skipped()
             effective_to_state: LifecycleState = to_state
             if preserve_held and current.state == "held" and to_state != "held":
                 effective_to_state = "held"
@@ -947,7 +954,7 @@ class TaskStateMachine:
             is_hook_source = (source == "claude_hook" or source.startswith("hook") or source.endswith("_hook"))
             if is_hook_source and origin_pane_id:
                 if current.herdr_pane_id and current.herdr_pane_id != origin_pane_id:
-                    return current
+                    return skipped()
                 if current.herdr_pane_id is None and current.state == "running" and herdr_state == "closed":
                     owner = self.connection.execute(
                         "SELECT 1 FROM tasks WHERE herdr_pane_id = ? "
@@ -956,10 +963,10 @@ class TaskStateMachine:
                         (origin_pane_id, project, task_id, current.started_at, current.started_at),
                     ).fetchone()
                     if owner:
-                        return current
+                        return skipped()
             if is_hook_source and current.herdr_state == "closed" and current.state != "running":
                 if effective_to_state != "failed":
-                    return current
+                    return skipped()
                 changes["herdr_pane_id"] = None
                 changes["herdr_state"] = "closed"
             claimed_pane = changes.get("herdr_pane_id")
@@ -979,7 +986,7 @@ class TaskStateMachine:
                     if effective_to_state == "needs_you" and (reason or "").strip().lower() in {
                         "waiting for permission", "waiting for your answer", "waiting for answer", "executor idle",
                     }:
-                        return current
+                        return skipped()
                     if changes.get("herdr_state") in {"blocked", "waiting", "idle"}:
                         changes["herdr_state"] = "closed"
             if herdr_state is None and current.herdr_state == "closed":
@@ -998,6 +1005,12 @@ class TaskStateMachine:
                                    and current.state == "ready_to_merge" and effective_to_state == "failed")
             if state_changed and effective_to_state not in ALLOWED_TRANSITIONS[current.state] and not late_closed_failure:
                 raise InvalidTransitionError(f"Illegal transition: {current.state} -> {effective_to_state}")
+            # Every legality check and conditional return is above; only now may the caller's
+            # receipt be written and its evidence published, in this same transaction.
+            if before_commit is not None:
+                before_commit(current)
+            for table, key, row_id in publish_evidence:
+                set_evidence_state(self.connection, table, key, int(row_id), PUBLISHED)
             metadata_changed = any(
                 getattr(current, name) != value for name, value in changes.items()
             )

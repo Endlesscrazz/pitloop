@@ -421,9 +421,14 @@ class AmendmentTests(_GateCase):
                 )
 
         before = self.task("t1")
-        code, _, err = self.review("t1", "approve", during=amend_mid_review)
+        code, payload, err = self.review("t1", "approve", during=amend_mid_review)
         self.assertEqual(code, 1, err)  # the C2 review is rejected outright, never published
         self.assertIn("contract changed", err)
+        self.assertEqual(payload["verdict"], "approve")  # raw critic verdict kept
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["admission"]["admitted"])
+        self.assertEqual(payload["admission"]["code"], "contract_changed")
+        self.assertNotEqual(payload["task"]["state"], "ready_to_merge")
         after = self.task("t1")
         self.assertNotEqual(after.state, "ready_to_merge")
         self.assertEqual((after.review_rounds, after.last_review_lane), (before.review_rounds, before.last_review_lane))
@@ -1135,8 +1140,8 @@ class R2NestedRefTests(_GateCase):
                 self.assertIsNone(self.ref(target))
 
 
-class R2McpGateTests(McpTestCase):
-    """R2-4, R2-6, R2-13 through the real MCP gate."""
+class _McpGateBase(McpTestCase):
+    """Shared helpers for gate tests driven through the real MCP server (no tests of its own)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -1159,6 +1164,10 @@ class R2McpGateTests(McpTestCase):
     def task_row(self):
         with self.server._machine() as machine:
             return machine.get_task("demo-repo", "task-one")
+
+
+class R2McpGateTests(_McpGateBase):
+    """R2-4, R2-6, R2-13 through the real MCP gate."""
 
     def test_complete_gates_are_decided_by_admission(self) -> None:
         self.dispatch(tier=1)
@@ -1195,9 +1204,13 @@ class R2McpGateTests(McpTestCase):
 
         with self.critic(during=amend):
             payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
-        # The old-contract review is rejected outright and never published (R3-2).
-        self.assertTrue(is_error, payload)
-        self.assertIn("contract changed", payload["error"])
+        # The old-contract review is never published, but the gate reports a structured result.
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertFalse(payload["stage2"]["passed"])
+        self.assertEqual(payload["stage2"]["admission"]["code"], "contract_changed")
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["admission"]["admitted"])
         self.assertNotEqual(self.task_row().state, "ready_to_merge")
         self.assertEqual(self.rows("SELECT COUNT(*) FROM critic_reviews WHERE COALESCE(superseded, 0) = 0"), [(0,)])
         with self.critic():  # a fresh gate under the amended contract still works
@@ -1615,7 +1628,7 @@ class R3AmendTierTests(_GateCase):
         self.assertEqual(self.task("t1").tier, 2)
 
 
-class R3McpGateTests(R2McpGateTests):
+class R3McpGateTests(_McpGateBase):
     """R3-1, R3-3, R3-4 through the real MCP gate."""
 
     def recreate(self) -> None:
@@ -1703,6 +1716,233 @@ class R3McpGateTests(R2McpGateTests):
             payload, _ = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
         self.assertTrue(payload["passed"], payload)
         self.assertEqual(self.rows("SELECT require_coverage, enforce_opposite_vendor FROM critic_reviews"), [(1, 1)])
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 4 regressions (R3 review items 1-5): the publication and reporting boundary.
+# ---------------------------------------------------------------------------------------------
+
+from ocx.state_machine import InvalidTransitionError  # noqa: E402
+
+_TIGHTEN = json.dumps({"review": {"require_coverage": True}})
+
+
+class R4PolicyReloadAtPublicationTests(_GateCase):
+    """Item 1: the guard re-reads authoritative config; a policy tightened mid-run retires the run."""
+
+    def test_config_tightened_during_verification(self) -> None:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        receipt = wt.parent / "t1.receipt.json"
+        real = cli.run_verification
+
+        def tighten_mid_run(task, **kwargs):
+            report = real(task, **kwargs)
+            self.config.write_text(_TIGHTEN, encoding="utf-8")
+            return report
+
+        with patch.object(cli, "run_verification", side_effect=tighten_mid_run):
+            code, _, err = self.verify("t1")
+        self.assertNotEqual(code, 0)
+        self.assertIn("contract changed", err)
+        self.assertFalse(receipt.exists())
+        self.assertNotEqual(self.task("t1").state, "ready_to_merge")
+        self.assertEqual(self.live_rows("verifications", "t1"), [])
+
+    def test_config_tightened_during_review(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        before = receipt.read_bytes()
+        rounds = self.task("t1").review_rounds
+        code, payload, err = self.review(
+            "t1", "approve", during=lambda: self.config.write_text(_TIGHTEN, encoding="utf-8"))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(payload["verdict"], "approve")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "contract_changed")
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(self.task("t1").review_rounds, rounds)
+        self.assertEqual(self.live_rows("critic_reviews", "t1"), [])
+
+    def test_loop_publication_rereads_config(self) -> None:
+        wt = self.cut("t2", tier=1)
+        self.commit(wt, "a.py")
+        envelope = SimpleNamespace(
+            repo_root=str(self.repo), project=self.project(), wave_branch="wave/loop",
+            base_sha=_git(self.repo, "rev-parse", "main"), hook_set_hash="h", isolation="auto",
+        )
+        arguments = argparse.Namespace(config_path=self.config, db=self.db, state_out=self.state)
+        spec = SimpleNamespace(task_id="t2", tier=1, executor="claude", goal="t2", allowed_paths=(),
+                               acceptance_cmd="true", depends_on=())
+        real = cli.run_verification
+
+        def tighten_mid_run(task, **kwargs):
+            report = real(task, **kwargs)
+            self.config.write_text(_TIGHTEN, encoding="utf-8")
+            return report
+
+        with self.machine() as machine, patch.object(cli, "run_verification", side_effect=tighten_mid_run):
+            result = cli._build_loop_callbacks(machine, envelope, arguments)["verify_fn"](spec)
+        self.assertFalse(result["passed"])
+        self.assertNotEqual(self.task("t2").state, "ready_to_merge")
+        self.assertEqual(self.live_rows("verifications", "t2"), [])
+
+
+class R4StagedReceiptTests(_GateCase):
+    """Item 3: legality is checked before the receipt is written; a failed commit restores it."""
+
+    def test_archiving_during_review_never_replaces_the_receipt(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        before = receipt.read_bytes()
+
+        def archive() -> None:
+            with self.machine() as machine:
+                machine.transition_task(self.project(), "t1", "archived", source="test")
+
+        code, _, err = self.review("t1", "approve", during=archive)
+        self.assertNotEqual(code, 0)
+        self.assertIn("Illegal transition: archived -> ready_to_merge", err)  # InvalidTransitionError
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(self.task("t1").state, "archived")
+        self.assertEqual([r["pending"] for r in self.all_rows("critic_reviews", "t1")], [1])
+        self.assertEqual(self.live_rows("critic_reviews", "t1"), [])
+
+    def test_before_commit_never_runs_for_an_illegal_or_skipped_transition(self) -> None:
+        self.cut("t1")
+        calls: list = []
+        with self.machine() as machine:
+            machine.transition_task(self.project(), "t1", "archived", source="test")
+            with self.assertRaises(InvalidTransitionError):
+                machine.transition_task(self.project(), "t1", "ready_to_merge", source="late",
+                                        before_commit=lambda current: calls.append("receipt"))
+            with self.assertRaises(InvalidTransitionError):
+                machine.transition_task(self.project(), "t1", "archived", source="late",
+                                        expected_from_states=("running",),
+                                        before_commit=lambda current: calls.append("receipt"))
+        self.assertEqual(calls, [])
+
+    def test_failed_commit_after_receipt_write_restores_previous_bytes(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        before = receipt.read_bytes()
+        task = self.task("t1")
+        cfg = load_config(self.config)
+        with self.machine() as machine:
+            with self.assertRaises(Exception):
+                cli._publish_gate_evidence(
+                    machine, task, evidence=("no_such_table", "id", 1), receipt_target=receipt,
+                    section="review", section_payload={"verdict": "approve"}, to_state="verifying",
+                    source="test", reason="test", command="test",
+                    contract_fp=contract_fingerprint_for_task(task, cfg), config_path=self.config,
+                )
+        self.assertEqual(receipt.read_bytes(), before)
+
+
+class R4BoundReportingTests(_GateCase):
+    """Item 5: CLI reporting is bound to the run's captured attempt and contract."""
+
+    def _recreate_after_publication(self):
+        real = cli._publish_gate_evidence
+
+        def publish_then_recreate(machine, task, **kwargs):
+            updated = real(machine, task, **kwargs)
+            with self.machine() as other:
+                _recreate(other, other.get_task(task.project, task.task_id))
+            return updated
+
+        return patch.object(cli, "_publish_gate_evidence", side_effect=publish_then_recreate)
+
+    def test_review_report_after_recreation_refuses(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        with self._recreate_after_publication():
+            code, payload, err = self.review("t1", "approve")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(payload["verdict"], "approve")
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "attempt_mismatch")
+        self.assertEqual(self.task("t1").attempt_id, 2)
+
+    def test_tier1_verify_report_after_recreation_refuses(self) -> None:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        with self._recreate_after_publication():
+            code, payload, err = self.verify("t1")
+        self.assertEqual(payload["admission"]["code"], "attempt_mismatch")
+        self.assertFalse(payload["admission"]["admitted"])
+
+    def test_snapshot_rejects_contract_change_before_reading_evidence(self) -> None:
+        _, head = self.ready_tier2("t1")
+        task = self.task("t1")
+        cfg = load_config(self.config)
+        fp = contract_fingerprint_for_task(task, cfg)
+        with self.machine() as machine:
+            self.assertTrue(cli._admission_snapshot(machine, task, cfg, head)["admitted"])
+            machine.amend_task_contract(self.project(), "t1", reason="change", acceptance_cmd="true && true")
+            stale = cli._admission_snapshot(machine, task, cfg, head, expected_contract_fingerprint=fp)
+        self.assertEqual(stale["code"], "contract_mismatch")
+
+
+class R4McpLifecycleTests(_McpGateBase):
+    """Item 2: every MCP lifecycle transition carries the original attempt and contract."""
+
+    def test_recreated_during_parallel_fast_checks(self) -> None:
+        worktree = self.dispatch()
+        real = mcp_server.run_verification
+        calls: list = []
+
+        def verify(task, **kwargs):
+            calls.append(1)
+            report = real(task, **kwargs)
+            if len(calls) == 1:  # the fast checks, before the gate enters reviewing
+                with self.server._machine() as machine:
+                    _recreate(machine, machine.get_task("demo-repo", "task-one"))
+            return report
+
+        with self.critic() as critic, patch.object(mcp_server, "run_verification", side_effect=verify):
+            payload, is_error = self.call("pitloop_gate", {
+                "task_id": "task-one", "run_review": True, "parallel_review": True})
+        self.assertTrue(is_error, payload)
+        self.assertEqual(len(calls), 1)  # neither acceptance nor the critic ran
+        critic.assert_not_called()
+        task = self.task_row()
+        self.assertEqual((task.attempt_id, task.state, task.review_rounds), (2, "running", 0))
+        self.assertFalse((worktree.parent / "task-one.receipt.json").exists())
+
+    def test_amended_during_critic_exception_is_untouched(self) -> None:
+        self.dispatch()
+
+        amendments = iter(("true", "true && true"))
+
+        def review(task, **kwargs):
+            with self.server._machine() as machine:
+                machine.amend_task_contract("demo-repo", "task-one", reason="amend",
+                                            acceptance_cmd=next(amendments))
+            raise RuntimeError("critic crashed")
+
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                with self.server._machine() as machine:
+                    if machine.get_task("demo-repo", "task-one").state != "running":
+                        machine.transition_task("demo-repo", "task-one", "running", source="test")
+                with patch.object(mcp_server, "run_critic_review", side_effect=review):
+                    payload, is_error = self.call("pitloop_gate", {
+                        "task_id": "task-one", "run_review": True, "parallel_review": parallel})
+                self.assertTrue(is_error, payload)
+                task = self.task_row()
+                # Recovery was bound to the old contract, so the amended task is left as it was.
+                self.assertEqual((task.state, task.review_rounds), ("reviewing", 0))
+                self.assertEqual(self.rows(
+                    "SELECT COUNT(*) FROM critic_reviews WHERE COALESCE(superseded, 0) = 0 AND pending = 0"),
+                    [(0,)])
 
 
 if __name__ == "__main__":
