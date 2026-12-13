@@ -46,7 +46,8 @@ class CriticGateV2E2ETests(unittest.TestCase):
                 acceptance_cmd="true", executor="claude",
             ))
             machine.transition_task("sample", "candidate", "running", source="test")
-        self.git("checkout", "-b", "candidate")
+        # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
+        self.git("checkout", "-b", "ocx/candidate")
         self.change("value = 1\n")
         self.responses = []
         self.calls = []
@@ -253,7 +254,7 @@ class CriticGateV2E2ETests(unittest.TestCase):
 
     def test_non_ancestor_prior_head_falls_back_to_full(self):
         self.review(self.response((blocker(),)))
-        self.git("checkout", "-b", "alternative", self.base)
+        self.git("reset", "-q", "--hard", self.base)  # the task branch is rewritten off the prior head
         self.change("value = 5\n")
         code, result, error = self.review()
         self.assertEqual(code, 0, error)

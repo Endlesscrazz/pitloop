@@ -58,7 +58,13 @@ from .autonomy import (
     render_catchup_text,
     resolve_decision,
 )
-from .admission import admit_candidate, allowed_waiver_tiers, contract_fingerprint_for_task, resolve_contract_policy
+from .admission import (
+    admit_candidate,
+    allowed_waiver_tiers,
+    contract_fingerprint_for_task,
+    qualifying_delta_base,
+    resolve_contract_policy,
+)
 from .dag import (
     DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue,
     validate_wave_branch,
@@ -197,6 +203,7 @@ from .state_machine import (
     GoalNotFoundError,
     InvalidTransitionError,
     StaleAttemptError,
+    StaleContractError,
     TaskNotFoundError,
     TaskStateMachine,
     VALID_GOAL_STATUSES,
@@ -599,6 +606,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--acceptance", help="Set the acceptance command")
             command.add_argument("--base-sha", help="Set the base commit SHA")
             command.add_argument("--base-ref", help="Set the base ref")
+            command.add_argument("--tier", type=int, choices=(1, 2, 3), help="Set the risk tier (supersedes gate evidence)")
             command.add_argument("--reason", required=True, help="Why the contract changes (recorded in task_events)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "run":
@@ -2183,8 +2191,10 @@ def _amend(arguments: argparse.Namespace) -> int:
     if arguments.allow and arguments.add_allow:
         raise ValueError("Use either --allow (replace in full) or --add-allow (append), not both.")
     if not (arguments.allow or arguments.add_allow or arguments.acceptance is not None
-            or arguments.base_sha or arguments.base_ref):
-        raise ValueError("Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, or --base-ref.")
+            or arguments.base_sha or arguments.base_ref or getattr(arguments, "tier", None) is not None):
+        raise ValueError(
+            "Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, --base-ref, or --tier."
+        )
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
         wt = Path(task.worktree) if task.worktree else default_worktree_path(Path(task.repo_root), task.task_id)
@@ -2206,6 +2216,7 @@ def _amend(arguments: argparse.Namespace) -> int:
             acceptance_cmd=arguments.acceptance,
             base_sha=arguments.base_sha,
             base_ref=arguments.base_ref,
+            tier=getattr(arguments, "tier", None),
             contract_path=wt.parent / f"{task.task_id}.ocx.json",
         )
     if arguments.json:
@@ -2882,34 +2893,76 @@ def _attempt_value(task: Any) -> int:
     return int(_attempt_marker(getattr(task, "attempt_id", None)))
 
 
+class _ReceiptWriteFailed(Exception):
+    """Internal: the receipt could not be written inside the publication transaction."""
+
+
 def _publish_gate_evidence(
     machine: Any, task: Any, *, evidence: tuple[str, str, int] | None, receipt_target: Path,
     section: str, section_payload: dict[str, Any], to_state: str, source: str, reason: str,
-    command: str, on_failure: str = "block", **transition_kwargs: Any,
+    command: str, contract_fp: str, fingerprint_of: Any, on_failure: str = "block",
+    **transition_kwargs: Any,
 ) -> Any:
     """The one evidence publication boundary for every gate (CLI, MCP, and loop).
 
-    The row was saved pending. Write the receipt first; then publish the row and the new
-    state in one transaction bound to the attempt that produced them. A receipt failure
-    keeps the row as a durable, blocking latest result ("block") or retires a waiver
-    ("discard"), parks the task, and raises. A completion from a superseded attempt
-    changes nothing for the active attempt.
+    The row was saved pending. Under one IMMEDIATE transaction the task must still be the
+    captured attempt AND its current contract must still fingerprint to `contract_fp`;
+    only then is the receipt written, the row published, and the state changed, together.
+    A stale run (recreated task or changed contract) is retired without touching the
+    current task, its receipt, reviewer, or round count. A receipt failure keeps the row
+    as a durable blocking result ("block") or retires a waiver ("discard"), parks the
+    task, and raises.
     """
     label = f"{task.project}/{task.task_id}"
     attempt = int(getattr(task, "attempt_id", 1) or 1)
+
+    def still_current(current: Any) -> bool:
+        try:
+            return fingerprint_of(current) == contract_fp
+        except Exception:
+            return False
+
+    def retire() -> None:
+        if evidence is None:
+            return
+        if on_failure == "discard":
+            machine.discard_event(evidence[2])
+        else:
+            machine.supersede_evidence_row(*evidence)
+
     fresh = machine.get_task(task.project, task.task_id)
     if fresh is None or int(fresh.attempt_id or 1) != attempt:
-        if evidence is not None:
-            machine.supersede_evidence_row(*evidence)
+        retire()
         raise StaleAttemptError(
             f"{label}: attempt {attempt} was superseded while this {section} ran; its result is ignored"
         )
-    try:
-        _write_receipt_atomic(
-            receipt_target, project=task.project, task_id=task.task_id, tier=task.tier,
-            section=section, section_payload=section_payload,
+    if not still_current(fresh):
+        retire()
+        raise StaleContractError(
+            f"{label}: the contract changed while this {section} ran; its result is ignored"
         )
-    except Exception as error:
+
+    def write_receipt(_current: Any) -> None:
+        try:
+            _write_receipt_atomic(
+                receipt_target, project=task.project, task_id=task.task_id, tier=task.tier,
+                section=section, section_payload=section_payload,
+            )
+        except Exception as error:
+            raise _ReceiptWriteFailed(error) from error
+
+    try:
+        return machine.transition_task(
+            task.project, task.task_id, to_state, source=source, reason=reason,
+            expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
+            publish_evidence=[evidence] if evidence is not None else (),
+            **transition_kwargs,
+        )
+    except StaleAttemptError:
+        retire()
+        raise
+    except _ReceiptWriteFailed as failure:
+        error = failure.args[0] if failure.args else failure
         detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
         if evidence is not None:
             if on_failure == "discard":
@@ -2922,10 +2975,10 @@ def _publish_gate_evidence(
                 machine.transition_task(
                     task.project, task.task_id, "needs_you", source="receipt:failed",
                     reason=f"Receipt persistence failed; evidence is not admissible: {detail}"[:300],
-                    expected_attempt_id=attempt,
+                    expected_attempt_id=attempt, contract_guard=still_current,
                 )
         except StaleAttemptError:
-            pass  # the active attempt is someone else's; leave it alone
+            pass  # the active attempt or contract is someone else's; leave it alone
         record_diagnostic(
             "receipt_persistence_failed", detail, command=command, project=task.project,
             task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
@@ -2934,59 +2987,62 @@ def _publish_gate_evidence(
         raise EvidencePersistenceError(
             f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
         ) from error
-    return machine.transition_task(
-        task.project, task.task_id, to_state, source=source, reason=reason,
-        expected_attempt_id=attempt, publish_evidence=[evidence] if evidence is not None else (),
-        **transition_kwargs,
-    )
 
 
-def _gate_head_sha(task: Any) -> str | None:
-    """The commit the task's worktree points at right now (what a gate actually verified)."""
+def _gate_head_sha(task: Any) -> str:
+    """The commit the task's worktree points at right now ("" when unreadable: fail closed)."""
     location = Path(task.worktree) if task.worktree else Path(task.repo_root)
     result = subprocess.run(
         ["git", "-C", str(location), "rev-parse", "--verify", "HEAD^{commit}"],
         capture_output=True, text=True,
     )
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def _prospective_admission(
     machine: Any, task: Any, cfg: Any, candidate_sha: str, contract_fp: str,
-    evidence: tuple[str, str, int] | None, head_ref_sha: str | None = None,
+    evidence: tuple[str, str, int] | None,
 ) -> Any:
     """Admission as it will stand once `evidence` is published (decides a gate's final state).
 
-    The gate pins the candidate to the worktree HEAD it re-reads now; every integration path
-    (queue, loop merge, pre-merge recheck) instead requires the branch ref itself to match.
+    The task branch must equal the candidate, and so must the worktree HEAD re-read now, so
+    a HEAD that moved during the run or a worktree detached from the branch is refused.
     """
-    head = head_ref_sha if head_ref_sha is not None else _gate_head_sha(task)
     return admit_candidate(
         machine.connection, task, candidate_sha, repo_root=Path(task.repo_root),
         contract_fingerprint=contract_fp,
         allow_human_waiver_tiers=allowed_waiver_tiers(cfg, task.project),
         assume_published=[(evidence[0], evidence[2])] if evidence is not None else (),
-        head_ref_sha=head if head is not None else None,
+        worktree_head_sha=_gate_head_sha(task),
     )
 
 
 def _admission_snapshot(
-    machine: Any, task: Any, cfg: Any, candidate_sha: str | None, head_ref_sha: str | None = None,
+    machine: Any, task: Any, cfg: Any, candidate_sha: str | None, *, expected_attempt_id: int | None = None,
 ) -> dict[str, Any]:
-    """Report (never act on) whether `candidate_sha` passes the shared admission gate now.
+    """Report whether `candidate_sha` passes the shared admission gate now (branch and worktree).
 
-    Gate outputs pin the candidate to the worktree HEAD (see _prospective_admission).
+    The live task row is judged; with expected_attempt_id a recreated task always refuses.
     """
     try:
+        current = machine.get_task(task.project, task.task_id)
+        if current is None:
+            return {"admitted": False, "code": "task_missing", "reason": "task is no longer tracked"}
+        if expected_attempt_id is not None and int(current.attempt_id or 1) != int(expected_attempt_id):
+            return {
+                "admitted": False, "code": "attempt_mismatch",
+                "reason": f"attempt {expected_attempt_id} was superseded by attempt {current.attempt_id}",
+            }
+        task = current
         decision = admit_candidate(
             machine.connection, task, candidate_sha or "",
             repo_root=Path(task.repo_root),
             contract_fingerprint=contract_fingerprint_for_task(task, cfg),
             allow_human_waiver_tiers=allowed_waiver_tiers(cfg, task.project),
-            head_ref_sha=head_ref_sha if head_ref_sha is not None else _gate_head_sha(task),
+            worktree_head_sha=_gate_head_sha(task),
         )
         return decision.to_dict()
-    except Exception as error:  # reporting only: a failure here is shown, never trusted
+    except Exception as error:  # a failure here is reported and never counts as admitted
         return {"admitted": False, "code": "admission_error", "reason": f"{type(error).__name__}: {error}"}
 
 
@@ -3090,6 +3146,7 @@ def _verify(arguments: argparse.Namespace) -> int:
             machine, task, evidence=evidence, receipt_target=receipt_target, section="verify",
             section_payload=receipt_section, to_state=target, source=source, reason=reason,
             command="verify",
+            contract_fp=contract_fp, fingerprint_of=lambda t: contract_fingerprint_for_task(t, cfg),
         )
     import hashlib as _hashlib
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
@@ -3236,6 +3293,7 @@ def _review(arguments: argparse.Namespace) -> int:
             updated = _publish_gate_evidence(
                 machine, task, evidence=None, receipt_target=receipt_target, section="review",
                 to_state=skip_state, source="review:tier1-skip", reason=skip_reason, command="review",
+                contract_fp=contract_fp, fingerprint_of=lambda t: contract_fingerprint_for_task(t, cfg),
                 section_payload={
                     "skipped": True,
                     "verdict": "approve",
@@ -3307,7 +3365,17 @@ def _review(arguments: argparse.Namespace) -> int:
         if review_timeout is None:
             review_timeout = 600.0 if getattr(arguments, "full_diff", False) else 300.0
 
-        prior_review = latest_non_error_review(prior_reviews)
+        # The effective strictness this review runs with (CLI flags tighten the contract's policy).
+        effective_coverage = bool(getattr(arguments, "require_coverage", False)) or bool(review_spec.require_coverage)
+        review_strictness = (effective_coverage, effective_enforce)
+        # A delta review may build only on a prior review that admission itself would accept as
+        # part of the chain: published, same attempt and contract, and at least this strict.
+        # Otherwise the review runs in full before any critic round is spent.
+        prior_review = qualifying_delta_base(
+            machine.connection, project=task.project, task_id=task.task_id,
+            attempt_id=int(task.attempt_id or 1), contract_fingerprint=contract_fp,
+            base_sha=base_sha, required=review_strictness,
+        )
         diff_start_sha, review_mode, prior_head_sha, prior_blockers = base_sha, "full", None, ()
         if next_round >= 2 and not getattr(arguments, "full_diff", False) and prior_review is not None:
             diff_start_sha, head_sha, review_mode = resolve_delta_diff_range(
@@ -3435,7 +3503,7 @@ def _review(arguments: argparse.Namespace) -> int:
             prior_blockers=prior_blockers, review_mode=review_mode, prior_head_sha=prior_head_sha,
             excluded_paths=excluded_paths, exclude_globs=effective_excludes,
             changed_files=reviewable_files,
-            require_coverage=bool(getattr(arguments, "require_coverage", False)) or bool(review_spec.require_coverage),
+            require_coverage=effective_coverage,
             enforce_opposite_vendor=effective_enforce,
             allow_explicit_up_to_hard_cap=explicit_round_cap,
             mcp_allowlist=plan.mcp_allowlist,
@@ -3453,6 +3521,7 @@ def _review(arguments: argparse.Namespace) -> int:
             product_files=len(product_files), excluded_files=len(excluded_paths),
             excluded_paths=excluded_paths,
             attempt_id=task.attempt_id, contract_fingerprint=contract_fp, pending=True,
+            strictness=review_strictness,
         )
         machine.connection.commit()
         evidence = ("critic_reviews", "review_id", review_id)
@@ -3490,9 +3559,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 target_reason = "Task contract or attempt changed during review; re-run verify and review"
             else:
                 # The critic approved; the shared admission gate decides readiness.
-                prospective = _prospective_admission(
-                    machine, task, cfg, head_sha, contract_fp, evidence, head_ref_sha=head_sha,
-                )
+                prospective = _prospective_admission(machine, task, cfg, head_sha, contract_fp, evidence)
                 if not prospective.admitted:
                     target_state = "needs_you"
                     target_reason = f"Critic approved but admission refused [{prospective.code}]: {prospective.reason}"[:300]
@@ -3531,15 +3598,16 @@ def _review(arguments: argparse.Namespace) -> int:
             },
             to_state=target_state, source=f"review:{report.reviewer}", reason=target_reason,
             command="review",
+            contract_fp=contract_fp, fingerprint_of=lambda t: contract_fingerprint_for_task(t, cfg),
             review_rounds=task.review_rounds if report.verdict == "error" else max(task.review_rounds, report.round_num),
             last_review_lane=report.reviewer,
         )
         auto_mined_count: int | None = None
         if _auto_mw_enabled():
             auto_mined_count = _apply_auto_mw_on_review(machine, task, report, target_state=updated.state)
-        # The critic verdict and the admission decision for the reviewed commit are reported
-        # separately; a HEAD that moved on is reported through the task state instead.
-        admission = _admission_snapshot(machine, updated, cfg, report.head_sha, head_ref_sha=head_sha)
+        # The raw critic verdict and the admission decision are reported separately; a HEAD
+        # that moved during the review fails admission (worktree_drift).
+        admission = _admission_snapshot(machine, updated, cfg, report.head_sha)
     gate_passed = report.verdict == "approve" and bool(admission.get("admitted"))
     import hashlib as _hashlib
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
@@ -3669,7 +3737,8 @@ def _accept(arguments: argparse.Namespace) -> int:
                 receipt_target=receipt_target, section="waiver", section_payload=waiver_section,
                 to_state="ready_to_merge", source="accept:planner",
                 reason=f"Accepted on named checks (downgraded {downgraded_blockers} blocker(s)): {reason}",
-                command="accept", on_failure="discard",
+                command="accept",
+                contract_fp=contract_fp, fingerprint_of=lambda t: contract_fingerprint_for_task(t, cfg), on_failure="discard",
             )
         except EvidencePersistenceError:
             raise
@@ -6648,6 +6717,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     "relaxed_flags": getattr(report, "relaxed_flags", None), "source": "loop",
                 },
                 to_state=target, source=source, reason=reason, command="loop",
+                contract_fp=contract_fp, fingerprint_of=_loop_fingerprint,
             )
         except Exception as error:
             # Evidence the store or receipt did not accept never lets the loop move on.
@@ -6710,6 +6780,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 if latest_v is not None else ""
             )
             row = _set_state(row, "reviewing", "loop:review", "loop review")
+            loop_strictness = (bool(resolve_project_review_spec(cfg, row.project).require_coverage), True)
             report = run_critic_review(
                 review_task,
                 base_sha=base_sha,
@@ -6723,8 +6794,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 excluded_paths=excluded,
                 exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
                 changed_files=[p for p in changed if p not in excluded],
-                require_coverage=bool(resolve_project_review_spec(cfg, row.project).require_coverage),
-                enforce_opposite_vendor=True,
+                require_coverage=loop_strictness[0],
+                enforce_opposite_vendor=loop_strictness[1],
                 mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
                 attempt_id=attempt_id,
                 contract_fingerprint=contract_fp,
@@ -6739,6 +6810,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 product_files=len([p for p in changed if p not in excluded]),
                 excluded_files=len(excluded), excluded_paths=excluded,
                 attempt_id=attempt_id, contract_fingerprint=contract_fp, pending=True,
+                strictness=loop_strictness,
             )
             machine.connection.commit()
             evidence = ("critic_reviews", "review_id", review_id)
@@ -6764,6 +6836,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     },
                     to_state=target_state, source=f"loop:review:{report.reviewer}", reason=target_reason,
                     command="loop",
+                    contract_fp=contract_fp, fingerprint_of=_loop_fingerprint,
                     review_rounds=row.review_rounds if report.verdict == "error" else max(row.review_rounds, report.round_num),
                     last_review_lane=report.reviewer,
                 )

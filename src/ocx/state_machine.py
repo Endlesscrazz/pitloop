@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import fields, replace
 from datetime import datetime, timezone
 import json
@@ -33,6 +33,10 @@ class TaskNotFoundError(LookupError):
 
 class StaleAttemptError(InvalidTransitionError):
     """A completion from a superseded attempt tried to change the active attempt."""
+
+
+class StaleContractError(StaleAttemptError):
+    """A completion bound to an older contract tried to change the current one."""
 
 
 # Contract terms whose change voids all earlier gate evidence.
@@ -879,13 +883,18 @@ class TaskStateMachine:
         publish: bool = True, now_iso: str | None = None,
         expected_attempt_id: int | None = None,
         publish_evidence: Collection[tuple[str, str, int]] = (),
+        contract_guard: Callable[[ManagedTask], bool] | None = None,
+        before_commit: Callable[[ManagedTask], None] | None = None,
     ) -> ManagedTask:
         """Change a task's lifecycle state in one IMMEDIATE transaction.
 
         `expected_attempt_id` makes the change conditional on the task still being that
         attempt (checked inside the transaction); a mismatch raises StaleAttemptError and
-        changes nothing. `publish_evidence` rows (table, key, id) become admissible in the
-        same transaction, so readiness and its evidence appear together.
+        changes nothing. `contract_guard(current)` must return True (the caller's captured
+        contract is still the task's contract) or StaleContractError is raised.
+        `before_commit(current)` runs under the same write lock (for example to write the
+        receipt), and `publish_evidence` rows (table, key, id) become admissible in the same
+        transaction, so readiness, receipt, and evidence appear together or not at all.
         """
         if to_state not in ALLOWED_TRANSITIONS:
             raise InvalidTransitionError(f"Unknown lifecycle state: {to_state}")
@@ -920,6 +929,13 @@ class TaskStateMachine:
                     f"{project}/{task_id}: attempt {expected_attempt_id} is superseded by attempt "
                     f"{current.attempt_id}; its completion is ignored"
                 )
+            if contract_guard is not None and not contract_guard(current):
+                raise StaleContractError(
+                    f"{project}/{task_id}: the contract changed while this run was in flight; "
+                    "its completion is ignored"
+                )
+            if before_commit is not None:
+                before_commit(current)
             for table, key, row_id in publish_evidence:
                 set_evidence_state(self.connection, table, key, int(row_id), PUBLISHED)
             if expected_from_states is not None and current.state not in expected_from_states:
@@ -1232,6 +1248,7 @@ class TaskStateMachine:
         acceptance_cmd: str | None = None,
         base_sha: str | None = None,
         base_ref: str | None = None,
+        tier: int | None = None,
         contract_path: Path | None = None,
         now_iso: str | None = None,
     ) -> tuple[ManagedTask, dict[str, Any]]:
@@ -1240,9 +1257,13 @@ class TaskStateMachine:
             raise ValueError("--reason must be non-empty")
         if allowed_paths is not None and add_allowed_paths is not None:
             raise ValueError("Use either --allow (replace in full) or --add-allow (append), not both.")
+        if tier is not None and (type(tier) is not int or tier not in (1, 2, 3)):
+            raise ValueError("--tier must be 1, 2, or 3")
         if (allowed_paths is None and add_allowed_paths is None and acceptance_cmd is None
-                and base_sha is None and base_ref is None):
-            raise ValueError("Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, or --base-ref.")
+                and base_sha is None and base_ref is None and tier is None):
+            raise ValueError(
+                "Nothing to amend: pass --allow, --add-allow, --acceptance, --base-sha, --base-ref, or --tier."
+            )
         if allowed_paths is not None and not allowed_paths:
             raise ValueError("--allow requires at least one path")
         timestamp = now_iso if now_iso is not None else _now_iso()
@@ -1263,15 +1284,16 @@ class TaskStateMachine:
                 acceptance_cmd=acceptance_cmd if acceptance_cmd is not None else current.acceptance_cmd,
                 base_sha=base_sha if base_sha is not None else current.base_sha,
                 base_ref=base_ref if base_ref is not None else current.base_ref,
+                tier=tier if tier is not None else current.tier,
                 updated_at=timestamp,
             )
             before = {
                 "allowed_paths": list(current.allowed_paths), "acceptance_cmd": current.acceptance_cmd,
-                "base_sha": current.base_sha, "base_ref": current.base_ref,
+                "base_sha": current.base_sha, "base_ref": current.base_ref, "tier": current.tier,
             }
             after = {
                 "allowed_paths": list(updated.allowed_paths), "acceptance_cmd": updated.acceptance_cmd,
-                "base_sha": updated.base_sha, "base_ref": updated.base_ref,
+                "base_sha": updated.base_sha, "base_ref": updated.base_ref, "tier": updated.tier,
             }
             diff: dict[str, Any] = {"reason": reason.strip(), "before": before, "after": after}
             updated, changed = self._apply_contract_change(current, updated, reason=reason.strip())
@@ -1297,6 +1319,7 @@ class TaskStateMachine:
                     acceptance_cmd=updated.acceptance_cmd,
                     base_sha=updated.base_sha,
                     base_ref=updated.base_ref,
+                    tier=updated.tier,
                 ), contract_path)
         self.publish_state(now_iso=timestamp)
         return updated, diff

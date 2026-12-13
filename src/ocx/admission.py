@@ -121,38 +121,6 @@ class ContractPolicy:
         return payload
 
 
-# Terms that come from the task row itself (the rest are resolved from configuration).
-TASK_OWNED_TERMS = (
-    "repo_root", "project", "task_id", "attempt_id", "base_ref", "base_sha", "allowed_paths", "tier",
-)
-
-
-def policy_from_record(task: Any, recorded: Mapping[str, Any]) -> ContractPolicy:
-    """Rebuild a policy from the stored task's own terms plus recorded configuration terms.
-
-    Used only by callers that omit identity: any change to the task contract still changes
-    the fingerprint, while configuration terms are taken from what the run recorded.
-    """
-    raw_acceptance = (task.acceptance_cmd or "").strip()
-    return ContractPolicy(
-        repo_root=str(task.repo_root),
-        project=str(task.project),
-        task_id=str(task.task_id),
-        attempt_id=int(getattr(task, "attempt_id", 1) or 1),
-        base_ref=str(task.base_ref or ""),
-        base_sha=str(task.base_sha or ""),
-        acceptance_cmd=raw_acceptance or str(recorded.get("acceptance_cmd") or ""),
-        require_acceptance=bool(recorded.get("require_acceptance", False)),
-        allowed_paths=tuple(task.allowed_paths or ()),
-        scope_mode=str(recorded.get("scope_mode") or "allowlist"),
-        hard_wall_paths=tuple(recorded.get("hard_wall_paths") or ()),
-        tier=int(task.tier),
-        require_coverage=bool(recorded.get("require_coverage", False)),
-        enforce_opposite_vendor=bool(recorded.get("enforce_opposite_vendor", False)),
-        hook_set_hash=str(recorded.get("hook_set_hash") or ""),
-        isolation=str(recorded.get("isolation") or ""),
-    )
-
 
 def relaxed_check_flags(
     *,
@@ -444,14 +412,53 @@ def stage1_evidence_problem(
     return None, row
 
 
+def required_review_strictness(verification: Mapping[str, Any] | None) -> tuple[bool, bool]:
+    """(require_coverage, enforce_opposite_vendor) the contract demands of every review.
+
+    Read from the policy Stage 1 recorded under the same fingerprint; the record is trusted
+    only when it re-hashes to that fingerprint. Anything else demands full strictness.
+    """
+    raw = (verification or {}).get("policy_json")
+    try:
+        recorded = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        recorded = None
+    if isinstance(recorded, dict):
+        try:
+            if compute_contract_fingerprint(**recorded) == (verification or {}).get("contract_fingerprint"):
+                return bool(recorded.get("require_coverage")), bool(recorded.get("enforce_opposite_vendor"))
+        except TypeError:
+            pass
+    return True, True
+
+
+def review_strictness_problem(review: Mapping[str, Any], required: tuple[bool, bool]) -> str | None:
+    """A review must have run at least as strictly as the contract requires."""
+    need_coverage, need_vendor = required
+    weaker = []
+    if need_coverage and not int(review.get("require_coverage") or 0):
+        weaker.append("require_coverage")
+    if need_vendor and not int(review.get("enforce_opposite_vendor") or 0):
+        weaker.append("enforce_opposite_vendor")
+    if weaker:
+        return f"review {review.get('review_id')} ran without {', '.join(weaker)} required by the contract"
+    return None
+
+
 def _review_range_problem(
     conn: sqlite3.Connection, review: Mapping[str, Any], verification: Mapping[str, Any],
-    *, attempt_id: int, contract_fingerprint: str,
+    *, attempt_id: int, contract_fingerprint: str, required: tuple[bool, bool] = (True, True),
 ) -> str | None:
-    """Check an approval covers the whole range Stage 1 verified (full, or a valid delta chain)."""
+    """Check an approval covers the whole range Stage 1 verified (full, or a valid delta chain).
+
+    Every review in the chain must be at least as strict as the contract requires.
+    """
     verified_base = verification.get("base_sha")
     current: Mapping[str, Any] = review
     for _ in range(MAX_DELTA_CHAIN):
+        strictness = review_strictness_problem(current, required)
+        if strictness is not None:
+            return strictness
         if current.get("base_sha") != verified_base:
             return (f"review {current.get('review_id')} covered base {str(current.get('base_sha'))[:12]}, "
                     f"not the verified base {str(verified_base)[:12]}")
@@ -474,6 +481,33 @@ def _review_range_problem(
                     "published review of this attempt and contract covers")
         current = prior[0]
     return "delta review chain is too long to validate"
+
+
+def qualifying_delta_base(
+    conn: sqlite3.Connection, *, project: str, task_id: str, attempt_id: int, contract_fingerprint: str,
+    base_sha: str, required: tuple[bool, bool],
+) -> dict[str, Any] | None:
+    """The prior review a delta review may build on, using admission's own criteria.
+
+    Only the newest published, completed review of the same attempt and contract counts,
+    and only if it (and its own chain) covers base_sha with the required strictness.
+    None means the next review must be a full one.
+    """
+    rows = _rows(
+        conn,
+        "SELECT * FROM critic_reviews WHERE project = ? AND task_id = ? "
+        "AND COALESCE(superseded, 0) = 0 AND COALESCE(attempt_id, 1) = ? AND contract_fingerprint = ? "
+        "AND verdict != 'error' AND COALESCE(pending, 0) = 0 ORDER BY review_id DESC LIMIT 1",
+        (project, task_id, int(attempt_id), contract_fingerprint),
+    )
+    if not rows:
+        return None
+    prior = rows[0]
+    problem = _review_range_problem(
+        conn, prior, {"base_sha": base_sha}, attempt_id=attempt_id,
+        contract_fingerprint=contract_fingerprint, required=required,
+    )
+    return None if problem is not None else prior
 
 
 def waiver_is_expired(waiver: Mapping[str, Any], now: datetime | None = None) -> bool:
@@ -501,14 +535,14 @@ def admit_candidate(
     require_ready_state: bool = False,
     now: datetime | None = None,
     assume_published: Collection[EvidenceRef] = (),
-    head_ref_sha: str | None = None,
+    worktree_head_sha: str | None = None,
 ) -> AdmissionDecision:
     """Decide, fail-closed, whether candidate_sha may enter a wave branch.
 
     assume_published names pending rows the caller publishes in the same step, so a gate
-    can decide its final state before it exposes the evidence. head_ref_sha lets a gate pin
-    the candidate to the worktree HEAD it just re-read instead of the branch ref; every
-    integration path leaves it None so the branch ref itself must match.
+    can decide its final state before it exposes the evidence. The task branch is always
+    resolved and must equal the candidate; a gate also passes worktree_head_sha (the
+    worktree HEAD it just re-read), which must match as well.
     """
     from .critic import should_run_critic
     from .worktree import resolve_ref_sha
@@ -550,19 +584,22 @@ def admit_candidate(
                 False, "not_ready",
                 f"{label} is in state {getattr(task, 'state', None)!r} (must be 'ready_to_merge')",
             )
-        if head_ref_sha is not None:
-            branch_sha = head_ref_sha.strip()
-        else:
-            try:
-                branch_sha = resolve_ref_sha(Path(repo_root), task.branch)
-            except Exception as error:
-                return decide(False, "branch_unresolvable", f"{label}: cannot resolve branch {task.branch!r}: {error}")
+        try:
+            branch_sha = resolve_ref_sha(Path(repo_root), task.branch)
+        except Exception as error:
+            return decide(False, "branch_unresolvable", f"{label}: cannot resolve branch {task.branch!r}: {error}")
         found["branch_sha"] = branch_sha
         if branch_sha != sha:
             return decide(
                 False, "branch_drift",
                 f"{label}: branch {task.branch!r} drifted; candidate {sha[:12]} but branch head is "
                 f"{branch_sha[:12]} (re-run verify and review on the new head)",
+            )
+        if worktree_head_sha is not None and worktree_head_sha.strip() != sha:
+            return decide(
+                False, "worktree_drift",
+                f"{label}: worktree HEAD {worktree_head_sha.strip()[:12] or 'unknown'} is not the candidate "
+                f"{sha[:12]} (HEAD moved or the worktree is detached from {task.branch!r})",
             )
         problem, verification = stage1_evidence_problem(
             conn, project=task.project, task_id=task.task_id, attempt_id=attempt, head_sha=sha,
@@ -604,6 +641,7 @@ def admit_candidate(
             else:
                 range_problem = _review_range_problem(
                     conn, review, verification, attempt_id=attempt, contract_fingerprint=fingerprint,
+                    required=required_review_strictness(verification),
                 )
                 if range_problem is not None:
                     review_problem = ("review_range_mismatch", range_problem)

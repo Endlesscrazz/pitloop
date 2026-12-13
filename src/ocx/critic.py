@@ -1067,9 +1067,12 @@ def save_critic_review(
     diff_chars: int = 0, product_files: int = 0, excluded_files: int = 0,
     excluded_paths: Sequence[str] = (),
     attempt_id: int | None = None, contract_fingerprint: str | None = None,
-    pending: bool = False,
+    pending: bool = False, strictness: tuple[bool, bool] | None = None,
 ) -> int:
     """Insert a review in the caller's transaction and return its audit ID.
+
+    `strictness` is the effective (require_coverage, enforce_opposite_vendor) the critic
+    ran with; admission requires it to meet the contract's policy.
 
     Identity defaults to what the report captured when the review started. A gate saves
     with `pending=True` and publishes the row only after its receipt is written.
@@ -1089,8 +1092,9 @@ def save_critic_review(
             verdict, blocker_count, note_count, findings_json, summary,
             duration_sec, override_reason, created_at,
             diff_chars, product_files, excluded_files, review_mode, downgraded_count,
-            attempt_id, contract_fingerprint, prior_head_sha, pending
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            attempt_id, contract_fingerprint, prior_head_sha, pending,
+            require_coverage, enforce_opposite_vendor
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             report.project, report.task_id, report.round_num, report.reviewer,
             report.model, report.base_sha, report.head_sha, report.verdict,
@@ -1099,6 +1103,8 @@ def save_critic_review(
             diff_chars, product_files, excluded_files, report.review_mode, report.downgraded_count,
             int(attempt) if attempt is not None else None, fingerprint,
             getattr(report, "prior_head_sha", None), 1 if pending else 0,
+            None if strictness is None else int(bool(strictness[0])),
+            None if strictness is None else int(bool(strictness[1])),
         ),
     )
     assert cursor.lastrowid is not None

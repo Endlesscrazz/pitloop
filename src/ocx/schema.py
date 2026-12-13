@@ -1016,7 +1016,9 @@ CREATE TABLE IF NOT EXISTS critic_reviews (
     attempt_id INTEGER,
     contract_fingerprint TEXT,
     prior_head_sha TEXT,
-    pending INTEGER NOT NULL DEFAULT 0
+    pending INTEGER NOT NULL DEFAULT 0,
+    require_coverage INTEGER,
+    enforce_opposite_vendor INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_critic_reviews_task ON critic_reviews(project, task_id, review_id);
 
@@ -1368,6 +1370,9 @@ _ADMISSION_COLUMNS: dict[str, dict[str, str]] = {
         "contract_fingerprint": "TEXT",
         "prior_head_sha": "TEXT",
         "pending": "INTEGER NOT NULL DEFAULT 0",
+        # The effective strictness this review actually ran with (NULL: unknown, treated as off).
+        "require_coverage": "INTEGER",
+        "enforce_opposite_vendor": "INTEGER",
     },
     "waivers": {"pending": "INTEGER NOT NULL DEFAULT 0"},
     "task_events": {"superseded": "INTEGER NOT NULL DEFAULT 0"},

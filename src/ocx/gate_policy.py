@@ -80,18 +80,16 @@ class Stage1Prerequisite(NamedTuple):
 def check_stage1_prerequisite(
     connection: sqlite3.Connection, *, project: str, task_id: str, head_sha: str,
     attempt_id: int | None = None, contract_fingerprint: str | None = None,
-    assume_published: tuple[tuple[str, int], ...] = (),
+    assume_published: tuple[tuple[str, int], ...] = (), cfg: Any = None,
 ) -> Stage1Prerequisite:
     """Require strict, published Stage 1 on `head_sha` under the task's current contract.
 
     Uses the same rule as admission (admission.stage1_evidence_problem). Gate callers pass
     the identity they captured; a caller that omits it gets the identity resolved from the
-    stored task and the default configuration, never a weaker head-only check.
+    stored task and the authoritative current configuration (`cfg`, else load_config()).
+    The policy a verification recorded is kept for audit only and is never trusted here.
     """
-    from .admission import (
-        contract_fingerprint_for_task, latest_verification_for_attempt, policy_from_record,
-        stage1_evidence_problem,
-    )
+    from .admission import contract_fingerprint_for_task, stage1_evidence_problem
 
     if attempt_id is None or contract_fingerprint is None:
         from .state_machine import _managed_task
@@ -109,21 +107,13 @@ def check_stage1_prerequisite(
         task = _managed_task(row)
         attempt_id = int(task.attempt_id or 1) if attempt_id is None else attempt_id
         if contract_fingerprint is None:
-            # The stored task's own terms always come from the live row, so any contract edit
-            # still invalidates the run; configuration terms come from what the run recorded.
-            latest_row = latest_verification_for_attempt(connection, project, task_id, int(attempt_id))
-            recorded = None
-            if latest_row is not None and latest_row.get("policy_json"):
-                try:
-                    import json
-
-                    recorded = json.loads(latest_row["policy_json"])
-                except ValueError:
-                    recorded = None
-            contract_fingerprint = (
-                policy_from_record(task, recorded).fingerprint() if isinstance(recorded, dict)
-                else contract_fingerprint_for_task(task)
-            )
+            try:
+                contract_fingerprint = contract_fingerprint_for_task(task, cfg)
+            except Exception as error:  # an unreadable configuration never weakens the check
+                latest = get_latest_verification(connection, project, task_id)
+                return Stage1Prerequisite(
+                    False, f"Cannot resolve the current contract for {project}/{task_id}: {error}", latest,
+                )
     try:
         problem, latest = stage1_evidence_problem(
             connection, project=project, task_id=task_id, attempt_id=int(attempt_id), head_sha=head_sha,
