@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from ocx import cli
 from ocx.schema import SQLITE_DDL
+from tests.test_outcomes import seed_verified
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,14 +144,21 @@ class LearnCliTests(CliBase):
 
 
 class CalibrateCliTests(CliBase):
-    def seed_runs(self) -> None:
+    def seed_runs(self, *, verified: bool = True) -> None:
         for i in range(3):
             self.sql(
                 "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, tier, executor, state, "
                 "review_rounds, created_at, updated_at) VALUES ('proj', ?, '/nonexistent', 'b', 'main', 'g', 2, "
-                "'claude', 'ready_to_merge', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-                (f"t{i}",),
+                "'claude', 'ready_to_merge', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                (f"t{i}", 1 if verified else 0),
             )
+        if verified:
+            conn = sqlite3.connect(self.db)
+            try:
+                for i in range(3):
+                    seed_verified(conn, "proj", f"t{i}", fingerprint="contract")
+            finally:
+                conn.close()
 
     def test_routing_dry_run_leaves_config_untouched(self) -> None:
         self.seed_runs()
@@ -161,6 +169,7 @@ class CalibrateCliTests(CliBase):
         payload = json.loads(out)
         rec = payload["calibration"]["recommendations"]["proj"]
         self.assertEqual(rec["recommended_executor"], "claude")
+        self.assertEqual(rec["scores"][0]["verified_passes"], 3)
         self.assertTrue(payload["apply"]["dry_run"])
         self.assertFalse(payload["apply"]["applied"])
         self.assertEqual(self.config.read_text(encoding="utf-8"), original)
@@ -186,7 +195,17 @@ class CalibrateCliTests(CliBase):
         code, out = self.run_cli("calibrate", "--routing", "--config", str(other))
         self.assertEqual(code, 0)
         self.assertIn("proj · ready · recommended=claude · n=3 · dry-run", out)
+        self.assertIn("pass=100% · rounds=1.00 · runs=3 · pending=0 · unknown=0", out)
         self.assertFalse(other.exists())
+
+    def test_routing_text_pending_only_renders_unavailable_metrics(self) -> None:
+        self.seed_runs(verified=False)
+        code, out = self.run_cli("calibrate", "--routing")
+        self.assertEqual(code, 0)
+        self.assertIn("proj · insufficient_data · recommended=n/a · n=0 · dry-run", out)
+        self.assertIn("score=n/a · pass=n/a · rounds=n/a · runs=0 · pending=3 · unknown=0", out)
+        self.assertIn("below min-runs", out)
+        self.assertFalse(self.config.exists())
 
     def test_without_routing_runs_critic_calibration(self) -> None:
         code, out = self.run_cli("calibrate", "--json")
