@@ -9,6 +9,7 @@ from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timezone
 import errno
 import functools
+import inspect
 import json
 import math
 import os
@@ -70,6 +71,7 @@ from .admission import (
     contract_fingerprint_for_task,
     qualifying_delta_base,
     resolve_contract_policy,
+    resolve_review_policy,
 )
 from .dag import (
     DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue,
@@ -107,6 +109,7 @@ from .contracts import (
 from .critic import (
     CriticError,
     DEFAULT_MAX_DIFF_CHARS,
+    review_identity_payload,
     HARD_MAX_ROUNDS,
     MAX_AUTO_ROUNDS,
     default_max_rounds_for_tier,
@@ -631,6 +634,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--executor", help="Executor harness or alias (claude, codex, agy, sonnet, opus, haiku, gpt, gemini, auto, or custom)")
             command.add_argument("--restricted", action="store_true", help="Opt-in symmetric secret scrub + sandbox")
             command.add_argument("--model", help="Optional model override")
+            # Internal: the pool parent passes its already-resolved model to the nested run.
+            command.add_argument("--model-resolved", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
             command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
@@ -707,8 +712,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--include-evidence", action="store_true", help="Include evidence/** and *.snap files in Stage 2 prose diff")
             command.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS, help="Fail-closed diff size ceiling")
             command.add_argument("--override", dest="override_reason", help="Explicit human override reason for round > max")
-            command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files")
-            command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor critic in code")
+            command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files (the default; kept for compatibility)")
+            command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor or unknown-provider critics (the default; kept for compatibility)")
+            command.add_argument("--allow-same-vendor", action="store_true", help="Opt out of the opposite-vendor rule (recorded on the receipt; ignored when the project config demands it)")
+            command.add_argument("--no-require-coverage", dest="skip_coverage", action="store_true", help="Opt out of the review coverage rule (recorded on the receipt; ignored when the project config demands it)")
             command.add_argument("--timeout", type=_positive_interval, default=None, help="Critic timeout in seconds (default 300; 600 with --full-diff)")
             command.add_argument("--dry-run", action="store_true", help="Print review plan without invoking critic CLI")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -2066,6 +2073,17 @@ def _cut(arguments: argparse.Namespace) -> int:
         payload["goal_link"] = goal_link
     if auto_mw_info is not None:
         payload["auto_mw"] = auto_mw_info
+    # Delivery stages (matched -> rendered -> dispatched), persisted beside the prompt so
+    # 'run' can prove the launched prompt is the rendered one. Disabled middleware renders
+    # and records nothing.
+    delivery = (auto_mw_info or {}).get("delivery")
+    if not isinstance(delivery, dict):
+        delivery = middleware.build_delivery_stages(
+            enabled=_auto_mw_enabled(), matched=[], render=None, recorded=[],
+            prompt_path=prompt_path, surface="cli",
+        )
+    middleware.write_delivery_record(prompt_path, delivery, diagnostic=record_diagnostic)
+    payload["lesson_delivery"] = delivery
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -2272,6 +2290,23 @@ def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, 
     return {"mcp_allowlist": allowlist} if allowlist else {}
 
 
+def _latest_task_event_id(connection: sqlite3.Connection, project: str, task_id: str) -> int:
+    """The newest task_events id for a task (0 when it has none)."""
+    row = connection.execute(
+        "SELECT MAX(event_id) FROM task_events WHERE project = ? AND task_id = ?", (project, task_id),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _nested_run_recorded(connection: sqlite3.Connection, project: str, task_id: str, after_event_id: int) -> bool:
+    """Whether a nested in-place run recorded its launch (and model) after a given event."""
+    return connection.execute(
+        "SELECT 1 FROM task_events WHERE project = ? AND task_id = ? AND event_id > ? AND source = 'run:inplace' "
+        "LIMIT 1",
+        (project, task_id, after_event_id),
+    ).fetchone() is not None
+
+
 def _run(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
@@ -2344,11 +2379,16 @@ def _run(arguments: argparse.Namespace) -> int:
             selected_executor = run_route_rec.recommended
         adapter = get_adapter(selected_executor, custom_harnesses=run_cfg.harnesses)
         explicit_alias_model = adapter.default_model if arguments.executor in ("opus", "sonnet", "haiku") else None
-        validated_arg_model = (
-            resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
-            if arguments.model
-            else None
-        )
+        if arguments.model and getattr(arguments, "model_resolved", False):
+            # The pool parent already resolved this model: use it verbatim, never expand it again
+            # (daily -> sonnet must not become gpt-6.1-sol inside the pane).
+            validated_arg_model = arguments.model.strip()
+        else:
+            validated_arg_model = (
+                resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
+                if arguments.model
+                else None
+            )
         profile_model = (
             resolve_profile_model(adapter.kind, arguments.profile, custom=run_cfg.harnesses)
             if getattr(arguments, "profile", None)
@@ -2364,10 +2404,24 @@ def _run(arguments: argparse.Namespace) -> int:
             if run_override_model
             else None
         )
-        effective_model = (
-            validated_arg_model or profile_model or explicit_alias_model or resolved_override_model
-            or routed_model or contract_model or adapter.default_model
+        # Aliases and profile names expand exactly once. Sources already resolved (--model,
+        # --profile, the override model, and the contract model that 'pitloop cut' resolved
+        # before storing it) are used as they are: expanding them again would chain user
+        # aliases (daily -> sonnet -> gpt-6.1-sol). Only raw sources (an alias executor's
+        # default, the routed model, the harness default) are expanded here, once.
+        model_sources = (
+            (validated_arg_model, True), (profile_model, True), (explicit_alias_model, False),
+            (resolved_override_model, True), (routed_model, False), (contract_model, True),
+            (adapter.default_model, False),
         )
+        effective_model, model_resolved = next(
+            ((value, resolved) for value, resolved in model_sources if value), (None, True),
+        )
+        if not model_resolved and isinstance(effective_model, str) and effective_model.strip():
+            try:
+                effective_model = resolve_model_for_harness(adapter.kind, effective_model, custom=run_cfg.harnesses)
+            except ValueError:
+                pass
         run_override_note = (
             run_override.summary()
             if run_override is not None and (
@@ -2486,6 +2540,53 @@ def _run(arguments: argparse.Namespace) -> int:
         cfg = run_cfg
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
+        # Fingerprint the exact prompt bytes handed to the worker now; the dispatched stage is
+        # recorded only after a backend actually accepted the launch (a pane was acquired, a
+        # process started), so any failure before that leaves dispatched=false.
+        # The model the task records as its author model: a template the launch selects that
+        # never sends {model} (e.g. a restricted_argv_template without it) ran an unknown
+        # model, so the label is not claimed.
+        sends_for = getattr(adapter, "sends_model_for", None)
+        author_model_record = plan.model if (
+            sends_for is None or sends_for(restricted=effective_restricted)
+        ) else "auto"
+        launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
+        launch_prompt_sha = middleware.prompt_sha256(launch_prompt)
+
+        def _mark_dispatched(launcher: str, *, preserve_existing: bool = False) -> None:
+            middleware.mark_dispatched(
+                prompt_path, dispatched_prompt=launch_prompt, launcher=launcher,
+                prompt_sha256=launch_prompt_sha, diagnostic=record_diagnostic,
+                preserve_existing=preserve_existing,
+            )
+
+        def _launch_marked(launch_backend: Any, *, wait: bool, launch_task_id: str) -> Any:
+            """Launch and record dispatched=true at launch confirmation.
+
+            A backend that supports on_launch confirms right after the process/container
+            started and before a blocking backend waits on it (so a running or timed-out
+            worker still counts as dispatched), and may withhold it when nothing started; any
+            other backend is confirmed when launch() returns. A launch that fails before
+            starting never records dispatched.
+            """
+            confirmed: list[bool] = []
+
+            def on_launch(_pid: Any = None) -> None:
+                if not confirmed:
+                    confirmed.append(True)
+                    _mark_dispatched(f"cli:run:{getattr(launch_backend, 'name', 'backend')}")
+
+            try:
+                accepts = "on_launch" in inspect.signature(launch_backend.launch).parameters
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                # The backend owns whether and when the launch is confirmed: one that withholds
+                # on_launch (e.g. docker rejected the startup with 125) is never marked here.
+                return launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
+            launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
+            on_launch()  # no launch hook: confirmed when launch() returns
+            return launched
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
@@ -2506,7 +2607,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     "--project", task.project,
                     "--backend", "inplace",
                     "--executor", plan.executor,
-                    "--model", plan.model,
+                    "--model", plan.model, "--model-resolved",
                     "--effort", effective_effort,
                     *(["--config-path", str(effective_config_path)] if effective_config_path is not None else []),
                 ]
@@ -2527,11 +2628,15 @@ def _run(arguments: argparse.Namespace) -> int:
                 reserved_panes=reserved_panes,
                 ocx_argv_builder=_build_pool_cmd,
             )
+            # The nested in-place run inside the pane is the single writer of the executed model.
+            # Note the last event before the launch; a run:inplace event after it proves the
+            # nested run already recorded its model (even one equal to the old value).
+            pre_event_id = _latest_task_event_id(machine.connection, task.project, task.task_id)
             handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "running",
+            # The nested in-place run inside the pane may already have recorded the prompt it
+            # actually launched; the parent never overwrites that record.
+            _mark_dispatched("cli:run:pool", preserve_existing=True)
+            pool_transition = dict(
                 source="run:pool",
                 reason=handle.message or f"launched on {plan.executor} (pool)",
                 herdr_pane_id=handle.pane_id,
@@ -2539,8 +2644,21 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working",
                 backend="pool",
                 executor=plan.executor,
-                model=plan.model,
             )
+            try:
+                # The guard runs inside the transition's BEGIN IMMEDIATE write lock, so a nested
+                # run that commits concurrently is seen here or not at all.
+                updated = machine.transition_task(
+                    task.project, task.task_id, "running", model=author_model_record,
+                    contract_guard=lambda _current: not _nested_run_recorded(
+                        machine.connection, task.project, task.task_id, pre_event_id),
+                    **pool_transition,
+                )
+            except StaleContractError:
+                # The nested run already recorded the model it executed: keep it untouched.
+                updated = machine.transition_task(
+                    task.project, task.task_id, "running", model=None, **pool_transition,
+                )
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
                 **_profile_json(),
@@ -2609,7 +2727,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working" if current_pane else None,
                 backend="inplace",
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             project_name, task_name = task.project, task.task_id
         elif blocking_foreground_container:
@@ -2623,11 +2741,11 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_pane_id="",
                 backend="container",
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             project_name, task_name = task.project, task.task_id
         else:
-            handle = backend.launch(plan, task_id=task.task_id, wait=effective_wait)
+            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id)
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -2639,7 +2757,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working" if handle.pane_id else None,
                 backend=handle.backend,
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             if effective_wait and handle.exit_code is not None:
                 final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
@@ -2659,7 +2777,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
     if blocking_foreground_container:
         try:
-            handle = backend.launch(plan, task_id=task_name, wait=True)
+            handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
         except BaseException as exc:
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 try:
@@ -2701,7 +2819,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 f"  cwd: {plan.cwd}",
                 flush=True,
             )
-        handle = backend.launch(plan, task_id=task_name, wait=True)
+        handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 if handle.exit_code not in (None, 0, 130, -2):
@@ -3465,8 +3583,30 @@ def _review(arguments: argparse.Namespace) -> int:
             if not arguments.json:
                 print(f"override active: {review_override_note}")
         review_spec = resolve_project_review_spec(cfg, task.project)
-        effective_enforce = bool(getattr(arguments, "enforce_opposite_vendor", False)) or bool(
-            review_spec.enforce_opposite_vendor
+        # Strict by default, exactly like MCP pitloop_gate and the loop; an explicit opt-out is
+        # recorded on the receipt so the CLI never silently runs a weaker policy.
+        if getattr(arguments, "allow_same_vendor", False) and getattr(arguments, "enforce_opposite_vendor", False):
+            raise ValueError("--allow-same-vendor conflicts with --enforce-opposite-vendor")
+        if getattr(arguments, "skip_coverage", False) and getattr(arguments, "require_coverage", False):
+            raise ValueError("--no-require-coverage conflicts with --require-coverage")
+        # An active 'pitloop use' override that pins a same-family reviewer is an explicit,
+        # recorded opt-out of the opposite-vendor rule, unless config or
+        # --enforce-opposite-vendor demands that rule (then the review still fails closed).
+        override_same_family = bool(
+            review_override is not None and override_applied
+            and getattr(review_override, "allow_same_family", False)
+        )
+        (effective_coverage, effective_enforce), review_opt_outs = resolve_review_policy(
+            review_spec,
+            allow_same_vendor=bool(getattr(arguments, "allow_same_vendor", False)) or override_same_family,
+            skip_coverage=bool(getattr(arguments, "skip_coverage", False)),
+            demand_opposite_vendor=bool(getattr(arguments, "enforce_opposite_vendor", False)),
+            demand_coverage=bool(getattr(arguments, "require_coverage", False)),
+        )
+        skipped_identity = review_identity_payload(
+            None, author_executor=task.executor, author_model=task.model or None,
+            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=effective_enforce,
+            require_coverage=effective_coverage, policy_opt_outs=review_opt_outs,
         )
         tier_cap = review_spec.max_rounds_by_tier.get(task.tier, default_max_rounds_for_tier(task.tier))
         run_critic, tier_note = should_run_critic(task.tier, force=arguments.force)
@@ -3494,6 +3634,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 to_state=skip_state, source="review:tier1-skip", reason=skip_reason, command="review",
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                 section_payload={
+                    **skipped_identity,
                     "skipped": True,
                     "verdict": "approve",
                     "blocker_count": 0,
@@ -3564,8 +3705,7 @@ def _review(arguments: argparse.Namespace) -> int:
         if review_timeout is None:
             review_timeout = 600.0 if getattr(arguments, "full_diff", False) else 300.0
 
-        # The effective strictness this review runs with (CLI flags tighten the contract's policy).
-        effective_coverage = bool(getattr(arguments, "require_coverage", False)) or bool(review_spec.require_coverage)
+        # The effective strictness this review runs with (resolved above; opt-outs are recorded).
         review_strictness = (effective_coverage, effective_enforce)
         # A delta review may build only on a prior review that admission itself would accept as
         # part of the chain: published, same attempt and contract, and at least this strict.
@@ -3605,13 +3745,24 @@ def _review(arguments: argparse.Namespace) -> int:
         if arguments.dry_run:
             from .critic import resolve_critic_target
 
-            chosen_reviewer, chosen_model = resolve_critic_target(
-                task.executor,
-                reviewer=arguments.reviewer,
-                model=arguments.model,
-                custom_harnesses=cfg.harnesses,
-            )
+            # The same selection the real review makes: provider-aware and as strict as the policy.
+            preview_refusal = None
+            try:
+                chosen_reviewer, chosen_model = resolve_critic_target(
+                    task.executor,
+                    reviewer=arguments.reviewer,
+                    model=arguments.model,
+                    custom_harnesses=cfg.harnesses,
+                    author_model=task.model or None,
+                    strict=effective_enforce,
+                )
+            except ValueError as error:
+                if not effective_enforce or arguments.reviewer:
+                    raise
+                chosen_reviewer, chosen_model, preview_refusal = None, None, str(error)
             preview = {
+                **({"critic_refusal": preview_refusal} if preview_refusal else {}),
+                "author_provider": skipped_identity["author_provider"],
                 "task_id": task.task_id,
                 "project": task.project,
                 **({"active_override": review_override_note} if review_override_note else {}),
@@ -3623,6 +3774,9 @@ def _review(arguments: argparse.Namespace) -> int:
                 "model": chosen_model,
                 "base_sha": base_sha,
                 "head_sha": head_sha,
+                "require_coverage": effective_coverage,
+                "enforce_opposite_vendor": effective_enforce,
+                "policy_opt_outs": list(review_opt_outs),
                 "diff_chars": len(diff_text),
                 "excluded_paths": excluded_paths,
             }
@@ -3735,6 +3889,9 @@ def _review(arguments: argparse.Namespace) -> int:
                 same_family_override = (
                     resolve_harness_spec(task.executor, custom=cfg.harnesses)[0].family
                     == resolve_harness_spec(report.reviewer, custom=cfg.harnesses)[0].family
+                ) or (
+                    getattr(report, "author_provider", None) is not None
+                    and getattr(report, "author_provider", None) == getattr(report, "reviewer_provider", None)
                 )
             except ValueError:
                 same_family_override = False
@@ -3764,6 +3921,11 @@ def _review(arguments: argparse.Namespace) -> int:
                     target_reason = f"Critic approved but admission refused [{prospective.code}]: {prospective.reason}"[:300]
 
         receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
+        review_identity = review_identity_payload(
+            report, author_executor=task.executor, author_model=task.model or None,
+            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=effective_enforce,
+            require_coverage=effective_coverage, policy_opt_outs=review_opt_outs,
+        )
         try:
             updated = _publish_gate_evidence(
                 machine, task, evidence=evidence, receipt_target=receipt_target, section="review",
@@ -3793,6 +3955,7 @@ def _review(arguments: argparse.Namespace) -> int:
                     "created_at": report.created_at,
                     "attempt_id": report.attempt_id,
                     "contract_fingerprint": report.contract_fingerprint,
+                    **review_identity,
                     **({"same_family_override": True} if same_family_override else {}),
                     **({"active_override": review_override_note} if review_override_note else {}),
                 },
@@ -3814,7 +3977,8 @@ def _review(arguments: argparse.Namespace) -> int:
             stale_payload = {
                 "verdict": report.verdict, "admission": refusal, "passed": False, "stale": True,
                 "review_id": review_id, "head_sha": report.head_sha, "review_mode": report.review_mode,
-                "report": report.to_dict(), "task": current.to_dict() if current is not None else None,
+                "report": report.to_dict(), "review_identity": review_identity,
+                "task": current.to_dict() if current is not None else None,
             }
             if arguments.json:
                 print(json.dumps(stale_payload, ensure_ascii=False))
@@ -3847,6 +4011,7 @@ def _review(arguments: argparse.Namespace) -> int:
         "receipt_sha256": receipt_sha256,
         "receipt_file_sha256": receipt_sha256,
         "report": report.to_dict(),
+        "review_identity": review_identity,
         "task": updated.to_dict(),
     }
     if auto_mined_count is not None:
@@ -6415,6 +6580,15 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
     repo_root = resolve_repo_root(Path(envelope.repo_root))
     project = envelope.project or repo_root.name
     base_prompts: dict[str, str] = {}
+    # (harness, model) each loop worker was actually launched with; the review's author
+    # identity comes from here so launch and review always agree.
+    loop_authors: dict[str, tuple[str, str]] = {}
+
+    def _launch_author(executor: str) -> tuple[str, str]:
+        """The (harness, model) a loop worker for this executor launches with."""
+        author_adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
+        sends = getattr(author_adapter, "sends_model", True)  # duck-typed adapters predate the property
+        return author_adapter.kind, (author_adapter.default_model if sends else "auto")
     resolved_auto: dict[str, str] = {}
     loop_started = time.monotonic()
     worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
@@ -6539,7 +6713,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         save_contract(contract, worktree_path.parent / f"{spec.task_id}.ocx.json")
         prompt_path = worktree_path.parent / f"{spec.task_id}.prompt.md"
         write_prompt_file(contract, prompt_path)
-        base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8")
+        base_prompts[spec.task_id] = middleware.strip_auto_context(prompt_path.read_text(encoding="utf-8"))
         ensure_worktree_trusted(repo_root, worktree_path)
         if row is None:
             row = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
@@ -6647,7 +6821,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
             if spec.task_id not in base_prompts:
-                base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
+                # A reused prompt (e.g. one 'pitloop cut' rendered) may carry a managed
+                # auto-context block; loop prompts carry none, whatever PITLOOP_AUTO_MW says.
+                base_prompts[spec.task_id] = middleware.strip_auto_context(
+                    prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
+                )
             prompt_text = base_prompts[spec.task_id].rstrip() + "\n"
             if feedback:
                 prompt_text += f"\n## Feedback for round {round_num}\n{feedback.strip()}\n"
@@ -6679,6 +6857,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 attempt_id=_attempt_value(row),
             )
             plan = replace(plan, argv=_headless_loop_argv(plan, worktree))
+            loop_authors[spec.task_id] = (
+                plan.executor, plan.model if getattr(adapter, "sends_model", True) else "auto",
+            )
 
             def _capturing_popen(argv: Any, **kwargs: Any) -> Any:
                 captured["out"], captured["err"] = tempfile.TemporaryFile(), tempfile.TemporaryFile()
@@ -6895,7 +7076,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
 
         try:
             # A failover may have switched vendor; the critic must be the opposite of the actual worker.
-            review_task = replace(row, executor=_resolve_executor(spec))
+            # The author is exactly what the worker launched (harness and model, "auto" when
+            # the harness never sends a model); a resumed run without a launch in this process
+            # derives it the same way the worker launch does.
+            author_harness, author_model = loop_authors.get(spec.task_id) or _launch_author(_resolve_executor(spec))
+            review_task = replace(row, executor=author_harness, model=author_model)
             worktree = Path(row.worktree)
             base_sha, head_sha = resolve_task_diff_range(worktree, base_ref=row.base_ref, base_sha=row.base_sha)
             verified_sha = (candidate or {}).get("candidate_sha")
@@ -6923,7 +7108,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 if latest_v is not None else ""
             )
             row = _set_state(row, "reviewing", "loop:review", "loop review")
-            loop_strictness = (bool(resolve_project_review_spec(cfg, row.project).require_coverage), True)
+            # The loop runs the same strict policy as CLI review and MCP pitloop_gate (no opt-outs).
+            loop_strictness, _loop_opt_outs = resolve_review_policy(resolve_project_review_spec(cfg, row.project))
             review_started = True
             report = run_critic_review(
                 review_task,
@@ -6983,6 +7169,13 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                         "blocker_count": len(report.blockers), "note_count": len(report.notes),
                         "attempt_id": attempt_id, "contract_fingerprint": contract_fp, "source": "loop",
                         "runtime": LOOP_RUNTIME,
+                        **review_identity_payload(
+                            report, author_executor=review_task.executor, author_model=review_task.model or None,
+                            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=loop_strictness[1],
+                            require_coverage=loop_strictness[0],
+                        ),
+                        # Disclosure: loop worker prompts never carry automatic lessons.
+                        "prompt_auto_context": middleware.loop_prompt_auto_context_disclosure(),
                     },
                     to_state=target_state, source=f"loop:review:{report.reviewer}", reason=target_reason,
                     command="loop",

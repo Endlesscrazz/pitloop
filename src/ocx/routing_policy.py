@@ -421,10 +421,25 @@ def pair_opposite_critic(
     *,
     tier: int = 2,
     custom_harnesses: Mapping[str, Any] | None = None,
+    author_model: str | None = None,
 ) -> tuple[str, str, str]:
-    """Return (critic_harness, critic_model, critic_effort) from an opposite model family."""
-    critic_harness = select_opposite_family_critic(executor_harness, custom=custom_harnesses)
+    """Return (critic_harness, critic_model, critic_effort) from an opposite model provider.
+
+    author_model is the model the author will actually run (the resolved profile model), so
+    an Aider author on a GPT model is never paired with Codex.
+    """
     critic_profile = "frontier" if tier == 3 else "standard"
+
+    def _profile_model(name: str) -> str | None:
+        # The model each candidate critic would actually run, resolved before pairing.
+        try:
+            return resolve_profile_model(name, critic_profile, custom=custom_harnesses)
+        except ValueError:
+            return None
+
+    critic_harness = select_opposite_family_critic(
+        executor_harness, custom=custom_harnesses, author_model=author_model, candidate_model=_profile_model,
+    )
     critic_model = resolve_profile_model(critic_harness, critic_profile, custom=custom_harnesses)
     critic_effort = "high"
     return critic_harness, critic_model, critic_effort

@@ -15,7 +15,7 @@ from .schema import ExecutorKind, LaunchPlan, TaskContract
 from .workspace_profiles import worker_profile_env
 
 from .harness_manifests import render_argv_template
-from .harnesses import HarnessSpec, resolve_harness_spec
+from .harnesses import HarnessSpec, resolve_harness_spec, template_sends_model
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
@@ -188,6 +188,19 @@ class HarnessAdapter(ABC):
     def default_model(self) -> str:
         """Return the model used when the contract has no override."""
         raise NotImplementedError
+
+    @property
+    def sends_model(self) -> bool:
+        """Whether the launch plan actually passes the model to the CLI (built-ins always do).
+
+        When False, plan.model is only pitloop's label: the CLI runs whatever model it is
+        configured with, so identity checks must treat the executed model as unknown.
+        """
+        return True
+
+    def sends_model_for(self, *, restricted: bool = False) -> bool:
+        """Like sends_model, for the template a (possibly --restricted) launch selects."""
+        return self.sends_model
 
     @abstractmethod
     def build_launch_plan(
@@ -433,6 +446,14 @@ class CustomHarnessAdapter(HarnessAdapter):
     @property
     def default_model(self) -> str:
         return self._default_model
+
+    @property
+    def sends_model(self) -> bool:
+        return template_sends_model(self._spec, restricted=False)
+
+    def sends_model_for(self, *, restricted: bool = False) -> bool:
+        # A --restricted launch selects restricted_argv_template, which may omit {model}.
+        return template_sends_model(self._spec, restricted=restricted)
 
     def build_launch_plan(
         self,

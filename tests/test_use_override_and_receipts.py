@@ -35,7 +35,8 @@ from tests.test_mcp_server import McpTestCase
 from tests.test_phase3_cli import _git, _make_repo
 
 REAL_MODEL = "gpt-6.2-astra"
-APPROVE = json.dumps(response_payload())
+# CLI review is strict by default: the fake critic reports covering the one changed file.
+APPROVE = json.dumps(response_payload(reviewed_files=["src/app.py"]))
 
 
 class HermeticCase(unittest.TestCase):
@@ -548,6 +549,9 @@ class ReceiptTests(CliFlowCase):
         self.assertEqual(code, 0, data)
         self.assertEqual(data["report"]["reviewer"], "claude")
         self.assertIs(self.receipt(data)["review"].get("same_family_override"), True)
+        # The override is an explicit, recorded opt-out of the strict opposite-vendor default.
+        self.assertEqual(self.receipt(data)["review"]["policy_opt_outs"], ["enforce_opposite_vendor"])
+        self.assertIs(self.receipt(data)["review"]["enforce_opposite_vendor"], False)
 
         code, strict, run = self.review("--enforce-opposite-vendor", "--reviewer", "claude", "--round", "2",
                                         "--override", "strict gate re-check pass")
@@ -823,6 +827,13 @@ class PlannerReturnTests(HermeticCase):
             executor="claude", model="m", herdr_kind="claude",
             env={"OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side with space"},
         )
+        # The pane also inherits the shared models/manifest paths when set; this test pins
+        # the planner-address prefix only, so keep those unset here.
+        shared = mock.patch.dict(os.environ)
+        shared.start()
+        self.addCleanup(shared.stop)
+        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR"):
+            os.environ.pop(name, None)
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             handle = backend.launch(plan, task_id="task-1")
         self.assertEqual(handle.pane_id, "w2:p1")

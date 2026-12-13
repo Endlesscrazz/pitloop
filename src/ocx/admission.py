@@ -412,6 +412,31 @@ def stage1_evidence_problem(
     return None, row
 
 
+REVIEW_POLICY_OPT_OUTS = ("enforce_opposite_vendor", "require_coverage")
+
+
+def resolve_review_policy(
+    review_spec: Any = None, *, allow_same_vendor: bool = False, skip_coverage: bool = False,
+    demand_opposite_vendor: bool = False, demand_coverage: bool = False,
+) -> tuple[tuple[bool, bool], tuple[str, ...]]:
+    """The one review policy CLI review, MCP pitloop_gate, and the unattended loop share.
+
+    Returns ((require_coverage, enforce_opposite_vendor), opt_outs). Every surface defaults
+    to strict. An explicit opt-out (a CLI flag, or an active 'pitloop use' override that
+    allows the same family) relaxes a rule only when neither the project's config nor an
+    explicit demand flag requires it; the relaxed rule is named in opt_outs so the receipt
+    records it.
+    """
+    config_coverage = bool(getattr(review_spec, "require_coverage", False)) or bool(demand_coverage)
+    config_vendor = bool(getattr(review_spec, "enforce_opposite_vendor", False)) or bool(demand_opposite_vendor)
+    coverage = config_coverage or not skip_coverage
+    vendor = config_vendor or not allow_same_vendor
+    opt_outs = tuple(
+        name for name, kept in (("enforce_opposite_vendor", vendor), ("require_coverage", coverage)) if not kept
+    )
+    return (coverage, vendor), opt_outs
+
+
 def required_review_strictness(verification: Mapping[str, Any] | None) -> tuple[bool, bool]:
     """(require_coverage, enforce_opposite_vendor) the contract demands of every review.
 

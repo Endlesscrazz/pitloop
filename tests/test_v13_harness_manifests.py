@@ -351,10 +351,14 @@ class RegistryIntegrationTests(IsolatedEnvTestCase):
             critic = select_opposite_family_critic(author, custom=custom)
             self.assertIn(critic, BUILTIN_HARNESS_SPECS)
             self.assertNotEqual(custom[critic].family, custom[author].family)
-        # A builtin author may pick a manifest harness only if it declares a critic template.
+        # A builtin author may pick a manifest harness only if it declares a critic template and
+        # its resolved model provider differs: aider runs sonnet (anthropic) by default, so a
+        # Claude author never gets it, while a Codex (openai) author may.
         critic = select_opposite_family_critic("claude", custom=custom, available_fn=lambda exe: exe == "aider")
+        self.assertNotEqual(critic, "aider")
+        critic = select_opposite_family_critic("codex", custom=custom, available_fn=lambda exe: exe == "aider")
         self.assertEqual(critic, "aider")
-        self.assertNotEqual(custom[critic].family, custom["claude"].family)
+        self.assertNotEqual(custom[critic].family, custom["codex"].family)
         self.assertNotIn(
             select_opposite_family_critic("codex", custom=custom, available_fn=lambda exe: exe == "ollama"),
             {"ollama", "goose", "opencode"},

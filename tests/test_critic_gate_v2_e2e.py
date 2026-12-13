@@ -77,6 +77,9 @@ class CriticGateV2E2ETests(unittest.TestCase):
     def critic(self, task, **kwargs):
         self.calls.append(kwargs)
         response = self.responses.pop(0)
+        if isinstance(response, dict):
+            # CLI review is strict by default: the stub critic reports covering the whole diff.
+            response = {"reviewed_files": list(kwargs.get("changed_files") or []), **response}
         def runner(command, **run_kwargs):
             self.last_prompt = command[-1]
             if isinstance(response, Exception):

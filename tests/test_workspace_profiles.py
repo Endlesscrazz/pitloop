@@ -632,10 +632,15 @@ class CliProfileTests(ProfileCase):
         self.add("beta", self.tree_b, config_overrides={"review": {"enforce_opposite_vendor": True}})
         self.verified_task("alpha", self.repo_a)
         self.verified_task("beta", self.repo_b)
-        code, out, err = self.review("beta", "--reviewer", "claude")
+        # Both opt out explicitly; beta's config demands opposite vendors, so it still refuses.
+        code, out, err = self.review("beta", "--reviewer", "claude", "--allow-same-vendor")
         self.assertIn("same-vendor critic refused", out + err)
-        code, out, err = self.review("alpha", "--reviewer", "claude")
+        code, out, err = self.review("alpha", "--reviewer", "claude", "--allow-same-vendor")
         self.assertNotIn("same-vendor critic refused", out + err)
+        # Without the opt-out the strict default refuses in alpha as well.
+        code, out, err = self.review("alpha", "--reviewer", "claude", "--round", "2",
+                                     "--override", "re-check the strict default refusal")
+        self.assertIn("same-vendor critic refused", out + err)
 
     def test_cli_error_diagnostics_land_in_the_active_profile(self) -> None:
         self.add("alpha", self.tree_a)

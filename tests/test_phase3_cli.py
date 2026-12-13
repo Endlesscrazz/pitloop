@@ -198,6 +198,7 @@ class Phase3CliEndToEndTests(unittest.TestCase):
             r1_proc = subprocess.CompletedProcess(
                 args=["codex"], returncode=0, stderr="",
                 stdout=json.dumps({
+                    "reviewed_files": ["src/app.py"],  # strict CLI default requires coverage
                     "verdict": "changes_requested",
                     "summary": "Missing edge test",
                     "blockers": [{
@@ -243,6 +244,7 @@ class Phase3CliEndToEndTests(unittest.TestCase):
             r3_proc = subprocess.CompletedProcess(
                 args=["codex"], returncode=0, stderr="",
                 stdout=json.dumps({
+                    "reviewed_files": ["src/app.py"],  # strict CLI default requires coverage
                     "verdict": "changes_requested",  # even if model says changes_requested, 0 blockers -> approve!
                     "summary": "Only style note remains",
                     "blockers": [],

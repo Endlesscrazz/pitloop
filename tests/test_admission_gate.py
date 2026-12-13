@@ -1472,15 +1472,22 @@ class R3StrictnessTests(_GateCase):
         wt = self.cut("t1")
         self.commit(wt, "a.py")
         self.assertEqual(self.verify("t1")[0], 0)
-        self.assertEqual(self.review("t1", "approve", "--require-coverage")[0], 0)
+        # The CLI is strict by default (like MCP and the loop); an explicit opt-out is persisted.
+        self.assertEqual(self.review("t1", "approve", "--allow-same-vendor")[0], 0)
         self.assertEqual(self.strictness("t1"), [(1, 0, "full")])
         self.config.write_text(json.dumps({"review": {"require_coverage": True}}), encoding="utf-8")
         wt2 = self.cut("t2")
         self.commit(wt2, "b.py")
         self.assertEqual(self.verify("t2")[0], 0)
-        self.assertEqual(self.review("t2", "approve")[0], 0)  # config policy alone also counts
+        # A config-demanded rule cannot be opted out of: coverage stays on.
+        self.assertEqual(self.review("t2", "approve", "--allow-same-vendor", "--no-require-coverage")[0], 0)
         self.assertEqual(self.strictness("t2"), [(1, 0, "full")])
         self.assertTrue(self.admit("t2").admitted)
+        wt3 = self.cut("t3")
+        self.commit(wt3, "c.py")
+        self.assertEqual(self.verify("t3")[0], 0)
+        self.assertEqual(self.review("t3", "approve")[0], 0)
+        self.assertEqual(self.strictness("t3"), [(1, 1, "full")])
 
     def test_weaker_review_never_satisfies_a_stricter_contract(self) -> None:
         self.config.write_text(json.dumps({"review": {"require_coverage": True}}), encoding="utf-8")
@@ -1522,13 +1529,14 @@ class R3StrictnessTests(_GateCase):
         wt = self.cut("t1")
         self.commit(wt, "a.py")
         self.assertEqual(self.verify("t1")[0], 0)
-        self.assertEqual(self.review("t1", "changes_requested")[0], 1)
+        # Round 1 opted out of coverage; the strict default round 2 cannot build a delta on it.
+        self.assertEqual(self.review("t1", "changes_requested", "--no-require-coverage")[0], 1)
         self.commit(wt, "a.py", "X = 2\n")
         self.assertEqual(self.verify("t1")[0], 0)
-        code, payload, err = self.review("t1", "approve", "--require-coverage")
+        code, payload, err = self.review("t1", "approve")
         self.assertEqual(code, 0, err)
         self.assertEqual(payload["review_mode"], "full")
-        self.assertEqual(self.strictness("t1")[-1], (1, 0, "full"))
+        self.assertEqual(self.strictness("t1")[-1], (1, 1, "full"))
         self.assertTrue(self.admit("t1").admitted)
 
     def test_config_tightening_between_rounds_falls_back_to_full_review(self) -> None:

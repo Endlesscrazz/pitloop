@@ -316,7 +316,8 @@ class ReviewCriticMcpAllowlistTests(CliBase):
                 allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
             ))
             machine.transition_task("sample", "candidate", "running", source="test")
-        _git(self.repo, "checkout", "-q", "-b", "candidate")
+        # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
+        _git(self.repo, "checkout", "-q", "-b", "ocx/candidate")
         (self.repo / "module.py").write_text("value = 1\n", encoding="utf-8")
         _git(self.repo, "commit", "-q", "-am", "change")
         self.commands: list[list[str]] = []
@@ -330,7 +331,9 @@ class ReviewCriticMcpAllowlistTests(CliBase):
     def _critic(self, task, **kwargs):
         def runner(command, **run_kwargs):
             self.commands.append(list(command))
-            payload = {"verdict": "approve", "summary": "Checked", "blockers": [], "notes": []}
+            # CLI review is strict by default: the stub critic reports covering the whole diff.
+            payload = {"verdict": "approve", "summary": "Checked", "blockers": [], "notes": [],
+                       "reviewed_files": list(kwargs.get("changed_files") or [])}
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)
 

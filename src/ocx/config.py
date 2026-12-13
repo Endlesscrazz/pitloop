@@ -111,7 +111,10 @@ def _integer(value: Any, label: str, minimum: int, maximum: int | None = None) -
 
 def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = None) -> None:
     if not is_canonical_harness(value, custom=custom_harnesses):
-        raise ValueError(f"{label} must be a registered harness ('claude', 'codex', 'agy', 'gemini', or custom)")
+        raise ValueError(
+            f"{label} must be a registered harness ('claude', 'codex', 'agy', 'gemini', a custom harness, "
+            "or a bundled manifest opted in with harnesses.<name> = {\"bundled\": true})"
+        )
 
 
 def _review_overrides(value: Any, label: str) -> dict[str, Any]:

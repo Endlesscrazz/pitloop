@@ -1,8 +1,11 @@
-# Ollama: run local models.
+# Ollama: run local models. The host is local; the model origin comes from the model name
+# (unknown for most open-weight models), so a local run never claims vendor independence.
 [harness]
 name = "ollama"
 family = "local"
 executable = "ollama"
 default_model = "qwen2.5-coder:32b"
+model_provider = "unknown"
+provider_host = "local"
 optional_auth_env_vars = ["OLLAMA_HOST"]
 argv_template = ["run", "{model}", "{prompt}"]

@@ -1,7 +1,10 @@
-# Goose: local extensible coding agent.
+# Goose: local extensible coding agent. Multi-provider, so the vendor is "unknown" unless
+# the model name proves it. The template does not bind {model}: goose runs the model its own
+# config selects, so pitloop treats any requested model as unsent (provider "unknown").
 [harness]
 name = "goose"
 family = "goose"
 executable = "goose"
 default_model = "goose-default"
+model_provider = "unknown"
 argv_template = ["run", "--text", "{prompt}"]

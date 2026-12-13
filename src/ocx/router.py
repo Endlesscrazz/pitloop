@@ -383,7 +383,7 @@ def suggest_route(
     resolved_model = resolve_profile_model(recommended, final_profile, custom=custom_map)
     try:
         critic_harness, critic_model, critic_effort = pair_opposite_critic(
-            recommended, tier=tier, custom_harnesses=custom_map,
+            recommended, tier=tier, custom_harnesses=custom_map, author_model=resolved_model,
         )
     except ValueError:
         critic_harness, critic_model, critic_effort = None, None, None

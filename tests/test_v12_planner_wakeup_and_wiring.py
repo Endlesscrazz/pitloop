@@ -449,7 +449,8 @@ class GitCliBase(unittest.TestCase):
                 allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
             ))
             machine.transition_task("sample", "candidate", "running", source="test")
-        git(self.repo, "checkout", "-q", "-b", "candidate")
+        # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
+        git(self.repo, "checkout", "-q", "-b", "ocx/candidate")
 
     def commit_file(self, rel: str, text: str = "x\n") -> str:
         target = self.repo / rel
@@ -515,6 +516,9 @@ class CliReviewWakeupTests(GitCliBase):
 
     def critic(self, task, **kwargs):
         response = self.responses.pop(0)
+        if isinstance(response, dict):
+            # CLI review is strict by default: the stub critic reports covering the whole diff.
+            response = {"reviewed_files": list(kwargs.get("changed_files") or []), **response}
 
         def runner(command, **run_kwargs):
             if isinstance(response, Exception):

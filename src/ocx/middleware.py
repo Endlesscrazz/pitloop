@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -14,6 +17,9 @@ from typing import Any
 from .schema import record_diagnostic
 
 _AUTO_MW_MARKER = "## Pitloop Context (auto)"
+# Every rendered block is fenced so it can be removed exactly (multiline lessons included).
+AUTO_CONTEXT_START = "<!-- pitloop:auto-context:start -->"
+AUTO_CONTEXT_END = "<!-- pitloop:auto-context:end -->"
 
 _AUTO_MW_OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _AUTO_MW_DEFAULT_BUDGET_MS = 50.0
@@ -28,6 +34,276 @@ def _auto_mw_enabled() -> bool:
     """Invisible Middleware is default-on; `PITLOOP_AUTO_MW=0|false|no|off` is the kill switch."""
     raw = os.environ.get("PITLOOP_AUTO_MW", "").strip().lower()
     return raw not in _AUTO_MW_OFF_VALUES
+
+
+# Unattended loop worker prompts are the contract prompt plus round feedback. They never
+# render automatic lessons, so there is nothing for PITLOOP_AUTO_MW to gate there; the loop
+# discloses this on every review receipt (see loop_prompt_auto_context_disclosure).
+LOOP_PROMPT_INCLUDES_AUTO_LESSONS = False
+
+# Model-side read confirmation is never inferred from worker output.
+MODEL_ACK_UNKNOWN = "unknown"
+_DELIVERY_SUFFIX = ".lesson-delivery.json"
+
+
+def loop_prompt_auto_context_disclosure() -> dict[str, Any]:
+    """What the unattended loop puts in worker prompts beyond the contract and feedback."""
+    return {
+        "auto_lessons": LOOP_PROMPT_INCLUDES_AUTO_LESSONS,
+        "auto_context_block": False,
+        "auto_mw_enabled": _auto_mw_enabled(),
+        "detail": "loop worker prompts are the contract prompt plus round feedback; no automatic lessons",
+    }
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_sha256(path: Path | None) -> str | None:
+    return prompt_sha256(path)
+
+
+def prompt_sha256(path: Path | None) -> str | None:
+    """SHA-256 of the exact prompt file bytes, or None when there is no file."""
+    try:
+        return _sha256_bytes(Path(path).read_bytes()) if path is not None and Path(path).is_file() else None
+    except OSError:
+        return None
+
+
+def strip_auto_context(text: str) -> str:
+    """Remove every managed auto-context block, whatever its lines contain.
+
+    Fenced blocks (AUTO_CONTEXT_START ... AUTO_CONTEXT_END) are removed exactly, so a
+    multiline lesson cannot survive. A legacy unfenced block (marker heading only) is
+    removed from the marker through every continuation line up to the next markdown
+    heading or the end of the text. An unterminated fence also runs to the end.
+    """
+    if _AUTO_MW_MARKER not in text and AUTO_CONTEXT_START not in text:
+        return text
+    kept: list[str] = []
+    mode: str | None = None  # "fence" or "legacy" while inside a block
+    for line in text.splitlines():
+        stripped = line.strip()
+        if mode == "fence":
+            if stripped == AUTO_CONTEXT_END:
+                mode = None
+            continue
+        if mode == "legacy":
+            if stripped.startswith("#") and stripped != _AUTO_MW_MARKER:
+                mode = None
+            elif stripped == AUTO_CONTEXT_START:
+                mode = "fence"
+                continue
+            else:
+                continue
+        if stripped in (AUTO_CONTEXT_START, _AUTO_MW_MARKER):
+            mode = "fence" if stripped == AUTO_CONTEXT_START else "legacy"
+            while kept and not kept[-1].strip():
+                kept.pop()
+            continue
+        kept.append(line)
+    return "\n".join(kept).rstrip() + "\n"
+
+
+def render_auto_context(
+    prompt_path: Path,
+    lines: list[str],
+    lesson_lines: list[tuple[int, int]],
+    *,
+    verbatim_prompt: bool = False,
+    max_lines: int | None = None,
+) -> dict[str, Any]:
+    """Append the auto-context block to a prompt file once; report exactly what was rendered.
+
+    lesson_lines pairs a line index with its lesson ID. Only lessons whose line was written
+    count as rendered: an existing marker, a verbatim prompt file, a missing file, or a line
+    cut by the line cap renders nothing for that lesson. prompt_sha256 fingerprints the
+    exact prompt file bytes after rendering, so a launcher can prove it sent the same text.
+    """
+    cap = _AUTO_MW_MAX_LINES if max_lines is None else max_lines
+    result: dict[str, Any] = {
+        "prompt_injected": False, "rendered_lessons": [], "skip_reason": None,
+        "block_sha256": None, "prompt_sha256": None, "truncated_lines": max(len(lines) - cap, 0),
+    }
+    if verbatim_prompt:
+        result["skip_reason"] = "verbatim_prompt_file"
+    elif not prompt_path.is_file():
+        result["skip_reason"] = "prompt_missing"
+    elif not lines:
+        result["skip_reason"] = "nothing_to_render"
+    else:
+        cur_text = prompt_path.read_text(encoding="utf-8")
+        if _AUTO_MW_MARKER in cur_text:
+            result["skip_reason"] = "existing_marker"
+        else:
+            block = (
+                f"\n\n{AUTO_CONTEXT_START}\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:cap])
+                + f"\n{AUTO_CONTEXT_END}\n"
+            )
+            prompt_path.write_text(cur_text.rstrip() + block, encoding="utf-8")
+            result["prompt_injected"] = True
+            result["block_sha256"] = _sha256_bytes(block.encode("utf-8"))
+            result["rendered_lessons"] = [lid for index, lid in lesson_lines if index < cap]
+    result["prompt_sha256"] = prompt_sha256(prompt_path)
+    return result
+
+
+def delivery_record_path(prompt_path: Path) -> Path:
+    """Sidecar beside the prompt: <task_id>.lesson-delivery.json."""
+    name = prompt_path.name
+    stem = name[: -len(".prompt.md")] if name.endswith(".prompt.md") else prompt_path.stem
+    return prompt_path.with_name(stem + _DELIVERY_SUFFIX)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def build_delivery_stages(
+    *, enabled: bool, matched: list[Any], render: dict[str, Any] | None, recorded: list[Any],
+    prompt_path: Path, surface: str,
+) -> dict[str, Any]:
+    """matched -> rendered -> dispatched, with the model-side ACK honestly unknown."""
+    render = render or {}
+    return {
+        "surface": surface,
+        "enabled": bool(enabled),
+        "matched": [str(x) for x in matched],
+        "rendered": {
+            "lessons": [str(x) for x in render.get("rendered_lessons", [])],
+            "prompt_injected": bool(render.get("prompt_injected")),
+            "skip_reason": render.get("skip_reason") if enabled else "auto_mw_disabled",
+            "block_sha256": render.get("block_sha256"),
+            "prompt_sha256": render.get("prompt_sha256") if render else prompt_sha256(prompt_path),
+            "truncated_lines": int(render.get("truncated_lines") or 0),
+        },
+        "recorded": [str(x) for x in recorded],
+        "dispatched": {"dispatched": False, "at": None, "prompt_sha256": None, "matches_rendered": None},
+        "model_ack": MODEL_ACK_UNKNOWN,
+        "prompt_path": str(prompt_path),
+    }
+
+
+@contextlib.contextmanager
+def delivery_record_lock(prompt_path: Path):
+    """Hold an exclusive lock on <delivery record>.lock for a read-check-write section.
+
+    Every writer of the delivery record (the cut, MCP, the pool parent, the nested in-place
+    worker) takes it, across processes and threads. Where fcntl or the lock file is not
+    available it degrades to no lock (fail-open, like the record itself).
+    """
+    handle = None
+    try:
+        import fcntl
+
+        lock_path = delivery_record_path(prompt_path)
+        lock_path = lock_path.with_name(lock_path.name + ".lock")
+        handle = open(lock_path, "a+b")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if handle is not None:
+            handle.close()
+        handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+
+def _write_delivery_record_unlocked(prompt_path: Path, stages: dict[str, Any], *, diagnostic: Any = None) -> bool:
+    try:
+        target = delivery_record_path(prompt_path)
+        # A per-writer temp name: two writers never share (or clobber) one temp file.
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(stages, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+    except Exception as exc:
+        _auto_mw_diagnostic("auto_mw_delivery_write_error", f"{type(exc).__name__}: {exc}", diagnostic=diagnostic)
+        return False
+
+
+def write_delivery_record(prompt_path: Path, stages: dict[str, Any], *, diagnostic: Any = None) -> bool:
+    """Persist the delivery stages beside the prompt, under the record lock. Fail-open."""
+    with delivery_record_lock(prompt_path):
+        return _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
+
+
+def read_delivery_record(prompt_path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(delivery_record_path(prompt_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def mark_dispatched(
+    prompt_path: Path, *, dispatched_prompt: Path | None = None, launcher: str = "",
+    prompt_sha256: str | None = None, diagnostic: Any = None, preserve_existing: bool = False,
+) -> dict[str, Any] | None:
+    """Record that a backend accepted a worker launch with a given prompt file. Fail-open.
+
+    Call it only after the launch succeeded. prompt_sha256 is the fingerprint taken when the
+    prompt was handed to the launcher (computed now when omitted); it is compared with the
+    rendered fingerprint, so a prompt changed between cut and launch shows
+    matches_rendered=false. Model-side read confirmation stays "unknown": worker output is
+    never scraped for an ACK. preserve_existing=True never changes an existing dispatched
+    record (fingerprint, matches_rendered, time, launcher); it only appends to relaunches.
+    """
+    try:
+        with delivery_record_lock(prompt_path):
+            return _mark_dispatched_locked(
+                prompt_path, dispatched_prompt=dispatched_prompt, launcher=launcher,
+                prompt_sha256=prompt_sha256, diagnostic=diagnostic, preserve_existing=preserve_existing,
+            )
+    except Exception as exc:
+        _auto_mw_diagnostic("auto_mw_dispatch_mark_error", f"{type(exc).__name__}: {exc}", diagnostic=diagnostic)
+        return None
+
+
+def _mark_dispatched_locked(
+    prompt_path: Path, *, dispatched_prompt: Path | None, launcher: str, prompt_sha256: str | None,
+    diagnostic: Any, preserve_existing: bool,
+) -> dict[str, Any] | None:
+    """The whole read -> preserve check -> write section; the caller holds the record lock."""
+    sent = Path(dispatched_prompt) if dispatched_prompt is not None else prompt_path
+    stages = read_delivery_record(prompt_path) or {
+        "surface": None, "enabled": None, "matched": None, "rendered": None, "recorded": None,
+        "model_ack": MODEL_ACK_UNKNOWN, "prompt_path": str(prompt_path),
+    }
+    sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
+    rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
+    previous = stages.get("dispatched") or {}
+    if previous.get("dispatched") is True and (preserve_existing or previous.get("prompt_sha256") == sent_sha):
+        # Already dispatched. preserve_existing (the pool parent, MCP's fallback) never
+        # rewrites the record: the nested in-place worker that actually ran the prompt is
+        # the single writer of its fingerprint, even if the prompt changed meanwhile.
+        # The same prompt dispatched again is also kept. Only the relaunch is noted.
+        relaunches = list(previous.get("relaunches") or [])
+        relaunches.append({"at": _utc_now(), "launcher": launcher})
+        stages["dispatched"] = {**previous, "relaunches": relaunches}
+        stages["model_ack"] = MODEL_ACK_UNKNOWN
+        _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
+        return stages
+    stages["dispatched"] = {
+        "dispatched": True,
+        "at": _utc_now(),
+        "launcher": launcher,
+        "prompt_path": str(sent),
+        "prompt_sha256": sent_sha,
+        "matches_rendered": (sent_sha == rendered_sha) if rendered_sha else None,
+    }
+    stages["model_ack"] = MODEL_ACK_UNKNOWN
+    _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
+    return stages
 
 
 def _auto_mw_budget_ms() -> float:
@@ -265,21 +541,17 @@ def _apply_auto_mw_on_cut(
                         lesson_lines.append((len(lines), les["lesson_id"]))
                         lines.append(f"- Lesson [{l_kind}]: {l_sum}")
 
-        prompt_injected = False
-        delivered_ids: list[int] = []
-        if lines and not verbatim_prompt and prompt_path.is_file():
-            cur_text = prompt_path.read_text(encoding="utf-8")
-            if _AUTO_MW_MARKER not in cur_text:
-                block = f"\n\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:_AUTO_MW_MAX_LINES]) + "\n"
-                prompt_path.write_text(cur_text.rstrip() + block, encoding="utf-8")
-                prompt_injected = True
-                delivered_ids = [lid for index, lid in lesson_lines if index < _AUTO_MW_MAX_LINES]
+        render = render_auto_context(prompt_path, lines, lesson_lines, verbatim_prompt=verbatim_prompt)
+        prompt_injected = bool(render["prompt_injected"])
+        delivered_ids: list[int] = list(render["rendered_lessons"])
+        recorded_ids: list[int] = []
         if prompt_injected and delivered_ids:
             try:
                 record_task_lessons(
                     machine.connection, project=task.project, task_id=task.task_id,
                     lesson_ids=delivered_ids,
                 )
+                recorded_ids = delivered_ids
             except Exception as exc:
                 _auto_mw_diagnostic(
                     "auto_mw_cut_record_error", f"{type(exc).__name__}: {exc}",
@@ -297,6 +569,10 @@ def _apply_auto_mw_on_cut(
             "delivered_lessons": [str(lid) for lid in delivered_ids],
             "lessons": [str(lid) for lid in delivered_ids],
             "prompt_injected": prompt_injected,
+            "delivery": build_delivery_stages(
+                enabled=True, matched=matched_ids, render=render, recorded=recorded_ids,
+                prompt_path=prompt_path, surface="cli",
+            ),
         }
         if verbatim_prompt:
             info["prompt_skip_reason"] = "verbatim_prompt_file"

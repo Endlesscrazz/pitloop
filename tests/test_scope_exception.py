@@ -342,8 +342,12 @@ class CliScopeExceptionE2ETests(GitFixtureMixin, unittest.TestCase):
         return json.loads((self.worktree.parent / "candidate.receipt.json").read_text())
 
     def stage1_prerequisite(self, head):
+        # Use the same config the CLI subprocess verified under, so the contract fingerprints match.
+        from ocx.config import load_config
+
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
-            return check_stage1_prerequisite(conn, project=self.PROJECT, task_id="candidate", head_sha=head)
+            return check_stage1_prerequisite(conn, project=self.PROJECT, task_id="candidate", head_sha=head,
+                                             cfg=load_config(self.config))
 
     def assert_fails_closed(self, exception, *, expect=None, extra_files=None):
         done, payload = self.verify(exception)

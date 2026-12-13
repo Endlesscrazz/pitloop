@@ -35,6 +35,20 @@ class HarnessSpec:
     argv_template: tuple[str, ...] = ()
     restricted_argv_template: tuple[str, ...] = ()
     critic_argv_template: tuple[str, ...] = ()
+    # The vendor whose models this harness runs when no model name says otherwise ("" = not pinned).
+    # 'family' names the CLI program lineage; 'model_provider' names the model vendor.
+    model_provider: str = ""
+    # Where inference runs when it is not the vendor's own API (e.g. "local" for Ollama).
+    provider_host: str = ""
+
+
+# Model vendors a provider check can name. "local" is a host, never a model origin.
+MODEL_PROVIDERS = ("anthropic", "openai", "google", "local", "unknown")
+PROVIDER_HOSTS = ("local",)
+# Bundled manifests join the enabled registry only through an explicit opt-in:
+# "harnesses": {"aider": {"bundled": true}} in config.json.
+_BUNDLED_OPT_IN_KEY = "bundled"
+_BUNDLED_OVERRIDE_KEYS = frozenset({"default_model", "model_provider", "provider_host", "preferred_critics"})
 
 
 BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
@@ -63,6 +77,7 @@ BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
         auth_env_vars=("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
         optional_auth_env_vars=("ANTHROPIC_BASE_URL",),
         preferred_critics=("codex", "agy", "gemini"),
+        model_provider="anthropic",
     ),
     "codex": HarnessSpec(
         name="codex",
@@ -90,6 +105,7 @@ BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
         auth_env_vars=("CODEX_API_KEY", "OPENAI_API_KEY"),
         optional_auth_env_vars=("OPENAI_BASE_URL",),
         preferred_critics=("claude", "agy", "gemini"),
+        model_provider="openai",
     ),
     "agy": HarnessSpec(
         name="agy",
@@ -117,6 +133,7 @@ BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
         auth_env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         optional_auth_env_vars=("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"),
         preferred_critics=("codex", "claude"),
+        model_provider="google",
     ),
     "gemini": HarnessSpec(
         name="gemini",
@@ -142,6 +159,7 @@ BUILTIN_HARNESS_SPECS: dict[str, HarnessSpec] = {
         auth_env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         optional_auth_env_vars=("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"),
         preferred_critics=("codex", "claude"),
+        model_provider="google",
     ),
 }
 
@@ -207,11 +225,19 @@ def parse_custom_harnesses(raw: Mapping[str, Any] | None) -> dict[str, HarnessSp
         seen_custom.add(name)
         if not isinstance(cfg, Mapping):
             raise ValueError(f"harnesses.{name} must be an object")
+        if _BUNDLED_OPT_IN_KEY in cfg:
+            specs[name] = _bundled_opt_in_spec(name, cfg)
+            for al in specs[name].aliases:
+                if al in reserved_builtin or al in seen_custom:
+                    raise ValueError(f"Custom harness {name!r} alias {al!r} collides with another harness")
+                seen_custom.add(al)
+            continue
         allowed_keys = {
             "family", "executable", "default_model", "herdr_kind", "aliases",
             "profile_models", "profile_effort",
             "auth_env_vars", "optional_auth_env_vars", "preferred_critics",
             "argv_template", "restricted_argv_template", "critic_argv_template",
+            "model_provider", "provider_host",
         }
         unknown = set(cfg.keys()) - allowed_keys
         if unknown:
@@ -281,8 +307,66 @@ def parse_custom_harnesses(raw: Mapping[str, Any] | None) -> dict[str, HarnessSp
             argv_template=_str_tuple("argv_template"),
             restricted_argv_template=_str_tuple("restricted_argv_template"),
             critic_argv_template=_str_tuple("critic_argv_template"),
+            model_provider=validate_model_provider(cfg.get("model_provider", ""), f"harnesses.{name}.model_provider"),
+            provider_host=validate_provider_host(cfg.get("provider_host", ""), f"harnesses.{name}.provider_host"),
         )
     return specs
+
+
+def validate_model_provider(value: Any, label: str) -> str:
+    """Return a normalized model_provider ("" when unset); reject anything outside MODEL_PROVIDERS."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or value.strip().lower() not in MODEL_PROVIDERS:
+        raise ValueError(f"{label} must be one of {MODEL_PROVIDERS}")
+    return value.strip().lower()
+
+
+def validate_provider_host(value: Any, label: str) -> str:
+    """Return a normalized provider_host ("" when unset); only known hosts are accepted."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or value.strip().lower() not in PROVIDER_HOSTS:
+        raise ValueError(f"{label} must be one of {PROVIDER_HOSTS}")
+    return value.strip().lower()
+
+
+def _bundled_opt_in_spec(name: str, cfg: Mapping[str, Any]) -> HarnessSpec:
+    """Resolve harnesses.<name> = {"bundled": true, ...} to the bundled manifest spec.
+
+    Only a few safe keys may override the manifest; anything else is rejected so the
+    opt-in cannot silently redefine the harness.
+    """
+    if cfg.get(_BUNDLED_OPT_IN_KEY) is not True:
+        raise ValueError(f"harnesses.{name}.{_BUNDLED_OPT_IN_KEY} must be true")
+    unknown = set(cfg.keys()) - {_BUNDLED_OPT_IN_KEY} - _BUNDLED_OVERRIDE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown harnesses.{name} setting for a bundled opt-in: {sorted(unknown)[0]}")
+    from .harness_manifests import bundled_manifests_dir, load_harness_manifests
+
+    bundled = load_harness_manifests(bundled_manifests_dir(), strict=False)
+    if name not in bundled:
+        raise ValueError(
+            f"harnesses.{name} opts into a bundled manifest, but none is named {name!r} "
+            f"(bundled: {sorted(bundled)})"
+        )
+    spec = bundled[name]
+    changes: dict[str, Any] = {}
+    if "default_model" in cfg:
+        value = cfg["default_model"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"harnesses.{name}.default_model must be a non-empty string")
+        changes["default_model"] = value.strip()
+    if "model_provider" in cfg:
+        changes["model_provider"] = validate_model_provider(cfg["model_provider"], f"harnesses.{name}.model_provider")
+    if "provider_host" in cfg:
+        changes["provider_host"] = validate_provider_host(cfg["provider_host"], f"harnesses.{name}.provider_host")
+    if "preferred_critics" in cfg:
+        raw = cfg["preferred_critics"]
+        if not isinstance(raw, (list, tuple)) or any(not isinstance(x, str) or not x.strip() for x in raw):
+            raise ValueError(f"harnesses.{name}.preferred_critics must be a list of non-empty strings")
+        changes["preferred_critics"] = tuple(x.strip() for x in raw)
+    return replace(spec, **changes) if changes else spec
 
 
 def _merge_manifest_specs(
@@ -345,18 +429,19 @@ def build_registry(
         for k, v in effective_custom.items():
             if isinstance(v, HarnessSpec):
                 custom_specs[k] = v
-    with_manifests = manifest_dirs is not None or include_bundled_manifests
-    if with_manifests:
-        from .harness_manifests import discover_manifest_specs
+    # One registry everywhere: manifests in the default directories (user, active profile,
+    # $PITLOOP_HARNESS_DIR) are always part of it, so discovery, MCP validation, routing,
+    # and launch resolve the same names. Bundled manifests join only when asked for here
+    # or opted in through config (harnesses.<name> = {"bundled": true}).
+    from .harness_manifests import discover_manifest_specs
 
-        _merge_manifest_specs(registry, discover_manifest_specs(
-            dirs=None if manifest_dirs is None else list(manifest_dirs),
-            include_bundled=include_bundled_manifests,
-            strict=False,
-        ), custom_specs)
+    _merge_manifest_specs(registry, discover_manifest_specs(
+        dirs=None if manifest_dirs is None else list(manifest_dirs),
+        include_bundled=include_bundled_manifests,
+        strict=False,
+    ), custom_specs)
     registry.update(custom_specs)
-    if with_manifests:
-        _validate_registry_aliases(registry)
+    _validate_registry_aliases(registry)
     overrides = _ACTIVE_MODEL_OVERRIDES.get()
     if overrides is None:
         from .profile_models import apply_model_overrides, default_models_path, load_model_overrides
@@ -395,25 +480,280 @@ def is_canonical_harness(name: Any, *, custom: Mapping[str, Any] | None = None) 
     return name in build_registry(custom)
 
 
+def resolve_enabled_registry(cfg: Any = None, *, custom: Mapping[str, Any] | None = None) -> dict[str, HarnessSpec]:
+    """The one registry discovery, MCP validation, routing, and launch all share.
+
+    Built-ins, manifests in the default directories (user, active profile,
+    $PITLOOP_HARNESS_DIR), and the config's custom harnesses and bundled-manifest opt-ins
+    (harnesses.<name> = {"bundled": true}). build_registry() assembles exactly this set
+    for the same config, so every surface resolves the same names.
+    """
+    if cfg is not None:
+        custom = getattr(cfg, "harnesses", None) or {}
+    return build_registry(custom)
+
+
+def enabled_harness_names(cfg: Any = None, *, custom: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Canonical names of every enabled harness, sorted."""
+    return tuple(sorted(resolve_enabled_registry(cfg, custom=custom)))
+
+
+# Model-name prefixes that name the vendor no matter which CLI runs them. Only the model
+# segment (after the last "/") counts: "openai/...", "vertex_ai/...", "openrouter/...",
+# "bedrock/..." or "ollama/..." name a transport or host, never the model's origin.
+_ANTHROPIC_MODEL_RE = re.compile(r"^(claude|sonnet|opus|haiku)(\b|[-_.:0-9]|$)")
+_OPENAI_MODEL_RE = re.compile(r"^(gpt|chatgpt|codex|o1|o3|o4)(\b|[-_.:0-9]|$)")
+_GOOGLE_MODEL_RE = re.compile(r"^gemini(\b|[-_.:0-9]|$)")
+def model_provider_from_name(model: str | None) -> str | None:
+    """The vendor a model name proves, or None when the name proves nothing.
+
+    Route prefixes are ignored: "openai/my-custom-endpoint" or "vertex_ai/qwen2.5-coder"
+    prove nothing about the model's origin and resolve to None (unknown).
+    """
+    token = (model or "").strip().lower()
+    if not token or token == "auto":
+        return None
+    leaf = token.rsplit("/", 1)[-1]
+    if not leaf:
+        return None
+    for pattern, provider in (
+        (_ANTHROPIC_MODEL_RE, "anthropic"), (_OPENAI_MODEL_RE, "openai"), (_GOOGLE_MODEL_RE, "google"),
+    ):
+        if pattern.match(leaf):
+            return provider
+    return None
+
+
+MODEL_ROLES = ("worker", "critic")
+
+
+def template_sends_model(spec: HarnessSpec, *, role: str = "worker", restricted: bool = False) -> bool:
+    """Whether the template a launch actually selects binds {model} (see harness_sends_model)."""
+    if role not in MODEL_ROLES:
+        raise ValueError(f"Unknown model role: {role!r} (expected one of {MODEL_ROLES})")
+    if spec.name in BUILTIN_HARNESS_SPECS:
+        return True
+    if role == "critic":
+        template = spec.critic_argv_template
+    elif restricted:
+        template = spec.restricted_argv_template
+    else:
+        if not spec.argv_template:
+            return True  # without a template the adapter appends --model itself
+        template = spec.argv_template
+    return any("{model}" in tok for tok in template)
+
+
+def recorded_worker_model_sent(
+    harness: str, model: str | None, *, custom: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether a worker model recorded on a task can have been sent to the CLI.
+
+    The run records "auto" whenever the template it selected did not bind {model}, so an
+    explicit recorded model was sent by whichever worker template ran: it counts when
+    either argv_template or restricted_argv_template binds {model}. An empty model means
+    the default of a plain launch, so only the unrestricted template is checked.
+    """
+    spec, _ = _lookup_spec(harness, custom)
+    if spec is None:
+        return False
+    token = (model or "").strip()
+    if token and token.lower() != "auto":
+        return template_sends_model(spec, restricted=False) or template_sends_model(spec, restricted=True)
+    return template_sends_model(spec, restricted=False)
+
+
+def harness_sends_model(
+    harness: str, *, role: str = "worker", custom: Mapping[str, Any] | None = None, restricted: bool = False,
+) -> bool:
+    """Whether launching this harness in this role actually passes a model to the CLI.
+
+    Built-in adapters always pass --model. A declarative harness passes one only when the
+    template the launch selects (restricted_argv_template for --restricted, argv_template
+    otherwise, critic_argv_template for critics) binds {model}; otherwise the CLI runs
+    whatever model it is configured with, so a requested model name proves nothing.
+    """
+    if role not in MODEL_ROLES:
+        raise ValueError(f"Unknown model role: {role!r} (expected one of {MODEL_ROLES})")
+    spec, _ = _lookup_spec(harness, custom)
+    if spec is None:
+        return False
+    return template_sends_model(spec, role=role, restricted=restricted)
+
+
+def _lookup_spec(harness: str, custom: Mapping[str, Any] | None) -> tuple[HarnessSpec | None, str | None]:
+    try:
+        return resolve_harness_spec(harness, custom=custom)
+    except ValueError:
+        return None, None
+
+
+def _canonical_model_name(spec: HarnessSpec | None, alias_model: str | None, model: str) -> str:
+    low = model.strip().lower()
+    if spec is not None:
+        if low in spec.alias_models:
+            return spec.alias_models[low]
+        if low in VALID_MODEL_PROFILES:
+            return spec.profile_models.get(low) or spec.default_model
+    return model.strip()
+
+
+def resolve_model_provider(
+    harness: str,
+    model: str | None = None,
+    *,
+    custom: Mapping[str, Any] | None = None,
+    role: str | None = None,
+    expand_aliases: bool = True,
+) -> tuple[str, str]:
+    """Return (model_provider, evidence_source) for a harness running a model.
+
+    Order: an explicit model name first (aliases and profiles resolve through the harness),
+    then the harness's default model, then the harness's pinned provider metadata. A model
+    name that proves no vendor resolves to "unknown": the CLI name never stands in for the
+    model vendor, so a multi-provider CLI (aider, goose, opencode) or a local host (ollama)
+    never claims independence it cannot show. "auto" means the CLI picked its own model, so
+    only pinned metadata can answer. With a role, a model the harness template never sends
+    is treated as "auto": an unsent override cannot establish independence.
+
+    An empty model means the harness default, which is sent like an explicit model, so it
+    follows the same rule: an unmapped default resolves to "unknown" (never to pinned
+    metadata). expand_aliases=False classifies a raw executed model ID as reported after
+    the run: request-time aliases and profile names (e.g. "standard", or a user alias that
+    remaps "sonnet") are never re-expanded into a different model.
+    """
+    spec, alias_model = _lookup_spec(harness, custom)
+    requested = (model or "").strip()
+    if role is not None and spec is not None and not (
+        recorded_worker_model_sent(harness, requested, custom=custom) if role == "worker"
+        else harness_sends_model(harness, role=role, custom=custom)
+    ):
+        pinned = (spec.model_provider or "").strip().lower()
+        if pinned and pinned not in ("unknown", "local"):
+            return pinned, f"harness_metadata:{spec.name}(model_not_sent)"
+        return "unknown", f"model_not_sent:{spec.name}"
+    if requested and requested.lower() != "auto":
+        canonical = _canonical_model_name(spec, alias_model, requested) if expand_aliases else requested
+        provider = model_provider_from_name(canonical)
+        if provider is not None:
+            return provider, f"model_name:{canonical}"
+        return "unknown", f"unmapped_model:{canonical}"
+    if spec is None:
+        return "unknown", f"unregistered_harness:{harness}"
+    if not requested:
+        default = (alias_model or spec.default_model or "").strip()
+        if default and default.lower() != "auto":
+            provider = model_provider_from_name(default)
+            if provider is not None:
+                return provider, f"default_model:{default}"
+            if spec.provider_host == "local":
+                return "unknown", f"local_host_unmapped_model:{spec.name}"
+            return "unknown", f"unmapped_default_model:{default}"
+    pinned = (spec.model_provider or "").strip().lower()
+    if pinned and pinned not in ("unknown", "local"):
+        return pinned, f"harness_metadata:{spec.name}"
+    if spec.provider_host == "local" or pinned == "local":
+        return "unknown", f"local_host_unmapped_model:{spec.name}"
+    return "unknown", f"unpinned_harness:{spec.name}"
+
+
+def resolve_provider_host(harness: str, *, custom: Mapping[str, Any] | None = None) -> str:
+    """Where a harness runs inference: "local" for local hosts, else "vendor" (or "unknown")."""
+    spec, _ = _lookup_spec(harness, custom)
+    if spec is None:
+        return "unknown"
+    return spec.provider_host or "vendor"
+
+
+def provider_independence_problem(
+    author_provider: str, reviewer_provider: str, *, author_family: str = "", reviewer_family: str = "",
+) -> str | None:
+    """Why a reviewer is not provably independent of the author, or None when it is.
+
+    Strict opposite-vendor policy: both providers must be known and different, and the
+    two CLI families must differ as well.
+    """
+    if author_provider == "unknown" or not author_provider:
+        return "author model provider is unknown"
+    if reviewer_provider == "unknown" or not reviewer_provider:
+        return "reviewer model provider is unknown"
+    if author_provider == reviewer_provider:
+        return f"reviewer model provider {reviewer_provider!r} equals the author's"
+    if author_family and reviewer_family and author_family == reviewer_family:
+        return f"reviewer harness family {reviewer_family!r} equals the author's"
+    return None
+
+
+def _independent_enough(
+    author_spec: HarnessSpec, author_provider: str, cand_spec: HarnessSpec, cand_provider: str, *, strict: bool,
+) -> bool:
+    if strict:
+        return provider_independence_problem(
+            author_provider, cand_provider, author_family=author_spec.family, reviewer_family=cand_spec.family,
+        ) is None
+    if cand_spec.family == author_spec.family:
+        return False
+    if "unknown" not in (author_provider, cand_provider):
+        return author_provider != cand_provider
+    # Without provider evidence the non-strict policy keeps the family rule.
+    return True
+
+
 def select_opposite_family_critic(
     author_executor: str,
     *,
     custom: Mapping[str, Any] | None = None,
     available_fn: Callable[[str], bool] | None = None,
+    author_model: str | None = None,
+    strict: bool = False,
+    candidate_model: Callable[[str], str | None] | None = None,
 ) -> str:
+    """Pick a critic whose model provider differs from the author's.
+
+    candidate_model(name) gives the model a candidate critic will actually run (for example
+    its resolved standard/frontier profile model); the provider check uses that model, so a
+    critic whose default is GPT but whose chosen profile is Sonnet is judged as Anthropic.
+
+    Candidates are compared on resolved model_provider, not only on CLI family: aider
+    running sonnet is an Anthropic author, so Claude is refused. Known-opposite providers
+    come first. strict=True (opposite-vendor policy) admits only candidates whose provider
+    is known and differs, and fails closed when the author's provider is unknown.
+    """
     author_spec, _ = resolve_harness_spec(author_executor, custom=custom)
+    # The author model is already recorded (what the worker was sent): classify it raw, never
+    # re-expanding request aliases or profile names into a different model.
+    author_provider, _src = resolve_model_provider(
+        author_executor, author_model, custom=custom, role="worker", expand_aliases=False,
+    )
+    if strict and author_provider == "unknown":
+        raise ValueError(
+            f"No opposite-provider critic for {author_executor!r}: author model provider is unknown "
+            f"(model={author_model or author_spec.default_model!r})"
+        )
     registry = build_registry(custom)
     candidates = list(author_spec.preferred_critics) + [
         name for name in registry if name not in author_spec.preferred_critics
     ]
-    opposite = [
-        name for name in candidates
-        if name in registry
-        and registry[name].family != author_spec.family
-        and (name in BUILTIN_HARNESS_SPECS or bool(registry[name].critic_argv_template))
-    ]
+    known: list[str] = []
+    unknown: list[str] = []
+    for name in dict.fromkeys(candidates):
+        if name not in registry or name == author_spec.name:
+            continue
+        spec = registry[name]
+        if not (name in BUILTIN_HARNESS_SPECS or bool(spec.critic_argv_template)):
+            continue
+        cand_provider, _ = resolve_model_provider(
+            name, candidate_model(name) if candidate_model is not None else None, custom=custom, role="critic",
+        )
+        if not _independent_enough(author_spec, author_provider, spec, cand_provider, strict=strict):
+            continue
+        (unknown if "unknown" in (author_provider, cand_provider) else known).append(name)
+    opposite = known + unknown
     if not opposite:
-        raise ValueError(f"No opposite-family critic registered for {author_executor!r} (family={author_spec.family!r})")
+        raise ValueError(
+            f"No opposite-family critic registered for {author_executor!r} "
+            f"(family={author_spec.family!r}, provider={author_provider!r})"
+        )
     if available_fn is not None:
         for cand in opposite:
             if available_fn(registry[cand].executable):

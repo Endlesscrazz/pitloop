@@ -20,6 +20,8 @@ from .harnesses import (
     VALID_EFFORT_LEVELS,
     VALID_MODEL_PROFILES,
     HarnessSpec,
+    validate_model_provider,
+    validate_provider_host,
 )
 
 MANIFEST_DIR_ENV = "PITLOOP_HARNESS_DIR"
@@ -31,6 +33,8 @@ _REQUIRED_KEYS = ("name", "family", "executable", "default_model")
 _OPTIONAL_KEYS = (
     "herdr_kind", "aliases", "auth_env_vars", "optional_auth_env_vars", "preferred_critics",
     "argv_template", "restricted_argv_template", "critic_argv_template",
+    # Optional identity metadata: the model vendor and the inference host (see harnesses.py).
+    "model_provider", "provider_host",
 )
 _HARNESS_KEYS = frozenset(_REQUIRED_KEYS + _OPTIONAL_KEYS)
 _TEMPLATE_KEYS = ("argv_template", "restricted_argv_template", "critic_argv_template")
@@ -141,6 +145,15 @@ def _validate_manifest(raw: Any, label: str) -> HarnessSpec:
 
     templates = {key: _validate_template(cfg.get(key, []), label, key) for key in _TEMPLATE_KEYS}
 
+    try:
+        model_provider = validate_model_provider(cfg.get("model_provider", ""), "model_provider")
+        provider_host = validate_provider_host(cfg.get("provider_host", ""), "provider_host")
+    except ValueError as exc:
+        raise _err(label, str(exc)) from exc
+    for key in ("model_provider", "provider_host"):
+        if key in cfg and (not isinstance(cfg[key], str) or not cfg[key].strip()):
+            raise _err(label, f"{key} must be a non-empty string")
+
     profile_models: dict[str, str] = {}
     if "profiles" in root:
         table = _require_table(root["profiles"], label, "[profiles]")
@@ -183,6 +196,8 @@ def _validate_manifest(raw: Any, label: str) -> HarnessSpec:
         argv_template=templates["argv_template"],
         restricted_argv_template=templates["restricted_argv_template"],
         critic_argv_template=templates["critic_argv_template"],
+        model_provider=model_provider,
+        provider_host=provider_host,
     )
 
 
