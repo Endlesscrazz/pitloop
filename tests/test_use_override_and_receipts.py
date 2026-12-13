@@ -827,6 +827,13 @@ class PlannerReturnTests(HermeticCase):
             executor="claude", model="m", herdr_kind="claude",
             env={"OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side with space"},
         )
+        # The pane also inherits the shared models/manifest paths when set; this test pins
+        # the planner-address prefix only, so keep those unset here.
+        shared = mock.patch.dict(os.environ)
+        shared.start()
+        self.addCleanup(shared.stop)
+        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR"):
+            os.environ.pop(name, None)
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             handle = backend.launch(plan, task_id="task-1")
         self.assertEqual(handle.pane_id, "w2:p1")

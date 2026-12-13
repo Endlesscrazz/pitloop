@@ -2288,6 +2288,23 @@ def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, 
     return {"mcp_allowlist": allowlist} if allowlist else {}
 
 
+def _latest_task_event_id(connection: sqlite3.Connection, project: str, task_id: str) -> int:
+    """The newest task_events id for a task (0 when it has none)."""
+    row = connection.execute(
+        "SELECT MAX(event_id) FROM task_events WHERE project = ? AND task_id = ?", (project, task_id),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _nested_run_recorded(connection: sqlite3.Connection, project: str, task_id: str, after_event_id: int) -> bool:
+    """Whether a nested in-place run recorded its launch (and model) after a given event."""
+    return connection.execute(
+        "SELECT 1 FROM task_events WHERE project = ? AND task_id = ? AND event_id > ? AND source = 'run:inplace' "
+        "LIMIT 1",
+        (project, task_id, after_event_id),
+    ).fetchone() is not None
+
+
 def _run(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
         task = machine.find_task(arguments.task_id, project=arguments.project)
@@ -2380,14 +2397,20 @@ def _run(arguments: argparse.Namespace) -> int:
             if run_override_model
             else None
         )
-        effective_model = (
-            validated_arg_model or profile_model or explicit_alias_model or resolved_override_model
-            or routed_model or contract_model or adapter.default_model
+        # Aliases and profile names expand exactly once. Sources already resolved (--model,
+        # --profile, the override model, and the contract model that 'pitloop cut' resolved
+        # before storing it) are used as they are: expanding them again would chain user
+        # aliases (daily -> sonnet -> gpt-6.1-sol). Only raw sources (an alias executor's
+        # default, the routed model, the harness default) are expanded here, once.
+        model_sources = (
+            (validated_arg_model, True), (profile_model, True), (explicit_alias_model, False),
+            (resolved_override_model, True), (routed_model, False), (contract_model, True),
+            (adapter.default_model, False),
         )
-        # Expand request aliases and profile names (including user alias remaps from
-        # models.toml) before launch, so the worker is sent, and the task records, the canonical
-        # model ID (e.g. aider 'sonnet' remapped to 'gpt-6.1-sol'), never the raw alias.
-        if isinstance(effective_model, str) and effective_model.strip():
+        effective_model, model_resolved = next(
+            ((value, resolved) for value, resolved in model_sources if value), (None, True),
+        )
+        if not model_resolved and isinstance(effective_model, str) and effective_model.strip():
             try:
                 effective_model = resolve_model_for_harness(adapter.kind, effective_model, custom=run_cfg.harnesses)
             except ValueError:
@@ -2598,21 +2621,15 @@ def _run(arguments: argparse.Namespace) -> int:
                 reserved_panes=reserved_panes,
                 ocx_argv_builder=_build_pool_cmd,
             )
+            # The nested in-place run inside the pane is the single writer of the executed model.
+            # Note the last event before the launch; a run:inplace event after it proves the
+            # nested run already recorded its model (even one equal to the old value).
+            pre_event_id = _latest_task_event_id(machine.connection, task.project, task.task_id)
             handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
             # The nested in-place run inside the pane may already have recorded the prompt it
             # actually launched; the parent never overwrites that record.
             _mark_dispatched("cli:run:pool", preserve_existing=True)
-            # Likewise for the executed model: if the nested run already recorded a concrete
-            # model during the launch, keep it instead of the parent's pre-launch value.
-            pool_model_record = author_model_record
-            fresh_row = machine.get_task(task.project, task.task_id)
-            nested_model = (getattr(fresh_row, "model", None) or "").strip()
-            if nested_model and nested_model.lower() != "auto" and nested_model != (task.model or "").strip():
-                pool_model_record = nested_model
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "running",
+            pool_transition = dict(
                 source="run:pool",
                 reason=handle.message or f"launched on {plan.executor} (pool)",
                 herdr_pane_id=handle.pane_id,
@@ -2620,8 +2637,21 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working",
                 backend="pool",
                 executor=plan.executor,
-                model=pool_model_record,
             )
+            try:
+                # The guard runs inside the transition's BEGIN IMMEDIATE write lock, so a nested
+                # run that commits concurrently is seen here or not at all.
+                updated = machine.transition_task(
+                    task.project, task.task_id, "running", model=author_model_record,
+                    contract_guard=lambda _current: not _nested_run_recorded(
+                        machine.connection, task.project, task.task_id, pre_event_id),
+                    **pool_transition,
+                )
+            except StaleContractError:
+                # The nested run already recorded the model it executed: keep it untouched.
+                updated = machine.transition_task(
+                    task.project, task.task_id, "running", model=None, **pool_transition,
+                )
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
                 **_profile_json(),

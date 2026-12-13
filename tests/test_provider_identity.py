@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -36,6 +37,7 @@ from ocx.harness_manifests import (
 )
 from ocx.harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, enabled_harness_names, harness_sends_model, model_provider_from_name,
+    resolve_model_for_harness,
     parse_custom_harnesses, resolve_enabled_registry, resolve_model_provider, resolve_provider_host,
     select_opposite_family_critic,
 )
@@ -1488,6 +1490,9 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         self.assertEqual(spawned[0][:2], ["docker", "run"])
         self.assertEqual(handle.exit_code, 0, "the container saw the confirmation while running")
         self.assertEqual(len(events), 1)
+        seen_pids = [pid for _, pid in events]
+        self.assertIsInstance(seen_pids[0], int)
+        self.assertEqual(seen_pids[0], popen.procs[0].pid)
 
     def test_a_missing_docker_binary_never_confirms(self) -> None:
         events: list = []
@@ -1530,6 +1535,9 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
             backend.launch(self.container_plan(), task_id="t", wait=True, on_launch=on_launch, run_timeout_sec=1)
         self.assertEqual(len(events), 1)
         self.assertEqual(alive_at_confirm, [True])
+        seen_pids = [pid for _, pid in events]
+        self.assertIsInstance(seen_pids[0], int)
+        self.assertEqual(seen_pids[0], popen.procs[0].pid)
 
     def test_never_started_container_that_times_out_is_not_confirmed(self) -> None:
         events: list = []
@@ -1537,6 +1545,51 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "timed out"):
             self.foreground(popen, events, lambda name: self.CREATED, run_timeout_sec=1)
         self.assertEqual(events, [])
+
+    def test_signal_killed_client_with_an_unstarted_container_is_not_confirmed(self) -> None:
+        # R5-3a: the docker client died from SIGTERM (-15) while docker said "created".
+        script = "import os, signal, time; time.sleep(0.1); os.kill(os.getpid(), signal.SIGTERM)"
+        for inspect in (lambda name: self.CREATED, lambda name: None):
+            with self.subTest(inspect=inspect(None)):
+                events: list = []
+                popen, _ = self.real_spawn(script)
+                handle = self.foreground(popen, events, inspect)
+                self.assertEqual(handle.exit_code, -15)
+                self.assertEqual(events, [])
+
+    def test_fast_exit_after_an_unstarted_report_is_not_confirmed(self) -> None:
+        events: list = []
+        popen, _ = self.real_spawn("import time; time.sleep(0.2)")
+        handle = self.foreground(popen, events, lambda name: self.CREATED)
+        self.assertEqual((handle.exit_code, events), (0, []))
+
+    def test_slow_inspect_never_turns_a_spent_budget_into_success(self) -> None:
+        # R5-3b: 0.1 s budget, a 0.3 s inspect and a 0.2 s process: a timeout, not success.
+        def slow_inspect(name):
+            time.sleep(0.3)
+            return None
+
+        events: list = []
+        popen, _ = self.real_spawn("import time; time.sleep(0.2)")
+        started = time.monotonic()
+        with self.assertRaisesRegex(Exception, "timed out"):
+            self.foreground(popen, events, slow_inspect, run_timeout_sec=0.1)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_same_run_within_its_budget_succeeds(self) -> None:
+        events: list = []
+        popen, _ = self.real_spawn("import time; time.sleep(0.2)")
+        handle = self.foreground(popen, events, lambda name: self.STARTED, run_timeout_sec=5)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual(len(events), 1)
+
+    def test_default_inspect_is_clamped_to_the_remaining_budget(self) -> None:
+        backend = ContainerBackend()
+        with mock.patch.object(backend, "_default_inspect", return_value="running 2026-12-13T08:00:00Z") as inspect:
+            self.assertEqual(backend._inspect_state("c", 0.25), "started")
+            self.assertEqual(inspect.call_args.kwargs["timeout"], 0.25)
+            self.assertIsNone(backend._inspect_state("c", 0.0))
+            self.assertEqual(inspect.call_count, 1, "no inspect once the budget is spent")
 
     def test_inspect_status_parsing(self) -> None:
         backend = ContainerBackend(inspect_fn=lambda name: name)
@@ -1693,6 +1746,22 @@ class PoolHarnessDirForwardingTests(_HomeCase):
         os.chdir(self.tmp)  # the pane's own working directory differs
         with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": env["PITLOOP_HARNESS_DIR"]}):
             self.assertIn("zed", discover_manifest_specs())
+
+    def test_relative_models_path_is_forwarded_absolute(self) -> None:
+        # R5-2a: the pane must read the same models.toml (aliases) as the parent.
+        here = self.tmp / "models-cwd"
+        here.mkdir()
+        old = os.getcwd()
+        os.chdir(here)
+        self.addCleanup(os.chdir, old)
+        with mock.patch.dict(os.environ, {"OCX_MODELS_PATH": "./models.toml"}):
+            env = self.pane_env(self.launch())
+        self.assertEqual(env["OCX_MODELS_PATH"], str(here / "models.toml"))
+
+    def test_absolute_models_path_is_forwarded_unchanged(self) -> None:
+        with mock.patch.dict(os.environ, {"OCX_MODELS_PATH": str(self.tmp / "m.toml")}):
+            env = self.pane_env(self.launch())
+        self.assertEqual(env["OCX_MODELS_PATH"], str(self.tmp / "m.toml"))
 
     def test_absolute_paths_are_forwarded_unchanged(self) -> None:
         first = self.tmp / "a"
@@ -1954,16 +2023,17 @@ class _PoolRunCase(_HomeCase):
         write_models_toml(models, '[aliases.aider]\nsonnet = "gpt-6.1-sol"\n')
         self.env["OCX_MODELS_PATH"] = str(models)
 
-    def cut_and_run(self, task_id: str, pool_cls) -> ManagedTask:
+    def cut_and_run(self, task_id: str, pool_cls, *, cut_args: tuple[str, ...] = (),
+                    run_args: tuple[str, ...] = ()) -> ManagedTask:
         code, _, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "cut", task_id, "--repo",
-                                str(self.repo), "--goal", "g", "--allow", "a.py", "--executor", "aider", "--json"],
-                               self.env)
+                                str(self.repo), "--goal", "g", "--allow", "a.py", "--executor", "aider", "--json",
+                                *cut_args], self.env)
         self.assertEqual(code, 0, err)
         with mock.patch.object(ocx_cli, "ExecutorPoolBackend", pool_cls), \
                 mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
                 mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""):
             code, out, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "run", task_id,
-                                      "--project", "prepo", "--pool", "--json"], self.env)
+                                      "--project", "prepo", "--pool", "--json", *run_args], self.env)
         self.assertEqual(code, 0, err + out)
         with TaskStateMachine(self.db, self.st) as sm:
             return sm.get_task("prepo", task_id)
@@ -2013,17 +2083,94 @@ class PoolAliasCanonicalModelTests(_PoolRunCase):
         self.assertEqual((report.author_provider, report.verdict), ("anthropic", "approve"))
 
 
+class ExactlyOnceAliasTests(_PoolRunCase):
+    """R5-1: aliases expand exactly once (daily -> sonnet, never on to gpt-6.1-sol)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        models = self.tmp / "models.toml"
+        write_models_toml(models, '[aliases.aider]\ndaily = "sonnet"\nsonnet = "gpt-6.1-sol"\n')
+        self.env["OCX_MODELS_PATH"] = str(models)
+
+    def test_run_model_daily_resolves_once_to_sonnet(self) -> None:
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(resolve_model_for_harness("aider", "daily", custom=AIDER), "sonnet")
+            self.assertEqual(resolve_model_provider("aider", "daily", custom=AIDER)[0], "anthropic")
+        task = self.cut_and_run("t-daily", FakePool, run_args=("--model", "daily"))
+        self.assertEqual(task.model, "sonnet")
+        report, _ = self.review(task, "codex")
+        self.assertEqual((report.author_provider, report.verdict), ("anthropic", "approve"))
+
+    def test_cut_model_daily_then_run_stays_sonnet(self) -> None:
+        # The contract model was already resolved by 'pitloop cut'; run never expands it again.
+        self.assertEqual(self.cut_and_run("t-cut-daily", FakePool, cut_args=("--model", "daily")).model, "sonnet")
+
+    def test_raw_default_is_still_expanded_once(self) -> None:
+        # Aider's raw default 'sonnet' is expanded exactly once, to gpt-6.1-sol.
+        self.assertEqual(self.cut_and_run("t-default", FakePool).model, "gpt-6.1-sol")
+
+
+class PoolSingleWriterModelTests(_PoolRunCase):
+    """R5-2b: a nested run:inplace event, not a value comparison, decides who wrote the model."""
+
+    def nested_transition(self, task_id: str, model: str) -> None:
+        with TaskStateMachine(self.db, self.st) as sm:
+            sm.transition_task("prepo", task_id, "running", source="run:inplace", model=model, publish=False)
+
+    def test_nested_model_equal_to_the_old_value_is_preserved(self) -> None:
+        # Stored gpt-6.1-sol; the parent (no alias config) requests sonnet; the pane maps
+        # sonnet -> gpt-6.1-sol and records it. The parent must not write sonnet back.
+        case = self
+
+        class NestedPool(FakePool):
+            def launch(self, plan, *, task_id, **_kwargs):
+                case.assertEqual(plan.model, "claude-sonnet-5-5")  # the parent's own request
+                case.nested_transition(task_id, "gpt-6.1-sol")
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        task = self.cut_and_run("t-equal", NestedPool, cut_args=("--model", "gpt-6.1-sol"),
+                                run_args=("--model", "sonnet"))
+        self.assertEqual(task.model, "gpt-6.1-sol")
+
+    def test_nested_write_racing_the_parent_transition_is_caught_atomically(self) -> None:
+        # The nested run commits after launch() returned, right before the parent's write.
+        case = self
+        real_transition = TaskStateMachine.transition_task
+        fired: list[bool] = []
+
+        def transition(machine, project, task_id, to_state, **kwargs):
+            if kwargs.get("source") == "run:pool" and not fired:
+                fired.append(True)
+                case.nested_transition(task_id, "gpt-6.1-mini")
+            return real_transition(machine, project, task_id, to_state, **kwargs)
+
+        with mock.patch.object(TaskStateMachine, "transition_task", transition):
+            task = self.cut_and_run("t-race", FakePool)
+        self.assertEqual(fired, [True])
+        self.assertEqual(task.model, "gpt-6.1-mini")
+
+    def test_without_a_nested_event_the_parent_records_its_model(self) -> None:
+        task = self.cut_and_run("t-solo", FakePool, cut_args=("--model", "gpt-6.1-sol"), run_args=("--model", "sonnet"))
+        self.assertEqual(task.model, "claude-sonnet-5-5")
+        with TaskStateMachine(self.db, self.st) as sm:
+            sources = [row[0] for row in sm.connection.execute(
+                "SELECT source FROM task_events WHERE task_id = 't-solo' ORDER BY event_id")]
+        self.assertIn("run:pool", sources)
+        self.assertNotIn("run:inplace", sources)
+
+
 class PoolNestedModelTests(_PoolRunCase):
     """R4-1b: the parent keeps a concrete model the nested in-place run recorded."""
 
     def test_nested_executed_model_survives_the_parent(self) -> None:
-        db = self.db
+        db, st = self.db, self.st
 
         class NestedModelPool(FakePool):
             def launch(self, plan, *, task_id, **_kwargs):
-                with contextlib.closing(sqlite3.connect(db, timeout=5)) as conn:
-                    conn.execute("UPDATE tasks SET model = ? WHERE task_id = ?", ("gpt-6.1-mini", task_id))
-                    conn.commit()
+                # The nested in-place run records its launch (and model) as run:inplace.
+                with TaskStateMachine(db, st) as sm:
+                    sm.transition_task("prepo", task_id, "running", source="run:inplace",
+                                       model="gpt-6.1-mini", publish=False)
                 return SimpleNamespace(pane_id="p-9", message="launched")
 
         self.assertEqual(self.cut_and_run("t-nested", NestedModelPool).model, "gpt-6.1-mini")

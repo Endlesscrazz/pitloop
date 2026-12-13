@@ -1035,22 +1035,26 @@ class ExecutorPoolBackend(RuntimeBackend):
             plan_env.setdefault(name, value)
         # Manifests discovered through $PITLOOP_HARNESS_DIR must stay visible inside the pane,
         # or a harness the CLI/MCP accepted would not resolve where the worker launches.
-        harness_dir = (os.environ.get("PITLOOP_HARNESS_DIR") or "").strip()
-        if harness_dir:
-            plan_env.setdefault("PITLOOP_HARNESS_DIR", harness_dir)
+        # Manifests and model aliases must resolve the same in the pane as here: the nested
+        # run re-reads models.toml (aliases) and $PITLOOP_HARNESS_DIR (manifests).
+        for shared in ("PITLOOP_HARNESS_DIR", "OCX_MODELS_PATH"):
+            shared_value = (os.environ.get(shared) or "").strip()
+            if shared_value:
+                plan_env.setdefault(shared, shared_value)
         # The pane shell starts in its own working directory: relative paths would resolve
         # against it, not against ours, so forward them as absolute paths.
         if str(plan_env.get("PITLOOP_HARNESS_DIR") or "").strip():
             # default_manifest_dirs() reads $PITLOOP_HARNESS_DIR as ONE directory (not a path
             # list), so it is forwarded as that one directory, made absolute.
             plan_env["PITLOOP_HARNESS_DIR"] = absolute_path(str(plan_env["PITLOOP_HARNESS_DIR"]))
-        if str(plan_env.get("PITLOOP_PROFILES_PATH") or "").strip():
-            plan_env["PITLOOP_PROFILES_PATH"] = absolute_path(str(plan_env["PITLOOP_PROFILES_PATH"]))
+        for path_var in ("PITLOOP_PROFILES_PATH", "OCX_MODELS_PATH"):
+            if str(plan_env.get(path_var) or "").strip():
+                plan_env[path_var] = absolute_path(str(plan_env[path_var]))
         env_prefix = " ".join(
             f"{name}={shlex.quote(str(plan_env[name]))}"
             for name in (
                 "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH",
-                "PITLOOP_HARNESS_DIR",
+                "PITLOOP_HARNESS_DIR", "OCX_MODELS_PATH",
             )
             if str(plan_env.get(name) or "").strip()
         )

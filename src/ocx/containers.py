@@ -1646,7 +1646,7 @@ class ContainerBackend(RuntimeBackend):
         self.spec = ContainerSpec() if spec is None else spec
         self._runner = runner
         self._popen_fn = popen_fn
-        self._inspect_fn = inspect_fn or self._default_inspect
+        self._inspect_fn = inspect_fn  # None: run 'docker inspect' with the remaining budget
         self._inspect_interval_sec = inspect_interval_sec
         self.which = which
         self.now_fn = now_fn
@@ -1660,23 +1660,35 @@ class ContainerBackend(RuntimeBackend):
     def exec_runner(self) -> Callable[..., Any]:
         return subprocess.run if self._runner is None else self._runner
 
-    def _container_started(self, container_name: str) -> bool:
-        """Whether docker reports the container as really started (not just created)."""
+    def _inspect_state(self, container_name: str, remaining: float | None = None) -> str | None:
+        """'started', 'unstarted' (docker says created / never started), or None (unknown)."""
         try:
-            raw = self._inspect_fn(container_name)
+            if self._inspect_fn is not None:
+                raw = self._inspect_fn(container_name)
+            else:
+                if remaining is not None and remaining <= 0:
+                    return None
+                raw = self._default_inspect(container_name, timeout=5.0 if remaining is None else min(5.0, remaining))
         except Exception:
-            return False
+            return None
         parts = str(raw or "").strip().split()
         if len(parts) < 2:
-            return False
+            return None
         status, started_at = parts[0].lower(), parts[1]
-        return (status in CONTAINER_STARTED_STATUSES and bool(started_at)
-                and not started_at.startswith("0001-01-01"))
+        if status == "created" or started_at.startswith("0001-01-01"):
+            return "unstarted"
+        if status in CONTAINER_STARTED_STATUSES and started_at:
+            return "started"
+        return None
 
-    def _default_inspect(self, container_name: str) -> str | None:
+    def _container_started(self, container_name: str) -> bool:
+        """Whether docker reports the container as really started (not just created)."""
+        return self._inspect_state(container_name) == "started"
+
+    def _default_inspect(self, container_name: str, *, timeout: float = 5.0) -> str | None:
         result = subprocess.run(
             ["docker", "inspect", "-f", "{{.State.Status}} {{.State.StartedAt}}", container_name],
-            capture_output=True, text=True, timeout=5.0,
+            capture_output=True, text=True, timeout=timeout,
         )
         return result.stdout if result.returncode == 0 else None
 
@@ -1690,11 +1702,16 @@ class ContainerBackend(RuntimeBackend):
         (OSError) raises before on_launch. While it runs, 'docker inspect' is polled: once it
         reports the container started (status running/exited/dead with a real StartedAt),
         on_launch(pid) runs and the wait continues, so a later timeout still counts as
-        dispatched. If docker exits before inspect confirms, the exit code decides: 125/126/127
-        mean the container never started (no on_launch); any other code means it started and
-        finished quickly (on_launch). An injected runner starts and waits in one call:
-        on_launch runs after it returns, unless docker rejected the startup. Timeouts raise
-        subprocess.TimeoutExpired.
+        dispatched. A docker client that exits before inspect confirms counts as started
+        only if its exit code is >= 0, not 125/126/127, and inspect never reported the
+        container as unstarted (created, or StartedAt 0001-01-01); a signal-killed client
+        (negative code) never confirms.
+
+        The timeout is strict: inspect calls and polling sleeps are clamped to the remaining
+        budget, and a run that is not finished before the deadline raises
+        subprocess.TimeoutExpired (after on_launch, when it did start). An injected runner
+        starts and waits in one call: on_launch runs after it returns, unless docker rejected
+        the startup.
         """
         if self._runner is not None:
             result = self._runner(command, capture_output=True, text=True, timeout=timeout)
@@ -1729,29 +1746,49 @@ class ContainerBackend(RuntimeBackend):
                 command, process.returncode, captured.get("stdout", ""), captured.get("stderr", ""),
             )
 
-        try:
-            confirmed = False
-            while process.poll() is None:
-                if self._container_started(container_name):
-                    confirmed = True
-                    break
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(self._inspect_interval_sec)
-            if process.poll() is not None and not confirmed:
-                process.wait()
-                if on_launch is not None and process.returncode not in DOCKER_STARTUP_REJECT_CODES:
-                    on_launch(getattr(process, "pid", None))  # started, then exited quickly
-                return _finish()
-            if confirmed and on_launch is not None:
-                on_launch(getattr(process, "pid", None))
-            try:
-                process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+        def _timed_out() -> subprocess.TimeoutExpired:
+            if process.poll() is None:
                 process.kill()
                 process.wait()
-                _finish()
-                raise subprocess.TimeoutExpired(command, timeout) from None
+            _finish()
+            return subprocess.TimeoutExpired(command, timeout)
+
+        def _confirm() -> None:
+            if on_launch is not None:
+                on_launch(getattr(process, "pid", None))
+
+        try:
+            confirmed = False
+            reported_unstarted = False
+            while process.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                state = self._inspect_state(container_name, remaining)
+                if state == "started":
+                    confirmed = True
+                    break
+                if state == "unstarted":
+                    reported_unstarted = True
+                time.sleep(min(self._inspect_interval_sec, max(0.0, deadline - time.monotonic())))
+            if confirmed:
+                _confirm()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _timed_out()
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    raise _timed_out() from None
+                return _finish()
+            if process.poll() is None:
+                raise _timed_out()  # never confirmed and still running at the deadline
+            # The docker client exited before inspect confirmed a start.
+            code = process.returncode
+            if code >= 0 and code not in DOCKER_STARTUP_REJECT_CODES and not reported_unstarted:
+                _confirm()  # it started and finished quickly
+            if time.monotonic() >= deadline:
+                raise _timed_out()  # observed only after the budget ran out: never a success
             return _finish()
         except BaseException:
             if process.poll() is None:
