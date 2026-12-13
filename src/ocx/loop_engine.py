@@ -161,6 +161,8 @@ class GoalEnvelope:
     worker_watchdog_sec: float = 0.0
     max_session_pct: float | None = None
     max_weekly_pct: float | None = None
+    # The resolved watched hook files whose hash is hook_set_hash (empty: caller-supplied hash).
+    hook_paths: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -224,22 +226,139 @@ def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
-def compute_hook_set_hash(hook_paths: Sequence[Path]) -> str:
-    """Compute a deterministic SHA-256 over sorted (path, content-digest-or-missing)."""
+def _hook_file_digest(path_obj: Path) -> str:
+    """Content digest of one watched hook file, or a marker that never equals a real digest.
+
+    Unreadable files never raise and never reuse an earlier digest: the marker changes the
+    set hash, so a hook file made unreadable mid-run stops the loop (fail closed).
+    """
+    try:
+        if path_obj.is_file():
+            return hashlib.sha256(path_obj.read_bytes()).hexdigest()
+        if path_obj.exists():
+            return "<non-file>"
+        return "<missing>"
+    except OSError as error:
+        return f"<unreadable:{type(error).__name__}>"
+
+
+def compute_hook_set_hash(hook_paths: Sequence[Path | str]) -> str:
+    """Compute a deterministic SHA-256 over sorted (path, content-digest-or-marker)."""
     entries: list[tuple[str, Path]] = sorted(
         ((os.path.normpath(str(Path(p))), Path(p)) for p in hook_paths),
         key=lambda item: item[0],
     )
     outer = hashlib.sha256()
     for path_str, path_obj in entries:
-        if path_obj.is_file():
-            digest = hashlib.sha256(path_obj.read_bytes()).hexdigest()
-        elif path_obj.exists():
-            digest = "<non-file>"
-        else:
-            digest = "<missing>"
-        outer.update(f"{path_str}\0{digest}\n".encode("utf-8"))
+        outer.update(f"{path_str}\0{_hook_file_digest(path_obj)}\n".encode("utf-8"))
     return outer.hexdigest()
+
+
+# Project-level harness hook files a loop always watches (missing files hash as <missing>,
+# so a hook file that appears mid-run also stops the loop).
+DEFAULT_PROJECT_HOOK_FILES = (
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+    ".gemini/config/hooks.json",
+)
+
+
+def goal_hook_paths(raw_goal: dict[str, Any]) -> tuple[str, ...]:
+    """Read the optional goal.toml `hook_paths` list ([goal], [limits], or top level)."""
+    raw_value: Any = None
+    for section in (raw_goal.get("goal"), raw_goal.get("limits"), raw_goal):
+        if isinstance(section, dict) and "hook_paths" in section:
+            raw_value = section["hook_paths"]
+            break
+    if raw_value is None:
+        return ()
+    if not isinstance(raw_value, list) or not all(isinstance(p, str) and p.strip() for p in raw_value):
+        raise EnvelopeValidationError(f"hook_paths must be a list of non-empty strings, got {raw_value!r}")
+    return tuple(p.strip() for p in raw_value)
+
+
+def resolve_loop_hook_paths(
+    repo_root: Path | str,
+    *,
+    explicit: Sequence[Path | str] = (),
+    configured: Sequence[Path | str] = (),
+    include_defaults: bool = True,
+) -> tuple[str, ...]:
+    """Resolve --hook, goal `hook_paths`, and default project hook files into ONE sorted set.
+
+    Explicit paths resolve against the current directory; configured and default paths
+    resolve against repo_root. Explicit and configured hooks must exist and be readable at
+    startup (an unreadable or missing pinned hook is a typo or a tampered set, not a hook).
+    """
+    root = Path(repo_root).expanduser()
+    required: dict[str, Path] = {}
+    for raw_path in explicit:
+        candidate = Path(raw_path).expanduser()
+        required[os.path.normpath(os.path.abspath(candidate))] = candidate
+    for raw_path in configured:
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        required[os.path.normpath(os.path.abspath(candidate))] = candidate
+    for key, candidate in required.items():
+        digest = _hook_file_digest(candidate)
+        if digest.startswith("<"):
+            raise EnvelopeValidationError(
+                f"Pinned hook file {key} is {digest.strip('<>')}: every --hook and goal hook_paths "
+                "entry must be a readable file when the loop starts"
+            )
+    resolved = set(required)
+    if include_defaults:
+        for rel in DEFAULT_PROJECT_HOOK_FILES:
+            resolved.add(os.path.normpath(os.path.abspath(root / rel)))
+    return tuple(sorted(resolved))
+
+
+# Unattended loop workers run as supervised local subprocesses; no container backend exists.
+SUPPORTED_LOOP_ISOLATION = ("auto", "subprocess")
+LOOP_RUNTIME = "subprocess"
+
+
+def resolve_loop_runtime(isolation: str) -> str:
+    """The runtime a loop worker actually uses for an isolation setting (fail closed)."""
+    value = str(isolation or "").strip().lower()
+    if value not in SUPPORTED_LOOP_ISOLATION:
+        raise EnvelopeValidationError(
+            f"Unsupported isolation {isolation!r}: unattended loop workers currently run with "
+            f"subprocess isolation only (allowed: {', '.join(SUPPORTED_LOOP_ISOLATION)})"
+        )
+    return LOOP_RUNTIME
+
+
+# reported: a provider-reported USD figure; estimated: priced from tokens or output size;
+# zero_fixture: an explicit genuine $0 (fixture, or no paid call ran); unknown: no usable figure.
+COST_STATUSES = ("reported", "estimated", "zero_fixture", "unknown")
+_COST_STATUS_RANK = {"zero_fixture": 0, "reported": 1, "estimated": 2, "unknown": 3}
+
+
+def classify_operation_cost(result: Any) -> tuple[float, str, str | None]:
+    """Return (usd, cost_status, invalid_reason) for one worker or critic result.
+
+    A missing or None cost_usd is "unknown", never $0.00. Negative, non-finite, or
+    non-numeric costs, and unknown cost_status labels, are invalid (fail closed).
+    """
+    if not isinstance(result, dict):
+        return 0.0, "unknown", None
+    raw = result.get("cost_usd")
+    declared = result.get("cost_status")
+    if declared is not None and declared not in COST_STATUSES:
+        return 0.0, "unknown", f"invalid cost_status {declared!r}"
+    if raw is None:
+        return 0.0, "unknown", None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0, "unknown", f"non-numeric cost_usd {raw!r}"
+    usd = float(raw)
+    if not math.isfinite(usd) or usd < 0:
+        return 0.0, "unknown", f"invalid cost_usd {raw!r} (must be finite and >= 0)"
+    if declared == "zero_fixture" and usd != 0.0:
+        return usd, "unknown", f"cost_status zero_fixture with non-zero cost_usd {raw!r}"
+    return usd, str(declared or "reported"), None
 
 
 def is_autonomous_action_allowed(action_kind: str) -> bool:
@@ -472,6 +591,15 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
         raise EnvelopeValidationError("base_sha must be a non-empty string")
     if not isinstance(envelope.hook_set_hash, str) or not envelope.hook_set_hash.strip():
         raise EnvelopeValidationError("hook_set_hash must be a non-empty string")
+    if not isinstance(envelope.hook_paths, (tuple, list)) or not all(
+        isinstance(p, str) and p.strip() for p in envelope.hook_paths
+    ):
+        raise EnvelopeValidationError(
+            f"hook_paths must be a sequence of non-empty strings, got {envelope.hook_paths!r}"
+        )
+    if envelope.hook_paths and compute_hook_set_hash(envelope.hook_paths) != envelope.hook_set_hash:
+        raise EnvelopeValidationError("hook_set_hash does not match the watched hook_paths")
+    resolve_loop_runtime(envelope.isolation)
 
     for pct_name in ("max_session_pct", "max_weekly_pct"):
         pct = getattr(envelope, pct_name)
@@ -1267,6 +1395,21 @@ def run_unattended_loop(
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
         raise LoopBreakerTripped("Autonomous merge_to_main must never be allowed")
+    runtime = resolve_loop_runtime(envelope.isolation)
+    if critic_fn is None:
+        from .critic import should_run_critic
+
+        needs_critic = [t.task_id for t in envelope.tasks if should_run_critic(t.tier)[0]]
+        if needs_critic:
+            # Fail closed before any worker or merge: a Tier 2/3 task never merges unreviewed.
+            raise EnvelopeValidationError(
+                "critic_fn is required for Tier 2/3 tasks: " + ", ".join(needs_critic)
+            )
+    if hook_hash_fn is None and envelope.hook_paths:
+        watched = tuple(envelope.hook_paths)
+
+        def hook_hash_fn() -> str:
+            return compute_hook_set_hash(watched)
 
     get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
     run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
@@ -1299,6 +1442,24 @@ def run_unattended_loop(
     elapsed_active_sec = 0.0
     consecutive_failures = 0
     last_tick = float(clock())
+    # Worst cost certainty seen so far (None until an operation reports).
+    cost_status: str | None = None
+    unknown_cost_ops: list[str] = []
+    invalid_cost_reason: str | None = None
+
+    def _account_cost(result: Any, operation: str) -> None:
+        """Add a worker or critic cost; unknown and invalid costs are tracked, never zeroed."""
+        nonlocal spent_usd, cost_status, invalid_cost_reason
+        usd, status, invalid = classify_operation_cost(result)
+        if invalid is not None:
+            invalid_cost_reason = invalid_cost_reason or f"{operation}: {invalid}"
+            status = "unknown"
+        if status == "unknown":
+            unknown_cost_ops.append(operation)
+        if usd > 0:
+            spent_usd += usd
+        if cost_status is None or _COST_STATUS_RANK[status] > _COST_STATUS_RANK[cost_status]:
+            cost_status = status
 
     final_status: str | None = None
     stop_reason: str | None = None
@@ -1325,18 +1486,32 @@ def run_unattended_loop(
                 "stopped_wall_clock",
                 f"wall_clock_cap:{elapsed_active_sec:.1f}s>={envelope.wall_clock_sec:.1f}s",
             )
+        if invalid_cost_reason is not None:
+            breakers.record_hard_trip(
+                run_id, "goal", "invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300], get_now_iso(),
+            )
+            return ("stopped_invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300])
         if envelope.spend_cap_usd > 0 and spent_usd >= envelope.spend_cap_usd:
             return (
                 "stopped_spend_cap",
                 f"spend_cap:{spent_usd:.4f}>={envelope.spend_cap_usd:.4f}",
             )
+        if envelope.spend_cap_usd > 0 and unknown_cost_ops:
+            # The cap cannot be enforced on spend nobody reported: stop before more paid work.
+            breakers.record_hard_trip(
+                run_id, "goal", "unknown_cost", f"unknown_cost:{unknown_cost_ops[0]}"[:300], get_now_iso(),
+            )
+            return ("stopped_unknown_cost", f"unknown_cost:{unknown_cost_ops[0]}"[:300])
         if consecutive_failures >= envelope.max_consecutive_failures:
             return (
                 "paused_consecutive_failures",
                 f"consecutive_failures:{consecutive_failures}>={envelope.max_consecutive_failures}",
             )
         if hook_hash_fn is not None:
-            current_hash = hook_hash_fn()
+            try:
+                current_hash = hook_hash_fn()
+            except Exception as error:  # fail closed: an unhashable hook set is a changed one
+                current_hash = f"<hook_hash_error:{type(error).__name__}>"
             if current_hash != envelope.hook_set_hash:
                 breakers.record_hard_trip(
                     run_id,
@@ -1465,9 +1640,7 @@ def run_unattended_loop(
             reported_exec = worker_result.get("executor")
             if reported_exec and str(reported_exec) not in tried_executors:
                 tried_executors.append(str(reported_exec))
-            worker_cost = float(worker_result.get("cost_usd") or 0.0)
-            if worker_cost > 0:
-                spent_usd += worker_cost
+            _account_cost(worker_result, f"worker:{task.task_id}:round_{round_num}")
             now_iso = get_now_iso()
             _update_loop_progress(
                 conn,
@@ -1651,7 +1824,13 @@ def run_unattended_loop(
             _advance_clock()
             now_iso = get_now_iso()
 
-            if verify_result.get("test_integrity_failed"):
+            # Typed checks back up the flag: a missing boolean never downgrades a deleted or
+            # skipped test into an ordinary retry.
+            integrity_failed = bool(verify_result.get("test_integrity_failed")) or any(
+                isinstance(c, dict) and c.get("name") == "test_integrity" and not c.get("passed")
+                for c in (verify_result.get("checks") or ())
+            )
+            if integrity_failed:
                 reason = "test_integrity_violation: deleted or skipped test or weakened assertions"
                 breakers.record_hard_trip(
                     run_id, task.task_id, "test_integrity", reason, now_iso
@@ -1723,9 +1902,7 @@ def run_unattended_loop(
                         ),
                     }
                 _advance_clock()
-                critic_cost = float(critic_result.get("cost_usd") or 0.0)
-                if critic_cost > 0:
-                    spent_usd += critic_cost
+                _account_cost(critic_result, f"critic:{task.task_id}:round_{round_num}")
                 now_iso = get_now_iso()
                 _update_loop_progress(
                     conn,
@@ -1870,8 +2047,13 @@ def run_unattended_loop(
         if current_run is not None and current_run["status"] != "running":
             final_status = str(current_run["status"])
             stop_reason = current_run.get("stop_reason")
-        else:
+        elif len(merged_tasks) == len(envelope.tasks):
             final_status = "completed"
+        elif merged_tasks:
+            final_status = "completed_with_parked"
+        else:
+            # The scheduler finished, but nothing was verified and integrated.
+            final_status = "completed_all_parked"
 
     _update_loop_progress(
         conn,
@@ -1893,7 +2075,15 @@ def run_unattended_loop(
         "merged_tasks": merged_tasks,
         "parked_tasks": parked_tasks,
         "skipped_tasks": skipped_tasks,
+        "verified_merged_count": len(merged_tasks),
+        "parked_count": len(parked_tasks),
+        "skipped_count": len(skipped_tasks),
         "spent_usd": round(spent_usd, 6),
+        # No operation ran: nothing was spent, a genuine $0.
+        "cost_status": cost_status or "zero_fixture",
+        "unknown_cost_operations": list(unknown_cost_ops),
+        "isolation": envelope.isolation,
+        "runtime": runtime,
         "elapsed_active_sec": round(elapsed_active_sec, 6),
         "consecutive_failures": consecutive_failures,
         "stop_reason": stop_reason,

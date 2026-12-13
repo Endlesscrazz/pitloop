@@ -38,13 +38,39 @@ One record, written to the ledger at approval and never edited during the run.
 | Goal and task graph | none | Each task has a file scope, an acceptance command and its dependencies |
 | Wave branch | `wave/<goal>` | Never main or a production branch |
 | Wall-clock limit | 6 hours | Time while the machine sleeps does not count |
-| Spend cap | **required** | Tokens or API-equivalent cost. No default. |
+| Spend cap | **required** | Tokens or API-equivalent cost. No default. An inter-operation stop threshold; see "Spend cap and cost status" below. |
 | Fix rounds per task | 2 | Pinned on the task row at start |
 | Failed tasks in a row | 3 | Then the whole goal pauses |
-| Isolation | container if present | See section 6 |
+| Isolation | `auto` | `auto` or `subprocess`; both run workers as supervised subprocesses. Any other value (including `container`) is refused before launch. See section 6 |
 | Critic profile | from the profile | Pinned for the run; must be a different vendor from the author |
 | Base commit | resolved at approval | Review rules and checks are read from here |
-| Hook-set hash | computed at approval | A changed hook set stops the run |
+| Hook-set hash | computed at approval | Over `--hook` files, goal `hook_paths`, and the project's harness hook files. A changed hook set stops the run |
+
+### Spend cap and cost status
+
+The spend cap is an **inter-operation stop threshold**. Pitloop adds each worker's and critic's cost after the operation ends, and checks the total before the next one starts (a task, a retry, a critic call, or a merge). It cannot cap a single provider turn that is already running. Use your provider's billing limits for a hard ceiling.
+
+Each operation's cost carries a `cost_status`:
+
+| Status | Meaning | Effect under a positive spend cap |
+|---|---|---|
+| `reported` | The harness reported a USD figure | Counted |
+| `estimated` | Priced from reported tokens, or from output size for a priced model | Counted |
+| `zero_fixture` | An explicit, genuine $0 (a fixture, or no paid call ran) | Counted as $0 |
+| `unknown` | No usable figure (missing, `None`, or an unpriced model with no usage) | The run stops with `stopped_unknown_cost` before the next operation |
+
+A missing cost is never treated as $0.00. A negative, `NaN`, or infinite cost stops the run with `stopped_invalid_cost`. The run report and `loop start --execute` output show the worst `cost_status` seen.
+
+### Run dispositions
+
+| Status | Meaning | CLI exit code |
+|---|---|---|
+| `completed` | Every task was verified and merged onto the wave branch | 0 |
+| `completed_with_parked` | Some tasks merged; others parked or were skipped | 1 |
+| `completed_all_parked` | The scheduler finished, but no task was verified and merged | 1 |
+| `stopped_*` / `paused_*` | A goal-level guard stopped the run | 1 |
+
+The report and CLI summary also give `verified_merged_count`, `parked_count`, and `skipped_count`. A parked-only run is never reported as success.
 
 **Limits are pinned.** A config edit during a run changes nothing. An exhausted limit parks the work, and no retry flag clears it.
 
@@ -104,11 +130,11 @@ Notes:
 
 ## 6. Isolation and prompts
 
-- **Container first.** With a container runtime installed, each worker runs in a container.
-- **Worktree fallback.** Without one, a worker runs in a worktree with a command allowlist. Pitloop never runs a worker with all permissions bypassed in your own checkout.
+- **Subprocess isolation today.** Unattended loop workers run as supervised subprocesses, each in its own worktree. `loop start` prints and records `runtime=subprocess` before any worker launches. The container ruling (section 2, row 1) is not built for the loop yet, so `isolation = "container"` is refused before launch instead of silently running as a subprocess.
+- **Worktree only.** Pitloop never runs a worker with all permissions bypassed in your own checkout.
 - **No prompts, ever.** An unattended worker has its input closed. Anything that would need a prompt parks the task.
 - **Hooks are scoped.** A hook Pitloop installs does nothing outside a Pitloop run.
-- **The hook set is frozen.** Its hash is in the envelope. A task can edit hook files in its worktree; a changed hash stops the run before any changed hook executes.
+- **The hook set is frozen.** Pitloop resolves one watched set at launch: every `--hook` file, every goal `hook_paths` entry (relative to `repo_root`), and the project's `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, and `.gemini/config/hooks.json`. A pinned (`--hook` or `hook_paths`) file must be readable at launch. The set is re-hashed before every task, retry, critic call, and merge. An edited, deleted, newly created, or unreadable hook file stops the run with `stopped_hook_changed`.
 
 ---
 
@@ -185,6 +211,7 @@ pitloop decision undo --id N  # revert one decision made while away
 - A **fake agent** binary with queued responses, exit codes and side effects. The real loop runs against it as a subprocess.
 - An **injected clock**, so hour limits and cooldowns are tested without waiting.
 - **One test per breaker** that trips it, and one that proves it resets.
+- **Real-CLI guard proofs** (`tests/test_loop_cli_e2e.py`). `loop start --execute` runs with an external Python worker script launched through a custom harness. They prove: hook tampering stops the run, test-integrity violations stop at once while ordinary failures retry, unsupported isolation is refused, cost guards work, and the exit codes are correct.
 - A **live end-to-end run** on a small public task set before release.
 
 ---

@@ -74,6 +74,11 @@ def _make_task(
     )
 
 
+def _approve_critic(task: LoopTaskSpec, round_num: int) -> dict:
+    """A Tier 2 loop always has a critic; this one approves at a known $0 cost."""
+    return {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0}
+
+
 def _make_envelope(
     tasks: tuple[LoopTaskSpec, ...] | None = None,
     *,
@@ -593,7 +598,7 @@ class CircuitBreakerTests(unittest.TestCase):
             env,
             worker_fn=worker_fn,
             verify_fn=lambda t: {"passed": False, "summary": "no", "test_integrity_failed": False, "error_text": ""},
-            critic_fn=None,
+            critic_fn=_approve_critic,
             merge_fn=lambda t, b: (True, "ok"),
         )
         self.assertEqual(result["status"], "paused_consecutive_failures")
@@ -634,7 +639,7 @@ class CircuitBreakerTests(unittest.TestCase):
             env,
             worker_fn=lambda t, r, fb: (calls.append(r) or {"exit_code": 0, "cost_usd": 0.1, "tree_hash": env.base_sha}),
             verify_fn=lambda t: {"passed": False, "summary": "still broken", "test_integrity_failed": False, "error_text": "err"},
-            critic_fn=None,
+            critic_fn=_approve_critic,
             merge_fn=lambda t, b: (True, "ok"),
         )
         self.assertEqual(calls, [1])
@@ -661,7 +666,7 @@ class CircuitBreakerTests(unittest.TestCase):
             env,
             worker_fn=worker_fn,
             verify_fn=verify_fn,
-            critic_fn=None,
+            critic_fn=_approve_critic,
             merge_fn=lambda t, b: (True, "ok"),
         )
         self.assertEqual(calls, [1, 2])
@@ -724,7 +729,7 @@ class CircuitBreakerTests(unittest.TestCase):
             _make_envelope(goal_id="ti"),
             worker_fn=lambda t, r, fb: (calls_ti.append(r) or {"exit_code": 0, "cost_usd": 0.1, "tree_hash": f"h{r}"}),
             verify_fn=lambda t: {"passed": False, "summary": "deleted test", "test_integrity_failed": True, "error_text": ""},
-            critic_fn=None,
+            critic_fn=_approve_critic,
             merge_fn=lambda t, b: (True, "ok"),
         )
         self.assertEqual(calls_ti, [1])
@@ -807,7 +812,11 @@ class CircuitBreakerTests(unittest.TestCase):
             critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
             merge_fn=lambda t, b: (True, "merged"),
         )
-        self.assertEqual(res["status"], "completed")
+        # Partly parked is never plain success.
+        self.assertEqual(res["status"], "completed_with_parked")
+        self.assertEqual(res["verified_merged_count"], 1)
+        self.assertEqual(res["parked_count"], 1)
+        self.assertEqual(res["skipped_count"], 1)
         self.assertIn("task_a", res["parked_tasks"])
         self.assertEqual(res["merged_tasks"], ["task_b"])
         self.assertEqual(res["skipped_tasks"]["task_c"], "blocked_by_dependency:task_a")
@@ -819,7 +828,7 @@ class CircuitBreakerTests(unittest.TestCase):
         stored = get_loop_run(conn, res["run_id"])
         self.assertIsNotNone(stored)
         assert stored is not None
-        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["status"], "completed_with_parked")
 
         active_run_id = create_loop_run(conn, env, now_iso="2026-12-06T12:00:00Z")
         stopped = stop_loop_run(conn, active_run_id, "operator_requested", now_iso="2026-12-06T12:05:00Z")
@@ -870,7 +879,7 @@ class CircuitBreakerTests(unittest.TestCase):
             _make_envelope(goal_id="perm-loop"),
             worker_fn=lambda t, r, fb: {"exit_code": 1, "cost_usd": 0.05, "tree_hash": f"p{r}", "stderr": "permission denied"},
             verify_fn=lambda t: {"passed": True, "summary": "ok", "test_integrity_failed": False, "error_text": ""},
-            critic_fn=None,
+            critic_fn=_approve_critic,
             merge_fn=lambda t, b: (True, "ok"),
         )
         self.assertIn("permission_denial", perm_res["parked_tasks"]["t1"])
@@ -902,8 +911,8 @@ class CircuitBreakerTests(unittest.TestCase):
             critic_fn=lambda t, r: {"verdict": "approve", "blockers": [], "ask_findings": [], "summary": "ok", "cost_usd": 0.0},
             merge_fn=lambda t, b: (True, "ok"),
         )
-        # 2 fails -> 1 merge (streak=0) -> 2 fails (streak=2 < 3) => completed!
-        self.assertEqual(res["status"], "completed")
+        # 2 fails -> 1 merge (streak=0) -> 2 fails (streak=2 < 3) => finished, partly parked.
+        self.assertEqual(res["status"], "completed_with_parked")
         self.assertEqual(res["merged_tasks"], ["ok1"])
         self.assertEqual(res["consecutive_failures"], 2)
 

@@ -70,6 +70,11 @@ def _envelope(
     )
 
 
+def _approve_critic(task: LoopTaskSpec, round_num: int) -> dict[str, Any]:
+    """Tier 2 tasks need a critic (fail closed); this one approves at a known $0 cost."""
+    return {"verdict": "approve", "cost_usd": 0.0}
+
+
 class _Harness:
     """Deterministic fake worker, verifier, and merger that record every call."""
 
@@ -82,7 +87,9 @@ class _Harness:
 
     def worker(self, task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict[str, Any]:
         self.worker_calls.append((task.executor, round_num, feedback))
-        return dict(self.behavior.get(task.executor, self.default))
+        result = dict(self.behavior.get(task.executor, self.default))
+        result.setdefault("cost_usd", 0.0)  # fixtures spend nothing; a missing cost is unknown
+        return result
 
     def verify(self, task: LoopTaskSpec) -> dict[str, Any]:
         self.verified.append(task.executor)
@@ -99,7 +106,7 @@ class _Harness:
             worker_fn=self.worker,
             verify_fn=self.verify,
             merge_fn=self.merge,
-            **kwargs,
+            **{"critic_fn": _approve_critic, **kwargs},
         )
 
 
@@ -273,8 +280,8 @@ class FailoverFeedbackTests(unittest.TestCase):
         def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict[str, Any]:
             seen.append((task.executor, round_num, feedback))
             if task.executor == "claude" and round_num == 2:
-                return dict(QUOTA_429, tree_hash="tree-r2")
-            return {"exit_code": 0, "stdout": "done", "tree_hash": f"tree-{round_num}"}
+                return dict(QUOTA_429, tree_hash="tree-r2", cost_usd=0.0)
+            return {"exit_code": 0, "stdout": "done", "tree_hash": f"tree-{round_num}", "cost_usd": 0.0}
 
         critic_calls: list[tuple[str, int]] = []
 
@@ -285,8 +292,9 @@ class FailoverFeedbackTests(unittest.TestCase):
                     "verdict": "changes_requested",
                     "summary": "needs fixes",
                     "blockers": [{"category": "bug", "title": "UNIQUE-R1-FINDING-XYZ"}],
+                    "cost_usd": 0.0,
                 }
-            return {"verdict": "approve"}
+            return {"verdict": "approve", "cost_usd": 0.0}
 
         summary = run_unattended_loop(
             conn,
@@ -371,9 +379,9 @@ class WatchdogTests(unittest.TestCase):
             calls.append(round_num)
             if round_num <= stall_rounds:
                 now[0] += 120.0
-                return {"exit_code": 0, "stdout": "", **(worker_extra or {})}
+                return {"exit_code": 0, "stdout": "", "cost_usd": 0.0, **(worker_extra or {})}
             now[0] += 5.0
-            return {"exit_code": 0, "stdout": "done", "tree_hash": "tree-ok"}
+            return {"exit_code": 0, "stdout": "done", "tree_hash": "tree-ok", "cost_usd": 0.0}
 
         merged: list[str] = []
 
@@ -386,6 +394,7 @@ class WatchdogTests(unittest.TestCase):
             _envelope(watchdog=watchdog),
             worker_fn=worker,
             verify_fn=lambda task: {"passed": True},
+            critic_fn=_approve_critic,
             merge_fn=merge,
             clock=lambda: now[0],
         )
@@ -414,13 +423,14 @@ class WatchdogTests(unittest.TestCase):
 
         def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict[str, Any]:
             now[0] += 120.0
-            return {"exit_code": 0, "stdout": "work", "tree_hash": "tree-ok"}
+            return {"exit_code": 0, "stdout": "work", "tree_hash": "tree-ok", "cost_usd": 0.0}
 
         summary = run_unattended_loop(
             conn,
             _envelope(watchdog=60.0),
             worker_fn=worker,
             verify_fn=lambda task: {"passed": True},
+            critic_fn=_approve_critic,
             merge_fn=lambda task, branch: (True, "ok"),
             clock=lambda: now[0],
         )
@@ -433,9 +443,10 @@ class WatchdogTests(unittest.TestCase):
             conn,
             _envelope(watchdog=60.0),
             worker_fn=lambda task, round_num, feedback: {
-                "exit_code": 0, "stdout": "", **heartbeat(),
+                "exit_code": 0, "stdout": "", "cost_usd": 0.0, **heartbeat(),
             },
             verify_fn=lambda task: {"passed": True},
+            critic_fn=_approve_critic,
             merge_fn=lambda task, branch: (True, "ok"),
             clock=clock,
             **extra,
@@ -603,6 +614,7 @@ class ProactiveQuotaFailoverTests(unittest.TestCase):
             _quota_envelope(failover=("codex",), max_session_pct=80),
             worker_fn=worker,
             verify_fn=harness.verify,
+            critic_fn=_approve_critic,
             merge_fn=harness.merge,
             quota_check_fn=quota,
         )

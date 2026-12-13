@@ -200,7 +200,7 @@ def make_report(task, round_num, verdict, *, reviewer="codex", blockers=(), note
     from ocx.schema import CriticReport
 
     return CriticReport(
-        project=task.project, task_id=task.task_id, round_num=round_num, reviewer=reviewer, model="m",
+        project=task.project, task_id=task.task_id, round_num=round_num, reviewer=reviewer, model="gpt-test",
         base_sha="a" * 40, head_sha="b" * 40, verdict=verdict, blockers=tuple(blockers), notes=tuple(notes),
         summary=f"{verdict} in round {round_num}", duration_sec=0.1, created_at="2026-12-10T00:00:00+00:00",
     )
@@ -313,7 +313,7 @@ class LoopStartExecuteCliTests(ExecuteHarness):
         self.assertEqual(payload["parked_tasks"], {})
         loop_spy.assert_called_once()
         self.assertEqual(
-            sorted(loop_spy.call_args.kwargs), ["critic_fn", "merge_fn", "verify_fn", "worker_fn"],
+            sorted(loop_spy.call_args.kwargs), ["critic_fn", "hook_hash_fn", "merge_fn", "verify_fn", "worker_fn"],
         )
         self.assertEqual([call["task_id"] for call in backend.calls], ["t1"])
         self.assertEqual(self.git("show", "wave/test-exec:src/a.py"), "VALUE = 1")
@@ -321,8 +321,11 @@ class LoopStartExecuteCliTests(ExecuteHarness):
 
     def test_execute_parks_task_when_worker_makes_no_commit(self):
         code, payload, err, _ = self.execute(make_worker_backend(lambda plan, task_id, index: None))
-        # Exit code follows the loop status ("completed"), not whether every task merged.
-        self.assertEqual(code, 0, err + str(payload))
+        # A parked-only run is never success: explicit status and a non-zero exit code.
+        self.assertEqual(code, 1, err + str(payload))
+        self.assertEqual(payload["status"], "completed_all_parked")
+        self.assertEqual(payload["verified_merged_count"], 0)
+        self.assertEqual(payload["parked_count"], 1)
         self.assertEqual(payload["merged_tasks"], [])
         self.assertRegex(
             payload["parked_tasks"]["t1"], r"same_error|no_progress|fix_rounds_cap:verification_failed",
@@ -392,7 +395,8 @@ class LoopExecuteTier2CriticTests(ExecuteHarness):
             lambda plan, task_id, index: commit_file(plan.cwd, "src/a.py", "VALUE = 1\n"),
         )
         code, payload, err, _ = self.execute(backend, report_fn=fake_review)
-        self.assertEqual(code, 0, err + str(payload))
+        self.assertEqual(code, 1, err + str(payload))
+        self.assertEqual(payload["status"], "completed_all_parked")
         self.assertEqual(payload["merged_tasks"], [])
         self.assertEqual(payload["parked_tasks"]["t1"], "critic_ask_human")
         self.assertEqual(self.task_state("t1").state, "needs_you")
