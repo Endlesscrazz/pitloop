@@ -95,6 +95,26 @@ class OutcomeTests(unittest.TestCase):
                 self.assertIsNone(row['pass_rate'])
                 self.assertIsNone(row['first_pass_rate'])
 
+    def test_tier_three_failed_lane_does_not_beat_untried_prior(self):
+        for i in range(5):
+            self.task(f'failed-{i}', tier=3, state='failed')
+            self.task(f'pending-{i}', tier=3, lane='codex')
+        for has_pending in (True, False):
+            if not has_pending:
+                self.conn.execute("DELETE FROM tasks WHERE executor='codex'")
+            for floor in (0, 5):
+                with self.subTest(pending=has_pending, min_parity_runs=floor):
+                    route = suggest_route(self.conn, tier=3, min_parity_runs=floor)
+                    self.assertEqual(route.recommended, 'codex')
+                    self.assertTrue(route.metrics['fallback'])
+                    self.assertIsNone(route.metrics['winner'])
+                    self.assertIn('Fallback: no resolved evidence for codex', route.reason)
+                    self.assertEqual(route.metrics['claude']['success_rate'], 0.0)
+                    self.assertIsNone(route.metrics['codex']['success_rate'])
+                    self.assertIsNone(route.metrics['codex']['empirical_score'])
+                    self.assertEqual(route.metrics['codex']['ucb_bonus'], 0.0)
+                    self.assertEqual(route.metrics['codex']['pending_count'], 5 if has_pending else 0)
+
     def test_independent_round_one_round_two_and_tier_one(self):
         self.task('first', rounds=1, verified=True)
         self.task('second', rounds=2, verified=True)

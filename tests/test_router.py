@@ -148,7 +148,9 @@ class RouteTests(LedgerTests):
         self.assertEqual(result.metrics["codex"]["unknown_count"], 2)
         self.assertEqual(result.metrics["claude"]["avg_reviews"], 2)
         self.assertEqual(result.metrics["claude"]["success_rate"], 0)
-        self.assertEqual(result.recommended, "claude")
+        self.assertEqual(result.recommended, "codex")
+        self.assertTrue(result.metrics["fallback"])
+        self.assertIsNone(result.metrics["winner"])
 
     def test_legacy_launch_can_supply_missing_lane(self):
         self.legacy_run("task-001", lane=None)

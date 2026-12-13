@@ -336,8 +336,8 @@ def suggest_route(
         )
     else:
         ucb_map = {
-            l: metrics[l]["empirical_score"] + (metrics[l]["ucb_bonus"] if min_parity_runs > 0 else 0.0)
-            for l in lanes if metrics[l]["n_runs"] > 0
+            l: metrics[l]["score"] + (metrics[l]["ucb_bonus"] if min_parity_runs > 0 else 0.0)
+            for l in lanes
         }
         best_ucb = max(ucb_map.values())
         winners = [l for l in ucb_map if abs(ucb_map[l] - best_ucb) < 1e-12]
@@ -347,6 +347,11 @@ def suggest_route(
             f"{scope}: {total_runs} parity runs; {scores_str}. "
             f"Score = 0.55 * success rate + 0.30 * inverse review cost + 0.15 * token efficiency; selects {recommended}."
         )
+
+    fallback = metrics[recommended]["n_runs"] == 0
+    if fallback and total_runs > 0:
+        confidence = "low"
+        reason = f"Fallback: no resolved evidence for {recommended}; neutral prior applies. {reason}"
 
     # Auto-escalation: if chosen profile bucket has n >= min_bucket_samples and pass rate < threshold, bump 1 rung.
     escalated = False
@@ -386,8 +391,8 @@ def suggest_route(
     metrics.update({
         "scope": scope,
         "project_runs": resolved_count(project_runs),
-        "fallback": total_runs == 0,
-        "winner": recommended if total_runs > 0 and not exploration else None,
+        "fallback": fallback,
+        "winner": recommended if not fallback and not exploration else None,
         "escalation_samples": len(bucket_runs),
         "total_runs": total_runs,
         "tier": tier,
