@@ -41,7 +41,7 @@ One record, written to the ledger at approval and never edited during the run.
 | Spend cap | **required** | Tokens or API-equivalent cost. No default. An inter-operation stop threshold; see "Spend cap and cost status" below. |
 | Fix rounds per task | 2 | Pinned on the task row at start |
 | Failed tasks in a row | 3 | Then the whole goal pauses |
-| Isolation | `auto` | `auto` or `subprocess`; both run workers as supervised subprocesses. Any other value (including `container`) is refused before launch. See section 6 |
+| Isolation | `auto` | `auto` or `subprocess`; both run workers as supervised subprocesses. Any other value (including `container`, `""`, or whitespace) is refused before launch. The resolved `runtime` is stored with the run before the first worker starts. See section 6 |
 | Critic profile | from the profile | Pinned for the run; must be a different vendor from the author |
 | Base commit | resolved at approval | Review rules and checks are read from here |
 | Hook-set hash | computed at approval | Over `--hook` files, goal `hook_paths`, and the project's harness hook files. A changed hook set stops the run |
@@ -57,9 +57,11 @@ Each operation's cost carries a `cost_status`:
 | `reported` | The harness reported a USD figure | Counted |
 | `estimated` | Priced from reported tokens, or from output size for a priced model | Counted |
 | `zero_fixture` | An explicit, genuine $0 (a fixture, or no paid call ran) | Counted as $0 |
-| `unknown` | No usable figure (missing, `None`, or an unpriced model with no usage) | The run stops with `stopped_unknown_cost` before the next operation |
+| `unknown` | No usable figure: a missing or `null` cost, no or empty (`{}`, all-zero) token usage, an unpriced model, or a declared `cost_status = "unknown"` | The run stops with `stopped_unknown_cost` at once |
 
-A missing cost is never treated as $0.00. A negative, `NaN`, or infinite cost stops the run with `stopped_invalid_cost`. The run report and `loop start --execute` output show the worst `cost_status` seen.
+A missing cost is never treated as $0.00, and Pitloop never guesses a worker's cost from prompt or output size. A declared `cost_status` in the harness output is kept. Critic costs come from the critic's own output (for example Claude's `total_cost_usd`) and travel on the review report. The one exception is a Codex critic: `codex exec` runs it in plain-text mode, which reports no usage, so a priced Codex model gets a size estimate labelled `estimated`.
+
+Cost guards run at the accounting boundary, straight after each worker or critic returns. A negative, `NaN`, or infinite cost stops the run with `stopped_invalid_cost`; an over-cap total stops it with `stopped_spend_cap`; an unknown cost under a positive USD cap stops it with `stopped_unknown_cost`. This happens before a retry, a park, a critic "ask", or a merge, so a final-round failure cannot hide the stop. A quota-only run (`spend_cap_usd = 0` with a quota cap) records `unknown` and continues. The run report and `loop start --execute` output show the worst `cost_status` seen.
 
 ### Run dispositions
 
@@ -134,7 +136,9 @@ Notes:
 - **Worktree only.** Pitloop never runs a worker with all permissions bypassed in your own checkout.
 - **No prompts, ever.** An unattended worker has its input closed. Anything that would need a prompt parks the task.
 - **Hooks are scoped.** A hook Pitloop installs does nothing outside a Pitloop run.
-- **The hook set is frozen.** Pitloop resolves one watched set at launch: every `--hook` file, every goal `hook_paths` entry (relative to `repo_root`), and the project's `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, and `.gemini/config/hooks.json`. A pinned (`--hook` or `hook_paths`) file must be readable at launch. The set is re-hashed before every task, retry, critic call, and merge. An edited, deleted, newly created, or unreadable hook file stops the run with `stopped_hook_changed`.
+- **The hook set is frozen.** Pitloop resolves one watched set at launch: every `--hook` (alias `--hook-paths`) file, every goal `hook_paths` entry (relative to `repo_root`), and the project's `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, and `.gemini/config/hooks.json`. Every file in the set must be readable at launch; only a default file may be absent. A directory or an unreadable file at a hook path is refused before launch.
+- **Task worktrees are watched too.** The same default files, and relative goal `hook_paths`, inside every task worktree must match their content at the base commit (or stay absent). Pitloop records that baseline at launch.
+- **When the checks run.** The repo set and the worktree hooks are re-checked before every task, retry, critic call, and merge. An edited, deleted, newly created, or unreadable hook file stops the run with `stopped_hook_changed`. This includes a worker editing a hook file in its own worktree. A task whose own scope changes a hook file therefore stops the run by design.
 
 ---
 

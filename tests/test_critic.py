@@ -17,7 +17,7 @@ from ocx.critic import (
     save_critic_review, select_critic_family, should_run_critic,
     AUTO_COMPACT_THRESHOLD_CHARS, extract_prior_blockers, filter_excluded_blockers,
     is_non_code_diff_compaction_enabled, latest_non_error_review, next_effective_round,
-    extract_cli_review_envelope, resolve_executed_model_id,
+    extract_cli_review_envelope, resolve_executed_model_id, MeteredCriticReport,
 )
 from ocx.schema import CriticFinding, CriticReport, ManagedTask, SQLITE_DDL
 
@@ -677,6 +677,80 @@ class ReviewRunnerTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.runner.return_value.stdout = json.dumps(payload)
                 self.assertEqual(self.run_review().verdict, expected)
+
+
+class CriticCostMeteringTests(unittest.TestCase):
+    """run_critic_review carries the critic's own cost; it never guesses a structured critic's spend."""
+
+    def setUp(self):
+        model_path_patch = patch("ocx.profile_models.default_models_path", return_value=None)
+        model_path_patch.start()
+        self.addCleanup(model_path_patch.stop)
+        self.runner = Mock(return_value=subprocess.CompletedProcess(
+            args=["fixture-critic"], returncode=0, stdout=json.dumps(response_payload()), stderr="",
+        ))
+
+    def run_review(self, **changes):
+        arguments = {
+            "base_sha": "base-sha", "head_sha": "head-sha", "diff_text": DIFF,
+            "round_num": 1, "runner": self.runner, "now_iso": NOW,
+        }
+        arguments.update(changes)
+        task = arguments.pop("task", managed_task(executor="codex"))
+        return run_critic_review(task, **arguments)
+
+    def claude_envelope(self, **fields):
+        return json.dumps({"type": "result", "result": json.dumps(response_payload()),
+                           "modelUsage": {"claude-sonnet-5-5": {}}, **fields})
+
+    def test_claude_reported_cost_is_carried_on_the_report(self):
+        self.runner.return_value.stdout = self.claude_envelope(total_cost_usd=0.42)
+        report = self.run_review()
+        self.assertIsInstance(report, MeteredCriticReport)
+        self.assertIsInstance(report, CriticReport)
+        self.assertEqual((report.cost_usd, report.cost_status), (0.42, "reported"))
+        self.assertNotIn("cost_usd", report.to_dict(), "metering never changes stored reviews")
+
+    def test_claude_usage_tokens_are_estimated(self):
+        self.runner.return_value.stdout = self.claude_envelope(usage={"input_tokens": 1000000, "output_tokens": 0})
+        report = self.run_review()
+        self.assertEqual(report.cost_status, "estimated")
+        self.assertAlmostEqual(report.cost_usd, 3.0)
+
+    def test_claude_without_cost_or_usage_is_unknown(self):
+        for fields in ({}, {"total_cost_usd": None}, {"usage": {}}):
+            with self.subTest(fields=fields):
+                self.runner.return_value.stdout = self.claude_envelope(**fields)
+                report = self.run_review()
+                self.assertEqual(report.verdict, "approve")
+                self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
+
+    def test_invalid_reported_cost_passes_through_for_the_loop_to_reject(self):
+        self.runner.return_value.stdout = self.claude_envelope(total_cost_usd=-1.5)
+        report = self.run_review()
+        self.assertEqual((report.cost_usd, report.cost_status), (-1.5, "reported"))
+
+    def test_codex_plain_text_critic_gets_a_labelled_size_estimate(self):
+        report = self.run_review(task=managed_task(executor="claude"))
+        self.assertEqual(report.reviewer, "codex")
+        self.assertEqual(report.cost_status, "estimated")
+        self.assertGreater(report.cost_usd, 0)
+
+    def test_reviews_that_never_ran_a_model_cost_zero(self):
+        refused = self.run_review(task=managed_task(executor="claude"), reviewer="claude", enforce_opposite_vendor=True)
+        self.assertEqual(refused.verdict, "error")
+        self.assertEqual((refused.cost_usd, refused.cost_status), (0.0, "zero_fixture"))
+        too_large = self.run_review(max_diff_chars=10)
+        self.assertEqual((too_large.cost_usd, too_large.cost_status), (0.0, "zero_fixture"))
+        self.runner.side_effect = FileNotFoundError("claude")
+        missing = self.run_review()
+        self.assertEqual((missing.cost_usd, missing.cost_status), (0.0, "zero_fixture"))
+
+    def test_timed_out_review_cost_is_unknown(self):
+        self.runner.side_effect = subprocess.TimeoutExpired(["claude"], 1)
+        report = self.run_review()
+        self.assertEqual(report.verdict, "error")
+        self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
 
 
 class ReviewContextTests(unittest.TestCase):

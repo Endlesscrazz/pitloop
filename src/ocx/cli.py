@@ -151,8 +151,12 @@ from .loop_engine import (
     LoopBreakerTripped,
     compute_hook_set_hash,
     goal_hook_paths,
+    harness_usage_cost,
     resolve_loop_hook_paths,
     resolve_loop_runtime,
+    snapshot_worktree_hook_baseline,
+    worktree_hook_drift,
+    worktree_hook_rel_paths,
     get_loop_run,
     list_loop_runs,
     load_goal_envelope_toml,
@@ -1087,7 +1091,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--goal", dest="goal_file", required=True, type=lambda v: Path(v).expanduser(), help="Path to goal.toml envelope")
             l_start.add_argument("--spend", dest="spend_cap_usd", type=float, default=None, help="Required spend cap in USD (overrides goal.toml)")
             l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
-            l_start.add_argument("--hook", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable)")
+            l_start.add_argument("--hook", "--hook-paths", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable; --hook-paths is an alias)")
             l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. codex,gemini)")
             l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
@@ -6362,173 +6366,18 @@ def _headless_loop_argv(plan: Any, workdir: Path) -> tuple[str, ...]:
     return headless
 
 
-def _find_cost_value(node: Any, depth: int = 0) -> float | None:
-    if depth > 4:
-        return None
-    if isinstance(node, dict):
-        for key in ("total_cost_usd", "cost_usd", "costUSD"):
-            value = node.get(key)
-            # Negative or non-finite figures are returned as-is so the loop rejects them
-            # (fail closed) instead of silently falling back to an estimate.
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
-        for value in node.values():
-            found = _find_cost_value(value, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(node, list):
-        for value in node:
-            found = _find_cost_value(value, depth + 1)
-            if found is not None:
-                return found
-    return None
-
-
-def _find_usage_tokens(node: Any, depth: int = 0) -> dict[str, int] | None:
-    if depth > 4:
-        return None
-    if isinstance(node, dict):
-        if isinstance(node.get("input_tokens"), int) or isinstance(node.get("output_tokens"), int):
-            return {
-                "input_tokens": int(node.get("input_tokens") or 0),
-                "cache_create_tokens": int(node.get("cache_creation_input_tokens") or 0),
-                "cache_read_tokens": int(node.get("cache_read_input_tokens") or node.get("cached_input_tokens") or 0),
-                "output_tokens": int(node.get("output_tokens") or 0),
-            }
-        for value in node.values():
-            found = _find_usage_tokens(value, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(node, list):
-        for value in node:
-            found = _find_usage_tokens(value, depth + 1)
-            if found is not None:
-                return found
-    return None
-
-
-def _int_field(node: dict[str, Any], *names: str) -> int:
-    for name in names:
-        value = node.get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return int(value)
-    return 0
-
-
-def _codex_usage_cost(documents: list[Any], model: str | None) -> float | None:
-    """Sum codex exec --json turn.completed usage. input_tokens includes the cached share."""
-    totals = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-    seen = False
-    for doc in documents:
-        if not isinstance(doc, dict) or doc.get("type") != "turn.completed":
-            continue
-        usage = doc.get("usage")
-        if not isinstance(usage, dict):
-            continue
-        seen = True
-        cached = _int_field(usage, "cached_input_tokens")
-        totals["input_tokens"] += max(0, _int_field(usage, "input_tokens") - cached)
-        totals["cache_read_tokens"] += cached
-        totals["output_tokens"] += _int_field(usage, "output_tokens")
-    return estimate_weighted_cost_usd(model, **totals) if seen else None
-
-
-def _gemini_usage_cost(documents: list[Any], model: str | None) -> float | None:
-    """Price gemini/agy --output-format json stats (per-model tokens, or usageMetadata)."""
-    total = 0.0
-    seen = False
-    for doc in documents:
-        if not isinstance(doc, dict):
-            continue
-        stats = doc.get("stats")
-        models = stats.get("models") if isinstance(stats, dict) else None
-        if isinstance(models, dict):
-            for name, entry in models.items():
-                tokens = entry.get("tokens") if isinstance(entry, dict) else None
-                if not isinstance(tokens, dict):
-                    continue
-                seen = True
-                cached = _int_field(tokens, "cached")
-                total += estimate_weighted_cost_usd(
-                    str(name) or model,
-                    input_tokens=max(0, _int_field(tokens, "prompt", "input") - cached),
-                    cache_read_tokens=cached,
-                    output_tokens=_int_field(tokens, "candidates", "output") + _int_field(tokens, "thoughts"),
-                )
-            continue
-        meta = doc.get("usageMetadata") or doc.get("usage")
-        if isinstance(meta, dict) and any(
-            key in meta for key in ("promptTokenCount", "candidatesTokenCount")
-        ):
-            seen = True
-            cached = _int_field(meta, "cachedContentTokenCount")
-            total += estimate_weighted_cost_usd(
-                model,
-                input_tokens=max(0, _int_field(meta, "promptTokenCount") - cached),
-                cache_read_tokens=cached,
-                output_tokens=_int_field(meta, "candidatesTokenCount") + _int_field(meta, "thoughtsTokenCount"),
-            )
-    return round(total, 8) if seen else None
-
-
-# Model families tokens.estimate_weighted_cost_usd prices; any other model has no rate card.
-_PRICED_MODEL_FAMILIES = ("opus", "fable", "sonnet", "haiku", "gpt", "o3", "o4", "codex", "gemini")
-
-
-def _model_is_priced(model: str | None) -> bool:
-    name = (model or "").lower()
-    return any(family in name for family in _PRICED_MODEL_FAMILIES)
-
-
-def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str) -> float | None:
-    """The USD figure of _worker_cost_report (None when the cost is unknown)."""
+def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str = "") -> Any:
+    """The cost_usd figure of _worker_cost_report (None when the cost is unknown)."""
     return _worker_cost_report(stdout, model=model, prompt_text=prompt_text)[0]
 
 
-def _worker_cost_report(stdout: str, *, model: str | None, prompt_text: str) -> tuple[float | None, str]:
-    """Return (cost_usd, cost_status) from a worker's output; never a silent $0.00.
+def _worker_cost_report(stdout: str, *, model: str | None, prompt_text: str = "") -> tuple[Any, str]:
+    """Return (cost_usd, cost_status) from a worker's structured output (loop_engine.harness_usage_cost).
 
-    Order: explicit cost field (claude total_cost_usd) -> "reported" ("zero_fixture" when a
-    $0 figure is labelled so); codex JSONL usage, gemini/agy stats, claude-style usage
-    tokens -> "estimated"; then a rough prompt/output size estimate -> "estimated" for a
-    priced model family, or (None, "unknown") when the model has no rate card.
+    A declared cost_status is kept; a missing or null cost without positive token usage is
+    (None, "unknown"). Nothing is estimated from prompt or output size.
     """
-    documents: list[Any] = []
-    text = (stdout or "").strip()
-    if text:
-        try:
-            documents.append(json.loads(text))
-        except ValueError:
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        documents.append(json.loads(line))
-                    except ValueError:
-                        continue
-    for doc in reversed(documents):
-        cost = _find_cost_value(doc)
-        if cost is not None:
-            zero_fixture = cost == 0.0 and isinstance(doc, dict) and doc.get("cost_status") == "zero_fixture"
-            return cost, "zero_fixture" if zero_fixture else "reported"
-    for parser in (_codex_usage_cost, _gemini_usage_cost):
-        cost = parser(documents, model)
-        if cost is not None:
-            return cost, "estimated"
-    totals = {"input_tokens": 0, "cache_create_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-    seen = False
-    for doc in documents:
-        usage = _find_usage_tokens(doc)
-        if usage is not None:
-            seen = True
-            for key, value in usage.items():
-                totals[key] += value
-    if not seen:
-        if not _model_is_priced(model):
-            return None, "unknown"
-        totals["input_tokens"] = max(1, len(prompt_text) // 4)
-        totals["output_tokens"] = len(stdout or "") // 4
-    return estimate_weighted_cost_usd(model, **totals), "estimated"
+    return harness_usage_cost(stdout, model=model)
 
 
 def _git_ok(cwd: Path, *args: str) -> bool:
@@ -7015,20 +6864,18 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         diff_text = frame_text = ""
 
         def _critic_cost() -> dict[str, Any]:
-            """Estimated from the reviewed text; unknown when the review ran but left no report."""
+            """The critic's own metering (provider-reported first); never a text-length guess.
+
+            The loop engine classifies the figure, so a negative or non-finite provider cost
+            stops the run instead of being dropped.
+            """
             if report is None and not review_started:
                 return dict(no_spend)  # failed before any model call
-            if report is None or not _model_is_priced(report.model):
+            status = getattr(report, "cost_status", None) if report is not None else None
+            if status is None:
+                # The review ran but left no metered report: its spend is unknown.
                 return {"cost_usd": None, "cost_status": "unknown"}
-            critic_text = report.summary + "".join(f"{i.title}{i.detail}" for i in (*report.blockers, *report.notes))
-            return {
-                "cost_usd": estimate_weighted_cost_usd(
-                    report.model,
-                    input_tokens=(len(diff_text) + len(frame_text)) // 4 + 1500,
-                    output_tokens=len(critic_text) // 4 + 200,
-                ),
-                "cost_status": "estimated",
-            }
+            return {"cost_usd": getattr(report, "cost_usd", None), "cost_status": status}
 
         try:
             # A failover may have switched vendor; the critic must be the opposite of the actual worker.
@@ -7220,9 +7067,28 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
 
     watched_hooks = tuple(getattr(envelope, "hook_paths", ()) or ())
+    worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
+
+    def _task_worktrees() -> list[tuple[str, Path]]:
+        found: list[tuple[str, Path]] = []
+        for spec in envelope.tasks:
+            row = machine.get_task(project, spec.task_id)
+            path = Path(row.worktree) if row is not None and row.worktree else default_worktree_path(repo_root, spec.task_id)
+            if path.is_dir():
+                found.append((spec.task_id, path))
+        return found
 
     def hook_hash_fn() -> str:
-        """Re-hash the exact hook set pinned at startup; edits, deletions, unreadable files all differ."""
+        """Re-hash the pinned hook set, and hold every task worktree's hook files to the base.
+
+        Edits, deletions, creations, and unreadable files all change the result, in the
+        repo-level set or inside any task worktree, so the loop stops before the next
+        launch, retry, review, or merge.
+        """
+        for task_id, worktree in _task_worktrees():
+            drift = worktree_hook_drift(worktree, worktree_baseline)
+            if drift:
+                return f"<worktree_hook_changed:{task_id}:{drift[0]}>"
         return compute_hook_set_hash(watched_hooks)
 
     return {
@@ -7233,8 +7099,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
 
 _SPEND_CAP_SEMANTICS = (
     "inter-operation stop threshold on reported/estimated usage: checked before each next "
-    "operation, cannot cap one in-flight provider turn; unknown cost stops the run; use "
-    "provider billing limits for a hard ceiling"
+    "operation, cannot cap one in-flight provider turn; with a positive USD cap, an unknown "
+    "cost stops the run; use provider billing limits for a hard ceiling"
 )
 
 
@@ -7277,6 +7143,10 @@ def _loop(arguments: argparse.Namespace) -> int:
             configured=goal_hook_paths(raw_toml),
         )
         hook_hash = compute_hook_set_hash(hook_paths)
+        # Task worktrees are cut from base_sha: their hook files must stay as they are there.
+        worktree_baseline = snapshot_worktree_hook_baseline(
+            repo_root, base_sha, worktree_hook_rel_paths(goal_hook_paths(raw_toml)),
+        )
         envelope = load_goal_envelope_toml(
             goal_path,
             spend_cap_usd=arguments.spend_cap_usd,
@@ -7286,7 +7156,7 @@ def _loop(arguments: argparse.Namespace) -> int:
             max_session_pct=getattr(arguments, "max_session_pct", None),
             max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
         )
-        overrides: dict[str, Any] = {"hook_paths": hook_paths}
+        overrides: dict[str, Any] = {"hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline}
         if getattr(arguments, "failover", None) is not None:
             overrides["failover_executors"] = tuple(
                 item.strip() for item in arguments.failover.split(",")
@@ -7312,6 +7182,7 @@ def _loop(arguments: argparse.Namespace) -> int:
             "max_consecutive_failures": envelope.max_consecutive_failures,
             "hook_set_hash": envelope.hook_set_hash,
             "hook_paths": list(envelope.hook_paths),
+            "worktree_hook_paths": [rel for rel, _ in envelope.worktree_hook_baseline],
             "isolation": envelope.isolation,
             "runtime": runtime,
             "spend_cap_semantics": _SPEND_CAP_SEMANTICS,

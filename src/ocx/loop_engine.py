@@ -13,8 +13,10 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
+import stat
 import time
 import tomllib
 from typing import Any
@@ -163,6 +165,8 @@ class GoalEnvelope:
     max_weekly_pct: float | None = None
     # The resolved watched hook files whose hash is hook_set_hash (empty: caller-supplied hash).
     hook_paths: tuple[str, ...] = ()
+    # (relative path, digest at base_sha) for hook files every task worktree must keep unchanged.
+    worktree_hook_baseline: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -226,20 +230,33 @@ def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
+HOOK_MISSING = "<missing>"
+
+
 def _hook_file_digest(path_obj: Path) -> str:
     """Content digest of one watched hook file, or a marker that never equals a real digest.
 
-    Unreadable files never raise and never reuse an earlier digest: the marker changes the
-    set hash, so a hook file made unreadable mid-run stops the loop (fail closed).
+    Only a genuinely absent file is "<missing>". A directory, a special file, or an
+    unreadable file gets its own marker; nothing raises and nothing reuses an earlier
+    digest, so a hook made unreadable mid-run changes the set hash (fail closed).
     """
     try:
-        if path_obj.is_file():
-            return hashlib.sha256(path_obj.read_bytes()).hexdigest()
-        if path_obj.exists():
-            return "<non-file>"
-        return "<missing>"
+        st = os.stat(path_obj)
+    except (FileNotFoundError, NotADirectoryError):
+        return HOOK_MISSING
     except OSError as error:
         return f"<unreadable:{type(error).__name__}>"
+    if not stat.S_ISREG(st.st_mode):
+        return "<non-file:IsADirectoryError>" if stat.S_ISDIR(st.st_mode) else "<non-file>"
+    try:
+        with open(path_obj, "rb") as stream:
+            return hashlib.sha256(stream.read()).hexdigest()
+    except OSError as error:
+        return f"<unreadable:{type(error).__name__}>"
+
+
+def _is_hook_marker(digest: str) -> bool:
+    return digest.startswith("<")
 
 
 def compute_hook_set_hash(hook_paths: Sequence[Path | str]) -> str:
@@ -303,7 +320,7 @@ def resolve_loop_hook_paths(
         required[os.path.normpath(os.path.abspath(candidate))] = candidate
     for key, candidate in required.items():
         digest = _hook_file_digest(candidate)
-        if digest.startswith("<"):
+        if _is_hook_marker(digest):
             raise EnvelopeValidationError(
                 f"Pinned hook file {key} is {digest.strip('<>')}: every --hook and goal hook_paths "
                 "entry must be a readable file when the loop starts"
@@ -311,8 +328,66 @@ def resolve_loop_hook_paths(
     resolved = set(required)
     if include_defaults:
         for rel in DEFAULT_PROJECT_HOOK_FILES:
-            resolved.add(os.path.normpath(os.path.abspath(root / rel)))
+            key = os.path.normpath(os.path.abspath(root / rel))
+            digest = _hook_file_digest(Path(key))
+            # An absent optional default is fine; an existing one must be a readable file,
+            # so an unreadable placeholder never becomes the approved baseline.
+            if _is_hook_marker(digest) and digest != HOOK_MISSING:
+                raise EnvelopeValidationError(
+                    f"Default hook file {key} exists but is {digest.strip('<>')}: fix or remove it "
+                    "before starting the loop"
+                )
+            resolved.add(key)
     return tuple(sorted(resolved))
+
+
+def worktree_hook_rel_paths(configured: Sequence[str] = ()) -> tuple[str, ...]:
+    """Hook files watched inside every task worktree: the harness defaults plus relative goal hook_paths."""
+    rels = set(DEFAULT_PROJECT_HOOK_FILES)
+    for raw_path in configured:
+        candidate = str(raw_path).strip()
+        if candidate and not Path(candidate).expanduser().is_absolute():
+            rels.add(posixpath.normpath(candidate))
+    return tuple(sorted(rels))
+
+
+def snapshot_worktree_hook_baseline(
+    repo_root: Path | str, base_sha: str, rel_paths: Sequence[str],
+) -> tuple[tuple[str, str], ...]:
+    """Expected digest of each worktree hook file at the approved base commit ("<missing>" if absent).
+
+    A task worktree is cut from this base, so any other content in a worktree is a hook
+    change made during the run.
+    """
+    import subprocess
+
+    baseline: list[tuple[str, str]] = []
+    for rel in sorted(set(rel_paths)):
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "blob", f"{base_sha}:{rel}"],
+            capture_output=True, timeout=30.0,
+        )
+        if res.returncode == 0:
+            baseline.append((rel, hashlib.sha256(res.stdout).hexdigest()))
+            continue
+        listed = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-tree", "--name-only", base_sha, "--", rel],
+            capture_output=True, text=True, timeout=30.0,
+        )
+        if listed.returncode != 0 or listed.stdout.strip():
+            # Present at base but not a readable blob (e.g. a directory or a bad object).
+            raise EnvelopeValidationError(
+                f"Cannot baseline worktree hook {rel} at {base_sha[:12]}: "
+                f"{(res.stderr or b'').decode('utf-8', 'replace').strip() or 'not a file'}"
+            )
+        baseline.append((rel, HOOK_MISSING))
+    return tuple(baseline)
+
+
+def worktree_hook_drift(worktree: Path | str, baseline: Sequence[tuple[str, str]]) -> list[str]:
+    """Relative hook paths in a task worktree whose content differs from the approved baseline."""
+    root = Path(worktree)
+    return [rel for rel, expected in baseline if _hook_file_digest(root / rel) != expected]
 
 
 # Unattended loop workers run as supervised local subprocesses; no container backend exists.
@@ -335,6 +410,195 @@ def resolve_loop_runtime(isolation: str) -> str:
 # zero_fixture: an explicit genuine $0 (fixture, or no paid call ran); unknown: no usable figure.
 COST_STATUSES = ("reported", "estimated", "zero_fixture", "unknown")
 _COST_STATUS_RANK = {"zero_fixture": 0, "reported": 1, "estimated": 2, "unknown": 3}
+
+
+# Model families tokens.estimate_weighted_cost_usd prices; any other model has no rate card.
+_PRICED_MODEL_FAMILIES = ("opus", "fable", "sonnet", "haiku", "gpt", "o3", "o4", "codex", "gemini")
+_COST_KEYS = ("total_cost_usd", "cost_usd", "costUSD")
+
+
+def model_is_priced(model: str | None) -> bool:
+    name = (model or "").lower()
+    return any(family in name for family in _PRICED_MODEL_FAMILIES)
+
+
+def _json_documents(text: str) -> list[Any]:
+    """Every top-level JSON value in harness output (one document, JSONL, or text with objects)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        return [json.loads(text)]
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    documents: list[Any] = []
+    position = 0
+    while (start := text.find("{", position)) != -1:
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            position = start + 1
+            continue
+        documents.append(value)
+        position = end
+    return documents
+
+
+def _find_cost_field(node: Any, depth: int = 0) -> tuple[bool, Any, dict[str, Any] | None]:
+    """(found, raw value, holder) for the first non-null cost field; invalid values are returned as-is."""
+    if depth > 4:
+        return False, None, None
+    if isinstance(node, dict):
+        for key in _COST_KEYS:
+            if node.get(key) is not None:
+                return True, node[key], node
+        children: Any = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
+        return False, None, None
+    for child in children:
+        found = _find_cost_field(child, depth + 1)
+        if found[0]:
+            return found
+    return False, None, None
+
+
+def _positive_tokens(node: dict[str, Any], *names: str) -> int:
+    for name in names:
+        value = node.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return int(value)
+    return 0
+
+
+def _codex_token_cost(documents: list[Any], model: str | None) -> float | None:
+    """Price codex exec --json turn.completed usage; input_tokens includes the cached share."""
+    totals = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+    for doc in documents:
+        usage = doc.get("usage") if isinstance(doc, dict) and doc.get("type") == "turn.completed" else None
+        if not isinstance(usage, dict):
+            continue
+        cached = _positive_tokens(usage, "cached_input_tokens")
+        totals["input_tokens"] += max(0, _positive_tokens(usage, "input_tokens") - cached)
+        totals["cache_read_tokens"] += cached
+        totals["output_tokens"] += _positive_tokens(usage, "output_tokens")
+    if not any(totals.values()):
+        return None  # absent or empty usage ({} or all zero) is not a measurement
+    from .tokens import estimate_weighted_cost_usd
+
+    return estimate_weighted_cost_usd(model, **totals)
+
+
+def _gemini_token_cost(documents: list[Any], model: str | None) -> tuple[float | None, bool]:
+    """Price gemini/agy json stats; returns (cost, every priced model was known)."""
+    from .tokens import estimate_weighted_cost_usd
+
+    total, seen, priced = 0.0, False, True
+    for doc in documents:
+        if not isinstance(doc, dict):
+            continue
+        stats = doc.get("stats")
+        models = stats.get("models") if isinstance(stats, dict) else None
+        entries: list[tuple[str | None, int, int, int]] = []
+        if isinstance(models, dict):
+            for name, entry in models.items():
+                tokens = entry.get("tokens") if isinstance(entry, dict) else None
+                if isinstance(tokens, dict):
+                    cached = _positive_tokens(tokens, "cached")
+                    entries.append((
+                        str(name) or model, max(0, _positive_tokens(tokens, "prompt", "input") - cached), cached,
+                        _positive_tokens(tokens, "candidates", "output") + _positive_tokens(tokens, "thoughts"),
+                    ))
+        else:
+            meta = doc.get("usageMetadata") or doc.get("usage")
+            if isinstance(meta, dict) and any(k in meta for k in ("promptTokenCount", "candidatesTokenCount")):
+                cached = _positive_tokens(meta, "cachedContentTokenCount")
+                entries.append((
+                    model, max(0, _positive_tokens(meta, "promptTokenCount") - cached), cached,
+                    _positive_tokens(meta, "candidatesTokenCount") + _positive_tokens(meta, "thoughtsTokenCount"),
+                ))
+        for name, fresh, cached, output in entries:
+            if not (fresh or cached or output):
+                continue
+            seen = True
+            priced = priced and model_is_priced(name)
+            total += estimate_weighted_cost_usd(
+                name, input_tokens=fresh, cache_read_tokens=cached, output_tokens=output,
+            )
+    return (round(total, 8) if seen else None), priced
+
+
+def _find_usage_tokens(node: Any, depth: int = 0) -> dict[str, int] | None:
+    if depth > 4:
+        return None
+    if isinstance(node, dict):
+        if isinstance(node.get("input_tokens"), int) or isinstance(node.get("output_tokens"), int):
+            return {
+                "input_tokens": _positive_tokens(node, "input_tokens"),
+                "cache_create_tokens": _positive_tokens(node, "cache_creation_input_tokens"),
+                "cache_read_tokens": _positive_tokens(node, "cache_read_input_tokens", "cached_input_tokens"),
+                "output_tokens": _positive_tokens(node, "output_tokens"),
+            }
+        children: Any = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        found = _find_usage_tokens(child, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def harness_usage_cost(stdout: str, *, model: str | None) -> tuple[Any, str]:
+    """Return (cost_usd, cost_status) from a harness's own output; never a silent $0.00.
+
+    1. A non-null cost field (total_cost_usd, cost_usd, costUSD) is used as-is, with its
+       declared cost_status when present (so a $0 labelled "unknown" stays unknown), else
+       "reported". Negative or non-finite figures pass through for the loop to reject.
+    2. Positive token usage (codex turn.completed, gemini/agy stats, claude-style usage) on
+       a priced model is "estimated".
+    3. Anything else (no output, a null cost, empty or all-zero usage, an unpriced model)
+       is (None, "unknown").
+    """
+    documents = _json_documents(stdout)
+    for doc in reversed(documents):
+        found, raw, holder = _find_cost_field(doc)
+        if not found:
+            continue
+        declared = (holder or {}).get("cost_status")
+        if declared is None and isinstance(doc, dict):
+            declared = doc.get("cost_status")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            raw = float(raw)
+        return raw, "reported" if declared is None else declared
+    if any(isinstance(doc, dict) and doc.get("cost_status") == "unknown" for doc in documents):
+        return None, "unknown"
+    if not model_is_priced(model):
+        gemini_cost, gemini_priced = _gemini_token_cost(documents, model)
+        if gemini_cost is not None and gemini_priced:
+            return gemini_cost, "estimated"
+        return None, "unknown"
+    codex_cost = _codex_token_cost(documents, model)
+    if codex_cost is not None:
+        return codex_cost, "estimated"
+    gemini_cost, gemini_priced = _gemini_token_cost(documents, model)
+    if gemini_cost is not None:
+        return (gemini_cost, "estimated") if gemini_priced else (None, "unknown")
+    totals = {"input_tokens": 0, "cache_create_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+    for doc in documents:
+        usage = _find_usage_tokens(doc)
+        if usage is not None:
+            for key, value in usage.items():
+                totals[key] += value
+    if any(totals.values()):
+        from .tokens import estimate_weighted_cost_usd
+
+        return estimate_weighted_cost_usd(model, **totals), "estimated"
+    return None, "unknown"
 
 
 def classify_operation_cost(result: Any) -> tuple[float, str, str | None]:
@@ -442,7 +706,13 @@ def load_goal_envelope_toml(
 
     max_fix_rounds = _pick("max_fix_rounds", DEFAULT_MAX_FIX_ROUNDS)
     max_consecutive_failures = _pick("max_consecutive_failures", DEFAULT_MAX_CONSECUTIVE_FAILURES)
-    isolation = str(_pick("isolation", "auto")).strip() or "auto"
+    raw_isolation = _pick("isolation")
+    if raw_isolation is None:
+        isolation = "auto"  # only an absent key defaults; "" or "   " is rejected by validation
+    elif isinstance(raw_isolation, str):
+        isolation = raw_isolation
+    else:
+        raise EnvelopeValidationError(f"isolation must be a string, got {raw_isolation!r}")
     raw_critic = _pick("critic_profile")
     critic_profile = str(raw_critic).strip() if raw_critic else None
 
@@ -599,6 +869,15 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
         )
     if envelope.hook_paths and compute_hook_set_hash(envelope.hook_paths) != envelope.hook_set_hash:
         raise EnvelopeValidationError("hook_set_hash does not match the watched hook_paths")
+    baseline = envelope.worktree_hook_baseline
+    if not isinstance(baseline, (tuple, list)) or not all(
+        isinstance(item, (tuple, list)) and len(item) == 2
+        and all(isinstance(part, str) and part for part in item)
+        for item in baseline
+    ):
+        raise EnvelopeValidationError(
+            f"worktree_hook_baseline must be (path, digest) pairs, got {baseline!r}"
+        )
     resolve_loop_runtime(envelope.isolation)
 
     for pct_name in ("max_session_pct", "max_weekly_pct"):
@@ -1209,7 +1488,10 @@ def create_loop_run(
     validate_goal_envelope(envelope)
     ts = now_iso if now_iso is not None else _now_iso()
     run_id = f"loop-{envelope.goal_id}-{uuid.uuid4().hex[:8]}"
-    envelope_json = json.dumps(envelope.to_dict(), sort_keys=True)
+    # The resolved runtime is durable before any worker launches, even if one crashes early.
+    envelope_json = json.dumps(
+        {**envelope.to_dict(), "runtime": resolve_loop_runtime(envelope.isolation)}, sort_keys=True,
+    )
     with _write_tx(conn):
         conn.execute(
             """INSERT INTO loop_runs (
@@ -1473,19 +1755,8 @@ def run_unattended_loop(
             elapsed_active_sec += delta
         return elapsed_active_sec
 
-    def _check_goal_guards() -> tuple[str, str] | None:
-        current_row = get_loop_run(conn, run_id)
-        if current_row is not None and current_row["status"] != "running":
-            return (
-                str(current_row["status"]),
-                str(current_row["stop_reason"] or "stopped_manual"),
-            )
-        _advance_clock()
-        if elapsed_active_sec >= envelope.wall_clock_sec:
-            return (
-                "stopped_wall_clock",
-                f"wall_clock_cap:{elapsed_active_sec:.1f}s>={envelope.wall_clock_sec:.1f}s",
-            )
+    def _cost_guard() -> tuple[str, str] | None:
+        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now."""
         if invalid_cost_reason is not None:
             breakers.record_hard_trip(
                 run_id, "goal", "invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300], get_now_iso(),
@@ -1502,6 +1773,24 @@ def run_unattended_loop(
                 run_id, "goal", "unknown_cost", f"unknown_cost:{unknown_cost_ops[0]}"[:300], get_now_iso(),
             )
             return ("stopped_unknown_cost", f"unknown_cost:{unknown_cost_ops[0]}"[:300])
+        return None
+
+    def _check_goal_guards() -> tuple[str, str] | None:
+        current_row = get_loop_run(conn, run_id)
+        if current_row is not None and current_row["status"] != "running":
+            return (
+                str(current_row["status"]),
+                str(current_row["stop_reason"] or "stopped_manual"),
+            )
+        _advance_clock()
+        if elapsed_active_sec >= envelope.wall_clock_sec:
+            return (
+                "stopped_wall_clock",
+                f"wall_clock_cap:{elapsed_active_sec:.1f}s>={envelope.wall_clock_sec:.1f}s",
+            )
+        cost_hit = _cost_guard()
+        if cost_hit is not None:
+            return cost_hit
         if consecutive_failures >= envelope.max_consecutive_failures:
             return (
                 "paused_consecutive_failures",
@@ -1650,6 +1939,13 @@ def run_unattended_loop(
                 consecutive_failures=consecutive_failures,
                 now_iso=now_iso,
             )
+            # Enforced at the accounting boundary: a final-round failure or a park below
+            # can never end the run as "completed_*" with this cost stop unrecorded.
+            cost_hit = _cost_guard()
+            if cost_hit is not None:
+                final_status, stop_reason = cost_hit
+                halted_mid_task = True
+                break
 
             exit_code = worker_result.get("exit_code")
             stdout = str(worker_result.get("stdout") or "")
@@ -1912,6 +2208,12 @@ def run_unattended_loop(
                     consecutive_failures=consecutive_failures,
                     now_iso=now_iso,
                 )
+                # Before an "ask" park or any verdict handling: the cost stop wins.
+                cost_hit = _cost_guard()
+                if cost_hit is not None:
+                    final_status, stop_reason = cost_hit
+                    halted_mid_task = True
+                    break
 
                 ask_findings = critic_result.get("ask_findings") or []
                 if ask_findings:

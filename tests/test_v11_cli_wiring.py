@@ -184,25 +184,28 @@ def make_worker_backend(script, *, cost=None, output=None):
                 "executor": plan.executor, "wait": wait, "argv": plan.argv,
             })
             script(plan, task_id, index)
-            if cost is None and output is None:
-                return Handle(0)
             if output is not None:
                 payload = "import sys; sys.stdout.write(%r)" % output
-            else:
+            elif cost is not None:
                 payload = "import json; print(json.dumps({'total_cost_usd': %r, 'result': 'ok'}))" % cost
+            else:
+                # A fixture worker reports a genuine $0: a missing cost would be "unknown".
+                payload = "import json; print(json.dumps({'total_cost_usd': 0.0, 'cost_status': 'zero_fixture'}))"
             self._popen([sys.executable, "-c", payload], cwd=plan.cwd, env=plan.env)
             return Handle(None)
 
     return FakeWorkerBackend
 
 
-def make_report(task, round_num, verdict, *, reviewer="codex", blockers=(), notes=()):
-    from ocx.schema import CriticReport
+def make_report(task, round_num, verdict, *, reviewer="codex", blockers=(), notes=(), cost_usd=0.01):
+    from ocx.critic import MeteredCriticReport
 
-    return CriticReport(
+    # A metered report, as run_critic_review returns: the loop needs the critic's own cost.
+    return MeteredCriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num, reviewer=reviewer, model="gpt-test",
         base_sha="a" * 40, head_sha="b" * 40, verdict=verdict, blockers=tuple(blockers), notes=tuple(notes),
         summary=f"{verdict} in round {round_num}", duration_sec=0.1, created_at="2026-12-10T00:00:00+00:00",
+        cost_usd=cost_usd, cost_status="reported",
     )
 
 
@@ -312,9 +315,9 @@ class LoopStartExecuteCliTests(ExecuteHarness):
         self.assertEqual(payload["merged_tasks"], ["t1"])
         self.assertEqual(payload["parked_tasks"], {})
         loop_spy.assert_called_once()
-        self.assertEqual(
-            sorted(loop_spy.call_args.kwargs), ["critic_fn", "hook_hash_fn", "merge_fn", "verify_fn", "worker_fn"],
-        )
+        callbacks = loop_spy.call_args.kwargs
+        for name in ("worker_fn", "verify_fn", "critic_fn", "merge_fn", "hook_hash_fn"):
+            self.assertTrue(callable(callbacks.get(name)), f"{name} must be wired and callable")
         self.assertEqual([call["task_id"] for call in backend.calls], ["t1"])
         self.assertEqual(self.git("show", "wave/test-exec:src/a.py"), "VALUE = 1")
         self.assertEqual(self.git("rev-parse", main_branch), main_before, "main must stay untouched")
@@ -644,12 +647,13 @@ class LoopExecuteHelperTests(unittest.TestCase):
         usage_only = '{"usage": {"input_tokens": 1000000, "output_tokens": 100000}}'
         self.assertAlmostEqual(_estimate_worker_cost_usd(usage_only, model="sonnet", prompt_text="p"), 4.5, places=6)
 
-    def test_text_fallback_only_without_structured_usage(self):
-        from ocx.cli import _estimate_worker_cost_usd
+    def test_no_size_guess_without_structured_usage(self):
+        from ocx.cli import _worker_cost_report
 
+        # All-zero or empty usage and plain text are not measurements: the cost is unknown.
         structured = '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'
-        self.assertEqual(_estimate_worker_cost_usd(structured, model="gpt", prompt_text="x" * 40000), 0.0)
-        self.assertGreater(_estimate_worker_cost_usd("plain", model="gpt", prompt_text="x" * 40000), 0)
+        self.assertEqual(_worker_cost_report(structured, model="gpt", prompt_text="x" * 40000), (None, "unknown"))
+        self.assertEqual(_worker_cost_report("plain", model="gpt", prompt_text="x" * 40000), (None, "unknown"))
 
     def plan(self, argv):
         from ocx.schema import LaunchPlan
@@ -673,7 +677,7 @@ class LoopExecuteHelperTests(unittest.TestCase):
             self.assertFalse([t for t in argv if "prompt-interactive" in t or t in ("-i",)], argv)
             self.assertIn("--prompt=do it", argv)
 
-    def test_cost_is_parsed_from_json_then_tokens_then_size(self):
+    def test_cost_is_parsed_from_json_then_tokens_never_size(self):
         from ocx.cli import _estimate_worker_cost_usd
 
         self.assertEqual(
@@ -686,7 +690,7 @@ class LoopExecuteHelperTests(unittest.TestCase):
             '{"usage": {"input_tokens": 1000000, "output_tokens": 0}}', model="sonnet", prompt_text="p",
         )
         self.assertAlmostEqual(by_tokens, 3.0)
-        self.assertGreater(_estimate_worker_cost_usd("plain text output", model="sonnet", prompt_text="x" * 4000), 0)
+        self.assertIsNone(_estimate_worker_cost_usd("plain text output", model="sonnet", prompt_text="x" * 4000))
 
 
 class LoopExecuteSupervisionTests(ExecuteHarness):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -814,6 +814,43 @@ def _is_model_not_found_error(text: str) -> bool:
     return re.search(r"model.*not[_ ]found|unknown model|invalid model|deprecated model|model.*does not exist|unsupported model", text, re.IGNORECASE) is not None
 
 
+@dataclass(frozen=True)
+class MeteredCriticReport(CriticReport):
+    """A CriticReport that also carries what the review cost.
+
+    cost_status is one of reported | estimated | zero_fixture | unknown (see
+    loop_engine.COST_STATUSES); the loop rejects negative or non-finite cost_usd values.
+    Metering is not part of to_dict(), so stored reviews and receipts are unchanged.
+    """
+
+    cost_usd: Any = None
+    cost_status: str = "unknown"
+
+
+def _critic_cost(
+    reviewer: str, model: str | None, *, invoked: bool, stdout: str, prompt: str, cli_text: str,
+) -> tuple[Any, str]:
+    """Provider-reported cost first, then positive token usage; never a silent $0.00.
+
+    A review that never started a model call is a genuine $0. Codex runs critics in plain
+    text mode (`codex exec` without --json), which has no usage channel, so a priced Codex
+    model falls back to a prompt/output size estimate labelled "estimated". Every other
+    critic without a usable figure is "unknown".
+    """
+    if not invoked:
+        return 0.0, "zero_fixture"
+    from .loop_engine import harness_usage_cost, model_is_priced
+
+    cost, status = harness_usage_cost(stdout, model=model)
+    if cost is None and status == "unknown" and reviewer == "codex" and stdout.strip() and model_is_priced(model):
+        from .tokens import estimate_weighted_cost_usd
+
+        return estimate_weighted_cost_usd(
+            model, input_tokens=max(1, len(prompt) // 4), output_tokens=len(cli_text) // 4,
+        ), "estimated"
+    return cost, status
+
+
 def run_critic_review(
     task: ManagedTask, *args: Any, attempt_id: int | None = None,
     contract_fingerprint: str | None = None, **kwargs: Any,
@@ -882,7 +919,7 @@ def _run_critic_review_unbound(
         author_spec, _ = resolve_harness_spec(task.executor, custom=custom_harnesses)
         reviewer_spec, _ = resolve_harness_spec(chosen_reviewer, custom=custom_harnesses)
         if author_spec.family == reviewer_spec.family:
-            return CriticReport(
+            return MeteredCriticReport(
                 project=task.project, task_id=task.task_id, round_num=round_num,
                 reviewer=chosen_reviewer, model=chosen_model, base_sha=base_sha,
                 head_sha=head_sha, verdict="error", blockers=(), notes=(),
@@ -895,6 +932,7 @@ def _run_critic_review_unbound(
                 created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
                 override_reason=override_reason,
                 review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
+                cost_usd=0.0, cost_status="zero_fixture",
             )
     worktree = Path(task.worktree or task.repo_root)
     expected_files = tuple(changed_files) if changed_files else ()
@@ -925,7 +963,7 @@ def _run_critic_review_unbound(
             mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path,
         )
     except CriticError as error:
-        return CriticReport(
+        return MeteredCriticReport(
             project=task.project, task_id=task.task_id, round_num=round_num,
             reviewer=chosen_reviewer, model=chosen_model, base_sha=base_sha,
             head_sha=head_sha, verdict="error", blockers=(), notes=(),
@@ -933,6 +971,7 @@ def _run_critic_review_unbound(
             created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
             override_reason=override_reason,
             review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
+            cost_usd=0.0, cost_status="zero_fixture",
         )
     template_has_prompt = (
         chosen_reviewer in registry
@@ -963,6 +1002,8 @@ def _run_critic_review_unbound(
     model_for_record: str | None = chosen_model
     observed_model: str | None = None
     cli_text = ""
+    critic_stdout = ""
+    invoked = False  # True once a critic process ran (and may have spent)
     try:
         if len(effective_diff) > max_diff_chars:
             raise CriticError(
@@ -981,7 +1022,9 @@ def _run_critic_review_unbound(
             run_kwargs["input"] = prompt
             run_kwargs["start_new_session"] = True
         result = exec_runner(command, **run_kwargs)
+        invoked = True  # a launch failure (OSError) ran no model; a returned process may have spent
         cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+        critic_stdout = result.stdout or ""
         fallback = False
         if (result.returncode != 0 and chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
                 and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
@@ -990,6 +1033,7 @@ def _run_critic_review_unbound(
                                            mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path)
             result = exec_runner(command, **run_kwargs)
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+            critic_stdout = result.stdout or ""
             model_for_record = "auto"
             fallback = result.returncode == 0
         response_text, observed_model = extract_cli_review_envelope(
@@ -1034,6 +1078,7 @@ def _run_critic_review_unbound(
                 ),
             )
     except subprocess.TimeoutExpired:
+        invoked = True  # the model ran until the timeout: its cost is unknown
         verdict = "error"
         downgraded_count = 0
         blockers = ()
@@ -1051,7 +1096,11 @@ def _run_critic_review_unbound(
     recorded_model = resolve_executed_model_id(
         chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
     )
-    return CriticReport(
+    cost_usd, cost_status = _critic_cost(
+        chosen_reviewer, recorded_model, invoked=invoked, stdout=critic_stdout,
+        prompt=prompt, cli_text=cli_text,
+    )
+    return MeteredCriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
         reviewer=chosen_reviewer, model=recorded_model, base_sha=base_sha,
         head_sha=head_sha, verdict=verdict, blockers=blockers, notes=notes,
@@ -1059,6 +1108,7 @@ def _run_critic_review_unbound(
         created_at=created_at, override_reason=override_reason,
         reviewed_files=reviewed_files,
         review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=downgraded_count,
+        cost_usd=cost_usd, cost_status=cost_status,
     )
 
 
