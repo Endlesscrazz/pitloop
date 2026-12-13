@@ -2924,16 +2924,18 @@ def _receipt_ownership(receipt_target: Path) -> Iterator[None]:
         yield
         return
     lock_path = receipt_target.with_name(receipt_target.name + ".lock")
+    handle = None
     try:
         receipt_target.parent.mkdir(parents=True, exist_ok=True)
         handle = open(lock_path, "a+b")
-    except OSError:
-        # The receipt location is unusable, so the receipt write itself fails and goes
-        # through the normal receipt-failure path; there is no write to protect.
-        yield
-        return
-    with handle:
         _receipt_fcntl.flock(handle.fileno(), _receipt_fcntl.LOCK_EX)
+    except OSError as error:
+        # No exclusive ownership means no publication: fail closed through the same
+        # receipt-failure handling as an unwritable receipt.
+        if handle is not None:
+            handle.close()
+        raise _ReceiptWriteFailed(error) from error
+    with handle:
         try:
             yield
         finally:
@@ -3061,44 +3063,49 @@ def _publish_gate_evidence(
                 command=command, project=task.project, task_id=task.task_id,
             )
 
-    with _receipt_ownership(receipt_target):
-        try:
-            updated = machine.transition_task(
-                task.project, task.task_id, to_state, source=source, reason=reason,
-                expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
-                publish_evidence=[evidence] if evidence is not None else (),
-                publish=False, **transition_kwargs,
-            )
-        except StaleAttemptError:  # includes StaleContractError: genuinely stale, retire it
-            restore_receipt()
-            retire()
-            raise
-        except _ReceiptWriteFailed as failure:
-            restore_receipt()
-            error = failure.args[0] if failure.args else failure
-            detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
-            block(detail)
-            record_diagnostic(
-                "receipt_persistence_failed", detail, command=command, project=task.project,
-                task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
-            )
-            kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
-            raise EvidencePersistenceError(
-                f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
-            ) from error
-        except BaseException as error:
-            # A current-contract failure (an illegal transition, a failed commit): undo this
-            # run's receipt write and keep its row as the newest, blocking result, so an older
-            # pass or approval can never be resurrected.
-            restore_receipt()
-            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
-                block(f"{type(error).__name__}: {error}")
-                record_diagnostic(
-                    "evidence_publication_failed", f"{type(error).__name__}: {error}", command=command,
-                    project=task.project, task_id=task.task_id,
-                    extra={"evidence": list(evidence) if evidence else None},
+    try:
+        # Taking ownership can itself fail (for example an unwritable lock file): that is a
+        # receipt failure too, handled below before anything is written or published.
+        with _receipt_ownership(receipt_target):
+            try:
+                updated = machine.transition_task(
+                    task.project, task.task_id, to_state, source=source, reason=reason,
+                    expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
+                    publish_evidence=[evidence] if evidence is not None else (),
+                    publish=False, **transition_kwargs,
                 )
-            raise
+            except StaleAttemptError:  # includes StaleContractError: genuinely stale, retire it
+                restore_receipt()
+                retire()
+                raise
+            except _ReceiptWriteFailed:
+                restore_receipt()  # still under ownership; reported below
+                raise
+            except BaseException as error:
+                # A current-contract failure (an illegal transition, a failed commit): undo this
+                # run's receipt write and keep its row as the newest, blocking result, so an older
+                # pass or approval can never be resurrected.
+                restore_receipt()
+                if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                    block(f"{type(error).__name__}: {error}")
+                    record_diagnostic(
+                        "evidence_publication_failed", f"{type(error).__name__}: {error}", command=command,
+                        project=task.project, task_id=task.task_id,
+                        extra={"evidence": list(evidence) if evidence else None},
+                    )
+                raise
+    except _ReceiptWriteFailed as failure:
+        error = failure.args[0] if failure.args else failure
+        detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
+        block(detail)
+        record_diagnostic(
+            "receipt_persistence_failed", detail, command=command, project=task.project,
+            task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
+        )
+        kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
+        raise EvidencePersistenceError(
+            f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
+        ) from error
     try:  # after the commit: the derived state.json snapshot never undoes committed evidence
         machine.publish_state()
     except Exception as error:

@@ -1470,16 +1470,21 @@ class PitloopMcpServer:
                 raise ToolFailure(str(stale), failure) from stale
             # Both workers finished but the contract changed meanwhile: nothing is published
             # and the receipt is untouched; keep the completed critic verdict in the refusal.
+            # Bound to the range and identity the critic actually reviewed (ctx), never to a
+            # HEAD the acceptance run saw later.
             stage2 = self._stale_review_result(
-                machine, task, critic_future.result(), stale, review_id=None, head_sha=report.head_sha,
-                attempt_id=captured_attempt, contract_fp=verify_kwargs["contract_fingerprint"],
+                machine, task, critic_future.result(), stale, review_id=None, head_sha=ctx["head_sha"],
+                attempt_id=ctx.get("attempt_id", captured_attempt), contract_fp=ctx.get("contract_fingerprint"),
             )
+            same_range = report.base_sha == ctx["base_sha"] and report.head_sha == ctx["head_sha"]
             payload = self._stage1_payload(task, report, verification_id, receipt)
             payload.update(
                 parallel_review=True, stage2=stage2, state=stage2["state"], admission=stage2["admission"],
-                gate_passed=bool(report.passed and stage2["verdict"] == "approve"), passed=False,
-                stage1_published=False,
+                gate_passed=bool(report.passed and same_range and stage2["verdict"] == "approve"),
+                passed=False, stage1_published=False,
             )
+            if not same_range:
+                payload["head_drift"] = {"reviewed_head": ctx["head_sha"], "verified_head": report.head_sha}
             return {"payload": payload}
         except StaleAttemptError as exc:
             failure = self._stage1_payload(task, report, verification_id, receipt)

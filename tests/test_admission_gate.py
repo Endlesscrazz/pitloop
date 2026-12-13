@@ -2085,9 +2085,17 @@ class R5ReceiptOwnershipTests(_GateCase):
             loser_wrote.wait(5)
             with TaskStateMachine(self.db, self.state) as machine:
                 outcome["winner"] = publish(machine, winner)
-            log.append(("committed", winner))
 
-        with patch.object(cli, "_write_receipt_atomic", side_effect=write):
+        real_replace = os.replace
+
+        def replace_recording_restores(src, dst, *args, **kwargs):
+            # Record the restore at the exact replacement boundary (still under ownership).
+            result = real_replace(src, dst, *args, **kwargs)
+            if str(src).endswith(".restore") and Path(dst) == receipt:
+                log.append(("restored", loser))
+            return result
+
+        with patch.object(cli, "_write_receipt_atomic", side_effect=write),                 patch.object(cli.os, "replace", side_effect=replace_recording_restores):
             thread = threading.Thread(target=winner_thread)
             thread.start()
             with self.machine() as machine:
@@ -2104,12 +2112,10 @@ class R5ReceiptOwnershipTests(_GateCase):
 
                 with patch.object(machine, "transition_task", side_effect=slow_failing_transition),                         self.assertRaises(sqlite3.DatabaseError):
                     publish(machine, loser)
-            log.append(("restored", loser))
             thread.join(10)
         self.assertIn("winner", outcome)
-        # The winner could not write until the loser had restored and released ownership.
-        self.assertEqual(log[:2], [("write", loser), ("restored", loser)])
-        self.assertEqual(log[2:], [("write", winner), ("committed", winner)])
+        # The winner could not write until the loser had restored its receipt under ownership.
+        self.assertEqual(log, [("write", loser), ("restored", loser), ("write", winner)])
         body = json.loads(receipt.read_text(encoding="utf-8"))
         self.assertEqual(body["verify"]["verification_id"], winner)
         self.assertEqual(sidecar.read_text(encoding="utf-8").split()[0],
@@ -2161,6 +2167,80 @@ class R5McpParallelStaleTests(_McpGateBase):
             "SELECT COUNT(*) FROM verifications WHERE pending = 0 AND COALESCE(superseded, 0) = 0"), [(0,)])
         self.assertEqual(self.rows("SELECT COUNT(*) FROM critic_reviews"), [(0,)])
         self.assertNotEqual(self.task_row().state, "ready_to_merge")
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 6 regressions (R5 review items 1-3).
+# ---------------------------------------------------------------------------------------------
+
+
+class R6OwnershipFailsClosedTests(_GateCase):
+    """Item 1: no exclusive receipt ownership means no publication."""
+
+    def test_read_only_lock_file_fails_publication_closed(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root ignores file permissions")
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        sidecar = wt.parent / "t1.receipt.json.sha256"
+        lock = wt.parent / "t1.receipt.json.lock"
+        self.assertTrue(lock.is_file())
+        before = (receipt.read_bytes(), sidecar.read_bytes())
+        lock.chmod(0o444)  # the receipt directory itself stays writable
+        self.addCleanup(lock.chmod, 0o644)
+        self.commit(wt, "b.py")
+        code, _, err = self.verify("t1")
+        self.assertNotEqual(code, 0)
+        self.assertIn("kept as a failed, blocking result", err)
+        self.assertIn("Permission", err)
+        self.assertEqual((receipt.read_bytes(), sidecar.read_bytes()), before)
+        latest = self.all_rows("verifications", "t1")[-1]
+        self.assertEqual((latest["pending"], latest["superseded"]), (2, 0))
+        self.assertEqual(self.admit("t1").code, "evidence_pending")
+        self.assertNotEqual(self.task("t1").state, "ready_to_merge")
+
+
+class R6McpParallelDriftAndAmendTests(_McpGateBase):
+    """Item 2: the stale refusal is bound to the reviewed range, and HEAD drift fails the raw gate."""
+
+    def test_head_moves_and_contract_changes_during_parallel_review(self) -> None:
+        worktree = self.dispatch()
+        head_a = git(worktree, "rev-parse", "HEAD")
+        with self.server._machine() as machine:
+            captured_fp = contract_fingerprint_for_task(
+                machine.get_task("demo-repo", "task-one"), load_config(self.server.config_path))
+        real = mcp_server.run_verification
+        calls: list = []
+
+        def verify(task, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # the full run in the worker: HEAD moves A -> B first
+                self.commit_change(worktree, "src/late.py")
+            return real(task, **kwargs)
+
+        def amend() -> None:
+            with self.server._machine() as machine:
+                machine.amend_task_contract("demo-repo", "task-one", reason="late change", acceptance_cmd="true")
+
+        with self.critic(during=amend), patch.object(mcp_server, "run_verification", side_effect=verify):
+            payload, is_error = self.call("pitloop_gate", {
+                "task_id": "task-one", "run_review": True, "parallel_review": True})
+        self.assertFalse(is_error, payload)
+        head_b = git(worktree, "rev-parse", "HEAD")
+        self.assertNotEqual(head_a, head_b)
+        self.assertEqual(payload["stage1"]["head_sha"], head_b)
+        stage2 = payload["stage2"]
+        self.assertEqual(stage2["verdict"], "approve")
+        self.assertEqual(stage2["admission"]["candidate_sha"], head_a)  # what the critic reviewed
+        self.assertEqual(stage2["contract_fingerprint"], captured_fp)  # the pre-amendment contract
+        self.assertEqual(stage2["admission"]["contract_fingerprint"], captured_fp)
+        self.assertFalse(payload["gate_passed"])  # HEAD drift fails the raw gate too
+        self.assertEqual(payload["head_drift"], {"reviewed_head": head_a, "verified_head": head_b})
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "contract_changed")
+        self.assertFalse((worktree.parent / "task-one.receipt.json").exists())
 
 
 if __name__ == "__main__":
