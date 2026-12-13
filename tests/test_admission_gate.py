@@ -2244,5 +2244,105 @@ class R6McpParallelDriftAndAmendTests(_McpGateBase):
         self.assertFalse((worktree.parent / "task-one.receipt.json").exists())
 
 
+# ---------------------------------------------------------------------------------------------
+# Round 7 regression (R6 review): a failed publisher never demotes a newer publication.
+# ---------------------------------------------------------------------------------------------
+
+
+class R7FailedPublisherNeverDemotesTests(_GateCase):
+    """A failed v1 publication interleaved with a successful v2 leaves v2 published and ready."""
+
+    def _two_pending(self):
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        with self.machine() as machine:
+            machine.transition_task(self.project(), "t1", "verifying", source="test")
+        v1, v2 = _pending_copy(self, "t1"), _pending_copy(self, "t1")
+        task = self.task("t1")
+        fp = contract_fingerprint_for_task(task, load_config(self.config))
+        receipt = wt.parent / "t1.receipt.json"
+
+        def publish(machine, row_id):
+            return cli._publish_gate_evidence(
+                machine, task, evidence=("verifications", "verification_id", row_id), receipt_target=receipt,
+                section="verify", section_payload={"verification_id": row_id}, to_state="ready_to_merge",
+                source="test", reason="test", command="test", contract_fp=fp, config_path=self.config,
+            )
+
+        return wt, receipt, v1, v2, publish
+
+    def assert_v2_wins(self, receipt: Path, v1: int, v2: int) -> None:
+        self.assertEqual(self.task("t1").state, "ready_to_merge")
+        states = {r["verification_id"]: (r["pending"], r["superseded"]) for r in self.all_rows("verifications", "t1")}
+        self.assertEqual((states[v1], states[v2]), ((2, 0), (0, 0)))
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["verify"]["verification_id"], v2)
+        sidecar = receipt.with_name(receipt.name + ".sha256")
+        self.assertEqual(sidecar.read_text(encoding="utf-8").split()[0],
+                         hashlib.sha256(receipt.read_bytes()).hexdigest())
+        self.assertTrue(self.admit("t1").admitted)
+
+    def test_receipt_failure_parks_before_releasing_ownership(self) -> None:
+        _, receipt, v1, v2, publish = self._two_pending()
+        real = cli._write_receipt_atomic
+        v1_failing = threading.Event()
+        log: list = []
+
+        def write(path, **kwargs):
+            vid = kwargs["section_payload"]["verification_id"]
+            if vid == v1:
+                v1_failing.set()
+                time.sleep(0.5)  # v2 is now waiting for ownership
+                log.append(("failed", v1))
+                raise OSError("injected receipt failure")
+            log.append(("write", vid))
+            return real(path, **kwargs)
+
+        real_park = TaskStateMachine.transition_task
+
+        def recording_transition(machine, project, task_id, to_state, **kwargs):
+            result = real_park(machine, project, task_id, to_state, **kwargs)
+            if kwargs.get("source") == "publish:failed":
+                log.append(("parked", v1))
+            return result
+
+        outcome: dict = {}
+
+        def v2_thread() -> None:
+            v1_failing.wait(5)
+            with TaskStateMachine(self.db, self.state) as machine:
+                outcome["v2"] = publish(machine, v2)
+
+        with patch.object(cli, "_write_receipt_atomic", side_effect=write), \
+                patch.object(TaskStateMachine, "transition_task", recording_transition):
+            thread = threading.Thread(target=v2_thread)
+            thread.start()
+            with self.machine() as machine:
+                real_mark = machine.mark_evidence_failed
+
+                def slow_mark(*args, **kwargs):
+                    time.sleep(0.5)  # widen any gap between v1's failure and its parking
+                    return real_mark(*args, **kwargs)
+
+                with patch.object(machine, "mark_evidence_failed", side_effect=slow_mark),                         self.assertRaises(cli.EvidencePersistenceError):
+                    publish(machine, v1)
+            thread.join(10)
+        self.assertIn("v2", outcome)
+        # v1 restored and parked while it still owned the receipt; only then could v2 publish.
+        self.assertEqual(log, [("failed", v1), ("parked", v1), ("write", v2)])
+        self.assert_v2_wins(receipt, v1, v2)
+
+    def test_ownership_failure_after_newer_publication_never_demotes(self) -> None:
+        _, receipt, v1, v2, publish = self._two_pending()
+        with self.machine() as machine:
+            self.assertEqual(publish(machine, v2).state, "ready_to_merge")
+        lock = receipt.with_name(receipt.name + ".lock")
+        lock.unlink()
+        lock.mkdir()  # v1 cannot take ownership (IsADirectoryError), even as root
+        with self.machine() as machine, self.assertRaises(cli.EvidencePersistenceError):
+            publish(machine, v1)
+        self.assert_v2_wins(receipt, v1, v2)
+
+
 if __name__ == "__main__":
     unittest.main()

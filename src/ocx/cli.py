@@ -64,6 +64,7 @@ from .autonomy import (
     resolve_decision,
 )
 from .admission import (
+    EVIDENCE_KEYS,
     admit_candidate,
     allowed_waiver_tiers,
     contract_fingerprint_for_task,
@@ -2912,6 +2913,10 @@ class _ReceiptWriteFailed(Exception):
     """Internal: the receipt could not be written inside the publication transaction."""
 
 
+class _ReceiptOwnershipFailed(_ReceiptWriteFailed):
+    """Internal: exclusive receipt ownership could not be taken (nothing was written)."""
+
+
 @contextlib.contextmanager
 def _receipt_ownership(receipt_target: Path) -> Iterator[None]:
     """Exclusive ownership of one receipt path across write, commit, and rollback.
@@ -2934,7 +2939,7 @@ def _receipt_ownership(receipt_target: Path) -> Iterator[None]:
         # receipt-failure handling as an unwritable receipt.
         if handle is not None:
             handle.close()
-        raise _ReceiptWriteFailed(error) from error
+        raise _ReceiptOwnershipFailed(error) from error
     with handle:
         try:
             yield
@@ -2984,8 +2989,30 @@ def _publish_gate_evidence(
         else:
             machine.supersede_evidence_row(*evidence)
 
+    def newer_published(current: Any) -> bool:
+        """True when a later row of the same kind was already published for this attempt."""
+        if evidence is None:
+            return False
+        table, key, row_id = evidence
+        if key not in EVIDENCE_KEYS.get(table, frozenset()):
+            return True  # unknown evidence: never demote on its behalf
+        row = machine.connection.execute(
+            f"SELECT 1 FROM {table} WHERE project = ? AND task_id = ? AND COALESCE(attempt_id, 1) = ? "
+            f"AND {key} > ? AND COALESCE(pending, 0) = 0 AND COALESCE(superseded, 0) = 0 LIMIT 1",
+            (task.project, task.task_id, int(getattr(current, "attempt_id", 1) or 1), int(row_id)),
+        ).fetchone()
+        return row is not None
+
+    def may_park(current: Any) -> bool:
+        # Evaluated inside BEGIN IMMEDIATE: never demote a newer successful publication.
+        return still_current(current) and not newer_published(current)
+
     def block(detail: str) -> None:
-        """Keep the current-contract result as a durable refusal and park the task."""
+        """Keep the current-contract result as a durable refusal and park the task.
+
+        Runs while this publisher still owns the receipt (or, after an ownership failure,
+        guarded by may_park), so a newer successful publication is never demoted.
+        """
         if evidence is not None:
             if on_failure == "discard":
                 machine.discard_event(evidence[2])
@@ -2997,10 +3024,25 @@ def _publish_gate_evidence(
                 machine.transition_task(
                     task.project, task.task_id, "needs_you", source="publish:failed",
                     reason=f"Evidence could not be published; it is not admissible: {detail}"[:300],
-                    expected_attempt_id=attempt, contract_guard=still_current,
+                    expected_attempt_id=attempt, contract_guard=may_park,
                 )
+        except StaleAttemptError:
+            pass  # a newer publication, attempt, or contract owns the task now
         except Exception:
             pass  # parking is best effort; the blocking row already refuses admission
+
+    def receipt_failure(failure: _ReceiptWriteFailed) -> EvidencePersistenceError:
+        error = failure.args[0] if failure.args else failure
+        detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
+        block(detail)
+        record_diagnostic(
+            "receipt_persistence_failed", detail, command=command, project=task.project,
+            task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
+        )
+        kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
+        return EvidencePersistenceError(
+            f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
+        )
 
     fresh = machine.get_task(task.project, task.task_id)
     if fresh is None or int(fresh.attempt_id or 1) != attempt:
@@ -3064,8 +3106,8 @@ def _publish_gate_evidence(
             )
 
     try:
-        # Taking ownership can itself fail (for example an unwritable lock file): that is a
-        # receipt failure too, handled below before anything is written or published.
+        # Taking ownership can itself fail (for example an unopenable lock path): that is a
+        # receipt failure too, handled below; nothing was written or published.
         with _receipt_ownership(receipt_target):
             try:
                 updated = machine.transition_task(
@@ -3078,9 +3120,11 @@ def _publish_gate_evidence(
                 restore_receipt()
                 retire()
                 raise
-            except _ReceiptWriteFailed:
-                restore_receipt()  # still under ownership; reported below
-                raise
+            except _ReceiptWriteFailed as failure:
+                # Restore and park while still owning the receipt, so no waiting publisher
+                # can commit a newer result in between.
+                restore_receipt()
+                raise receipt_failure(failure) from (failure.args[0] if failure.args else failure)
             except BaseException as error:
                 # A current-contract failure (an illegal transition, a failed commit): undo this
                 # run's receipt write and keep its row as the newest, blocking result, so an older
@@ -3094,18 +3138,10 @@ def _publish_gate_evidence(
                         extra={"evidence": list(evidence) if evidence else None},
                     )
                 raise
-    except _ReceiptWriteFailed as failure:
-        error = failure.args[0] if failure.args else failure
-        detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
-        block(detail)
-        record_diagnostic(
-            "receipt_persistence_failed", detail, command=command, project=task.project,
-            task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
-        )
-        kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
-        raise EvidencePersistenceError(
-            f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
-        ) from error
+    except _ReceiptOwnershipFailed as failure:
+        # Ownership was never taken and nothing was written; may_park still refuses to
+        # demote any newer publication that committed meanwhile.
+        raise receipt_failure(failure) from (failure.args[0] if failure.args else failure)
     try:  # after the commit: the derived state.json snapshot never undoes committed evidence
         machine.publish_state()
     except Exception as error:
