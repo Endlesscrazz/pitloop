@@ -1,0 +1,63 @@
+# Pitloop capabilities during the 1.4.0 freeze
+
+This matrix covers the preview checkout. **tested** means an offline test exercised the named operation.
+**unsupported** means the current path lacks the feature. **unknown** means we lack evidence for that combination.
+A fixture can prove routing or receipt handling without proving that an installed vendor CLI works.
+No row certifies a live model, account, billing plan or CLI version.
+
+The first four columns are built in. Enable each [bundled manifest](../src/ocx/harnesses_data/) before using it.
+Follow the operation links for evidence. Discovery checks registry entries. Explicit dispatch includes dry runs.
+Local run requires a launch fixture. Building an argument list alone leaves execution unknown.
+
+| Operation | Claude Code | Codex | Antigravity (agy) | Gemini CLI | Aider | OpenCode | Goose | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| [discovery](../tests/test_v13_harness_manifests.py) | tested | tested | tested | tested | tested | tested | tested | tested |
+| [explicit_dispatch](../tests/test_provider_identity.py) | tested | [tested](../tests/test_executor_trust_and_auto_mode_e2e.py) | unknown | tested | tested | unknown | unknown | unknown |
+| [local_run](../tests/test_executor_trust_and_auto_mode_e2e.py) | [tested](../examples/cross-harness-demo/demo.py) | tested | unknown | [tested](../examples/cross-harness-demo/demo.py) | unknown | unknown | unknown | unknown |
+| [loop_execute](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
+| [provider_identity](../tests/test_provider_identity.py) | tested | tested | tested | tested | tested | unknown | tested | tested |
+| [critic_review](../tests/test_critic.py) | tested | [tested](../examples/cross-harness-demo/demo.py) | unknown | unknown | unknown | unsupported | unsupported | unsupported |
+| [hooks](../tests/test_harness_contract_e2e.py) | tested | tested | tested | unknown | unknown | unknown | unknown | unknown |
+| [lesson_delivery CLI](#lesson-delivery) | fixture-tested on named CLI/MCP paths | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| [lesson_delivery MCP](#lesson-delivery) | fixture-tested on named CLI/MCP paths | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| [lesson_delivery unattended loop](../src/ocx/middleware.py) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| [lesson_delivery two-home transfer](#lesson-delivery) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| [lesson_delivery model reading](#lesson-delivery) | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| [delegation_mode](#synchronous-delegation) | tested | unknown | unknown | unknown | unsupported | unsupported | unsupported | unsupported |
+| [mid_turn_peer_delivery](#synchronous-delegation) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| [usage](../tests/test_tokens.py) | tested | tested | unknown | [tested](../tests/test_phase7_universal_harness.py) | unknown | unknown | unknown | unknown |
+| [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
+
+Loop and recovery evidence covers simulated quota failover from Claude to Codex.
+[External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
+Usage covers log parsing. It gives no guarantee of complete cost data.
+
+## Reviewer independence
+
+The [provider tests](../tests/test_provider_identity.py) check how Pitloop resolves or refuses an identity.
+Aider running Sonnet and Claude both use Anthropic. Strict review refuses that pairing.
+The [demo](../examples/cross-harness-demo/) prints separate harness and model_provider fields.
+Goose omits the requested model from its command. Ollama identifies a host.
+Either can leave the model provider unknown. Strict review rejects unknown providers.
+Only Aider among the bundled manifests supplies a critic command. Its
+[command fixture](../tests/test_v13_harness_manifests.py) alone cannot establish a completed review.
+
+## Lesson delivery
+
+The [delivery tests](../tests/test_provider_identity.py) cover two paths with a Claude executor and a fake pool.
+
+- CLI `cut` then `run` checks the prompt hash and dispatch record in `test_enabled_cut_then_pool_run_dispatches_the_rendered_prompt`.
+- MCP `pitloop_dispatch` with launch checks the same evidence in `test_enabled_rendered_fingerprint_matches_the_dispatched_prompt`.
+
+Tools using the same local ledger can reuse matching lessons. [Profile management](../src/ocx/profile_manager.py)
+does not transfer learned rows between two homes. A dispatch receipt cannot prove a model read the prompt.
+Wave A3's [`loop_prompt_auto_context_disclosure()`](../src/ocx/middleware.py) reports that unattended loop prompts omit automatic lessons.
+
+## Synchronous delegation
+
+The [delegate runner](../src/ocx/delegate_runner.py) names four built-in harnesses.
+The [MCP server](../src/ocx/mcp_server.py) handles one request at a time per stream.
+The [offline regression test](../tests/test_cross_harness_demo.py) holds delegation A at a barrier.
+A ping and independent `pitloop_delegate` B both wait on that stream.
+A second server answers ping and finishes B before A resumes.
+This gives no mid-turn peer delivery on the original stream. Background delegation is planned for v1.6.
