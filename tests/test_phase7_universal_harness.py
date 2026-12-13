@@ -2141,10 +2141,10 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           sm.transition_task("demo", tid, status, source=source if status == "archived" else "test")
       score = evaluate_harness_suite(sm.connection, harnesses=["claude"])["scorecard"][0]
       eq((score["n_runs"], score["pass_rate"]), (1, 0.0))
-      eq(score["unknown_count"], 1)
+      eq((score["unknown_count"], score["pending_count"]), (0, 1))
       route = suggest_route(sm.connection, candidate_lanes=["claude"], min_parity_runs=0)
       eq((route.metrics["claude"]["n_runs"], route.metrics["claude"]["success_rate"]), (1, 0.0))
-      eq(route.metrics["claude"]["unknown_count"], 1)
+      eq((route.metrics["claude"]["unknown_count"], route.metrics["claude"]["pending_count"]), (0, 1))
       sm.create_task(build_contract(task_id="t-close", project="demo", repo_root=str(r), goal="Close"))
       sm.transition_task("demo", "t-close", "running", source="test", herdr_pane_id="w1:p5")
       process_hook_stdin(json.dumps({"hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}),
@@ -2497,7 +2497,8 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
             route = suggest_route(sm.connection, candidate_lanes=["claude"], min_parity_runs=0).metrics["claude"]
             eq((score["n_runs"], score["pass_rate"]), expected)
             eq((route["n_runs"], route["success_rate"]), expected)
-            eq((score["unknown_count"], route["unknown_count"]), (int(prior != "failed"),) * 2)
+            eq((score["unknown_count"], route["unknown_count"]), (0, 0))
+            eq((score["pending_count"], route["pending_count"]), (int(prior != "failed"),) * 2)
   def test_r4_round15_recut_rollback_reused_branch_and_linked_worktree_reflog(self) -> None:
     from ocx.evals import is_archived_task_merged
     r = Path(self.enterContext(tempfile.TemporaryDirectory()))
