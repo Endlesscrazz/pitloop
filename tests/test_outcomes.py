@@ -188,6 +188,12 @@ class OutcomeTests(unittest.TestCase):
         self.task('reset', rounds=2, verified=True)
         self.conn.execute("UPDATE critic_reviews SET round_num=1 WHERE verdict='approve'")
         self.assertIs(self.outcomes()['reset']['first_round_approval'], False)
+        self.conn.execute("UPDATE critic_reviews SET superseded=1 WHERE task_id='reset' AND verdict='changes_requested'")
+        self.assertIs(self.outcomes()['reset']['first_round_approval'], False)
+        self.task('retry', rounds=2, verified=True)
+        self.conn.execute("UPDATE tasks SET attempt_id=2 WHERE task_id='retry'")
+        seed_verified(self.conn, 'p', 'retry', fingerprint='contract')
+        self.assertIs(self.outcomes()['retry']['first_round_approval'], True)
         self.task('error', verified=True)
         self.conn.execute("UPDATE critic_reviews SET verdict='error' WHERE task_id='error'")
         row = self.outcomes()['error']

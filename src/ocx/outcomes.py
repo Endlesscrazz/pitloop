@@ -83,7 +83,7 @@ def _independent(task: dict[str, Any], review: dict[str, Any]) -> bool:
     return review.get("enforce_opposite_vendor") == 1
 
 
-def _classify(task, verifications, reviews, waivers, events, now, had_evidence):
+def _classify(task, verifications, reviews, waivers, events, now, had_evidence, prior_rejection):
     state = task.get("state")
     archive = next((e for e in reversed(events) if e.get("to_state") == "archived"), {})
     reviewed = any(_published(r) and r.get("verdict") != "error" for r in reviews)
@@ -111,9 +111,7 @@ def _classify(task, verifications, reviews, waivers, events, now, had_evidence):
     matching = [r for r in reviews if _same_candidate(r, verification) and r.get("verdict") != "error"]
     latest = matching[-1] if matching else None
     if latest and _published(latest) and latest.get("verdict") == "approve" and _independent(task, latest):
-        first = latest.get("round_num") == 1 and not any(
-            r.get("verdict") == "changes_requested" and _published(r) for r in reviews
-        )
+        first = latest.get("round_num") == 1 and not prior_rejection
         return "verified_pass", first
 
     # Prefer the structured A1 waiver. Its event must not bypass supersession,
@@ -165,17 +163,22 @@ def collect_outcomes(connection: sqlite3.Connection, *, now: datetime | None = N
         events = [e for e in all_events if not e.get("superseded")
                   and (cut is None or e.get("event_id", 0) >= cut["event_id"])]
 
-        def active(table):
+        def active(table, *, include_superseded=False):
             return [r for r in grouped[table][key]
-                    if not r.get("superseded") and (r.get("attempt_id") or 1) == attempt
+                    if (include_superseded or not r.get("superseded")) and (r.get("attempt_id") or 1) == attempt
                     and (cut is None or _timestamp(r.get("created_at", r.get("accepted_at"))) >= _timestamp(cut.get("created_at")))]
 
         # Keep retired waiver rows to fence their paired accepted events.
         waivers = [w for w in grouped["waivers"][key] if (w.get("attempt_id") or 1) == attempt
                    and (cut is None or _timestamp(w.get("accepted_at")) >= _timestamp(cut.get("created_at")))]
         had_evidence = bool(grouped["verifications"][key] or grouped["critic_reviews"][key])
+        # Retiring evidence cannot turn a rejected attempt into a first-round
+        # approval. Earlier attempts remain excluded by the attempt/cut fence.
+        prior_rejection = any(r.get("verdict") == "changes_requested" and _published(r)
+                              for r in active("critic_reviews", include_superseded=True))
         disposition, first = _classify(
-            task, active("verifications"), active("critic_reviews"), waivers, events, timestamp, had_evidence,
+            task, active("verifications"), active("critic_reviews"), waivers, events,
+            timestamp, had_evidence, prior_rejection,
         )
         result.append({**task, "disposition": disposition, "first_round_approval": first,
                        "success": disposition == "verified_pass" if disposition in RESOLVED else None})
