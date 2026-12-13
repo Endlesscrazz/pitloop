@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from threading import Event
 import unittest
@@ -20,9 +21,15 @@ class DemoTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         command = "PYTHONPATH=src python3 -B examples/cross-harness-demo/demo.py"
         self.assertIn(f"\n{command}\n", (root / "README.md").read_text())
+        python = Path(sys.executable)
+        if python.name != "python3":
+            alias = Path(self.enterContext(tempfile.TemporaryDirectory())) / "python3"
+            alias.symlink_to(python)
+            python = alias
+        env = {**os.environ, "PATH": f'{python.parent}{os.pathsep}{os.environ.get("PATH", "")}'}
         reviewed = []
         for _ in range(2):
-            result = subprocess.run(["sh", "-c", command], cwd=root, text=True,
+            result = subprocess.run(["sh", "-c", command], cwd=root, text=True, env=env,
                                     capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             for marker in ("PASS clean baseline value=1", "worker A (gemini): expected 2, got 3",
