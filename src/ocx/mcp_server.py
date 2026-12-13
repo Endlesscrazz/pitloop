@@ -1462,6 +1462,25 @@ class PitloopMcpServer:
                 to_state=task.state, source="mcp:gate:verify", reason=task.reason or "", command="mcp:gate",
                 contract_fp=verify_kwargs["contract_fingerprint"], config_path=self.config_path,
             )
+        except StaleContractError as stale:
+            if critic_error is not None:
+                failure = self._stage1_payload(task, report, verification_id, receipt)
+                failure.update(state=None, passed=False,
+                               stage2={"error": f"{type(critic_error).__name__}: {critic_error}"})
+                raise ToolFailure(str(stale), failure) from stale
+            # Both workers finished but the contract changed meanwhile: nothing is published
+            # and the receipt is untouched; keep the completed critic verdict in the refusal.
+            stage2 = self._stale_review_result(
+                machine, task, critic_future.result(), stale, review_id=None, head_sha=report.head_sha,
+                attempt_id=captured_attempt, contract_fp=verify_kwargs["contract_fingerprint"],
+            )
+            payload = self._stage1_payload(task, report, verification_id, receipt)
+            payload.update(
+                parallel_review=True, stage2=stage2, state=stage2["state"], admission=stage2["admission"],
+                gate_passed=bool(report.passed and stage2["verdict"] == "approve"), passed=False,
+                stage1_published=False,
+            )
+            return {"payload": payload}
         except StaleAttemptError as exc:
             failure = self._stage1_payload(task, report, verification_id, receipt)
             failure["state"] = None
@@ -1516,6 +1535,30 @@ class PitloopMcpServer:
         payload["gate_passed"] = raw_passed
         payload["passed"] = bool(raw_passed and payload["admission"].get("admitted"))
         return {"payload": payload}
+
+    @staticmethod
+    def _stale_review_result(
+        machine: TaskStateMachine, task: Any, critic: Any, stale: BaseException, *,
+        review_id: int | None, head_sha: str | None, attempt_id: Any, contract_fp: Any,
+    ) -> dict[str, Any]:
+        """The one structured refusal for a completed critic whose run went stale.
+
+        Keeps the raw critic verdict and the captured identity; nothing is published.
+        """
+        current = machine.get_task(task.project, task.task_id)
+        return {
+            "review_id": review_id, "round_num": critic.round_num, "reviewer": critic.reviewer,
+            "model": critic.model, "verdict": critic.verdict, "summary": critic.summary,
+            "blockers": [b.to_dict() for b in critic.blockers],
+            "notes": [n.to_dict() for n in critic.notes],
+            "state": current.state if current is not None else None,
+            "passed": False, "stale": True,
+            "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+            "admission": {
+                "admitted": False, "code": "contract_changed", "reason": str(stale),
+                "candidate_sha": head_sha, "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+            },
+        }
 
     def _contract_guard(self, contract_fp: str | None) -> Any:
         """A transaction guard: the task's contract, under the current config, is still contract_fp."""
@@ -1699,20 +1742,10 @@ class PitloopMcpServer:
             )
         except StaleContractError as stale:
             # Evidence retired, receipt untouched; report the raw verdict and the refusal.
-            current = machine.get_task(task.project, task.task_id)
-            return {
-                "review_id": review_id, "round_num": critic.round_num, "reviewer": critic.reviewer,
-                "model": critic.model, "verdict": critic.verdict, "summary": critic.summary,
-                "blockers": [b.to_dict() for b in critic.blockers],
-                "notes": [n.to_dict() for n in critic.notes],
-                "state": current.state if current is not None else None,
-                "passed": False, "stale": True,
-                "admission": {
-                    "admitted": False, "code": "contract_changed", "reason": str(stale),
-                    "candidate_sha": head_sha, "attempt_id": ctx.get("attempt_id"),
-                    "contract_fingerprint": ctx.get("contract_fingerprint"),
-                },
-            }
+            return self._stale_review_result(
+                machine, task, critic, stale, review_id=review_id, head_sha=head_sha,
+                attempt_id=ctx.get("attempt_id"), contract_fp=ctx.get("contract_fingerprint"),
+            )
         except ocx_cli.EvidencePersistenceError as exc:
             raise ToolFailure(str(exc), {"verdict": critic.verdict, "review_id": review_id}) from exc
         if _auto_mw_enabled():

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timezone
@@ -20,6 +20,11 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+try:  # receipt ownership lock (POSIX); other hosts rely on the database writer lock alone
+    import fcntl as _receipt_fcntl
+except ImportError:  # pragma: no cover
+    _receipt_fcntl = None
 
 from . import middleware
 from .active_override import (
@@ -2907,6 +2912,34 @@ class _ReceiptWriteFailed(Exception):
     """Internal: the receipt could not be written inside the publication transaction."""
 
 
+@contextlib.contextmanager
+def _receipt_ownership(receipt_target: Path) -> Iterator[None]:
+    """Exclusive ownership of one receipt path across write, commit, and rollback.
+
+    Every publisher takes this lock BEFORE the database writer lock (a fixed order, so no
+    deadlock) and releases it only after its transaction committed or its receipt was
+    restored, so no other publisher can write between a failed commit and the restore.
+    """
+    if _receipt_fcntl is None:  # pragma: no cover - non-POSIX hosts fall back to the DB lock only
+        yield
+        return
+    lock_path = receipt_target.with_name(receipt_target.name + ".lock")
+    try:
+        receipt_target.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+    except OSError:
+        # The receipt location is unusable, so the receipt write itself fails and goes
+        # through the normal receipt-failure path; there is no write to protect.
+        yield
+        return
+    with handle:
+        _receipt_fcntl.flock(handle.fileno(), _receipt_fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _receipt_fcntl.flock(handle.fileno(), _receipt_fcntl.LOCK_UN)
+
+
 def _publish_gate_evidence(
     machine: Any, task: Any, *, evidence: tuple[str, str, int] | None, receipt_target: Path,
     section: str, section_payload: dict[str, Any], to_state: str, source: str, reason: str,
@@ -2916,17 +2949,22 @@ def _publish_gate_evidence(
 ) -> Any:
     """The one evidence publication boundary for every gate (CLI, MCP, and loop).
 
-    The row was saved pending. Under one IMMEDIATE transaction the task must still be the
-    captured attempt AND its current contract must still fingerprint to `contract_fp`;
-    only then is the receipt written, the row published, and the state changed, together.
-    A stale run (recreated task or changed contract) is retired without touching the
-    current task, its receipt, reviewer, or round count. A receipt failure keeps the row
-    as a durable blocking result ("block") or retires a waiver ("discard"), parks the
-    task, and raises.
+    The row was saved pending. Holding the receipt's ownership lock, one IMMEDIATE
+    transaction checks the task is still the captured attempt AND its contract (under the
+    authoritative config) still fingerprints to `contract_fp`; only then are the receipt
+    and its .sha256 sidecar written, the row published, and the state changed.
+
+    - Stale attempt or contract: the evidence is retired; nothing current is touched.
+    - Any other failure (receipt write, illegal transition, failed commit): this run's own
+      receipt write is undone, and the row stays as a durable, blocking latest result
+      ("block") or the waiver is withdrawn ("discard"); the task is parked when possible.
+    - state.json is published only after the commit; failing to write it never undoes
+      committed evidence (the database stays authoritative and is republished later).
     """
     label = f"{task.project}/{task.task_id}"
     attempt = int(getattr(task, "attempt_id", 1) or 1)
     extras = dict(fingerprint_extras or {})
+    sidecar = receipt_target.with_name(receipt_target.name + ".sha256")
 
     def still_current(current: Any) -> bool:
         # Authoritative policy is re-read here, at the boundary, from the run's own config
@@ -2944,6 +2982,24 @@ def _publish_gate_evidence(
         else:
             machine.supersede_evidence_row(*evidence)
 
+    def block(detail: str) -> None:
+        """Keep the current-contract result as a durable refusal and park the task."""
+        if evidence is not None:
+            if on_failure == "discard":
+                machine.discard_event(evidence[2])
+            else:
+                machine.mark_evidence_failed(*evidence)
+        try:
+            current = machine.get_task(task.project, task.task_id)
+            if current is not None and current.state not in ("needs_you", "held", "archived"):
+                machine.transition_task(
+                    task.project, task.task_id, "needs_you", source="publish:failed",
+                    reason=f"Evidence could not be published; it is not admissible: {detail}"[:300],
+                    expected_attempt_id=attempt, contract_guard=still_current,
+                )
+        except Exception:
+            pass  # parking is best effort; the blocking row already refuses admission
+
     fresh = machine.get_task(task.project, task.task_id)
     if fresh is None or int(fresh.attempt_id or 1) != attempt:
         retire()
@@ -2956,15 +3012,18 @@ def _publish_gate_evidence(
             f"{label}: the contract changed while this {section} ran; its result is ignored"
         )
 
-    # The receipt is staged: its previous bytes are kept so a transaction that fails after
-    # the write (an illegal transition, a failed commit) puts the old receipt back.
+    def read_or_none(path: Path) -> bytes | None:
+        return path.read_bytes() if path.is_file() else None
+
     staged: dict[str, Any] = {}
 
     def write_receipt(_current: Any) -> None:
         try:
-            staged["previous"] = receipt_target.read_bytes() if receipt_target.is_file() else None
+            staged["receipt"] = read_or_none(receipt_target)
+            staged["sidecar"] = read_or_none(sidecar)
         except OSError as error:
             raise _ReceiptWriteFailed(error) from error
+        staged["attempted"] = True
         try:
             _write_receipt_atomic(
                 receipt_target, project=task.project, task_id=task.task_id, tier=task.tier,
@@ -2972,68 +3031,83 @@ def _publish_gate_evidence(
             )
         except Exception as error:
             raise _ReceiptWriteFailed(error) from error
-        staged["written"] = True
+        staged["mine"] = (read_or_none(receipt_target), read_or_none(sidecar))
+
+    def put_back(path: Path, previous: bytes | None) -> None:
+        if previous is None:
+            path.unlink(missing_ok=True)
+            return
+        temporary = path.with_name(path.name + ".restore")
+        temporary.write_bytes(previous)
+        os.replace(temporary, path)
 
     def restore_receipt() -> None:
-        if not staged.get("written"):
+        """Undo only this publisher's own write (still under the ownership lock)."""
+        if not staged.get("attempted"):
             return
         try:
-            previous = staged.get("previous")
-            if previous is None:
-                receipt_target.unlink(missing_ok=True)
-            else:
-                temporary = receipt_target.with_name(receipt_target.name + ".restore")
-                temporary.write_bytes(previous)
-                os.replace(temporary, receipt_target)
+            mine = staged.get("mine")
+            if mine is not None and (read_or_none(receipt_target), read_or_none(sidecar)) != mine:
+                record_diagnostic(
+                    "receipt_restore_skipped", f"{receipt_target} changed after this write; not restored",
+                    command=command, project=task.project, task_id=task.task_id,
+                )
+                return
+            put_back(receipt_target, staged.get("receipt"))
+            put_back(sidecar, staged.get("sidecar"))
         except OSError as error:
             record_diagnostic(
                 "receipt_restore_failed", f"{receipt_target}: {type(error).__name__}: {error}",
                 command=command, project=task.project, task_id=task.task_id,
             )
 
-    try:
-        return machine.transition_task(
-            task.project, task.task_id, to_state, source=source, reason=reason,
-            expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
-            publish_evidence=[evidence] if evidence is not None else (),
-            **transition_kwargs,
-        )
-    except StaleAttemptError:
-        retire()
-        raise
-    except _ReceiptWriteFailed as failure:
-        restore_receipt()
-        error = failure.args[0] if failure.args else failure
-        detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
-        if evidence is not None:
-            if on_failure == "discard":
-                machine.discard_event(evidence[2])
-            else:
-                machine.mark_evidence_failed(*evidence)
+    with _receipt_ownership(receipt_target):
         try:
-            current = machine.get_task(task.project, task.task_id)
-            if current is not None and current.state not in ("needs_you", "held", "archived"):
-                machine.transition_task(
-                    task.project, task.task_id, "needs_you", source="receipt:failed",
-                    reason=f"Receipt persistence failed; evidence is not admissible: {detail}"[:300],
-                    expected_attempt_id=attempt, contract_guard=still_current,
+            updated = machine.transition_task(
+                task.project, task.task_id, to_state, source=source, reason=reason,
+                expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
+                publish_evidence=[evidence] if evidence is not None else (),
+                publish=False, **transition_kwargs,
+            )
+        except StaleAttemptError:  # includes StaleContractError: genuinely stale, retire it
+            restore_receipt()
+            retire()
+            raise
+        except _ReceiptWriteFailed as failure:
+            restore_receipt()
+            error = failure.args[0] if failure.args else failure
+            detail = f"{section} receipt {receipt_target}: {type(error).__name__}: {error}"
+            block(detail)
+            record_diagnostic(
+                "receipt_persistence_failed", detail, command=command, project=task.project,
+                task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
+            )
+            kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
+            raise EvidencePersistenceError(
+                f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
+            ) from error
+        except BaseException as error:
+            # A current-contract failure (an illegal transition, a failed commit): undo this
+            # run's receipt write and keep its row as the newest, blocking result, so an older
+            # pass or approval can never be resurrected.
+            restore_receipt()
+            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                block(f"{type(error).__name__}: {error}")
+                record_diagnostic(
+                    "evidence_publication_failed", f"{type(error).__name__}: {error}", command=command,
+                    project=task.project, task_id=task.task_id,
+                    extra={"evidence": list(evidence) if evidence else None},
                 )
-        except StaleAttemptError:
-            pass  # the active attempt or contract is someone else's; leave it alone
+            raise
+    try:  # after the commit: the derived state.json snapshot never undoes committed evidence
+        machine.publish_state()
+    except Exception as error:
         record_diagnostic(
-            "receipt_persistence_failed", detail, command=command, project=task.project,
-            task_id=task.task_id, extra={"evidence": list(evidence) if evidence else None},
+            "state_publish_failed", f"{type(error).__name__}: {error}", command=command,
+            project=task.project, task_id=task.task_id,
         )
-        kept = "withdrawn" if on_failure == "discard" else "kept as a failed, blocking result"
-        raise EvidencePersistenceError(
-            f"{label}: {section} evidence {kept} (withdrawn from admission); it cannot admit this task: {detail}"
-        ) from error
-    except BaseException:
-        # Any other failure (an illegal transition such as archived -> ready_to_merge, or a
-        # failed commit) leaves the previous receipt on disk and never exposes this evidence.
-        restore_receipt()
-        retire()
-        raise
+        print(f"OCX warning: evidence committed but state snapshot not written: {error}", file=sys.stderr)
+    return updated
 
 
 def _gate_head_sha(task: Any) -> str:
@@ -3073,8 +3147,8 @@ def _admission_snapshot(
 
     Bound by default to the supplied task's attempt and contract (the identity the run
     captured): a recreated task or a changed contract refuses before any evidence is read,
-    so a newer live row is never reported as this run's result. Current policy is re-read
-    from `config_path` when given.
+    so a newer live row is never reported as this run's result. Current policy is always
+    re-read with load_config(config_path); None resolves the active default config.
     """
     try:
         attempt = int(expected_attempt_id if expected_attempt_id is not None else (task.attempt_id or 1))
@@ -3091,7 +3165,9 @@ def _admission_snapshot(
                 "admitted": False, "code": "attempt_mismatch", "attempt_id": attempt,
                 "reason": f"attempt {attempt} was superseded by attempt {current.attempt_id}",
             }
-        policy_cfg = load_config(config_path) if config_path is not None else cfg
+        # Current policy always comes from authoritative config (None resolves the active
+        # default/env/workspace config); the captured cfg only derived the run's fingerprint.
+        policy_cfg = load_config(config_path)
         current_fp = contract_fingerprint_for_task(current, policy_cfg)
         if current_fp != captured_fp:
             return {

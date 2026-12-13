@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1809,8 +1810,8 @@ class R4StagedReceiptTests(_GateCase):
         self.assertIn("Illegal transition: archived -> ready_to_merge", err)  # InvalidTransitionError
         self.assertEqual(receipt.read_bytes(), before)
         self.assertEqual(self.task("t1").state, "archived")
-        self.assertEqual([r["pending"] for r in self.all_rows("critic_reviews", "t1")], [1])
-        self.assertEqual(self.live_rows("critic_reviews", "t1"), [])
+        # A current-contract failure keeps the row as a durable blocking result (not retired).
+        self.assertEqual([(r["pending"], r["superseded"]) for r in self.all_rows("critic_reviews", "t1")], [(2, 0)])
 
     def test_before_commit_never_runs_for_an_illegal_or_skipped_transition(self) -> None:
         self.cut("t1")
@@ -1831,19 +1832,33 @@ class R4StagedReceiptTests(_GateCase):
         self.commit(wt, "a.py")
         self.assertEqual(self.verify("t1")[0], 0)
         receipt = wt.parent / "t1.receipt.json"
-        before = receipt.read_bytes()
-        task = self.task("t1")
-        cfg = load_config(self.config)
-        with self.machine() as machine:
-            with self.assertRaises(Exception):
-                cli._publish_gate_evidence(
-                    machine, task, evidence=("no_such_table", "id", 1), receipt_target=receipt,
-                    section="review", section_payload={"verdict": "approve"}, to_state="verifying",
-                    source="test", reason="test", command="test",
-                    contract_fp=contract_fingerprint_for_task(task, cfg), config_path=self.config,
-                )
-        self.assertEqual(receipt.read_bytes(), before)
+        sidecar = wt.parent / "t1.receipt.json.sha256"
+        before = (receipt.read_bytes(), sidecar.read_bytes())
+        row_id = _pending_copy(self, "t1")
+        _block_publication(self, row_id)  # a real SQLite failure after the receipt write
+        writes: list = []
+        real = cli._write_receipt_atomic
 
+        def recording_write(path, **kwargs):
+            result = real(path, **kwargs)
+            writes.append(json.loads(Path(path).read_text(encoding="utf-8"))["verify"]["verification_id"])
+            return result
+
+        task = self.task("t1")
+        with self.machine() as machine, patch.object(cli, "_write_receipt_atomic", side_effect=recording_write):
+            with self.assertRaises(sqlite3.DatabaseError):
+                cli._publish_gate_evidence(
+                    machine, task, evidence=("verifications", "verification_id", row_id),
+                    receipt_target=receipt, section="verify", section_payload={"verification_id": row_id},
+                    to_state=task.state, source="test", reason="test", command="test",
+                    contract_fp=contract_fingerprint_for_task(task, load_config(self.config)),
+                    config_path=self.config,
+                )
+        self.assertEqual(writes, [row_id])  # the receipt write really happened
+        self.assertEqual((receipt.read_bytes(), sidecar.read_bytes()), before)
+        row = [r for r in self.all_rows("verifications", "t1") if r["verification_id"] == row_id][0]
+        self.assertEqual((row["pending"], row["superseded"]), (2, 0))  # durable, blocking
+        self.assertEqual(self.admit("t1").code, "evidence_pending")
 
 class R4BoundReportingTests(_GateCase):
     """Item 5: CLI reporting is bound to the run's captured attempt and contract."""
@@ -1943,6 +1958,209 @@ class R4McpLifecycleTests(_McpGateBase):
                 self.assertEqual(self.rows(
                     "SELECT COUNT(*) FROM critic_reviews WHERE COALESCE(superseded, 0) = 0 AND pending = 0"),
                     [(0,)])
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 5 regressions (R4 review items 1-5).
+# ---------------------------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def _pending_copy(case, task_id: str) -> int:
+    """A second, pending verification row identical to the latest (a run awaiting publication)."""
+    with contextlib.closing(sqlite3.connect(case.db)) as conn:
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(verifications)") if r[1] != "verification_id"]
+        latest = conn.execute(
+            "SELECT MAX(verification_id) FROM verifications WHERE task_id = ?", (task_id,)).fetchone()[0]
+        names = ", ".join(columns)
+        cursor = conn.execute(
+            f"INSERT INTO verifications ({names}) SELECT {names} FROM verifications WHERE verification_id = ?",
+            (latest,))
+        conn.execute("UPDATE verifications SET pending = 1 WHERE verification_id = ?", (cursor.lastrowid,))
+        conn.commit()
+        return int(cursor.lastrowid)
+
+
+def _block_publication(case, row_id: int) -> None:
+    """Make publishing exactly this row fail inside SQLite (marking it failed still works)."""
+    with contextlib.closing(sqlite3.connect(case.db)) as conn:
+        conn.execute(
+            "CREATE TRIGGER block_publish BEFORE UPDATE OF pending ON verifications "
+            f"WHEN OLD.verification_id = {int(row_id)} AND NEW.pending = 0 "
+            "BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END")
+        conn.commit()
+
+
+class R5CurrentContractFailureTests(_GateCase):
+    """Item 1: only stale runs are retired; current-contract failures block; state.json is separate."""
+
+    def test_overlapping_pass_then_fail_on_the_same_contract_refuses(self) -> None:
+        flag = self.root / "acceptance.flag"
+        wt = self.cut("t1", tier=1, acceptance=f"test -f {shlex.quote(str(flag))}")
+        self.commit(wt, "a.py")
+        real = cli.run_verification
+        nested: list = []
+
+        def failing_run_overlapped_by_a_pass(task, **kwargs):
+            if nested:
+                return real(task, **kwargs)
+            report = real(task, **kwargs)  # flag absent: this run fails
+            nested.append(1)
+            flag.write_text("ok", encoding="utf-8")
+            code, payload, err = self.verify("t1")  # an overlapping run passes and publishes
+            self.assertEqual(code, 0, err)
+            self.assertEqual(payload["task"]["state"], "ready_to_merge")
+            flag.unlink()
+            return report
+
+        with patch.object(cli, "run_verification", side_effect=failing_run_overlapped_by_a_pass):
+            code, _, err = self.verify("t1")
+        self.assertNotEqual(code, 0)
+        self.assertIn("Illegal transition: ready_to_merge -> failed", err)
+        rows = self.all_rows("verifications", "t1")
+        self.assertEqual([(r["passed"], r["pending"], r["superseded"]) for r in rows], [(1, 0, 0), (0, 2, 0)])
+        decision = self.admit("t1")
+        self.assertFalse(decision.admitted)  # the earlier pass is never resurrected
+        self.assertEqual(decision.code, "evidence_pending")
+
+    def test_state_snapshot_failure_after_commit_keeps_committed_evidence(self) -> None:
+        wt = self.cut("t1", tier=1)
+        self.commit(wt, "a.py")
+        real = cli._publish_gate_evidence
+
+        def publish_with_broken_snapshot(machine, task, **kwargs):
+            with patch.object(machine, "publish_state", side_effect=OSError("state.json: disk full")):
+                return real(machine, task, **kwargs)
+
+        with patch.object(cli, "_publish_gate_evidence", side_effect=publish_with_broken_snapshot):
+            code, payload, err = self.verify("t1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("state snapshot not written", err)
+        self.assertEqual(self.task("t1").state, "ready_to_merge")
+        self.assertEqual([(r["pending"], r["superseded"]) for r in self.all_rows("verifications", "t1")], [(0, 0)])
+        self.assertTrue(Path(payload["receipt_path"]).is_file())
+        self.assertTrue(self.admit("t1").admitted)
+        self.assertIn("state_publish_failed", self.diag.read_text(encoding="utf-8"))
+
+
+class R5ReceiptOwnershipTests(_GateCase):
+    """Item 2: a failed publisher rolls back only its own write, under the ownership lock."""
+
+    def test_interleaved_publication_keeps_the_winner_receipt_and_sidecar(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        sidecar = wt.parent / "t1.receipt.json.sha256"
+        loser, winner = _pending_copy(self, "t1"), _pending_copy(self, "t1")
+        _block_publication(self, loser)
+        task = self.task("t1")
+        fp = contract_fingerprint_for_task(task, load_config(self.config))
+        real = cli._write_receipt_atomic
+        log: list = []
+        loser_wrote = threading.Event()
+
+        def write(path, **kwargs):
+            result = real(path, **kwargs)
+            vid = kwargs["section_payload"]["verification_id"]
+            log.append(("write", vid))
+            if vid == loser:
+                loser_wrote.set()
+                time.sleep(0.5)  # the winner is now waiting to publish
+            return result
+
+        def publish(machine, row_id):
+            return cli._publish_gate_evidence(
+                machine, task, evidence=("verifications", "verification_id", row_id), receipt_target=receipt,
+                section="verify", section_payload={"verification_id": row_id}, to_state=task.state,
+                source="test", reason="test", command="test", contract_fp=fp, config_path=self.config,
+            )
+
+        outcome: dict = {}
+
+        def winner_thread() -> None:
+            loser_wrote.wait(5)
+            with TaskStateMachine(self.db, self.state) as machine:
+                outcome["winner"] = publish(machine, winner)
+            log.append(("committed", winner))
+
+        with patch.object(cli, "_write_receipt_atomic", side_effect=write):
+            thread = threading.Thread(target=winner_thread)
+            thread.start()
+            with self.machine() as machine:
+                real_transition = machine.transition_task
+
+                def slow_failing_transition(*args, **kwargs):
+                    try:
+                        return real_transition(*args, **kwargs)
+                    except sqlite3.DatabaseError:
+                        # The SQLite transaction is rolled back and its writer lock released;
+                        # widen the gap before this publisher restores its receipt.
+                        time.sleep(0.5)
+                        raise
+
+                with patch.object(machine, "transition_task", side_effect=slow_failing_transition),                         self.assertRaises(sqlite3.DatabaseError):
+                    publish(machine, loser)
+            log.append(("restored", loser))
+            thread.join(10)
+        self.assertIn("winner", outcome)
+        # The winner could not write until the loser had restored and released ownership.
+        self.assertEqual(log[:2], [("write", loser), ("restored", loser)])
+        self.assertEqual(log[2:], [("write", winner), ("committed", winner)])
+        body = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(body["verify"]["verification_id"], winner)
+        self.assertEqual(sidecar.read_text(encoding="utf-8").split()[0],
+                         hashlib.sha256(receipt.read_bytes()).hexdigest())
+        states = {r["verification_id"]: (r["pending"], r["superseded"]) for r in self.all_rows("verifications", "t1")}
+        self.assertEqual((states[loser], states[winner]), ((2, 0), (0, 0)))
+
+
+class R5SnapshotConfigTests(_GateCase):
+    """Item 4: reporting re-reads the active default config even without a config path."""
+
+    def test_default_config_change_after_publication_is_detected(self) -> None:
+        _, head = self.ready_tier2("t1")
+        task = self.task("t1")
+        cfg = load_config(self.config)
+        fp = contract_fingerprint_for_task(task, cfg)
+        with self.machine() as machine:
+            self.assertTrue(cli._admission_snapshot(machine, task, cfg, head, expected_contract_fingerprint=fp)["admitted"])
+            self.config.write_text(_TIGHTEN, encoding="utf-8")  # OCX_CONFIG_PATH: the active default
+            snapshot = cli._admission_snapshot(machine, task, cfg, head, expected_contract_fingerprint=fp)
+        self.assertFalse(snapshot["admitted"])
+        self.assertEqual(snapshot["code"], "contract_mismatch")
+
+
+class R5McpParallelStaleTests(_McpGateBase):
+    """Item 3: a completed critic verdict survives a stale parallel Stage 1 publication."""
+
+    def test_parallel_amendment_during_review_keeps_the_verdict(self) -> None:
+        worktree = self.dispatch()
+        receipt = worktree.parent / "task-one.receipt.json"
+
+        def amend() -> None:
+            with self.server._machine() as machine:
+                machine.amend_task_contract("demo-repo", "task-one", reason="late change", acceptance_cmd="true")
+
+        with self.critic(during=amend):
+            payload, is_error = self.call("pitloop_gate", {
+                "task_id": "task-one", "run_review": True, "parallel_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertTrue(payload["stage2"]["stale"])
+        self.assertEqual(payload["stage2"]["attempt_id"], 1)
+        self.assertTrue(payload["stage2"]["contract_fingerprint"])
+        self.assertEqual(payload["admission"]["code"], "contract_changed")
+        self.assertFalse(payload["admission"]["admitted"])
+        self.assertFalse(payload["passed"])
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.rows(
+            "SELECT COUNT(*) FROM verifications WHERE pending = 0 AND COALESCE(superseded, 0) = 0"), [(0,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM critic_reviews"), [(0,)])
+        self.assertNotEqual(self.task_row().state, "ready_to_merge")
 
 
 if __name__ == "__main__":
