@@ -27,6 +27,7 @@ from ocx.doctor import run_harness_doctor
 from ocx.evals import calibrate_critic, evaluate_harness_suite
 from ocx.harness_sync import sync_harnesses
 from ocx.router import suggest_route
+from tests.test_outcomes import seed_strict_verification, seed_verified
 from ocx.schema import ContainerSpec, CriticFinding, CriticReport, OcxConfig
 from ocx.state_machine import TaskStateMachine
 from ocx.tokens import sync_token_logs
@@ -384,6 +385,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           machine.transition_task("alpha-service", f"to-{i}", "running", source="test")
           machine.transition_task("alpha-service", f"to-{i}", "ready_to_merge", source="test", review_rounds=1)
           machine.transition_task("alpha-service", f"to-{i}", "archived", source="queue")
+          seed_verified(machine.connection, "alpha-service", f"to-{i}")
         for i in range(5):
           cc = build_contract(task_id=f"tc-{i}", project="alpha-service", repo_root="/r", goal="g", tier=2, executor="claude")
           machine.create_task(cc)
@@ -397,6 +399,10 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
         )
         self.assertEqual(rec_cust.recommended, "opencode")
         self.assertEqual(rec_cust.metrics["opencode"]["n_runs"], 6)
+        # The calibration probe below supplies its own review history.
+        machine.connection.execute("DELETE FROM verifications WHERE project='alpha-service'")
+        machine.connection.execute("DELETE FROM critic_reviews WHERE project='alpha-service'")
+        machine.connection.commit()
         save_critic_review(machine.connection, CriticReport(
           "alpha-service", "to-0", 1, "codex", "gpt-6-astra", "b", "sha_ok", "approve", (), (), "ok1", 1.0, "2026-12-03T00:00:00Z"
         ))
@@ -429,6 +435,9 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
         machine.create_task(collide, custom_harnesses=cust_cfg.harnesses)
         machine.transition_task("beta-service", "to-0", "running", source="test")
         machine.transition_task("beta-service", "to-0", "failed", source="test")
+        seed_strict_verification(machine.connection, "alpha-service", "to-0", head_sha="sha_ok")
+        machine.connection.execute("UPDATE critic_reviews SET enforce_opposite_vendor=1 WHERE project='alpha-service' AND task_id='to-0'")
+        machine.connection.commit()
         eval_rep = evaluate_harness_suite(
           machine.connection,
           {"tasks": [{"id": "to-0", "project": "alpha-service", "goal": "g", "tier": 2}]},
@@ -617,9 +626,13 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           sm.transition_task("p-cal", f"gl-{idx}", "running", source="test")
           sm.transition_task("p-cal", f"gl-{idx}", "ready_to_merge", source="test", review_rounds=1)
           sm.transition_task("p-cal", f"gl-{idx}", "archived", source="queue")
+          seed_verified(sm.connection, "p-cal", f"gl-{idx}")
         rec_gl = suggest_route(sm.connection, project="p-cal", tier=2, config=custom_cfg, candidate_lanes=["gemini-local", "claude"], min_parity_runs=0)
         self.assertEqual(rec_gl.recommended, "gemini-local")
         self.assertEqual(rec_gl.metrics["gemini-local"]["n_runs"], 5)
+        sm.connection.execute("DELETE FROM verifications WHERE project='p-cal'")
+        sm.connection.execute("DELETE FROM critic_reviews WHERE project='p-cal'")
+        sm.connection.commit()
         save_verification(sm.connection, VerificationReport(
           project="p-cal", task_id="gl-0", base_sha="b", head_sha="sha_old",
           passed=True, checks=(), changed_files=(), secret_findings=(), scope_violations=(),
@@ -827,7 +840,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           sm.transition_task("alpha-service", "t-dismissed", "failed", source="test")
           sm.transition_task("alpha-service", "t-dismissed", "archived", source="dismiss")
           score = evaluate_harness_suite(sm.connection, harnesses=["claude"])["scorecard"][0]
-          self.assertEqual((score["n_runs"], score["pass_rate"], score["first_pass_rate"]), (1, 0.0, 0.0))
+          self.assertEqual((score["n_runs"], score["pass_rate"], score["first_pass_rate"]), (1, 0.0, None))
           route = suggest_route(sm.connection, candidate_lanes=["claude"], min_parity_runs=0)
           self.assertEqual(route.metrics["claude"]["n_runs"], 1)
           self.assertEqual(route.metrics["claude"]["success_rate"], 0.0)
@@ -835,6 +848,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           self.assertEqual(len(history), 1)
           self.assertIs(history[0]["success"], False)
           archive_task(sm, "t-success")
+          seed_verified(sm.connection, "alpha-service", "t-success")
           suite = {"tasks": [{"id": "t-success", "project": "alpha-service", "goal": "Check success", "tier": 2}]}
           success = evaluate_harness_suite(sm.connection, suite, harnesses=["claude"])["scorecard"][0]
           self.assertEqual((success["n_runs"], success["pass_rate"], success["first_pass_rate"]), (1, 1.0, 1.0))
@@ -1982,6 +1996,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           sm.transition_task("demo", "t-tok", "archived", source="test")
       for state in ("running", "ready_to_merge"):
         sm.transition_task("demo", "t-tok", state, source="test")
+      seed_verified(sm.connection, "demo", "t-tok")
       score = evaluate_harness_suite(sm.connection, harnesses=["agy"])["scorecard"][0]
       self.assertEqual(score["mean_tokens"], 100.0)
       self.assertEqual(evaluate_task_budget(sm.connection, "demo", "t-tok").total_tokens, 100)
@@ -2125,9 +2140,11 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
         for status in ("running", state, "archived"):
           sm.transition_task("demo", tid, status, source=source if status == "archived" else "test")
       score = evaluate_harness_suite(sm.connection, harnesses=["claude"])["scorecard"][0]
-      eq((score["n_runs"], score["pass_rate"]), (2, 1.0))
+      eq((score["n_runs"], score["pass_rate"]), (1, 0.0))
+      eq(score["unknown_count"], 1)
       route = suggest_route(sm.connection, candidate_lanes=["claude"], min_parity_runs=0)
-      eq((route.metrics["claude"]["n_runs"], route.metrics["claude"]["success_rate"]), (2, 1.0))
+      eq((route.metrics["claude"]["n_runs"], route.metrics["claude"]["success_rate"]), (1, 0.0))
+      eq(route.metrics["claude"]["unknown_count"], 1)
       sm.create_task(build_contract(task_id="t-close", project="demo", repo_root=str(r), goal="Close"))
       sm.transition_task("demo", "t-close", "running", source="test", herdr_pane_id="w1:p5")
       process_hook_stdin(json.dumps({"hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}),
@@ -2472,13 +2489,15 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
             branch=branch, base_sha=base))
           for status in ("running", prior, "archived"):
             sm.transition_task("demo", "pruned", status, source="archive_done" if status == "archived" else "test")
-          expected = (1, 1.0) if mode != "unmerged" else ((1, 0.0) if prior == "failed" else (0, None))
+          # Git merge history cannot upgrade missing durable evidence or a failure.
+          expected = (1, 0.0) if prior == "failed" else (0, None)
           for ref in ("main", "refs/heads/main", "HEAD"):
             sm.connection.execute("UPDATE tasks SET base_ref = ?", (ref,))
             score = evaluate_harness_suite(sm.connection, harnesses=["claude"])["scorecard"][0]
             route = suggest_route(sm.connection, candidate_lanes=["claude"], min_parity_runs=0).metrics["claude"]
             eq((score["n_runs"], score["pass_rate"]), expected)
-            eq((route["n_runs"], route["success_rate"]), expected if expected[0] else (0, 0.5))
+            eq((route["n_runs"], route["success_rate"]), expected)
+            eq((score["unknown_count"], route["unknown_count"]), (int(prior != "failed"),) * 2)
   def test_r4_round15_recut_rollback_reused_branch_and_linked_worktree_reflog(self) -> None:
     from ocx.evals import is_archived_task_merged
     r = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -3202,6 +3221,7 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
               gemini_dirs=[])
           self.assertEqual(raised.exception.status.total_tokens, 1_000_000)
           sm.transition_task("demo", "resume", "ready_to_merge", source="test", now_iso=new_ts)
+          seed_verified(sm.connection, "demo", "resume")
           self.assertEqual(evaluate_harness_suite(sm.connection, harnesses=["codex"])["scorecard"][0]["mean_tokens"],
             1_000_000)
           self.assertEqual(suggest_route(sm.connection, candidate_lanes=["codex"], min_parity_runs=0)

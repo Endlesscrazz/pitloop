@@ -12,6 +12,7 @@ import unittest
 from ocx.evals import apply_routing_calibration as reexported_apply, calibrate_routing as reexported_cal
 from ocx.routing_calibration import apply_routing_calibration, calibrate_routing
 from ocx.schema import SQLITE_DDL
+from tests.test_outcomes import seed_verified
 
 _n = 0
 
@@ -31,6 +32,8 @@ def _task(conn, project, executor, state="ready_to_merge", *, tier=2, rounds=0, 
         "review_rounds, created_at, updated_at) VALUES (?, ?, '/nonexistent', 'b', 'main', 'g', ?, ?, ?, ?, "
         "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
         (project, tid, tier, executor, state, rounds))
+    if state in ("ready_to_merge", "archived"):
+        seed_verified(conn, project, tid, rounds=rounds)
     if tokens is not None:
         conn.execute(
             "INSERT INTO token_turns (turn_key, superseded, harness, session_id, ts, project, task_id, role, model, total_tokens) "

@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from .outcomes import RESOLVED, collect_outcomes, summarize_outcomes
 from .router import _lane
 
 W_PASS, W_ROUNDS, W_TOKENS = 0.55, 0.30, 0.15
@@ -24,20 +25,10 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
 
 
 def _collect(connection, project, tier, custom):
-    """Return verified (project, tier, harness, passed, rounds, tokens) records."""
+    """Return current outcomes with harness and executor token observations."""
     from . import evals  # lazy: evals re-exports this module
 
-    if not _table_exists(connection, "tasks"):
-        return []
-    rows = connection.execute(
-        "SELECT project, task_id, tier, executor, model, state, review_rounds, "
-        "repo_root, branch, base_ref, base_sha FROM tasks "
-        "WHERE state IN ('ready_to_merge', 'archived', 'failed')"
-    ).fetchall()
-    try:
-        archive_events = evals._load_archive_events(connection)
-    except sqlite3.Error:
-        archive_events = {}
+    rows = collect_outcomes(connection)
 
     tok: dict[tuple[str, str, str], int] = defaultdict(int)
     if _table_exists(connection, "token_turns"):
@@ -57,42 +48,29 @@ def _collect(connection, project, tier, custom):
                 tok[(*key, lane)] += int(total or 0)
 
     records = []
-    for (r_proj, r_tid, r_tier, r_exec, _m, r_state, r_rounds,
-         r_repo, r_branch, r_base_ref, r_base_sha) in rows:
-        proj, tid = str(r_proj), str(r_tid)
-        tier_i = int(r_tier or 2)
+    for row in rows:
+        proj, tid = row["project"], row["task_id"]
+        tier_i = row.get("tier", 2)
         if project is not None and proj != project:
             continue
         if tier is not None and tier_i != tier:
             continue
-        lane = _lane(r_exec, custom=custom) or str(r_exec)
-        state = str(r_state)
-        if r_state == "archived":
-            ev = archive_events.get((proj, tid))
-            src = ev[1] if ev else ""
-            if evals.is_archived_task_merged(r_repo, r_branch, r_base_ref, r_base_sha, src,
-                                             connection=connection, project=proj, task_id=tid):
-                state = "ready_to_merge"
-            elif ev is not None:
-                if ev[0] == "failed":
-                    state = "failed"
-                elif ev[0] not in ("ready_to_merge", None):
-                    continue
-        records.append((proj, tier_i, lane, state != "failed", int(r_rounds or 0),
-                        tok.get((proj, tid, lane))))
+        lane = _lane(row.get("executor"), custom=custom) or str(row.get("executor"))
+        records.append({**row, "lane": lane, "tokens": tok.get((proj, tid, lane))})
     return records
 
 
 def _bucket(recs, min_runs):
-    n = len(recs)
-    passed = sum(1 for r in recs if r[0])
-    toks = [r[2] for r in recs if r[2] is not None]  # key present = observed, even if 0
+    counts = summarize_outcomes(recs)
+    resolved = [r for r in recs if r["disposition"] in RESOLVED]
+    n = len(resolved)
+    toks = [r["tokens"] for r in resolved if r["tokens"] is not None]
     return {
+        **counts,
         "n_runs": n,
-        "passed_runs": passed,
-        "pass_rate": round(passed / n, 4),
-        "mean_review_rounds": round(sum(r[1] for r in recs) / n, 4),
-        "first_pass_rate": round(sum(1 for r in recs if r[0] and r[1] <= 1) / n, 4),
+        "passed_runs": counts["verified_passes"],
+        "pass_rate": round(counts["verified_passes"] / n, 4) if n else None,
+        "mean_review_rounds": round(sum(r.get("review_rounds", 0) for r in resolved) / n, 4) if n else None,
         "mean_tokens": round(sum(toks) / len(toks), 1) if toks else None,
         "eligible": n >= min_runs,
     }
@@ -110,10 +88,10 @@ def _score(buckets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             tok_c = 1.0
         else:
             tok_c = min(1.0, max(0.0, best / mean))
-        rounds_c = max(0.0, 1.0 - b["mean_review_rounds"] / 4.0)
-        composite = round(W_PASS * b["pass_rate"] + W_ROUNDS * rounds_c + W_TOKENS * tok_c, 4)
+        rounds_c = max(0.0, 1.0 - (b["mean_review_rounds"] or 0) / 4.0)
+        composite = round(W_PASS * b["pass_rate"] + W_ROUNDS * rounds_c + W_TOKENS * tok_c, 4) if b["n_runs"] else None
         out.append({"harness": harness, **b, "composite_score": composite})
-    out.sort(key=lambda r: (-r["composite_score"], -r["pass_rate"], r["mean_review_rounds"],
+    out.sort(key=lambda r: (-(r["composite_score"] if r["composite_score"] is not None else -1), -(r["pass_rate"] or 0), r["mean_review_rounds"] or 0,
                             -r["n_runs"], r["harness"]))
     return out
 
@@ -121,7 +99,7 @@ def _score(buckets: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
 def _group(recs, min_runs):
     by_h: dict[str, list] = defaultdict(list)
     for r in recs:
-        by_h[r[2]].append((r[3], r[4], r[5]))
+        by_h[r["lane"]].append(r)
     return _score({h: _bucket(v, min_runs) for h, v in by_h.items()})
 
 
@@ -148,7 +126,7 @@ def calibrate_routing(
     records = _collect(connection, project, tier, custom_harnesses)
     by_project: dict[str, list] = defaultdict(list)
     for r in records:
-        by_project[r[0]].append(r)
+        by_project[r["project"]].append(r)
     recommendations: dict[str, Any] = {}
     for name in sorted(by_project):
         recs = by_project[name]
@@ -156,7 +134,7 @@ def calibrate_routing(
         by_tier: dict[int, list] = {}
         rec_tier: dict[int, str | None] = {1: None, 2: None, 3: None}
         for t in (1, 2, 3):
-            sub = [r for r in recs if r[1] == t]
+            sub = [r for r in recs if r["tier"] == t]
             if sub:
                 by_tier[t] = _group(sub, min_runs)
                 rec_tier[t] = _top(by_tier[t])
@@ -166,7 +144,7 @@ def calibrate_routing(
             "recommended_executor": executor,
             "recommended_by_tier": rec_tier,
             "status": "ready" if ready else "insufficient_data",
-            "total_runs": len(recs),
+            "total_runs": sum(r["disposition"] in RESOLVED for r in recs),
             "scores": scores,
             "by_tier": by_tier,
         }

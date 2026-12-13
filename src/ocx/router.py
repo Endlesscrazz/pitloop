@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from ocx.outcomes import RESOLVED, collect_outcomes, summarize_outcomes
 from ocx.harnesses import resolve_harness_spec, resolve_profile_effort, resolve_profile_model
 from ocx.routing_policy import (
     bump_profile,
@@ -77,54 +78,21 @@ def _history(
     include_legacy: bool = False,
     custom: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    from .evals import is_archived_task_merged
-
-    tasks = _rows(connection, "tasks")
+    tasks = collect_outcomes(connection)
     routing_by_key = {
         (row["project"], row["task_id"]): row
         for row in _rows(connection, "task_routing")
     }
     managed_keys = {(task["project"], task["task_id"]) for task in tasks}
-    archive_events = {}
-
-    def archive_order(event: dict[str, Any]) -> tuple[float, int]:
-        return _parse_iso_ts(event.get("created_at")), int(event["event_id"])
-
-    events = sorted(_rows(connection, "task_events"), key=archive_order)
-    latest_cuts = {}
-    for event in events:
-        if event.get("from_state") is None:
-            latest_cuts[(event["project"], event["task_id"])] = int(event["event_id"])
-    for event in events:
-        key = (event["project"], event["task_id"])
-        if event.get("to_state") == "archived" and int(event["event_id"]) >= latest_cuts.get(key, 0):
-            archive_events[key] = event
     runs = []
     for task in tasks:
         lane = _lane(task.get("executor"), custom=custom)
-        if task.get("tier", 2) != tier or lane is None or task["state"] not in ("ready_to_merge", "archived", "failed"):
+        if task.get("tier", 2) != tier or lane is None:
             continue
-        effective_state = task["state"]
-        if effective_state == "archived":
-            arch_ev = archive_events.get((task["project"], task["task_id"]))
-            arch_src = arch_ev.get("source", "") if arch_ev else ""
-            if is_archived_task_merged(
-                task.get("repo_root"), task.get("branch"), task.get("base_ref"),
-                task.get("base_sha"), arch_src,
-                connection=connection, project=task["project"], task_id=task["task_id"],
-            ):
-                effective_state = "ready_to_merge"
-            elif arch_ev is not None:
-                if arch_ev.get("from_state") == "failed":
-                    effective_state = "failed"
-                elif arch_ev.get("from_state") not in ("ready_to_merge", None):
-                    continue
         r_meta = routing_by_key.get((task["project"], task["task_id"])) or {}
         runs.append({
-            "project": task["project"],
-            "task_id": task["task_id"],
+            **task,
             "lane": lane,
-            "success": effective_state != "failed",
             "reviews": max(0, task.get("review_rounds") or 0),
             "domain": r_meta.get("domain") or task.get("domain"),
             "profile": r_meta.get("profile") or task.get("profile"),
@@ -165,7 +133,9 @@ def _history(
             "project": identity[0],
             "task_id": identity[1],
             "lane": lane,
-            "success": exit_row["exit_code"] == 0,
+            "success": False if exit_row["exit_code"] != 0 else None,
+            "disposition": "terminal_failure" if exit_row["exit_code"] != 0 else "unknown_legacy",
+            "first_round_approval": None,
             "reviews": max(0, review_count),
             "source": "dispatches",
         })
@@ -213,6 +183,9 @@ def suggest_route(
     history = _history(connection, tier, include_legacy=include_legacy, custom=custom_map)
     project_runs = [run for run in history if project is None or run["project"] == project]
 
+    def resolved_count(rows):
+        return sum(r["disposition"] in RESOLVED for r in rows)
+
     # Smooth hierarchical partition fallback:
     # (project, tier, domain, profile) -> (project, tier, domain) -> (project, tier) -> (tier, domain) -> (tier,)
     selected = history
@@ -238,20 +211,20 @@ def suggest_route(
                 [r for r in history if r.get("domain") == effective_domain],
             ))
         candidates_seq.append(("all-project prior", history))
-        chosen_bucket = next(((lbl, rows) for lbl, rows in candidates_seq if len(rows) >= 3), None)
+        chosen_bucket = next(((lbl, rows) for lbl, rows in candidates_seq if resolved_count(rows) >= 3), None)
         if chosen_bucket is not None:
             partition_label, selected = chosen_bucket
             use_prior = "prior" in partition_label
         else:
-            use_prior = project is not None and len(project_runs) < 3
+            use_prior = project is not None and resolved_count(project_runs) < 3
             selected = history if use_prior else project_runs
             partition_label = "all-project prior" if use_prior else ("project history" if project else "all-project history")
     else:
-        use_prior = project is not None and len(project_runs) < 3
+        use_prior = project is not None and resolved_count(project_runs) < 3
         selected = history if use_prior else project_runs
         partition_label = "all-project prior" if use_prior else ("project history" if project else "all-project history")
 
-    identities = {(run["project"], run["task_id"], run["lane"]) for run in selected}
+    identities = {(run["project"], run["task_id"], run["lane"]) for run in selected if run["disposition"] in RESOLVED}
 
     cuts: dict[tuple[str, str], list[float]] = defaultdict(list)
     for event in _rows(connection, "task_events"):
@@ -295,11 +268,14 @@ def suggest_route(
     metrics: dict[str, Any] = {}
     for lane in lanes_to_compute:
         lane_runs = [run for run in selected if run["lane"] == lane]
+        counts = summarize_outcomes(lane_runs)
+        lane_runs = [run for run in lane_runs if run["disposition"] in RESOLVED]
         samples = len(lane_runs)
         tokens = [total for identity, total in token_totals.items() if identity[2] == lane and total > 0]
         metrics[lane] = {
+            **counts,
             "n_runs": samples,
-            "success_rate": sum(run["success"] for run in lane_runs) / samples if samples else 0.5,
+            "success_rate": counts["verified_passes"] / samples if samples else None,
             "avg_reviews": sum(run["reviews"] for run in lane_runs) / samples if samples else 1.0,
             "avg_tokens": sum(tokens) / len(tokens) if tokens else None,
             "token_tasks": len(tokens),
@@ -319,13 +295,13 @@ def suggest_route(
         )
         evidence["token_efficiency"] = efficiency
         evidence["review_efficiency"] = 1.0 / (1.0 + max(0.0, evidence["avg_reviews"] - 1.0))
-        empirical = 0.55 * evidence["success_rate"] + 0.30 * evidence["review_efficiency"] + 0.15 * efficiency
+        empirical = 0.55 * (evidence["success_rate"] if evidence["success_rate"] is not None else 0.5) + 0.30 * evidence["review_efficiency"] + 0.15 * efficiency
         ucb_bonus = (
             0.08 * math.sqrt(math.log(max(2, total_runs)) / evidence["n_runs"])
             if evidence["n_runs"] > 0 and total_runs >= 2
             else 0.0
         )
-        evidence["empirical_score"] = empirical
+        evidence["empirical_score"] = empirical if evidence["n_runs"] else None
         evidence["ucb_bonus"] = ucb_bonus
         evidence["score"] = empirical
 
@@ -361,10 +337,10 @@ def suggest_route(
     else:
         ucb_map = {
             l: metrics[l]["empirical_score"] + (metrics[l]["ucb_bonus"] if min_parity_runs > 0 else 0.0)
-            for l in lanes
+            for l in lanes if metrics[l]["n_runs"] > 0
         }
         best_ucb = max(ucb_map.values())
-        winners = [l for l in lanes if abs(ucb_map[l] - best_ucb) < 1e-12]
+        winners = [l for l in ucb_map if abs(ucb_map[l] - best_ucb) < 1e-12]
         recommended = preferred if preferred in winners else winners[0]
         scores_str = ", ".join(f"{l}={metrics[l]['score']:.3f} (n={metrics[l]['n_runs']})" for l in lanes)
         reason = (
@@ -382,6 +358,7 @@ def suggest_route(
         r for r in project_runs
         if r.get("profile") == final_profile
         and (effective_domain is None or r.get("domain") == effective_domain)
+        and r["disposition"] in RESOLVED
     ]
     if len(bucket_runs) >= min_bucket:
         bucket_pass = sum(r["success"] for r in bucket_runs) / len(bucket_runs)
@@ -408,7 +385,10 @@ def suggest_route(
 
     metrics.update({
         "scope": scope,
-        "project_runs": len(project_runs),
+        "project_runs": resolved_count(project_runs),
+        "fallback": total_runs == 0,
+        "winner": recommended if total_runs > 0 and not exploration else None,
+        "escalation_samples": len(bucket_runs),
         "total_runs": total_runs,
         "tier": tier,
         "include_legacy": include_legacy,

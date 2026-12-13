@@ -5,7 +5,8 @@ from __future__ import annotations
 import sqlite3
 import unittest
 
-from ocx.evals import calibrate_critic
+from ocx.evals import calibrate_critic, evaluate_harness_suite
+from tests.test_outcomes import seed_verified
 from ocx.schema import SQLITE_DDL, ensure_telemetry_v2_schema
 
 
@@ -105,6 +106,44 @@ class FindingCalibrationTests(unittest.TestCase):
         conn = sqlite3.connect(":memory:")
         self.addCleanup(conn.close)
         self.assertEqual(calibrate_critic(conn)["by_model"], {})
+
+
+class HarnessOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = _db()
+        self.addCleanup(self.conn.close)
+
+    def task(self, tid, *, tier=2, state="ready_to_merge", verified=False):
+        self.conn.execute("""INSERT INTO tasks
+            (project,task_id,repo_root,branch,base_ref,goal,tier,state,created_at,updated_at)
+            VALUES ('p',?,'/missing','b','main','g',?,?, '2026-12-01', '2026-12-01')""", (tid,tier,state))
+        if verified:
+            seed_verified(self.conn, 'p', tid)
+
+    def test_ready_without_durable_approval_has_no_empirical_score(self):
+        self.task('bare')
+        report = evaluate_harness_suite(self.conn, harnesses=['claude'])
+        row = report['scorecard'][0]
+        self.assertIsNone(report['winner'])
+        self.assertEqual((row['pending_count'],row['resolved_count']), (1,0))
+        for field in ('pass_rate','first_pass_rate','composite_score'):
+            self.assertIsNone(row[field])
+
+    def test_tier_one_pass_has_no_reviewer_grade(self):
+        self.task('small', tier=1, verified=True)
+        row = evaluate_harness_suite(self.conn, harnesses=['claude'])['scorecard'][0]
+        self.assertEqual(row['pass_rate'], 1.0)
+        self.assertIsNone(row['first_pass_rate'])
+
+    def test_reviewed_failure_stays_in_both_resolved_denominators(self):
+        self.task('pass', verified=True)
+        self.task('failed', state='failed', verified=True)
+        self.conn.execute("UPDATE critic_reviews SET verdict='changes_requested' WHERE task_id='failed'")
+        self.task('pending')
+        row = evaluate_harness_suite(self.conn, harnesses=['claude'])['scorecard'][0]
+        self.assertEqual((row['verified_passes'],row['failures'],row['pending_count']), (1,1,1))
+        self.assertEqual((row['pass_rate'],row['first_pass_rate']), (0.5,0.5))
+        self.assertEqual(row['coverage'], 2/3)
 
 
 if __name__ == "__main__":

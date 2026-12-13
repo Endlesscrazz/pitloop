@@ -169,6 +169,9 @@ class ComplexityRoutingTests(unittest.TestCase):
                         profile="standard", effort="medium", routing_reason="test",
                     )
                     machine.transition_task("demo", f"t-{idx}", "running", source="test", publish=False)
+                    if idx < 2:
+                        from tests.test_outcomes import seed_verified
+                        seed_verified(machine.connection, "demo", f"t-{idx}")
                     target = "ready_to_merge" if idx < 2 else "failed"
                     machine.transition_task("demo", f"t-{idx}", target, source="test", publish=False)
 
