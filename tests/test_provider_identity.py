@@ -1634,6 +1634,53 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         self.assertEqual(handle.exit_code, 0)
         self.assertEqual([pid for _, pid in events], [popen.procs[0].pid])
 
+    def test_real_child_exiting_near_the_deadline_completes_cleanly(self) -> None:
+        # R7: a real child exits at ~0.07 s inside a 0.11 s budget. Popen.wait(timeout) polling
+        # backoff used to notice it only at ~0.11 s and report a false timeout; the waiter
+        # thread stamps the real exit time, so this run completes and confirms with its PID.
+        # (/bin/sleep, not Python, so interpreter start-up does not eat the budget.)
+        procs: list = []
+
+        def popen(command, **kwargs):
+            procs.append(subprocess.Popen(["/bin/sleep", "0.07"], **kwargs))
+            return procs[0]
+
+        def inspect(name):
+            # "created" while the client runs; gone afterwards (removed by --rm after it ran).
+            return self.CREATED if procs[0].poll() is None else None
+
+        events: list = []
+        backend = ContainerBackend(popen_fn=popen, inspect_fn=inspect, watchdog_fn=lambda *a: None,
+                                   inspect_interval_sec=1.0)
+        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
+            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
+                                    on_launch=self.on_launch(events), run_timeout_sec=0.11)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual([pid for _, pid in events], [procs[0].pid])
+
+    def test_exit_stamped_before_the_deadline_wins_over_a_slow_inspect(self) -> None:
+        # R7 (deterministic side): the child exits at ~0.02 s while a 0.2 s inspect is running
+        # inside a 0.1 s budget. Its exit time is stamped when waitpid returns, so the run
+        # succeeds even though the loop only observes the exit after the deadline.
+        procs: list = []
+
+        def popen(command, **kwargs):
+            procs.append(subprocess.Popen(["/bin/sleep", "0.02"], **kwargs))
+            return procs[0]
+
+        def slow_inspect(name):
+            time.sleep(0.2)
+            return None
+
+        events: list = []
+        backend = ContainerBackend(popen_fn=popen, inspect_fn=slow_inspect, watchdog_fn=lambda *a: None,
+                                   inspect_interval_sec=0.01)
+        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
+            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
+                                    on_launch=self.on_launch(events), run_timeout_sec=0.1)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual([pid for _, pid in events], [procs[0].pid])
+
     def test_inspect_status_parsing(self) -> None:
         backend = ContainerBackend(inspect_fn=lambda name: name)
         for raw, started in ((self.STARTED, True), ("exited 2026-12-13T08:00:00Z", True),

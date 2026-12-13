@@ -1707,8 +1707,10 @@ class ContainerBackend(RuntimeBackend):
         report the container unstarted (created, or StartedAt 0001-01-01); a container that is
         gone (removed by --rm) or started confirms. A signal-killed client never confirms.
 
-        The loop waits on the process between inspects, so it wakes as soon as the client
-        exits. The timeout is strict: inspect calls and waits are clamped to the remaining
+        A waiter thread blocks in process.wait() (waitpid, no polling backoff) and stamps the
+        exact exit time; the loop waits on that event between inspects, so it wakes as soon as
+        the client exits, and an exit stamped before the deadline is never a timeout, even if
+        it is observed later (for example during a slow inspect). The timeout is strict: inspect calls and waits are clamped to the remaining
         budget, and a run that is not finished before the deadline raises
         subprocess.TimeoutExpired (after on_launch, when it did start). An injected runner
         starts and waits in one call: on_launch runs after it returns, unless docker rejected
@@ -1733,14 +1735,38 @@ class ContainerBackend(RuntimeBackend):
             except (OSError, ValueError):
                 captured[name] = ""
 
+        # A waiter blocks in process.wait() with no timeout (a plain waitpid on POSIX, with no
+        # polling backoff) and stamps the exact exit time, even while an inspect is running.
+        exited = threading.Event()
+        exit_time: list[float] = []
+
+        def _wait_for_exit() -> None:
+            try:
+                process.wait()
+            except Exception:
+                pass
+            finally:
+                exit_time.append(time.monotonic())
+                exited.set()
+
         readers = [
             threading.Thread(target=_drain, args=(name, stream), daemon=True)
             for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))
         ]
-        for reader in readers:
-            reader.start()
+        waiter = threading.Thread(target=_wait_for_exit, daemon=True)
+        for thread in (*readers, waiter):
+            thread.start()
+
+        def _stop() -> None:
+            if not exited.is_set():
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            waiter.join()
 
         def _finish() -> subprocess.CompletedProcess:
+            waiter.join()
             for reader in readers:
                 reader.join()
             return subprocess.CompletedProcess(
@@ -1748,9 +1774,7 @@ class ContainerBackend(RuntimeBackend):
             )
 
         def _timed_out() -> subprocess.TimeoutExpired:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+            _stop()
             _finish()
             return subprocess.TimeoutExpired(command, timeout)
 
@@ -1758,10 +1782,12 @@ class ContainerBackend(RuntimeBackend):
             if on_launch is not None:
                 on_launch(getattr(process, "pid", None))
 
+        def _exited_in_time() -> bool:
+            return bool(exit_time) and exit_time[0] < deadline
+
         try:
             confirmed = False
-            exited_at: float | None = None
-            while process.poll() is None:
+            while not exited.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -1769,41 +1795,30 @@ class ContainerBackend(RuntimeBackend):
                 if state == "started":
                     confirmed = True
                     break
-                # Wait on the process itself, so the loop wakes the instant it exits.
-                try:
-                    process.wait(timeout=min(self._inspect_interval_sec, max(0.0, deadline - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.poll() is not None:
-                exited_at = time.monotonic()
+                # Wake the instant the process exits (or after the interval / the budget).
+                exited.wait(timeout=min(self._inspect_interval_sec, max(0.0, deadline - time.monotonic())))
             if confirmed:
                 _confirm()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not exited.wait(timeout=max(0.0, deadline - time.monotonic())) or not _exited_in_time():
                     raise _timed_out()
-                try:
-                    process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    raise _timed_out() from None
                 return _finish()
-            if process.poll() is None:
+            if not exited.is_set():
                 raise _timed_out()  # never confirmed and still running at the deadline
             # The docker client exited before inspect confirmed a start. A signal-killed client
             # (negative code) or a startup rejection (125/126/127) never confirms. Otherwise one
             # post-exit inspect decides: only a container still reported unstarted (created /
             # 0001-01-01) is refused; started, or gone (removed by --rm after it ran), confirms.
+            waiter.join()
             code = process.returncode
-            if code >= 0 and code not in DOCKER_STARTUP_REJECT_CODES:
+            if code is not None and code >= 0 and code not in DOCKER_STARTUP_REJECT_CODES:
                 post_exit = self._inspect_state(container_name, deadline - time.monotonic())
                 if post_exit != "unstarted":
                     _confirm()
-            if exited_at is not None and exited_at >= deadline:
+            if not _exited_in_time():
                 raise _timed_out()  # it finished only after the budget ran out: never a success
             return _finish()
         except BaseException:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+            _stop()
             raise
 
     def is_available(self) -> bool:
