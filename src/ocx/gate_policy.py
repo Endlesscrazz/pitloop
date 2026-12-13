@@ -79,13 +79,53 @@ class Stage1Prerequisite(NamedTuple):
 
 def check_stage1_prerequisite(
     connection: sqlite3.Connection, *, project: str, task_id: str, head_sha: str,
+    attempt_id: int | None = None, contract_fingerprint: str | None = None,
+    assume_published: tuple[tuple[str, int], ...] = (), cfg: Any = None,
 ) -> Stage1Prerequisite:
-    latest = get_latest_verification(connection, project, task_id)
-    if latest is not None and latest.get("passed") and latest.get("head_sha") == head_sha:
-        return Stage1Prerequisite(True, "Stage 1 passed on current HEAD.", latest)
+    """Require strict, published Stage 1 on `head_sha` under the task's current contract.
+
+    Uses the same rule as admission (admission.stage1_evidence_problem). Gate callers pass
+    the identity they captured; a caller that omits it gets the identity resolved from the
+    stored task and the authoritative current configuration (`cfg`, else load_config()).
+    The policy a verification recorded is kept for audit only and is never trusted here.
+    """
+    from .admission import contract_fingerprint_for_task, stage1_evidence_problem
+
+    if attempt_id is None or contract_fingerprint is None:
+        from .state_machine import _managed_task
+
+        cursor = connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        row = cursor.execute(
+            "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (project, task_id),
+        ).fetchone()
+        if row is None:
+            latest = get_latest_verification(connection, project, task_id)
+            return Stage1Prerequisite(
+                False, f"Task {project}/{task_id} is not tracked; run pitloop verify {task_id} first.", latest,
+            )
+        task = _managed_task(row)
+        attempt_id = int(task.attempt_id or 1) if attempt_id is None else attempt_id
+        if contract_fingerprint is None:
+            try:
+                contract_fingerprint = contract_fingerprint_for_task(task, cfg)
+            except Exception as error:  # an unreadable configuration never weakens the check
+                latest = get_latest_verification(connection, project, task_id)
+                return Stage1Prerequisite(
+                    False, f"Cannot resolve the current contract for {project}/{task_id}: {error}", latest,
+                )
+    try:
+        problem, latest = stage1_evidence_problem(
+            connection, project=project, task_id=task_id, attempt_id=int(attempt_id), head_sha=head_sha,
+            contract_fingerprint=contract_fingerprint, assume_published=assume_published,
+        )
+    except sqlite3.Error as error:
+        problem, latest = ("evidence_unreadable", f"Stage 1 evidence unreadable: {error}"), None
+    if problem is None:
+        return Stage1Prerequisite(True, "Strict Stage 1 passed on current HEAD under the current contract.", latest)
     return Stage1Prerequisite(
         False,
-        f"Stage 1 verification must pass on HEAD {head_sha} before review approval; "
-        f"run pitloop verify {task_id} first.",
+        f"Stage 1 verification must pass on HEAD {head_sha} before review approval "
+        f"[{problem[0]}]: {problem[1]}; run pitloop verify {task_id} first.",
         latest,
     )

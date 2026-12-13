@@ -159,11 +159,25 @@ class ScopedVerificationReport(VerificationReport):
     """VerificationReport that also records the scope exception in play, if any."""
 
     scope_exception: dict[str, Any] | None = None
+    # Bound when the run started: which attempt and contract it proves, and how strict it was.
+    attempt_id: int | None = None
+    contract_fingerprint: str | None = None
+    strict_checks: bool | None = None
+    relaxed_flags: dict[str, Any] | None = None
+    contract_policy: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = super().to_dict()
         if self.scope_exception is not None:
             payload["scope_exception"] = dict(self.scope_exception)
+        if self.attempt_id is not None:
+            payload["attempt_id"] = self.attempt_id
+        if self.contract_fingerprint is not None:
+            payload["contract_fingerprint"] = self.contract_fingerprint
+        if self.strict_checks is not None:
+            payload["strict_checks"] = self.strict_checks
+        if self.relaxed_flags is not None:
+            payload["relaxed_flags"] = dict(self.relaxed_flags)
         return payload
 
 
@@ -1097,12 +1111,18 @@ def run_verification(
     allow_zero_tests: bool = False,
     default_acceptance_cmd: str | None = None,
     scope_exception: str | Path | None = None,
+    attempt_id: int | None = None,
+    contract_fingerprint: str | None = None,
+    contract_policy: Any = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
     Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
+    ``attempt_id`` and ``contract_fingerprint`` bind the report to the contract captured
+    before the run; relaxed flags are recorded so admission can refuse a weaker run.
     """
     started = time.perf_counter()
+    bound_attempt = int(attempt_id if attempt_id is not None else (getattr(task, "attempt_id", 1) or 1))
     scope_mode, hard_wall_paths = _resolve_project_scope(task.project, scope_mode, hard_wall_paths)
     if not task.worktree:
         raise VerificationError("Task has no worktree")
@@ -1242,6 +1262,14 @@ def run_verification(
             repo_key=task_repo_key, port_offset=task_port_offset,
         ))
     patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
+    from .admission import flags_are_strict, relaxed_check_flags
+
+    flags = relaxed_check_flags(
+        allow_dirty=allow_dirty, allow_test_deletion=allow_test_deletion,
+        fast_acceptance_cmd=fast_acceptance_cmd, allow_no_acceptance=allow_no_acceptance,
+        allow_zero_tests=allow_zero_tests, base_override=base_override,
+        scope_exception_sha256=(loaded_exception.sha256 if loaded_exception is not None else None),
+    )
     return ScopedVerificationReport(
         project=task.project, task_id=task.task_id, base_sha=base_sha, head_sha=head_sha,
         passed=all(check.passed for check in checks), checks=tuple(checks),
@@ -1250,21 +1278,52 @@ def run_verification(
         created_at=(now_iso if now_iso is not None else
                     datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
         patch_id=patch_id, scope_exception=exception_meta,
+        attempt_id=bound_attempt,
+        contract_fingerprint=(
+            contract_policy.fingerprint() if contract_policy is not None and contract_fingerprint is None
+            else contract_fingerprint
+        ),
+        strict_checks=flags_are_strict(flags), relaxed_flags=flags,
+        contract_policy=contract_policy.to_dict() if contract_policy is not None else None,
     )
 
 
-def save_verification(connection: sqlite3.Connection, report: VerificationReport) -> int:
-    """Insert and commit a report using the shared verifications table."""
+def save_verification(
+    connection: sqlite3.Connection, report: VerificationReport, *,
+    attempt_id: int | None = None, contract_fingerprint: str | None = None,
+    pending: bool = False,
+) -> int:
+    """Insert and commit a report using the shared verifications table.
+
+    Identity defaults to what the report captured at its start. A report that carries no
+    strictness record is stored as non-strict, so it can never satisfy admission. A gate
+    saves with `pending=True` and publishes the row only after its receipt is written.
+    """
+    from .schema import ensure_admission_schema
+
+    attempt = attempt_id if attempt_id is not None else getattr(report, "attempt_id", None)
+    fingerprint = contract_fingerprint if contract_fingerprint is not None else getattr(
+        report, "contract_fingerprint", None)
+    strict = getattr(report, "strict_checks", None)
+    flags = getattr(report, "relaxed_flags", None)
     with connection:
+        ensure_admission_schema(connection)
         cursor = connection.execute(
             "INSERT INTO verifications "
             "(project, task_id, base_sha, head_sha, passed, checks_json, secret_count, "
-            "scope_violation_count, changed_files_json, duration_sec, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "scope_violation_count, changed_files_json, duration_sec, created_at, "
+            "attempt_id, contract_fingerprint, strict_checks, relaxed_flags_json, pending, policy_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (report.project, report.task_id, report.base_sha, report.head_sha,
              int(report.passed), json.dumps([check.to_dict() for check in report.checks]),
              len(report.secret_findings), len(report.scope_violations),
-             json.dumps(list(report.changed_files)), report.duration_sec, report.created_at),
+             json.dumps(list(report.changed_files)), report.duration_sec, report.created_at,
+             int(attempt) if attempt is not None else None, fingerprint,
+             1 if strict is True else 0,
+             json.dumps(flags, sort_keys=True) if flags is not None else None,
+             1 if pending else 0,
+             json.dumps(getattr(report, "contract_policy", None), sort_keys=True)
+             if getattr(report, "contract_policy", None) is not None else None),
         )
     assert cursor.lastrowid is not None
     return cursor.lastrowid

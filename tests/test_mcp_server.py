@@ -1634,7 +1634,7 @@ class Round2GateLockTests(McpTestCase):
     def test_failed_review_insert_rolls_back_and_reaches_needs_you(self) -> None:
         self.prepared()
 
-        def broken_save(conn, report):
+        def broken_save(conn, report, **_kwargs):
             conn.execute("BEGIN IMMEDIATE")  # leaves a transaction open, as a failed write can
             raise sqlite3.OperationalError("disk I/O error")
 

@@ -24,7 +24,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
@@ -32,6 +32,7 @@ from typing import Any, BinaryIO, Callable
 from . import __version__ as PITLOOP_VERSION
 from .backends import annotate_reclaimable
 from .adapters import ensure_worktree_trusted, prune_worktree_trust
+from .admission import contract_fingerprint_for_task, resolve_contract_policy
 from .budgets import enforce_task_budget
 from .config import load_config, resolve_project_defaults, resolve_project_review_spec
 from .gate_policy import build_gate_execution_plan
@@ -57,7 +58,7 @@ from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
 from .skill_match import match_skills
 from .hooks import notify_planner_review_verdict, planner_owner_from_env, resolve_review_planner
-from .state_machine import TaskStateMachine, set_task_planner_owner
+from .state_machine import StaleAttemptError, StaleContractError, TaskStateMachine, set_task_planner_owner
 from .workspace_profiles import (
     activate_workspace_profile,
     get_active_workspace_profile,
@@ -98,6 +99,7 @@ _EVIDENCE_TABLES = (
     ("critic_reviews", "review_id"),
     ("verifications", "verification_id"),
     ("token_turns", "turn_key"),
+    ("waivers", "waiver_id"),
 )
 _REVIEW_LOCK_DDL = (
     "CREATE TABLE IF NOT EXISTS mcp_review_locks ("
@@ -734,6 +736,13 @@ class PitloopMcpServer:
                     "AND COALESCE(superseded, 0) = 0", key)])
             except sqlite3.OperationalError:
                 continue
+        try:
+            # Live acceptance audit rows are superseded by a recut too; restore them exactly.
+            snap["accepted_events"] = [r[0] for r in conn.execute(
+                "SELECT event_id FROM task_events WHERE project = ? AND task_id = ? "
+                "AND source = 'accepted' AND COALESCE(superseded, 0) = 0", key)]
+        except sqlite3.OperationalError:
+            snap["accepted_events"] = []
         return snap
 
     def _restore_task(self, project: str, task_id: str, snap: dict[str, Any],
@@ -777,6 +786,13 @@ class PitloopMcpServer:
                                 f"AND {key_col} IN ({', '.join('?' for _ in ids)})",
                                 (*key, *ids),
                             )
+                    accepted = snap.get("accepted_events") or []
+                    if accepted:
+                        conn.execute(
+                            "UPDATE task_events SET superseded = 0 WHERE project = ? AND task_id = ? "
+                            f"AND event_id IN ({', '.join('?' for _ in accepted)})",
+                            (*key, *accepted),
+                        )
                 try:
                     machine.publish_state()
                 except Exception as exc:
@@ -1185,6 +1201,27 @@ class PitloopMcpServer:
         return reviewer, review_model
 
     @staticmethod
+    def _verify_receipt_section(report: Any, verification_id: int) -> dict[str, Any]:
+        section = {
+            "verification_id": verification_id,
+            "base_sha": report.base_sha,
+            "head_sha": report.head_sha,
+            "patch_id": report.patch_id,
+            "passed": report.passed,
+            "secret_count": len(report.secret_findings),
+            "scope_violation_count": len(report.scope_violations),
+            "checks": [c.to_dict() for c in report.checks],
+            "created_at": report.created_at,
+            "attempt_id": getattr(report, "attempt_id", None),
+            "contract_fingerprint": getattr(report, "contract_fingerprint", None),
+            "strict_checks": getattr(report, "strict_checks", None),
+            "relaxed_flags": getattr(report, "relaxed_flags", None),
+        }
+        if getattr(report, "scope_exception", None) is not None:
+            section["scope_exception"] = dict(report.scope_exception)
+        return section
+
+    @staticmethod
     def _write_verify_receipt(ocx_cli: Any, task: Any, report: Any, verification_id: int) -> Path:
         receipt = ocx_cli._default_receipt_path(task)
         section = {
@@ -1241,9 +1278,13 @@ class PitloopMcpServer:
         parallel = bool(a.get("parallel_review", False)) and task.tier in (2, 3)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         task = ocx_cli._ensure_transition_ready(machine, task, "verifying", source="mcp:gate")
+        # Bind the whole gate run to the attempt and contract as they are when it starts.
+        policy = resolve_contract_policy(task, cfg)
+        contract_fp = policy.fingerprint()
+        captured_attempt = int(task.attempt_id or 1)
         if parallel:
             run_review = True
-            staged = self._parallel_stage(machine, task, a, cfg, ocx_cli)
+            staged = self._parallel_stage(machine, task, a, cfg, ocx_cli, contract_fp=contract_fp)
             if staged.get("payload") is not None:
                 return staged["payload"]
             report = staged["report"]
@@ -1254,40 +1295,57 @@ class PitloopMcpServer:
                 allow_no_acceptance=bool(a.get("allow_no_acceptance", False)),
                 allow_zero_tests=bool(a.get("allow_zero_tests", False)),
                 scope_exception=self._scope_exception_arg(a),
+                attempt_id=task.attempt_id, contract_fingerprint=contract_fp, contract_policy=policy,
                 **plan.verification_kwargs(),
             )
-        verification_id = save_verification(machine.connection, report)
+        verification_id = save_verification(machine.connection, report, pending=True)
         machine.connection.commit()
+        evidence = ("verifications", "verification_id", verification_id)
 
         run_critic, _skip_reason = should_run_critic(task.tier, force=run_review)
+        # A complete gate (Tier 1, or any gate that also runs the critic) is decided by admission.
+        complete_gate = run_review or not should_run_critic(task.tier)[0]
         head_drift: dict[str, str | None] | None = None
         if report.passed:
             if not run_critic:
                 head_drift = self._head_drift(task, report.head_sha)
-                if head_drift is None:
-                    task = machine.transition_task(
-                        task.project, task.task_id, "ready_to_merge",
-                        source="mcp:gate:tier1", reason="Stage 1 checks passed (Tier 1 skips AI critic)",
-                    )
+                if head_drift is not None:
+                    target = ("needs_you", "mcp:gate:drift", "HEAD moved after Stage 1 verification; re-run the gate")
                 else:
-                    task = machine.transition_task(
-                        task.project, task.task_id, "needs_you", source="mcp:gate:drift",
-                        reason="HEAD moved after Stage 1 verification; re-run the gate",
+                    decision = ocx_cli._prospective_admission(
+                        machine, task, cfg, report.head_sha, contract_fp, evidence,
+                    )
+                    target = (
+                        ("ready_to_merge", "mcp:gate:tier1", "Stage 1 checks passed (Tier 1 skips AI critic)")
+                        if decision.admitted else
+                        ("needs_you", "mcp:gate:inadmissible",
+                         f"Stage 1 passed but admission refused [{decision.code}]: {decision.reason}"[:300])
                     )
             else:
-                task = machine.transition_task(
-                    task.project, task.task_id, "verifying",
-                    source="mcp:gate:pass",
-                    reason=f"Stage 1 passed ({len(report.checks)} checks) · ready for review",
-                )
+                target = ("verifying", "mcp:gate:pass",
+                          f"Stage 1 passed ({len(report.checks)} checks) · ready for review")
         else:
             failed = ", ".join(c.name for c in report.checks if not c.passed)
-            task = machine.transition_task(
-                task.project, task.task_id, "failed",
-                source="mcp:gate:fail", reason=f"Stage 1 failed: {failed}",
-            )
+            target = ("failed", "mcp:gate:fail", f"Stage 1 failed: {failed}")
 
-        receipt = self._write_verify_receipt(ocx_cli, task, report, verification_id)
+        receipt = ocx_cli._default_receipt_path(task)
+        try:
+            task = ocx_cli._publish_gate_evidence(
+                machine, task, evidence=evidence, receipt_target=receipt, section="verify",
+                section_payload=self._verify_receipt_section(report, verification_id),
+                to_state=target[0], source=target[1], reason=target[2], command="mcp:gate",
+                contract_fp=contract_fp, config_path=self.config_path,
+            )
+        except StaleAttemptError as exc:
+            failure = self._stage1_payload(task, report, verification_id, receipt)
+            failure["state"] = None
+            failure["passed"] = False
+            raise ToolFailure(str(exc), failure) from exc
+        except ocx_cli.EvidencePersistenceError as exc:
+            failure = self._stage1_payload(task, report, verification_id, receipt)
+            failure["state"] = machine.find_task(task.task_id, project=task.project).state
+            failure["passed"] = False
+            raise ToolFailure(str(exc), failure) from exc
         payload = self._stage1_payload(task, report, verification_id, receipt)
         if parallel:
             payload["parallel_review"] = True
@@ -1309,17 +1367,24 @@ class PitloopMcpServer:
                         exc.payload = {**payload, **exc.payload}
                         raise
                     raise ToolFailure(f"{type(exc).__name__}: {exc}", payload) from exc
-            task = machine.find_task(task.task_id, project=task.project)
-        payload["state"] = task.state
+        current = machine.find_task(task.task_id, project=task.project)
+        payload["state"] = current.state
         stage2 = payload["stage2"]
-        payload["passed"] = bool(
+        raw_passed = bool(
             report.passed and head_drift is None
             and (stage2 is None or (stage2.get("verdict") == "approve" and not stage2.get("head_drift")))
         )
+        # Raw Stage 1 and critic results stay in "stage1"/"stage2"; admission decides a complete gate.
+        payload["admission"] = ocx_cli._admission_snapshot(
+            machine, task, cfg, report.head_sha, expected_attempt_id=captured_attempt,
+            expected_contract_fingerprint=contract_fp, config_path=self.config_path,
+        )
+        payload["gate_passed"] = raw_passed
+        payload["passed"] = bool(raw_passed and (not complete_gate or payload["admission"].get("admitted")))
         return payload
 
     def _parallel_stage(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
-                        cfg: Any, ocx_cli: Any) -> dict[str, Any]:
+                        cfg: Any, ocx_cli: Any, contract_fp: str | None = None) -> dict[str, Any]:
         """Run fast Stage 1 checks, then acceptance and the critic concurrently.
 
         Returns {"payload": ...} when the gate finished here, or {"report": ...} when the
@@ -1334,7 +1399,12 @@ class PitloopMcpServer:
             "allow_no_acceptance": bool(a.get("allow_no_acceptance", False)),
             "allow_zero_tests": bool(a.get("allow_zero_tests", False)),
             "scope_exception": self._scope_exception_arg(a),
+            "attempt_id": task.attempt_id,
+            "contract_policy": resolve_contract_policy(task, cfg),
         }
+        verify_kwargs["contract_fingerprint"] = (
+            contract_fp if contract_fp is not None else verify_kwargs["contract_policy"].fingerprint()
+        )
         # Fast checks intentionally omit acceptance; the full plan runs before approval.
         fast_kwargs = {**verify_kwargs, "require_acceptance": False, "default_acceptance_cmd": None}
         fast = run_verification(replace(task, acceptance_cmd=None), allow_dirty=allow_dirty, **fast_kwargs)
@@ -1345,8 +1415,17 @@ class PitloopMcpServer:
             ctx = self._review_prepare(machine, task, reviewer, fast, cfg, model=review_model)
         except Exception:
             return {"report": run_verification(task, allow_dirty=allow_dirty, **verify_kwargs)}
-        task = ocx_cli._ensure_transition_ready(machine, task, "reviewing", source="mcp:gate:review")
+        guard = self._contract_guard(verify_kwargs["contract_fingerprint"])
+        captured_attempt = int(task.attempt_id or 1)
+        try:
+            task = ocx_cli._ensure_transition_ready(
+                machine, task, "reviewing", source="mcp:gate:review",
+                expected_attempt_id=captured_attempt, contract_guard=guard,
+            )
+        except StaleAttemptError as exc:  # recreated or amended while the fast checks ran
+            raise ToolFailure(str(exc), {"stage1": None, "stage2": None, "passed": False}) from exc
         ctx["task"] = task
+        ctx["guard"] = guard
 
         # Workers touch no sqlite connection; all persistence happens below on this thread.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1360,17 +1439,64 @@ class PitloopMcpServer:
         verify_error = verify_future.exception()
         critic_error = critic_future.exception()
         if verify_error is not None:
-            self._leave_reviewing(machine, task, f"Stage 1 could not complete: {type(verify_error).__name__}: {verify_error}")
+            self._leave_reviewing(
+                machine, task, f"Stage 1 could not complete: {type(verify_error).__name__}: {verify_error}",
+                guard=guard,
+            )
             raise ToolFailure(
                 f"Stage 1 verification failed to run: {type(verify_error).__name__}: {verify_error}",
             ) from verify_error
         report = verify_future.result()
 
-        verification_id = save_verification(machine.connection, report)
+        verification_id = save_verification(machine.connection, report, pending=True)
         machine.connection.commit()
-        task = machine.find_task(task.task_id, project=task.project)
-        receipt = self._write_verify_receipt(ocx_cli, task, report, verification_id)
-        payload = self._stage1_payload(task, report, verification_id, receipt)
+        # Keep the task captured at the start of this gate: every write below is bound to its
+        # attempt and contract, so a recreated or amended task is never touched.
+        receipt = ocx_cli._default_receipt_path(task)
+        try:
+            # Publish Stage 1 only once its receipt exists; the state is decided by the review below.
+            published = ocx_cli._publish_gate_evidence(
+                machine, task, evidence=("verifications", "verification_id", verification_id),
+                receipt_target=receipt, section="verify",
+                section_payload=self._verify_receipt_section(report, verification_id),
+                to_state=task.state, source="mcp:gate:verify", reason=task.reason or "", command="mcp:gate",
+                contract_fp=verify_kwargs["contract_fingerprint"], config_path=self.config_path,
+            )
+        except StaleContractError as stale:
+            if critic_error is not None:
+                failure = self._stage1_payload(task, report, verification_id, receipt)
+                failure.update(state=None, passed=False,
+                               stage2={"error": f"{type(critic_error).__name__}: {critic_error}"})
+                raise ToolFailure(str(stale), failure) from stale
+            # Both workers finished but the contract changed meanwhile: nothing is published
+            # and the receipt is untouched; keep the completed critic verdict in the refusal.
+            # Bound to the range and identity the critic actually reviewed (ctx), never to a
+            # HEAD the acceptance run saw later.
+            stage2 = self._stale_review_result(
+                machine, task, critic_future.result(), stale, review_id=None, head_sha=ctx["head_sha"],
+                attempt_id=ctx.get("attempt_id", captured_attempt), contract_fp=ctx.get("contract_fingerprint"),
+            )
+            same_range = report.base_sha == ctx["base_sha"] and report.head_sha == ctx["head_sha"]
+            payload = self._stage1_payload(task, report, verification_id, receipt)
+            payload.update(
+                parallel_review=True, stage2=stage2, state=stage2["state"], admission=stage2["admission"],
+                gate_passed=bool(report.passed and same_range and stage2["verdict"] == "approve"),
+                passed=False, stage1_published=False,
+            )
+            if not same_range:
+                payload["head_drift"] = {"reviewed_head": ctx["head_sha"], "verified_head": report.head_sha}
+            return {"payload": payload}
+        except StaleAttemptError as exc:
+            failure = self._stage1_payload(task, report, verification_id, receipt)
+            failure["state"] = None
+            failure["passed"] = False
+            raise ToolFailure(str(exc), failure) from exc
+        except ocx_cli.EvidencePersistenceError as exc:
+            failure = self._stage1_payload(task, report, verification_id, receipt)
+            failure["state"] = machine.find_task(task.task_id, project=task.project).state
+            failure["passed"] = False
+            raise ToolFailure(str(exc), failure) from exc
+        payload = self._stage1_payload(published, report, verification_id, receipt)
         payload["parallel_review"] = True
         failed = ", ".join(c.name for c in report.checks if not c.passed)
         moved = (report.base_sha, report.head_sha) != (fast.base_sha, fast.head_sha)
@@ -1380,10 +1506,11 @@ class PitloopMcpServer:
                     machine.transition_task(
                         task.project, task.task_id, "failed", source="mcp:gate:fail",
                         reason=f"Stage 1 failed: {failed}",
+                        expected_attempt_id=captured_attempt, contract_guard=guard,
                     )
                     payload["stage2"] = {"error": f"{type(critic_error).__name__}: {critic_error}"}
                 else:
-                    self._review_error(machine, task, critic_error)
+                    self._review_error(machine, task, critic_error, guard=guard)
             else:
                 critic = critic_future.result()
                 override: tuple[str, str] | None = None
@@ -1398,16 +1525,60 @@ class PitloopMcpServer:
                 exc.payload = {**payload, **exc.payload}
                 raise
             raise ToolFailure(f"{type(exc).__name__}: {exc}", payload) from exc
-        task = machine.find_task(task.task_id, project=task.project)
+        current = machine.find_task(task.task_id, project=task.project)
         stage2 = payload["stage2"]
-        payload["state"] = task.state
-        payload["passed"] = bool(
+        payload["state"] = current.state
+        raw_passed = bool(
             report.passed and not moved
             and stage2 is not None and stage2.get("verdict") == "approve" and not stage2.get("head_drift")
         )
+        # Admission is judged for the captured attempt; a recreated task refuses (attempt_mismatch).
+        payload["admission"] = ocx_cli._admission_snapshot(
+            machine, task, cfg, report.head_sha, expected_attempt_id=captured_attempt,
+            expected_contract_fingerprint=verify_kwargs["contract_fingerprint"], config_path=self.config_path,
+        )
+        payload["gate_passed"] = raw_passed
+        payload["passed"] = bool(raw_passed and payload["admission"].get("admitted"))
         return {"payload": payload}
 
-    def _leave_reviewing(self, machine: TaskStateMachine, task: Any, reason: str) -> None:
+    @staticmethod
+    def _stale_review_result(
+        machine: TaskStateMachine, task: Any, critic: Any, stale: BaseException, *,
+        review_id: int | None, head_sha: str | None, attempt_id: Any, contract_fp: Any,
+    ) -> dict[str, Any]:
+        """The one structured refusal for a completed critic whose run went stale.
+
+        Keeps the raw critic verdict and the captured identity; nothing is published.
+        """
+        current = machine.get_task(task.project, task.task_id)
+        return {
+            "review_id": review_id, "round_num": critic.round_num, "reviewer": critic.reviewer,
+            "model": critic.model, "verdict": critic.verdict, "summary": critic.summary,
+            "blockers": [b.to_dict() for b in critic.blockers],
+            "notes": [n.to_dict() for n in critic.notes],
+            "state": current.state if current is not None else None,
+            "passed": False, "stale": True,
+            "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+            "admission": {
+                "admitted": False, "code": "contract_changed", "reason": str(stale),
+                "candidate_sha": head_sha, "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+            },
+        }
+
+    def _contract_guard(self, contract_fp: str | None) -> Any:
+        """A transaction guard: the task's contract, under the current config, is still contract_fp."""
+        if not contract_fp:
+            return None
+
+        def guard(current: Any) -> bool:
+            try:
+                return contract_fingerprint_for_task(current, load_config(self.config_path)) == contract_fp
+            except Exception:
+                return False
+
+        return guard
+
+    def _leave_reviewing(self, machine: TaskStateMachine, task: Any, reason: str, *, guard: Any = None) -> None:
         try:  # clear any open transaction first so the recovery transition can BEGIN
             machine.connection.rollback()
         except sqlite3.Error as rollback_exc:
@@ -1415,12 +1586,15 @@ class PitloopMcpServer:
         try:
             machine.transition_task(
                 task.project, task.task_id, "needs_you", source="mcp:gate:review-error", reason=reason,
+                expected_attempt_id=int(getattr(task, "attempt_id", 1) or 1), contract_guard=guard,
             )
+        except StaleAttemptError:  # includes StaleContractError: the amended/recreated task is not ours
+            _log(f"{task.project}/{task.task_id}: attempt or contract changed; recovery skipped")
         except Exception as recover_exc:
             _log(f"could not move {task.project}/{task.task_id} out of reviewing: {recover_exc}")
 
-    def _review_error(self, machine: TaskStateMachine, task: Any, exc: BaseException) -> None:
-        self._leave_reviewing(machine, task, f"Critic could not complete: {type(exc).__name__}: {exc}")
+    def _review_error(self, machine: TaskStateMachine, task: Any, exc: BaseException, *, guard: Any = None) -> None:
+        self._leave_reviewing(machine, task, f"Critic could not complete: {type(exc).__name__}: {exc}", guard=guard)
         raise ToolFailure(f"Critic review failed: {type(exc).__name__}: {exc}") from exc
 
     def _review_prepare(self, machine: TaskStateMachine, task: Any, reviewer: str | None,
@@ -1464,6 +1638,8 @@ class PitloopMcpServer:
         frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
         return {
             "task": task, "reviewer": reviewer, "model": model, "base_sha": base_sha, "head_sha": head_sha,
+            # Captured before the critic starts; a contract change while it runs voids the review.
+            "attempt_id": task.attempt_id, "contract_fingerprint": contract_fingerprint_for_task(task, cfg),
             "all_changed": all_changed, "excluded": excluded, "diff_text": diff_text,
             "round_num": round_num, "max_rounds": max_rounds, "frame_text": frame_text, "cfg": cfg,
             "plan": build_gate_execution_plan(cfg, task),
@@ -1490,6 +1666,8 @@ class PitloopMcpServer:
             mcp_allowlist=ctx["plan"].mcp_allowlist,
             runner=self.critic_runner,
             available_fn=self.critic_available_fn,
+            attempt_id=ctx.get("attempt_id"),
+            contract_fingerprint=ctx.get("contract_fingerprint"),
         )
 
     def _review_commit(self, machine: TaskStateMachine, ctx: dict[str, Any], critic: Any, ocx_cli: Any,
@@ -1500,10 +1678,19 @@ class PitloopMcpServer:
         max_rounds = ctx["max_rounds"]
         head_sha = ctx["head_sha"]
         try:
-            review_id = save_critic_review(machine.connection, critic)
+            if is_dataclass(critic):
+                # Persist exactly the range and identity this gate sent to the critic.
+                critic = replace(
+                    critic, base_sha=ctx["base_sha"], head_sha=head_sha, review_mode="full",
+                    prior_head_sha=None, attempt_id=ctx.get("attempt_id"),
+                    contract_fingerprint=ctx.get("contract_fingerprint"),
+                )
+            # MCP reviews always run with coverage and the opposite-vendor rule on.
+            review_id = save_critic_review(machine.connection, critic, pending=True, strictness=(True, True))
             machine.connection.commit()
         except Exception as exc:
-            self._review_error(machine, task, exc)
+            self._review_error(machine, task, exc, guard=ctx.get("guard"))
+        evidence = ("critic_reviews", "review_id", review_id)
 
         target_state, target_reason = next_state_from_critic(critic, max_rounds=max_rounds, tier=task.tier)
         drift_after = self._head_drift(task, head_sha)
@@ -1513,37 +1700,61 @@ class PitloopMcpServer:
                 f"HEAD moved during review (verified {head_sha[:12]}, now "
                 f"{(drift_after['current_head'] or 'unknown')[:12]}); re-run the gate"
             )
+        if target_state == "ready_to_merge" and ctx.get("contract_fingerprint") is not None:
+            fresh = machine.get_task(task.project, task.task_id)
+            if fresh is None or fresh.attempt_id != ctx.get("attempt_id") or (
+                contract_fingerprint_for_task(fresh, ctx["cfg"]) != ctx["contract_fingerprint"]
+            ):
+                target_state = "needs_you"
+                target_reason = "Task contract or attempt changed during review; re-run the gate"
         if override is not None:
             target_state, target_reason = override  # a failed Stage 1 always wins over the critic
+        if target_state == "ready_to_merge":
+            decision = ocx_cli._prospective_admission(
+                machine, task, ctx["cfg"], head_sha, ctx.get("contract_fingerprint") or "", evidence,
+            )
+            if not decision.admitted:
+                target_state = "needs_you"
+                target_reason = f"Critic approved but admission refused [{decision.code}]: {decision.reason}"[:300]
+        try:
+            updated = ocx_cli._publish_gate_evidence(
+                machine, task, evidence=evidence, receipt_target=ocx_cli._default_receipt_path(task),
+                section="review",
+                section_payload={
+                    "review_id": review_id,
+                    "round_num": critic.round_num,
+                    "reviewer": critic.reviewer,
+                    "model": critic.model,
+                    "base_sha": critic.base_sha,
+                    "head_sha": critic.head_sha,
+                    "verdict": critic.verdict,
+                    "summary": critic.summary,
+                    "blocker_count": len(critic.blockers),
+                    "note_count": len(critic.notes),
+                    "excluded_file_count": len(excluded),
+                    "excluded_paths": excluded[:50],
+                    "truncated": False,
+                    "override_reason": critic.override_reason,
+                    "created_at": critic.created_at,
+                    "attempt_id": getattr(critic, "attempt_id", None),
+                    "contract_fingerprint": getattr(critic, "contract_fingerprint", None),
+                },
+                to_state=target_state, source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,
+                command="mcp:gate",
+                contract_fp=ctx.get("contract_fingerprint") or "", config_path=self.config_path,
+                review_rounds=max(task.review_rounds, critic.round_num),
+                last_review_lane=critic.reviewer,
+            )
+        except StaleContractError as stale:
+            # Evidence retired, receipt untouched; report the raw verdict and the refusal.
+            return self._stale_review_result(
+                machine, task, critic, stale, review_id=review_id, head_sha=head_sha,
+                attempt_id=ctx.get("attempt_id"), contract_fp=ctx.get("contract_fingerprint"),
+            )
+        except ocx_cli.EvidencePersistenceError as exc:
+            raise ToolFailure(str(exc), {"verdict": critic.verdict, "review_id": review_id}) from exc
         if _auto_mw_enabled():
-            _apply_auto_mw_on_review(machine, task, critic, target_state=target_state)
-        updated = machine.transition_task(
-            task.project, task.task_id, target_state,
-            source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,
-            review_rounds=max(task.review_rounds, critic.round_num),
-            last_review_lane=critic.reviewer,
-        )
-        ocx_cli._write_receipt_atomic(
-            ocx_cli._default_receipt_path(updated),
-            project=updated.project, task_id=updated.task_id, tier=updated.tier, section="review",
-            section_payload={
-                "review_id": review_id,
-                "round_num": critic.round_num,
-                "reviewer": critic.reviewer,
-                "model": critic.model,
-                "base_sha": critic.base_sha,
-                "head_sha": critic.head_sha,
-                "verdict": critic.verdict,
-                "summary": critic.summary,
-                "blocker_count": len(critic.blockers),
-                "note_count": len(critic.notes),
-                "excluded_file_count": len(excluded),
-                "excluded_paths": excluded[:50],
-                "truncated": False,
-                "override_reason": critic.override_reason,
-                "created_at": critic.created_at,
-            },
-        )
+            _apply_auto_mw_on_review(machine, task, critic, target_state=updated.state)
         result: dict[str, Any] = {
             "review_id": review_id,
             "round_num": critic.round_num,
@@ -1577,12 +1788,17 @@ class PitloopMcpServer:
     def _run_review(self, machine: TaskStateMachine, task: Any, reviewer: str | None,
                     report: Any, cfg: Any, ocx_cli: Any, model: str | None = None) -> dict[str, Any]:
         ctx = self._review_prepare(machine, task, reviewer, report, cfg, model=model)
-        task = ocx_cli._ensure_transition_ready(machine, task, "reviewing", source="mcp:gate:review")
+        guard = self._contract_guard(ctx.get("contract_fingerprint"))
+        task = ocx_cli._ensure_transition_ready(
+            machine, task, "reviewing", source="mcp:gate:review",
+            expected_attempt_id=int(task.attempt_id or 1), contract_guard=guard,
+        )
         ctx["task"] = task
+        ctx["guard"] = guard
         try:
             critic = self._review_call(ctx, "Stage 1 verification passed=True")
         except Exception as exc:
-            self._review_error(machine, task, exc)
+            self._review_error(machine, task, exc, guard=guard)
         return self._review_commit(machine, ctx, critic, ocx_cli)
 
     # ---- tool: status

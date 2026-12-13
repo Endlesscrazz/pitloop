@@ -18,7 +18,10 @@ from ocx.schema import (
 )
 from ocx.workspace_profiles import get_active_workspace_profile
 
-_REVIEW_KEYS = frozenset({"max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files", "enforce_opposite_vendor"})
+_REVIEW_KEYS = frozenset({
+    "max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files", "enforce_opposite_vendor",
+    "allow_human_waiver_tiers", "require_coverage",
+})
 _REVIEW_TIERS = (1, 2, 3)
 _MAX_REVIEW_ROUNDS = 5
 
@@ -147,7 +150,27 @@ def _review_overrides(value: Any, label: str) -> dict[str, Any]:
         if type(values["enforce_opposite_vendor"]) is not bool:
             raise ValueError(f"{label}.enforce_opposite_vendor must be a boolean")
         result["enforce_opposite_vendor"] = values["enforce_opposite_vendor"]
+    if "require_coverage" in values:
+        if type(values["require_coverage"]) is not bool:
+            raise ValueError(f"{label}.require_coverage must be a boolean")
+        result["require_coverage"] = values["require_coverage"]
+    if "allow_human_waiver_tiers" in values:
+        result["allow_human_waiver_tiers"] = _waiver_tiers(
+            values["allow_human_waiver_tiers"], f"{label}.allow_human_waiver_tiers",
+        )
     return result
+
+
+def _waiver_tiers(value: Any, label: str) -> tuple[int, ...]:
+    """Parse a waiver-tier list into a sorted tuple of distinct tiers from {1, 2, 3}."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{label} must be a list of tiers (1, 2, or 3)")
+    tiers: set[int] = set()
+    for item in value:
+        if type(item) is not int or item not in _REVIEW_TIERS:
+            raise ValueError(f"{label} has an unknown tier: {item!r} (use 1, 2, or 3)")
+        tiers.add(item)
+    return tuple(sorted(tiers))
 
 
 def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
@@ -157,6 +180,8 @@ def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
         evidence_bloat_ratio=overrides.get("evidence_bloat_ratio", base.evidence_bloat_ratio),
         evidence_bloat_min_files=overrides.get("evidence_bloat_min_files", base.evidence_bloat_min_files),
         enforce_opposite_vendor=overrides.get("enforce_opposite_vendor", base.enforce_opposite_vendor),
+        allow_human_waiver_tiers=tuple(overrides.get("allow_human_waiver_tiers", base.allow_human_waiver_tiers)),
+        require_coverage=overrides.get("require_coverage", base.require_coverage),
     )
 
 
@@ -478,6 +503,8 @@ def resolve_project_review_spec(config: OcxConfig, project: str | None) -> Revie
         "evidence_bloat_ratio": base.evidence_bloat_ratio,
         "evidence_bloat_min_files": base.evidence_bloat_min_files,
         "enforce_opposite_vendor": base.enforce_opposite_vendor,
+        "allow_human_waiver_tiers": list(base.allow_human_waiver_tiers),
+        "require_coverage": base.require_coverage,
     }, "review")
     # Rebuild from the validated copy so the returned spec is always normalized.
     base = _apply_review(ReviewSpec(), validated)

@@ -419,6 +419,50 @@ def _run_guarded_check(cmd: str, cwd: Path, timeout_sec: float = 180.0) -> subpr
     return run_process_group_bounded(cmd, cwd=cwd, shell=True, timeout_sec=timeout_sec)
 
 
+_FORBIDDEN_WAVE_SUFFIX_CHARS = frozenset(" ~^:?*[\\")
+
+
+def validate_wave_branch(wave_branch: Any) -> str:
+    """Return `wave_branch` when it is a safe ``wave/<suffix>`` name; raise MergeQueueError otherwise.
+
+    The merge queue only ever integrates into a wave branch, never main, master, or any
+    other branch, and checks this before any git or filesystem change.
+    """
+    if not isinstance(wave_branch, str) or not wave_branch:
+        raise MergeQueueError(f"Refused merge target {wave_branch!r}: a wave/* branch is required")
+    lowered = wave_branch.lower()
+    if lowered in ("main", "master") or not wave_branch.startswith("wave/"):
+        raise MergeQueueError(
+            f"Refused merge target {wave_branch!r}: the merge queue only integrates into wave/* branches"
+        )
+    suffix = wave_branch[len("wave/"):]
+    problems = []
+    if not suffix.strip("/"):
+        problems.append("empty suffix")
+    if ".." in wave_branch or "//" in wave_branch or "@{" in wave_branch:
+        problems.append("unsafe path sequence")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_WAVE_SUFFIX_CHARS for ch in wave_branch):
+        problems.append("whitespace, control, or ref-special character")
+    if suffix.startswith(("-", ".", "/")) or suffix.endswith(("/", ".", ".lock")):
+        problems.append("invalid leading or trailing character")
+    for part in suffix.split("/"):
+        if part.startswith("."):
+            problems.append("hidden path component")
+        if part.endswith(".lock") or part.endswith("."):
+            problems.append(f"invalid ref component {part!r}")
+    if problems:
+        raise MergeQueueError(f"Refused merge target {wave_branch!r}: {', '.join(problems)}")
+    return wave_branch
+
+
+def _admission_verdict(result: Any) -> tuple[bool, str]:
+    if isinstance(result, tuple):
+        return bool(result[0]), str(result[1] if len(result) > 1 else "")
+    code = str(getattr(result, "code", "") or "")
+    reason = str(getattr(result, "reason", "") or "")
+    return bool(getattr(result, "admitted", False)), (f"[{code}] {reason}" if code else reason)
+
+
 def run_wave_merge_queue(
     repo_root: Path,
     *,
@@ -429,12 +473,50 @@ def run_wave_merge_queue(
     check_runner: Any = _run_guarded_check,
     conn: Any | None = None,
     project: str | None = None,
+    admission_fn: Any | None = None,
 ) -> WaveMergeReport:
+    """Merge candidates one by one into a wave/* branch, rolling back any that fail checks.
+
+    ``admission_fn(task_id, candidate_sha)`` is mandatory for any non-empty queue. It
+    re-runs the admission gate right before each ``git merge``; a refusal stops the queue
+    before that candidate touches the wave branch. It returns an AdmissionDecision-like
+    object or an ``(admitted, reason)`` tuple.
+    """
+    # Everything below up to the first mkdir is read-only: refuse before any mutation.
+    validate_wave_branch(wave_branch)
+    if task_candidates and admission_fn is None:
+        raise MergeQueueError(
+            "Refused merge queue without admission authority: every candidate must pass the "
+            "shared admission gate right before it is merged"
+        )
     repo = Path(repo_root).resolve()
+    ref_check = subprocess.run(
+        ["git", "-C", str(repo), "check-ref-format", "--branch", wave_branch],
+        capture_output=True, text=True,
+    )
+    if ref_check.returncode != 0 or ref_check.stdout.strip() != wave_branch:
+        raise MergeQueueError(f"Refused merge target {wave_branch!r}: git rejects it as a branch name")
     base_sha = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
     safe_slug = wave_branch.replace("/", "-")
     queue_wt = repo / ".claude" / "worktrees" / f"_queue-{safe_slug}"
     checks_sidecar = queue_wt.parent / f"_queue-{safe_slug}.checks.json"
+    if queue_wt.exists() or queue_wt.is_symlink():
+        owner = subprocess.run(
+            ["git", "-C", str(queue_wt), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            capture_output=True, text=True,
+        )
+        top = subprocess.run(
+            ["git", "-C", str(queue_wt), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+        )
+        is_own_worktree = (
+            not queue_wt.is_symlink() and top.returncode == 0
+            and Path(top.stdout.strip()).resolve() == queue_wt.resolve()
+        )
+        if not is_own_worktree or owner.stdout.strip() != wave_branch:
+            raise MergeQueueError(
+                f"Refused merge target {wave_branch!r}: integration worktree {queue_wt} belongs to "
+                f"{owner.stdout.strip() or 'something else'!r} (slug collision); it was left untouched"
+            )
     queue_wt.parent.mkdir(parents=True, exist_ok=True)
 
     branch_exists = subprocess.run(
@@ -493,6 +575,16 @@ def run_wave_merge_queue(
                     _write_checks_atomic(checks_sidecar, accumulated_checks)
             continue
 
+        if admission_fn is not None:
+            try:
+                admitted, admit_reason = _admission_verdict(admission_fn(task_id, cand_sha))
+            except Exception as exc:
+                admitted, admit_reason = False, f"admission recheck failed: {type(exc).__name__}: {exc}"
+            if not admitted:
+                raise MergeQueueError(
+                    f"Pre-integration admission refused {task_id!r} ({cand_sha[:12]}); it was not "
+                    f"merged into {wave_branch}: {admit_reason}"
+                )
         prev_sha = _git(queue_wt, "rev-parse", "HEAD")
         candidate_checks = list(accumulated_checks)
         if acceptance_cmd and acceptance_cmd.strip():

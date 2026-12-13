@@ -313,6 +313,8 @@ class MergeQueueProvisionTests(ProvisionerTestCase):
                 report = run_wave_merge_queue(
                     self.root, wave_branch="wave/links", base_ref=base,
                     task_candidates=[(task_id, candidate, check)],
+                    # Provisioning fixture: no task store; admission authority is explicit.
+                    admission_fn=lambda tid, sha: (True, "provisioning fixture candidate"),
                 )
                 self.assertEqual(report.merged_tasks, (task_id,))
                 queue = Path(report.worktree_path)

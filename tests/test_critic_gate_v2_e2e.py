@@ -46,7 +46,8 @@ class CriticGateV2E2ETests(unittest.TestCase):
                 acceptance_cmd="true", executor="claude",
             ))
             machine.transition_task("sample", "candidate", "running", source="test")
-        self.git("checkout", "-b", "candidate")
+        # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
+        self.git("checkout", "-b", "ocx/candidate")
         self.change("value = 1\n")
         self.responses = []
         self.calls = []
@@ -162,9 +163,13 @@ class CriticGateV2E2ETests(unittest.TestCase):
         self.assertEqual(accepted["downgraded_blockers"], 1)
         receipt = json.loads(self.receipt.read_text())
         self.assertTrue(receipt["verify"]["passed"])
-        self.assertTrue(receipt["review"]["accepted_on_named_checks"])
-        self.assertEqual(receipt["review"]["verdict"], "approve")
+        # The critic's review section is preserved verbatim; the override is a separate waiver.
+        self.assertEqual(receipt["review"]["verdict"], "changes_requested")
         self.assertEqual(receipt["review"]["review_id"], 1)
+        self.assertNotIn("accepted_on_named_checks", receipt["review"])
+        self.assertTrue(receipt["waiver"]["accepted_on_named_checks"])
+        self.assertEqual(receipt["waiver"]["downgraded_blockers"], 1)
+        self.assertEqual(receipt["waiver"]["head_sha"], receipt["verify"]["head_sha"])
         with self.machine() as machine:
             self.assertEqual(machine.get_events("sample", "candidate")[-1].source, "accept:planner")
 
@@ -249,7 +254,7 @@ class CriticGateV2E2ETests(unittest.TestCase):
 
     def test_non_ancestor_prior_head_falls_back_to_full(self):
         self.review(self.response((blocker(),)))
-        self.git("checkout", "-b", "alternative", self.base)
+        self.git("reset", "-q", "--hard", self.base)  # the task branch is rewritten off the prior head
         self.change("value = 5\n")
         code, result, error = self.review()
         self.assertEqual(code, 0, error)
@@ -262,8 +267,13 @@ class CriticGateV2E2ETests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.verify()
         code, payload, error = self.invoke("review")
-        self.assertEqual(code, 0, error)
+        # A zero-round cap skips the critic, but Tier 2 still needs an approval or a waiver to be
+        # admissible, so the complete gate does not pass and the task never becomes ready_to_merge.
+        self.assertEqual(code, 1, error)
         self.assertTrue(payload["skipped"])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["admission"]["code"], "review_missing")
+        self.assertNotEqual(payload["task"]["state"], "ready_to_merge")
         self.assertEqual(self.calls, [])
 
     def test_zero_cap_force_runs_critic(self):

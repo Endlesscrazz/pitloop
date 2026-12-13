@@ -625,7 +625,9 @@ class ProjectVerifyConfigTests(_RepoWithOriginCase):
         self.assertEqual(json.loads(out)["receipt_path"], str(relative / "pkt-r.receipt.json"))
         receipt = json.loads((relative / "pkt-r.receipt.json").read_text(encoding="utf-8"))
         self.assertIn("verify", receipt)
-        self.assertTrue(receipt["review"]["accepted_on_named_checks"])
+        # A human waiver lives in its own section; it never fabricates a critic review.
+        self.assertNotIn("review", receipt)
+        self.assertTrue(receipt["waiver"]["accepted_on_named_checks"])
         _git(self.repo, "merge", "--no-ff", "ocx/pkt-r", "-m", "merge")
         code, _, err = self.run_cli("clean", "pkt-r", "--into", "main", "--json")
         self.assertEqual(code, 0, err)

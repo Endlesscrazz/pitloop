@@ -99,6 +99,14 @@ def _restricted_planner_kwargs(restricted: bool, base_env: Mapping[str, str] | N
     return {"planner_pane_id": pane, "planner_session": session}
 
 
+def _attempt_marker(value: object) -> str:
+    try:
+        attempt = int(str(value).strip()) if value is not None else 1
+    except ValueError:
+        attempt = 1
+    return str(attempt if attempt >= 1 else 1)
+
+
 def build_worker_env(
     contract: TaskContract,
     *,
@@ -109,11 +117,13 @@ def build_worker_env(
     offline_packages: bool = False,
     planner_pane_id: str | None = None,
     planner_session: str | None = None,
+    attempt_id: int | str | None = None,
 ) -> dict[str, str]:
     """Copy the chosen environment and replace inherited OCX task markers.
 
     The launching pane becomes the executor's return address (OCX_PLANNER_PANE) so a
-    finished turn can notify the planner that owns the task.
+    finished turn can notify the planner that owns the task. OCX_ATTEMPT_ID always names
+    the active attempt (default "1" for legacy contracts); an inherited value never leaks.
     """
     source = os.environ if base_env is None else base_env
     if scrub:
@@ -140,6 +150,9 @@ def build_worker_env(
         "OCX_PROJECT": contract.project,
         "OCX_TASK_ID": contract.task_id,
         "OCX_TIER": str(contract.tier),
+        "OCX_ATTEMPT_ID": _attempt_marker(
+            attempt_id if attempt_id is not None else getattr(contract, "attempt_id", None)
+        ),
     })
     # A scrubbed environment only carries a return address that the caller names
     # explicitly; the inherited allowlist stays exactly as it was. Otherwise an
@@ -188,6 +201,7 @@ class HarnessAdapter(ABC):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         """Return the command, environment, and working directory."""
         raise NotImplementedError
@@ -216,6 +230,7 @@ class ClaudeAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -233,6 +248,7 @@ class ClaudeAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -264,6 +280,7 @@ class CodexAdapter(HarnessAdapter):
         restricted: bool = False,
         mcp_allowlist: Sequence[str] = (),
         codex_config_path: Path | None = None,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -290,6 +307,7 @@ class CodexAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -325,6 +343,7 @@ class AgyAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -340,6 +359,7 @@ class AgyAdapter(HarnessAdapter):
             herdr_args=(*harness_args, *prompt_args),
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
@@ -375,6 +395,7 @@ class GeminiAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
@@ -390,6 +411,7 @@ class GeminiAdapter(HarnessAdapter):
             env=build_worker_env(
                 contract, base_env=base_env, db_path=db_path, state_path=state_path,
                 scrub=restricted, **_restricted_planner_kwargs(restricted, base_env), offline_packages=restricted,
+                attempt_id=attempt_id,
             ),
             cwd=contract.worktree or contract.repo_root,
             prompt_path=str(prompt_path) if prompt_path is not None else None,
@@ -423,6 +445,7 @@ class CustomHarnessAdapter(HarnessAdapter):
         state_path: Path | None = None,
         effort: str = "high",
         restricted: bool = False,
+        attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
@@ -472,6 +495,7 @@ class CustomHarnessAdapter(HarnessAdapter):
             herdr_args=herdr_args,
             env=build_worker_env(
                 contract,
+                attempt_id=attempt_id,
                 base_env=base_env,
                 db_path=db_path,
                 state_path=state_path,
