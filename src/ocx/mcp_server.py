@@ -836,7 +836,10 @@ class PitloopMcpServer:
         acceptance = (a.get("acceptance_cmd") or "").strip() or plan.default_acceptance_cmd
         if plan.require_acceptance and not (acceptance or "").strip():
             raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.")
-        requested = a.get("executor") or "auto"
+        # Only an omitted executor means "auto"; an explicit empty or blank name is validated
+        # against the registry like any other name (and refused), never silently routed.
+        raw_executor = a.get("executor")
+        requested = "auto" if raw_executor is None else str(raw_executor).strip()
         dry_run = bool(a.get("dry_run", False))
         if requested != "auto":
             # One enabled registry for discovery, MCP, routing, and launch (no hardcoded enum).
@@ -1090,8 +1093,16 @@ class PitloopMcpServer:
             payload["launched"] = bool(launch.get("ok"))
             # The launcher ('pitloop run') records the dispatched stage itself, with the prompt
             # fingerprint taken at launch time, and only once a backend accepted the launch.
-            # MCP reports that record as-is and never rewrites it after the launcher returns.
-            payload["lesson_delivery"] = middleware.read_delivery_record(prompt_path) or delivery
+            # MCP never rewrites that record. Only when a successful launcher left no record
+            # does MCP add one, with preserve_existing so a concurrent writer still wins.
+            record = middleware.read_delivery_record(prompt_path)
+            if payload["launched"] and not ((record or {}).get("dispatched") or {}).get("dispatched"):
+                middleware.mark_dispatched(
+                    prompt_path, dispatched_prompt=prompt_path, launcher="mcp:dispatch:fallback",
+                    preserve_existing=True,
+                )
+                record = middleware.read_delivery_record(prompt_path)
+            payload["lesson_delivery"] = record or delivery
             fresh = self._reload_task(project, task_id)
             if fresh is not None:
                 payload["task"] = fresh

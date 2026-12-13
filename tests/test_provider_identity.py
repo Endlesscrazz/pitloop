@@ -1456,21 +1456,66 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         return LaunchPlan(executor="codex", model="m", argv=("python", "-c", "print(1)"),
                           env={"OCX_PROJECT": "p", "OCX_TASK_ID": "t"}, cwd=str(self.tmp / "no-git"))
 
-    def test_foreground_container_confirms_before_waiting_even_on_timeout(self) -> None:
+    def real_spawn(self, script: str, *args: str):
+        """A popen_fn that really spawns a process in place of 'docker run'."""
+        spawned: list[list[str]] = []
+
+        def popen(command, **kwargs):
+            spawned.append(list(command))
+            return subprocess.Popen([sys.executable, "-B", "-c", script, *args], **kwargs)
+        return popen, spawned
+
+    def foreground(self, popen, events: list, **launch_kwargs):
+        backend = ContainerBackend(popen_fn=popen, watchdog_fn=lambda *a: None, startup_grace_sec=0.2)
+        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
+            return backend.launch(self.container_plan(), task_id="t", wait=True,
+                                  on_launch=self.on_launch(events), **launch_kwargs)
+
+    def test_real_spawn_confirms_while_the_container_runs(self) -> None:
         events: list = []
-        order: list[str] = []
+        popen, spawned = self.real_spawn(WAIT_FOR_SENTINEL, str(self.tmp / "launched"))
+        handle = self.foreground(popen, events)
+        self.assertEqual(spawned[0][:2], ["docker", "run"])
+        self.assertEqual(handle.exit_code, 0, "the container saw the confirmation while running")
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0][1])
 
-        def runner(command, **_kwargs):
-            if command[:2] == ["docker", "run"]:
-                order.append("docker-run" if events else "docker-run-before-confirm")
-                raise subprocess.TimeoutExpired(command, 1)
-            return subprocess.CompletedProcess(command, 0, "", "")
+    def test_real_spawn_then_timeout_still_confirms(self) -> None:
+        events: list = []
+        popen, _ = self.real_spawn("import time; time.sleep(30)")
+        with self.assertRaisesRegex(Exception, "timed out"):
+            self.foreground(popen, events, run_timeout_sec=1)
+        self.assertEqual(len(events), 1)
 
-        backend = ContainerBackend(runner=runner, watchdog_fn=lambda *a: None)
+    def test_missing_docker_binary_never_confirms(self) -> None:
+        events: list = []
+        with self.assertRaises(Exception):
+            self.foreground(mock.Mock(side_effect=FileNotFoundError("docker")), events)
+        self.assertEqual(events, [])
+
+    def test_docker_startup_rejection_never_confirms(self) -> None:
+        for code in (125, 126, 127, 1):
+            with self.subTest(code=code):
+                events: list = []
+                popen, _ = self.real_spawn(f"import sys; sys.exit({code})")
+                handle = self.foreground(popen, events)
+                self.assertEqual(handle.exit_code, code)
+                self.assertEqual(events, [])
+
+    def test_injected_runner_confirms_after_return_unless_rejected(self) -> None:
+        for code, confirmed in ((0, True), (7, True), (125, False), (127, False)):
+            with self.subTest(code=code):
+                events: list = []
+                backend = ContainerBackend(runner=mock.Mock(return_value=subprocess.CompletedProcess([], code, "", "")),
+                                           watchdog_fn=lambda *a: None)
+                with mock.patch("ocx.containers._confirm_container_stopped", return_value=True):
+                    backend.launch(self.container_plan(), task_id="t", wait=True, on_launch=self.on_launch(events))
+                self.assertEqual(bool(events), confirmed)
+        events = []
+        backend = ContainerBackend(runner=mock.Mock(side_effect=FileNotFoundError("docker")), watchdog_fn=lambda *a: None)
         with self.assertRaises(Exception):
             backend.launch(self.container_plan(), task_id="t", wait=True, on_launch=self.on_launch(events))
-        self.assertEqual(order, ["docker-run"])
-        self.assertEqual(len(events), 1)
+        self.assertEqual(events, [])
 
     def test_container_pre_launch_refusal_never_confirms(self) -> None:
         events: list = []
@@ -1549,7 +1594,7 @@ class CliBlockingRunDispatchTests(_HomeCase):
 class PoolHarnessDirForwardingTests(_HomeCase):
     """R2-7: env-discovered manifests stay visible inside the pool pane."""
 
-    def launch(self) -> str:
+    def launch(self, env: dict[str, str] | None = None) -> str:
         sent: list[list[str]] = []
 
         def runner(cmd, **_kwargs):
@@ -1561,7 +1606,7 @@ class PoolHarnessDirForwardingTests(_HomeCase):
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             ExecutorPoolBackend(tab_substr="executor-sessions", runner=runner,
                                 ocx_argv_builder=lambda pane: ["pitloop", "run", "t1"]).launch(
-                LaunchPlan(executor="zed", model="m", argv=("zed",), env={}, cwd=str(self.tmp)), task_id="t1")
+                LaunchPlan(executor="zed", model="m", argv=("zed",), env=env or {}, cwd=str(self.tmp)), task_id="t1")
         return next(c for c in sent if c[3:5] == ["pane", "run"])[-1]
 
     def test_harness_dir_is_forwarded_when_set(self) -> None:
@@ -1573,6 +1618,38 @@ class PoolHarnessDirForwardingTests(_HomeCase):
 
     def test_harness_dir_is_absent_when_unset(self) -> None:
         self.assertNotIn("PITLOOP_HARNESS_DIR", self.launch())
+
+    def pane_env(self, line: str) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for token in shlex.split(line):
+            if "=" not in token:
+                break
+            name, value = token.split("=", 1)
+            env[name] = value
+        return env
+
+    def test_relative_paths_are_forwarded_absolute(self) -> None:
+        # R3-5: the pane shell starts in another directory, so relative paths must not leak.
+        here = self.tmp / "launch-cwd"
+        here.mkdir()
+        old = os.getcwd()
+        os.chdir(here)
+        self.addCleanup(os.chdir, old)
+        relative = os.pathsep.join(["./harnesses", "", "more/manifests"])
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": relative}):
+            env = self.pane_env(self.launch({"PITLOOP_PROFILES_PATH": "./profiles.toml"}))
+        self.assertEqual(env["PITLOOP_HARNESS_DIR"].split(os.pathsep),
+                         [str(here / "harnesses"), str(here / "more" / "manifests")])
+        self.assertEqual(env["PITLOOP_PROFILES_PATH"], str(here / "profiles.toml"))
+        for value in (env["PITLOOP_PROFILES_PATH"], *env["PITLOOP_HARNESS_DIR"].split(os.pathsep)):
+            self.assertTrue(os.path.isabs(value), value)
+
+    def test_absolute_paths_are_forwarded_unchanged(self) -> None:
+        first, second = self.tmp / "a", self.tmp / "b"
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": f"{first}{os.pathsep}{second}"}):
+            env = self.pane_env(self.launch({"PITLOOP_PROFILES_PATH": str(self.tmp / "p.toml")}))
+        self.assertEqual(env["PITLOOP_HARNESS_DIR"], f"{first}{os.pathsep}{second}")
+        self.assertEqual(env["PITLOOP_PROFILES_PATH"], str(self.tmp / "p.toml"))
 
 
 class RejectedModelWithoutFallbackTests(_HomeCase):
@@ -1617,6 +1694,190 @@ class RejectedModelWithoutFallbackTests(_HomeCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(report.reviewer_executed_model, "auto")
         self.assertIn("fell back", report.fallback_reason)
+
+
+# --------------------------------------------------------------------------- R3 blockers
+
+
+class RecordedAuthorAliasTests(_HomeCase):
+    """R3-1: a recorded author model is classified raw, like an executed reviewer model."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        models = self.tmp / "models.toml"
+        write_models_toml(models, '[aliases.aider]\nsonnet = "gpt-6.1-sol"\n')
+        env = mock.patch.dict(os.environ, {"OCX_MODELS_PATH": str(models)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def review(self, model: str, runner, **kwargs):
+        return run_critic_review(
+            managed_task(executor="aider", model=model), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF,
+            round_num=1, runner=runner, load_base_rules=False, custom_harnesses=AIDER,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW, **kwargs,
+        )
+
+    def test_alias_remap_never_turns_a_sonnet_author_into_openai(self) -> None:
+        self.assertEqual(resolve_model_provider("aider", "sonnet", custom=AIDER)[0], "openai")  # request-time
+        runner = mock.Mock()
+        report = self.review("sonnet", runner, reviewer="claude")
+        self.assertEqual(report.author_provider, "anthropic")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("same-vendor critic refused", report.summary)
+        runner.assert_not_called()
+        # Strict auto-selection never picks Claude for this author either.
+        self.assertNotEqual(select_opposite_family_critic("aider", custom=AIDER, author_model="sonnet", strict=True),
+                            "claude")
+
+    def test_a_gpt_author_still_gets_claude(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, verdict_json(), ""))
+        report = self.review("gpt-6.1-sol", runner, reviewer="claude")
+        self.assertEqual((report.author_provider, report.verdict), ("openai", "approve"))
+
+    def test_identity_payload_fallback_classifies_the_reviewer_raw(self) -> None:
+        from ocx.schema import CriticReport
+        critic = CriticReport("p", "t", 1, "aider", "sonnet", "a", "b", "approve", (), (), "ok", 0.1, NOW)
+        payload = review_identity_payload(critic, author_executor="claude", author_model="claude-sonnet-5-5",
+                                          custom_harnesses=AIDER, enforce_opposite_vendor=True, require_coverage=True)
+        self.assertEqual(payload["reviewer_provider"], "anthropic")
+        self.assertEqual(payload["author_provider"], "anthropic")
+
+
+class RestrictedRecordedAuthorTests(_HomeCase):
+    """R3-2: a model recorded by restricted_argv_template is real author evidence."""
+
+    def custom(self, *, pinned: str | None, restricted_binds: bool = True) -> dict:
+        spec = {"family": "rf", "executable": "rf", "default_model": "gpt-6.1-sol",
+                "argv_template": ["{prompt}"],
+                "restricted_argv_template": ["--safe", *(["--model", "{model}"] if restricted_binds else []), "{prompt}"]}
+        if pinned:
+            spec["model_provider"] = pinned
+        return {"rfix": spec}
+
+    def review(self, model: str | None, custom: dict, runner):
+        return run_critic_review(
+            managed_task(executor="rfix", model=model), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF,
+            round_num=1, reviewer="claude", runner=runner, load_base_rules=False, custom_harnesses=custom,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+
+    def test_restricted_sonnet_is_kept_and_claude_is_refused(self) -> None:
+        for pinned in ("openai", None):
+            with self.subTest(pinned=pinned):
+                runner = mock.Mock()
+                report = self.review("sonnet", self.custom(pinned=pinned), runner)
+                self.assertEqual((report.author_model, report.author_provider), ("sonnet", "anthropic"))
+                self.assertEqual(report.verdict, "error")
+                self.assertIn("same-vendor critic refused", report.summary)
+                runner.assert_not_called()
+
+    def test_unsent_models_still_fall_back_to_metadata_or_unknown(self) -> None:
+        # Neither template binds {model}: a recorded "sonnet" proves nothing.
+        neither = self.custom(pinned="openai", restricted_binds=False)
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, verdict_json(), ""))
+        report = self.review("sonnet", neither, runner)
+        self.assertEqual((report.author_model, report.author_provider), ("auto", "openai"))
+        self.assertEqual(report.verdict, "approve")
+        # Empty task model: the plain launch never sent the default.
+        self.assertEqual(resolve_model_provider("rfix", None, custom=self.custom(pinned="openai"), role="worker")[0],
+                         "openai")
+        self.assertEqual(resolve_model_provider("rfix", None, custom=self.custom(pinned=None), role="worker")[0],
+                         "unknown")
+        report = self.review(None, self.custom(pinned=None), mock.Mock())
+        self.assertEqual((report.author_provider, report.verdict), ("unknown", "error"))
+
+
+class SingleWriterDispatchTests(NestedDispatchRecordTests):
+    """R3-4: preserve_existing never rewrites an existing dispatched record."""
+
+    def test_preserve_existing_keeps_a_mismatched_nested_record(self) -> None:
+        self.prompt.write_text("# Task\n\nchanged during pane acquisition\n", encoding="utf-8")
+        nested = middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:inplace")
+        before = dict(nested["dispatched"])
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:pool",
+                                   prompt_sha256="0" * 64, preserve_existing=True)
+        after = middleware.read_delivery_record(self.prompt)["dispatched"]
+        for key in ("prompt_sha256", "matches_rendered", "at", "launcher"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual([r["launcher"] for r in after["relaunches"]], ["cli:run:pool"])
+
+    def test_without_preserve_a_different_fingerprint_is_rewritten(self) -> None:
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:inplace")
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:pool",
+                                   prompt_sha256="0" * 64)
+        self.assertEqual(middleware.read_delivery_record(self.prompt)["dispatched"]["prompt_sha256"], "0" * 64)
+
+    def test_preserve_existing_writes_when_nothing_was_dispatched(self) -> None:
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="mcp:dispatch:fallback",
+                                   preserve_existing=True)
+        record = middleware.read_delivery_record(self.prompt)["dispatched"]
+        self.assertEqual((record["dispatched"], record["launcher"]), (True, "mcp:dispatch:fallback"))
+
+
+class PoolParentNeverOverwritesTests(CliLessonDeliveryTests):
+    """R3-4 end to end: the nested worker's fingerprint survives the pool parent's return."""
+
+    def test_nested_worker_mismatch_survives_the_parent(self) -> None:
+        payload = self.cut("t-nested", {"PITLOOP_AUTO_MW": "1"})
+        prompt = Path(payload["prompt_path"])
+
+        class NestedWorkerPool(FakePool):
+            def launch(self, plan, **_kwargs):
+                # Inside the pane: the prompt changed while the pane was acquired, and the
+                # nested in-place run records what it actually launched.
+                with prompt.open("a", encoding="utf-8") as handle:
+                    handle.write("\nlate edit\n")
+                middleware.mark_dispatched(prompt, dispatched_prompt=prompt, launcher="cli:run:inplace")
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        with mock.patch.object(ocx_cli, "ExecutorPoolBackend", NestedWorkerPool), \
+                mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
+                mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""):
+            code, out, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "run", "t-nested",
+                                      "--project", "cli-repo", "--pool", "--json"])
+        self.assertEqual(code, 0, err + out)
+        record = middleware.read_delivery_record(prompt)["dispatched"]
+        self.assertEqual(record["launcher"], "cli:run:inplace")
+        self.assertEqual(record["prompt_sha256"], sha256_file(prompt))
+        self.assertFalse(record["matches_rendered"])
+        self.assertEqual([r["launcher"] for r in record["relaunches"]], ["cli:run:pool"])
+
+
+class McpDispatchFallbackAndExecutorTests(_McpCase):
+    """R3-4 MCP fallback and the R3 note on explicit empty executors."""
+
+    def test_successful_launcher_without_a_record_gets_a_fallback_record(self) -> None:
+        self.server.runner = mock.Mock(return_value=subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"pane_id": "p-1", "backend": "pool"}), stderr=""))
+        payload, is_error = self.dispatch(self.make_repo(), launch=True)
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["lesson_delivery"]["dispatched"]["launcher"], "mcp:dispatch:fallback")
+
+    def test_launcher_record_is_never_replaced_by_the_fallback(self) -> None:
+        self.server.runner = in_process_cli_launcher
+        payload, is_error = self.dispatch(self.make_repo(), launch=True)
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["lesson_delivery"]["dispatched"]["launcher"], "cli:run:pool")
+        self.assertNotIn("relaunches", payload["lesson_delivery"]["dispatched"])
+
+    def test_explicit_empty_executor_is_refused_not_routed(self) -> None:
+        for blank in ("", "   "):
+            with self.subTest(executor=blank):
+                payload, is_error = self.dispatch(self.make_repo(f"blank{len(blank)}"), executor=blank, dry_run=True)
+                self.assertTrue(is_error)
+                self.assertIn("Unknown or disabled executor ''", payload["error"])
+
+    def test_omitted_executor_still_means_auto(self) -> None:
+        # (An explicit null is already refused by argument validation, before dispatch runs.)
+        for args in ({},):
+            with self.subTest(args=args):
+                repo = self.make_repo(f"omitted{len(args)}")
+                payload, is_error = self.call("pitloop_dispatch", {
+                    "task_id": f"task-auto{len(args)}", "repo": str(repo), "goal": "Add a helper",
+                    "allowed_paths": ["src/"], "acceptance_cmd": f'{sys.executable} -c "raise SystemExit(0)"',
+                    "tier": 2, "dry_run": True, **args,
+                })
+                self.assertFalse(is_error, payload)
 
 
 class StripAutoContextTests(unittest.TestCase):

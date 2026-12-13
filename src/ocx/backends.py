@@ -900,6 +900,13 @@ def reclaim_idle_pool_slots(
     return results
 
 
+def absolute_path_list(value: str) -> str:
+    """Resolve each non-empty entry of an os.pathsep-separated path list to an absolute path."""
+    return os.pathsep.join(
+        str(Path(entry).expanduser().resolve()) for entry in value.split(os.pathsep) if entry.strip()
+    )
+
+
 class ExecutorPoolBackend(RuntimeBackend):
     name = "pool"
 
@@ -1033,6 +1040,13 @@ class ExecutorPoolBackend(RuntimeBackend):
         harness_dir = (os.environ.get("PITLOOP_HARNESS_DIR") or "").strip()
         if harness_dir:
             plan_env.setdefault("PITLOOP_HARNESS_DIR", harness_dir)
+        # The pane shell starts in its own working directory: relative paths would resolve
+        # against it, not against ours, so forward them as absolute paths.
+        if str(plan_env.get("PITLOOP_HARNESS_DIR") or "").strip():
+            plan_env["PITLOOP_HARNESS_DIR"] = absolute_path_list(str(plan_env["PITLOOP_HARNESS_DIR"]))
+        if str(plan_env.get("PITLOOP_PROFILES_PATH") or "").strip():
+            plan_env["PITLOOP_PROFILES_PATH"] = str(
+                Path(str(plan_env["PITLOOP_PROFILES_PATH"]).strip()).expanduser().resolve())
         env_prefix = " ".join(
             f"{name}={shlex.quote(str(plan_env[name]))}"
             for name in (

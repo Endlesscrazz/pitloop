@@ -1615,6 +1615,11 @@ def _default_lease_watchdog(container_target: str, lease_seconds: int) -> None:
         pass
 
 
+# 'docker run' exit codes that mean the container never started: 125 (daemon/run error),
+# 126 (command cannot be invoked), 127 (command not found).
+DOCKER_STARTUP_REJECT_CODES = frozenset({125, 126, 127})
+
+
 class ContainerBackend(RuntimeBackend):
     name = "container"
     build_container_name = staticmethod(build_container_name)
@@ -1631,9 +1636,13 @@ class ContainerBackend(RuntimeBackend):
         uid_gid: str | None = None,
         timeout_sec: float = 15.0,
         custom_harnesses: Mapping[str, Any] | None = None,
+        popen_fn: Callable[..., Any] = subprocess.Popen,
+        startup_grace_sec: float = 1.0,
     ) -> None:
         self.spec = ContainerSpec() if spec is None else spec
         self._runner = runner
+        self._popen_fn = popen_fn
+        self.startup_grace_sec = startup_grace_sec
         self.which = which
         self.now_fn = now_fn
         self._watchdog_fn = watchdog_fn
@@ -1645,6 +1654,54 @@ class ContainerBackend(RuntimeBackend):
     @property
     def exec_runner(self) -> Callable[..., Any]:
         return subprocess.run if self._runner is None else self._runner
+
+    def _run_foreground(
+        self, command: list[str], *, timeout: float, on_launch: Callable[[int | None], None] | None,
+    ) -> subprocess.CompletedProcess:
+        """Run 'docker run' in the foreground, confirming the launch only once it really started.
+
+        With the real runner the process is spawned with Popen: a missing docker binary
+        (OSError) raises before on_launch. If docker exits non-zero within the startup grace
+        window (125/126/127 daemon/command rejection, or any early failure) the container
+        never ran and on_launch is not called. Otherwise on_launch(pid) runs while the
+        container is running, before the wait, so a later timeout still counts as dispatched.
+        An injected runner starts and waits in one call: on_launch runs after it returns,
+        unless docker rejected the startup. Timeouts raise subprocess.TimeoutExpired.
+        """
+        if self._runner is not None:
+            result = self._runner(command, capture_output=True, text=True, timeout=timeout)
+            if on_launch is not None and getattr(result, "returncode", 0) not in DOCKER_STARTUP_REJECT_CODES:
+                on_launch(None)
+            return result
+        started = time.monotonic()
+        process = self._popen_fn(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            try:
+                stdout, stderr = process.communicate(timeout=max(0.0, min(self.startup_grace_sec, timeout)))
+                exited_early = True
+            except subprocess.TimeoutExpired:
+                exited_early = False
+            if exited_early:
+                if on_launch is not None and process.returncode == 0:
+                    on_launch(getattr(process, "pid", None))
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            if on_launch is not None:
+                on_launch(getattr(process, "pid", None))  # running past the startup window
+            remaining = max(0.0, timeout - (time.monotonic() - started))
+            try:
+                stdout, stderr = process.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise subprocess.TimeoutExpired(command, timeout) from None
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            raise
 
     def is_available(self) -> bool:
         try:
@@ -1791,9 +1848,9 @@ class ContainerBackend(RuntimeBackend):
     ) -> BackendHandle:
         """Run the worker in a container.
 
-        on_launch runs once every pre-launch step (image check, workspace staging, lease
-        watchdog) succeeded and the container run is being started, before a foreground run
-        is waited on; a timeout afterwards therefore still counts as dispatched.
+        on_launch runs only for a foreground run, once docker has actually started the
+        container (see _run_foreground): never before a pre-launch failure, a missing docker
+        binary, or a docker startup rejection. A timeout after that still counts as dispatched.
         """
         self.validate_image_for_plan(plan)
         project = plan.env.get("OCX_PROJECT", "default")
@@ -1875,13 +1932,11 @@ class ContainerBackend(RuntimeBackend):
                 # Independent lease supervisor survives even if this Python process dies mid-run!
                 watchdog(container_name, effective_lease + 2)
 
-            if on_launch is not None and wait:
-                on_launch(None)
             try:
-                result = self.exec_runner(
-                    command, capture_output=True, text=True,
-                    timeout=wait_timeout if wait else self.timeout_sec,
-                )
+                if wait:
+                    result = self._run_foreground(command, timeout=wait_timeout, on_launch=on_launch)
+                else:
+                    result = self.exec_runner(command, capture_output=True, text=True, timeout=self.timeout_sec)
             except subprocess.TimeoutExpired as error:
                 stopped_on_timeout = _confirm_container_stopped(
                     container_name, runner=self.exec_runner, timeout_sec=5.0

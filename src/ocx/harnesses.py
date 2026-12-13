@@ -544,6 +544,25 @@ def template_sends_model(spec: HarnessSpec, *, role: str = "worker", restricted:
     return any("{model}" in tok for tok in template)
 
 
+def recorded_worker_model_sent(
+    harness: str, model: str | None, *, custom: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether a worker model recorded on a task can have been sent to the CLI.
+
+    The run records "auto" whenever the template it selected did not bind {model}, so an
+    explicit recorded model was sent by whichever worker template ran: it counts when
+    either argv_template or restricted_argv_template binds {model}. An empty model means
+    the default of a plain launch, so only the unrestricted template is checked.
+    """
+    spec, _ = _lookup_spec(harness, custom)
+    if spec is None:
+        return False
+    token = (model or "").strip()
+    if token and token.lower() != "auto":
+        return template_sends_model(spec, restricted=False) or template_sends_model(spec, restricted=True)
+    return template_sends_model(spec, restricted=False)
+
+
 def harness_sends_model(
     harness: str, *, role: str = "worker", custom: Mapping[str, Any] | None = None, restricted: bool = False,
 ) -> bool:
@@ -605,7 +624,10 @@ def resolve_model_provider(
     """
     spec, alias_model = _lookup_spec(harness, custom)
     requested = (model or "").strip()
-    if role is not None and spec is not None and not harness_sends_model(harness, role=role, custom=custom):
+    if role is not None and spec is not None and not (
+        recorded_worker_model_sent(harness, requested, custom=custom) if role == "worker"
+        else harness_sends_model(harness, role=role, custom=custom)
+    ):
         pinned = (spec.model_provider or "").strip().lower()
         if pinned and pinned not in ("unknown", "local"):
             return pinned, f"harness_metadata:{spec.name}(model_not_sent)"
@@ -698,7 +720,11 @@ def select_opposite_family_critic(
     is known and differs, and fails closed when the author's provider is unknown.
     """
     author_spec, _ = resolve_harness_spec(author_executor, custom=custom)
-    author_provider, _src = resolve_model_provider(author_executor, author_model, custom=custom, role="worker")
+    # The author model is already recorded (what the worker was sent): classify it raw, never
+    # re-expanding request aliases or profile names into a different model.
+    author_provider, _src = resolve_model_provider(
+        author_executor, author_model, custom=custom, role="worker", expand_aliases=False,
+    )
     if strict and author_provider == "unknown":
         raise ValueError(
             f"No opposite-provider critic for {author_executor!r}: author model provider is unknown "

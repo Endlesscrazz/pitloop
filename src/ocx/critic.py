@@ -20,8 +20,8 @@ from .evals import _load_task_cuts, _parse_iso_ts
 from .harness_manifests import render_argv_template
 from .harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, is_executable_available,
-    harness_sends_model, provider_independence_problem, resolve_harness_spec, resolve_model_provider,
-    select_opposite_family_critic,
+    harness_sends_model, provider_independence_problem, recorded_worker_model_sent, resolve_harness_spec,
+    resolve_model_provider, select_opposite_family_critic,
 )
 from .schema import (
     CriticFinding, CriticReport, ExecutorKind, LifecycleState, ManagedTask,
@@ -758,7 +758,7 @@ def resolve_critic_target(
         if adv_entry is not None:
             cand_harness, cand_model = adv_entry
             author_provider, _ = resolve_model_provider(
-                author_executor, author_model, custom=custom_harnesses, role="worker",
+                author_executor, author_model, custom=custom_harnesses, role="worker", expand_aliases=False,
             )
             cand_provider = (
                 resolve_model_provider(cand_harness, cand_model, custom=custom_harnesses, role="critic")[0]
@@ -892,12 +892,14 @@ def _author_identity(
         spec, alias_model = resolve_harness_spec(executor, custom=custom_harnesses)
         harness, family = spec.name, spec.family
         effective_model = (model or "").strip() or alias_model or spec.default_model
-        if not harness_sends_model(executor, role="worker", custom=custom_harnesses):
-            effective_model = "auto"  # the worker template never sent a model
+        if not recorded_worker_model_sent(executor, model, custom=custom_harnesses):
+            effective_model = "auto"  # no worker template could have sent this model
     except ValueError:
         harness, family, effective_model = str(executor), "", (model or "").strip()
+    # The recorded author model is what the worker was sent: classify it raw (no alias or
+    # profile re-expansion), exactly like the executed reviewer model after a run.
     provider, evidence = resolve_model_provider(
-        executor, (model or "").strip() or None, custom=custom_harnesses, role="worker",
+        executor, (model or "").strip() or None, custom=custom_harnesses, role="worker", expand_aliases=False,
     )
     return harness, effective_model, provider, evidence, family
 
@@ -934,7 +936,9 @@ def review_identity_payload(
     if not metered and report is not None:
         reviewer = str(getattr(report, "reviewer", "") or "")
         executed = getattr(report, "model", None)
-        provider, evidence = resolve_model_provider(reviewer, executed, custom=custom_harnesses)
+        provider, evidence = resolve_model_provider(
+            reviewer, executed, custom=custom_harnesses, expand_aliases=False,
+        )
         payload.update(
             reviewer_harness=reviewer,
             reviewer_requested_model=payload["reviewer_requested_model"] or executed,

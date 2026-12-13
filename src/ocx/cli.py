@@ -2515,10 +2515,11 @@ def _run(arguments: argparse.Namespace) -> int:
         launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
         launch_prompt_sha = middleware.prompt_sha256(launch_prompt)
 
-        def _mark_dispatched(launcher: str) -> None:
+        def _mark_dispatched(launcher: str, *, preserve_existing: bool = False) -> None:
             middleware.mark_dispatched(
                 prompt_path, dispatched_prompt=launch_prompt, launcher=launcher,
                 prompt_sha256=launch_prompt_sha, diagnostic=record_diagnostic,
+                preserve_existing=preserve_existing,
             )
 
         def _launch_marked(launch_backend: Any, *, wait: bool, launch_task_id: str) -> Any:
@@ -2588,7 +2589,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 ocx_argv_builder=_build_pool_cmd,
             )
             handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
-            _mark_dispatched("cli:run:pool")
+            # The nested in-place run inside the pane may already have recorded the prompt it
+            # actually launched; the parent never overwrites that record.
+            _mark_dispatched("cli:run:pool", preserve_existing=True)
             updated = machine.transition_task(
                 task.project,
                 task.task_id,

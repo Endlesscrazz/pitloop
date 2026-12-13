@@ -209,7 +209,7 @@ def read_delivery_record(prompt_path: Path) -> dict[str, Any] | None:
 
 def mark_dispatched(
     prompt_path: Path, *, dispatched_prompt: Path | None = None, launcher: str = "",
-    prompt_sha256: str | None = None, diagnostic: Any = None,
+    prompt_sha256: str | None = None, diagnostic: Any = None, preserve_existing: bool = False,
 ) -> dict[str, Any] | None:
     """Record that a backend accepted a worker launch with a given prompt file. Fail-open.
 
@@ -217,7 +217,8 @@ def mark_dispatched(
     prompt was handed to the launcher (computed now when omitted); it is compared with the
     rendered fingerprint, so a prompt changed between cut and launch shows
     matches_rendered=false. Model-side read confirmation stays "unknown": worker output is
-    never scraped for an ACK.
+    never scraped for an ACK. preserve_existing=True never changes an existing dispatched
+    record (fingerprint, matches_rendered, time, launcher); it only appends to relaunches.
     """
     try:
         sent = Path(dispatched_prompt) if dispatched_prompt is not None else prompt_path
@@ -228,9 +229,11 @@ def mark_dispatched(
         sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
         rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
         previous = stages.get("dispatched") or {}
-        if previous.get("dispatched") is True and previous.get("prompt_sha256") == sent_sha:
-            # Same prompt already dispatched (e.g. the pool launch, then the nested in-place
-            # run inside its pane): keep the original launch record, note the relaunch.
+        if previous.get("dispatched") is True and (preserve_existing or previous.get("prompt_sha256") == sent_sha):
+            # Already dispatched. preserve_existing (the pool parent, MCP's fallback) never
+            # rewrites the record: the nested in-place worker that actually ran the prompt is
+            # the single writer of its fingerprint, even if the prompt changed meanwhile.
+            # The same prompt dispatched again is also kept. Only the relaunch is noted.
             relaunches = list(previous.get("relaunches") or [])
             relaunches.append({"at": _utc_now(), "launcher": launcher})
             stages["dispatched"] = {**previous, "relaunches": relaunches}
