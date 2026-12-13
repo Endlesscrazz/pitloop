@@ -246,7 +246,8 @@ class AutoMwCutTests(unittest.TestCase):
                 ["--db", str(self.db), "--state-out", str(self.st), "review", task_id,
                  "--project", "mw14-repo", "--config-path", str(config), "--json"], unset_auto_mw=True,
             )
-        self.assertEqual(code, 0, err)
+        # A HEAD that moves during review fails the gate, and review exits non-zero for it.
+        self.assertEqual(code, 1 if advance_head else 0, err)
         return json.loads(out)
 
     def archive_cut(self, task_id):
@@ -668,7 +669,8 @@ class AutoMwClosedLoopTests(unittest.TestCase):
                 sm.transition_task("loop-repo", "t-loop", "running", source="test")
 
             response = {
-                "verdict": "changes_requested", "summary": "Checked", "notes": [],
+                # CLI review is strict by default (coverage + opposite vendor), like MCP and loop.
+                "verdict": "changes_requested", "summary": "Checked", "notes": [], "reviewed_files": ["src/app.py"],
                 "blockers": [{
                     "category": "security", "file_path": "src/app.py", "line_number": 1,
                     "title": "Validate OAuth state nonce before redirect",

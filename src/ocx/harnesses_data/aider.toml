@@ -1,9 +1,12 @@
 # Aider: AI pair-programming CLI. Templates are argument-only; the executable is prepended.
+# Aider is multi-provider: the model vendor comes from the model name (sonnet -> anthropic,
+# gpt-* -> openai), never from the CLI name, so model_provider stays "unknown".
 [harness]
 name = "aider"
 family = "aider"
 executable = "aider"
 default_model = "sonnet"
+model_provider = "unknown"
 auth_env_vars = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 argv_template = ["--model", "{model}", "--yes-always", "--message", "{prompt}"]
 critic_argv_template = ["--model", "{model}", "--no-auto-commits", "--message", "{prompt}"]

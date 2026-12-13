@@ -70,6 +70,7 @@ from .admission import (
     contract_fingerprint_for_task,
     qualifying_delta_base,
     resolve_contract_policy,
+    resolve_review_policy,
 )
 from .dag import (
     DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue,
@@ -107,6 +108,7 @@ from .contracts import (
 from .critic import (
     CriticError,
     DEFAULT_MAX_DIFF_CHARS,
+    review_identity_payload,
     HARD_MAX_ROUNDS,
     MAX_AUTO_ROUNDS,
     default_max_rounds_for_tier,
@@ -707,8 +709,10 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--include-evidence", action="store_true", help="Include evidence/** and *.snap files in Stage 2 prose diff")
             command.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS, help="Fail-closed diff size ceiling")
             command.add_argument("--override", dest="override_reason", help="Explicit human override reason for round > max")
-            command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files")
-            command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor critic in code")
+            command.add_argument("--require-coverage", action="store_true", help="Fail closed unless critic reviewed_files covers all changed files (the default; kept for compatibility)")
+            command.add_argument("--enforce-opposite-vendor", action="store_true", help="Refuse same-vendor or unknown-provider critics (the default; kept for compatibility)")
+            command.add_argument("--allow-same-vendor", action="store_true", help="Opt out of the opposite-vendor rule (recorded on the receipt; ignored when the project config demands it)")
+            command.add_argument("--no-require-coverage", dest="skip_coverage", action="store_true", help="Opt out of the review coverage rule (recorded on the receipt; ignored when the project config demands it)")
             command.add_argument("--timeout", type=_positive_interval, default=None, help="Critic timeout in seconds (default 300; 600 with --full-diff)")
             command.add_argument("--dry-run", action="store_true", help="Print review plan without invoking critic CLI")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -2066,6 +2070,17 @@ def _cut(arguments: argparse.Namespace) -> int:
         payload["goal_link"] = goal_link
     if auto_mw_info is not None:
         payload["auto_mw"] = auto_mw_info
+    # Delivery stages (matched -> rendered -> dispatched), persisted beside the prompt so
+    # 'run' can prove the launched prompt is the rendered one. Disabled middleware renders
+    # and records nothing.
+    delivery = (auto_mw_info or {}).get("delivery")
+    if not isinstance(delivery, dict):
+        delivery = middleware.build_delivery_stages(
+            enabled=_auto_mw_enabled(), matched=[], render=None, recorded=[],
+            prompt_path=prompt_path, surface="cli",
+        )
+    middleware.write_delivery_record(prompt_path, delivery, diagnostic=record_diagnostic)
+    payload["lesson_delivery"] = delivery
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -2486,6 +2501,13 @@ def _run(arguments: argparse.Namespace) -> int:
         cfg = run_cfg
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
+        # The worker launch starts here: record the dispatched stage with the exact prompt's
+        # fingerprint (a failure before this point leaves dispatched=false).
+        middleware.mark_dispatched(
+            prompt_path, dispatched_prompt=chosen_prompt_path if chosen_prompt_path.is_file() else None,
+            launcher=f"cli:run:{arguments.backend or ('pool' if getattr(arguments, 'pool', False) else 'default')}",
+            diagnostic=record_diagnostic,
+        )
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
@@ -3465,8 +3487,16 @@ def _review(arguments: argparse.Namespace) -> int:
             if not arguments.json:
                 print(f"override active: {review_override_note}")
         review_spec = resolve_project_review_spec(cfg, task.project)
-        effective_enforce = bool(getattr(arguments, "enforce_opposite_vendor", False)) or bool(
-            review_spec.enforce_opposite_vendor
+        # Strict by default, exactly like MCP pitloop_gate and the loop; an explicit opt-out is
+        # recorded on the receipt so the CLI never silently runs a weaker policy.
+        if getattr(arguments, "allow_same_vendor", False) and getattr(arguments, "enforce_opposite_vendor", False):
+            raise ValueError("--allow-same-vendor conflicts with --enforce-opposite-vendor")
+        if getattr(arguments, "skip_coverage", False) and getattr(arguments, "require_coverage", False):
+            raise ValueError("--no-require-coverage conflicts with --require-coverage")
+        (effective_coverage, effective_enforce), review_opt_outs = resolve_review_policy(
+            review_spec,
+            allow_same_vendor=bool(getattr(arguments, "allow_same_vendor", False)),
+            skip_coverage=bool(getattr(arguments, "skip_coverage", False)),
         )
         tier_cap = review_spec.max_rounds_by_tier.get(task.tier, default_max_rounds_for_tier(task.tier))
         run_critic, tier_note = should_run_critic(task.tier, force=arguments.force)
@@ -3564,8 +3594,7 @@ def _review(arguments: argparse.Namespace) -> int:
         if review_timeout is None:
             review_timeout = 600.0 if getattr(arguments, "full_diff", False) else 300.0
 
-        # The effective strictness this review runs with (CLI flags tighten the contract's policy).
-        effective_coverage = bool(getattr(arguments, "require_coverage", False)) or bool(review_spec.require_coverage)
+        # The effective strictness this review runs with (resolved above; opt-outs are recorded).
         review_strictness = (effective_coverage, effective_enforce)
         # A delta review may build only on a prior review that admission itself would accept as
         # part of the chain: published, same attempt and contract, and at least this strict.
@@ -3623,6 +3652,9 @@ def _review(arguments: argparse.Namespace) -> int:
                 "model": chosen_model,
                 "base_sha": base_sha,
                 "head_sha": head_sha,
+                "require_coverage": effective_coverage,
+                "enforce_opposite_vendor": effective_enforce,
+                "policy_opt_outs": list(review_opt_outs),
                 "diff_chars": len(diff_text),
                 "excluded_paths": excluded_paths,
             }
@@ -3764,6 +3796,11 @@ def _review(arguments: argparse.Namespace) -> int:
                     target_reason = f"Critic approved but admission refused [{prospective.code}]: {prospective.reason}"[:300]
 
         receipt_target = arguments.receipt_out or _default_receipt_path(task, cfg)
+        review_identity = review_identity_payload(
+            report, author_executor=task.executor, author_model=task.model or None,
+            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=effective_enforce,
+            require_coverage=effective_coverage, policy_opt_outs=review_opt_outs,
+        )
         try:
             updated = _publish_gate_evidence(
                 machine, task, evidence=evidence, receipt_target=receipt_target, section="review",
@@ -3793,6 +3830,7 @@ def _review(arguments: argparse.Namespace) -> int:
                     "created_at": report.created_at,
                     "attempt_id": report.attempt_id,
                     "contract_fingerprint": report.contract_fingerprint,
+                    **review_identity,
                     **({"same_family_override": True} if same_family_override else {}),
                     **({"active_override": review_override_note} if review_override_note else {}),
                 },
@@ -3847,6 +3885,7 @@ def _review(arguments: argparse.Namespace) -> int:
         "receipt_sha256": receipt_sha256,
         "receipt_file_sha256": receipt_sha256,
         "report": report.to_dict(),
+        "review_identity": review_identity,
         "task": updated.to_dict(),
     }
     if auto_mined_count is not None:
@@ -6895,7 +6934,12 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
 
         try:
             # A failover may have switched vendor; the critic must be the opposite of the actual worker.
-            review_task = replace(row, executor=_resolve_executor(spec))
+            loop_executor = _resolve_executor(spec)
+            # A failover's model belongs to the original harness, so the author's model (and
+            # provider) is then taken from the executing harness's default instead.
+            review_task = replace(
+                row, executor=loop_executor, model=row.model if loop_executor == row.executor else "",
+            )
             worktree = Path(row.worktree)
             base_sha, head_sha = resolve_task_diff_range(worktree, base_ref=row.base_ref, base_sha=row.base_sha)
             verified_sha = (candidate or {}).get("candidate_sha")
@@ -6923,7 +6967,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 if latest_v is not None else ""
             )
             row = _set_state(row, "reviewing", "loop:review", "loop review")
-            loop_strictness = (bool(resolve_project_review_spec(cfg, row.project).require_coverage), True)
+            # The loop runs the same strict policy as CLI review and MCP pitloop_gate (no opt-outs).
+            loop_strictness, _loop_opt_outs = resolve_review_policy(resolve_project_review_spec(cfg, row.project))
             review_started = True
             report = run_critic_review(
                 review_task,
@@ -6983,6 +7028,13 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                         "blocker_count": len(report.blockers), "note_count": len(report.notes),
                         "attempt_id": attempt_id, "contract_fingerprint": contract_fp, "source": "loop",
                         "runtime": LOOP_RUNTIME,
+                        **review_identity_payload(
+                            report, author_executor=review_task.executor, author_model=review_task.model or None,
+                            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=loop_strictness[1],
+                            require_coverage=loop_strictness[0],
+                        ),
+                        # Disclosure: loop worker prompts never carry automatic lessons.
+                        "prompt_auto_context": middleware.loop_prompt_auto_context_disclosure(),
                     },
                     to_state=target_state, source=f"loop:review:{report.reviewer}", reason=target_reason,
                     command="loop",

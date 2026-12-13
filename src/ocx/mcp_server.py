@@ -32,7 +32,7 @@ from typing import Any, BinaryIO, Callable
 from . import __version__ as PITLOOP_VERSION
 from .backends import annotate_reclaimable
 from .adapters import ensure_worktree_trusted, prune_worktree_trust
-from .admission import contract_fingerprint_for_task, resolve_contract_policy
+from .admission import contract_fingerprint_for_task, resolve_contract_policy, resolve_review_policy
 from .budgets import enforce_task_budget
 from .config import load_config, resolve_project_defaults, resolve_project_review_spec
 from .gate_policy import build_gate_execution_plan
@@ -44,15 +44,19 @@ from .critic import (
     list_critic_reviews,
     next_state_from_critic,
     resolve_critic_target,
+    review_identity_payload,
     run_critic_review,
     save_critic_review,
     should_run_critic,
 )
 from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, format_delegate_banner, run_delegation
 from .active_override import load_active_override, override_role_model
-from .harnesses import infer_harness_from_model, resolve_model_for_harness
+from .harnesses import (
+    enabled_harness_names, infer_harness_from_model, resolve_model_for_harness, use_custom_harnesses,
+)
 from .herdr import inspect_executor_pool, resolve_pool_tab
 from .lessons import match_lessons, record_task_lessons, reset_task_lessons
+from . import middleware
 from .middleware import _auto_mw_enabled, _apply_auto_mw_on_review
 from .router import suggest_route
 from .schema import SQLITE_DDL, default_db_path, default_state_path
@@ -191,7 +195,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "allowed_paths": {**_STR_LIST, "description": "Paths the executor may change."},
                 "acceptance_cmd": {**_STR, "description": "Command that must exit 0 when the work is done."},
                 "tier": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Risk tier (1 low, 3 high)."},
-                "executor": {"type": "string", "enum": ["auto", "claude", "codex", "agy"], "default": "auto"},
+                "executor": {
+                    "type": "string", "default": "auto",
+                    "description": (
+                        "'auto' or any enabled harness: built-ins (claude, codex, agy, gemini), configured "
+                        "custom harnesses, and bundled manifests opted in with harnesses.<name> = "
+                        "{\"bundled\": true} (aider, goose, ollama, opencode). Validated against the enabled registry."
+                    ),
+                },
                 "model": {**_STR, "description": "Explicit model override."},
                 "launch": {
                     "type": "boolean",
@@ -804,6 +815,12 @@ class PitloopMcpServer:
 
     def _tool_dispatch(self, a: dict[str, Any]) -> dict[str, Any]:
         cfg = load_config(self.config_path)
+        # Ambient registry for helpers that resolve names without an explicit config
+        # (state transitions, adapters): the same enabled registry the CLI uses.
+        with use_custom_harnesses(cfg.harnesses):
+            return self._tool_dispatch_in_registry(a, cfg)
+
+    def _tool_dispatch_in_registry(self, a: dict[str, Any], cfg: Any) -> dict[str, Any]:
         profile = get_active_workspace_profile()
         where = f" for profile '{profile.name}'" if profile is not None else ""
         if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
@@ -821,6 +838,17 @@ class PitloopMcpServer:
             raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.")
         requested = a.get("executor") or "auto"
         dry_run = bool(a.get("dry_run", False))
+        if requested != "auto":
+            # One enabled registry for discovery, MCP, routing, and launch (no hardcoded enum).
+            try:
+                enabled = enabled_harness_names(cfg)
+            except ValueError as exc:
+                raise ToolFailure(f"pitloop_dispatch cannot resolve the enabled harness registry: {exc}") from exc
+            if requested not in enabled:
+                raise ToolFailure(
+                    f"Unknown or disabled executor {requested!r}; enabled: {', '.join(('auto', *enabled))}. "
+                    "Enable a bundled manifest with harnesses.<name> = {\"bundled\": true} in config.json."
+                )
 
         route_rec = None
         executor = (infer_harness_from_model(a.get("model")) or requested) if requested == "auto" else requested
@@ -987,15 +1015,29 @@ class PitloopMcpServer:
                     )
                 except Exception as exc:
                     warnings.append(f"lesson-match failed: {type(exc).__name__}: {exc}")
-                if _auto_mw_enabled() and matched_lessons:
+                # PITLOOP_AUTO_MW=0 renders no automatic context and records no delivery rows.
+                # Only lessons actually written into the prompt file are recorded as delivered.
+                auto_enabled = _auto_mw_enabled()
+                render = self._append_context(
+                    prompt_path, task, route_rec, matched_skills, matched_lessons, enabled=auto_enabled,
+                ) or {}
+                rendered_ids = list(render.get("rendered_lessons") or []) if auto_enabled else []
+                recorded_ids: list[Any] = []
+                if rendered_ids:
                     try:
                         record_task_lessons(
                             machine.connection, project=task.project, task_id=task.task_id,
-                            lesson_ids=[lesson["lesson_id"] for lesson in matched_lessons],
+                            lesson_ids=rendered_ids,
                         )
+                        recorded_ids = rendered_ids
                     except Exception as exc:
                         warnings.append(f"lesson-record failed: {type(exc).__name__}: {exc}")
-                self._append_context(prompt_path, task, route_rec, matched_skills, matched_lessons)
+                delivery = middleware.build_delivery_stages(
+                    enabled=auto_enabled,
+                    matched=[lesson.get("lesson_id") for lesson in matched_lessons],
+                    render=render if auto_enabled else None, recorded=recorded_ids,
+                    prompt_path=prompt_path, surface="mcp",
+                )
                 machine.publish_state()
         except BaseException as failure:
             restored = True
@@ -1034,9 +1076,11 @@ class PitloopMcpServer:
             "route": route_payload,
             "skills": [_skill_name(s) for s in matched_skills],
             "lessons": [str(entry.get("lesson_id") or "") for entry in matched_lessons],
+            "lesson_delivery": delivery,
             "launched": False,
             "warnings": warnings,
         }
+        middleware.write_delivery_record(prompt_path, delivery)
         if port_lease is not None:
             from . import cli as ocx_cli
             payload["port_lease"] = ocx_cli._port_lease_payload(port_lease, port_lease_report)
@@ -1044,6 +1088,14 @@ class PitloopMcpServer:
             launch = self._launch(project, task_id, executor, model)
             payload["launch"] = launch
             payload["launched"] = bool(launch.get("ok"))
+            if payload["launched"]:
+                payload["lesson_delivery"] = middleware.mark_dispatched(
+                    prompt_path, launcher="mcp:pitloop_dispatch",
+                ) or delivery
+            else:
+                # Pre-launch failure: report what the launcher recorded (dispatched stays false
+                # unless the worker launch had actually started).
+                payload["lesson_delivery"] = middleware.read_delivery_record(prompt_path) or delivery
             fresh = self._reload_task(project, task_id)
             if fresh is not None:
                 payload["task"] = fresh
@@ -1063,8 +1115,19 @@ class PitloopMcpServer:
             return None
 
     def _append_context(self, prompt_path: Path, task: Any, route_rec: Any,
-                        skills: list[Any], lessons: list[dict[str, Any]]) -> None:
+                        skills: list[Any], lessons: list[dict[str, Any]], *,
+                        enabled: bool = True) -> dict[str, Any]:
+        """Render the auto-context block through the shared middleware renderer.
+
+        Disabled middleware (PITLOOP_AUTO_MW=0) writes nothing to the prompt file.
+        """
+        if not enabled:
+            return {
+                "prompt_injected": False, "rendered_lessons": [], "skip_reason": "auto_mw_disabled",
+                "block_sha256": None, "prompt_sha256": middleware.prompt_sha256(prompt_path), "truncated_lines": 0,
+            }
         lines: list[str] = []
+        lesson_lines: list[tuple[int, Any]] = []
         if route_rec is not None:
             lines.append(
                 f"- Route: {task.executor} ({task.model or 'default'}, "
@@ -1082,12 +1145,9 @@ class PitloopMcpServer:
         for lesson in lessons[:3]:
             summary = str(lesson.get("summary") or "").strip()[:140]
             if summary:
+                lesson_lines.append((len(lines), lesson.get("lesson_id")))
                 lines.append(f"- Lesson [{lesson.get('kind') or 'lesson'}]: {summary}")
-        text = prompt_path.read_text(encoding="utf-8")
-        if CONTEXT_MARKER not in text:
-            prompt_path.write_text(
-                text.rstrip() + f"\n\n{CONTEXT_MARKER}\n" + "\n".join(lines) + "\n", encoding="utf-8"
-            )
+        return middleware.render_auto_context(prompt_path, lines, lesson_lines)
 
     def _launch(self, project: str, task_id: str, executor: str, model: str | None) -> dict[str, Any]:
         """Launch through the existing 'run --pool' path (backends.py / herdr.py)."""
@@ -1643,6 +1703,8 @@ class PitloopMcpServer:
             "all_changed": all_changed, "excluded": excluded, "diff_text": diff_text,
             "round_num": round_num, "max_rounds": max_rounds, "frame_text": frame_text, "cfg": cfg,
             "plan": build_gate_execution_plan(cfg, task),
+            # Same shared strict policy as CLI review and the loop; MCP offers no opt-out.
+            "strictness": resolve_review_policy(review_spec)[0],
         }
 
     def _review_call(self, ctx: dict[str, Any], verification_summary: str) -> Any:
@@ -1661,8 +1723,8 @@ class PitloopMcpServer:
             frame_text=ctx["frame_text"],
             custom_harnesses=ctx["cfg"].harnesses,
             changed_files=[p for p in ctx["all_changed"] if p not in excluded_set],
-            require_coverage=True,
-            enforce_opposite_vendor=True,
+            require_coverage=ctx["strictness"][0],
+            enforce_opposite_vendor=ctx["strictness"][1],
             mcp_allowlist=ctx["plan"].mcp_allowlist,
             runner=self.critic_runner,
             available_fn=self.critic_available_fn,
@@ -1686,7 +1748,8 @@ class PitloopMcpServer:
                     contract_fingerprint=ctx.get("contract_fingerprint"),
                 )
             # MCP reviews always run with coverage and the opposite-vendor rule on.
-            review_id = save_critic_review(machine.connection, critic, pending=True, strictness=(True, True))
+            strictness = ctx.get("strictness", (True, True))
+            review_id = save_critic_review(machine.connection, critic, pending=True, strictness=strictness)
             machine.connection.commit()
         except Exception as exc:
             self._review_error(machine, task, exc, guard=ctx.get("guard"))
@@ -1716,6 +1779,11 @@ class PitloopMcpServer:
             if not decision.admitted:
                 target_state = "needs_you"
                 target_reason = f"Critic approved but admission refused [{decision.code}]: {decision.reason}"[:300]
+        review_identity = review_identity_payload(
+            critic, author_executor=task.executor, author_model=getattr(task, "model", None) or None,
+            custom_harnesses=ctx["cfg"].harnesses, enforce_opposite_vendor=strictness[1],
+            require_coverage=strictness[0],
+        )
         try:
             updated = ocx_cli._publish_gate_evidence(
                 machine, task, evidence=evidence, receipt_target=ocx_cli._default_receipt_path(task),
@@ -1738,6 +1806,7 @@ class PitloopMcpServer:
                     "created_at": critic.created_at,
                     "attempt_id": getattr(critic, "attempt_id", None),
                     "contract_fingerprint": getattr(critic, "contract_fingerprint", None),
+                    **review_identity,
                 },
                 to_state=target_state, source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,
                 command="mcp:gate",
@@ -1765,6 +1834,7 @@ class PitloopMcpServer:
             "blockers": [b.to_dict() for b in critic.blockers],
             "notes": [n.to_dict() for n in critic.notes],
             "state": updated.state,
+            "review_identity": review_identity,
         }
         if drift_after is not None:
             result["head_drift"] = drift_after
