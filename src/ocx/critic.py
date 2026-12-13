@@ -1189,6 +1189,7 @@ def _run_critic_review_unbound(
     attempts: list[tuple[str | None, str | None]] = []
     fallback_refusal: str | None = None
     fell_back = False
+    requested_model_rejected = False
     fallback_reason: str | None = None
     try:
         if len(effective_diff) > max_diff_chars:
@@ -1217,6 +1218,9 @@ def _run_critic_review_unbound(
         fallback = False
         if (result.returncode != 0 and model_sent
                 and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
+            # The CLI rejected the requested model: it never ran, so it is never recorded as
+            # the executed model, whether or not a fallback follows.
+            requested_model_rejected = True
             # Account for attempt 1 before any second process can spend.
             if not allow_model_fallback:
                 fallback_refusal = "model fallback disabled for this review"
@@ -1300,15 +1304,20 @@ def _run_critic_review_unbound(
         notes = ()
         summary = f"{type(error).__name__}: {error}"
     launched = bool(attempts)
-    if launched:
+    if requested_model_rejected and not fell_back:
+        # Rejected and no fallback ran (disabled, or refused by the cost guard): no model
+        # executed, and the unavailable requested model is never claimed.
+        recorded_model, executed_provider, executed_src = None, "unknown", "requested_model_rejected"
+    elif launched:
         recorded_model: str | None = resolve_executed_model_id(
             chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
         )
         # Re-resolve the provider of the model that actually ran (after any fallback) before
         # the verdict counts: a fallback onto the author's provider, or onto a model whose
-        # provider cannot be shown, is refused under the opposite-vendor policy.
+        # provider cannot be shown, is refused under the opposite-vendor policy. The executed
+        # ID is classified as reported: aliases and profile names are never re-expanded.
         executed_provider, executed_src = resolve_model_provider(
-            chosen_reviewer, recorded_model, custom=custom_harnesses,
+            chosen_reviewer, recorded_model, custom=custom_harnesses, expand_aliases=False,
         )
     else:
         # Nothing launched (e.g. an oversized diff): no model executed and none is claimed.

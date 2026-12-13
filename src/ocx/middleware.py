@@ -17,6 +17,9 @@ from typing import Any
 from .schema import record_diagnostic
 
 _AUTO_MW_MARKER = "## Pitloop Context (auto)"
+# Every rendered block is fenced so it can be removed exactly (multiline lessons included).
+AUTO_CONTEXT_START = "<!-- pitloop:auto-context:start -->"
+AUTO_CONTEXT_END = "<!-- pitloop:auto-context:end -->"
 
 _AUTO_MW_OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _AUTO_MW_DEFAULT_BUDGET_MS = 50.0
@@ -70,20 +73,36 @@ def prompt_sha256(path: Path | None) -> str | None:
 
 
 def strip_auto_context(text: str) -> str:
-    """Remove every managed auto-context block (marker line plus its "- " lines)."""
-    if _AUTO_MW_MARKER not in text:
+    """Remove every managed auto-context block, whatever its lines contain.
+
+    Fenced blocks (AUTO_CONTEXT_START ... AUTO_CONTEXT_END) are removed exactly, so a
+    multiline lesson cannot survive. A legacy unfenced block (marker heading only) is
+    removed from the marker through every continuation line up to the next markdown
+    heading or the end of the text. An unterminated fence also runs to the end.
+    """
+    if _AUTO_MW_MARKER not in text and AUTO_CONTEXT_START not in text:
         return text
     kept: list[str] = []
-    in_block = False
+    mode: str | None = None  # "fence" or "legacy" while inside a block
     for line in text.splitlines():
-        if line.strip() == _AUTO_MW_MARKER:
-            in_block = True
+        stripped = line.strip()
+        if mode == "fence":
+            if stripped == AUTO_CONTEXT_END:
+                mode = None
+            continue
+        if mode == "legacy":
+            if stripped.startswith("#") and stripped != _AUTO_MW_MARKER:
+                mode = None
+            elif stripped == AUTO_CONTEXT_START:
+                mode = "fence"
+                continue
+            else:
+                continue
+        if stripped in (AUTO_CONTEXT_START, _AUTO_MW_MARKER):
+            mode = "fence" if stripped == AUTO_CONTEXT_START else "legacy"
             while kept and not kept[-1].strip():
                 kept.pop()
             continue
-        if in_block and line.startswith("- "):
-            continue
-        in_block = False
         kept.append(line)
     return "\n".join(kept).rstrip() + "\n"
 
@@ -119,7 +138,10 @@ def render_auto_context(
         if _AUTO_MW_MARKER in cur_text:
             result["skip_reason"] = "existing_marker"
         else:
-            block = f"\n\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:cap]) + "\n"
+            block = (
+                f"\n\n{AUTO_CONTEXT_START}\n{_AUTO_MW_MARKER}\n" + "\n".join(lines[:cap])
+                + f"\n{AUTO_CONTEXT_END}\n"
+            )
             prompt_path.write_text(cur_text.rstrip() + block, encoding="utf-8")
             result["prompt_injected"] = True
             result["block_sha256"] = _sha256_bytes(block.encode("utf-8"))
@@ -205,6 +227,16 @@ def mark_dispatched(
         }
         sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
         rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
+        previous = stages.get("dispatched") or {}
+        if previous.get("dispatched") is True and previous.get("prompt_sha256") == sent_sha:
+            # Same prompt already dispatched (e.g. the pool launch, then the nested in-place
+            # run inside its pane): keep the original launch record, note the relaunch.
+            relaunches = list(previous.get("relaunches") or [])
+            relaunches.append({"at": _utc_now(), "launcher": launcher})
+            stages["dispatched"] = {**previous, "relaunches": relaunches}
+            stages["model_ack"] = MODEL_ACK_UNKNOWN
+            write_delivery_record(prompt_path, stages, diagnostic=diagnostic)
+            return stages
         stages["dispatched"] = {
             "dispatched": True,
             "at": _utc_now(),

@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +28,9 @@ from ocx import middleware
 from ocx.admission import resolve_review_policy
 from ocx.critic import review_identity_payload, run_critic_review
 from ocx.adapters import get_adapter
+from ocx.backends import ExecutorPoolBackend, InPlaceBackend, SubprocessBackend
+from ocx.containers import ContainerBackend
+from ocx.schema import LaunchPlan
 from ocx.harness_manifests import HarnessManifestError, _validate_manifest, discover_manifest_specs
 from ocx.harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, enabled_harness_names, harness_sends_model, model_provider_from_name,
@@ -141,8 +145,11 @@ class ProviderResolutionTests(_HomeCase):
         self.assertEqual(resolve_model_provider("ollama", "gpt-oss:20b", custom=custom)[0], "openai")
 
     def test_builtins_and_bundled_manifests_carry_provider_metadata(self) -> None:
-        self.assertEqual({n: s.model_provider for n, s in BUILTIN_HARNESS_SPECS.items()},
-                         {"claude": "anthropic", "codex": "openai", "agy": "google", "gemini": "google"})
+        # Only the invariants this packet owns: each built-in we ship names its model provider.
+        for name, provider in (("claude", "anthropic"), ("codex", "openai"), ("agy", "google"), ("gemini", "google")):
+            self.assertEqual(BUILTIN_HARNESS_SPECS[name].model_provider, provider, name)
+        for spec in BUILTIN_HARNESS_SPECS.values():
+            self.assertNotIn(spec.model_provider, ("", "unknown"), spec.name)
         bundled = build_registry({}, include_bundled_manifests=True)
         self.assertEqual(bundled["ollama"].provider_host, "local")
         for name in ("aider", "goose", "ollama", "opencode"):
@@ -1185,6 +1192,431 @@ class CliReviewPreviewAndSkipTests(_SurfaceFixture):
         self.assertTrue(section["enforce_opposite_vendor"] and section["require_coverage"])
         self.assertEqual(section["policy_opt_outs"], [])
 
+
+
+# --------------------------------------------------------------------------- R2 blockers
+
+
+def write_models_toml(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+
+
+class RestrictedTemplateBindingTests(_HomeCase):
+    """R2-1: the template a --restricted launch selects decides whether the model is sent."""
+
+    RESTRICTED = {"rfix": {
+        "family": "rf", "executable": "rf", "default_model": "gpt-6.1-sol",
+        "argv_template": ["--model", "{model}", "{prompt}"],
+        "restricted_argv_template": ["--safe", "{prompt}"],
+    }}
+
+    def test_restricted_template_without_model_is_unsent(self) -> None:
+        self.assertTrue(harness_sends_model("rfix", custom=self.RESTRICTED))
+        self.assertFalse(harness_sends_model("rfix", custom=self.RESTRICTED, restricted=True))
+        adapter = get_adapter("rfix", custom_harnesses=self.RESTRICTED)
+        self.assertTrue(adapter.sends_model_for(restricted=False))
+        self.assertFalse(adapter.sends_model_for(restricted=True))
+        self.assertTrue(get_adapter("claude").sends_model_for(restricted=True))
+
+    def test_restricted_template_that_binds_the_model_still_sends_it(self) -> None:
+        bound = {"rfix": {**self.RESTRICTED["rfix"], "restricted_argv_template": ["--safe", "--model", "{model}", "{prompt}"]}}
+        self.assertTrue(harness_sends_model("rfix", custom=bound, restricted=True))
+        self.assertTrue(get_adapter("rfix", custom_harnesses=bound).sends_model_for(restricted=True))
+
+    def run_task(self, *flags: str) -> str | None:
+        repo = self.tmp / "rrepo"
+        if not repo.exists():
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "a.py").write_text("A = 0\n", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "init")
+        config = self.tmp / "rcfg.json"
+        config.write_text(json.dumps({"harnesses": self.RESTRICTED}), encoding="utf-8")
+        task_id = "t-" + ("restricted" if flags else "plain")
+        db, st = self.tmp / "r.db", self.tmp / "r.json"
+        env = {"OCX_CONFIG_PATH": str(config), "PITLOOP_AUTO_MW": "0"}
+        code, _, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", task_id, "--repo", str(repo),
+                                "--goal", "g", "--allow", "a.py", "--executor", "rfix", "--json"], env)
+        self.assertEqual(code, 0, err)
+        with mock.patch.object(ocx_cli, "ExecutorPoolBackend", FakePool), \
+                mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
+                mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""):
+            code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "run", task_id, "--project", "rrepo",
+                                      "--pool", "--json", *flags], env)
+        self.assertEqual(code, 0, err + out)
+        with TaskStateMachine(db, st) as sm:
+            return sm.get_task("rrepo", task_id).model
+
+    def test_restricted_run_records_no_unsent_author_model(self) -> None:
+        self.assertEqual(self.run_task(), "gpt-6.1-sol")
+        self.assertEqual(self.run_task("--restricted"), "auto")
+        self.assertEqual(resolve_model_provider("rfix", "auto", custom=self.RESTRICTED)[0], "unknown")
+
+
+class ExecutedModelClassificationTests(_HomeCase):
+    """R2-2: an executed model ID is classified raw; request aliases are never re-expanded."""
+
+    def review(self, executed: str, **kwargs):
+        envelope = json.dumps({"model": executed, "response": verdict_json()})
+
+        def runner(command, **_kwargs):
+            if "--model" in command:
+                return subprocess.CompletedProcess(command, 1, "", "Error: model not found: gpt-6.1-sol")
+            return subprocess.CompletedProcess(command, 0, envelope, "")
+
+        return run_critic_review(
+            managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="aider", model="gpt-6.1-sol", runner=runner, load_base_rules=False,
+            custom_harnesses=AIDER, available_fn=lambda exe: True, now_iso=NOW, **kwargs,
+        )
+
+    def test_literal_profile_name_executed_is_unknown(self) -> None:
+        # Request time: "standard" is a profile name and does expand.
+        self.assertNotEqual(resolve_model_provider("aider", "standard", custom=AIDER)[1], "unmapped_model:standard")
+        # Executed: the CLI reported the literal string "standard"; it proves no vendor.
+        self.assertEqual(resolve_model_provider("aider", "standard", custom=AIDER, expand_aliases=False),
+                         ("unknown", "unmapped_model:standard"))
+        report = self.review("standard", enforce_opposite_vendor=True)
+        self.assertEqual(report.verdict, "error")
+        self.assertEqual((report.reviewer_executed_model, report.reviewer_provider), ("standard", "unknown"))
+        lenient = self.review("standard")
+        self.assertEqual((lenient.verdict, lenient.reviewer_provider), ("approve", "unknown"))
+
+    def test_alias_remapped_fallback_is_judged_by_the_executed_id(self) -> None:
+        models = self.tmp / "models.toml"
+        write_models_toml(models, '[aliases.aider]\nsonnet = "gpt-6.1-sol"\n')
+        with mock.patch.dict(os.environ, {"OCX_MODELS_PATH": str(models)}):
+            # Request time the user alias remaps "sonnet" to a GPT model...
+            self.assertEqual(resolve_model_provider("aider", "sonnet", custom=AIDER)[0], "openai")
+            # ...but a CLI that reports it ran "sonnet" ran an Anthropic model.
+            self.assertEqual(resolve_model_provider("aider", "sonnet", custom=AIDER, expand_aliases=False)[0],
+                             "anthropic")
+            report = self.review("sonnet", enforce_opposite_vendor=True)
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("after model fallback", report.summary)
+        self.assertEqual((report.reviewer_executed_model, report.reviewer_provider), ("sonnet", "anthropic"))
+        # A raw GPT executed ID against the same Anthropic author is accepted.
+        accepted = self.review("gpt-6.1-mini", enforce_opposite_vendor=True)
+        self.assertEqual((accepted.verdict, accepted.reviewer_provider), ("approve", "openai"))
+
+
+class DefaultModelParityTests(_HomeCase):
+    """R2-3: an empty model and the same default passed explicitly resolve identically."""
+
+    def spec(self, default: str, template: list[str] | None = None) -> dict:
+        return {"pin": {"family": "p", "executable": "p", "default_model": default, "model_provider": "openai",
+                        "argv_template": template or ["--model", "{model}", "{prompt}"]}}
+
+    def test_unmapped_default_is_unknown_with_or_without_an_explicit_model(self) -> None:
+        custom = self.spec("my-custom-endpoint")
+        implicit = resolve_model_provider("pin", None, custom=custom)
+        explicit = resolve_model_provider("pin", "my-custom-endpoint", custom=custom)
+        self.assertEqual(implicit[0], "unknown")
+        self.assertEqual(explicit[0], "unknown")
+        self.assertEqual(resolve_model_provider("pin", None, custom=custom, role="worker")[0], "unknown")
+        runner = mock.Mock()
+        report = run_critic_review(
+            managed_task(executor="pin", model=None), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF,
+            round_num=1, runner=runner, load_base_rules=False, custom_harnesses=custom,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((report.verdict, report.author_provider), ("error", "unknown"))
+        runner.assert_not_called()
+
+    def test_mapped_default_and_auto_still_resolve(self) -> None:
+        custom = self.spec("gpt-6.1-sol")
+        self.assertEqual(resolve_model_provider("pin", None, custom=custom)[0], "openai")
+        self.assertEqual(resolve_model_provider("pin", "gpt-6.1-sol", custom=custom)[0], "openai")
+        # "auto" (the CLI picks) still falls back to pinned metadata.
+        self.assertEqual(resolve_model_provider("pin", "auto", custom=self.spec("my-custom-endpoint"))[0], "openai")
+
+
+class CriticProfilePairingTests(_HomeCase):
+    """R2-4: candidate critics are judged by the profile model they would actually run."""
+
+    def custom(self, standard: str) -> dict:
+        return {
+            "anthauthor": {"family": "af", "executable": "af", "default_model": "claude-sonnet-5-5",
+                           "preferred_critics": ["gptcritic", "codex"]},
+            "gptcritic": {"family": "gc", "executable": "gc", "default_model": "gpt-6.1-sol",
+                          "profile_models": {"standard": standard, "frontier": standard},
+                          "critic_argv_template": ["--model", "{model}", "{prompt}"]},
+        }
+
+    def test_gpt_default_with_sonnet_profile_never_pairs_with_an_anthropic_author(self) -> None:
+        critic, model, _ = pair_opposite_critic("anthauthor", custom_harnesses=self.custom("claude-sonnet-5-5"))
+        self.assertNotEqual(critic, "gptcritic")
+        self.assertEqual(resolve_model_provider(critic, model, custom=self.custom("claude-sonnet-5-5"))[0], "openai")
+
+    def test_gpt_profile_critic_is_still_paired(self) -> None:
+        critic, model, _ = pair_opposite_critic("anthauthor", custom_harnesses=self.custom("gpt-6.1-mini"))
+        self.assertEqual((critic, model), ("gptcritic", "gpt-6.1-mini"))
+
+
+class FencedAutoContextTests(unittest.TestCase):
+    """R2-5: multiline lessons never survive stripping."""
+
+    def test_rendered_blocks_are_fenced(self) -> None:
+        self.assertNotEqual(middleware.AUTO_CONTEXT_START, middleware.AUTO_CONTEXT_END)
+        block = (f"# T\n\n{middleware.AUTO_CONTEXT_START}\n{MARKER}\n- Lesson [x]: first line\n"
+                 f"second line of the same lesson\n\n    indented detail\n- Lesson [y]: next\n"
+                 f"{middleware.AUTO_CONTEXT_END}\n\n## Feedback for round 2\nkeep me\n")
+        out = middleware.strip_auto_context(block)
+        for gone in ("pitloop:auto-context", MARKER, "Lesson", "second line", "indented detail"):
+            self.assertNotIn(gone, out)
+        self.assertIn("## Feedback for round 2\nkeep me", out)
+
+    def test_legacy_unfenced_block_strips_to_the_next_heading(self) -> None:
+        legacy = (f"# T\n\nbody\n\n{MARKER}\n- Lesson [x]: first\ncontinued\n\n  more\n- Lesson [y]: two\n"
+                  f"## Feedback for round 2\nkeep me\n")
+        out = middleware.strip_auto_context(legacy)
+        self.assertEqual(out, "# T\n\nbody\n## Feedback for round 2\nkeep me\n")
+        tail = f"# T\n\nbody\n\n{MARKER}\n- Lesson [x]: a\nwrapped\n"
+        self.assertEqual(middleware.strip_auto_context(tail), "# T\n\nbody\n")
+
+    def test_text_without_any_block_is_untouched(self) -> None:
+        text = "# T\n\n- a list item\n\n## Next\n- another\n"
+        self.assertEqual(middleware.strip_auto_context(text), text)
+
+    def test_renderer_writes_a_fenced_block_that_strips_completely(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        prompt = Path(tmp.name) / "t.prompt.md"
+        prompt.write_text("# Task\n", encoding="utf-8")
+        middleware.render_auto_context(
+            prompt, ["- Lesson [x]: line one\nline two of the lesson", "- Lesson [y]: next"], [(0, 1), (1, 2)])
+        text = prompt.read_text(encoding="utf-8")
+        self.assertIn(middleware.AUTO_CONTEXT_START, text)
+        self.assertIn(middleware.AUTO_CONTEXT_END, text)
+        self.assertIn("line two of the lesson", text)
+        self.assertEqual(middleware.strip_auto_context(text), "# Task\n")
+
+
+def sleeper_plan(tmp: Path, script: str) -> LaunchPlan:
+    return LaunchPlan(executor="custom", model="m", argv=(sys.executable, "-B", "-c", script, str(tmp / "launched")),
+                      env=dict(os.environ), cwd=str(tmp))
+
+
+# The child waits for the 'launched' sentinel the on_launch callback writes; if on_launch
+# only ran after the child exited, the child would give up and exit 3.
+WAIT_FOR_SENTINEL = (
+    "import os, sys, time\n"
+    "deadline = time.monotonic() + 10\n"
+    "while not os.path.exists(sys.argv[1]):\n"
+    "    if time.monotonic() > deadline: sys.exit(3)\n"
+    "    time.sleep(0.02)\n"
+)
+
+
+class BlockingLaunchConfirmationTests(unittest.TestCase):
+    """R2-6: blocking backends confirm the launch before they wait on the worker."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def on_launch(self, events: list):
+        def callback(pid=None) -> None:
+            events.append(("launched", pid))
+            (self.tmp / "launched").write_text("1", encoding="utf-8")
+        return callback
+
+    def test_subprocess_wait_confirms_while_the_worker_runs(self) -> None:
+        events: list = []
+        handle = SubprocessBackend().launch(sleeper_plan(self.tmp, WAIT_FOR_SENTINEL), task_id="t", wait=True,
+                                            on_launch=self.on_launch(events))
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual(events, [("launched", handle.pid)])
+
+    def test_subprocess_spawn_failure_never_confirms(self) -> None:
+        events: list = []
+        with self.assertRaises(Exception):
+            SubprocessBackend(popen=mock.Mock(side_effect=OSError("no such file"))).launch(
+                sleeper_plan(self.tmp, WAIT_FOR_SENTINEL), task_id="t", wait=True, on_launch=self.on_launch(events))
+        self.assertEqual(events, [])
+
+    def test_inplace_confirms_while_the_worker_runs(self) -> None:
+        events: list = []
+        handle = InPlaceBackend(isatty=lambda: True, env={}).launch(
+            sleeper_plan(self.tmp, WAIT_FOR_SENTINEL), task_id="t", on_launch=self.on_launch(events))
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0][1])
+
+    def test_inplace_spawn_failure_never_confirms(self) -> None:
+        events: list = []
+        backend = InPlaceBackend(isatty=lambda: True, env={}, popen=mock.Mock(side_effect=OSError("missing")))
+        with self.assertRaises(Exception):
+            backend.launch(sleeper_plan(self.tmp, WAIT_FOR_SENTINEL), task_id="t", on_launch=self.on_launch(events))
+        self.assertEqual(events, [])
+
+    def container_plan(self) -> LaunchPlan:
+        return LaunchPlan(executor="codex", model="m", argv=("python", "-c", "print(1)"),
+                          env={"OCX_PROJECT": "p", "OCX_TASK_ID": "t"}, cwd=str(self.tmp / "no-git"))
+
+    def test_foreground_container_confirms_before_waiting_even_on_timeout(self) -> None:
+        events: list = []
+        order: list[str] = []
+
+        def runner(command, **_kwargs):
+            if command[:2] == ["docker", "run"]:
+                order.append("docker-run" if events else "docker-run-before-confirm")
+                raise subprocess.TimeoutExpired(command, 1)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        backend = ContainerBackend(runner=runner, watchdog_fn=lambda *a: None)
+        with self.assertRaises(Exception):
+            backend.launch(self.container_plan(), task_id="t", wait=True, on_launch=self.on_launch(events))
+        self.assertEqual(order, ["docker-run"])
+        self.assertEqual(len(events), 1)
+
+    def test_container_pre_launch_refusal_never_confirms(self) -> None:
+        events: list = []
+        (self.tmp / "repo" / ".git").mkdir(parents=True)
+        plan = replace(self.container_plan(), cwd=str(self.tmp / "repo"))
+        runner = mock.Mock()
+        with self.assertRaises(Exception):
+            ContainerBackend(runner=runner).launch(plan, task_id="t", wait=False, on_launch=self.on_launch(events))
+        self.assertEqual(events, [])
+        runner.assert_not_called()
+
+
+class NestedDispatchRecordTests(unittest.TestCase):
+    """R2-6: a nested in-place run inside the pool pane never rewrites the pool's dispatch record."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prompt = Path(tmp.name) / "t.prompt.md"
+        self.prompt.write_text("# Task\n", encoding="utf-8")
+        middleware.write_delivery_record(self.prompt, middleware.build_delivery_stages(
+            enabled=False, matched=[], render=None, recorded=[], prompt_path=self.prompt, surface="test"))
+
+    def test_same_prompt_relaunch_keeps_the_pool_record(self) -> None:
+        first = middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:pool")
+        pool = dict(first["dispatched"])
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:inplace")
+        record = middleware.read_delivery_record(self.prompt)["dispatched"]
+        self.assertEqual((record["launcher"], record["at"]), (pool["launcher"], pool["at"]))
+        self.assertEqual([r["launcher"] for r in record["relaunches"]], ["cli:run:inplace"])
+
+    def test_a_different_prompt_is_a_new_dispatch(self) -> None:
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:pool")
+        self.prompt.write_text("# Task\n\nround 2 feedback\n", encoding="utf-8")
+        middleware.mark_dispatched(self.prompt, dispatched_prompt=self.prompt, launcher="cli:run:inplace")
+        record = middleware.read_delivery_record(self.prompt)["dispatched"]
+        self.assertEqual(record["launcher"], "cli:run:inplace")
+        self.assertNotIn("relaunches", record)
+
+
+class CliBlockingRunDispatchTests(_HomeCase):
+    """R2-6 end to end: 'pitloop run --backend subprocess --wait' marks dispatched while the worker runs."""
+
+    def test_worker_sees_dispatched_true_while_it_runs(self) -> None:
+        repo = self.tmp / "brepo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "a.py").write_text("A = 0\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "init")
+        seen = self.tmp / "seen.json"
+        probe = self.tmp / "probe.py"
+        probe.write_text(
+            "import json, sys\n"
+            "prompt = sys.argv[1]\n"
+            "sidecar = prompt[: -len('.prompt.md')] + '.lesson-delivery.json'\n"
+            "rec = json.load(open(sidecar))\n"
+            f"json.dump(rec['dispatched'], open({str(seen)!r}, 'w'))\n", encoding="utf-8")
+        config = self.tmp / "bcfg.json"
+        config.write_text(json.dumps({"harnesses": {"probe": {
+            "family": "pf", "executable": sys.executable, "default_model": "gpt-6.1-sol",
+            "argv_template": ["-B", str(probe), "{prompt_file}", "{model}"]}}}), encoding="utf-8")
+        db, st = self.tmp / "b.db", self.tmp / "b.json"
+        env = {"OCX_CONFIG_PATH": str(config), "PITLOOP_AUTO_MW": "0"}
+        code, _, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", "t1", "--repo", str(repo),
+                                "--goal", "g", "--allow", "a.py", "--executor", "probe", "--json"], env)
+        self.assertEqual(code, 0, err)
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "run", "t1", "--project", "brepo",
+                                  "--backend", "subprocess", "--wait", "--json"], env)
+        self.assertEqual(code, 0, err + out)
+        during = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertTrue(during["dispatched"], "dispatched was recorded before the blocking wait")
+        self.assertEqual(during["launcher"], "cli:run:subprocess")
+
+
+class PoolHarnessDirForwardingTests(_HomeCase):
+    """R2-7: env-discovered manifests stay visible inside the pool pane."""
+
+    def launch(self) -> str:
+        sent: list[list[str]] = []
+
+        def runner(cmd, **_kwargs):
+            sent.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        slot = {"session": "side", "tab_id": "w1:t1", "tab_label": "executor-sessions", "pane_id": "w1:p1",
+                "free": True}
+        with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
+            ExecutorPoolBackend(tab_substr="executor-sessions", runner=runner,
+                                ocx_argv_builder=lambda pane: ["pitloop", "run", "t1"]).launch(
+                LaunchPlan(executor="zed", model="m", argv=("zed",), env={}, cwd=str(self.tmp)), task_id="t1")
+        return next(c for c in sent if c[3:5] == ["pane", "run"])[-1]
+
+    def test_harness_dir_is_forwarded_when_set(self) -> None:
+        mdir = self.tmp / "my manifests"
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": str(mdir)}):
+            line = self.launch()
+        self.assertIn(f"PITLOOP_HARNESS_DIR={shlex.quote(str(mdir))}", line)
+        self.assertTrue(line.endswith("pitloop run t1"))
+
+    def test_harness_dir_is_absent_when_unset(self) -> None:
+        self.assertNotIn("PITLOOP_HARNESS_DIR", self.launch())
+
+
+class RejectedModelWithoutFallbackTests(_HomeCase):
+    """R2-8: a rejected requested model that never fell back is never recorded as executed."""
+
+    def runner(self, calls: list):
+        def run(command, **_kwargs):
+            calls.append(list(command))
+            if "--model" in command:
+                return subprocess.CompletedProcess(command, 1, "", "Error: model not found: gpt-6.1-sol")
+            return subprocess.CompletedProcess(command, 0, verdict_json(), "")
+        return run
+
+    def review(self, calls: list, **kwargs):
+        return run_critic_review(
+            managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="aider", model="gpt-6.1-sol", runner=self.runner(calls), load_base_rules=False,
+            custom_harnesses=AIDER, available_fn=lambda exe: True, now_iso=NOW, **kwargs,
+        )
+
+    def test_disabled_fallback_records_no_executed_model(self) -> None:
+        calls: list = []
+        report = self.review(calls, allow_model_fallback=False)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(report.verdict, "error")
+        self.assertIsNone(report.reviewer_executed_model)
+        self.assertEqual(report.reviewer_provider, "unknown")
+        self.assertEqual(report.reviewer_requested_model, "gpt-6.1-sol")
+        self.assertEqual(report.provider_evidence_source["reviewer"], "requested_model_rejected")
+
+    def test_cost_guard_refusal_records_no_executed_model(self) -> None:
+        calls: list = []
+        report = self.review(calls, fallback_cost_guard=lambda *a: "over budget")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("over budget", report.summary)
+        self.assertIsNone(report.reviewer_executed_model)
+        self.assertEqual(report.reviewer_provider, "unknown")
+
+    def test_allowed_fallback_records_what_ran(self) -> None:
+        calls: list = []
+        report = self.review(calls)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(report.reviewer_executed_model, "auto")
+        self.assertIn("fell back", report.fallback_reason)
 
 
 class StripAutoContextTests(unittest.TestCase):

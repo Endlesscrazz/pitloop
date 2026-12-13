@@ -1787,7 +1787,14 @@ class ContainerBackend(RuntimeBackend):
         task_id: str,
         wait: bool = False,
         run_timeout_sec: float | None = None,
+        on_launch: Callable[[int | None], None] | None = None,
     ) -> BackendHandle:
+        """Run the worker in a container.
+
+        on_launch runs once every pre-launch step (image check, workspace staging, lease
+        watchdog) succeeded and the container run is being started, before a foreground run
+        is waited on; a timeout afterwards therefore still counts as dispatched.
+        """
         self.validate_image_for_plan(plan)
         project = plan.env.get("OCX_PROJECT", "default")
         db_override = Path(plan.env["OCX_DB_PATH"]) if plan.env.get("OCX_DB_PATH") else None
@@ -1868,6 +1875,8 @@ class ContainerBackend(RuntimeBackend):
                 # Independent lease supervisor survives even if this Python process dies mid-run!
                 watchdog(container_name, effective_lease + 2)
 
+            if on_launch is not None and wait:
+                on_launch(None)
             try:
                 result = self.exec_runner(
                     command, capture_output=True, text=True,

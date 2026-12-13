@@ -9,6 +9,7 @@ from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timezone
 import errno
 import functools
+import inspect
 import json
 import math
 import os
@@ -2504,6 +2505,13 @@ def _run(arguments: argparse.Namespace) -> int:
         # Fingerprint the exact prompt bytes handed to the worker now; the dispatched stage is
         # recorded only after a backend actually accepted the launch (a pane was acquired, a
         # process started), so any failure before that leaves dispatched=false.
+        # The model the task records as its author model: a template the launch selects that
+        # never sends {model} (e.g. a restricted_argv_template without it) ran an unknown
+        # model, so the label is not claimed.
+        sends_for = getattr(adapter, "sends_model_for", None)
+        author_model_record = plan.model if (
+            sends_for is None or sends_for(restricted=effective_restricted)
+        ) else "auto"
         launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
         launch_prompt_sha = middleware.prompt_sha256(launch_prompt)
 
@@ -2512,6 +2520,32 @@ def _run(arguments: argparse.Namespace) -> int:
                 prompt_path, dispatched_prompt=launch_prompt, launcher=launcher,
                 prompt_sha256=launch_prompt_sha, diagnostic=record_diagnostic,
             )
+
+        def _launch_marked(launch_backend: Any, *, wait: bool, launch_task_id: str) -> Any:
+            """Launch and record dispatched=true at launch confirmation.
+
+            A backend that supports on_launch confirms right after the process/container
+            started and before a blocking backend waits on it (so a running or timed-out
+            worker still counts as dispatched); any other backend is confirmed when launch()
+            returns. A launch that fails before starting never records dispatched.
+            """
+            confirmed: list[bool] = []
+
+            def on_launch(_pid: Any = None) -> None:
+                if not confirmed:
+                    confirmed.append(True)
+                    _mark_dispatched(f"cli:run:{getattr(launch_backend, 'name', 'backend')}")
+
+            try:
+                accepts = "on_launch" in inspect.signature(launch_backend.launch).parameters
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
+            else:
+                launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
+            on_launch()
+            return launched
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
@@ -2566,7 +2600,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working",
                 backend="pool",
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
@@ -2636,7 +2670,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working" if current_pane else None,
                 backend="inplace",
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             project_name, task_name = task.project, task.task_id
         elif blocking_foreground_container:
@@ -2650,12 +2684,11 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_pane_id="",
                 backend="container",
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             project_name, task_name = task.project, task.task_id
         else:
-            handle = backend.launch(plan, task_id=task.task_id, wait=effective_wait)
-            _mark_dispatched(f"cli:run:{handle.backend}")
+            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id)
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -2667,7 +2700,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working" if handle.pane_id else None,
                 backend=handle.backend,
                 executor=plan.executor,
-                model=plan.model,
+                model=author_model_record,
             )
             if effective_wait and handle.exit_code is not None:
                 final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
@@ -2687,7 +2720,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
     if blocking_foreground_container:
         try:
-            handle = backend.launch(plan, task_id=task_name, wait=True)
+            handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
         except BaseException as exc:
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 try:
@@ -2702,7 +2735,6 @@ def _run(arguments: argparse.Namespace) -> int:
                 except TaskNotFoundError:
                     pass
             raise
-        _mark_dispatched("cli:run:container")
         with _open_machine(arguments.db, arguments.state_out) as machine:
             final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
             final_reason = (
@@ -2730,8 +2762,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 f"  cwd: {plan.cwd}",
                 flush=True,
             )
-        handle = backend.launch(plan, task_id=task_name, wait=True)
-        _mark_dispatched("cli:run:inplace")
+        handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 if handle.exit_code not in (None, 0, 130, -2):

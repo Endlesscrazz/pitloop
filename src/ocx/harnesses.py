@@ -527,24 +527,39 @@ def model_provider_from_name(model: str | None) -> str | None:
 MODEL_ROLES = ("worker", "critic")
 
 
-def harness_sends_model(harness: str, *, role: str = "worker", custom: Mapping[str, Any] | None = None) -> bool:
+def template_sends_model(spec: HarnessSpec, *, role: str = "worker", restricted: bool = False) -> bool:
+    """Whether the template a launch actually selects binds {model} (see harness_sends_model)."""
+    if role not in MODEL_ROLES:
+        raise ValueError(f"Unknown model role: {role!r} (expected one of {MODEL_ROLES})")
+    if spec.name in BUILTIN_HARNESS_SPECS:
+        return True
+    if role == "critic":
+        template = spec.critic_argv_template
+    elif restricted:
+        template = spec.restricted_argv_template
+    else:
+        if not spec.argv_template:
+            return True  # without a template the adapter appends --model itself
+        template = spec.argv_template
+    return any("{model}" in tok for tok in template)
+
+
+def harness_sends_model(
+    harness: str, *, role: str = "worker", custom: Mapping[str, Any] | None = None, restricted: bool = False,
+) -> bool:
     """Whether launching this harness in this role actually passes a model to the CLI.
 
-    Built-in adapters always pass --model. A declarative harness passes one only when its
-    argv template binds {model}; otherwise the CLI runs whatever model it is configured
-    with, so a requested model name proves nothing.
+    Built-in adapters always pass --model. A declarative harness passes one only when the
+    template the launch selects (restricted_argv_template for --restricted, argv_template
+    otherwise, critic_argv_template for critics) binds {model}; otherwise the CLI runs
+    whatever model it is configured with, so a requested model name proves nothing.
     """
     if role not in MODEL_ROLES:
         raise ValueError(f"Unknown model role: {role!r} (expected one of {MODEL_ROLES})")
     spec, _ = _lookup_spec(harness, custom)
     if spec is None:
         return False
-    if spec.name in BUILTIN_HARNESS_SPECS:
-        return True
-    if role == "worker" and not spec.argv_template:
-        return True  # without a template the adapter appends --model itself
-    template = spec.critic_argv_template if role == "critic" else spec.argv_template
-    return any("{model}" in tok for tok in template)
+    return template_sends_model(spec, role=role, restricted=restricted)
 
 
 def _lookup_spec(harness: str, custom: Mapping[str, Any] | None) -> tuple[HarnessSpec | None, str | None]:
@@ -570,6 +585,7 @@ def resolve_model_provider(
     *,
     custom: Mapping[str, Any] | None = None,
     role: str | None = None,
+    expand_aliases: bool = True,
 ) -> tuple[str, str]:
     """Return (model_provider, evidence_source) for a harness running a model.
 
@@ -580,6 +596,12 @@ def resolve_model_provider(
     never claims independence it cannot show. "auto" means the CLI picked its own model, so
     only pinned metadata can answer. With a role, a model the harness template never sends
     is treated as "auto": an unsent override cannot establish independence.
+
+    An empty model means the harness default, which is sent like an explicit model, so it
+    follows the same rule: an unmapped default resolves to "unknown" (never to pinned
+    metadata). expand_aliases=False classifies a raw executed model ID as reported after
+    the run: request-time aliases and profile names (e.g. "standard", or a user alias that
+    remaps "sonnet") are never re-expanded into a different model.
     """
     spec, alias_model = _lookup_spec(harness, custom)
     requested = (model or "").strip()
@@ -589,7 +611,7 @@ def resolve_model_provider(
             return pinned, f"harness_metadata:{spec.name}(model_not_sent)"
         return "unknown", f"model_not_sent:{spec.name}"
     if requested and requested.lower() != "auto":
-        canonical = _canonical_model_name(spec, alias_model, requested)
+        canonical = _canonical_model_name(spec, alias_model, requested) if expand_aliases else requested
         provider = model_provider_from_name(canonical)
         if provider is not None:
             return provider, f"model_name:{canonical}"
@@ -597,10 +619,14 @@ def resolve_model_provider(
     if spec is None:
         return "unknown", f"unregistered_harness:{harness}"
     if not requested:
-        default = alias_model or spec.default_model
-        provider = model_provider_from_name(default)
-        if provider is not None:
-            return provider, f"default_model:{default}"
+        default = (alias_model or spec.default_model or "").strip()
+        if default and default.lower() != "auto":
+            provider = model_provider_from_name(default)
+            if provider is not None:
+                return provider, f"default_model:{default}"
+            if spec.provider_host == "local":
+                return "unknown", f"local_host_unmapped_model:{spec.name}"
+            return "unknown", f"unmapped_default_model:{default}"
     pinned = (spec.model_provider or "").strip().lower()
     if pinned and pinned not in ("unknown", "local"):
         return pinned, f"harness_metadata:{spec.name}"
@@ -658,8 +684,13 @@ def select_opposite_family_critic(
     available_fn: Callable[[str], bool] | None = None,
     author_model: str | None = None,
     strict: bool = False,
+    candidate_model: Callable[[str], str | None] | None = None,
 ) -> str:
     """Pick a critic whose model provider differs from the author's.
+
+    candidate_model(name) gives the model a candidate critic will actually run (for example
+    its resolved standard/frontier profile model); the provider check uses that model, so a
+    critic whose default is GPT but whose chosen profile is Sonnet is judged as Anthropic.
 
     Candidates are compared on resolved model_provider, not only on CLI family: aider
     running sonnet is an Anthropic author, so Claude is refused. Known-opposite providers
@@ -685,7 +716,9 @@ def select_opposite_family_critic(
         spec = registry[name]
         if not (name in BUILTIN_HARNESS_SPECS or bool(spec.critic_argv_template)):
             continue
-        cand_provider, _ = resolve_model_provider(name, None, custom=custom, role="critic")
+        cand_provider, _ = resolve_model_provider(
+            name, candidate_model(name) if candidate_model is not None else None, custom=custom, role="critic",
+        )
         if not _independent_enough(author_spec, author_provider, spec, cand_provider, strict=strict):
             continue
         (unknown if "unknown" in (author_provider, cand_provider) else known).append(name)

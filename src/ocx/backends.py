@@ -652,16 +652,23 @@ class SubprocessBackend(RuntimeBackend):
 
     def launch(
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
+        on_launch: Callable[[int | None], None] | None = None,
     ) -> BackendHandle:
+        """Start the worker; on_launch(pid) runs once it has started, before any wait."""
         try:
             process = self._popen(
                 build_headless_argv(plan), cwd=plan.cwd, env=plan.env,
                 start_new_session=not wait, stdin=subprocess.DEVNULL,
             )
-            if wait:
-                process.wait()
         except OSError as error:
             raise BackendError(f"Subprocess launch failed: {error}") from error
+        if on_launch is not None:
+            on_launch(getattr(process, "pid", None))
+        if wait:
+            try:
+                process.wait()
+            except OSError as error:
+                raise BackendError(f"Subprocess launch failed: {error}") from error
         return BackendHandle(
             backend=self.name,
             pid=process.pid,
@@ -681,10 +688,12 @@ class InPlaceBackend(RuntimeBackend):
         runner: Callable[..., Any] = subprocess.run,
         isatty: Callable[[], bool] | None = None,
         env: Mapping[str, str] | None = None,
+        popen: Callable[..., Any] = subprocess.Popen,
     ) -> None:
         import sys
 
         self._runner = runner
+        self._popen = popen
         self._isatty = isatty or (lambda: bool(sys.stdin.isatty() and sys.stdout.isatty()))
         self._env = dict(os.environ if env is None else env)
 
@@ -693,8 +702,30 @@ class InPlaceBackend(RuntimeBackend):
 
     def launch(
         self, plan: LaunchPlan, *, task_id: str, wait: bool = True,
+        on_launch: Callable[[int | None], None] | None = None,
     ) -> BackendHandle:
+        """Run the worker in this terminal; on_launch(pid) runs once it started, before the wait."""
         pane_id = (self._env.get("HERDR_PANE_ID") or "").strip() or None
+        if on_launch is not None and self._runner is subprocess.run:
+            # Start the process ourselves so the launch can be confirmed while it runs.
+            try:
+                process = self._popen(plan.argv, cwd=plan.cwd, env=plan.env)
+            except OSError as error:
+                raise BackendError(f"In-place launch failed: {error}") from error
+            on_launch(getattr(process, "pid", None))
+            try:
+                code = process.wait()
+            except KeyboardInterrupt:
+                process.kill()  # same as subprocess.run on an interrupt
+                process.wait()
+                code = 130
+            return BackendHandle(
+                backend=self.name,
+                pane_id=pane_id,
+                pid=getattr(process, "pid", None),
+                exit_code=code,
+                message=f"Finished in-place session for {task_id} (exit {code}).",
+            )
         try:
             completed = self._runner(plan.argv, cwd=plan.cwd, env=plan.env)
             code = getattr(completed, "returncode", 0)
@@ -702,6 +733,10 @@ class InPlaceBackend(RuntimeBackend):
             code = 130
         except OSError as error:
             raise BackendError(f"In-place launch failed: {error}") from error
+        if on_launch is not None:
+            # An injected runner starts and waits in one call: the earliest confirmation that
+            # the launch happened is its return (an OSError above never confirms anything).
+            on_launch(None)
         return BackendHandle(
             backend=self.name,
             pane_id=pane_id,
@@ -993,9 +1028,17 @@ class ExecutorPoolBackend(RuntimeBackend):
         # The pane must write back to the same workspace profile's database.
         for name, value in worker_profile_env().items():
             plan_env.setdefault(name, value)
+        # Manifests discovered through $PITLOOP_HARNESS_DIR must stay visible inside the pane,
+        # or a harness the CLI/MCP accepted would not resolve where the worker launches.
+        harness_dir = (os.environ.get("PITLOOP_HARNESS_DIR") or "").strip()
+        if harness_dir:
+            plan_env.setdefault("PITLOOP_HARNESS_DIR", harness_dir)
         env_prefix = " ".join(
             f"{name}={shlex.quote(str(plan_env[name]))}"
-            for name in ("OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH")
+            for name in (
+                "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH",
+                "PITLOOP_HARNESS_DIR",
+            )
             if str(plan_env.get(name) or "").strip()
         )
         if env_prefix:
