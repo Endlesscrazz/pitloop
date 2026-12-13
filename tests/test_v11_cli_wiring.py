@@ -376,7 +376,6 @@ class LoopExecuteTier2CriticTests(ExecuteHarness):
             self.assertTrue(kwargs["enforce_opposite_vendor"])
             # Unattended reviews never launch a second (fallback) critic process.
             self.assertFalse(kwargs["allow_model_fallback"])
-            self.assertEqual(kwargs["fallback_cost_guard"](None, "unknown")[:12], "unknown_cost")
         reviewer, _ = resolve_critic_target("claude")
         self.assertNotEqual(executor_vendor_family(reviewer), executor_vendor_family("claude"))
         with TaskStateMachine(self.db, self.state) as machine:

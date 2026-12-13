@@ -217,13 +217,21 @@ def _ensure_failover_table(conn: sqlite3.Connection) -> None:
 _LOOP_RUN_COLUMNS = (("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"))
 
 
+def _loop_run_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute("PRAGMA table_info(loop_runs)").fetchall()}
+
+
 def _ensure_loop_run_columns(conn: sqlite3.Connection) -> None:
-    present = {row[1] for row in conn.execute("PRAGMA table_info(loop_runs)")}
-    if not present:
+    present = _loop_run_columns(conn)
+    if not present or all(name in present for name, _ in _LOOP_RUN_COLUMNS):
         return
-    for name, kind in _LOOP_RUN_COLUMNS:
-        if name not in present:
-            conn.execute(f"ALTER TABLE loop_runs ADD COLUMN {name} {kind}")
+    # Re-check under the write lock: a second connection may have migrated the table
+    # between the read above and this point (no "duplicate column name" race).
+    with _write_tx(conn):
+        present = _loop_run_columns(conn)
+        for name, kind in _LOOP_RUN_COLUMNS:
+            if name not in present:
+                conn.execute(f"ALTER TABLE loop_runs ADD COLUMN {name} {kind}")
 
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
@@ -1625,18 +1633,6 @@ def stop_loop_run(
     return row
 
 
-def _persist_cost_state(
-    conn: sqlite3.Connection, run_id: str, cost_status: str | None, unknown_ops: Sequence[str],
-) -> None:
-    """Store how certain the run's spend is, so `loop status` never shows a bare $0.00."""
-    _ensure_loop_run_columns(conn)
-    with _write_tx(conn):
-        conn.execute(
-            "UPDATE loop_runs SET cost_status = ?, unknown_cost_operations_json = ? WHERE run_id = ?",
-            (cost_status, json.dumps(list(unknown_ops)), run_id),
-        )
-
-
 def _update_loop_progress(
     conn: sqlite3.Connection,
     run_id: str,
@@ -1648,12 +1644,24 @@ def _update_loop_progress(
     status: str | None = None,
     stop_reason: str | None = None,
     ended: bool = False,
+    cost_state: tuple[str | None, Sequence[str]] | None = None,
 ) -> None:
+    """Write run progress in ONE UPDATE; with cost_state, spend and its certainty together.
+
+    A reader on another connection therefore never sees a spent_usd that disagrees with
+    the stored cost_status or unknown_cost_operations_json.
+    """
+    if cost_state is not None:
+        cost_sql = "cost_status = ?, unknown_cost_operations_json = ?,"
+        cost_args: tuple[Any, ...] = (cost_state[0], json.dumps(list(cost_state[1])))
+    else:
+        cost_sql, cost_args = "", ()
     with _write_tx(conn):
         if status is not None:
             conn.execute(
-                """UPDATE loop_runs
+                f"""UPDATE loop_runs
                    SET spent_usd = ?,
+                       {cost_sql}
                        elapsed_active_sec = ?,
                        consecutive_failures = ?,
                        status = CASE WHEN status = 'running' THEN ? ELSE status END,
@@ -1663,6 +1671,7 @@ def _update_loop_progress(
                  WHERE run_id = ?""",
                 (
                     float(spent_usd),
+                    *cost_args,
                     float(elapsed_active_sec),
                     int(consecutive_failures),
                     status,
@@ -1675,14 +1684,16 @@ def _update_loop_progress(
             )
         else:
             conn.execute(
-                """UPDATE loop_runs
+                f"""UPDATE loop_runs
                    SET spent_usd = ?,
+                       {cost_sql}
                        elapsed_active_sec = ?,
                        consecutive_failures = ?,
                        updated_at = ?
                  WHERE run_id = ?""",
                 (
                     float(spent_usd),
+                    *cost_args,
                     float(elapsed_active_sec),
                     int(consecutive_failures),
                     now_iso,
@@ -1818,7 +1829,7 @@ def run_unattended_loop(
             spent_usd += usd
         if cost_status is None or _COST_STATUS_RANK[status] > _COST_STATUS_RANK[cost_status]:
             cost_status = status
-        _persist_cost_state(conn, run_id, cost_status, unknown_cost_ops)
+        # Persisted by the caller's next _update_loop_progress, together with spent_usd.
 
     final_status: str | None = None
     stop_reason: str | None = None
@@ -2017,6 +2028,16 @@ def run_unattended_loop(
             if reported_exec and str(reported_exec) not in tried_executors:
                 tried_executors.append(str(reported_exec))
             _account_cost(worker_result, f"worker:{task.task_id}:round_{round_num}")
+            now_iso = get_now_iso()
+            _update_loop_progress(
+                conn,
+                run_id,
+                cost_state=(cost_status, unknown_cost_ops),
+                spent_usd=spent_usd,
+                elapsed_active_sec=elapsed_active_sec,
+                consecutive_failures=consecutive_failures,
+                now_iso=now_iso,
+            )
             hook_drift = worker_result.get("hook_set_changed")
             if hook_drift:
                 # The worker callback found a changed hook while preparing the worktree and
@@ -2027,15 +2048,6 @@ def run_unattended_loop(
                 final_status, stop_reason = "stopped_hook_changed", "hook_set_changed"
                 halted_mid_task = True
                 break
-            now_iso = get_now_iso()
-            _update_loop_progress(
-                conn,
-                run_id,
-                spent_usd=spent_usd,
-                elapsed_active_sec=elapsed_active_sec,
-                consecutive_failures=consecutive_failures,
-                now_iso=now_iso,
-            )
             # Enforced at the accounting boundary: a final-round failure or a park below
             # can never end the run as "completed_*" with this cost stop unrecorded.
             cost_hit = _cost_guard()
@@ -2300,6 +2312,7 @@ def run_unattended_loop(
                 _update_loop_progress(
                     conn,
                     run_id,
+                    cost_state=(cost_status, unknown_cost_ops),
                     spent_usd=spent_usd,
                     elapsed_active_sec=elapsed_active_sec,
                     consecutive_failures=consecutive_failures,
@@ -2410,6 +2423,7 @@ def run_unattended_loop(
             _update_loop_progress(
                 conn,
                 run_id,
+                cost_state=(cost_status, unknown_cost_ops),
                 spent_usd=spent_usd,
                 elapsed_active_sec=elapsed_active_sec,
                 consecutive_failures=consecutive_failures,
@@ -2421,6 +2435,7 @@ def run_unattended_loop(
             _update_loop_progress(
                 conn,
                 run_id,
+                cost_state=(cost_status, unknown_cost_ops),
                 spent_usd=spent_usd,
                 elapsed_active_sec=elapsed_active_sec,
                 consecutive_failures=consecutive_failures,
@@ -2464,8 +2479,8 @@ def run_unattended_loop(
         status=final_status,
         stop_reason=stop_reason,
         ended=True,
+        cost_state=(cost_status or "zero_fixture", unknown_cost_ops),
     )
-    _persist_cost_state(conn, run_id, cost_status or "zero_fixture", unknown_cost_ops)
     # The stored row is authoritative: an operator stop recorded first wins in the report too.
     stored_row = get_loop_run(conn, run_id)
     if stored_row is not None and stored_row["status"] != "running":

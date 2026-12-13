@@ -1,11 +1,11 @@
 """Real-CLI end-to-end proofs for the unattended loop's safety guards.
 
-Every CLI test runs \`pitloop loop start --execute\` through the real \`_loop\` and
-\`_build_loop_callbacks\` path. The worker is a real external process: a configured custom
+Every CLI test runs `pitloop loop start --execute` through the real `_loop` and
+`_build_loop_callbacks` path. The worker is a real external process: a configured custom
 harness launches a tiny Python script (written to the test's temp dir) that edits, commits,
 tampers, and prints usage exactly as its scenario says. Worker, verify, and merge callbacks
 are never replaced. Engine-only guarantees (missing critic, cost classification) are
-proven directly against \`run_unattended_loop\` with counting callbacks.
+proven directly against `run_unattended_loop` with counting callbacks.
 """
 
 from __future__ import annotations
@@ -1024,6 +1024,92 @@ class StopPrecedenceAndPersistenceTests(unittest.TestCase):
             code, listing_json, err = run_cli(["loop", "status", "--json", "--db", str(db_path),
                                                "--state-out", str(state)])
             self.assertEqual(json.loads(listing_json)["runs"][0]["cost_status"], "unknown")
+
+
+class TwoConnectionSqliteTests(unittest.TestCase):
+    """Cost-state persistence stays correct when a second connection shares the database."""
+
+    def test_concurrent_migration_never_raises_duplicate_column(self):
+        from ocx.loop_engine import _ensure_loop_run_columns
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as setup:
+                setup.executescript(SQLITE_DDL)  # the shipped schema: no cost columns yet
+            other = sqlite3.connect(db_path)
+            self.addCleanup(other.close)
+            migrated_by_other = []
+
+            class StaleFirstRead(sqlite3.Connection):
+                """Reads the old schema, then lets the other connection migrate before acting."""
+
+                def execute(self, sql, *args):
+                    cursor = super().execute(sql, *args)
+                    if sql.startswith("PRAGMA table_info") and not migrated_by_other:
+                        rows = cursor.fetchall()
+                        _ensure_loop_run_columns(other)  # the race: B migrates between A's read and ALTER
+                        migrated_by_other.append(True)
+                        return _Rows(rows)
+                    return cursor
+
+            class _Rows(list):
+                def fetchall(self):
+                    return list(self)
+
+            racer = sqlite3.connect(db_path, factory=StaleFirstRead)
+            self.addCleanup(racer.close)
+            _ensure_loop_run_columns(racer)  # must re-check under the lock, not ALTER again
+            self.assertEqual(migrated_by_other, [True])
+            for conn in (racer, other):
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(loop_runs)").fetchall()]
+                self.assertEqual(columns.count("cost_status"), 1)
+                self.assertEqual(columns.count("unknown_cost_operations_json"), 1)
+
+    def test_every_committed_snapshot_pairs_spend_with_its_cost_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "runs.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as setup:
+                setup.executescript(SQLITE_DDL)
+            reader = sqlite3.connect(db_path)
+            self.addCleanup(reader.close)
+            snapshots = []
+
+            class Observed(sqlite3.Connection):
+                """Reads the run from a second connection after every commit."""
+
+                def commit(self):
+                    super().commit()
+                    row = reader.execute(
+                        "SELECT spent_usd, cost_status, unknown_cost_operations_json FROM loop_runs"
+                    ).fetchone()
+                    if row is not None:
+                        snapshots.append((row[0], row[1], json.loads(row[2]) if row[2] else []))
+
+            writer = sqlite3.connect(db_path, factory=Observed)
+            self.addCleanup(writer.close)
+            results = iter([{"exit_code": 0, "cost_usd": 0.2}, {"exit_code": 0}])  # reported, then unknown
+            counter = Counter()
+            counter.verify = lambda task: {"passed": False, "error_text": f"e{counter.worker_calls}"}  # type: ignore[method-assign]
+
+            def worker(task, round_num, feedback):
+                counter.worker_calls += 1
+                return dict(next(results), tree_hash=f"t{round_num}")
+
+            report = run_unattended_loop(
+                writer, _envelope(tier=1, spend=10.0), worker_fn=worker, verify_fn=counter.verify,
+                merge_fn=counter.merge,
+            )
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+        legal = {
+            (0.0, None, ()),
+            (0.2, "reported", ()),
+            (0.2, "unknown", ("worker:t1:round_2",)),
+        }
+        self.assertTrue(snapshots)
+        for spent, status, ops in snapshots:
+            self.assertIn((round(spent, 6), status, tuple(ops)), legal, snapshots)
+        self.assertEqual(snapshots[-1], (0.2, "unknown", ["worker:t1:round_2"]))
+        self.assertIn((0.2, "reported", []), snapshots)
 
 
 class RuntimeAndIsolationEngineTests(unittest.TestCase):
