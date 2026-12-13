@@ -113,10 +113,10 @@ class HarnessOutcomeTests(unittest.TestCase):
         self.conn = _db()
         self.addCleanup(self.conn.close)
 
-    def task(self, tid, *, tier=2, state="ready_to_merge", verified=False):
+    def task(self, tid, *, tier=2, state="ready_to_merge", verified=False, lane="claude"):
         self.conn.execute("""INSERT INTO tasks
-            (project,task_id,repo_root,branch,base_ref,goal,tier,state,created_at,updated_at)
-            VALUES ('p',?,'/missing','b','main','g',?,?, '2026-12-01', '2026-12-01')""", (tid,tier,state))
+            (project,task_id,repo_root,branch,base_ref,goal,tier,state,executor,created_at,updated_at)
+            VALUES ('p',?,'/missing','b','main','g',?,?,?, '2026-12-01', '2026-12-01')""", (tid,tier,state,lane))
         if verified:
             seed_verified(self.conn, 'p', tid)
 
@@ -134,6 +134,18 @@ class HarnessOutcomeTests(unittest.TestCase):
         row = evaluate_harness_suite(self.conn, harnesses=['claude'])['scorecard'][0]
         self.assertEqual(row['pass_rate'], 1.0)
         self.assertIsNone(row['first_pass_rate'])
+
+    def test_mixed_tiers_use_neutral_prior_for_absent_reviewer_grade(self):
+        for i in range(3):
+            self.task(f'small-{i}', tier=1, lane='codex', verified=True)
+            self.task(f'reviewed-{i}', tier=2, lane='claude', verified=True)
+        report = evaluate_harness_suite(self.conn, harnesses=['claude', 'codex'])
+        by_h = {row['harness']: row for row in report['scorecard']}
+        self.assertIsNone(by_h['codex']['first_pass_rate'])
+        self.assertEqual(by_h['codex']['pass_rate'], 1.0)
+        self.assertEqual(by_h['codex']['composite_score'], 0.775)
+        self.assertEqual(by_h['claude']['first_pass_rate'], 1.0)
+        self.assertEqual(by_h['claude']['composite_score'], 0.925)
 
     def test_reviewed_failure_stays_in_both_resolved_denominators(self):
         self.task('pass', verified=True)

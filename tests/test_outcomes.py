@@ -275,6 +275,26 @@ class OutcomeTests(unittest.TestCase):
         clock = datetime(2026,12,2,12,tzinfo=timezone.utc)
         self.assertEqual(collect_outcomes(self.conn, now=clock)[0]['disposition'],'pending_unverified')
 
+    def test_archived_rework_cannot_reuse_pre_rework_approval(self):
+        for origin in ('running', 'held', 'needs_you'):
+            tid = self.task(origin, verified=True)
+            self.conn.execute("UPDATE tasks SET state='archived' WHERE task_id=?", (tid,))
+            self.conn.executemany("INSERT INTO task_events(project,task_id,from_state,to_state,source,created_at) VALUES ('p',?,?,?,'dismiss',?)",
+                [(tid, 'ready_to_merge', origin, NOW), (tid, origin, 'archived', NOW)])
+        route, ev, cal = self.all_consumers()
+        for row in (route.metrics['claude'], ev['scorecard'][0], cal['scores'][0]):
+            self.assertEqual((row['verified_passes'],row['pending_count'],row['resolved_count']), (0,3,0))
+            self.assertEqual(row['coverage'], 0.0)
+        self.assertIsNone(ev['winner'])
+        self.assertIsNone(cal['recommended_executor'])
+
+    def test_archived_attempt_without_current_evidence_is_unknown(self):
+        self.task('recut', state='archived', verified=True)
+        self.conn.execute('UPDATE tasks SET attempt_id=2')
+        route, ev, cal = self.all_consumers()
+        for row in (route.metrics['claude'], ev['scorecard'][0], cal['scores'][0]):
+            self.assertEqual((row['unknown_count'],row['pending_count'],row['verified_passes']), (1,0,0))
+
     def test_archived_failure_and_all_active_states_are_visible(self):
         self.task('failed', state='archived')
         self.conn.execute("INSERT INTO task_events(project,task_id,from_state,to_state,source,created_at) VALUES ('p','failed','failed','archived','dismiss',?)", (NOW,))

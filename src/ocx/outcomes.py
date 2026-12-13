@@ -90,6 +90,8 @@ def _classify(task, verifications, reviews, waivers, events, now, had_evidence, 
     failure_grade = False if reviewed and task.get("tier", 2) != 1 else None
     if state == "failed" or (state == "archived" and archive.get("from_state") == "failed"):
         return "terminal_failure", failure_grade
+    if state == "archived" and archive.get("from_state") not in ("ready_to_merge", None):
+        return "pending_unverified", None
 
     # A Stop event, open review, or in-flight receipt is never a completed pass.
     if state not in ("ready_to_merge", "archived"):
@@ -171,7 +173,8 @@ def collect_outcomes(connection: sqlite3.Connection, *, now: datetime | None = N
         # Keep retired waiver rows to fence their paired accepted events.
         waivers = [w for w in grouped["waivers"][key] if (w.get("attempt_id") or 1) == attempt
                    and (cut is None or _timestamp(w.get("accepted_at")) >= _timestamp(cut.get("created_at")))]
-        had_evidence = bool(grouped["verifications"][key] or grouped["critic_reviews"][key])
+        had_evidence = bool(active("verifications", include_superseded=True)
+                            or active("critic_reviews", include_superseded=True))
         # Retiring evidence cannot turn a rejected attempt into a first-round
         # approval. Earlier attempts remain excluded by the attempt/cut fence.
         prior_rejection = any(r.get("verdict") == "changes_requested" and _published(r)

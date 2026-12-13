@@ -668,7 +668,7 @@ def evaluate_harness_suite(
             tok_eff = (best_tok / st["mean_tokens"]) if (best_tok and st["mean_tokens"]) else 0.5
             composite = round(
                 0.55 * float(st["pass_rate"] or 0.0)
-                + 0.30 * float(st["first_pass_rate"] or 0.0)
+                + 0.30 * (st["first_pass_rate"] if st["first_pass_rate"] is not None else 0.5)
                 + 0.15 * tok_eff,
                 4,
             )
