@@ -38,13 +38,41 @@ One record, written to the ledger at approval and never edited during the run.
 | Goal and task graph | none | Each task has a file scope, an acceptance command and its dependencies |
 | Wave branch | `wave/<goal>` | Never main or a production branch |
 | Wall-clock limit | 6 hours | Time while the machine sleeps does not count |
-| Spend cap | **required** | Tokens or API-equivalent cost. No default. |
+| Spend cap | **required** | Tokens or API-equivalent cost. No default. An inter-operation stop threshold; see "Spend cap and cost status" below. |
 | Fix rounds per task | 2 | Pinned on the task row at start |
 | Failed tasks in a row | 3 | Then the whole goal pauses |
-| Isolation | container if present | See section 6 |
+| Isolation | `auto` | `auto` or `subprocess`; both run workers as supervised subprocesses. Any other value (including `container`, `""`, or whitespace) is refused before launch. The resolved `runtime` is stored with the run before the first worker starts. See section 6 |
 | Critic profile | from the profile | Pinned for the run; must be a different vendor from the author |
 | Base commit | resolved at approval | Review rules and checks are read from here |
-| Hook-set hash | computed at approval | A changed hook set stops the run |
+| Hook-set hash | computed at approval | Over `--hook` files, goal `hook_paths`, and the project's harness hook files. A changed hook set stops the run |
+
+### Spend cap and cost status
+
+The spend cap is an **inter-operation stop threshold**. Pitloop adds each worker's and critic's cost after the operation ends, and checks the total before the next one starts (a task, a retry, a critic call, or a merge). It cannot cap a single provider turn that is already running. Use your provider's billing limits for a hard ceiling.
+
+Each operation's cost carries a `cost_status`:
+
+| Status | Meaning | Effect under a positive spend cap |
+|---|---|---|
+| `reported` | The harness reported a USD figure | Counted |
+| `estimated` | Priced from reported tokens, or from output size for a priced model | Counted |
+| `zero_fixture` | An explicit, genuine $0 (a fixture, or no paid call ran) | Counted as $0 |
+| `unknown` | No usable figure: a missing or `null` cost, no or empty (`{}`, all-zero) token usage, an unpriced model, or a declared `cost_status = "unknown"` | The run stops with `stopped_unknown_cost` at once |
+
+A missing cost is never treated as $0.00, and Pitloop never guesses a cost from prompt or output size, for workers or critics. A declared `cost_status` in the harness output is kept. An aggregate figure (`total_cost_usd`) wins. Without one, every per-model `modelUsage` `costUSD` is summed; an invalid entry is rejected, and a model without a figure makes the total unknown. Critic costs come from the critic's own output and travel on the review report. A plain-text critic with no usage (for example `codex exec` without `--json`) is therefore `unknown`, and under a positive USD cap it stops the run before the merge. Each critic process is metered on its own. Loop reviews never launch a model-fallback critic process; an attended review checks attempt 1's cost before any fallback and adds every attempt's cost.
+
+Cost guards run at the accounting boundary, straight after each worker or critic returns. A negative, `NaN`, or infinite cost stops the run with `stopped_invalid_cost`; an over-cap total stops it with `stopped_spend_cap`; an unknown cost under a positive USD cap stops it with `stopped_unknown_cost`. This happens before a retry, a park, a critic "ask", or a merge, so a final-round failure cannot hide the stop. A quota-only run (`spend_cap_usd = 0` with a quota cap) records `unknown` and continues. The run report, the `loop start --execute` output, and the stored run (`loop status`, JSON and text) show the worst `cost_status` seen and the operations with unknown cost. An operator stop (`loop stop`) recorded before a cost stop keeps its `stopped_manual` status in both the report and the stored row.
+
+### Run dispositions
+
+| Status | Meaning | CLI exit code |
+|---|---|---|
+| `completed` | Every task was verified and merged onto the wave branch | 0 |
+| `completed_with_parked` | Some tasks merged; others parked or were skipped | 1 |
+| `completed_all_parked` | The scheduler finished, but no task was verified and merged | 1 |
+| `stopped_*` / `paused_*` | A goal-level guard stopped the run | 1 |
+
+The report and CLI summary also give `verified_merged_count`, `parked_count`, and `skipped_count`. A parked-only run is never reported as success.
 
 **Limits are pinned.** A config edit during a run changes nothing. An exhausted limit parks the work, and no retry flag clears it.
 
@@ -104,11 +132,15 @@ Notes:
 
 ## 6. Isolation and prompts
 
-- **Container first.** With a container runtime installed, each worker runs in a container.
-- **Worktree fallback.** Without one, a worker runs in a worktree with a command allowlist. Pitloop never runs a worker with all permissions bypassed in your own checkout.
+- **Subprocess isolation today.** Unattended loop workers run as supervised subprocesses, each in its own worktree. `loop start` prints and records `runtime=subprocess` before any worker launches. The container ruling (section 2, row 1) is not built for the loop yet, so `isolation = "container"` is refused before launch instead of silently running as a subprocess.
+- **Worktree only.** Pitloop never runs a worker with all permissions bypassed in your own checkout.
 - **No prompts, ever.** An unattended worker has its input closed. Anything that would need a prompt parks the task.
 - **Hooks are scoped.** A hook Pitloop installs does nothing outside a Pitloop run.
-- **The hook set is frozen.** Its hash is in the envelope. A task can edit hook files in its worktree; a changed hash stops the run before any changed hook executes.
+- **The hook set is frozen.** Pitloop resolves one watched set at launch: every `--hook` (alias `--hook-paths`) file, every goal `hook_paths` entry (relative to `repo_root`), and the project's `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, and `.gemini/config/hooks.json`. Every file in the set must be readable at launch; only a default file may be absent. A directory or an unreadable file at a hook path is refused before launch.
+- **Task worktrees are watched too.** The same default files, and relative goal `hook_paths`, inside every task worktree must match their content at the base commit (or stay absent). Pitloop records that baseline at launch.
+- **One root.** `loop start` resolves the Git top-level of `repo_root` once, so launching from a subdirectory still watches the root's hook files.
+- **Prepared worktrees are checked before the worker starts.** After a worktree is cut, provisioned by `worktree.toml`, or synced with the wave branch, its hook files are compared with the baseline. A difference stops the run before any worker process exists.
+- **When the checks run.** The repo set and the worktree hooks are re-checked before every task, retry, critic call, and merge. An edited, deleted, newly created, or unreadable hook file stops the run with `stopped_hook_changed`. This includes a worker editing a hook file in its own worktree. A task whose own scope changes a hook file therefore stops the run by design.
 
 ---
 
@@ -185,6 +217,7 @@ pitloop decision undo --id N  # revert one decision made while away
 - A **fake agent** binary with queued responses, exit codes and side effects. The real loop runs against it as a subprocess.
 - An **injected clock**, so hour limits and cooldowns are tested without waiting.
 - **One test per breaker** that trips it, and one that proves it resets.
+- **Real-CLI guard proofs** (`tests/test_loop_cli_e2e.py`). `loop start --execute` runs with an external Python worker script launched through a custom harness. They prove: hook tampering stops the run, test-integrity violations stop at once while ordinary failures retry, unsupported isolation is refused, cost guards work, and the exit codes are correct.
 - A **live end-to-end run** on a small public task set before release.
 
 ---

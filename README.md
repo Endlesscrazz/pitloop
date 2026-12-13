@@ -162,6 +162,19 @@ A lower configured cap still applies. Tier 2/3 review needs a working critic har
 # Validate spend cap, active wall clock, and wave DAG without launching workers
 pitloop loop start --goal goal.toml --spend 15 --hours 6 --dry-run
 
+# Run it (workers run as supervised subprocesses; isolation = "container" is refused)
+pitloop loop start --goal goal.toml --spend 15 --hours 6 --hook ~/.claude/settings.json --execute  # --hook-paths is an alias
+```
+
+`--spend` is an inter-operation stop threshold, not a hard billing ceiling. Pitloop checks reported or estimated
+usage before each next task, retry, critic call, or merge. It cannot cap one provider turn that is already running,
+so use provider billing limits for a hard ceiling. A cost is never counted as $0.00 when it is unknown. With a
+positive USD `--spend` cap, a worker or critic with an unknown cost stops the run (`stopped_unknown_cost`); a
+quota-only run (`--spend 0` with `--max-session-pct`/`--max-weekly-pct`) records `cost_status=unknown` and continues;
+`pitloop loop status` shows the stored `cost_status` next to the spend. Only `status=completed` (every task verified and merged)
+exits 0. `completed_all_parked` and `completed_with_parked` exit 1.
+
+```bash
 # Morning review in 90 seconds (3 buckets: needs you, merged to wave/*, spend)
 pitloop catchup
 ```

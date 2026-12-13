@@ -1,0 +1,1256 @@
+"""Real-CLI end-to-end proofs for the unattended loop's safety guards.
+
+Every CLI test runs `pitloop loop start --execute` through the real `_loop` and
+`_build_loop_callbacks` path. The worker is a real external process: a configured custom
+harness launches a tiny Python script (written to the test's temp dir) that edits, commits,
+tampers, and prints usage exactly as its scenario says. Worker, verify, and merge callbacks
+are never replaced. Engine-only guarantees (missing critic, cost classification) are
+proven directly against `run_unattended_loop` with counting callbacks.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ocx.cli import main
+from ocx.loop_engine import (
+    EnvelopeValidationError,
+    GoalEnvelope,
+    LoopTaskSpec,
+    classify_operation_cost,
+    compute_hook_set_hash,
+    harness_usage_cost,
+    load_goal_envelope_toml,
+    resolve_loop_hook_paths,
+    run_unattended_loop,
+    validate_goal_envelope,
+    worktree_hook_drift,
+)
+from ocx.schema import SQLITE_DDL
+
+GIT = shutil.which("git") or "git"
+
+WORKER_SCRIPT = r'''
+import json, os, stat, subprocess, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GIT = %(git)r
+
+
+def git(worktree, *args):
+    subprocess.run(
+        [GIT, "-C", str(worktree), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+         "-c", "commit.gpgsign=false", *args],
+        check=True, capture_output=True,
+    )
+
+
+worktree = Path(sys.argv[1])
+task_id = Path(sys.argv[2]).name[: -len(".prompt.md")]
+calls = HERE / "calls.jsonl"
+prior = 0
+if calls.exists():
+    prior = sum(1 for line in calls.read_text().splitlines() if json.loads(line)["task_id"] == task_id)
+with calls.open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps({"task_id": task_id, "index": prior}) + "\n")
+
+steps = json.loads((HERE / "scenario.json").read_text()).get(task_id, [{}])
+step = steps[min(prior, len(steps) - 1)]
+touched = []
+for rel, text in step.get("write", {}).items():
+    target = worktree / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    touched.append(rel)
+for rel in step.get("delete", []):
+    (worktree / rel).unlink()
+    touched.append(rel)
+if touched:
+    git(worktree, "add", "-A", "--", *touched)
+    git(worktree, "commit", "-q", "-m", "fixture %%s round %%d" %% (task_id, prior + 1))
+for rel, text in step.get("raw_write", {}).items():  # uncommitted edits inside the worktree
+    target = worktree / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+if step.get("read_run_db"):
+    import sqlite3
+    with sqlite3.connect(step["read_run_db"]) as db:
+        row = db.execute("SELECT envelope_json FROM loop_runs ORDER BY started_at DESC, run_id DESC LIMIT 1").fetchone()
+    with (HERE / "observations.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"task_id": task_id, "runtime": json.loads(row[0]).get("runtime") if row else None}) + "\n")
+tamper = step.get("tamper")
+if tamper:
+    hook = Path(tamper["path"])
+    if tamper["op"] == "edit":
+        hook.write_text(hook.read_text() + "\n# tampered\n", encoding="utf-8")
+    elif tamper["op"] == "delete":
+        hook.unlink()
+    elif tamper["op"] == "unreadable":
+        os.chmod(hook, 0)
+sys.stdout.write(step.get("stdout", ""))
+sys.exit(step.get("exit", 0))
+'''
+
+CRITIC_SCRIPT = r'''
+import json, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.stdin.read()
+with (HERE / "critic_calls.jsonl").open("a", encoding="utf-8") as stream:
+    stream.write("{}\n")
+config_path = HERE / "critic.json"
+config = json.loads(config_path.read_text()) if config_path.exists() else {}
+if "raw" in config:
+    sys.stdout.write(config["raw"])
+else:
+    payload = {"verdict": "approve", "summary": "Fixture critic reviewed the whole diff.",
+               "blockers": [], "notes": [], "reviewed_files": ["src/a.py"]}
+    payload.update(config.get("fields", {}))
+    sys.stdout.write(json.dumps(payload))
+'''
+
+ZERO = json.dumps({"total_cost_usd": 0.0, "cost_status": "zero_fixture"})
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+    return code, out.getvalue(), err.getvalue()
+
+
+class LoopCliE2EBase(unittest.TestCase):
+    """A git repo, a fixture harness config, and a real worker script per test."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        for args in (("init", "-q"), ("config", "user.email", "test@example.invalid"),
+                     ("config", "user.name", "Test"), ("config", "commit.gpgsign", "false")):
+            self.git(*args)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_sample.py").write_text(
+            "def test_one():\n    assert 1 == 1\n\n\ndef test_two():\n    assert 2 == 2\n", encoding="utf-8",
+        )
+        (self.repo / "hooks").mkdir()
+        (self.repo / "hooks" / "project_guard.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "initial")
+        self.fixture_dir = self.root / "fixture"
+        self.fixture_dir.mkdir()
+        (self.fixture_dir / "worker.py").write_text(WORKER_SCRIPT % {"git": GIT}, encoding="utf-8")
+        (self.fixture_dir / "critic.py").write_text(CRITIC_SCRIPT, encoding="utf-8")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config = self.root / "cfg" / "config.json"
+        self.config.parent.mkdir()
+        worker_argv = ["-B", str(self.fixture_dir / "worker.py"), "{worktree}", "{prompt_file}"]
+        self.config.write_text(json.dumps({"harnesses": {
+            "fixture": {
+                "family": "fixture-labs", "executable": sys.executable, "default_model": "fixture-model",
+                "argv_template": worker_argv, "preferred_critics": ["fixturecritic"],
+            },
+            # Same worker script, but a priced model: cost rules must not guess for it either.
+            "fixturepriced": {
+                "family": "fixture-labs", "executable": sys.executable, "default_model": "gpt-5-codex",
+                "argv_template": worker_argv, "preferred_critics": ["fixturecritic"],
+            },
+            # A real external critic process from a different family (opposite-vendor rule).
+            "fixturecritic": {
+                "family": "critic-labs", "executable": sys.executable, "default_model": "fixture-critic-model",
+                "critic_argv_template": ["-B", str(self.fixture_dir / "critic.py")],
+            },
+        }}), encoding="utf-8")
+        self.goal = self.root / "goal.toml"
+        self.db = self.root / "ocx.db"
+        self.state = self.root / "state.json"
+        env = patch.dict(os.environ, {
+            "OCX_CONFIG_PATH": str(self.config), "HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def git(self, *args):
+        return subprocess.run(
+            [GIT, "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def scenario(self, steps):
+        (self.fixture_dir / "scenario.json").write_text(json.dumps(steps), encoding="utf-8")
+
+    def calls(self, task_id=None):
+        path = self.fixture_dir / "calls.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [row for row in rows if task_id is None or row["task_id"] == task_id]
+
+    def write_goal(self, tasks, *, extra="", goal_id="e2e"):
+        blocks = []
+        for task in tasks:
+            lines = [
+                "[[tasks]]", f'task_id = "{task["id"]}"', f'goal = "Fixture task {task["id"]}"',
+                f'tier = {task.get("tier", 1)}', f'executor = "{task.get("executor", "fixture")}"',
+                "allowed_paths = [" + ", ".join(f'"{p}"' for p in task["paths"]) + "]",
+                f'acceptance_cmd = "{task.get("acceptance", "true")}"',
+            ]
+            if task.get("depends_on"):
+                lines.append("depends_on = [" + ", ".join(f'"{d}"' for d in task["depends_on"]) + "]")
+            blocks.append("\n".join(lines) + "\n")
+        self.goal.write_text(
+            f'goal_id = "{goal_id}"\nwave_branch = "wave/{goal_id}"\n'
+            f'repo_root = "{self.repo}"\n{extra}\n' + "\n".join(blocks),
+            encoding="utf-8",
+        )
+
+    def start(self, *extra, spend="5", execute=True, as_json=True):
+        argv = ["loop", "start", "--goal", str(self.goal), "--spend", spend, *extra,
+                "--db", str(self.db), "--state-out", str(self.state)]
+        argv.append("--execute" if execute else "--dry-run")
+        if as_json:
+            argv.append("--json")
+        code, out, err = run_cli(argv)
+        payload = json.loads(out) if as_json and out.strip().startswith("{") else None
+        return code, payload, out, err
+
+    def wave_exists(self):
+        return bool(self.git("branch", "--list", "wave/e2e"))
+
+    def critic_config(self, config):
+        (self.fixture_dir / "critic.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def critic_calls(self):
+        path = self.fixture_dir / "critic_calls.jsonl"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def observations(self):
+        path = self.fixture_dir / "observations.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+class HookTamperingCliTests(LoopCliE2EBase):
+    """Edited, deleted, or unreadable watched hooks stop the real CLI loop before Task 2."""
+
+    def _tamper_run(self, hook_path, op, *extra):
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO, "tamper": {"path": str(hook_path), "op": op}}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+        code, payload, out, err = self.start(*extra)
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_hook_changed", payload)
+        self.assertEqual(len(self.calls("t1")), 1)
+        self.assertEqual(len(self.calls("t2")), 0, "Task 2 must never launch after hook tampering")
+        # The guard runs before the merge too: tampered work never reaches the wave branch.
+        self.assertEqual(payload["verified_merged_count"], 0)
+        self.assertFalse(self.wave_exists())
+        self.assertIn(str(hook_path), payload["hook_paths"])
+        return payload
+
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}, {"id": "t2", "paths": ["src/b.py"]}],
+                        extra='hook_paths = ["hooks/project_guard.sh"]')
+
+    def test_explicit_hook_file_edited_stops_loop(self):
+        hook = self.root / "user_hook.json"
+        hook.write_text("{}\n", encoding="utf-8")
+        self._tamper_run(hook, "edit", "--hook", str(hook))
+
+    def test_goal_configured_hook_file_deleted_stops_loop(self):
+        self._tamper_run(self.repo / "hooks" / "project_guard.sh", "delete")
+
+    def test_default_project_hook_file_made_unreadable_stops_loop(self):
+        settings = self.repo / ".claude" / "settings.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        self.addCleanup(lambda: settings.exists() and os.chmod(settings, stat.S_IRUSR | stat.S_IWUSR))
+        self._tamper_run(settings, "unreadable")
+
+    def test_untouched_hooks_let_both_tasks_merge(self):
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2"])
+
+    def test_missing_pinned_hook_is_rejected_before_launch(self):
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+        code, payload, out, err = self.start("--hook", str(self.root / "no_such_hook.json"))
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(payload)
+        self.assertIn("no_such_hook.json", err + out)
+        self.assertEqual(self.calls(), [])
+
+
+class TestIntegrityCliTests(LoopCliE2EBase):
+    def test_deleted_test_parks_on_round_one_without_retry(self):
+        self.write_goal([{"id": "t1", "paths": ["tests/test_sample.py"]}])
+        self.scenario({"t1": [{
+            "write": {"tests/test_sample.py": "def test_one():\n    assert 1 == 1\n"}, "stdout": ZERO,
+        }]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["parked_tasks"]["t1"], "test_integrity_violation")
+        self.assertEqual(len(self.calls("t1")), 1, "a test-integrity violation never retries")
+        self.assertEqual(payload["status"], "completed_all_parked")
+
+    def test_skipped_test_parks_on_round_one_without_retry(self):
+        self.write_goal([{"id": "t1", "paths": ["tests/test_sample.py"]}])
+        skipped = (
+            "import pytest\n\n\ndef test_one():\n    assert 1 == 1\n\n\n"
+            "@pytest.mark.skip(reason='flaky')\ndef test_two():\n    assert 2 == 2\n"
+        )
+        self.scenario({"t1": [{"write": {"tests/test_sample.py": skipped}, "stdout": ZERO}]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["parked_tasks"]["t1"], "test_integrity_violation")
+        self.assertEqual(len(self.calls("t1")), 1)
+
+    def test_ordinary_assertion_failure_retries_up_to_max_fix_rounds(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "acceptance": "grep -q VALUE=2 src/a.py"}])
+        self.scenario({"t1": [
+            {"write": {"src/a.py": "VALUE=1\n"}, "stdout": ZERO},
+            {"write": {"src/a.py": "VALUE=3\n"}, "stdout": ZERO},
+        ]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(len(self.calls("t1")), 2, "ordinary failures retry up to max_fix_rounds (2)")
+        self.assertNotEqual(payload["parked_tasks"]["t1"], "test_integrity_violation")
+        kinds = {b["breaker_kind"] for b in self._breakers(payload["run_id"])}
+        self.assertNotIn("test_integrity", kinds)
+
+    def _breakers(self, run_id):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute(
+                "SELECT breaker_kind FROM loop_breakers WHERE run_id = ? AND tripped = 1", (run_id,),
+            ).fetchall()
+        return [{"breaker_kind": row[0]} for row in rows]
+
+
+class IsolationCliTests(LoopCliE2EBase):
+    def test_container_isolation_is_rejected_before_launch(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}], extra='isolation = "container"')
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+        code, payload, out, err = self.start()
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(payload)
+        self.assertIn("subprocess isolation only", err + out)
+        self.assertEqual(self.calls(), [], "no worker may launch under an unsupported isolation")
+        self.assertFalse(self.wave_exists())
+
+    def test_subprocess_and_auto_isolation_record_subprocess_runtime(self):
+        for isolation in ("subprocess", "auto"):
+            with self.subTest(isolation=isolation):
+                self.write_goal([{"id": f"t{isolation}", "paths": [f"src/{isolation}.py"]}],
+                                extra=f'isolation = "{isolation}"', goal_id=f"e2e-{isolation}")
+                self.scenario({f"t{isolation}": [{"write": {f"src/{isolation}.py": "X = 1\n"}, "stdout": ZERO}]})
+                code, payload, out, err = self.start()
+                self.assertEqual(code, 0, err + out)
+                self.assertEqual(payload["runtime"], "subprocess")
+                self.assertEqual(payload["isolation"], isolation)
+                # Announced before launch: the startup line precedes the run.
+                self.assertIn("runtime=subprocess", err.splitlines()[0])
+                self.assertEqual(self.git("show", f"wave/e2e-{isolation}:src/{isolation}.py"), "X = 1")
+        code, _, out, _ = self.start(execute=False, as_json=False)
+        self.assertEqual(code, 0)
+        self.assertIn("runtime=subprocess", out)
+        self.assertIn("inter-operation stop threshold", out)
+
+
+class SpendCapCliTests(LoopCliE2EBase):
+    """Tier 2 tasks with a spy on the critic: the cost guards stop before any critic or merge."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "tier": 2}])
+        import ocx.cli as cli_module
+
+        self.critic_spy = patch.object(cli_module, "run_critic_review", side_effect=AssertionError("critic ran"))
+        self.critic = self.critic_spy.start()
+        self.addCleanup(self.critic_spy.stop)
+
+    def _run(self, stdout, spend="0.5"):
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": stdout}]})
+        code, payload, out, err = self.start(spend=spend)
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(self.critic.call_count, 0, "no critic call may follow a cost stop")
+        self.assertFalse(self.wave_exists(), "no merge may follow a cost stop")
+        self.assertEqual(len(self.calls("t1")), 1)
+        return payload
+
+    def test_reported_cost_over_cap_stops_with_spend_cap(self):
+        payload = self._run(json.dumps({"total_cost_usd": 2.0}))
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        self.assertEqual(payload["spent_usd"], 2.0)
+        self.assertEqual(payload["cost_status"], "reported")
+
+    def test_missing_cost_is_unknown_and_stops_before_critic(self):
+        payload = self._run("")  # no usage at all, and fixture-model has no rate card
+        self.assertEqual(payload["status"], "stopped_unknown_cost")
+        self.assertEqual(payload["cost_status"], "unknown")
+        self.assertEqual(payload["spent_usd"], 0.0)
+        self.assertTrue(payload["unknown_cost_operations"])
+
+    def test_negative_cost_is_rejected(self):
+        payload = self._run(json.dumps({"total_cost_usd": -1.0}))
+        self.assertEqual(payload["status"], "stopped_invalid_cost")
+        self.assertIn("invalid_cost", payload["stop_reason"])
+
+    def test_nan_cost_is_rejected(self):
+        payload = self._run('{"total_cost_usd": NaN}')
+        self.assertEqual(payload["status"], "stopped_invalid_cost")
+
+
+class DispositionCliTests(LoopCliE2EBase):
+    def test_parked_only_run_is_not_success(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        self.scenario({"t1": [{"stdout": ZERO}]})  # never commits
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "completed_all_parked")
+        self.assertEqual(payload["verified_merged_count"], 0)
+        self.assertEqual(payload["parked_count"], 1)
+        self.assertFalse(self.wave_exists())
+
+    def test_zero_fixture_cost_run_verifies_merges_and_exits_zero(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "acceptance": "test -f src/a.py"}])
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["verified_merged_count"], 1)
+        self.assertEqual(payload["parked_count"], 0)
+        self.assertEqual(payload["cost_status"], "zero_fixture")
+        self.assertEqual(payload["spent_usd"], 0.0)
+        self.assertEqual(self.git("show", "wave/e2e:src/a.py"), "A = 1")
+
+    def test_text_summary_names_counts_and_cost_status(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        self.scenario({"t1": [{"stdout": ZERO}]})
+        code, _, out, err = self.start(spend="0.5", as_json=False)
+        self.assertEqual(code, 1, err + out)
+        self.assertIn("status=completed_all_parked", out)
+        self.assertIn("verified_merged=0", out)
+        self.assertIn("parked=1", out)
+        self.assertIn("(zero_fixture)", out)
+
+
+class PricedWorkerUnknownCostCliTests(LoopCliE2EBase):
+    """A priced model (gpt-5-codex) gets no guessed cost: no usable usage means unknown."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "tier": 2, "executor": "fixturepriced"}])
+
+    def _assert_unknown(self, stdout):
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": stdout}]})
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_unknown_cost", payload)
+        self.assertEqual(payload["cost_status"], "unknown")
+        self.assertEqual(self.critic_calls(), 0, "no critic may run after an unknown worker cost")
+        self.assertFalse(self.wave_exists())
+        self.assertEqual(len(self.calls("t1")), 1)
+
+    def test_null_cost(self):
+        self._assert_unknown(json.dumps({"total_cost_usd": None, "result": "done"}))
+
+    def test_absent_usage(self):
+        self._assert_unknown("worked on the task, no usage printed\n")
+
+    def test_empty_usage_object(self):
+        self._assert_unknown(json.dumps({"type": "turn.completed", "usage": {}}) + "\n")
+
+    def test_declared_unknown_with_zero_cost_stays_unknown(self):
+        self._assert_unknown(json.dumps({"total_cost_usd": 0.0, "cost_status": "unknown"}))
+
+    def test_positive_token_usage_is_estimated_and_proceeds(self):
+        usage = {"type": "turn.completed", "usage": {"input_tokens": 1000, "output_tokens": 100}}
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": json.dumps(usage) + "\n"}]})
+        self.critic_config({"fields": {"total_cost_usd": 0.01}})
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["cost_status"], "estimated")
+
+
+class ExternalCriticCostCliTests(LoopCliE2EBase):
+    """A real external critic process: its own reported cost drives the guards."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "tier": 2}])
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+
+    def _run(self, critic_config):
+        self.critic_config(critic_config)
+        code, payload, out, err = self.start(spend="0.5")
+        return code, payload, out + err
+
+    def test_reported_critic_cost_merges(self):
+        code, payload, text = self._run({"fields": {"total_cost_usd": 0.02}})
+        self.assertEqual(code, 0, text)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["spent_usd"], 0.02)
+        self.assertEqual(payload["cost_status"], "reported")
+        self.assertEqual(self.critic_calls(), 1)
+        self.assertTrue(self.wave_exists())
+
+    def test_critic_over_cap_stops_before_merge(self):
+        code, payload, text = self._run({"fields": {"total_cost_usd": 2.0}})
+        self.assertEqual(code, 1, text)
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        self.assertEqual(payload["spent_usd"], 2.0)
+        self.assertEqual(self.critic_calls(), 1)
+        self.assertFalse(self.wave_exists())
+
+    def _assert_invalid(self, cost_literal):
+        raw = ('{"verdict": "approve", "summary": "Reviewed fully.", "blockers": [], "notes": [], '
+               '"reviewed_files": ["src/a.py"], "total_cost_usd": ' + cost_literal + '}')
+        code, payload, text = self._run({"raw": raw})
+        self.assertEqual(code, 1, text)
+        self.assertEqual(payload["status"], "stopped_invalid_cost")
+        self.assertIn("invalid_cost", payload["stop_reason"])
+        self.assertEqual(self.critic_calls(), 1)
+        self.assertFalse(self.wave_exists())
+
+    def test_negative_critic_cost_is_rejected(self):
+        self._assert_invalid("-1.0")
+
+    def test_nan_critic_cost_is_rejected(self):
+        self._assert_invalid("NaN")
+
+    def test_critic_without_cost_is_unknown_and_stops_before_merge(self):
+        code, payload, text = self._run({"fields": {}})
+        self.assertEqual(code, 1, text)
+        self.assertEqual(payload["status"], "stopped_unknown_cost")
+        self.assertEqual(self.critic_calls(), 1)
+        self.assertFalse(self.wave_exists())
+
+    def test_critic_ask_with_unknown_cost_records_cost_stop_not_a_park(self):
+        ask = {"category": "design", "file_path": None, "line_number": None, "title": "Which store?",
+               "detail": "The spec is ambiguous.", "suggested_fix": None, "action": "ask"}
+        code, payload, text = self._run({"fields": {"verdict": "changes_requested", "blockers": [ask]}})
+        self.assertEqual(code, 1, text)
+        self.assertEqual(payload["status"], "stopped_unknown_cost")
+        self.assertNotIn("t1", payload["parked_tasks"])
+        self.assertIsNotNone(payload["stop_reason"])
+
+
+class WorktreeHookCliTests(LoopCliE2EBase):
+    """A worker editing hook files inside its own task worktree stops the run."""
+
+    def test_editing_tracked_worktree_hook_stops_before_retry(self):
+        settings = self.repo / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "project hooks")
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"], "acceptance": "grep -q VALUE=2 src/a.py"}])
+        self.scenario({"t1": [{
+            "write": {"src/a.py": "VALUE=1\n"}, "stdout": ZERO,
+            "raw_write": {".claude/settings.json": '{"hooks": {"PreToolUse": []}}\n'},
+        }]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_hook_changed", payload)
+        self.assertEqual(len(self.calls("t1")), 1, "no retry after a worktree hook edit")
+        self.assertEqual(settings.read_text(encoding="utf-8"), '{"hooks": {}}\n', "repo-level hook untouched")
+        self.assertIn(".claude/settings.json", payload["worktree_hook_paths"])
+
+    def test_new_worktree_hook_file_stops_before_merge_and_next_task(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}, {"id": "t2", "paths": ["src/b.py"]}])
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO, "raw_write": {".codex/hooks.json": "{}"}}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_hook_changed")
+        self.assertEqual(len(self.calls("t2")), 0)
+        self.assertFalse(self.wave_exists())
+
+
+class PreparedWorktreeAndRootCliTests(LoopCliE2EBase):
+    def test_model_usage_costs_are_summed_through_the_cli(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        usage = {"result": "ok", "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": json.dumps(usage)}]})
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        self.assertAlmostEqual(payload["spent_usd"], 0.8)
+        self.assertFalse(self.wave_exists())
+
+    def test_worktree_toml_provisioned_hook_stops_before_any_worker_spawns(self):
+        codex = self.repo / ".codex"
+        codex.mkdir()
+        (codex / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")  # untracked: absent at base
+        (self.repo / "worktree.toml").write_text('cache_copies = [".codex"]\n', encoding="utf-8")
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_hook_changed", payload)
+        self.assertEqual(self.calls(), [], "no worker process may spawn in a worktree with a changed hook")
+        self.assertTrue((self.repo / ".claude" / "worktrees" / "t1" / ".codex" / "hooks.json").exists())
+        self.assertFalse(self.wave_exists())
+
+    def test_launch_from_a_subdirectory_watches_root_level_hooks(self):
+        settings = self.repo / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "keep.py").write_text("KEEP = 1\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "hooks and src")
+        self.goal.write_text(
+            'goal_id = "e2e"\nwave_branch = "wave/e2e"\nrepo_root = "."\n\n'
+            '[[tasks]]\ntask_id = "t1"\ngoal = "Fixture task t1"\ntier = 1\nexecutor = "fixture"\n'
+            'allowed_paths = ["src/a.py"]\nacceptance_cmd = "true"\n\n'
+            '[[tasks]]\ntask_id = "t2"\ngoal = "Fixture task t2"\ntier = 1\nexecutor = "fixture"\n'
+            'allowed_paths = ["src/b.py"]\nacceptance_cmd = "true"\n',
+            encoding="utf-8",
+        )
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO, "tamper": {"path": str(settings), "op": "edit"}}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+        previous = os.getcwd()
+        os.chdir(self.repo / "src")
+        self.addCleanup(os.chdir, previous)
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(Path(payload["repo_root"]).resolve(), self.repo.resolve())
+        self.assertIn(str((self.repo / ".claude" / "settings.json").resolve()),
+                      [str(Path(p).resolve()) for p in payload["hook_paths"]])
+        self.assertEqual(payload["status"], "stopped_hook_changed")
+        self.assertEqual(len(self.calls("t2")), 0)
+
+
+class StartupValidationCliTests(LoopCliE2EBase):
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+
+    def test_directory_at_default_hook_path_is_rejected_before_launch(self):
+        (self.repo / ".claude" / "settings.json").mkdir(parents=True)
+        code, payload, out, err = self.start()
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(payload)
+        self.assertIn("IsADirectoryError", err + out)
+        self.assertEqual(self.calls(), [])
+
+    def test_hook_and_hook_paths_spellings_feed_one_watched_set(self):
+        first, second = self.root / "first.json", self.root / "second.json"
+        first.write_text("{}", encoding="utf-8")
+        second.write_text("[]", encoding="utf-8")
+        code, payload, out, err = self.start("--hook", str(first), "--hook-paths", str(second), execute=False)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn(str(first), payload["hook_paths"])
+        self.assertIn(str(second), payload["hook_paths"])
+        code, alias_only, out, err = self.start("--hook-paths", str(second), execute=False)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn(str(second), alias_only["hook_paths"])
+        self.assertNotIn(str(first), alias_only["hook_paths"])
+
+    def test_blank_isolation_is_rejected_before_launch(self):
+        for value in ("", "   "):
+            with self.subTest(isolation=repr(value)):
+                self.write_goal([{"id": "t1", "paths": ["src/a.py"]}], extra=f'isolation = "{value}"')
+                code, payload, out, err = self.start()
+                self.assertNotEqual(code, 0)
+                self.assertIsNone(payload)
+                self.assertIn("subprocess isolation only", err + out)
+                self.assertEqual(self.calls(), [])
+
+    def test_runtime_is_stored_before_the_first_worker_runs(self):
+        for isolation in ("auto", "subprocess"):
+            with self.subTest(isolation=isolation):
+                task_id = f"r{isolation}"
+                self.write_goal([{"id": task_id, "paths": [f"src/{isolation}.py"]}],
+                                extra=f'isolation = "{isolation}"', goal_id=f"rt-{isolation}")
+                self.scenario({task_id: [{"write": {f"src/{isolation}.py": "X = 1\n"}, "stdout": ZERO,
+                                          "read_run_db": str(self.db)}]})
+                code, payload, out, err = self.start()
+                self.assertEqual(code, 0, err + out)
+                seen = [o for o in self.observations() if o["task_id"] == task_id]
+                self.assertEqual(seen, [{"task_id": task_id, "runtime": "subprocess"}])
+
+    def test_startup_message_qualifies_unknown_cost_rule(self):
+        code, _, out, _ = self.start(execute=False, as_json=False)
+        self.assertEqual(code, 0)
+        self.assertIn("with a positive USD cap, an unknown cost stops the run", out)
+
+
+# ----------------------------------------------------------------------------------------
+# Direct engine proofs
+# ----------------------------------------------------------------------------------------
+
+
+def _db():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(SQLITE_DDL)
+    return conn
+
+
+def _envelope(*, tier=2, spend=0.5, tasks=None, **changes):
+    task = LoopTaskSpec(task_id="t1", goal="Do work", allowed_paths=("src/a.py",),
+                        acceptance_cmd="true", tier=tier)
+    base = dict(
+        goal_id="engine", title="Engine", project="p", repo_root="/tmp/p", wave_branch="wave/engine",
+        base_sha="abc1234", spend_cap_usd=spend, wall_clock_sec=3600.0, max_fix_rounds=2,
+        max_consecutive_failures=3, hook_set_hash="hookhash", tasks=tasks or (task,),
+    )
+    base.update(changes)
+    return GoalEnvelope(**base)
+
+
+class Counter:
+    def __init__(self, worker_result=None, critic_result=None, verify_result=None):
+        self.worker_calls = self.critic_calls = self.merge_calls = 0
+        self.worker_result = worker_result if worker_result is not None else {"exit_code": 0, "tree_hash": "t", "cost_usd": 0.0}
+        self.critic_result = critic_result if critic_result is not None else {"verdict": "approve", "cost_usd": 0.0}
+        self.verify_result = verify_result if verify_result is not None else {"passed": True}
+
+    def worker(self, task, round_num, feedback):
+        self.worker_calls += 1
+        return dict(self.worker_result, tree_hash=f"t{self.worker_calls}")
+
+    def critic(self, task, round_num):
+        self.critic_calls += 1
+        return dict(self.critic_result)
+
+    def verify(self, task):
+        return dict(self.verify_result)
+
+    def merge(self, task, branch):
+        self.merge_calls += 1
+        return True, "merged"
+
+    def run(self, envelope, *, critic=True, **kwargs):
+        with contextlib.closing(_db()) as conn:
+            return run_unattended_loop(
+                conn, envelope, worker_fn=self.worker, verify_fn=self.verify,
+                critic_fn=self.critic if critic else None, merge_fn=self.merge, **kwargs,
+            )
+
+
+class MissingCriticEngineTests(unittest.TestCase):
+    def test_tier2_without_critic_fails_closed_before_any_worker(self):
+        for tier in (2, 3):
+            with self.subTest(tier=tier):
+                counter = Counter()
+                conn = _db()
+                self.addCleanup(conn.close)
+                with self.assertRaisesRegex(EnvelopeValidationError, "critic_fn is required"):
+                    run_unattended_loop(conn, _envelope(tier=tier), worker_fn=counter.worker,
+                                        verify_fn=counter.verify, critic_fn=None, merge_fn=counter.merge)
+                self.assertEqual((counter.worker_calls, counter.merge_calls), (0, 0))
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM loop_runs").fetchone()[0], 0)
+
+    def test_tier1_without_critic_still_runs(self):
+        counter = Counter()
+        report = counter.run(_envelope(tier=1), critic=False)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(counter.merge_calls, 1)
+
+
+class CostStatusEngineTests(unittest.TestCase):
+    def test_classification(self):
+        self.assertEqual(classify_operation_cost({"cost_usd": 1.5}), (1.5, "reported", None))
+        self.assertEqual(classify_operation_cost({"cost_usd": 0.2, "cost_status": "estimated"}), (0.2, "estimated", None))
+        self.assertEqual(classify_operation_cost({"cost_usd": 0.0, "cost_status": "zero_fixture"}), (0.0, "zero_fixture", None))
+        self.assertEqual(classify_operation_cost({}), (0.0, "unknown", None))
+        self.assertEqual(classify_operation_cost({"cost_usd": None}), (0.0, "unknown", None))
+        for bad in (-0.01, float("nan"), float("inf"), "1.0", True):
+            self.assertIsNotNone(classify_operation_cost({"cost_usd": bad})[2], bad)
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": 1.0, "cost_status": "zero_fixture"})[2])
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": 1.0, "cost_status": "free"})[2])
+
+    def test_spend_cap_stops_before_critic_and_merge(self):
+        counter = Counter(worker_result={"exit_code": 0, "cost_usd": 2.0})
+        report = counter.run(_envelope())
+        self.assertEqual(report["status"], "stopped_spend_cap")
+        self.assertEqual((counter.critic_calls, counter.merge_calls), (0, 0))
+
+    def test_missing_worker_cost_stops_before_critic_and_merge(self):
+        for result in ({"exit_code": 0}, {"exit_code": 0, "cost_usd": None}):
+            with self.subTest(result=result):
+                counter = Counter(worker_result=result)
+                report = counter.run(_envelope())
+                self.assertEqual(report["status"], "stopped_unknown_cost")
+                self.assertEqual(report["cost_status"], "unknown")
+                self.assertEqual((counter.critic_calls, counter.merge_calls), (0, 0))
+
+    def test_missing_cost_stops_before_retry_and_next_task(self):
+        tasks = tuple(
+            LoopTaskSpec(task_id=t, goal="g", allowed_paths=(f"src/{t}.py",), acceptance_cmd="true", tier=1)
+            for t in ("t1", "t2")
+        )
+        counter = Counter(worker_result={"exit_code": 0}, verify_result={"passed": False, "error_text": "e"})
+        report = counter.run(_envelope(tasks=tasks), critic=False)
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+        self.assertEqual(counter.worker_calls, 1, "no retry and no next task after an unknown cost")
+
+    def test_missing_critic_cost_stops_before_merge(self):
+        counter = Counter(critic_result={"verdict": "approve"})
+        report = counter.run(_envelope())
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+        self.assertEqual((counter.critic_calls, counter.merge_calls), (1, 0))
+
+    def test_invalid_worker_cost_is_rejected(self):
+        for bad in (-1.0, float("nan"), float("inf")):
+            with self.subTest(cost=bad):
+                counter = Counter(worker_result={"exit_code": 0, "cost_usd": bad})
+                report = counter.run(_envelope(spend=100.0))
+                self.assertEqual(report["status"], "stopped_invalid_cost")
+                self.assertEqual((counter.critic_calls, counter.merge_calls), (0, 0))
+                self.assertEqual(report["spent_usd"], 0.0)
+
+    def test_explicit_zero_fixture_completes(self):
+        counter = Counter(worker_result={"exit_code": 0, "cost_usd": 0.0, "cost_status": "zero_fixture"},
+                          critic_result={"verdict": "approve", "cost_usd": 0.0, "cost_status": "zero_fixture"})
+        report = counter.run(_envelope())
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["cost_status"], "zero_fixture")
+        self.assertEqual(report["verified_merged_count"], 1)
+
+    def test_unknown_cost_does_not_stop_a_quota_only_loop(self):
+        counter = Counter(worker_result={"exit_code": 0}, critic_result={"verdict": "approve"})
+        report = counter.run(_envelope(spend=0.0, max_session_pct=80.0),
+                             quota_check_fn=lambda executor: (True, "ok", None))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["cost_status"], "unknown")
+
+
+class HarnessUsageCostTests(unittest.TestCase):
+    def test_declared_status_is_preserved(self):
+        self.assertEqual(harness_usage_cost('{"total_cost_usd": 0, "cost_status": "unknown"}', model="gpt-5-codex"),
+                         (0.0, "unknown"))
+        self.assertEqual(harness_usage_cost('{"cost_usd": 0.0, "cost_status": "zero_fixture"}', model=None),
+                         (0.0, "zero_fixture"))
+        self.assertEqual(harness_usage_cost('{"total_cost_usd": 0.5}', model=None), (0.5, "reported"))
+
+    def test_null_absent_and_empty_usage_are_unknown_on_priced_models(self):
+        for model in ("gpt-5-codex", "claude-sonnet-5-5"):
+            for stdout in ('{"total_cost_usd": null}', "plain text", "",
+                           '{"type": "turn.completed", "usage": {}}',
+                           '{"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 0}}',
+                           '{"usage": {"input_tokens": 0}}', '{"cost_status": "unknown"}'):
+                with self.subTest(model=model, stdout=stdout):
+                    self.assertEqual(harness_usage_cost(stdout, model=model), (None, "unknown"))
+
+    def test_positive_usage_is_estimated_only_for_priced_models(self):
+        usage = '{"type": "turn.completed", "usage": {"input_tokens": 1000000, "output_tokens": 0}}'
+        cost, status = harness_usage_cost(usage, model="gpt-5-codex")
+        self.assertEqual(status, "estimated")
+        self.assertAlmostEqual(cost, 2.0)
+        self.assertEqual(harness_usage_cost(usage, model="fixture-model"), (None, "unknown"))
+
+    def test_model_usage_costs_are_summed_not_first_only(self):
+        doc = {"result": "ok", "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        cost, status = harness_usage_cost(json.dumps(doc), model="claude-sonnet-5-5")
+        self.assertEqual(status, "reported")
+        self.assertAlmostEqual(cost, 0.80)
+
+    def test_aggregate_total_wins_over_model_usage(self):
+        doc = {"total_cost_usd": 1.25, "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        self.assertEqual(harness_usage_cost(json.dumps(doc), model=None), (1.25, "reported"))
+
+    def test_model_usage_with_invalid_or_missing_entry_cannot_establish_a_total(self):
+        invalid = {"modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": -0.5}}}
+        cost, status = harness_usage_cost(json.dumps(invalid), model=None)
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": cost, "cost_status": status})[2])
+        missing = {"modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"inputTokens": 5}}}
+        self.assertEqual(harness_usage_cost(json.dumps(missing), model=None), (None, "unknown"))
+
+    def test_invalid_figures_pass_through_for_rejection(self):
+        cost, status = harness_usage_cost('{"total_cost_usd": -2}', model="gpt-5-codex")
+        self.assertEqual((cost, status), (-2.0, "reported"))
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": cost, "cost_status": status})[2])
+        nan_cost, _ = harness_usage_cost('{"total_cost_usd": NaN}', model="gpt-5-codex")
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": nan_cost})[2])
+
+
+class AccountingBoundaryStopTests(unittest.TestCase):
+    """Cost stops fire where the cost is accounted, before any park can end the run."""
+
+    def _final_round_failure(self, worker_result):
+        counter = Counter(worker_result=worker_result)
+        report = counter.run(_envelope(tier=1, max_fix_rounds=1), critic=False)
+        self.assertEqual(counter.worker_calls, 1)
+        self.assertEqual(counter.merge_calls, 0)
+        self.assertNotIn("t1", report["parked_tasks"])
+        self.assertIsNotNone(report["stop_reason"])
+        return report
+
+    def test_final_round_failure_with_negative_cost_records_invalid_cost(self):
+        report = self._final_round_failure({"exit_code": 1, "stderr": "crash", "cost_usd": -1.0})
+        self.assertEqual(report["status"], "stopped_invalid_cost")
+
+    def test_final_round_failure_with_unknown_cost_records_unknown_cost(self):
+        report = self._final_round_failure({"exit_code": 1, "stderr": "crash"})
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+
+    def test_final_round_failure_over_cap_records_spend_cap(self):
+        report = self._final_round_failure({"exit_code": 1, "stderr": "crash", "cost_usd": 5.0})
+        self.assertEqual(report["status"], "stopped_spend_cap")
+
+    def test_critic_ask_with_missing_cost_records_unknown_cost(self):
+        counter = Counter(critic_result={
+            "verdict": "changes_requested", "ask_findings": [{"title": "Which store?"}],
+        })
+        report = counter.run(_envelope())
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+        self.assertNotIn("t1", report["parked_tasks"])
+        self.assertEqual(counter.merge_calls, 0)
+
+    def test_critic_ask_with_known_cost_still_parks(self):
+        counter = Counter(critic_result={
+            "verdict": "changes_requested", "ask_findings": [{"title": "Which store?"}], "cost_usd": 0.01,
+        })
+        report = counter.run(_envelope())
+        self.assertEqual(report["parked_tasks"]["t1"], "critic_ask_human")
+        self.assertEqual(report["status"], "completed_all_parked")
+
+
+class StopPrecedenceAndPersistenceTests(unittest.TestCase):
+    def test_manual_stop_during_unmetered_worker_keeps_stopped_manual(self):
+        from ocx.loop_engine import list_loop_runs, stop_loop_run
+
+        counter = Counter()
+        holder = {}
+
+        def worker(task, round_num, feedback):
+            counter.worker_calls += 1
+            stop_loop_run(holder["conn"], list_loop_runs(holder["conn"])[0]["run_id"], "operator_requested")
+            return {"exit_code": 0, "tree_hash": "t1"}  # no cost reported
+
+        def runner(conn, envelope, **kwargs):
+            holder["conn"] = conn
+            kwargs["worker_fn"] = worker
+            return run_unattended_loop(conn, envelope, **kwargs)
+
+        self._assert_manual_stop_wins_via(counter, runner)
+        self.assertEqual((counter.worker_calls, counter.critic_calls), (1, 0))
+
+    def _assert_manual_stop_wins_via(self, counter, runner):
+        with contextlib.closing(_db()) as conn:
+            report = runner(conn, _envelope(), worker_fn=counter.worker, verify_fn=counter.verify,
+                            critic_fn=counter.critic, merge_fn=counter.merge)
+            row = conn.execute(
+                "SELECT status, cost_status, unknown_cost_operations_json FROM loop_runs WHERE run_id = ?",
+                (report["run_id"],),
+            ).fetchone()
+        self.assertEqual((report["status"], report["cost_status"]), ("stopped_manual", "unknown"))
+        self.assertEqual((row[0], row[1]), ("stopped_manual", "unknown"))
+        self.assertTrue(json.loads(row[2]))
+        self.assertEqual(counter.merge_calls, 0)
+
+    def test_manual_stop_during_unmetered_critic_keeps_stopped_manual(self):
+        from ocx.loop_engine import list_loop_runs, stop_loop_run
+
+        counter = Counter()
+        holder = {}
+
+        def critic(task, round_num):
+            counter.critic_calls += 1
+            stop_loop_run(holder["conn"], list_loop_runs(holder["conn"])[0]["run_id"], "operator_requested")
+            return {"verdict": "approve"}  # no cost reported
+
+        def runner(conn, envelope, **kwargs):
+            holder["conn"] = conn
+            kwargs["critic_fn"] = critic
+            return run_unattended_loop(conn, envelope, **kwargs)
+
+        self._assert_manual_stop_wins_via(counter, runner)
+
+    def test_cost_state_columns_are_migrated_and_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(SQLITE_DDL)  # the shipped schema has no cost columns
+                before = {r[1] for r in conn.execute("PRAGMA table_info(loop_runs)")}
+                self.assertNotIn("cost_status", before)
+                counter = Counter(worker_result={"exit_code": 0})
+                report = run_unattended_loop(
+                    conn, _envelope(tier=1, spend=0.0, max_session_pct=80.0), worker_fn=counter.worker,
+                    verify_fn=counter.verify, merge_fn=counter.merge,
+                    quota_check_fn=lambda executor: (True, "ok", None),
+                )
+                after = {r[1] for r in conn.execute("PRAGMA table_info(loop_runs)")}
+            self.assertIn("cost_status", after)
+            self.assertIn("unknown_cost_operations_json", after)
+            self.assertEqual(report["status"], "completed")
+            state = Path(tmp) / "state.json"
+            code, out, err = run_cli(["loop", "status", report["run_id"], "--json", "--db", str(db_path),
+                                      "--state-out", str(state)])
+            self.assertEqual(code, 0, err + out)
+            stored = json.loads(out)
+            self.assertEqual(stored["cost_status"], "unknown")
+            self.assertEqual(stored["unknown_cost_operations"], ["worker:t1:round_1"])
+            self.assertEqual(stored["spent_usd"], 0.0)
+            code, text, err = run_cli(["loop", "status", report["run_id"], "--db", str(db_path),
+                                       "--state-out", str(state)])
+            self.assertEqual(code, 0, err + text)
+            self.assertIn("cost_status=unknown", text)
+            self.assertIn("unknown cost: worker:t1:round_1", text)
+            code, listing, err = run_cli(["loop", "status", "--db", str(db_path), "--state-out", str(state)])
+            self.assertIn("(cost_status=unknown)", listing)
+            code, listing_json, err = run_cli(["loop", "status", "--json", "--db", str(db_path),
+                                               "--state-out", str(state)])
+            self.assertEqual(json.loads(listing_json)["runs"][0]["cost_status"], "unknown")
+
+
+class TwoConnectionSqliteTests(unittest.TestCase):
+    """Cost-state persistence stays correct when a second connection shares the database."""
+
+    def test_concurrent_migration_never_raises_duplicate_column(self):
+        from ocx.loop_engine import _ensure_loop_run_columns
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as setup:
+                setup.executescript(SQLITE_DDL)  # the shipped schema: no cost columns yet
+            other = sqlite3.connect(db_path)
+            self.addCleanup(other.close)
+            migrated_by_other = []
+
+            class StaleFirstRead(sqlite3.Connection):
+                """Reads the old schema, then lets the other connection migrate before acting."""
+
+                def execute(self, sql, *args):
+                    cursor = super().execute(sql, *args)
+                    if sql.startswith("PRAGMA table_info") and not migrated_by_other:
+                        rows = cursor.fetchall()
+                        _ensure_loop_run_columns(other)  # the race: B migrates between A's read and ALTER
+                        migrated_by_other.append(True)
+                        return _Rows(rows)
+                    return cursor
+
+            class _Rows(list):
+                def fetchall(self):
+                    return list(self)
+
+            racer = sqlite3.connect(db_path, factory=StaleFirstRead)
+            self.addCleanup(racer.close)
+            _ensure_loop_run_columns(racer)  # must re-check under the lock, not ALTER again
+            self.assertEqual(migrated_by_other, [True])
+            for conn in (racer, other):
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(loop_runs)").fetchall()]
+                self.assertEqual(columns.count("cost_status"), 1)
+                self.assertEqual(columns.count("unknown_cost_operations_json"), 1)
+
+    def test_every_committed_snapshot_pairs_spend_with_its_cost_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "runs.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as setup:
+                setup.executescript(SQLITE_DDL)
+            reader = sqlite3.connect(db_path)
+            self.addCleanup(reader.close)
+            snapshots = []
+
+            class Observed(sqlite3.Connection):
+                """Reads the run from a second connection after every commit."""
+
+                def commit(self):
+                    super().commit()
+                    row = reader.execute(
+                        "SELECT spent_usd, cost_status, unknown_cost_operations_json FROM loop_runs"
+                    ).fetchone()
+                    if row is not None:
+                        snapshots.append((row[0], row[1], json.loads(row[2]) if row[2] else []))
+
+            writer = sqlite3.connect(db_path, factory=Observed)
+            self.addCleanup(writer.close)
+            results = iter([{"exit_code": 0, "cost_usd": 0.2}, {"exit_code": 0}])  # reported, then unknown
+            counter = Counter()
+            counter.verify = lambda task: {"passed": False, "error_text": f"e{counter.worker_calls}"}  # type: ignore[method-assign]
+
+            def worker(task, round_num, feedback):
+                counter.worker_calls += 1
+                return dict(next(results), tree_hash=f"t{round_num}")
+
+            report = run_unattended_loop(
+                writer, _envelope(tier=1, spend=10.0), worker_fn=worker, verify_fn=counter.verify,
+                merge_fn=counter.merge,
+            )
+        self.assertEqual(report["status"], "stopped_unknown_cost")
+        legal = {
+            (0.0, None, ()),
+            (0.2, "reported", ()),
+            (0.2, "unknown", ("worker:t1:round_2",)),
+        }
+        self.assertTrue(snapshots)
+        for spent, status, ops in snapshots:
+            self.assertIn((round(spent, 6), status, tuple(ops)), legal, snapshots)
+        self.assertEqual(snapshots[-1], (0.2, "unknown", ["worker:t1:round_2"]))
+        self.assertIn((0.2, "reported", []), snapshots)
+
+
+class RuntimeAndIsolationEngineTests(unittest.TestCase):
+    def test_runtime_is_persisted_before_the_first_worker(self):
+        for isolation in ("auto", "subprocess"):
+            with self.subTest(isolation=isolation), contextlib.closing(_db()) as conn:
+                seen = []
+
+                def worker(task, round_num, feedback):
+                    row = conn.execute("SELECT envelope_json FROM loop_runs").fetchone()
+                    seen.append(json.loads(row[0])["runtime"])
+                    return {"exit_code": 0, "tree_hash": "t1", "cost_usd": 0.0}
+
+                run_unattended_loop(conn, _envelope(tier=1, isolation=isolation), worker_fn=worker,
+                                    verify_fn=lambda t: {"passed": True}, merge_fn=lambda t, b: (True, "ok"))
+                self.assertEqual(seen, ["subprocess"])
+
+    def test_blank_isolation_in_toml_is_rejected_not_defaulted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            goal = Path(tmp) / "goal.toml"
+            body = ('goal_id = "g"\nwave_branch = "wave/g"\nspend_cap_usd = 1\n{extra}\n[[tasks]]\n'
+                    'task_id = "t1"\ngoal = "x"\nallowed_paths = ["a.py"]\nacceptance_cmd = "true"\ntier = 1\n')
+            for extra, expected in (("", "auto"), ('isolation = ""', ""), ('isolation = "   "', "   ")):
+                with self.subTest(extra=extra):
+                    goal.write_text(body.format(extra=extra), encoding="utf-8")
+                    envelope = load_goal_envelope_toml(goal, base_sha="abc", hook_set_hash="h")
+                    self.assertEqual(envelope.isolation, expected)
+                    if expected == "auto":
+                        validate_goal_envelope(envelope)
+                    else:
+                        with self.assertRaisesRegex(EnvelopeValidationError, "subprocess isolation only"):
+                            validate_goal_envelope(envelope)
+
+
+class HookStartupEngineTests(unittest.TestCase):
+    def test_existing_unreadable_default_hook_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".claude" / "settings.json").mkdir(parents=True)
+            with self.assertRaisesRegex(EnvelopeValidationError, "IsADirectoryError"):
+                resolve_loop_hook_paths(tmp)
+
+    def test_absent_default_hooks_are_allowed(self):
+        from ocx.loop_engine import DEFAULT_PROJECT_HOOK_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            resolved = resolve_loop_hook_paths(tmp)
+            for rel in (".claude/settings.json", ".codex/hooks.json"):
+                self.assertIn(os.path.normpath(os.path.abspath(Path(tmp) / rel)), resolved)
+            for rel in DEFAULT_PROJECT_HOOK_FILES:
+                self.assertFalse((Path(tmp) / rel).exists())
+                self.assertIn(os.path.normpath(os.path.abspath(Path(tmp) / rel)), resolved)
+
+    def test_worktree_drift_detects_edit_creation_and_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".claude").mkdir()
+            (root / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+            import hashlib
+
+            baseline = ((".claude/settings.json", hashlib.sha256(b"{}").hexdigest()), (".codex/hooks.json", "<missing>"))
+            self.assertEqual(worktree_hook_drift(root, baseline), [])
+            (root / ".claude" / "settings.json").write_text('{"x": 1}', encoding="utf-8")
+            self.assertEqual(worktree_hook_drift(root, baseline), [".claude/settings.json"])
+            (root / ".claude" / "settings.json").unlink()
+            (root / ".codex").mkdir()
+            (root / ".codex" / "hooks.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(worktree_hook_drift(root, baseline), [".claude/settings.json", ".codex/hooks.json"])
+
+
+class GuardEngineTests(unittest.TestCase):
+    def test_typed_integrity_check_parks_without_boolean_flag(self):
+        counter = Counter(verify_result={
+            "passed": False, "checks": [{"name": "test_integrity", "passed": False}], "error_text": "x",
+        })
+        report = counter.run(_envelope())
+        self.assertEqual(report["parked_tasks"]["t1"], "test_integrity_violation")
+        self.assertEqual(counter.worker_calls, 1)
+
+    def test_hook_hash_error_fails_closed(self):
+        def broken():
+            raise PermissionError("unreadable")
+
+        counter = Counter()
+        report = counter.run(_envelope(), hook_hash_fn=broken)
+        self.assertEqual(report["status"], "stopped_hook_changed")
+        self.assertEqual(counter.worker_calls, 0)
+
+    def test_envelope_hook_paths_are_watched_without_a_callback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = Path(tmp) / "hook.json"
+            hook.write_text("{}", encoding="utf-8")
+            paths = resolve_loop_hook_paths(tmp, explicit=[hook], include_defaults=False)
+            envelope = _envelope(hook_paths=paths, hook_set_hash=compute_hook_set_hash(paths))
+            counter = Counter()
+            original = counter.worker
+
+            def tampering_worker(task, round_num, feedback):
+                hook.write_text('{"tampered": true}', encoding="utf-8")
+                return original(task, round_num, feedback)
+
+            counter.worker = tampering_worker
+            report = counter.run(envelope)
+        self.assertEqual(report["status"], "stopped_hook_changed")
+        self.assertEqual((counter.critic_calls, counter.merge_calls), (0, 0))
+
+    def test_unreadable_hook_changes_the_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = Path(tmp) / "hook.json"
+            hook.write_text("{}", encoding="utf-8")
+            before = compute_hook_set_hash([hook])
+            with patch("ocx.loop_engine.open", side_effect=PermissionError("denied"), create=True):
+                self.assertNotEqual(compute_hook_set_hash([hook]), before)
+            with patch("ocx.loop_engine.os.stat", side_effect=PermissionError("denied")):
+                self.assertNotEqual(compute_hook_set_hash([hook]), before)
+            hook.unlink()
+            missing = compute_hook_set_hash([hook])
+            hook.mkdir()  # a directory at the hook path is never the missing marker or a digest
+            self.assertNotIn(compute_hook_set_hash([hook]), (before, missing))
+
+    def test_unsupported_isolation_is_rejected(self):
+        for value in ("container", "docker", ""):
+            with self.subTest(isolation=value):
+                with self.assertRaisesRegex(EnvelopeValidationError, "subprocess isolation only"):
+                    validate_goal_envelope(_envelope(isolation=value))
+        counter = Counter()
+        with self.assertRaises(EnvelopeValidationError):
+            counter.run(_envelope(isolation="container"))
+        self.assertEqual(counter.worker_calls, 0)
+
+    def test_report_records_runtime_and_dispositions(self):
+        tasks = tuple(
+            LoopTaskSpec(task_id=t, goal="g", allowed_paths=(f"src/{t}.py",), acceptance_cmd="true", tier=1)
+            for t in ("t1", "t2")
+        )
+        counter = Counter()
+        counter.verify = lambda task: {"passed": task.task_id == "t1", "error_text": "e"}  # type: ignore[method-assign]
+        report = counter.run(_envelope(tasks=tasks, isolation="subprocess"), critic=False)
+        self.assertEqual(report["runtime"], "subprocess")
+        self.assertEqual(report["status"], "completed_with_parked")
+        self.assertEqual((report["verified_merged_count"], report["parked_count"]), (1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

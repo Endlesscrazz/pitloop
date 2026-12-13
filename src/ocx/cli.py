@@ -146,9 +146,18 @@ from .lessons import (
     prune_stale_lessons,
 )
 from .loop_engine import (
+    LOOP_RUNTIME,
     EnvelopeValidationError,
     LoopBreakerTripped,
     compute_hook_set_hash,
+    attempt_cost_refusal,
+    goal_hook_paths,
+    harness_usage_cost,
+    resolve_loop_hook_paths,
+    resolve_loop_runtime,
+    snapshot_worktree_hook_baseline,
+    worktree_hook_drift,
+    worktree_hook_rel_paths,
     get_loop_run,
     list_loop_runs,
     load_goal_envelope_toml,
@@ -1083,7 +1092,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--goal", dest="goal_file", required=True, type=lambda v: Path(v).expanduser(), help="Path to goal.toml envelope")
             l_start.add_argument("--spend", dest="spend_cap_usd", type=float, default=None, help="Required spend cap in USD (overrides goal.toml)")
             l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
-            l_start.add_argument("--hook", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable)")
+            l_start.add_argument("--hook", "--hook-paths", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable; --hook-paths is an alias)")
             l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. codex,gemini)")
             l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
@@ -6362,152 +6371,18 @@ def _headless_loop_argv(plan: Any, workdir: Path) -> tuple[str, ...]:
     return headless
 
 
-def _find_cost_value(node: Any, depth: int = 0) -> float | None:
-    if depth > 4:
-        return None
-    if isinstance(node, dict):
-        for key in ("total_cost_usd", "cost_usd", "costUSD"):
-            value = node.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-                return float(value)
-        for value in node.values():
-            found = _find_cost_value(value, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(node, list):
-        for value in node:
-            found = _find_cost_value(value, depth + 1)
-            if found is not None:
-                return found
-    return None
+def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str = "") -> Any:
+    """The cost_usd figure of _worker_cost_report (None when the cost is unknown)."""
+    return _worker_cost_report(stdout, model=model, prompt_text=prompt_text)[0]
 
 
-def _find_usage_tokens(node: Any, depth: int = 0) -> dict[str, int] | None:
-    if depth > 4:
-        return None
-    if isinstance(node, dict):
-        if isinstance(node.get("input_tokens"), int) or isinstance(node.get("output_tokens"), int):
-            return {
-                "input_tokens": int(node.get("input_tokens") or 0),
-                "cache_create_tokens": int(node.get("cache_creation_input_tokens") or 0),
-                "cache_read_tokens": int(node.get("cache_read_input_tokens") or node.get("cached_input_tokens") or 0),
-                "output_tokens": int(node.get("output_tokens") or 0),
-            }
-        for value in node.values():
-            found = _find_usage_tokens(value, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(node, list):
-        for value in node:
-            found = _find_usage_tokens(value, depth + 1)
-            if found is not None:
-                return found
-    return None
+def _worker_cost_report(stdout: str, *, model: str | None, prompt_text: str = "") -> tuple[Any, str]:
+    """Return (cost_usd, cost_status) from a worker's structured output (loop_engine.harness_usage_cost).
 
-
-def _int_field(node: dict[str, Any], *names: str) -> int:
-    for name in names:
-        value = node.get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return int(value)
-    return 0
-
-
-def _codex_usage_cost(documents: list[Any], model: str | None) -> float | None:
-    """Sum codex exec --json turn.completed usage. input_tokens includes the cached share."""
-    totals = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-    seen = False
-    for doc in documents:
-        if not isinstance(doc, dict) or doc.get("type") != "turn.completed":
-            continue
-        usage = doc.get("usage")
-        if not isinstance(usage, dict):
-            continue
-        seen = True
-        cached = _int_field(usage, "cached_input_tokens")
-        totals["input_tokens"] += max(0, _int_field(usage, "input_tokens") - cached)
-        totals["cache_read_tokens"] += cached
-        totals["output_tokens"] += _int_field(usage, "output_tokens")
-    return estimate_weighted_cost_usd(model, **totals) if seen else None
-
-
-def _gemini_usage_cost(documents: list[Any], model: str | None) -> float | None:
-    """Price gemini/agy --output-format json stats (per-model tokens, or usageMetadata)."""
-    total = 0.0
-    seen = False
-    for doc in documents:
-        if not isinstance(doc, dict):
-            continue
-        stats = doc.get("stats")
-        models = stats.get("models") if isinstance(stats, dict) else None
-        if isinstance(models, dict):
-            for name, entry in models.items():
-                tokens = entry.get("tokens") if isinstance(entry, dict) else None
-                if not isinstance(tokens, dict):
-                    continue
-                seen = True
-                cached = _int_field(tokens, "cached")
-                total += estimate_weighted_cost_usd(
-                    str(name) or model,
-                    input_tokens=max(0, _int_field(tokens, "prompt", "input") - cached),
-                    cache_read_tokens=cached,
-                    output_tokens=_int_field(tokens, "candidates", "output") + _int_field(tokens, "thoughts"),
-                )
-            continue
-        meta = doc.get("usageMetadata") or doc.get("usage")
-        if isinstance(meta, dict) and any(
-            key in meta for key in ("promptTokenCount", "candidatesTokenCount")
-        ):
-            seen = True
-            cached = _int_field(meta, "cachedContentTokenCount")
-            total += estimate_weighted_cost_usd(
-                model,
-                input_tokens=max(0, _int_field(meta, "promptTokenCount") - cached),
-                cache_read_tokens=cached,
-                output_tokens=_int_field(meta, "candidatesTokenCount") + _int_field(meta, "thoughtsTokenCount"),
-            )
-    return round(total, 8) if seen else None
-
-
-def _estimate_worker_cost_usd(stdout: str, *, model: str | None, prompt_text: str) -> float:
-    """Report a worker's USD cost from structured output; size-based text estimate only as a fallback.
-
-    Order: explicit cost field (claude total_cost_usd), codex JSONL usage, gemini/agy stats,
-    claude-style usage tokens, then a rough estimate from prompt and output size.
+    A declared cost_status is kept; a missing or null cost without positive token usage is
+    (None, "unknown"). Nothing is estimated from prompt or output size.
     """
-    documents: list[Any] = []
-    text = (stdout or "").strip()
-    if text:
-        try:
-            documents.append(json.loads(text))
-        except ValueError:
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        documents.append(json.loads(line))
-                    except ValueError:
-                        continue
-    for doc in reversed(documents):
-        cost = _find_cost_value(doc)
-        if cost is not None:
-            return cost
-    for parser in (_codex_usage_cost, _gemini_usage_cost):
-        cost = parser(documents, model)
-        if cost is not None:
-            return cost
-    totals = {"input_tokens": 0, "cache_create_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-    seen = False
-    for doc in documents:
-        usage = _find_usage_tokens(doc)
-        if usage is not None:
-            seen = True
-            for key, value in usage.items():
-                totals[key] += value
-    if not seen:
-        totals["input_tokens"] = max(1, len(prompt_text) // 4)
-        totals["output_tokens"] = len(stdout or "") // 4
-    return estimate_weighted_cost_usd(model, **totals)
+    return harness_usage_cost(stdout, model=model)
 
 
 def _git_ok(cwd: Path, *args: str) -> bool:
@@ -6542,6 +6417,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
     base_prompts: dict[str, str] = {}
     resolved_auto: dict[str, str] = {}
     loop_started = time.monotonic()
+    worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
 
     def _set_state(row: Any, target: str, source: str, reason: str) -> Any:
         try:
@@ -6747,18 +6623,28 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     pass
             return {
                 "exit_code": 1, "stdout": "", "stderr": f"contract_mismatch: {error}",
-                "tree_hash": None, "executor": executor, "cost_usd": 0.0,
+                "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
             }
         except Exception as error:  # a worker setup failure is a retryable crash, not a loop abort
             return {
                 "exit_code": 1, "stdout": "",
                 "stderr": f"worker_setup_error: {type(error).__name__}: {error}",
-                "tree_hash": None, "executor": executor, "cost_usd": 0.0,
+                "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
             }
         captured: dict[str, Any] = {}
         try:
-            row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             worktree = Path(row.worktree or default_worktree_path(repo_root, spec.task_id))
+            # The worktree is now cut, provisioned (worktree.toml), and synced with the wave:
+            # check its hook files against the pinned baseline BEFORE any worker process exists.
+            drift = worktree_hook_drift(worktree, worktree_baseline)
+            if drift:
+                return {
+                    "exit_code": 1, "stdout": "",
+                    "stderr": f"hook_set_changed: {spec.task_id} worktree {drift[0]} differs from the base",
+                    "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
+                    "hook_set_changed": f"{spec.task_id}:{drift[0]}",
+                }
+            row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
             if spec.task_id not in base_prompts:
                 base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
@@ -6830,26 +6716,31 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 texts.append(stream.read().decode("utf-8", errors="replace"))
             stdout_full = texts[0]
             stderr_text = (texts[1][-20000:] + ("\n" if texts[1] and note else "") + note).strip()
+            worker_cost, worker_cost_status = _worker_cost_report(
+                stdout_full, model=plan.model, prompt_text=prompt_text,
+            )
             return {
                 "exit_code": exit_code,
                 "stdout": stdout_full[-20000:],
                 "stderr": stderr_text,
                 "tree_hash": _git_tree_hash(str(worktree)),
                 "executor": adapter.kind,
-                "cost_usd": _estimate_worker_cost_usd(
-                    stdout_full, model=plan.model, prompt_text=prompt_text,
-                ),
+                "cost_usd": worker_cost,
+                "cost_status": worker_cost_status,
                 "pid": getattr(proc, "pid", None),
                 **extra,
             }
         except Exception as error:  # a worker setup failure is a retryable crash, not a loop abort
+            # A launched worker may already have spent: only a worker that never started is $0.
+            launched = captured.get("proc") is not None
             return {
                 "exit_code": 1,
                 "stdout": "",
                 "stderr": f"worker_setup_error: {type(error).__name__}: {error}",
                 "tree_hash": None,
                 "executor": executor,
-                "cost_usd": 0.0,
+                "cost_usd": None if launched else 0.0,
+                "cost_status": "unknown" if launched else "zero_fixture",
             }
         finally:
             for key in ("out", "err"):
@@ -6900,6 +6791,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 "summary": f"verification error: {type(error).__name__}",
                 "error_text": f"{type(error).__name__}: {error}",
                 "checks": [],
+                "test_integrity_failed": False,
             }
         verification_id = save_verification(machine.connection, report, pending=True)
         machine.connection.commit()
@@ -6939,6 +6831,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
                     "strict_checks": getattr(report, "strict_checks", None),
                     "relaxed_flags": getattr(report, "relaxed_flags", None), "source": "loop",
+                    "runtime": LOOP_RUNTIME,
                 },
                 to_state=target, source=source, reason=reason, command="loop",
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
@@ -6955,26 +6848,51 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             "summary": summary,
             "error_text": error_text,
             "checks": [c.to_dict() for c in report.checks],
+            # Typed: a deleted or skipped test parks the task at once instead of retrying.
+            "test_integrity_failed": any(c.name == "test_integrity" and not c.passed for c in report.checks),
             "candidate_sha": report.head_sha,
             "attempt_id": attempt_id,
             "contract_fingerprint": contract_fp,
         }
 
     def critic_fn(spec: Any, round_num: int, candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        # Early refusals run no model: their cost is a known $0, never an unknown figure.
+        no_spend = {"cost_usd": 0.0, "cost_status": "zero_fixture"}
         stored = machine.get_task(project, spec.task_id)
         if stored is None:
-            return {"verdict": "error", "summary": "task row missing", "findings": []}
+            return {"verdict": "error", "summary": "task row missing", "findings": [], **no_spend}
         row = replace(stored, tier=spec.tier)  # envelope tier drives critic policy only
         needs_critic, note = should_run_critic(row.tier)
         if not needs_critic:
-            return {"verdict": "approve", "summary": note, "findings": []}
+            return {"verdict": "approve", "summary": note, "findings": [], **no_spend}
         contract_fp = _loop_fingerprint(stored)
         attempt_id = int(stored.attempt_id or 1)
         if candidate is not None and (
             candidate.get("attempt_id") not in (None, attempt_id)
             or candidate.get("contract_fingerprint") not in (None, contract_fp)
         ):
-            return {"verdict": "error", "summary": "contract or attempt changed after verification", "findings": []}
+            return {
+                "verdict": "error", "summary": "contract or attempt changed after verification",
+                "findings": [], **no_spend,
+            }
+        report = None
+        review_started = False
+        diff_text = frame_text = ""
+
+        def _critic_cost() -> dict[str, Any]:
+            """The critic's own metering (provider-reported first); never a text-length guess.
+
+            The loop engine classifies the figure, so a negative or non-finite provider cost
+            stops the run instead of being dropped.
+            """
+            if report is None and not review_started:
+                return dict(no_spend)  # failed before any model call
+            status = getattr(report, "cost_status", None) if report is not None else None
+            if status is None:
+                # The review ran but left no metered report: its spend is unknown.
+                return {"cost_usd": None, "cost_status": "unknown"}
+            return {"cost_usd": getattr(report, "cost_usd", None), "cost_status": status}
+
         try:
             # A failover may have switched vendor; the critic must be the opposite of the actual worker.
             review_task = replace(row, executor=_resolve_executor(spec))
@@ -6986,7 +6904,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 return {
                     "verdict": "error",
                     "summary": f"head drift: verified {str(verified_sha)[:12]} but HEAD is {head_sha[:12]}",
-                    "findings": [],
+                    "findings": [], **no_spend,
                 }
             prior = list_critic_reviews(machine.connection, row.project, row.task_id)
             next_round = next_effective_round(prior, fallback_rounds=row.review_rounds)
@@ -7006,6 +6924,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             )
             row = _set_state(row, "reviewing", "loop:review", "loop review")
             loop_strictness = (bool(resolve_project_review_spec(cfg, row.project).require_coverage), True)
+            review_started = True
             report = run_critic_review(
                 review_task,
                 base_sha=base_sha,
@@ -7024,6 +6943,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
                 attempt_id=attempt_id,
                 contract_fingerprint=contract_fp,
+                # Unattended: one critic process per review, metered before anything else runs.
+                allow_model_fallback=False,
+                fallback_cost_guard=lambda cost, status: attempt_cost_refusal(
+                    cost, status, spend_cap_usd=float(envelope.spend_cap_usd),
+                ),
             )
             # The review covers exactly the range the loop sent, bound to the identity captured above.
             report = replace(
@@ -7058,6 +6982,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                         "verdict": report.verdict, "summary": report.summary,
                         "blocker_count": len(report.blockers), "note_count": len(report.notes),
                         "attempt_id": attempt_id, "contract_fingerprint": contract_fp, "source": "loop",
+                        "runtime": LOOP_RUNTIME,
                     },
                     to_state=target_state, source=f"loop:review:{report.reviewer}", reason=target_reason,
                     command="loop",
@@ -7069,23 +6994,21 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             except Exception as error:
                 # The verdict is kept, but an unpersisted state never counts as approval.
                 detail = _persist_failure(row, "review", error)
-                return {"verdict": "error", "critic_verdict": report.verdict, "summary": detail, "findings": []}
+                return {
+                    "verdict": "error", "critic_verdict": report.verdict, "summary": detail,
+                    "findings": [], **_critic_cost(),
+                }
         except Exception as error:
-            return {"verdict": "error", "summary": f"{type(error).__name__}: {error}", "findings": []}
+            # The review may have run (and spent) before failing: report its cost, or unknown.
+            return {"verdict": "error", "summary": f"{type(error).__name__}: {error}", "findings": [], **_critic_cost()}
         findings = [item.to_dict() for item in (*report.blockers, *report.notes)]
-        critic_text = report.summary + "".join(f"{i.title}{i.detail}" for i in (*report.blockers, *report.notes))
-        cost = estimate_weighted_cost_usd(
-            report.model,
-            input_tokens=(len(diff_text) + len(frame_text)) // 4 + 1500,
-            output_tokens=len(critic_text) // 4 + 200,
-        )
         return {
             "verdict": report.verdict,
             "summary": report.summary,
             "findings": findings,
             "blockers": [item.to_dict() for item in report.blockers],
             "ask_findings": [item.to_dict() for item in ask_items],
-            "cost_usd": cost,
+            **_critic_cost(),
             "candidate_sha": head_sha,
             "attempt_id": attempt_id,
             "contract_fingerprint": contract_fp,
@@ -7164,13 +7087,67 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             return False, f"{type(error).__name__}: {error}"
         return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
 
-    return {"worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn}
+    watched_hooks = tuple(getattr(envelope, "hook_paths", ()) or ())
+
+    def _task_worktrees() -> list[tuple[str, Path]]:
+        found: list[tuple[str, Path]] = []
+        for spec in envelope.tasks:
+            row = machine.get_task(project, spec.task_id)
+            path = Path(row.worktree) if row is not None and row.worktree else default_worktree_path(repo_root, spec.task_id)
+            if path.is_dir():
+                found.append((spec.task_id, path))
+        return found
+
+    def hook_hash_fn() -> str:
+        """Re-hash the pinned hook set, and hold every task worktree's hook files to the base.
+
+        Edits, deletions, creations, and unreadable files all change the result, in the
+        repo-level set or inside any task worktree, so the loop stops before the next
+        launch, retry, review, or merge.
+        """
+        for task_id, worktree in _task_worktrees():
+            drift = worktree_hook_drift(worktree, worktree_baseline)
+            if drift:
+                return f"<worktree_hook_changed:{task_id}:{drift[0]}>"
+        return compute_hook_set_hash(watched_hooks)
+
+    return {
+        "worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn,
+        "hook_hash_fn": hook_hash_fn,
+    }
+
+
+def _loop_run_view(run: dict[str, Any]) -> dict[str, Any]:
+    """A stored loop run with its cost certainty decoded (older rows: cost_status None)."""
+    view = dict(run)
+    raw_ops = view.pop("unknown_cost_operations_json", None)
+    try:
+        ops = json.loads(raw_ops) if raw_ops else []
+    except ValueError:
+        ops = ["<unreadable unknown_cost_operations_json>"]
+    view["unknown_cost_operations"] = ops if isinstance(ops, list) else []
+    view.setdefault("cost_status", None)
+    return view
+
+
+def _loop_spend_text(run: dict[str, Any]) -> str:
+    """Spend with its certainty: an unknown cost is never shown as a bare $0.00."""
+    return (
+        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f} "
+        f"(cost_status={run.get('cost_status') or 'not_recorded'})"
+    )
+
+
+_SPEND_CAP_SEMANTICS = (
+    "inter-operation stop threshold on reported/estimated usage: checked before each next "
+    "operation, cannot cap one in-flight provider turn; with a positive USD cap, an unknown "
+    "cost stops the run; use provider billing limits for a hard ceiling"
+)
 
 
 def _loop(arguments: argparse.Namespace) -> int:
     action = arguments.loop_action
     if action == "start":
-        hook_hash = compute_hook_set_hash(getattr(arguments, "hook_paths", None) or ())
         goal_path = Path(arguments.goal_file)
         if not goal_path.is_file():
             raise EnvelopeValidationError(f"Goal file not found: {goal_path}")
@@ -7199,6 +7176,26 @@ def _loop(arguments: argparse.Namespace) -> int:
                 f"Cannot resolve base_sha from repo_root {repo_root}: {detail}"
             )
         base_sha = res.stdout.strip()
+        # One top-level root for everything below: launching from a subdirectory still
+        # watches <root>/.claude/settings.json and baselines the root's hook files.
+        try:
+            repo_root = resolve_repo_root(repo_root)
+        except Exception as error:
+            raise EnvelopeValidationError(
+                f"Cannot resolve base_sha from repo_root {repo_root}: {error}"
+            ) from error
+        # ONE watched hook set: --hook files, goal hook_paths, and the project's harness hook
+        # files. Its hash is pinned now and re-checked before every task, retry, critic, merge.
+        hook_paths = resolve_loop_hook_paths(
+            repo_root,
+            explicit=getattr(arguments, "hook_paths", None) or (),
+            configured=goal_hook_paths(raw_toml),
+        )
+        hook_hash = compute_hook_set_hash(hook_paths)
+        # Task worktrees are cut from base_sha: their hook files must stay as they are there.
+        worktree_baseline = snapshot_worktree_hook_baseline(
+            repo_root, base_sha, worktree_hook_rel_paths(goal_hook_paths(raw_toml)),
+        )
         envelope = load_goal_envelope_toml(
             goal_path,
             spend_cap_usd=arguments.spend_cap_usd,
@@ -7208,16 +7205,18 @@ def _loop(arguments: argparse.Namespace) -> int:
             max_session_pct=getattr(arguments, "max_session_pct", None),
             max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
         )
-        overrides: dict[str, Any] = {}
+        overrides: dict[str, Any] = {
+            "repo_root": str(repo_root), "hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline,
+        }
         if getattr(arguments, "failover", None) is not None:
             overrides["failover_executors"] = tuple(
                 item.strip() for item in arguments.failover.split(",")
             )
         if getattr(arguments, "watchdog_sec", None) is not None:
             overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
-        if overrides:
-            envelope = replace(envelope, **overrides)
+        envelope = replace(envelope, **overrides)
         validate_goal_envelope(envelope)
+        runtime = resolve_loop_runtime(envelope.isolation)
         payload = {
             "validated": True,
             "dry_run": bool(arguments.dry_run),
@@ -7233,6 +7232,12 @@ def _loop(arguments: argparse.Namespace) -> int:
             "max_fix_rounds": envelope.max_fix_rounds,
             "max_consecutive_failures": envelope.max_consecutive_failures,
             "hook_set_hash": envelope.hook_set_hash,
+            "repo_root": envelope.repo_root,
+            "hook_paths": list(envelope.hook_paths),
+            "worktree_hook_paths": [rel for rel, _ in envelope.worktree_hook_baseline],
+            "isolation": envelope.isolation,
+            "runtime": runtime,
+            "spend_cap_semantics": _SPEND_CAP_SEMANTICS,
             "failover_executors": list(envelope.failover_executors),
             "worker_watchdog_sec": envelope.worker_watchdog_sec,
             "task_count": len(envelope.tasks),
@@ -7241,6 +7246,14 @@ def _loop(arguments: argparse.Namespace) -> int:
         if getattr(arguments, "execute", False):
             if arguments.dry_run:
                 raise ValueError("--dry-run and --execute are mutually exclusive")
+            # Announced before any worker launches (stderr keeps --json stdout parseable).
+            print(
+                f"Loop [START] · goal={envelope.goal_id} · runtime={runtime} · isolation={envelope.isolation} · "
+                f"hooks_watched={len(envelope.hook_paths)} · spend_cap=${envelope.spend_cap_usd:g} "
+                f"({_SPEND_CAP_SEMANTICS})",
+                file=sys.stderr if arguments.json else sys.stdout,
+                flush=True,
+            )
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 callbacks = _build_loop_callbacks(machine, envelope, arguments)
                 loop_report = run_unattended_loop(machine.connection, envelope, **callbacks)
@@ -7248,7 +7261,9 @@ def _loop(arguments: argparse.Namespace) -> int:
                 key: loop_report.get(key)
                 for key in (
                     "run_id", "status", "merged_tasks", "parked_tasks", "skipped_tasks",
-                    "failovers", "stop_reason", "spent_usd",
+                    "verified_merged_count", "parked_count", "skipped_count",
+                    "failovers", "stop_reason", "spent_usd", "cost_status", "unknown_cost_operations",
+                    "runtime",
                 )
             }
             if arguments.json:
@@ -7256,14 +7271,18 @@ def _loop(arguments: argparse.Namespace) -> int:
             else:
                 print(
                     f"Loop [EXECUTE] · run={summary['run_id']} · status={summary['status']} · "
-                    f"merged={len(summary['merged_tasks'] or [])} · parked={len(summary['parked_tasks'] or {})} · "
-                    f"skipped={len(summary['skipped_tasks'] or {})} · failovers={len(summary['failovers'] or [])} · "
+                    f"verified_merged={summary['verified_merged_count']} · parked={summary['parked_count']} · "
+                    f"skipped={summary['skipped_count']} · failovers={len(summary['failovers'] or [])} · "
+                    f"spent=${float(summary['spent_usd'] or 0):.2f} ({summary['cost_status']}) · "
+                    f"runtime={summary['runtime']} · "
                     f"stop_reason={summary['stop_reason'] or '-'} · wave={envelope.wave_branch}"
                 )
                 for tid, why in (summary["parked_tasks"] or {}).items():
                     print(f"  [parked] {tid}: {why}")
                 for tid, why in (summary["skipped_tasks"] or {}).items():
                     print(f"  [skipped] {tid}: {why}")
+            # Only a run where every task was verified and wave-integrated is a success;
+            # a parked-only or partly parked run never exits 0.
             return 0 if summary["status"] == "completed" else 1
         if not arguments.dry_run:
             with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -7286,8 +7305,10 @@ def _loop(arguments: argparse.Namespace) -> int:
             print(
                 f"Loop [{mode}] · goal={envelope.goal_id} · wave={envelope.wave_branch} · "
                 f"tasks={len(envelope.tasks)} · spend_cap=${envelope.spend_cap_usd:g}{quota_text} · "
-                f"wall={envelope.wall_clock_sec / 3600.0:g}h{failover_text}"
+                f"wall={envelope.wall_clock_sec / 3600.0:g}h{failover_text} · runtime={runtime} · "
+                f"hooks_watched={len(envelope.hook_paths)}"
             )
+            print(f"  spend_cap: {_SPEND_CAP_SEMANTICS}")
         return 0
     if action == "status":
         with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -7296,16 +7317,16 @@ def _loop(arguments: argparse.Namespace) -> int:
                 if run is None:
                     raise LookupError(f"Loop run not found: {arguments.run_id}")
                 from .loop_engine import CircuitBreakerTracker
+                run = _loop_run_view(run)
                 payload = {**run, "breakers": CircuitBreakerTracker(machine.connection).list_breakers(arguments.run_id)}
                 if arguments.json:
                     print(json.dumps(payload, ensure_ascii=False))
                 else:
-                    print(
-                        f"Loop {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
-                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
-                    )
+                    print(f"Loop {run['run_id']} [{run['status']}] · goal={run['goal_id']} · {_loop_spend_text(run)}")
+                    if run["unknown_cost_operations"]:
+                        print(f"  unknown cost: {', '.join(run['unknown_cost_operations'])}")
                 return 0
-            runs = list_loop_runs(machine.connection)
+            runs = [_loop_run_view(run) for run in list_loop_runs(machine.connection)]
             if arguments.json:
                 print(json.dumps({"runs": runs}, ensure_ascii=False))
             else:
@@ -7313,10 +7334,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                     print("No loop runs.")
                     return 0
                 for run in runs:
-                    print(
-                        f"  {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
-                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
-                    )
+                    print(f"  {run['run_id']} [{run['status']}] · goal={run['goal_id']} · {_loop_spend_text(run)}")
             return 0
     if action == "stop":
         with _open_machine(arguments.db, arguments.state_out) as machine:

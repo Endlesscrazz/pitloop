@@ -17,7 +17,7 @@ from ocx.critic import (
     save_critic_review, select_critic_family, should_run_critic,
     AUTO_COMPACT_THRESHOLD_CHARS, extract_prior_blockers, filter_excluded_blockers,
     is_non_code_diff_compaction_enabled, latest_non_error_review, next_effective_round,
-    extract_cli_review_envelope, resolve_executed_model_id,
+    extract_cli_review_envelope, resolve_executed_model_id, MeteredCriticReport,
 )
 from ocx.schema import CriticFinding, CriticReport, ManagedTask, SQLITE_DDL
 
@@ -677,6 +677,158 @@ class ReviewRunnerTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.runner.return_value.stdout = json.dumps(payload)
                 self.assertEqual(self.run_review().verdict, expected)
+
+
+class CriticCostMeteringTests(unittest.TestCase):
+    """run_critic_review carries the critic's own cost; it never guesses a structured critic's spend."""
+
+    def setUp(self):
+        model_path_patch = patch("ocx.profile_models.default_models_path", return_value=None)
+        model_path_patch.start()
+        self.addCleanup(model_path_patch.stop)
+        self.runner = Mock(return_value=subprocess.CompletedProcess(
+            args=["fixture-critic"], returncode=0, stdout=json.dumps(response_payload()), stderr="",
+        ))
+
+    def run_review(self, **changes):
+        arguments = {
+            "base_sha": "base-sha", "head_sha": "head-sha", "diff_text": DIFF,
+            "round_num": 1, "runner": self.runner, "now_iso": NOW,
+        }
+        arguments.update(changes)
+        task = arguments.pop("task", managed_task(executor="codex"))
+        return run_critic_review(task, **arguments)
+
+    def claude_envelope(self, **fields):
+        return json.dumps({"type": "result", "result": json.dumps(response_payload()),
+                           "modelUsage": {"claude-sonnet-5-5": {}}, **fields})
+
+    def test_claude_reported_cost_is_carried_on_the_report(self):
+        self.runner.return_value.stdout = self.claude_envelope(total_cost_usd=0.42)
+        report = self.run_review()
+        self.assertIsInstance(report, MeteredCriticReport)
+        self.assertIsInstance(report, CriticReport)
+        self.assertEqual((report.cost_usd, report.cost_status), (0.42, "reported"))
+        self.assertNotIn("cost_usd", report.to_dict(), "metering never changes stored reviews")
+
+    def test_claude_usage_tokens_are_estimated(self):
+        self.runner.return_value.stdout = self.claude_envelope(usage={"input_tokens": 1000000, "output_tokens": 0})
+        report = self.run_review()
+        self.assertEqual(report.cost_status, "estimated")
+        self.assertAlmostEqual(report.cost_usd, 3.0)
+
+    def test_claude_without_cost_or_usage_is_unknown(self):
+        for fields in ({}, {"total_cost_usd": None}, {"usage": {}}):
+            with self.subTest(fields=fields):
+                self.runner.return_value.stdout = self.claude_envelope(**fields)
+                report = self.run_review()
+                self.assertEqual(report.verdict, "approve")
+                self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
+
+    def test_invalid_reported_cost_passes_through_for_the_loop_to_reject(self):
+        self.runner.return_value.stdout = self.claude_envelope(total_cost_usd=-1.5)
+        report = self.run_review()
+        self.assertEqual((report.cost_usd, report.cost_status), (-1.5, "reported"))
+
+    def test_codex_plain_text_critic_cost_is_unknown_not_guessed(self):
+        report = self.run_review(task=managed_task(executor="claude"))
+        self.assertEqual(report.reviewer, "codex")
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
+
+    def test_unmetered_codex_critic_blocks_merge_under_a_spend_cap(self):
+        from ocx.loop_engine import GoalEnvelope, LoopTaskSpec, run_unattended_loop
+
+        envelope = GoalEnvelope(
+            goal_id="codex-cost", title="t", project="p", repo_root="/tmp/p", wave_branch="wave/codex-cost",
+            base_sha="abc1234", spend_cap_usd=0.5, wall_clock_sec=3600.0, max_fix_rounds=2,
+            max_consecutive_failures=3, hook_set_hash="h",
+            tasks=(LoopTaskSpec(task_id="task-001", goal="g", allowed_paths=("module.py",), acceptance_cmd="true"),),
+        )
+        merges = []
+
+        def critic_fn(spec, round_num):
+            report = self.run_review(task=managed_task(executor="claude"))
+            return {"verdict": report.verdict, "cost_usd": report.cost_usd, "cost_status": report.cost_status}
+
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(SQLITE_DDL)
+        result = run_unattended_loop(
+            conn, envelope,
+            worker_fn=lambda spec, r, fb: {"exit_code": 0, "tree_hash": "t", "cost_usd": 0.0},
+            verify_fn=lambda spec: {"passed": True}, critic_fn=critic_fn,
+            merge_fn=lambda spec, branch: merges.append(spec.task_id) or (True, "merged"),
+        )
+        self.assertEqual(result["status"], "stopped_unknown_cost")
+        self.assertEqual(merges, [])
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_reviews_that_never_ran_a_model_cost_zero(self):
+        refused = self.run_review(task=managed_task(executor="claude"), reviewer="claude", enforce_opposite_vendor=True)
+        self.assertEqual(refused.verdict, "error")
+        self.assertEqual((refused.cost_usd, refused.cost_status), (0.0, "zero_fixture"))
+        too_large = self.run_review(max_diff_chars=10)
+        self.assertEqual((too_large.cost_usd, too_large.cost_status), (0.0, "zero_fixture"))
+        self.runner.side_effect = FileNotFoundError("claude")
+        missing = self.run_review()
+        self.assertEqual((missing.cost_usd, missing.cost_status), (0.0, "zero_fixture"))
+
+    def _fallback_runs(self, first_stdout, *, second_stdout=None, **kwargs):
+        second = second_stdout if second_stdout is not None else self.claude_envelope(total_cost_usd=0.2)
+        self.runner.side_effect = [
+            subprocess.CompletedProcess([], 1, first_stdout, "unknown model"),
+            subprocess.CompletedProcess([], 0, second, ""),
+        ]
+        return self.run_review(reviewer="claude", model="sonnet", **kwargs)
+
+    def test_first_attempt_is_guarded_before_any_model_fallback(self):
+        from ocx.loop_engine import attempt_cost_refusal
+
+        def guard(cost, status):
+            return attempt_cost_refusal(cost, status, spend_cap_usd=0.5)
+
+        cases = {
+            "unknown": ("", (None, "unknown")),
+            "negative": ('{"total_cost_usd": -1.0}', (-1.0, "reported")),
+            "over_cap": ('{"total_cost_usd": 2.0}', (2.0, "reported")),
+        }
+        for name, (first, expected) in cases.items():
+            with self.subTest(case=name):
+                self.runner.reset_mock()
+                report = self._fallback_runs(first, fallback_cost_guard=guard)
+                self.assertEqual(self.runner.call_count, 1, "attempt 2 must never launch")
+                self.assertEqual(report.verdict, "error")
+                self.assertIn("fallback not launched", report.summary)
+                self.assertEqual((report.cost_usd, report.cost_status), expected)
+        self.runner.reset_mock()
+        report = self._fallback_runs('{"total_cost_usd": NaN}', fallback_cost_guard=guard)
+        self.assertEqual(self.runner.call_count, 1)
+        self.assertNotEqual(report.cost_usd, report.cost_usd)  # NaN is carried for the loop to reject
+
+    def test_disabled_fallback_never_launches_a_second_process(self):
+        report = self._fallback_runs('{"total_cost_usd": 0.1}', allow_model_fallback=False)
+        self.assertEqual(self.runner.call_count, 1)
+        self.assertEqual(report.verdict, "error")
+        self.assertEqual((report.cost_usd, report.cost_status), (0.1, "reported"))
+
+    def test_allowed_fallback_sums_every_attempt(self):
+        report = self._fallback_runs('{"total_cost_usd": 0.1}')
+        self.assertEqual(self.runner.call_count, 2)
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual(report.cost_status, "reported")
+        self.assertAlmostEqual(report.cost_usd, 0.3)
+
+    def test_unknown_first_attempt_keeps_the_review_cost_unknown(self):
+        report = self._fallback_runs("")
+        self.assertEqual(self.runner.call_count, 2)
+        self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
+
+    def test_timed_out_review_cost_is_unknown(self):
+        self.runner.side_effect = subprocess.TimeoutExpired(["claude"], 1)
+        report = self.run_review()
+        self.assertEqual(report.verdict, "error")
+        self.assertEqual((report.cost_usd, report.cost_status), (None, "unknown"))
 
 
 class ReviewContextTests(unittest.TestCase):
