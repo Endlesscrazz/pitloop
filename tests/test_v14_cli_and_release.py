@@ -442,6 +442,18 @@ class RunMcpAllowlistTests(CliBase):
 
 
 class VersionTests(unittest.TestCase):
+    def test_version_reports_the_module_checkout_from_another_directory(self):
+        import ocx
+
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            for prog in ("pitloop", "ocx"):
+                output = subprocess.check_output(
+                    [sys.executable, "-B", "-m", prog + ".cli", "--version"],
+                    env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=tmp, text=True,
+                )
+                self.assertEqual(output.strip(), f"{prog} {ocx.__version__} (development checkout {revision})")
+
     def test_versions_are_synchronized_and_at_least_1_4_0(self) -> None:
         import ocx
         import pitloop

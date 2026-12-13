@@ -2,12 +2,14 @@
 
 # Pitloop
 
-**One zero-dependency control plane for multi-harness coding agents.**
+**Your engineering workflow. Any coding agent.**
 
-Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini CLI** across isolated git worktrees and containers with deterministic merge gates, opposite-vendor review, hot-swappable models, and bounded unattended wave loops.
+Pitloop coordinates coding tasks in Git worktrees. It checks candidate commits, records each reviewer’s model provider and blocks stale approvals.
+Support varies by [harness and operation](docs/CAPABILITIES.md).
+Our **target** is ten verified changes for one task's attention.
 
 [![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Endlesscrazz/pitloop?color=blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/stable-v1.4.0-blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.4.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20%2B%20SQLite)-2ea043.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -15,6 +17,22 @@ Coordinate **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Gemini
 [Measured Impact](#measured-production-impact-s0--v140) · [Compatibility](#works-without-ghostty-or-herdr) · [Quickstart](#quickstart) · [How It Works](#how-it-works) · [Commands](#command-reference) · [Roadmap](PLAN.md)
 
 </div>
+
+## Quickstart
+
+Try the [offline demo](examples/cross-harness-demo/) from a preview checkout with Git and Python 3.11+.
+To get the checkout, run `git clone https://github.com/Endlesscrazz/pitloop.git` and `cd pitloop`.
+From the repository root, run this command offline.
+
+```bash
+PYTHONPATH=src python3 -B examples/cross-harness-demo/demo.py
+```
+
+A Gemini stub writes 3. A Claude stub uses the failure report to write 2.
+A Codex stub approves the commit. The demo advances the branch and Pitloop refuses that approval.
+After fresh checks, expect `PASS wave/demo=2 main=1` and `PASS clean: zero worker worktrees`.
+The demo uses temporary files, no keys and no live agents. The demo and `--version` are preview features.
+MCP delegation blocks its stream. Unattended loops omit automatic lessons.
 
 ---
 
@@ -51,10 +69,10 @@ Pitloop is **terminal-agnostic**. Every core workflow (`init`, `cut`, `run`, `ve
 
 | Execution Mode | Requirements | Best For |
 |---|---|---|
-| **`--backend subprocess`** (default for `loop start --execute`) | Python 3.11+ + any agent CLI | Headless unattended waves, CI, SSH, any terminal |
-| **`--backend inplace`** | Python 3.11+ + any agent CLI | Interactive work in your current terminal or `tmux` pane |
+| **`--backend subprocess`** (default for `loop start --execute`) | Python 3.11+ + a configured worker | Headless unattended waves, CI, SSH, any terminal |
+| **`--backend inplace`** | Python 3.11+ + a configured worker | Interactive work in your current terminal or `tmux` pane |
 | **`--backend container`** | Docker / OrbStack | Sandboxed builds & isolated dependencies |
-| **TOML Harness Manifests** (`harnesses/*.toml`) | Any CLI (Aider, OpenCode, Goose, Ollama) | Adding custom/local models with zero Python code |
+| **TOML Harness Manifests** (`harnesses/*.toml`) | Enabled manifest (Aider, OpenCode, Goose, Ollama) | Adding custom/local models with zero Python code |
 | **Optional: `--pool` / `jump` / `tell`** | Ghostty + Herdr | Visual multi-pane parallel executor fleets |
 
 Starter presets ship for `tmux`, `headless`, and `herdr` runtimes via `pitloop profile init <dir> --preset solo|team|fleet --runtime headless|tmux|herdr`.
@@ -76,21 +94,12 @@ Running parallel coding agents breaks in predictable ways. Pitloop enforces the 
 
 ---
 
-## Quickstart
+## Stable install and manual tutorial
 
-### 1. Install
-
-```bash
-uv tool install git+https://github.com/Endlesscrazz/pitloop.git
-pitloop --help
-```
-
-Or install from a local clone:
+### 1. Install v1.4.0
 
 ```bash
-git clone https://github.com/Endlesscrazz/pitloop.git
-cd pitloop
-uv tool install .
+uv tool install git+https://github.com/Endlesscrazz/pitloop.git@v1.4.0
 pitloop --help
 ```
 
@@ -106,7 +115,7 @@ pitloop profile init ./my-profile --preset solo --home "$HOME" --apply
 `template_only`: they are not compiled into runtime configuration. Runtime installation reports models, rules, and skills
 separately when the source profile includes them. Existing `profile.toml` is preserved unless you pass `--force`.
 
-For a complete manual example, create a small repository. Git must have your name and email configured.
+This manual example needs a Git identity and a configured critic. Its target test fails until you set `VALUE` to 2.
 
 ```bash
 mkdir pitloop-demo
@@ -121,22 +130,22 @@ import unittest
 from app import VALUE
 
 class ValueTests(unittest.TestCase):
-    def test_positive(self):
-        self.assertGreater(VALUE, 0)
+    def test_target(self):
+        self.assertEqual(VALUE, 2)
 PYTEST
 git add .gitignore app.py tests/test_app.py REVIEW.md
 git commit -m "Add demo app and test"
 REPO_ROOT="$PWD"
 
 pitloop cut add-value --repo . --project demo --goal "Set the demo value to 2" --tier 2 \
-  --allow app.py --allow tests/test_app.py \
+  --allow app.py \
   --worktree "$REPO_ROOT/.claude/worktrees/add-value" \
-  --acceptance "python3 -m unittest discover -s tests"
+  --acceptance "python3 -B -m unittest discover -s tests"
 
 # Enter the worktree printed by cut (the explicit path above).
 cd "$REPO_ROOT/.claude/worktrees/add-value"
 printf 'VALUE = 2\n' > app.py
-python3 -m unittest discover -s tests
+python3 -B -m unittest discover -s tests
 git diff
 git add app.py
 git commit -m "Set demo value to 2"
@@ -156,15 +165,10 @@ Tier 1 skips the AI critic after deterministic verification. Tier 2 allows two r
 A lower configured cap still applies. Tier 2/3 review needs a working critic harness; fix blockers and commit before retrying.
 `clean --into main` verifies merge ancestry. It does not perform the merge.
 
-### 3. Run a Bounded Unattended Wave (Dry-Run First)
+### 3. Optional unattended waves (preview)
 
-```bash
-# Validate spend cap, active wall clock, and wave DAG without launching workers
-pitloop loop start --goal goal.toml --spend 15 --hours 6 --dry-run
-
-# Run it (workers run as supervised subprocesses; isolation = "container" is refused)
-pitloop loop start --goal goal.toml --spend 15 --hours 6 --hook ~/.claude/settings.json --execute  # --hook-paths is an alias
-```
+Prepare your own [wave goal and budget](docs/moonshot/05-unattended-loop.md) before using `loop start`.
+Run with `--dry-run` first. Execution requires configured workers and uses subprocesses.
 
 `--spend` is an inter-operation stop threshold, not a hard billing ceiling. Pitloop checks reported or estimated
 usage before each next task, retry, critic call, or merge. It cannot cap one provider turn that is already running,
@@ -275,7 +279,7 @@ TMPD=$(mktemp -d)
 PYTHONPATH=src XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
   OCX_DB_PATH="$TMPD/ocx.db" OCX_STATE_PATH="$TMPD/state.json" \
   OCX_DIAGNOSTICS_PATH="$TMPD/diag.jsonl" OCX_MODELS_PATH="$TMPD/models.toml" \
-  python3 -m unittest discover -s tests -p 'test_*.py'
+  python3 -B -m unittest discover -s tests -p 'test_*.py'
 rm -rf "$TMPD"
 
 # Claude Code mod formatter suite (359 tests, Node 22.18+ / 24+)

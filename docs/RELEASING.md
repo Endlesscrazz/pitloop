@@ -22,12 +22,15 @@ The workflow uses no long-lived PyPI token.
 Without the secret, the workflow skips the tap update.
 
 ## Release steps
-1. Set the same version in all of these files and merge to `main`:
-   - `pyproject.toml`
-   - `src/pitloop/__init__.py`
-   - `src/ocx/__init__.py`
-   - `PLAN.md` (Current Release and Shipped heading)
-   - `README.md` (any version mention)
+1. After the freeze, set `project.version` once in `pyproject.toml`. Update the stable links
+   in README and the shipped section in PLAN. Merge to `main`. Both Python packages
+   read installed metadata and fall back to the checkout’s project file.
+   During the freeze, preview builds and the stable tag share version 1.4.0.
+   Use `pitloop --version` on preview builds. A development checkout reports HEAD.
+   The CI wheel reports its embedded revision. Git installs with direct URL metadata report the requested ref and commit.
+   Other builds report a SHA-256 digest of the installation RECORD.
+   That digest identifies local files and cannot prove tag provenance. Check the tag and published artifact checksum
+   before treating a build as a release.
 2. Tag and push: `git tag v<version> && git push origin v<version>`.
 3. The workflow then:
    - checks the tag equals `v<version>` from `pyproject.toml`;

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
+from ocx import __version__
 from ocx.cli import main
 
-__version__ = "1.4.0"
 __all__ = ["__version__", "main"]

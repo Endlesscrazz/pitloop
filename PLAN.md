@@ -1,6 +1,6 @@
 # Pitloop Roadmap & Delivery Plan
 
-**Current Release:** `v1.4.0` on `main` (MIT, public at `Endlesscrazz/pitloop`; CI matrix is Linux & macOS across Python 3.11–3.13 + Node 24).
+**Current Release:** `v1.4.0` is the stable tag. CI covers Linux and macOS with Python 3.11–3.13 and Node 24.
 
 This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
 
@@ -73,21 +73,26 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ---
 
+## Preview on main
+
+Releases v1.0–v1.4 shipped. Wave A hardening is complete, including commit-bound admission,
+provider identity, lesson delivery reporting and unattended loop safeguards.
+The [offline demo](examples/cross-harness-demo/) and [capability matrix](docs/CAPABILITIES.md)
+cover B1. The release freeze stays active through B1 and the C1a benchmark audit.
+Keep the package version at 1.4.0 during the freeze.
+
 ## Next Milestones
 
-### `v1.5.0` — Closed Self-Learning Loop, Shared Middleware, Tmux Parity & Public Distribution
-1. **Piece 1 + 2 — Closed Self-Learning Loop & Shared Middleware (`v15-p1-self-learning-and-middleware`):**
-   - Extract shared `src/ocx/middleware.py` used by both `cli.py` (`cut`) and `mcp_server.py` (`pitloop_dispatch`), eliminating duplicated auto-injection logic.
-   - Persist `injected_lesson_ids` on tasks (`tasks` schema migration), stamp `last_triggered_at` on default-on injection (`record_trigger=True`), and attribute `catch_count` when a task passes review cleanly without recurring an injected lesson's canonical blocker category.
-   - Add `pitloop learn --list [--status all|proposed|approved|dismissed|retired]` and scope overrides (`--repo`, `--domain`, `--path-glob`, including clearing with `""`) on `pitloop learn --approve`.
-   - Fold in 2 review-hardening notes from `session-identity-at-birth`: fail-open `record_session_identity` (never drop SessionStart banner on read-only state dir; skip persisting when `cfg.hooks.enabled` is false) and `.strip()` `workspace.project_dir`.
-2. **Piece 3 — First-Class `TmuxBackend` (`v15-p2-tmux-backend`):**
-   - Implement `TmuxBackend(RuntimeBackend)` in `src/ocx/backends.py` (wire `--backend tmux` in `select_backend` to match `topology_presets.py` `solo`/`team` presets), forwarding `OCX_*` / `PITLOOP_*` env vars and probing pane liveness.
-   - Add tmux planner wake-up in `src/ocx/hooks.py` (`tmux send-keys` when `planner_pane_id` starts with `%`).
-3. **Piece 4 — Public Distribution (`v15-p3-release-distribution`):**
-   - Add `.github/workflows/release.yml` on `v*` tags using PyPI Trusted Publishing (OIDC, zero long-lived tokens) so users can install via `uv tool install pitloop`.
-   - Publish `Endlesscrazz/homebrew-tap` (`Formula/pitloop.rb`) with automated tag bump so users can run `brew install Endlesscrazz/tap/pitloop`.
-   - Point local developer launchers (`pitloop`, `ocx2`) exclusively to this repo once active sessions are idle.
+### `v1.5.0` — Release after the freeze
+
+Validate the shared learning middleware, tmux backend and release automation before tagging.
+Confirm publication and tap availability before recommending registry installs.
+
+### `v1.6.0` — Background delegation
+
+Prioritize independent work while a delegate runs. Today a held delegate blocks both ping and
+the next delegation on its MCP stream. Keep the [offline control](tests/test_cross_harness_demo.py)
+as a baseline when changing that behavior.
 
 ### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.

@@ -428,6 +428,14 @@ def _apply_auto_mw_on_cut(machine: Any, **kwargs: Any) -> dict[str, Any]:
     )
 
 
+class _Version(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        from . import __version__, build_identity
+
+        print(f"{parser.prog} {__version__} ({build_identity()})")
+        parser.exit()
+
+
 def _parser(prog: str | None = None) -> argparse.ArgumentParser:
     effective_prog = prog or "ocx"
     is_pitloop = effective_prog == "pitloop"
@@ -452,6 +460,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             else argparse.HelpFormatter
         ),
     )
+    parser.add_argument("--version", action=_Version, nargs=0, help="Show version and build identity")
     _add_paths(parser)
     parser.add_argument(
         "-P", "--workspace-profile", "--profile", dest="workspace_profile", default=None, metavar="NAME",

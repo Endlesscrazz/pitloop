@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -149,8 +150,10 @@ class BuildTests(unittest.TestCase):
         self.assertIsNotNone(shutil.which("uv"), "uv is required to run this test")
         out = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, out, True)
+        env = os.environ.copy()
+        env.setdefault("UV_CACHE_DIR", str(out / "cache"))
         res = subprocess.run(
-            ["uv", "build", "--out-dir", str(out)],
+            ["uv", "build", "--out-dir", str(out)], env=env,
             cwd=ROOT, capture_output=True, text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -159,6 +162,24 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(len(list(out.glob("pitloop-*.tar.gz"))), 1)
         with zipfile.ZipFile(wheels[0]) as zf:
             self.assertTrue(any(n.startswith("pitloop/") for n in zf.namelist()))
+            installed = out / "installed"
+            zf.extractall(installed)
+        # An unstamped archive still carries its own installation identity.
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        record, = installed.glob("*.dist-info/RECORD")
+        digest = hashlib.sha256(record.read_bytes()).hexdigest()
+
+        def installed_version():
+            return subprocess.check_output(
+                [sys.executable, "-B", "-S", "-m", "pitloop", "--version"],
+                env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, cwd=installed, text=True,
+            ).strip()
+
+        self.assertEqual(installed_version(), f"pitloop {version} (installed RECORD sha256={digest})")
+        for ref, kind in (("main", "development"), (f"v{version}", "release")):
+            vcs = {"vcs": "git", "requested_revision": ref, "commit_id": "a" * 40}
+            record.with_name("direct_url.json").write_text(json.dumps({"vcs_info": vcs}))
+            self.assertEqual(installed_version(), f"pitloop {version} ({kind} ref {ref} {'a' * 40})")
 
 
 if __name__ == "__main__":
