@@ -2177,9 +2177,7 @@ class R5McpParallelStaleTests(_McpGateBase):
 class R6OwnershipFailsClosedTests(_GateCase):
     """Item 1: no exclusive receipt ownership means no publication."""
 
-    def test_read_only_lock_file_fails_publication_closed(self) -> None:
-        if os.geteuid() == 0:
-            self.skipTest("root ignores file permissions")
+    def test_unopenable_lock_path_fails_publication_closed(self) -> None:
         wt = self.cut("t1", tier=1)
         self.commit(wt, "a.py")
         self.assertEqual(self.verify("t1")[0], 0)
@@ -2188,13 +2186,16 @@ class R6OwnershipFailsClosedTests(_GateCase):
         lock = wt.parent / "t1.receipt.json.lock"
         self.assertTrue(lock.is_file())
         before = (receipt.read_bytes(), sidecar.read_bytes())
-        lock.chmod(0o444)  # the receipt directory itself stays writable
-        self.addCleanup(lock.chmod, 0o644)
+        # A directory at the lock path makes open(lock, "a+b") raise IsADirectoryError (an
+        # OSError) deterministically, even as root; the receipt directory stays writable.
+        lock.unlink()
+        lock.mkdir()
         self.commit(wt, "b.py")
         code, _, err = self.verify("t1")
         self.assertNotEqual(code, 0)
         self.assertIn("kept as a failed, blocking result", err)
-        self.assertIn("Permission", err)
+        self.assertIn("IsADirectoryError", err)
+        self.assertTrue(lock.is_dir())
         self.assertEqual((receipt.read_bytes(), sidecar.read_bytes()), before)
         latest = self.all_rows("verifications", "t1")[-1]
         self.assertEqual((latest["pending"], latest["superseded"]), (2, 0))
