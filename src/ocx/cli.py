@@ -2384,6 +2384,14 @@ def _run(arguments: argparse.Namespace) -> int:
             validated_arg_model or profile_model or explicit_alias_model or resolved_override_model
             or routed_model or contract_model or adapter.default_model
         )
+        # Expand request aliases and profile names (including user alias remaps from
+        # models.toml) before launch, so the worker is sent, and the task records, the canonical
+        # model ID (e.g. aider 'sonnet' remapped to 'gpt-6.1-sol'), never the raw alias.
+        if isinstance(effective_model, str) and effective_model.strip():
+            try:
+                effective_model = resolve_model_for_harness(adapter.kind, effective_model, custom=run_cfg.harnesses)
+            except ValueError:
+                pass
         run_override_note = (
             run_override.summary()
             if run_override is not None and (
@@ -2527,8 +2535,9 @@ def _run(arguments: argparse.Namespace) -> int:
 
             A backend that supports on_launch confirms right after the process/container
             started and before a blocking backend waits on it (so a running or timed-out
-            worker still counts as dispatched); any other backend is confirmed when launch()
-            returns. A launch that fails before starting never records dispatched.
+            worker still counts as dispatched), and may withhold it when nothing started; any
+            other backend is confirmed when launch() returns. A launch that fails before
+            starting never records dispatched.
             """
             confirmed: list[bool] = []
 
@@ -2542,10 +2551,11 @@ def _run(arguments: argparse.Namespace) -> int:
             except (TypeError, ValueError):
                 accepts = False
             if accepts:
-                launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
-            else:
-                launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
-            on_launch()
+                # The backend owns whether and when the launch is confirmed: one that withholds
+                # on_launch (e.g. docker rejected the startup with 125) is never marked here.
+                return launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
+            launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
+            on_launch()  # no launch hook: confirmed when launch() returns
             return launched
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
@@ -2592,6 +2602,13 @@ def _run(arguments: argparse.Namespace) -> int:
             # The nested in-place run inside the pane may already have recorded the prompt it
             # actually launched; the parent never overwrites that record.
             _mark_dispatched("cli:run:pool", preserve_existing=True)
+            # Likewise for the executed model: if the nested run already recorded a concrete
+            # model during the launch, keep it instead of the parent's pre-launch value.
+            pool_model_record = author_model_record
+            fresh_row = machine.get_task(task.project, task.task_id)
+            nested_model = (getattr(fresh_row, "model", None) or "").strip()
+            if nested_model and nested_model.lower() != "auto" and nested_model != (task.model or "").strip():
+                pool_model_record = nested_model
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -2603,7 +2620,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 herdr_state="working",
                 backend="pool",
                 executor=plan.executor,
-                model=author_model_record,
+                model=pool_model_record,
             )
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),

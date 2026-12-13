@@ -30,8 +30,10 @@ from ocx.critic import review_identity_payload, run_critic_review
 from ocx.adapters import get_adapter
 from ocx.backends import ExecutorPoolBackend, InPlaceBackend, SubprocessBackend
 from ocx.containers import ContainerBackend
-from ocx.schema import LaunchPlan
-from ocx.harness_manifests import HarnessManifestError, _validate_manifest, discover_manifest_specs
+from ocx.schema import ContainerSpec, LaunchPlan
+from ocx.harness_manifests import (
+    HarnessManifestError, _validate_manifest, default_manifest_dirs, discover_manifest_specs,
+)
 from ocx.harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, enabled_harness_names, harness_sends_model, model_provider_from_name,
     parse_custom_harnesses, resolve_enabled_registry, resolve_model_provider, resolve_provider_host,
@@ -1459,48 +1461,91 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
     def real_spawn(self, script: str, *args: str):
         """A popen_fn that really spawns a process in place of 'docker run'."""
         spawned: list[list[str]] = []
+        procs: list = []
 
         def popen(command, **kwargs):
             spawned.append(list(command))
-            return subprocess.Popen([sys.executable, "-B", "-c", script, *args], **kwargs)
+            proc = subprocess.Popen([sys.executable, "-B", "-c", script, *args], **kwargs)
+            procs.append(proc)
+            return proc
+        popen.procs = procs
         return popen, spawned
 
-    def foreground(self, popen, events: list, **launch_kwargs):
-        backend = ContainerBackend(popen_fn=popen, watchdog_fn=lambda *a: None, startup_grace_sec=0.2)
+    def foreground(self, popen, events: list, inspect, **launch_kwargs):
+        backend = ContainerBackend(popen_fn=popen, inspect_fn=inspect, watchdog_fn=lambda *a: None,
+                                   inspect_interval_sec=0.02)
         with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
             return backend.launch(self.container_plan(), task_id="t", wait=True,
                                   on_launch=self.on_launch(events), **launch_kwargs)
 
+    STARTED = "running 2026-12-13T08:00:00.123Z"
+    CREATED = "created 0001-01-01T00:00:00Z"
+
     def test_real_spawn_confirms_while_the_container_runs(self) -> None:
         events: list = []
         popen, spawned = self.real_spawn(WAIT_FOR_SENTINEL, str(self.tmp / "launched"))
-        handle = self.foreground(popen, events)
+        handle = self.foreground(popen, events, lambda name: self.STARTED)
         self.assertEqual(spawned[0][:2], ["docker", "run"])
         self.assertEqual(handle.exit_code, 0, "the container saw the confirmation while running")
         self.assertEqual(len(events), 1)
-        self.assertIsNotNone(events[0][1])
 
-    def test_real_spawn_then_timeout_still_confirms(self) -> None:
+    def test_a_missing_docker_binary_never_confirms(self) -> None:
+        events: list = []
+        with self.assertRaises(Exception):
+            self.foreground(mock.Mock(side_effect=FileNotFoundError("docker")), events, lambda name: self.STARTED)
+        self.assertEqual(events, [])
+
+    def test_slow_startup_rejection_never_confirms(self) -> None:
+        # Docker spends 1.15 s (e.g. pulling) and then exits 125: the container never started.
+        for code in (125, 126, 127):
+            with self.subTest(code=code):
+                events: list = []
+                popen, _ = self.real_spawn(f"import sys, time; time.sleep(1.15); sys.exit({code})")
+                handle = self.foreground(popen, events, lambda name: self.CREATED)
+                self.assertEqual((handle.exit_code, events), (code, []))
+
+    def test_fast_worker_failure_still_confirms(self) -> None:
+        # The container started and its worker exited 1 before inspect could look: dispatched.
+        events: list = []
+        popen, _ = self.real_spawn("import sys; sys.exit(1)")
+        handle = self.foreground(popen, events, lambda name: None)
+        self.assertEqual(handle.exit_code, 1)
+        self.assertEqual(len(events), 1)
+
+    def test_running_container_is_confirmed_before_the_timeout(self) -> None:
+        events: list = []
+        answers = iter([None, self.CREATED])
+        popen, _ = self.real_spawn("import time; time.sleep(30)")
+        alive_at_confirm: list[bool] = []
+        original = self.on_launch(events)
+
+        def on_launch(pid=None):
+            alive_at_confirm.append(popen.procs[0].poll() is None)
+            original(pid)
+
+        backend = ContainerBackend(popen_fn=popen, inspect_fn=lambda name: next(answers, self.STARTED),
+                                   watchdog_fn=lambda *a: None, inspect_interval_sec=0.02)
+        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False), \
+                self.assertRaisesRegex(Exception, "timed out"):
+            backend.launch(self.container_plan(), task_id="t", wait=True, on_launch=on_launch, run_timeout_sec=1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(alive_at_confirm, [True])
+
+    def test_never_started_container_that_times_out_is_not_confirmed(self) -> None:
         events: list = []
         popen, _ = self.real_spawn("import time; time.sleep(30)")
         with self.assertRaisesRegex(Exception, "timed out"):
-            self.foreground(popen, events, run_timeout_sec=1)
-        self.assertEqual(len(events), 1)
-
-    def test_missing_docker_binary_never_confirms(self) -> None:
-        events: list = []
-        with self.assertRaises(Exception):
-            self.foreground(mock.Mock(side_effect=FileNotFoundError("docker")), events)
+            self.foreground(popen, events, lambda name: self.CREATED, run_timeout_sec=1)
         self.assertEqual(events, [])
 
-    def test_docker_startup_rejection_never_confirms(self) -> None:
-        for code in (125, 126, 127, 1):
-            with self.subTest(code=code):
-                events: list = []
-                popen, _ = self.real_spawn(f"import sys; sys.exit({code})")
-                handle = self.foreground(popen, events)
-                self.assertEqual(handle.exit_code, code)
-                self.assertEqual(events, [])
+    def test_inspect_status_parsing(self) -> None:
+        backend = ContainerBackend(inspect_fn=lambda name: name)
+        for raw, started in ((self.STARTED, True), ("exited 2026-12-13T08:00:00Z", True),
+                             ("dead 2026-12-13T08:00:00Z", True), (self.CREATED, False),
+                             ("running 0001-01-01T00:00:00Z", False), ("running", False), ("", False),
+                             ("restarting 2026-12-13T08:00:00Z", False)):
+            with self.subTest(raw=raw):
+                self.assertEqual(backend._container_started(raw), started)
 
     def test_injected_runner_confirms_after_return_unless_rejected(self) -> None:
         for code, confirmed in ((0, True), (7, True), (125, False), (127, False)):
@@ -1635,20 +1680,25 @@ class PoolHarnessDirForwardingTests(_HomeCase):
         old = os.getcwd()
         os.chdir(here)
         self.addCleanup(os.chdir, old)
-        relative = os.pathsep.join(["./harnesses", "", "more/manifests"])
-        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": relative}):
+        # default_manifest_dirs() reads PITLOOP_HARNESS_DIR as ONE directory, so the pane gets
+        # that one directory, absolute; discovery in the pane then sees the same manifests.
+        (here / "harnesses").mkdir()
+        (here / "harnesses" / "zed.toml").write_text(
+            '[harness]\nname = "zed"\nfamily = "zfam"\nexecutable = "zed"\ndefault_model = "m"\n', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": "./harnesses"}):
+            self.assertIn(Path("./harnesses"), default_manifest_dirs())
             env = self.pane_env(self.launch({"PITLOOP_PROFILES_PATH": "./profiles.toml"}))
-        self.assertEqual(env["PITLOOP_HARNESS_DIR"].split(os.pathsep),
-                         [str(here / "harnesses"), str(here / "more" / "manifests")])
+        self.assertEqual(env["PITLOOP_HARNESS_DIR"], str(here / "harnesses"))
         self.assertEqual(env["PITLOOP_PROFILES_PATH"], str(here / "profiles.toml"))
-        for value in (env["PITLOOP_PROFILES_PATH"], *env["PITLOOP_HARNESS_DIR"].split(os.pathsep)):
-            self.assertTrue(os.path.isabs(value), value)
+        os.chdir(self.tmp)  # the pane's own working directory differs
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": env["PITLOOP_HARNESS_DIR"]}):
+            self.assertIn("zed", discover_manifest_specs())
 
     def test_absolute_paths_are_forwarded_unchanged(self) -> None:
-        first, second = self.tmp / "a", self.tmp / "b"
-        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": f"{first}{os.pathsep}{second}"}):
+        first = self.tmp / "a"
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": str(first)}):
             env = self.pane_env(self.launch({"PITLOOP_PROFILES_PATH": str(self.tmp / "p.toml")}))
-        self.assertEqual(env["PITLOOP_HARNESS_DIR"], f"{first}{os.pathsep}{second}")
+        self.assertEqual(env["PITLOOP_HARNESS_DIR"], str(first))
         self.assertEqual(env["PITLOOP_PROFILES_PATH"], str(self.tmp / "p.toml"))
 
 
@@ -1878,6 +1928,243 @@ class McpDispatchFallbackAndExecutorTests(_McpCase):
                     "tier": 2, "dry_run": True, **args,
                 })
                 self.assertFalse(is_error, payload)
+
+
+# --------------------------------------------------------------------------- R4 blockers
+
+
+class _PoolRunCase(_HomeCase):
+    """One repo, a config with bundled Aider, and an in-process 'pitloop run --pool'."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = self.tmp / "prepo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "a.py").write_text("A = 0\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        self.config = self.tmp / "pcfg.json"
+        self.config.write_text(json.dumps({"harnesses": AIDER}), encoding="utf-8")
+        self.db, self.st = self.tmp / "p.db", self.tmp / "p.json"
+        self.env = {"OCX_CONFIG_PATH": str(self.config), "PITLOOP_AUTO_MW": "0"}
+
+    def alias_sonnet_to_gpt(self) -> None:
+        models = self.tmp / "models.toml"
+        write_models_toml(models, '[aliases.aider]\nsonnet = "gpt-6.1-sol"\n')
+        self.env["OCX_MODELS_PATH"] = str(models)
+
+    def cut_and_run(self, task_id: str, pool_cls) -> ManagedTask:
+        code, _, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "cut", task_id, "--repo",
+                                str(self.repo), "--goal", "g", "--allow", "a.py", "--executor", "aider", "--json"],
+                               self.env)
+        self.assertEqual(code, 0, err)
+        with mock.patch.object(ocx_cli, "ExecutorPoolBackend", pool_cls), \
+                mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
+                mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""):
+            code, out, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "run", task_id,
+                                      "--project", "prepo", "--pool", "--json"], self.env)
+        self.assertEqual(code, 0, err + out)
+        with TaskStateMachine(self.db, self.st) as sm:
+            return sm.get_task("prepo", task_id)
+
+    def review(self, task: ManagedTask, reviewer: str | None):
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, codex_stdout("gpt-6.1-sol"), ""))
+        with mock.patch.dict(os.environ, self.env):
+            report = run_critic_review(
+                replace(task, worktree="/nonexistent/wt"), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF,
+                round_num=1, reviewer=reviewer, runner=runner, load_base_rules=False, custom_harnesses=AIDER,
+                available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+            )
+        return report, runner
+
+
+class PoolAliasCanonicalModelTests(_PoolRunCase):
+    """R4-1a: the pool launch sends and records the canonical model, never the raw alias."""
+
+    def recording_pool(self):
+        seen: list = []
+
+        class RecordingPool(FakePool):
+            def launch(self, plan, **_kwargs):
+                seen.append(plan)
+                return SimpleNamespace(pane_id="p-9", message="launched")
+        return RecordingPool, seen
+
+    def test_alias_remap_is_canonicalized_and_review_refuses_codex(self) -> None:
+        self.alias_sonnet_to_gpt()
+        pool, seen = self.recording_pool()
+        task = self.cut_and_run("t-alias", pool)
+        self.assertEqual(seen[0].model, "gpt-6.1-sol")
+        self.assertIn("gpt-6.1-sol", seen[0].argv)
+        self.assertNotIn("sonnet", seen[0].argv)
+        self.assertEqual(task.model, "gpt-6.1-sol")
+        report, runner = self.review(task, "codex")
+        self.assertEqual(report.author_provider, "openai")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("same-vendor critic refused", report.summary)
+        runner.assert_not_called()
+
+    def test_without_the_remap_sonnet_stays_anthropic_and_codex_is_accepted(self) -> None:
+        pool, seen = self.recording_pool()
+        task = self.cut_and_run("t-plain", pool)
+        self.assertEqual(task.model, seen[0].model)
+        report, _ = self.review(task, "codex")
+        self.assertEqual((report.author_provider, report.verdict), ("anthropic", "approve"))
+
+
+class PoolNestedModelTests(_PoolRunCase):
+    """R4-1b: the parent keeps a concrete model the nested in-place run recorded."""
+
+    def test_nested_executed_model_survives_the_parent(self) -> None:
+        db = self.db
+
+        class NestedModelPool(FakePool):
+            def launch(self, plan, *, task_id, **_kwargs):
+                with contextlib.closing(sqlite3.connect(db, timeout=5)) as conn:
+                    conn.execute("UPDATE tasks SET model = ? WHERE task_id = ?", ("gpt-6.1-mini", task_id))
+                    conn.commit()
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        self.assertEqual(self.cut_and_run("t-nested", NestedModelPool).model, "gpt-6.1-mini")
+
+    def test_parent_records_its_model_when_the_nested_run_wrote_none(self) -> None:
+        self.assertEqual(self.cut_and_run("t-quiet", FakePool).model, "sonnet")
+
+    def test_nested_auto_is_not_treated_as_a_concrete_model(self) -> None:
+        db = self.db
+
+        class NestedAutoPool(FakePool):
+            def launch(self, plan, *, task_id, **_kwargs):
+                with contextlib.closing(sqlite3.connect(db, timeout=5)) as conn:
+                    conn.execute("UPDATE tasks SET model = 'auto' WHERE task_id = ?", (task_id,))
+                    conn.commit()
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        self.assertEqual(self.cut_and_run("t-auto", NestedAutoPool).model, "sonnet")
+
+
+class CliContainerDispatchTests(_HomeCase):
+    """R4-2: a backend that withholds on_launch is never marked dispatched by the CLI."""
+
+    def run_container(self, task_id: str, docker_exit: int) -> dict:
+        repo = self.tmp / f"crepo-{task_id}"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "a.py").write_text("A = 0\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "init")
+        config = self.tmp / "ccfg.json"
+        config.write_text(json.dumps({"harnesses": {"probe": {
+            "family": "pf", "executable": "probe-worker", "default_model": "gpt-6.1-sol",
+            "argv_template": ["{prompt_file}", "{model}"]}}}), encoding="utf-8")
+        db, st = self.tmp / f"{task_id}.db", self.tmp / f"{task_id}.json"
+        env = {"OCX_CONFIG_PATH": str(config), "PITLOOP_AUTO_MW": "0"}
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", task_id, "--repo", str(repo),
+                                  "--goal", "g", "--allow", "a.py", "--executor", "probe", "--json"], env)
+        self.assertEqual(code, 0, err)
+        prompt = Path(json.loads(out)["prompt_path"])
+
+        main_runs: list[list[str]] = []
+
+        def docker(command, **_kwargs):
+            if command[:2] == ["docker", "run"] and "--name" in command:
+                main_runs.append(list(command))
+                return subprocess.CompletedProcess(command, docker_exit, "", "docker: rejected" if docker_exit else "")
+            return subprocess.CompletedProcess(command, 0, "/usr/local/bin/probe-worker\n", "")
+
+        real = ContainerBackend
+
+        def factory(spec=None, **kwargs):
+            image_spec = replace(spec or ContainerSpec(), image="ocx-worker:local")  # passes the image check
+            return real(image_spec, **{**kwargs, "runner": docker, "which": lambda exe: "/usr/bin/docker",
+                                       "watchdog_fn": lambda *a: None})
+
+        with mock.patch.object(ocx_cli, "ContainerBackend", factory), \
+                mock.patch("ocx.containers._confirm_container_stopped", return_value=True):
+            run_cli(["--db", str(db), "--state-out", str(st), "run", task_id, "--project", repo.name,
+                     "--backend", "container", "--wait", "--json"], env)
+        self.assertEqual(len(main_runs), 1, "the container run itself was attempted")
+        return middleware.read_delivery_record(prompt)["dispatched"]
+
+    def test_docker_exit_125_leaves_dispatched_false(self) -> None:
+        record = self.run_container("t125", 125)
+        self.assertFalse(record["dispatched"])
+        self.assertIsNone(record["prompt_sha256"])
+
+    def test_a_started_container_is_dispatched(self) -> None:
+        record = self.run_container("t0", 0)
+        self.assertTrue(record["dispatched"])
+        self.assertEqual(record["launcher"], "cli:run:container")
+
+
+class DeliveryRecordLockTests(unittest.TestCase):
+    """R4-4: the read-check-write in mark_dispatched is atomic across writers."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prompt = Path(tmp.name) / "t.prompt.md"
+        self.prompt.write_text("# Task A\n", encoding="utf-8")
+        middleware.write_delivery_record(self.prompt, middleware.build_delivery_stages(
+            enabled=True, matched=[], render={"prompt_sha256": "a" * 64}, recorded=[],
+            prompt_path=self.prompt, surface="test"))
+
+    def test_parent_read_then_worker_write_never_loses_the_worker_fingerprint(self) -> None:
+        import threading
+
+        parent_read, worker_done = threading.Event(), threading.Event()
+        real_read = middleware.read_delivery_record
+        parent_thread: list = []
+
+        def read(prompt_path):
+            record = real_read(prompt_path)
+            if parent_thread and threading.current_thread() is parent_thread[0]:
+                parent_read.set()
+                # Give the worker every chance to write inside the parent's read-check-write.
+                worker_done.wait(timeout=0.5)
+            return record
+
+        def parent() -> None:
+            middleware.mark_dispatched(self.prompt, launcher="cli:run:pool", prompt_sha256="a" * 64,
+                                       preserve_existing=True)
+
+        def worker() -> None:
+            parent_read.wait(timeout=5)
+            middleware.mark_dispatched(self.prompt, launcher="cli:run:inplace", prompt_sha256="b" * 64)
+            worker_done.set()
+
+        with mock.patch.object(middleware, "read_delivery_record", side_effect=read):
+            threads = [threading.Thread(target=parent), threading.Thread(target=worker)]
+            parent_thread.append(threads[0])
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        record = real_read(self.prompt)["dispatched"]
+        self.assertEqual(record["prompt_sha256"], "b" * 64)
+        self.assertFalse(record["matches_rendered"])
+        self.assertEqual(record["launcher"], "cli:run:inplace")
+
+    def test_lock_is_exclusive_across_independent_handles(self) -> None:
+        import threading
+
+        entered: list[str] = []
+        with middleware.delivery_record_lock(self.prompt):
+            thread = threading.Thread(target=lambda: (middleware.write_delivery_record(self.prompt, {"x": 1}),
+                                                      entered.append("writer")))
+            thread.start()
+            thread.join(timeout=0.3)
+            self.assertEqual(entered, [], "a writer must wait while the lock is held")
+        thread.join(timeout=5)
+        self.assertEqual(entered, ["writer"])
+        self.assertEqual(middleware.read_delivery_record(self.prompt), {"x": 1})
+
+    def test_lock_degrades_to_no_lock_without_fcntl(self) -> None:
+        with mock.patch.dict(sys.modules, {"fcntl": None}):
+            with middleware.delivery_record_lock(self.prompt):
+                self.assertTrue(middleware.write_delivery_record(self.prompt, {"y": 2}))
+        self.assertEqual(middleware.read_delivery_record(self.prompt), {"y": 2})
 
 
 class StripAutoContextTests(unittest.TestCase):

@@ -186,17 +186,55 @@ def build_delivery_stages(
     }
 
 
-def write_delivery_record(prompt_path: Path, stages: dict[str, Any], *, diagnostic: Any = None) -> bool:
-    """Persist the delivery stages beside the prompt. Fail-open."""
+@contextlib.contextmanager
+def delivery_record_lock(prompt_path: Path):
+    """Hold an exclusive lock on <delivery record>.lock for a read-check-write section.
+
+    Every writer of the delivery record (the cut, MCP, the pool parent, the nested in-place
+    worker) takes it, across processes and threads. Where fcntl or the lock file is not
+    available it degrades to no lock (fail-open, like the record itself).
+    """
+    handle = None
+    try:
+        import fcntl
+
+        lock_path = delivery_record_path(prompt_path)
+        lock_path = lock_path.with_name(lock_path.name + ".lock")
+        handle = open(lock_path, "a+b")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if handle is not None:
+            handle.close()
+        handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+
+def _write_delivery_record_unlocked(prompt_path: Path, stages: dict[str, Any], *, diagnostic: Any = None) -> bool:
     try:
         target = delivery_record_path(prompt_path)
-        tmp = target.with_name(target.name + ".tmp")
+        # A per-writer temp name: two writers never share (or clobber) one temp file.
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(stages, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, target)
         return True
     except Exception as exc:
         _auto_mw_diagnostic("auto_mw_delivery_write_error", f"{type(exc).__name__}: {exc}", diagnostic=diagnostic)
         return False
+
+
+def write_delivery_record(prompt_path: Path, stages: dict[str, Any], *, diagnostic: Any = None) -> bool:
+    """Persist the delivery stages beside the prompt, under the record lock. Fail-open."""
+    with delivery_record_lock(prompt_path):
+        return _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
 
 
 def read_delivery_record(prompt_path: Path) -> dict[str, Any] | None:
@@ -221,39 +259,51 @@ def mark_dispatched(
     record (fingerprint, matches_rendered, time, launcher); it only appends to relaunches.
     """
     try:
-        sent = Path(dispatched_prompt) if dispatched_prompt is not None else prompt_path
-        stages = read_delivery_record(prompt_path) or {
-            "surface": None, "enabled": None, "matched": None, "rendered": None, "recorded": None,
-            "model_ack": MODEL_ACK_UNKNOWN, "prompt_path": str(prompt_path),
-        }
-        sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
-        rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
-        previous = stages.get("dispatched") or {}
-        if previous.get("dispatched") is True and (preserve_existing or previous.get("prompt_sha256") == sent_sha):
-            # Already dispatched. preserve_existing (the pool parent, MCP's fallback) never
-            # rewrites the record: the nested in-place worker that actually ran the prompt is
-            # the single writer of its fingerprint, even if the prompt changed meanwhile.
-            # The same prompt dispatched again is also kept. Only the relaunch is noted.
-            relaunches = list(previous.get("relaunches") or [])
-            relaunches.append({"at": _utc_now(), "launcher": launcher})
-            stages["dispatched"] = {**previous, "relaunches": relaunches}
-            stages["model_ack"] = MODEL_ACK_UNKNOWN
-            write_delivery_record(prompt_path, stages, diagnostic=diagnostic)
-            return stages
-        stages["dispatched"] = {
-            "dispatched": True,
-            "at": _utc_now(),
-            "launcher": launcher,
-            "prompt_path": str(sent),
-            "prompt_sha256": sent_sha,
-            "matches_rendered": (sent_sha == rendered_sha) if rendered_sha else None,
-        }
-        stages["model_ack"] = MODEL_ACK_UNKNOWN
-        write_delivery_record(prompt_path, stages, diagnostic=diagnostic)
-        return stages
+        with delivery_record_lock(prompt_path):
+            return _mark_dispatched_locked(
+                prompt_path, dispatched_prompt=dispatched_prompt, launcher=launcher,
+                prompt_sha256=prompt_sha256, diagnostic=diagnostic, preserve_existing=preserve_existing,
+            )
     except Exception as exc:
         _auto_mw_diagnostic("auto_mw_dispatch_mark_error", f"{type(exc).__name__}: {exc}", diagnostic=diagnostic)
         return None
+
+
+def _mark_dispatched_locked(
+    prompt_path: Path, *, dispatched_prompt: Path | None, launcher: str, prompt_sha256: str | None,
+    diagnostic: Any, preserve_existing: bool,
+) -> dict[str, Any] | None:
+    """The whole read -> preserve check -> write section; the caller holds the record lock."""
+    sent = Path(dispatched_prompt) if dispatched_prompt is not None else prompt_path
+    stages = read_delivery_record(prompt_path) or {
+        "surface": None, "enabled": None, "matched": None, "rendered": None, "recorded": None,
+        "model_ack": MODEL_ACK_UNKNOWN, "prompt_path": str(prompt_path),
+    }
+    sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
+    rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
+    previous = stages.get("dispatched") or {}
+    if previous.get("dispatched") is True and (preserve_existing or previous.get("prompt_sha256") == sent_sha):
+        # Already dispatched. preserve_existing (the pool parent, MCP's fallback) never
+        # rewrites the record: the nested in-place worker that actually ran the prompt is
+        # the single writer of its fingerprint, even if the prompt changed meanwhile.
+        # The same prompt dispatched again is also kept. Only the relaunch is noted.
+        relaunches = list(previous.get("relaunches") or [])
+        relaunches.append({"at": _utc_now(), "launcher": launcher})
+        stages["dispatched"] = {**previous, "relaunches": relaunches}
+        stages["model_ack"] = MODEL_ACK_UNKNOWN
+        _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
+        return stages
+    stages["dispatched"] = {
+        "dispatched": True,
+        "at": _utc_now(),
+        "launcher": launcher,
+        "prompt_path": str(sent),
+        "prompt_sha256": sent_sha,
+        "matches_rendered": (sent_sha == rendered_sha) if rendered_sha else None,
+    }
+    stages["model_ack"] = MODEL_ACK_UNKNOWN
+    _write_delivery_record_unlocked(prompt_path, stages, diagnostic=diagnostic)
+    return stages
 
 
 def _auto_mw_budget_ms() -> float:
