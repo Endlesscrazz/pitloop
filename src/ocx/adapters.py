@@ -189,6 +189,15 @@ class HarnessAdapter(ABC):
         """Return the model used when the contract has no override."""
         raise NotImplementedError
 
+    @property
+    def sends_model(self) -> bool:
+        """Whether the launch plan actually passes the model to the CLI (built-ins always do).
+
+        When False, plan.model is only pitloop's label: the CLI runs whatever model it is
+        configured with, so identity checks must treat the executed model as unknown.
+        """
+        return True
+
     @abstractmethod
     def build_launch_plan(
         self,
@@ -433,6 +442,12 @@ class CustomHarnessAdapter(HarnessAdapter):
     @property
     def default_model(self) -> str:
         return self._default_model
+
+    @property
+    def sends_model(self) -> bool:
+        if not self._spec.argv_template:
+            return True  # the plain form appends --model itself
+        return any("{model}" in tok for tok in self._spec.argv_template)
 
     def build_launch_plan(
         self,

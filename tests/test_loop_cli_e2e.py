@@ -165,20 +165,25 @@ class LoopCliE2EBase(unittest.TestCase):
         self.config = self.root / "cfg" / "config.json"
         self.config.parent.mkdir()
         worker_argv = ["-B", str(self.fixture_dir / "worker.py"), "{worktree}", "{prompt_file}"]
+        # Explicit, mutually opposite model providers: the fixture templates never send a model,
+        # so pinned provider metadata is the only identity evidence the strict review accepts.
         self.config.write_text(json.dumps({"harnesses": {
             "fixture": {
                 "family": "fixture-labs", "executable": sys.executable, "default_model": "fixture-model",
                 "argv_template": worker_argv, "preferred_critics": ["fixturecritic"],
+                "model_provider": "anthropic",
             },
             # Same worker script, but a priced model: cost rules must not guess for it either.
             "fixturepriced": {
                 "family": "fixture-labs", "executable": sys.executable, "default_model": "gpt-5-codex",
                 "argv_template": worker_argv, "preferred_critics": ["fixturecritic"],
+                "model_provider": "openai",
             },
             # A real external critic process from a different family (opposite-vendor rule).
             "fixturecritic": {
                 "family": "critic-labs", "executable": sys.executable, "default_model": "fixture-critic-model",
                 "critic_argv_template": ["-B", str(self.fixture_dir / "critic.py")],
+                "model_provider": "google",
             },
         }}), encoding="utf-8")
         self.goal = self.root / "goal.toml"

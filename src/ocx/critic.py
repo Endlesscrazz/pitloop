@@ -20,7 +20,7 @@ from .evals import _load_task_cuts, _parse_iso_ts
 from .harness_manifests import render_argv_template
 from .harnesses import (
     BUILTIN_HARNESS_SPECS, build_registry, is_executable_available,
-    provider_independence_problem, resolve_harness_spec, resolve_model_provider,
+    harness_sends_model, provider_independence_problem, resolve_harness_spec, resolve_model_provider,
     select_opposite_family_critic,
 )
 from .schema import (
@@ -757,9 +757,11 @@ def resolve_critic_target(
         adv_entry = overrides.adversarial_critics.get(author_spec.name)
         if adv_entry is not None:
             cand_harness, cand_model = adv_entry
-            author_provider, _ = resolve_model_provider(author_executor, author_model, custom=custom_harnesses)
+            author_provider, _ = resolve_model_provider(
+                author_executor, author_model, custom=custom_harnesses, role="worker",
+            )
             cand_provider = (
-                resolve_model_provider(cand_harness, cand_model, custom=custom_harnesses)[0]
+                resolve_model_provider(cand_harness, cand_model, custom=custom_harnesses, role="critic")[0]
                 if cand_harness in registry else "unknown"
             )
             independent = (
@@ -866,6 +868,14 @@ class MeteredCriticReport(CriticReport):
     enforce_opposite_vendor: bool | None = None
     require_coverage: bool | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        """The base report plus its requested/executed identity (cost metering stays out)."""
+        payload = super().to_dict()
+        for name in REVIEW_IDENTITY_FIELDS:
+            value = getattr(self, name)
+            payload[name] = dict(value) if isinstance(value, Mapping) else value
+        return payload
+
 
 REVIEW_IDENTITY_FIELDS = (
     "author_harness", "author_model", "author_provider",
@@ -882,9 +892,13 @@ def _author_identity(
         spec, alias_model = resolve_harness_spec(executor, custom=custom_harnesses)
         harness, family = spec.name, spec.family
         effective_model = (model or "").strip() or alias_model or spec.default_model
+        if not harness_sends_model(executor, role="worker", custom=custom_harnesses):
+            effective_model = "auto"  # the worker template never sent a model
     except ValueError:
         harness, family, effective_model = str(executor), "", (model or "").strip()
-    provider, evidence = resolve_model_provider(executor, (model or "").strip() or None, custom=custom_harnesses)
+    provider, evidence = resolve_model_provider(
+        executor, (model or "").strip() or None, custom=custom_harnesses, role="worker",
+    )
     return harness, effective_model, provider, evidence, family
 
 
@@ -906,7 +920,8 @@ def review_identity_payload(
     """
     payload: dict[str, Any] = {name: getattr(report, name, None) for name in REVIEW_IDENTITY_FIELDS}
     # A metered report resolved its identity itself; a refusal before any reviewer was
-    # chosen keeps reviewer fields empty. Only plain reports get derived identity.
+    # chosen keeps reviewer fields empty. Only plain reports get derived identity, and a
+    # skipped review (report=None) records the author with no reviewer at all.
     metered = payload["author_harness"] is not None and payload["author_provider"] is not None
     if metered:
         evidence_map = dict(payload["provider_evidence_source"] or {})
@@ -916,6 +931,7 @@ def review_identity_payload(
         )
         payload.update(author_harness=harness, author_model=model, author_provider=provider)
         evidence_map = {"author": evidence}
+    if not metered and report is not None:
         reviewer = str(getattr(report, "reviewer", "") or "")
         executed = getattr(report, "model", None)
         provider, evidence = resolve_model_provider(reviewer, executed, custom=custom_harnesses)
@@ -1085,7 +1101,15 @@ def _run_critic_review_unbound(
         return _refused(
             f"CriticError: {error}", "", model, _identity(None, model, None, None, None),
         )
-    requested_provider, requested_src = resolve_model_provider(chosen_reviewer, chosen_model, custom=custom_harnesses)
+    requested_provider, requested_src = resolve_model_provider(
+        chosen_reviewer, chosen_model, custom=custom_harnesses, role="critic",
+    )
+    # A requested model counts only if the critic command actually sends it; otherwise the
+    # CLI runs its own configured model and the request proves nothing.
+    model_sent = bool(
+        chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
+        and harness_sends_model(chosen_reviewer, role="critic", custom=custom_harnesses)
+    )
     if enforce_opposite_vendor:
         reviewer_family = registry[chosen_reviewer].family if chosen_reviewer in registry else ""
         problem = provider_independence_problem(
@@ -1158,13 +1182,14 @@ def _run_critic_review_unbound(
     reviewed_files: tuple[str, ...] = ()
     downgraded_count = 0
     verdict: Literal["approve", "changes_requested", "error"]
-    model_for_record: str | None = chosen_model
+    model_for_record: str | None = chosen_model if model_sent else "auto"
     observed_model: str | None = None
     cli_text = ""
     # One (stdout, model) per critic process that ran; stdout None means it timed out.
     attempts: list[tuple[str | None, str | None]] = []
     fallback_refusal: str | None = None
     fell_back = False
+    fallback_reason: str | None = None
     try:
         if len(effective_diff) > max_diff_chars:
             raise CriticError(
@@ -1190,7 +1215,7 @@ def _run_critic_review_unbound(
         cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
         attempts.append((result.stdout or "", chosen_model))
         fallback = False
-        if (result.returncode != 0 and chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
+        if (result.returncode != 0 and model_sent
                 and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
             # Account for attempt 1 before any second process can spend.
             if not allow_model_fallback:
@@ -1204,6 +1229,12 @@ def _run_critic_review_unbound(
             command = build_critic_command(chosen_reviewer, None, worktree, prompt,
                                            use_stdin=use_stdin, custom_harnesses=custom_harnesses,
                                            mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path)
+            # Record the fallback before it runs: if it times out or fails, the unavailable
+            # requested model is never reported as the one that executed.
+            fell_back = True
+            model_for_record = "auto"
+            cli_text = ""
+            fallback_reason = f"requested model {chosen_model!r} unavailable; fell back to the harness default"
             try:
                 result = exec_runner(command, **run_kwargs)
             except subprocess.TimeoutExpired:
@@ -1211,8 +1242,6 @@ def _run_critic_review_unbound(
                 raise
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
             attempts.append((result.stdout or "", None))
-            model_for_record = "auto"
-            fell_back = True
             fallback = result.returncode == 0
         response_text, observed_model = extract_cli_review_envelope(
             chosen_reviewer, result.stdout or "",
@@ -1270,21 +1299,23 @@ def _run_critic_review_unbound(
         blockers = ()
         notes = ()
         summary = f"{type(error).__name__}: {error}"
-    recorded_model = resolve_executed_model_id(
-        chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
-    )
-    # Re-resolve the provider of the model that actually ran (after any fallback) before
-    # the verdict counts: a fallback onto the author's provider, or onto a model whose
-    # provider cannot be shown, is refused under the opposite-vendor policy.
-    executed_provider, executed_src = resolve_model_provider(
-        chosen_reviewer, recorded_model, custom=custom_harnesses,
-    )
-    fallback_reason = (
-        f"requested model {chosen_model!r} unavailable; fell back to the harness default "
-        f"(executed {recorded_model!r})"
-        if fell_back else None
-    )
-    if enforce_opposite_vendor and verdict != "error":
+    launched = bool(attempts)
+    if launched:
+        recorded_model: str | None = resolve_executed_model_id(
+            chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
+        )
+        # Re-resolve the provider of the model that actually ran (after any fallback) before
+        # the verdict counts: a fallback onto the author's provider, or onto a model whose
+        # provider cannot be shown, is refused under the opposite-vendor policy.
+        executed_provider, executed_src = resolve_model_provider(
+            chosen_reviewer, recorded_model, custom=custom_harnesses,
+        )
+    else:
+        # Nothing launched (e.g. an oversized diff): no model executed and none is claimed.
+        recorded_model, executed_provider, executed_src = None, None, "not_launched"
+    if fallback_reason is not None:
+        fallback_reason += f" (executed {recorded_model!r})"
+    if enforce_opposite_vendor and verdict != "error" and executed_provider is not None:
         problem = provider_independence_problem(
             author_provider, executed_provider, author_family=author_family,
             reviewer_family=registry[chosen_reviewer].family if chosen_reviewer in registry else "",
@@ -1301,13 +1332,13 @@ def _run_critic_review_unbound(
     attempt_costs = [
         # The last process is priced as the model that actually ran (recorded_model).
         (None, "unknown") if stdout is None
-        else _attempt_cost(stdout, recorded_model if index == len(attempts) - 1 else model_name)
+        else _attempt_cost(stdout, (recorded_model or "auto") if index == len(attempts) - 1 else model_name)
         for index, (stdout, model_name) in enumerate(attempts)
     ]
     cost_usd, cost_status = _combine_attempt_costs(attempt_costs)
     return MeteredCriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
-        reviewer=chosen_reviewer, model=recorded_model, base_sha=base_sha,
+        reviewer=chosen_reviewer, model=recorded_model or model_for_record or "auto", base_sha=base_sha,
         head_sha=head_sha, verdict=verdict, blockers=blockers, notes=notes,
         summary=summary, duration_sec=time.perf_counter() - started,
         created_at=created_at, override_reason=override_reason,

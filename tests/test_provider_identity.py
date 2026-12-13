@@ -26,12 +26,14 @@ from ocx import mcp_server
 from ocx import middleware
 from ocx.admission import resolve_review_policy
 from ocx.critic import review_identity_payload, run_critic_review
-from ocx.harness_manifests import HarnessManifestError, _validate_manifest
+from ocx.adapters import get_adapter
+from ocx.harness_manifests import HarnessManifestError, _validate_manifest, discover_manifest_specs
 from ocx.harnesses import (
-    BUILTIN_HARNESS_SPECS, build_registry, enabled_harness_names, model_provider_from_name,
+    BUILTIN_HARNESS_SPECS, build_registry, enabled_harness_names, harness_sends_model, model_provider_from_name,
     parse_custom_harnesses, resolve_enabled_registry, resolve_model_provider, resolve_provider_host,
     select_opposite_family_critic,
 )
+from ocx.routing_policy import pair_opposite_critic
 from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import ManagedTask
 from ocx.state_machine import TaskStateMachine
@@ -162,6 +164,89 @@ class ProviderResolutionTests(_HomeCase):
             parse_custom_harnesses({"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": "acme"}})
 
 
+class RoutePrefixAndBindingTests(_HomeCase):
+    """R1-1 and R1-2: transport prefixes and unsent model overrides prove nothing."""
+
+    def test_route_prefixes_are_not_model_origin(self) -> None:
+        for model in ("openai/my-custom-endpoint", "vertex_ai/qwen2.5-coder", "openrouter/acme/x-1",
+                      "bedrock/mystery-model", "ollama/llama3"):
+            with self.subTest(model=model):
+                self.assertIsNone(model_provider_from_name(model))
+                self.assertEqual(resolve_model_provider("aider", model, custom=AIDER)[0], "unknown")
+        # The model segment itself still counts.
+        self.assertEqual(resolve_model_provider("aider", "openai/gpt-6.1-sol", custom=AIDER)[0], "openai")
+        self.assertEqual(resolve_model_provider("aider", "bedrock/claude-opus-5-5", custom=AIDER)[0], "anthropic")
+
+    def test_route_prefixed_unknown_author_fails_closed(self) -> None:
+        runner = mock.Mock()
+        report = run_critic_review(
+            managed_task(executor="aider", model="openai/my-custom-endpoint"),
+            base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1, runner=runner,
+            load_base_rules=False, custom_harnesses=AIDER, available_fn=lambda exe: True,
+            enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((report.verdict, report.author_provider), ("error", "unknown"))
+        runner.assert_not_called()
+
+    def test_model_binding_is_detected_per_role(self) -> None:
+        custom = {**AIDER, "goose": {"bundled": True}}
+        self.assertTrue(harness_sends_model("claude", custom=custom))
+        self.assertTrue(harness_sends_model("aider", custom=custom))
+        self.assertTrue(harness_sends_model("aider", role="critic", custom=custom))
+        self.assertFalse(harness_sends_model("goose", custom=custom))
+        self.assertTrue(get_adapter("aider", custom_harnesses=custom).sends_model)
+        self.assertFalse(get_adapter("goose", custom_harnesses=custom).sends_model)
+        self.assertTrue(get_adapter("claude").sends_model)
+
+    def test_unsent_worker_model_never_names_the_author_provider(self) -> None:
+        custom = {"goose": {"bundled": True}}
+        self.assertEqual(resolve_model_provider("goose", "gpt-6.1-sol", custom=custom, role="worker"),
+                         ("unknown", "model_not_sent:goose"))
+        self.assertEqual(resolve_model_provider("aider", "gpt-6.1-sol", custom=AIDER, role="worker")[0], "openai")
+        pinned = {"pin": {"family": "p", "executable": "p", "default_model": "m", "model_provider": "google",
+                          "argv_template": ["{prompt}"]}}
+        self.assertEqual(resolve_model_provider("pin", "gpt-6.1-sol", custom=pinned, role="worker")[0], "google")
+
+    def nomodel_critic(self) -> dict:
+        return {"nomodel": {"family": "nm", "executable": "nm", "default_model": "gpt-6.1-sol",
+                            "critic_argv_template": ["review", "{prompt}"]}}
+
+    def test_unsent_critic_model_cannot_establish_independence(self) -> None:
+        runner = mock.Mock()
+        report = run_critic_review(
+            managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="nomodel", model="gpt-6.1-sol", runner=runner, load_base_rules=False,
+            custom_harnesses=self.nomodel_critic(), available_fn=lambda exe: True,
+            enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual(report.verdict, "error")
+        self.assertEqual(report.reviewer_provider, "unknown")
+        self.assertIn("reviewer model provider is unknown", report.summary)
+        runner.assert_not_called()
+
+    def test_unsent_critic_model_is_never_recorded_as_executed(self) -> None:
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, verdict_json(), ""))
+        report = run_critic_review(
+            managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="nomodel", model="gpt-6.1-sol", runner=runner, load_base_rules=False,
+            custom_harnesses=self.nomodel_critic(), available_fn=lambda exe: True, now_iso=NOW,
+        )
+        self.assertEqual(report.verdict, "approve")
+        self.assertEqual(report.reviewer_requested_model, "gpt-6.1-sol")
+        self.assertEqual(report.reviewer_executed_model, "auto")
+        self.assertEqual(report.reviewer_provider, "unknown")
+        self.assertNotIn("gpt-6.1-sol", runner.call_args.args[0])
+        # A template that binds {model} sends it, so the same request does count.
+        bound = {"bound": {"family": "bm", "executable": "bm", "default_model": "x",
+                           "critic_argv_template": ["--model", "{model}", "{prompt}"]}}
+        report = run_critic_review(
+            managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="bound", model="gpt-6.1-sol", runner=runner, load_base_rules=False,
+            custom_harnesses=bound, available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((report.verdict, report.reviewer_provider), ("approve", "openai"))
+
+
 class OppositeProviderSelectionTests(_HomeCase):
     def test_aider_sonnet_author_refuses_claude_and_picks_codex(self) -> None:
         available = lambda exe: exe in ("claude", "codex")  # noqa: E731
@@ -182,6 +267,12 @@ class OppositeProviderSelectionTests(_HomeCase):
         # Non-strict keeps the legacy family rule for authors without provider evidence.
         self.assertIn(select_opposite_family_critic("aider", custom=AIDER, author_model="my-custom-endpoint"),
                       BUILTIN_HARNESS_SPECS)
+
+    def test_routing_pairs_the_critic_against_the_resolved_author_model(self) -> None:
+        # R1-7: an Aider author on a GPT model never gets Codex; on Sonnet it never gets Claude.
+        self.assertNotEqual(pair_opposite_critic("aider", custom_harnesses=AIDER, author_model="gpt-6.1-sol")[0], "codex")
+        self.assertNotEqual(pair_opposite_critic("aider", custom_harnesses=AIDER, author_model="sonnet")[0], "claude")
+        self.assertEqual(pair_opposite_critic("aider", custom_harnesses=AIDER)[0], "codex")
 
     def test_strict_selection_never_returns_an_unknown_provider_critic(self) -> None:
         custom = {**AIDER, "opencode": {"bundled": True}}
@@ -289,6 +380,69 @@ class CriticProviderPolicyTests(_HomeCase):
         self.assertEqual(report.reviewer_provider, "anthropic")
         self.assertIsNone(report.fallback_reason)
 
+    def test_timed_out_fallback_never_records_the_unavailable_model_as_executed(self) -> None:
+        # R1-8: the fallback is recorded before it runs.
+        def runner(command, **_kwargs):
+            if "--model" in command:
+                return subprocess.CompletedProcess(command, 1, "", "Error: model not found")
+            raise subprocess.TimeoutExpired(command, 5)
+
+        report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
+                             enforce_opposite_vendor=True)
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("TimeoutExpired", report.summary)
+        self.assertNotEqual(report.reviewer_executed_model, "gpt-6.1-sol")
+        self.assertEqual(report.reviewer_executed_model, "auto")
+        self.assertIn("fell back", report.fallback_reason)
+
+    def test_failed_fallback_keeps_the_fallback_reason(self) -> None:
+        def runner(command, **_kwargs):
+            if "--model" in command:
+                return subprocess.CompletedProcess(command, 1, "", "Error: model not found")
+            return subprocess.CompletedProcess(command, 2, "", "crashed")
+
+        report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol")
+        self.assertEqual(report.verdict, "error")
+        self.assertIsNotNone(report.fallback_reason)
+        self.assertEqual(report.reviewer_executed_model, "auto")
+
+    def test_pre_launch_failure_records_no_executed_model(self) -> None:
+        runner = mock.Mock()
+        report = self.review(managed_task(), runner, max_diff_chars=5)
+        self.assertEqual(report.verdict, "error")
+        self.assertIsNone(report.reviewer_executed_model)
+        self.assertIsNone(report.fallback_reason)
+        runner.assert_not_called()
+        # The requested model is still visible, separately from what executed.
+        self.assertTrue(report.reviewer_requested_model)
+
+    def test_report_to_dict_carries_the_identity_fields(self) -> None:
+        # R1-9: identity travels with the report everywhere it is serialized.
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "model: gpt-6.1-sol\n" + verdict_json(), ""))
+        payload = self.review(managed_task(), runner, enforce_opposite_vendor=True).to_dict()
+        for key in ("author_harness", "author_model", "author_provider", "reviewer_harness",
+                    "reviewer_requested_model", "reviewer_executed_model", "reviewer_provider",
+                    "provider_evidence_source", "fallback_reason", "enforce_opposite_vendor", "require_coverage"):
+            self.assertIn(key, payload)
+        self.assertEqual((payload["author_provider"], payload["reviewer_provider"]), ("anthropic", "openai"))
+        self.assertIsInstance(payload["provider_evidence_source"], dict)
+        json.dumps(payload)
+
+    def test_stale_review_result_carries_the_identity_block(self) -> None:
+        from ocx.schema import CriticReport
+        critic = CriticReport("p", "t", 1, "codex", "gpt-6.1-sol", "a", "b", "approve", (), (), "ok", 0.1, NOW)
+        machine = mock.Mock()
+        machine.get_task.return_value = None
+        identity = review_identity_payload(
+            critic, author_executor="claude", author_model=None, custom_harnesses=None,
+            enforce_opposite_vendor=True, require_coverage=True,
+        )
+        result = PitloopMcpServer._stale_review_result(
+            machine, managed_task(), critic, RuntimeError("stale"), review_id=1, head_sha="b",
+            attempt_id=1, contract_fp="fp", review_identity=identity,
+        )
+        self.assertEqual(result["review_identity"]["reviewer_provider"], "openai")
+
     def test_identity_payload_derives_the_same_fields_for_a_plain_report(self) -> None:
         from ocx.schema import CriticReport
         plain = CriticReport("p", "t", 1, "codex", "gpt-6.1-sol", "a", "b", "approve", (), (), "ok", 0.1, NOW)
@@ -376,11 +530,30 @@ class UnifiedRegistryTests(_McpCase):
         self.assertIn("aider", registry)
         self.assertEqual(registry["goose"].default_model, "gpt-6.1-sol")
         self.assertNotIn("opencode", registry)
-        self.assertEqual(enabled_harness_names(custom={}), ("agy", "claude", "codex", "gemini"))
+        self.assertTrue(set(BUILTIN_HARNESS_SPECS) <= set(enabled_harness_names(custom={})))
+        self.assertNotIn("aider", enabled_harness_names(custom={}))
         with self.assertRaisesRegex(ValueError, "bundled manifest"):
             parse_custom_harnesses({"nosuch": {"bundled": True}})
         with self.assertRaisesRegex(ValueError, "Unknown harnesses.aider setting"):
             parse_custom_harnesses({"aider": {"bundled": True, "executable": "/bin/sh"}})
+
+    def test_default_manifest_dirs_join_every_surface(self) -> None:
+        # R1-6: discovery, runtime resolution, and MCP validation share one registry.
+        mdir = self.tmp / "manifests"
+        mdir.mkdir()
+        (mdir / "zed.toml").write_text(
+            '[harness]\nname = "zed"\nfamily = "zfam"\nexecutable = "zed"\ndefault_model = "gpt-6.1-sol"\n'
+            'argv_template = ["--model", "{model}", "{prompt}"]\n', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PITLOOP_HARNESS_DIR": str(mdir)}):
+            self.assertIn("zed", discover_manifest_specs())
+            self.assertIn("zed", build_registry({}))
+            self.assertIn("zed", resolve_enabled_registry(SimpleNamespace(harnesses={})))
+            self.assertEqual(get_adapter("zed").kind, "zed")
+            payload, is_error = self.dispatch(self.make_repo(), executor="zed", dry_run=True)
+            self.assertFalse(is_error, payload)
+        self.assertNotIn("zed", build_registry({}))
+        payload, is_error = self.dispatch(self.make_repo("other-repo"), executor="zed", dry_run=True)
+        self.assertTrue(is_error)
 
     def test_dispatch_schema_has_no_hardcoded_executor_enum(self) -> None:
         reply = self.server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -408,10 +581,44 @@ class UnifiedRegistryTests(_McpCase):
 # --------------------------------------------------------------------------- 5. delivery stages
 
 
+class FakePool:
+    """Stands in for the herdr pane pool only: the pane is 'acquired' and launch succeeds."""
+
+    def __init__(self, **_kwargs) -> None:
+        pass
+
+    def launch(self, plan, **_kwargs):
+        return SimpleNamespace(pane_id="p-9", message="launched")
+
+
+def in_process_cli_launcher(argv, **_kwargs):
+    """Run MCP's 'pitloop run --pool' command line through the real CLI, in process."""
+    cli_argv = list(argv[argv.index("ocx.cli") + 1:])
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(ocx_cli, "ExecutorPoolBackend", FakePool), \
+            mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
+            mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = ocx_cli.main(cli_argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+    return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+
+def failing_herdr_path(root: Path) -> str:
+    """A PATH whose 'herdr' always fails, so the real pool can never acquire a pane."""
+    bindir = root / "fake-bin"
+    bindir.mkdir(exist_ok=True)
+    herdr = bindir / "herdr"
+    herdr.write_text("#!/bin/sh\necho 'herdr: no server running' >&2\nexit 1\n", encoding="utf-8")
+    herdr.chmod(0o755)
+    return f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
 class McpLessonDeliveryTests(_McpCase):
     def launch_ok(self) -> None:
-        self.server.runner = mock.Mock(return_value=subprocess.CompletedProcess(
-            [], 0, stdout=json.dumps({"pane_id": "p-1", "backend": "pool"}), stderr=""))
+        self.server.runner = in_process_cli_launcher
 
     def test_disabled_injects_no_lesson_text_and_writes_no_rows(self) -> None:
         repo = self.make_repo()
@@ -450,7 +657,9 @@ class McpLessonDeliveryTests(_McpCase):
         self.assertEqual(delivery["dispatched"]["prompt_sha256"], delivery["rendered"]["prompt_sha256"])
         self.assertTrue(delivery["dispatched"]["matches_rendered"])
         self.assertEqual(delivery["model_ack"], "unknown")
-        self.assertEqual(middleware.read_delivery_record(prompt_path)["dispatched"]["dispatched"], True)
+        # MCP reports the launcher's record as-is; it never re-marks after the launcher returns.
+        self.assertEqual(delivery["dispatched"]["launcher"], "cli:run:pool")
+        self.assertEqual(middleware.read_delivery_record(prompt_path)["dispatched"], delivery["dispatched"])
 
     def test_pre_launch_failure_leaves_dispatched_false(self) -> None:
         repo = self.make_repo()
@@ -465,6 +674,23 @@ class McpLessonDeliveryTests(_McpCase):
         record = middleware.read_delivery_record(Path(payload["prompt_path"]))
         self.assertFalse(record["dispatched"]["dispatched"])
         self.assertEqual(record["model_ack"], "unknown")
+
+    def test_real_pool_failure_in_the_cli_subprocess_leaves_dispatched_false(self) -> None:
+        # No mocked launcher: MCP spawns the real 'pitloop run --pool' process, whose pool
+        # cannot acquire a pane (herdr fails), so the worker launch never happens.
+        repo = self.make_repo()
+        self.seed_lesson()
+        self.server.runner = subprocess.run
+        env = {"PITLOOP_AUTO_MW": "1", "PATH": failing_herdr_path(self.tmp), "PYTHONDONTWRITEBYTECODE": "1",
+               "OCX_DIAGNOSTICS_PATH": str(self.tmp / "diag.jsonl")}
+        with mock.patch.dict(os.environ, env):
+            payload, is_error = self.dispatch(repo, launch=True)
+        self.assertTrue(is_error)
+        self.assertFalse(payload["launched"])
+        delivery = payload["lesson_delivery"]
+        self.assertFalse(delivery["dispatched"]["dispatched"])
+        self.assertTrue(delivery["rendered"]["lessons"])
+        self.assertFalse(middleware.read_delivery_record(Path(payload["prompt_path"]))["dispatched"]["dispatched"])
 
     def test_launcher_exception_is_a_pre_launch_failure(self) -> None:
         repo = self.make_repo()
@@ -629,13 +855,6 @@ class CliLessonDeliveryTests(_HomeCase):
         self.assertEqual(delivery["rendered"]["prompt_sha256"], sha256_file(prompt))
         self.assertFalse(delivery["dispatched"]["dispatched"])
 
-        class FakePool:
-            def __init__(self, **_kwargs) -> None:
-                pass
-
-            def launch(self, plan, **_kwargs):
-                return SimpleNamespace(pane_id="p-9", message="launched")
-
         with mock.patch.object(ocx_cli, "ExecutorPoolBackend", FakePool), \
                 mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \
                 mock.patch.object(ocx_cli, "resolve_pool_tab", return_value=""):
@@ -646,7 +865,19 @@ class CliLessonDeliveryTests(_HomeCase):
         self.assertTrue(record["dispatched"]["dispatched"])
         self.assertTrue(record["dispatched"]["matches_rendered"])
         self.assertEqual(record["dispatched"]["prompt_sha256"], sha256_file(prompt))
+        self.assertEqual(record["dispatched"]["launcher"], "cli:run:pool")
         self.assertEqual(record["model_ack"], "unknown")
+
+    def test_real_pool_that_cannot_acquire_a_pane_leaves_dispatched_false(self) -> None:
+        # R1-4: the real ExecutorPoolBackend runs; only herdr itself fails.
+        payload = self.cut("t-nopane", {"PITLOOP_AUTO_MW": "1"})
+        code, _, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "run", "t-nopane",
+                                "--project", "cli-repo", "--pool", "--json"],
+                               {"PATH": failing_herdr_path(self.tmp)})
+        self.assertNotEqual(code, 0, err)
+        record = middleware.read_delivery_record(Path(payload["prompt_path"]))
+        self.assertFalse(record["dispatched"]["dispatched"])
+        self.assertIsNone(record["dispatched"]["prompt_sha256"])
 
     def test_pre_launch_failure_in_run_leaves_dispatched_false(self) -> None:
         payload = self.cut("t-fail", {"PITLOOP_AUTO_MW": "1"})
@@ -690,8 +921,8 @@ def codex_stdout(model: str) -> str:
     return f"model: {model}\n" + verdict_json(CRITIC_ROLE_FILES)
 
 
-class CrossSurfaceParityTests(_HomeCase):
-    """One fixture set through CLI review, MCP pitloop_gate, and the unattended loop review."""
+class _SurfaceFixture(_HomeCase):
+    """Fixture harnesses, a fake codex critic, and drivers for CLI review, MCP gate, and loop."""
 
     POLICY_FIELDS = ("author_provider", "reviewer_provider", "enforce_opposite_vendor", "require_coverage")
 
@@ -705,10 +936,14 @@ class CrossSurfaceParityTests(_HomeCase):
         self.config.parent.mkdir()
         self.config.write_text(json.dumps({"harnesses": {
             # Same worker program; only the model differs, so only the provider evidence differs.
+            # The templates bind {model}, so the model really is sent to the worker.
             "unkfixture": {"family": "fixture-labs", "executable": sys.executable,
-                           "default_model": "my-custom-endpoint", "argv_template": worker_argv},
+                           "default_model": "my-custom-endpoint", "argv_template": [*worker_argv, "{model}"]},
             "anthfixture": {"family": "fixture-labs", "executable": sys.executable,
-                            "default_model": "claude-sonnet-5-5", "argv_template": worker_argv},
+                            "default_model": "claude-sonnet-5-5", "argv_template": [*worker_argv, "{model}"]},
+            # Same default model, but the template never sends it: the author model is unknown.
+            "unboundfixture": {"family": "fixture-labs", "executable": sys.executable,
+                               "default_model": "claude-sonnet-5-5", "argv_template": worker_argv},
         }}), encoding="utf-8")
         env = mock.patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.config)})
         env.start()
@@ -826,6 +1061,9 @@ class CrossSurfaceParityTests(_HomeCase):
         self.assertEqual(projected[0], projected[1])
         self.assertEqual(projected[1], projected[2])
 
+class CrossSurfaceParityTests(_SurfaceFixture):
+    """One fixture set through CLI review, MCP pitloop_gate, and the unattended loop review."""
+
     def test_unknown_author_provider_is_refused_identically(self) -> None:
         sections = self.run_everywhere("unkfixture", "unk")
         self.assert_parity(sections, verdict="error", author_provider="unknown",
@@ -839,6 +1077,56 @@ class CrossSurfaceParityTests(_HomeCase):
                            reviewer_harness="codex", enforce_opposite_vendor=True, require_coverage=True)
         self.assertEqual(len(self.critic_calls), 3)
 
+    def test_loop_reviews_the_author_the_worker_actually_launched(self) -> None:
+        # R1-3: the loop worker launches unboundfixture without a model, so its review must not
+        # credit the default model name: author_model is "auto" and the strict review refuses.
+        section = self.via_loop("unboundfixture", "unbound")
+        self.assertEqual(section["author_harness"], "unboundfixture")
+        self.assertEqual(section["author_model"], "auto")
+        self.assertEqual(section["author_provider"], "unknown")
+        self.assertEqual(section["verdict"], "error")
+        self.assertEqual(self.critic_calls, [])
+        # The bound fixture with the same default model is an Anthropic author.
+        section = self.via_loop("anthfixture", "bound")
+        self.assertEqual((section["author_model"], section["author_provider"]), ("claude-sonnet-5-5", "anthropic"))
+
+    def test_loop_strips_auto_context_from_a_reused_prompt(self) -> None:
+        # R1-5: a prompt rendered by 'pitloop cut' (with an auto-context block) is reused by
+        # the loop; the worker's prompt must carry no automatic context.
+        repo = self.new_repo("loop-reuse")
+        db, st = self.tmp / "loop-reuse.db", self.tmp / "loop-reuse.json"
+        with TaskStateMachine(db, st) as sm:
+            sm.connection.execute(
+                "INSERT INTO lessons (repo, category, fingerprint, kind, summary, status, tier, created_at, updated_at) "
+                "VALUES ('loop-reuse', 'auth', 'fp-reuse', 'check', 'Reused lesson text', "
+                "'approved', 'pinned', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+            )
+            sm.connection.commit()
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", "t1", "--repo", str(repo),
+                                  "--goal", "Fixture", "--allow", "src/a.py", "--acceptance", "true",
+                                  "--tier", "2", "--executor", "anthfixture", "--json"],
+                                 {"PITLOOP_AUTO_MW": "1"})
+        self.assertEqual(code, 0, err)
+        prompt = Path(json.loads(out)["prompt_path"])
+        self.assertIn(MARKER, prompt.read_text(encoding="utf-8"))
+        (self.fixture_dir / "scenario.json").write_text(json.dumps(
+            {"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]}), encoding="utf-8")
+        goal = self.tmp / "goal-reuse.toml"
+        goal.write_text(
+            f'goal_id = "g-reuse"\nwave_branch = "wave/g-reuse"\nrepo_root = "{repo}"\n\n'
+            f'[[tasks]]\ntask_id = "t1"\ngoal = "Fixture"\ntier = 2\nexecutor = "anthfixture"\n'
+            f'allowed_paths = ["src/a.py"]\nacceptance_cmd = "true"\n', encoding="utf-8")
+        with mock.patch.object(ocx_cli, "run_critic_review", side_effect=self.wrapped_critic()):
+            run_cli(["loop", "start", "--goal", str(goal), "--spend", "5", "--db", str(db),
+                     "--state-out", str(st), "--execute", "--json"], {"PITLOOP_AUTO_MW": "1"})
+        calls = [json.loads(line) for line in (self.fixture_dir / "calls.jsonl").read_text().splitlines()]
+        self.assertTrue(any(call["task_id"] == "t1" for call in calls), "the loop launched the reused task")
+        text = prompt.read_text(encoding="utf-8")
+        self.assertNotIn(MARKER, text)
+        self.assertNotIn("Reused lesson text", text)
+        receipt = json.loads((prompt.parent / "t1.receipt.json").read_text(encoding="utf-8"))["review"]
+        self.assertFalse(receipt["prompt_auto_context"]["auto_lessons"])
+
     def test_opposite_provider_is_accepted_identically(self) -> None:
         sections = self.run_everywhere("anthfixture", "ok")
         self.assert_parity(sections, verdict="approve", author_provider="anthropic", reviewer_provider="openai",
@@ -846,6 +1134,69 @@ class CrossSurfaceParityTests(_HomeCase):
         for section in sections:
             self.assertEqual(section["reviewer_executed_model"], "gpt-6.1-sol")
             self.assertEqual(section["policy_opt_outs"], [])
+
+
+class CliReviewPreviewAndSkipTests(_SurfaceFixture):
+    """R1-7 dry-run preview selection and R1-9 skipped-review receipts (same fixture set)."""
+
+    def cut_verified(self, tag: str, *extra: str) -> tuple[Path, Path, Path, str]:
+        repo = self.new_repo(f"pv-{tag}")
+        db, st = self.tmp / f"pv-{tag}.db", self.tmp / f"pv-{tag}.json"
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", "t1", "--repo", str(repo),
+                                  "--goal", "g", "--allow", "src/a.py", *extra, "--json"], {"PITLOOP_AUTO_MW": "0"})
+        self.assertEqual(code, 0, err)
+        worktree = Path(json.loads(out)["task"]["worktree"])
+        self.commit_change(worktree)
+        with TaskStateMachine(db, st) as sm:
+            sm.transition_task(repo.name, "t1", "running", source="test")
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "verify", "t1", "--project", repo.name,
+                                  "--config-path", str(self.config), "--json"])
+        self.assertEqual(code, 0, err + out)
+        return repo, db, st, str(worktree)
+
+    def dry_run(self, *cut_extra: str) -> dict:
+        repo, db, st, _ = self.cut_verified("dry-" + "-".join(cut_extra[-1:]).replace(".", "-"), *cut_extra)
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "review", "t1", "--project", repo.name,
+                                  "--config-path", str(self.config), "--dry-run", "--json"])
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_dry_run_preview_pairs_against_the_author_model(self) -> None:
+        self.config.write_text(json.dumps({"harnesses": AIDER}), encoding="utf-8")
+        gpt = self.dry_run("--executor", "aider", "--model", "gpt-6.1-sol")
+        self.assertEqual(gpt["author_provider"], "openai")
+        self.assertNotEqual(gpt["reviewer"], "codex")
+        sonnet = self.dry_run("--executor", "aider", "--model", "sonnet")
+        self.assertEqual(sonnet["author_provider"], "anthropic")
+        self.assertEqual(sonnet["reviewer"], "codex")
+        unknown = self.dry_run("--executor", "aider", "--model", "my-custom-endpoint")
+        self.assertIsNone(unknown["reviewer"])
+        self.assertIn("author model provider is unknown", unknown["critic_refusal"])
+
+    def test_skipped_tier1_review_receipt_carries_the_identity_block(self) -> None:
+        repo, db, st, worktree = self.cut_verified("skip", "--executor", "anthfixture", "--tier", "1")
+        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "review", "t1", "--project", repo.name,
+                                  "--config-path", str(self.config), "--json"])
+        self.assertEqual(code, 0, err + out)
+        section = self.receipt_review(Path(worktree).parent, "t1")
+        self.assertTrue(section["skipped"])
+        self.assertEqual(section["author_provider"], "anthropic")
+        self.assertIsNone(section["reviewer_harness"])
+        self.assertTrue(section["enforce_opposite_vendor"] and section["require_coverage"])
+        self.assertEqual(section["policy_opt_outs"], [])
+
+
+
+class StripAutoContextTests(unittest.TestCase):
+    def test_strip_removes_every_managed_block_and_keeps_the_rest(self) -> None:
+        text = (f"# Task\n\nDo it.\n\n{MARKER}\n- Route: x\n- Lesson [check]: secret\n"
+                f"\n## Feedback for round 2\nfix\n\n{MARKER}\n- Lesson [x]: again\n")
+        stripped = middleware.strip_auto_context(text)
+        self.assertNotIn(MARKER, stripped)
+        self.assertNotIn("Lesson", stripped)
+        self.assertIn("## Feedback for round 2\nfix", stripped)
+        self.assertTrue(stripped.startswith("# Task\n\nDo it."))
+        self.assertEqual(middleware.strip_auto_context("plain\n"), "plain\n")
 
 
 if __name__ == "__main__":

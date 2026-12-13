@@ -2501,13 +2501,17 @@ def _run(arguments: argparse.Namespace) -> int:
         cfg = run_cfg
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
-        # The worker launch starts here: record the dispatched stage with the exact prompt's
-        # fingerprint (a failure before this point leaves dispatched=false).
-        middleware.mark_dispatched(
-            prompt_path, dispatched_prompt=chosen_prompt_path if chosen_prompt_path.is_file() else None,
-            launcher=f"cli:run:{arguments.backend or ('pool' if getattr(arguments, 'pool', False) else 'default')}",
-            diagnostic=record_diagnostic,
-        )
+        # Fingerprint the exact prompt bytes handed to the worker now; the dispatched stage is
+        # recorded only after a backend actually accepted the launch (a pane was acquired, a
+        # process started), so any failure before that leaves dispatched=false.
+        launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
+        launch_prompt_sha = middleware.prompt_sha256(launch_prompt)
+
+        def _mark_dispatched(launcher: str) -> None:
+            middleware.mark_dispatched(
+                prompt_path, dispatched_prompt=launch_prompt, launcher=launcher,
+                prompt_sha256=launch_prompt_sha, diagnostic=record_diagnostic,
+            )
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
@@ -2550,6 +2554,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 ocx_argv_builder=_build_pool_cmd,
             )
             handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
+            _mark_dispatched("cli:run:pool")
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -2650,6 +2655,7 @@ def _run(arguments: argparse.Namespace) -> int:
             project_name, task_name = task.project, task.task_id
         else:
             handle = backend.launch(plan, task_id=task.task_id, wait=effective_wait)
+            _mark_dispatched(f"cli:run:{handle.backend}")
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -2696,6 +2702,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 except TaskNotFoundError:
                     pass
             raise
+        _mark_dispatched("cli:run:container")
         with _open_machine(arguments.db, arguments.state_out) as machine:
             final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
             final_reason = (
@@ -2724,6 +2731,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 flush=True,
             )
         handle = backend.launch(plan, task_id=task_name, wait=True)
+        _mark_dispatched("cli:run:inplace")
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 if handle.exit_code not in (None, 0, 130, -2):
@@ -3493,10 +3501,24 @@ def _review(arguments: argparse.Namespace) -> int:
             raise ValueError("--allow-same-vendor conflicts with --enforce-opposite-vendor")
         if getattr(arguments, "skip_coverage", False) and getattr(arguments, "require_coverage", False):
             raise ValueError("--no-require-coverage conflicts with --require-coverage")
+        # An active 'pitloop use' override that pins a same-family reviewer is an explicit,
+        # recorded opt-out of the opposite-vendor rule, unless config or
+        # --enforce-opposite-vendor demands that rule (then the review still fails closed).
+        override_same_family = bool(
+            review_override is not None and override_applied
+            and getattr(review_override, "allow_same_family", False)
+        )
         (effective_coverage, effective_enforce), review_opt_outs = resolve_review_policy(
             review_spec,
-            allow_same_vendor=bool(getattr(arguments, "allow_same_vendor", False)),
+            allow_same_vendor=bool(getattr(arguments, "allow_same_vendor", False)) or override_same_family,
             skip_coverage=bool(getattr(arguments, "skip_coverage", False)),
+            demand_opposite_vendor=bool(getattr(arguments, "enforce_opposite_vendor", False)),
+            demand_coverage=bool(getattr(arguments, "require_coverage", False)),
+        )
+        skipped_identity = review_identity_payload(
+            None, author_executor=task.executor, author_model=task.model or None,
+            custom_harnesses=cfg.harnesses, enforce_opposite_vendor=effective_enforce,
+            require_coverage=effective_coverage, policy_opt_outs=review_opt_outs,
         )
         tier_cap = review_spec.max_rounds_by_tier.get(task.tier, default_max_rounds_for_tier(task.tier))
         run_critic, tier_note = should_run_critic(task.tier, force=arguments.force)
@@ -3524,6 +3546,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 to_state=skip_state, source="review:tier1-skip", reason=skip_reason, command="review",
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                 section_payload={
+                    **skipped_identity,
                     "skipped": True,
                     "verdict": "approve",
                     "blocker_count": 0,
@@ -3634,13 +3657,24 @@ def _review(arguments: argparse.Namespace) -> int:
         if arguments.dry_run:
             from .critic import resolve_critic_target
 
-            chosen_reviewer, chosen_model = resolve_critic_target(
-                task.executor,
-                reviewer=arguments.reviewer,
-                model=arguments.model,
-                custom_harnesses=cfg.harnesses,
-            )
+            # The same selection the real review makes: provider-aware and as strict as the policy.
+            preview_refusal = None
+            try:
+                chosen_reviewer, chosen_model = resolve_critic_target(
+                    task.executor,
+                    reviewer=arguments.reviewer,
+                    model=arguments.model,
+                    custom_harnesses=cfg.harnesses,
+                    author_model=task.model or None,
+                    strict=effective_enforce,
+                )
+            except ValueError as error:
+                if not effective_enforce or arguments.reviewer:
+                    raise
+                chosen_reviewer, chosen_model, preview_refusal = None, None, str(error)
             preview = {
+                **({"critic_refusal": preview_refusal} if preview_refusal else {}),
+                "author_provider": skipped_identity["author_provider"],
                 "task_id": task.task_id,
                 "project": task.project,
                 **({"active_override": review_override_note} if review_override_note else {}),
@@ -3767,6 +3801,9 @@ def _review(arguments: argparse.Namespace) -> int:
                 same_family_override = (
                     resolve_harness_spec(task.executor, custom=cfg.harnesses)[0].family
                     == resolve_harness_spec(report.reviewer, custom=cfg.harnesses)[0].family
+                ) or (
+                    getattr(report, "author_provider", None) is not None
+                    and getattr(report, "author_provider", None) == getattr(report, "reviewer_provider", None)
                 )
             except ValueError:
                 same_family_override = False
@@ -3852,7 +3889,8 @@ def _review(arguments: argparse.Namespace) -> int:
             stale_payload = {
                 "verdict": report.verdict, "admission": refusal, "passed": False, "stale": True,
                 "review_id": review_id, "head_sha": report.head_sha, "review_mode": report.review_mode,
-                "report": report.to_dict(), "task": current.to_dict() if current is not None else None,
+                "report": report.to_dict(), "review_identity": review_identity,
+                "task": current.to_dict() if current is not None else None,
             }
             if arguments.json:
                 print(json.dumps(stale_payload, ensure_ascii=False))
@@ -6454,6 +6492,15 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
     repo_root = resolve_repo_root(Path(envelope.repo_root))
     project = envelope.project or repo_root.name
     base_prompts: dict[str, str] = {}
+    # (harness, model) each loop worker was actually launched with; the review's author
+    # identity comes from here so launch and review always agree.
+    loop_authors: dict[str, tuple[str, str]] = {}
+
+    def _launch_author(executor: str) -> tuple[str, str]:
+        """The (harness, model) a loop worker for this executor launches with."""
+        author_adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
+        sends = getattr(author_adapter, "sends_model", True)  # duck-typed adapters predate the property
+        return author_adapter.kind, (author_adapter.default_model if sends else "auto")
     resolved_auto: dict[str, str] = {}
     loop_started = time.monotonic()
     worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
@@ -6578,7 +6625,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         save_contract(contract, worktree_path.parent / f"{spec.task_id}.ocx.json")
         prompt_path = worktree_path.parent / f"{spec.task_id}.prompt.md"
         write_prompt_file(contract, prompt_path)
-        base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8")
+        base_prompts[spec.task_id] = middleware.strip_auto_context(prompt_path.read_text(encoding="utf-8"))
         ensure_worktree_trusted(repo_root, worktree_path)
         if row is None:
             row = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
@@ -6686,7 +6733,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
             if spec.task_id not in base_prompts:
-                base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
+                # A reused prompt (e.g. one 'pitloop cut' rendered) may carry a managed
+                # auto-context block; loop prompts carry none, whatever PITLOOP_AUTO_MW says.
+                base_prompts[spec.task_id] = middleware.strip_auto_context(
+                    prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
+                )
             prompt_text = base_prompts[spec.task_id].rstrip() + "\n"
             if feedback:
                 prompt_text += f"\n## Feedback for round {round_num}\n{feedback.strip()}\n"
@@ -6718,6 +6769,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 attempt_id=_attempt_value(row),
             )
             plan = replace(plan, argv=_headless_loop_argv(plan, worktree))
+            loop_authors[spec.task_id] = (
+                plan.executor, plan.model if getattr(adapter, "sends_model", True) else "auto",
+            )
 
             def _capturing_popen(argv: Any, **kwargs: Any) -> Any:
                 captured["out"], captured["err"] = tempfile.TemporaryFile(), tempfile.TemporaryFile()
@@ -6934,12 +6988,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
 
         try:
             # A failover may have switched vendor; the critic must be the opposite of the actual worker.
-            loop_executor = _resolve_executor(spec)
-            # A failover's model belongs to the original harness, so the author's model (and
-            # provider) is then taken from the executing harness's default instead.
-            review_task = replace(
-                row, executor=loop_executor, model=row.model if loop_executor == row.executor else "",
-            )
+            # The author is exactly what the worker launched (harness and model, "auto" when
+            # the harness never sends a model); a resumed run without a launch in this process
+            # derives it the same way the worker launch does.
+            author_harness, author_model = loop_authors.get(spec.task_id) or _launch_author(_resolve_executor(spec))
+            review_task = replace(row, executor=author_harness, model=author_model)
             worktree = Path(row.worktree)
             base_sha, head_sha = resolve_task_diff_range(worktree, base_ref=row.base_ref, base_sha=row.base_sha)
             verified_sha = (candidate or {}).get("candidate_sha")

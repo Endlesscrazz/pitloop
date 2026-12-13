@@ -48,6 +48,7 @@ EXPECTED_TASKS_COLUMNS = [
     "completed_at",
     "planner_pane_id",
     "planner_session",
+    "attempt_id",
 ]
 
 

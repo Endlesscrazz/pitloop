@@ -88,7 +88,9 @@ class PilotV101Tests(unittest.TestCase):
                 if cmd and cmd[0] in ("codex", "claude"):
                     return subprocess.CompletedProcess(
                         args=cmd, returncode=0, stderr="",
-                        stdout=json.dumps({"verdict": "approve", "summary": "Clean", "blockers": [], "notes": []}),
+                        # Strict CLI default: the fake critic reports covering the changed file.
+                        stdout=json.dumps({"verdict": "approve", "summary": "Clean", "blockers": [], "notes": [],
+                                           "reviewed_files": ["app.py"]}),
                     )
                 return real_run(cmd, *args, **kwargs)
             with mock.patch("ocx.critic.subprocess.run", side_effect=critic_only_mock):

@@ -100,7 +100,8 @@ class TelemetryV2E2ETests(unittest.TestCase):
 
     def critic(self, task, **kwargs):
         self.calls.append(kwargs)
-        response = self.responses.pop(0)
+        # CLI review is strict by default: the stub critic reports covering the whole diff.
+        response = {"reviewed_files": list(kwargs.get("changed_files") or []), **self.responses.pop(0)}
         def runner(command, **options):
             return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
         return run_critic_review(task, runner=runner, load_base_rules=False, **kwargs)

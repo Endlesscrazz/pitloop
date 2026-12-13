@@ -57,12 +57,35 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _file_sha256(path: Path | None) -> str | None:
+    return prompt_sha256(path)
+
+
 def prompt_sha256(path: Path | None) -> str | None:
     """SHA-256 of the exact prompt file bytes, or None when there is no file."""
     try:
         return _sha256_bytes(Path(path).read_bytes()) if path is not None and Path(path).is_file() else None
     except OSError:
         return None
+
+
+def strip_auto_context(text: str) -> str:
+    """Remove every managed auto-context block (marker line plus its "- " lines)."""
+    if _AUTO_MW_MARKER not in text:
+        return text
+    kept: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        if line.strip() == _AUTO_MW_MARKER:
+            in_block = True
+            while kept and not kept[-1].strip():
+                kept.pop()
+            continue
+        if in_block and line.startswith("- "):
+            continue
+        in_block = False
+        kept.append(line)
+    return "\n".join(kept).rstrip() + "\n"
 
 
 def render_auto_context(
@@ -164,13 +187,15 @@ def read_delivery_record(prompt_path: Path) -> dict[str, Any] | None:
 
 def mark_dispatched(
     prompt_path: Path, *, dispatched_prompt: Path | None = None, launcher: str = "",
-    diagnostic: Any = None,
+    prompt_sha256: str | None = None, diagnostic: Any = None,
 ) -> dict[str, Any] | None:
-    """Record that a worker launch started with a given prompt file. Fail-open.
+    """Record that a backend accepted a worker launch with a given prompt file. Fail-open.
 
-    The prompt's SHA-256 at dispatch is compared with the rendered fingerprint, so a prompt
-    changed between cut and launch shows matches_rendered=false. Model-side read
-    confirmation stays "unknown": worker output is never scraped for an ACK.
+    Call it only after the launch succeeded. prompt_sha256 is the fingerprint taken when the
+    prompt was handed to the launcher (computed now when omitted); it is compared with the
+    rendered fingerprint, so a prompt changed between cut and launch shows
+    matches_rendered=false. Model-side read confirmation stays "unknown": worker output is
+    never scraped for an ACK.
     """
     try:
         sent = Path(dispatched_prompt) if dispatched_prompt is not None else prompt_path
@@ -178,7 +203,7 @@ def mark_dispatched(
             "surface": None, "enabled": None, "matched": None, "rendered": None, "recorded": None,
             "model_ack": MODEL_ACK_UNKNOWN, "prompt_path": str(prompt_path),
         }
-        sent_sha = prompt_sha256(sent)
+        sent_sha = prompt_sha256 if prompt_sha256 is not None else _file_sha256(sent)
         rendered_sha = (stages.get("rendered") or {}).get("prompt_sha256")
         stages["dispatched"] = {
             "dispatched": True,

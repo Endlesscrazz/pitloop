@@ -1088,14 +1088,10 @@ class PitloopMcpServer:
             launch = self._launch(project, task_id, executor, model)
             payload["launch"] = launch
             payload["launched"] = bool(launch.get("ok"))
-            if payload["launched"]:
-                payload["lesson_delivery"] = middleware.mark_dispatched(
-                    prompt_path, launcher="mcp:pitloop_dispatch",
-                ) or delivery
-            else:
-                # Pre-launch failure: report what the launcher recorded (dispatched stays false
-                # unless the worker launch had actually started).
-                payload["lesson_delivery"] = middleware.read_delivery_record(prompt_path) or delivery
+            # The launcher ('pitloop run') records the dispatched stage itself, with the prompt
+            # fingerprint taken at launch time, and only once a backend accepted the launch.
+            # MCP reports that record as-is and never rewrites it after the launcher returns.
+            payload["lesson_delivery"] = middleware.read_delivery_record(prompt_path) or delivery
             fresh = self._reload_task(project, task_id)
             if fresh is not None:
                 payload["task"] = fresh
@@ -1532,9 +1528,11 @@ class PitloopMcpServer:
             # and the receipt is untouched; keep the completed critic verdict in the refusal.
             # Bound to the range and identity the critic actually reviewed (ctx), never to a
             # HEAD the acceptance run saw later.
+            stale_critic = critic_future.result()
             stage2 = self._stale_review_result(
-                machine, task, critic_future.result(), stale, review_id=None, head_sha=ctx["head_sha"],
+                machine, task, stale_critic, stale, review_id=None, head_sha=ctx["head_sha"],
                 attempt_id=ctx.get("attempt_id", captured_attempt), contract_fp=ctx.get("contract_fingerprint"),
+                review_identity=self._review_identity(task, stale_critic, ctx),
             )
             same_range = report.base_sha == ctx["base_sha"] and report.head_sha == ctx["head_sha"]
             payload = self._stage1_payload(task, report, verification_id, receipt)
@@ -1605,6 +1603,7 @@ class PitloopMcpServer:
     def _stale_review_result(
         machine: TaskStateMachine, task: Any, critic: Any, stale: BaseException, *,
         review_id: int | None, head_sha: str | None, attempt_id: Any, contract_fp: Any,
+        review_identity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The one structured refusal for a completed critic whose run went stale.
 
@@ -1612,6 +1611,7 @@ class PitloopMcpServer:
         """
         current = machine.get_task(task.project, task.task_id)
         return {
+            "review_identity": review_identity,
             "review_id": review_id, "round_num": critic.round_num, "reviewer": critic.reviewer,
             "model": critic.model, "verdict": critic.verdict, "summary": critic.summary,
             "blockers": [b.to_dict() for b in critic.blockers],
@@ -1624,6 +1624,16 @@ class PitloopMcpServer:
                 "candidate_sha": head_sha, "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
             },
         }
+
+    @staticmethod
+    def _review_identity(task: Any, critic: Any, ctx: dict[str, Any]) -> dict[str, Any]:
+        """The shared identity/policy block for this gate's review (receipt and refusals)."""
+        strictness = ctx.get("strictness", (True, True))
+        return review_identity_payload(
+            critic, author_executor=task.executor, author_model=getattr(task, "model", None) or None,
+            custom_harnesses=ctx["cfg"].harnesses, enforce_opposite_vendor=strictness[1],
+            require_coverage=strictness[0],
+        )
 
     def _contract_guard(self, contract_fp: str | None) -> Any:
         """A transaction guard: the task's contract, under the current config, is still contract_fp."""
@@ -1779,11 +1789,7 @@ class PitloopMcpServer:
             if not decision.admitted:
                 target_state = "needs_you"
                 target_reason = f"Critic approved but admission refused [{decision.code}]: {decision.reason}"[:300]
-        review_identity = review_identity_payload(
-            critic, author_executor=task.executor, author_model=getattr(task, "model", None) or None,
-            custom_harnesses=ctx["cfg"].harnesses, enforce_opposite_vendor=strictness[1],
-            require_coverage=strictness[0],
-        )
+        review_identity = self._review_identity(task, critic, ctx)
         try:
             updated = ocx_cli._publish_gate_evidence(
                 machine, task, evidence=evidence, receipt_target=ocx_cli._default_receipt_path(task),
@@ -1819,6 +1825,7 @@ class PitloopMcpServer:
             return self._stale_review_result(
                 machine, task, critic, stale, review_id=review_id, head_sha=head_sha,
                 attempt_id=ctx.get("attempt_id"), contract_fp=ctx.get("contract_fingerprint"),
+                review_identity=review_identity,
             )
         except ocx_cli.EvidencePersistenceError as exc:
             raise ToolFailure(str(exc), {"verdict": critic.verdict, "review_id": review_id}) from exc
