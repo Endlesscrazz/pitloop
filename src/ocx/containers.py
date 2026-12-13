@@ -1702,12 +1702,13 @@ class ContainerBackend(RuntimeBackend):
         (OSError) raises before on_launch. While it runs, 'docker inspect' is polled: once it
         reports the container started (status running/exited/dead with a real StartedAt),
         on_launch(pid) runs and the wait continues, so a later timeout still counts as
-        dispatched. A docker client that exits before inspect confirms counts as started
-        only if its exit code is >= 0, not 125/126/127, and inspect never reported the
-        container as unstarted (created, or StartedAt 0001-01-01); a signal-killed client
-        (negative code) never confirms.
+        dispatched. A docker client that exits before inspect confirms counts as started only
+        if its exit code is >= 0 and not 125/126/127, and one post-exit inspect does not still
+        report the container unstarted (created, or StartedAt 0001-01-01); a container that is
+        gone (removed by --rm) or started confirms. A signal-killed client never confirms.
 
-        The timeout is strict: inspect calls and polling sleeps are clamped to the remaining
+        The loop waits on the process between inspects, so it wakes as soon as the client
+        exits. The timeout is strict: inspect calls and waits are clamped to the remaining
         budget, and a run that is not finished before the deadline raises
         subprocess.TimeoutExpired (after on_launch, when it did start). An injected runner
         starts and waits in one call: on_launch runs after it returns, unless docker rejected
@@ -1759,7 +1760,7 @@ class ContainerBackend(RuntimeBackend):
 
         try:
             confirmed = False
-            reported_unstarted = False
+            exited_at: float | None = None
             while process.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1768,9 +1769,13 @@ class ContainerBackend(RuntimeBackend):
                 if state == "started":
                     confirmed = True
                     break
-                if state == "unstarted":
-                    reported_unstarted = True
-                time.sleep(min(self._inspect_interval_sec, max(0.0, deadline - time.monotonic())))
+                # Wait on the process itself, so the loop wakes the instant it exits.
+                try:
+                    process.wait(timeout=min(self._inspect_interval_sec, max(0.0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.poll() is not None:
+                exited_at = time.monotonic()
             if confirmed:
                 _confirm()
                 remaining = deadline - time.monotonic()
@@ -1783,12 +1788,17 @@ class ContainerBackend(RuntimeBackend):
                 return _finish()
             if process.poll() is None:
                 raise _timed_out()  # never confirmed and still running at the deadline
-            # The docker client exited before inspect confirmed a start.
+            # The docker client exited before inspect confirmed a start. A signal-killed client
+            # (negative code) or a startup rejection (125/126/127) never confirms. Otherwise one
+            # post-exit inspect decides: only a container still reported unstarted (created /
+            # 0001-01-01) is refused; started, or gone (removed by --rm after it ran), confirms.
             code = process.returncode
-            if code >= 0 and code not in DOCKER_STARTUP_REJECT_CODES and not reported_unstarted:
-                _confirm()  # it started and finished quickly
-            if time.monotonic() >= deadline:
-                raise _timed_out()  # observed only after the budget ran out: never a success
+            if code >= 0 and code not in DOCKER_STARTUP_REJECT_CODES:
+                post_exit = self._inspect_state(container_name, deadline - time.monotonic())
+                if post_exit != "unstarted":
+                    _confirm()
+            if exited_at is not None and exited_at >= deadline:
+                raise _timed_out()  # it finished only after the budget ran out: never a success
             return _finish()
         except BaseException:
             if process.poll() is None:

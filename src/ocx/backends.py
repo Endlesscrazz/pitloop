@@ -1027,7 +1027,8 @@ class ExecutorPoolBackend(RuntimeBackend):
             cmd_tokens = self._ocx_argv_builder(pane_id)
         else:
             ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
-            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor, "--model", plan.model]
+            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor,
+                          "--model", plan.model, "--model-resolved"]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
         plan_env = dict(getattr(plan, "env", None) or {})
         # The pane must write back to the same workspace profile's database.

@@ -634,6 +634,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--executor", help="Executor harness or alias (claude, codex, agy, sonnet, opus, haiku, gpt, gemini, auto, or custom)")
             command.add_argument("--restricted", action="store_true", help="Opt-in symmetric secret scrub + sandbox")
             command.add_argument("--model", help="Optional model override")
+            # Internal: the pool parent passes its already-resolved model to the nested run.
+            command.add_argument("--model-resolved", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
             command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
@@ -2377,11 +2379,16 @@ def _run(arguments: argparse.Namespace) -> int:
             selected_executor = run_route_rec.recommended
         adapter = get_adapter(selected_executor, custom_harnesses=run_cfg.harnesses)
         explicit_alias_model = adapter.default_model if arguments.executor in ("opus", "sonnet", "haiku") else None
-        validated_arg_model = (
-            resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
-            if arguments.model
-            else None
-        )
+        if arguments.model and getattr(arguments, "model_resolved", False):
+            # The pool parent already resolved this model: use it verbatim, never expand it again
+            # (daily -> sonnet must not become gpt-6.1-sol inside the pane).
+            validated_arg_model = arguments.model.strip()
+        else:
+            validated_arg_model = (
+                resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
+                if arguments.model
+                else None
+            )
         profile_model = (
             resolve_profile_model(adapter.kind, arguments.profile, custom=run_cfg.harnesses)
             if getattr(arguments, "profile", None)
@@ -2600,7 +2607,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     "--project", task.project,
                     "--backend", "inplace",
                     "--executor", plan.executor,
-                    "--model", plan.model,
+                    "--model", plan.model, "--model-resolved",
                     "--effort", effective_effort,
                     *(["--config-path", str(effective_config_path)] if effective_config_path is not None else []),
                 ]

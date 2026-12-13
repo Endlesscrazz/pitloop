@@ -1584,12 +1584,55 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
 
     def test_default_inspect_is_clamped_to_the_remaining_budget(self) -> None:
+        # Patched at the public subprocess boundary: the real 'docker inspect' call gets the
+        # remaining budget as its timeout (at most 5 s), and none once the budget is spent.
         backend = ContainerBackend()
-        with mock.patch.object(backend, "_default_inspect", return_value="running 2026-12-13T08:00:00Z") as inspect:
-            self.assertEqual(backend._inspect_state("c", 0.25), "started")
-            self.assertEqual(inspect.call_args.kwargs["timeout"], 0.25)
-            self.assertIsNone(backend._inspect_state("c", 0.0))
-            self.assertEqual(inspect.call_count, 1, "no inspect once the budget is spent")
+        done = subprocess.CompletedProcess([], 0, "running 2026-12-13T08:00:00Z\n", "")
+        with mock.patch("ocx.containers.subprocess.run", return_value=done) as run:
+            self.assertEqual(backend._inspect_state("c1", 0.25), "started")
+            self.assertEqual(run.call_args.args[0][:2], ["docker", "inspect"])
+            self.assertEqual(run.call_args.args[0][-1], "c1")
+            self.assertEqual(run.call_args.kwargs["timeout"], 0.25)
+            self.assertEqual(backend._inspect_state("c1", 60.0), "started")
+            self.assertEqual(run.call_args.kwargs["timeout"], 5.0)
+            self.assertIsNone(backend._inspect_state("c1", 0.0))
+            self.assertEqual(run.call_count, 2, "no inspect once the budget is spent")
+
+    def test_created_then_removed_after_a_clean_exit_is_confirmed(self) -> None:
+        # R6-2a: docker said "created" early; the container then ran, exited 0 and was removed
+        # by --rm before inspect saw it running. The post-exit inspect finds nothing: dispatched.
+        events: list = []
+        popen, _ = self.real_spawn("import time; time.sleep(0.15)")
+
+        def inspect(name):
+            return self.CREATED if popen.procs[0].poll() is None else None
+
+        handle = self.foreground(popen, events, inspect)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual([pid for _, pid in events], [popen.procs[0].pid])
+
+    def test_still_created_after_exit_is_not_confirmed(self) -> None:
+        # R6-2b: the post-exit inspect still says "created": the container never ran.
+        for script, code in (("import time; time.sleep(0.1)", 0),
+                             ("import os, signal, time; time.sleep(0.1); os.kill(os.getpid(), signal.SIGTERM)", -15)):
+            with self.subTest(code=code):
+                events: list = []
+                popen, _ = self.real_spawn(script)
+                handle = self.foreground(popen, events, lambda name: self.CREATED)
+                self.assertEqual((handle.exit_code, events), (code, []))
+
+    def test_fast_exit_wakes_the_loop_before_a_long_inspect_interval(self) -> None:
+        # R6-3: 0.15 s budget, 0.5 s polling interval, a process that exits 0 at once: the loop
+        # must wake on the exit, finish cleanly, and confirm with the PID.
+        events: list = []
+        popen, _ = self.real_spawn("pass")
+        backend = ContainerBackend(popen_fn=popen, inspect_fn=lambda name: None, watchdog_fn=lambda *a: None,
+                                   inspect_interval_sec=0.5)
+        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
+            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
+                                    on_launch=self.on_launch(events), run_timeout_sec=0.15)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual([pid for _, pid in events], [popen.procs[0].pid])
 
     def test_inspect_status_parsing(self) -> None:
         backend = ContainerBackend(inspect_fn=lambda name: name)
@@ -2108,6 +2151,71 @@ class ExactlyOnceAliasTests(_PoolRunCase):
     def test_raw_default_is_still_expanded_once(self) -> None:
         # Aider's raw default 'sonnet' is expanded exactly once, to gpt-6.1-sol.
         self.assertEqual(self.cut_and_run("t-default", FakePool).model, "gpt-6.1-sol")
+
+
+class NestedPoolModelResolvedTests(_PoolRunCase):
+    """R6-1: the nested in-place run uses the parent's resolved model verbatim."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        models = self.tmp / "models.toml"
+        write_models_toml(models, '[aliases.aider]\ndaily = "sonnet"\nsonnet = "gpt-6.1-sol"\n')
+        self.env["OCX_MODELS_PATH"] = str(models)
+
+    def nested_pool(self, launched: list):
+        """A pool whose pane really runs the parent's nested argv through cli.main()."""
+
+        class InPlaceRecorder:
+            name = "inplace"
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def is_available(self) -> bool:
+                return True
+
+            def launch(self, plan, *, task_id, wait=True, **_kwargs):
+                launched.append(("nested", plan))
+                return SimpleNamespace(backend="inplace", pane_id=None, pid=None, exit_code=0,
+                                       container_id=None, message="ok")
+
+        class ExecutingPool(FakePool):
+            def __init__(self, **kwargs) -> None:
+                self.builder = kwargs["ocx_argv_builder"]
+
+            def launch(self, plan, *, task_id, **_kwargs):
+                launched.append(("parent", plan))
+                argv = self.builder("p-9")
+                launched.append(("argv", argv))
+                with mock.patch.object(ocx_cli, "InPlaceBackend", InPlaceRecorder):
+                    code = ocx_cli.main(list(argv[1:]))
+                launched.append(("nested_exit", code))
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        return ExecutingPool
+
+    def test_parent_and_nested_run_both_launch_sonnet(self) -> None:
+        launched: list = []
+        task = self.cut_and_run("t-nest-daily", self.nested_pool(launched), run_args=("--model", "daily"))
+        steps = dict((kind, value) for kind, value in launched)
+        argv = steps["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
+        self.assertIn("--model-resolved", argv)
+        self.assertEqual(steps["nested_exit"], 0)
+        for kind in ("parent", "nested"):
+            with self.subTest(kind=kind):
+                plan = steps[kind]
+                self.assertEqual(plan.model, "sonnet")
+                self.assertIn("sonnet", plan.argv)
+                self.assertNotIn("gpt-6.1-sol", plan.argv)
+        self.assertEqual(task.model, "sonnet")
+        report, _ = self.review(task, "codex")
+        self.assertEqual(report.author_provider, "anthropic")
+
+    def test_without_the_flag_a_direct_run_still_resolves_the_alias(self) -> None:
+        # A user's own 'run --model sonnet' resolves once, through the user alias.
+        task = self.cut_and_run("t-direct", FakePool, run_args=("--executor", "aider", "--model", "sonnet"))
+        self.assertEqual(task.model, "gpt-6.1-sol")
 
 
 class PoolSingleWriterModelTests(_PoolRunCase):
