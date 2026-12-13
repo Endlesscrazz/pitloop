@@ -593,6 +593,63 @@ class WorktreeHookCliTests(LoopCliE2EBase):
         self.assertFalse(self.wave_exists())
 
 
+class PreparedWorktreeAndRootCliTests(LoopCliE2EBase):
+    def test_model_usage_costs_are_summed_through_the_cli(self):
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        usage = {"result": "ok", "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": json.dumps(usage)}]})
+        code, payload, out, err = self.start(spend="0.5")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_spend_cap")
+        self.assertAlmostEqual(payload["spent_usd"], 0.8)
+        self.assertFalse(self.wave_exists())
+
+    def test_worktree_toml_provisioned_hook_stops_before_any_worker_spawns(self):
+        codex = self.repo / ".codex"
+        codex.mkdir()
+        (codex / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")  # untracked: absent at base
+        (self.repo / "worktree.toml").write_text('cache_copies = [".codex"]\n', encoding="utf-8")
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}])
+        self.scenario({"t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}]})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_hook_changed", payload)
+        self.assertEqual(self.calls(), [], "no worker process may spawn in a worktree with a changed hook")
+        self.assertTrue((self.repo / ".claude" / "worktrees" / "t1" / ".codex" / "hooks.json").exists())
+        self.assertFalse(self.wave_exists())
+
+    def test_launch_from_a_subdirectory_watches_root_level_hooks(self):
+        settings = self.repo / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "keep.py").write_text("KEEP = 1\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "hooks and src")
+        self.goal.write_text(
+            'goal_id = "e2e"\nwave_branch = "wave/e2e"\nrepo_root = "."\n\n'
+            '[[tasks]]\ntask_id = "t1"\ngoal = "Fixture task t1"\ntier = 1\nexecutor = "fixture"\n'
+            'allowed_paths = ["src/a.py"]\nacceptance_cmd = "true"\n\n'
+            '[[tasks]]\ntask_id = "t2"\ngoal = "Fixture task t2"\ntier = 1\nexecutor = "fixture"\n'
+            'allowed_paths = ["src/b.py"]\nacceptance_cmd = "true"\n',
+            encoding="utf-8",
+        )
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO, "tamper": {"path": str(settings), "op": "edit"}}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+        previous = os.getcwd()
+        os.chdir(self.repo / "src")
+        self.addCleanup(os.chdir, previous)
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(Path(payload["repo_root"]).resolve(), self.repo.resolve())
+        self.assertIn(str((self.repo / ".claude" / "settings.json").resolve()),
+                      [str(Path(p).resolve()) for p in payload["hook_paths"]])
+        self.assertEqual(payload["status"], "stopped_hook_changed")
+        self.assertEqual(len(self.calls("t2")), 0)
+
+
 class StartupValidationCliTests(LoopCliE2EBase):
     def setUp(self):
         super().setUp()
@@ -814,6 +871,23 @@ class HarnessUsageCostTests(unittest.TestCase):
         self.assertAlmostEqual(cost, 2.0)
         self.assertEqual(harness_usage_cost(usage, model="fixture-model"), (None, "unknown"))
 
+    def test_model_usage_costs_are_summed_not_first_only(self):
+        doc = {"result": "ok", "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        cost, status = harness_usage_cost(json.dumps(doc), model="claude-sonnet-5-5")
+        self.assertEqual(status, "reported")
+        self.assertAlmostEqual(cost, 0.80)
+
+    def test_aggregate_total_wins_over_model_usage(self):
+        doc = {"total_cost_usd": 1.25, "modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": 0.70}}}
+        self.assertEqual(harness_usage_cost(json.dumps(doc), model=None), (1.25, "reported"))
+
+    def test_model_usage_with_invalid_or_missing_entry_cannot_establish_a_total(self):
+        invalid = {"modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"costUSD": -0.5}}}
+        cost, status = harness_usage_cost(json.dumps(invalid), model=None)
+        self.assertIsNotNone(classify_operation_cost({"cost_usd": cost, "cost_status": status})[2])
+        missing = {"modelUsage": {"m-a": {"costUSD": 0.10}, "m-b": {"inputTokens": 5}}}
+        self.assertEqual(harness_usage_cost(json.dumps(missing), model=None), (None, "unknown"))
+
     def test_invalid_figures_pass_through_for_rejection(self):
         cost, status = harness_usage_cost('{"total_cost_usd": -2}', model="gpt-5-codex")
         self.assertEqual((cost, status), (-2.0, "reported"))
@@ -864,6 +938,94 @@ class AccountingBoundaryStopTests(unittest.TestCase):
         self.assertEqual(report["status"], "completed_all_parked")
 
 
+class StopPrecedenceAndPersistenceTests(unittest.TestCase):
+    def test_manual_stop_during_unmetered_worker_keeps_stopped_manual(self):
+        from ocx.loop_engine import list_loop_runs, stop_loop_run
+
+        counter = Counter()
+        holder = {}
+
+        def worker(task, round_num, feedback):
+            counter.worker_calls += 1
+            stop_loop_run(holder["conn"], list_loop_runs(holder["conn"])[0]["run_id"], "operator_requested")
+            return {"exit_code": 0, "tree_hash": "t1"}  # no cost reported
+
+        def runner(conn, envelope, **kwargs):
+            holder["conn"] = conn
+            kwargs["worker_fn"] = worker
+            return run_unattended_loop(conn, envelope, **kwargs)
+
+        self._assert_manual_stop_wins_via(counter, runner)
+        self.assertEqual((counter.worker_calls, counter.critic_calls), (1, 0))
+
+    def _assert_manual_stop_wins_via(self, counter, runner):
+        with contextlib.closing(_db()) as conn:
+            report = runner(conn, _envelope(), worker_fn=counter.worker, verify_fn=counter.verify,
+                            critic_fn=counter.critic, merge_fn=counter.merge)
+            row = conn.execute(
+                "SELECT status, cost_status, unknown_cost_operations_json FROM loop_runs WHERE run_id = ?",
+                (report["run_id"],),
+            ).fetchone()
+        self.assertEqual((report["status"], report["cost_status"]), ("stopped_manual", "unknown"))
+        self.assertEqual((row[0], row[1]), ("stopped_manual", "unknown"))
+        self.assertTrue(json.loads(row[2]))
+        self.assertEqual(counter.merge_calls, 0)
+
+    def test_manual_stop_during_unmetered_critic_keeps_stopped_manual(self):
+        from ocx.loop_engine import list_loop_runs, stop_loop_run
+
+        counter = Counter()
+        holder = {}
+
+        def critic(task, round_num):
+            counter.critic_calls += 1
+            stop_loop_run(holder["conn"], list_loop_runs(holder["conn"])[0]["run_id"], "operator_requested")
+            return {"verdict": "approve"}  # no cost reported
+
+        def runner(conn, envelope, **kwargs):
+            holder["conn"] = conn
+            kwargs["critic_fn"] = critic
+            return run_unattended_loop(conn, envelope, **kwargs)
+
+        self._assert_manual_stop_wins_via(counter, runner)
+
+    def test_cost_state_columns_are_migrated_and_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "old.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(SQLITE_DDL)  # the shipped schema has no cost columns
+                before = {r[1] for r in conn.execute("PRAGMA table_info(loop_runs)")}
+                self.assertNotIn("cost_status", before)
+                counter = Counter(worker_result={"exit_code": 0})
+                report = run_unattended_loop(
+                    conn, _envelope(tier=1, spend=0.0, max_session_pct=80.0), worker_fn=counter.worker,
+                    verify_fn=counter.verify, merge_fn=counter.merge,
+                    quota_check_fn=lambda executor: (True, "ok", None),
+                )
+                after = {r[1] for r in conn.execute("PRAGMA table_info(loop_runs)")}
+            self.assertIn("cost_status", after)
+            self.assertIn("unknown_cost_operations_json", after)
+            self.assertEqual(report["status"], "completed")
+            state = Path(tmp) / "state.json"
+            code, out, err = run_cli(["loop", "status", report["run_id"], "--json", "--db", str(db_path),
+                                      "--state-out", str(state)])
+            self.assertEqual(code, 0, err + out)
+            stored = json.loads(out)
+            self.assertEqual(stored["cost_status"], "unknown")
+            self.assertEqual(stored["unknown_cost_operations"], ["worker:t1:round_1"])
+            self.assertEqual(stored["spent_usd"], 0.0)
+            code, text, err = run_cli(["loop", "status", report["run_id"], "--db", str(db_path),
+                                       "--state-out", str(state)])
+            self.assertEqual(code, 0, err + text)
+            self.assertIn("cost_status=unknown", text)
+            self.assertIn("unknown cost: worker:t1:round_1", text)
+            code, listing, err = run_cli(["loop", "status", "--db", str(db_path), "--state-out", str(state)])
+            self.assertIn("(cost_status=unknown)", listing)
+            code, listing_json, err = run_cli(["loop", "status", "--json", "--db", str(db_path),
+                                               "--state-out", str(state)])
+            self.assertEqual(json.loads(listing_json)["runs"][0]["cost_status"], "unknown")
+
+
 class RuntimeAndIsolationEngineTests(unittest.TestCase):
     def test_runtime_is_persisted_before_the_first_worker(self):
         for isolation in ("auto", "subprocess"):
@@ -904,8 +1066,15 @@ class HookStartupEngineTests(unittest.TestCase):
                 resolve_loop_hook_paths(tmp)
 
     def test_absent_default_hooks_are_allowed(self):
+        from ocx.loop_engine import DEFAULT_PROJECT_HOOK_FILES
+
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(len(resolve_loop_hook_paths(tmp)), 4)
+            resolved = resolve_loop_hook_paths(tmp)
+            for rel in (".claude/settings.json", ".codex/hooks.json"):
+                self.assertIn(os.path.normpath(os.path.abspath(Path(tmp) / rel)), resolved)
+            for rel in DEFAULT_PROJECT_HOOK_FILES:
+                self.assertFalse((Path(tmp) / rel).exists())
+                self.assertIn(os.path.normpath(os.path.abspath(Path(tmp) / rel)), resolved)
 
     def test_worktree_drift_detects_edit_creation_and_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -150,6 +150,7 @@ from .loop_engine import (
     EnvelopeValidationError,
     LoopBreakerTripped,
     compute_hook_set_hash,
+    attempt_cost_refusal,
     goal_hook_paths,
     harness_usage_cost,
     resolve_loop_hook_paths,
@@ -6412,6 +6413,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
     base_prompts: dict[str, str] = {}
     resolved_auto: dict[str, str] = {}
     loop_started = time.monotonic()
+    worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
 
     def _set_state(row: Any, target: str, source: str, reason: str) -> Any:
         try:
@@ -6627,8 +6629,18 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             }
         captured: dict[str, Any] = {}
         try:
-            row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             worktree = Path(row.worktree or default_worktree_path(repo_root, spec.task_id))
+            # The worktree is now cut, provisioned (worktree.toml), and synced with the wave:
+            # check its hook files against the pinned baseline BEFORE any worker process exists.
+            drift = worktree_hook_drift(worktree, worktree_baseline)
+            if drift:
+                return {
+                    "exit_code": 1, "stdout": "",
+                    "stderr": f"hook_set_changed: {spec.task_id} worktree {drift[0]} differs from the base",
+                    "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
+                    "hook_set_changed": f"{spec.task_id}:{drift[0]}",
+                }
+            row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"
             if spec.task_id not in base_prompts:
                 base_prompts[spec.task_id] = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
@@ -6927,6 +6939,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 mcp_allowlist=_effective_mcp_allowlist(cfg, row.project),
                 attempt_id=attempt_id,
                 contract_fingerprint=contract_fp,
+                # Unattended: one critic process per review, metered before anything else runs.
+                allow_model_fallback=False,
+                fallback_cost_guard=lambda cost, status: attempt_cost_refusal(
+                    cost, status, spend_cap_usd=float(envelope.spend_cap_usd),
+                ),
             )
             # The review covers exactly the range the loop sent, bound to the identity captured above.
             report = replace(
@@ -7067,7 +7084,6 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
 
     watched_hooks = tuple(getattr(envelope, "hook_paths", ()) or ())
-    worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
 
     def _task_worktrees() -> list[tuple[str, Path]]:
         found: list[tuple[str, Path]] = []
@@ -7095,6 +7111,27 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         "worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn,
         "hook_hash_fn": hook_hash_fn,
     }
+
+
+def _loop_run_view(run: dict[str, Any]) -> dict[str, Any]:
+    """A stored loop run with its cost certainty decoded (older rows: cost_status None)."""
+    view = dict(run)
+    raw_ops = view.pop("unknown_cost_operations_json", None)
+    try:
+        ops = json.loads(raw_ops) if raw_ops else []
+    except ValueError:
+        ops = ["<unreadable unknown_cost_operations_json>"]
+    view["unknown_cost_operations"] = ops if isinstance(ops, list) else []
+    view.setdefault("cost_status", None)
+    return view
+
+
+def _loop_spend_text(run: dict[str, Any]) -> str:
+    """Spend with its certainty: an unknown cost is never shown as a bare $0.00."""
+    return (
+        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f} "
+        f"(cost_status={run.get('cost_status') or 'not_recorded'})"
+    )
 
 
 _SPEND_CAP_SEMANTICS = (
@@ -7135,6 +7172,14 @@ def _loop(arguments: argparse.Namespace) -> int:
                 f"Cannot resolve base_sha from repo_root {repo_root}: {detail}"
             )
         base_sha = res.stdout.strip()
+        # One top-level root for everything below: launching from a subdirectory still
+        # watches <root>/.claude/settings.json and baselines the root's hook files.
+        try:
+            repo_root = resolve_repo_root(repo_root)
+        except Exception as error:
+            raise EnvelopeValidationError(
+                f"Cannot resolve base_sha from repo_root {repo_root}: {error}"
+            ) from error
         # ONE watched hook set: --hook files, goal hook_paths, and the project's harness hook
         # files. Its hash is pinned now and re-checked before every task, retry, critic, merge.
         hook_paths = resolve_loop_hook_paths(
@@ -7156,7 +7201,9 @@ def _loop(arguments: argparse.Namespace) -> int:
             max_session_pct=getattr(arguments, "max_session_pct", None),
             max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
         )
-        overrides: dict[str, Any] = {"hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline}
+        overrides: dict[str, Any] = {
+            "repo_root": str(repo_root), "hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline,
+        }
         if getattr(arguments, "failover", None) is not None:
             overrides["failover_executors"] = tuple(
                 item.strip() for item in arguments.failover.split(",")
@@ -7181,6 +7228,7 @@ def _loop(arguments: argparse.Namespace) -> int:
             "max_fix_rounds": envelope.max_fix_rounds,
             "max_consecutive_failures": envelope.max_consecutive_failures,
             "hook_set_hash": envelope.hook_set_hash,
+            "repo_root": envelope.repo_root,
             "hook_paths": list(envelope.hook_paths),
             "worktree_hook_paths": [rel for rel, _ in envelope.worktree_hook_baseline],
             "isolation": envelope.isolation,
@@ -7265,16 +7313,16 @@ def _loop(arguments: argparse.Namespace) -> int:
                 if run is None:
                     raise LookupError(f"Loop run not found: {arguments.run_id}")
                 from .loop_engine import CircuitBreakerTracker
+                run = _loop_run_view(run)
                 payload = {**run, "breakers": CircuitBreakerTracker(machine.connection).list_breakers(arguments.run_id)}
                 if arguments.json:
                     print(json.dumps(payload, ensure_ascii=False))
                 else:
-                    print(
-                        f"Loop {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
-                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
-                    )
+                    print(f"Loop {run['run_id']} [{run['status']}] · goal={run['goal_id']} · {_loop_spend_text(run)}")
+                    if run["unknown_cost_operations"]:
+                        print(f"  unknown cost: {', '.join(run['unknown_cost_operations'])}")
                 return 0
-            runs = list_loop_runs(machine.connection)
+            runs = [_loop_run_view(run) for run in list_loop_runs(machine.connection)]
             if arguments.json:
                 print(json.dumps({"runs": runs}, ensure_ascii=False))
             else:
@@ -7282,10 +7330,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                     print("No loop runs.")
                     return 0
                 for run in runs:
-                    print(
-                        f"  {run['run_id']} [{run['status']}] · goal={run['goal_id']} · "
-                        f"wave={run['wave_branch']} · spent=${run['spent_usd']:.2f}/${run['spend_cap_usd']:.2f}"
-                    )
+                    print(f"  {run['run_id']} [{run['status']}] · goal={run['goal_id']} · {_loop_spend_text(run)}")
             return 0
     if action == "stop":
         with _open_machine(arguments.db, arguments.state_out) as machine:

@@ -213,8 +213,22 @@ def _ensure_failover_table(conn: sqlite3.Connection) -> None:
     conn.execute(_FAILOVER_TABLE_DDL)
 
 
+# Columns added after loop_runs shipped; migrated in place on older databases.
+_LOOP_RUN_COLUMNS = (("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"))
+
+
+def _ensure_loop_run_columns(conn: sqlite3.Connection) -> None:
+    present = {row[1] for row in conn.execute("PRAGMA table_info(loop_runs)")}
+    if not present:
+        return
+    for name, kind in _LOOP_RUN_COLUMNS:
+        if name not in present:
+            conn.execute(f"ALTER TABLE loop_runs ADD COLUMN {name} {kind}")
+
+
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     _ensure_failover_table(conn)
+    _ensure_loop_run_columns(conn)
     if conn.in_transaction:
         return
     row = conn.execute(
@@ -223,6 +237,7 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
     ).fetchone()
     if row is None or int(row[0]) < 2:
         conn.executescript(SQLITE_DDL)
+        _ensure_loop_run_columns(conn)
 
 
 def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
@@ -445,15 +460,46 @@ def _json_documents(text: str) -> list[Any]:
     return documents
 
 
+def _sum_model_usage(model_usage: dict[str, Any], holder: dict[str, Any]) -> tuple[bool, Any, dict[str, Any]] | None:
+    """Total of per-model costUSD entries (Claude `modelUsage`), or None when none carries a cost.
+
+    Every model's figure counts, never only the first. An invalid entry is returned as-is
+    (the loop rejects it); a model without a figure beside others that have one makes the
+    total unknown (found, value None).
+    """
+    figures = [entry.get("costUSD") if isinstance(entry, dict) else None for entry in model_usage.values()]
+    if all(value is None for value in figures):
+        return None
+    for value in figures:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value)) or value < 0
+        ):
+            return True, value, holder
+    if any(value is None for value in figures):
+        return True, None, holder
+    return True, round(sum(float(value) for value in figures), 8), holder
+
+
 def _find_cost_field(node: Any, depth: int = 0) -> tuple[bool, Any, dict[str, Any] | None]:
-    """(found, raw value, holder) for the first non-null cost field; invalid values are returned as-is."""
+    """(found, raw value, holder) for the run's cost; invalid values are returned as-is.
+
+    An aggregate field (total_cost_usd, cost_usd, costUSD on the object itself) wins; else
+    the sum of every per-model `modelUsage` costUSD. found with value None means a cost was
+    reported but its total cannot be established (unknown).
+    """
     if depth > 4:
         return False, None, None
     if isinstance(node, dict):
         for key in _COST_KEYS:
             if node.get(key) is not None:
                 return True, node[key], node
-        children: Any = node.values()
+        model_usage = node.get("modelUsage")
+        if isinstance(model_usage, dict) and model_usage:
+            summed = _sum_model_usage(model_usage, node)
+            if summed is not None:
+                return summed
+        children: Any = [value for key, value in node.items() if key != "modelUsage"]
     elif isinstance(node, list):
         children = node
     else:
@@ -572,6 +618,8 @@ def harness_usage_cost(stdout: str, *, model: str | None) -> tuple[Any, str]:
         declared = (holder or {}).get("cost_status")
         if declared is None and isinstance(doc, dict):
             declared = doc.get("cost_status")
+        if raw is None:
+            return None, "unknown"
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             raw = float(raw)
         return raw, "reported" if declared is None else declared
@@ -599,6 +647,22 @@ def harness_usage_cost(stdout: str, *, model: str | None) -> tuple[Any, str]:
 
         return estimate_weighted_cost_usd(model, **totals), "estimated"
     return None, "unknown"
+
+
+def attempt_cost_refusal(cost: Any, cost_status: str, *, spend_cap_usd: float) -> str | None:
+    """Why one paid attempt must not be followed by another (None: it may).
+
+    The same rules as the loop's cost guard, applied to a single attempt: an invalid
+    figure, an over-cap figure, or (under a positive cap) an unknown figure refuses.
+    """
+    usd, status, invalid = classify_operation_cost({"cost_usd": cost, "cost_status": cost_status})
+    if invalid is not None:
+        return f"invalid_cost: {invalid}"
+    if spend_cap_usd > 0 and usd >= spend_cap_usd:
+        return f"spend_cap: {usd:.4f}>={spend_cap_usd:.4f}"
+    if spend_cap_usd > 0 and status == "unknown":
+        return "unknown_cost: the attempt reported no usable cost"
+    return None
 
 
 def classify_operation_cost(result: Any) -> tuple[float, str, str | None]:
@@ -1561,6 +1625,18 @@ def stop_loop_run(
     return row
 
 
+def _persist_cost_state(
+    conn: sqlite3.Connection, run_id: str, cost_status: str | None, unknown_ops: Sequence[str],
+) -> None:
+    """Store how certain the run's spend is, so `loop status` never shows a bare $0.00."""
+    _ensure_loop_run_columns(conn)
+    with _write_tx(conn):
+        conn.execute(
+            "UPDATE loop_runs SET cost_status = ?, unknown_cost_operations_json = ? WHERE run_id = ?",
+            (cost_status, json.dumps(list(unknown_ops)), run_id),
+        )
+
+
 def _update_loop_progress(
     conn: sqlite3.Connection,
     run_id: str,
@@ -1742,6 +1818,7 @@ def run_unattended_loop(
             spent_usd += usd
         if cost_status is None or _COST_STATUS_RANK[status] > _COST_STATUS_RANK[cost_status]:
             cost_status = status
+        _persist_cost_state(conn, run_id, cost_status, unknown_cost_ops)
 
     final_status: str | None = None
     stop_reason: str | None = None
@@ -1756,7 +1833,17 @@ def run_unattended_loop(
         return elapsed_active_sec
 
     def _cost_guard() -> tuple[str, str] | None:
-        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now."""
+        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now.
+
+        An operator stop already persisted on the run (e.g. stopped_manual) takes precedence,
+        so the returned report and the stored row always agree; the cost state is still saved.
+        """
+        current_row = get_loop_run(conn, run_id)
+        if current_row is not None and current_row["status"] != "running":
+            return (
+                str(current_row["status"]),
+                str(current_row["stop_reason"] or "stopped_manual"),
+            )
         if invalid_cost_reason is not None:
             breakers.record_hard_trip(
                 run_id, "goal", "invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300], get_now_iso(),
@@ -1930,6 +2017,16 @@ def run_unattended_loop(
             if reported_exec and str(reported_exec) not in tried_executors:
                 tried_executors.append(str(reported_exec))
             _account_cost(worker_result, f"worker:{task.task_id}:round_{round_num}")
+            hook_drift = worker_result.get("hook_set_changed")
+            if hook_drift:
+                # The worker callback found a changed hook while preparing the worktree and
+                # refused to spawn the worker process.
+                breakers.record_hard_trip(
+                    run_id, "goal", "hook_set_changed", f"hook_set_changed:{hook_drift}"[:300], get_now_iso(),
+                )
+                final_status, stop_reason = "stopped_hook_changed", "hook_set_changed"
+                halted_mid_task = True
+                break
             now_iso = get_now_iso()
             _update_loop_progress(
                 conn,
@@ -2368,6 +2465,12 @@ def run_unattended_loop(
         stop_reason=stop_reason,
         ended=True,
     )
+    _persist_cost_state(conn, run_id, cost_status or "zero_fixture", unknown_cost_ops)
+    # The stored row is authoritative: an operator stop recorded first wins in the report too.
+    stored_row = get_loop_run(conn, run_id)
+    if stored_row is not None and stored_row["status"] != "running":
+        final_status = str(stored_row["status"])
+        stop_reason = stored_row.get("stop_reason")
 
     return {
         "run_id": run_id,
