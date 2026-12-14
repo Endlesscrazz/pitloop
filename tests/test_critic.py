@@ -622,6 +622,7 @@ class ReviewRunnerTests(unittest.TestCase):
                 "PATH": "/fixture/bin", "OCX_ROLE": "critic",
                 "OCX_PROJECT": "repo-alpha", "OCX_TASK_ID": "task-001", "OCX_TIER": "2",
                 "OCX_ATTEMPT_ID": "1",
+                "AZURE_LOGGING_ENABLE_LOG_FILE": "false", "AZURE_CORE_COLLECT_TELEMETRY": "false",
             },
         })
         self.assertIn("Checks passed", self.runner.call_args.args[0][-1])
