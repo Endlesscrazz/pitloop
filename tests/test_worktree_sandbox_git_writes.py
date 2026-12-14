@@ -1411,6 +1411,54 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
                     self.assertIn("t1", checks_text)
                     self.assertEqual(decisions, 1)
 
+    def _merge_with_integration_check(self, action: str):
+        """t2 holds a launch baseline; t1's integration check runs `action` in the queue worktree."""
+        self.write_goal([
+            self.task("t1", "src/a.py", acceptance=f"case $(pwd) in *_queue-*) {action};; esac; test -f src/a.py"),
+            self.task("t2", "src/b.py"),
+        ])
+        machine, envelope, callbacks = self.callbacks()
+        t1, t2 = envelope.tasks
+        for spec in (t2, t1):
+            result = self.run_worker(
+                callbacks, spec,
+                lambda plan, task_id, index, spec=spec: _LOOP.commit_file(plan.cwd, spec.allowed_paths[0], "x\n"),
+            )
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+        self.assertTrue(callbacks["verify_fn"](t1)["passed"])
+        merged, detail = callbacks["merge_fn"](t1, envelope.wave_branch)
+        queue_wt = next(path for path in (self.repo / ".claude" / "worktrees").glob("_queue-*") if path.is_dir())
+        wave_ref = f"refs/heads/{envelope.wave_branch}"
+        return envelope, merged, detail, queue_wt, wave_ref
+
+    def test_integration_check_switching_to_a_new_branch_rolls_back_the_wave_only(self):
+        envelope, merged, detail, queue_wt, wave_ref = self._merge_with_integration_check(
+            "git switch -q -c integration-test",
+        )
+        self.assertFalse(merged)
+        self.assertIn("ref violation", detail)
+        self.assertIn("integration-test", detail)
+        prev_sha = envelope.base_sha  # the wave branch did not exist before this merge
+        self.assertEqual(self.git("rev-parse", envelope.wave_branch), prev_sha)
+        rejected = self.git("rev-parse", "integration-test")
+        self.assertNotEqual(rejected, prev_sha)  # the other branch was never rewound
+        self.assertEqual(self.git("-C", str(queue_wt), "symbolic-ref", "HEAD"), wave_ref)
+        sibling = self.sidecar("t2")
+        self.assertFalse(sibling["violated"])
+        self.assertNotEqual(sibling["refs"].get(wave_ref), rejected)
+        self.assertIn(sibling["refs"].get(wave_ref), (None, prev_sha))
+
+    def test_integration_check_detaching_head_fails_closed_and_reattaches(self):
+        envelope, merged, detail, queue_wt, wave_ref = self._merge_with_integration_check(
+            "git checkout -q --detach HEAD",
+        )
+        self.assertFalse(merged)
+        self.assertIn("detached HEAD", detail)
+        self.assertEqual(self.git("rev-parse", envelope.wave_branch), envelope.base_sha)
+        self.assertEqual(self.git("-C", str(queue_wt), "symbolic-ref", "HEAD"), wave_ref)
+        self.assertEqual(self.git("-C", str(queue_wt), "rev-parse", "HEAD"), envelope.base_sha)
+        self.assertIn(self.sidecar("t2")["refs"].get(wave_ref), (None, envelope.base_sha))
+
     def test_merge_that_moves_a_non_wave_ref_fails_closed(self):
         for stray in (False, True):
             with self.subTest(stray=stray):

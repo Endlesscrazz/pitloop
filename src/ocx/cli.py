@@ -7543,15 +7543,34 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 ]
 
             def _ref_guarded_check_runner(cmd: str, wt: Path) -> subprocess.CompletedProcess[str]:
-                """Run one integration check, then fail it if any non-wave local ref moved.
+                """Run one integration check, then fail it if it moved HEAD or any non-wave local ref.
 
-                A failing result makes the merge queue roll the wave branch back to its previous
-                tip, keep its accumulated checks, and record no wave_merge decision.
+                A check that left HEAD off the wave branch (a new branch, a detached HEAD) gets
+                HEAD re-attached to the wave branch first, so the merge queue's rollback rewinds
+                the wave branch and never another branch. A failing result makes the queue roll
+                the wave back, keep its accumulated checks, and record no wave_merge decision.
                 """
                 check = _run_guarded_check(cmd, wt)
+                problems: list[str] = []
+                head = subprocess.run(
+                    ["git", "-C", str(wt), "symbolic-ref", "-q", "HEAD"],
+                    capture_output=True, text=True, timeout=30.0,
+                )
+                head_ref = head.stdout.strip() if head.returncode == 0 else ""
+                if head_ref != wave_ref:
+                    reattach = subprocess.run(
+                        ["git", "-C", str(wt), "symbolic-ref", "HEAD", wave_ref],
+                        capture_output=True, text=True, timeout=30.0,
+                    )
+                    problems.append(
+                        f"integration check moved HEAD off {wave_ref} (to {head_ref or 'a detached HEAD'})"
+                        + ("" if reattach.returncode == 0 else f"; re-attaching failed: {reattach.stderr.strip()}")
+                    )
                 moved = _non_wave_moves()
                 if moved:
-                    detail = "ref violation: non-wave local ref(s) moved during integration: " + "; ".join(moved)
+                    problems.append("non-wave local ref(s) moved during integration: " + "; ".join(moved))
+                if problems:
+                    detail = "ref violation: " + "; ".join(problems)
                     record_diagnostic(
                         "ref_snapshot_violation", detail[:500], command="loop:merge",
                         project=row.project, task_id=row.task_id,
@@ -7561,6 +7580,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     )
                 return check
 
+            merge_succeeded = False
+            moved: list[str] = []
             try:
                 merge_report = run_wave_merge_queue(
                     repo_root,
@@ -7572,15 +7593,19 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     admission_fn=_recheck,
                     check_runner=_ref_guarded_check_runner,
                 )
+                # Belt and suspenders: something outside the guarded checks (with no acceptance
+                # command the queue runs none) may still have moved a non-wave ref.
+                moved = _non_wave_moves()
+                merge_succeeded = not moved
             finally:
-                # Only the wave branch advance (or rollback) is the loop's own change; any other
-                # ref the queue's acceptance commands moved stays unauthorized and fails closed.
-                _authorize_orchestrated_refs(
-                    machine, project, refs_before, _local_refs(), only=f"refs/heads/{wave_branch}",
+                # Only the wave branch is the loop's own change, and only a clean merge or a
+                # completed rollback is recorded: a rejected merge commit is never authorized.
+                refs_now = _local_refs()
+                rolled_back = refs_now.get(wave_ref) == (
+                    refs_before.get(wave_ref) if wave_ref in refs_before else envelope.base_sha
                 )
-            # Belt and suspenders: something outside the guarded checks (with no acceptance
-            # command the queue runs none) may still have moved a non-wave ref.
-            moved = _non_wave_moves()
+                if merge_succeeded or rolled_back:
+                    _authorize_orchestrated_refs(machine, project, refs_before, refs_now, only=wave_ref)
             if moved:
                 record_diagnostic(
                     "ref_snapshot_violation", "; ".join(moved)[:500], command="loop:merge",
