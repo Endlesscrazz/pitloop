@@ -1179,6 +1179,17 @@ CREATE TABLE IF NOT EXISTS loop_breakers (
     PRIMARY KEY (run_id, scope_key, breaker_kind)
 );
 
+CREATE TABLE IF NOT EXISTS measurement_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(project, event_id)
+);
+
 CREATE TABLE IF NOT EXISTS lessons (
     lesson_id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo TEXT,
@@ -1192,6 +1203,10 @@ CREATE TABLE IF NOT EXISTS lessons (
     status TEXT NOT NULL DEFAULT 'proposed',
     tier TEXT NOT NULL DEFAULT 'aging',
     catch_count INTEGER NOT NULL DEFAULT 0,
+    non_recurrence_count INTEGER NOT NULL DEFAULT 0,
+    parent_lesson_id INTEGER,
+    revision INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
     review_by TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -1199,14 +1214,19 @@ CREATE TABLE IF NOT EXISTS lessons (
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status, repo, domain);
 
+"""
+TASK_LESSONS_DDL = """
 CREATE TABLE IF NOT EXISTS task_lessons (
     project TEXT NOT NULL,
     task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL DEFAULT 1,
+    lesson_revision INTEGER NOT NULL DEFAULT 1,
+    superseded INTEGER NOT NULL DEFAULT 0,
     lesson_id INTEGER NOT NULL,
     injected_at TEXT NOT NULL,
     attributed_at TEXT,
     outcome TEXT,
-    PRIMARY KEY (project, task_id, lesson_id)
+    PRIMARY KEY (project, task_id, attempt_id, lesson_id, lesson_revision)
 );
 CREATE INDEX IF NOT EXISTS idx_task_lessons_lesson ON task_lessons(lesson_id, attributed_at);
 """
@@ -1280,6 +1300,17 @@ CREATE TABLE IF NOT EXISTS critic_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_critic_findings_task ON critic_findings (project, task_id, round_num);
 CREATE INDEX IF NOT EXISTS idx_critic_findings_disp ON critic_findings (disposition, canonical_category);
+CREATE TABLE IF NOT EXISTS fold_evidence (
+    finding_id INTEGER NOT NULL,
+    baseline_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    edit_proximity INTEGER,
+    report_novelty TEXT NOT NULL DEFAULT 'unknown',
+    observed_introduction TEXT NOT NULL,
+    verification_outcome TEXT NOT NULL DEFAULT 'unknown',
+    learning_eligible INTEGER NOT NULL,
+    PRIMARY KEY (finding_id, baseline_sha, head_sha)
+);
 CREATE TABLE IF NOT EXISTS tool_telemetry (
     tool_key TEXT PRIMARY KEY,
     harness TEXT NOT NULL,
@@ -1327,7 +1358,7 @@ CREATE TABLE IF NOT EXISTS rule_metrics (
     updated_at TEXT NOT NULL
 );
 """
-SQLITE_DDL += TELEMETRY_V2_DDL
+SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL
 
 
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
@@ -1348,6 +1379,9 @@ def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
     for statement in TELEMETRY_V2_DDL.split(";"):
         if statement.strip():
             connection.execute(statement)
+    fold_columns = {row[1] for row in connection.execute("PRAGMA table_info(fold_evidence)")}
+    if "report_novelty" not in fold_columns:
+        connection.execute("ALTER TABLE fold_evidence ADD COLUMN report_novelty TEXT NOT NULL DEFAULT 'unknown'")
     ensure_admission_schema(connection)
 
 

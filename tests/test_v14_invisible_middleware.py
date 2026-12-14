@@ -181,7 +181,7 @@ class AutoMwCutTests(unittest.TestCase):
                 "SELECT lesson_id, outcome FROM task_lessons WHERE task_id = 't-catch'"
             ).fetchall(), [(lid, None)])
             self.assertIsNotNone(conn.execute("SELECT last_triggered_at FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0])
-            self.assertEqual(conn.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 0)
         worktree = Path(payload["task"]["worktree"])
         (worktree / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
         _git(worktree, "add", ".")
@@ -203,12 +203,12 @@ class AutoMwCutTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["report"]["verdict"], "approve")
         with TaskStateMachine(self.db, self.st) as sm:
-            self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
-            self.assertEqual(sm.connection.execute("SELECT outcome FROM task_lessons WHERE task_id = 't-catch'").fetchone()[0], "caught")
+            self.assertEqual(sm.connection.execute("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+            self.assertEqual(sm.connection.execute("SELECT outcome FROM task_lessons WHERE task_id = 't-catch'").fetchone()[0], "non_recurrence")
             ocx_cli._apply_auto_mw_on_review(
                 sm, sm.get_task("mw14-repo", "t-catch"), report, target_state="ready_to_merge",
             )
-            self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
+            self.assertEqual(sm.connection.execute("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], 1)
 
     def verify_stage1(self, task_id, config):
         # Stage 1 must pass on the current HEAD before review approval (mandatory gate).
@@ -265,8 +265,8 @@ class AutoMwCutTests(unittest.TestCase):
             with TaskStateMachine(self.db, self.st) as sm:
                 from ocx.lessons import attribute_task_lesson_catches
                 self.assertEqual(attribute_task_lesson_catches(sm.connection, project="mw14-repo", task_id="t-reuse"),
-                                 {"caught": [], "recurred": []})
-                self.assertEqual(sm.connection.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], expected)
+                                 {"non_recurrence": [], "recurred": []})
+                self.assertEqual(sm.connection.execute("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (lid,)).fetchone()[0], expected)
             self.archive_cut("t-reuse")
 
     def test_recut_without_injection_never_credits_abandoned_previous_run(self):
@@ -282,7 +282,7 @@ class AutoMwCutTests(unittest.TestCase):
                                    unset_auto_mw=not disabled)
                 self.assertEqual(self.approve_cut(cut, task_id)["task"]["state"], "ready_to_merge")
                 with sqlite3.connect(self.db) as conn:
-                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE task_id = ?", (task_id,)).fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE superseded=0 AND task_id = ?", (task_id,)).fetchone()[0], 0)
                     self.assertEqual(conn.execute("SELECT SUM(catch_count) FROM lessons").fetchone()[0], 0)
 
     def test_failed_cut_publish_clears_recorded_injections(self):
@@ -298,14 +298,14 @@ class AutoMwCutTests(unittest.TestCase):
         self.assertIn("publish failed", err)
         record.assert_called_once()
         with sqlite3.connect(self.db) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE task_id = 't-failed'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_lessons WHERE superseded=0 AND task_id = 't-failed'").fetchone()[0], 0)
 
     def test_cli_head_drift_downgrade_never_credits_catches(self):
         with mock.patch.object(ocx_cli, "_auto_mw_clock", _Clock(0.0)):
             cut = self.cut("t-drift", unset_auto_mw=True)
         self.assertEqual(self.approve_cut(cut, "t-drift", advance_head=True)["task"]["state"], "needs_you")
         with sqlite3.connect(self.db) as conn:
-            self.assertEqual(conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT non_recurrence_count FROM lessons").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT attributed_at FROM task_lessons").fetchone()[0], None)
 
     def test_record_failure_keeps_matching_lessons_and_prompt(self) -> None:

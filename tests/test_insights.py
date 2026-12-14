@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import io
+import json
+from contextlib import closing, redirect_stdout
 import tempfile
 import time
 import unittest
@@ -115,12 +118,12 @@ class InsightsV2Tests(unittest.TestCase):
 
     def test_time_and_friction(self) -> None:
         t = self.report["time_and_friction"]
-        self.assertEqual((t["tasks_total"], t["tasks_merged"]), (5, 4))
+        self.assertEqual((t["tasks_total"], t["tasks_final_merged"]), (5, 0))
         self.assertEqual(t["median_wall_sec"], 7200.0)
         self.assertEqual(t["phase_medians_sec"]["human_wait"], 3600.0)
         self.assertEqual(t["phase_medians_sec"]["review"], 1200.0)
         self.assertEqual(t["phase_medians_sec"]["coding"], 2400.0)
-        self.assertEqual(t["human_touches_per_task"], 0.8)
+        self.assertEqual(t["attention_requests_per_task"], 0.8)
 
     def test_tokens_and_cost(self) -> None:
         k = self.report["tokens_and_cost"]
@@ -139,8 +142,8 @@ class InsightsV2Tests(unittest.TestCase):
         self.assertEqual(r["fold_induced_churn"], 3)
         self.assertEqual(r["missed_real_defect"], 1)
         self.assertEqual(r["downgraded_total"], 4)
-        self.assertEqual(r["resolution_rate"], round(1 / 10, 4))
-        self.assertEqual(r["false_block_rate"], round(9 / 10, 4))
+        self.assertEqual(r["resolution_rate"], round(1 / 7, 4))
+        self.assertEqual(r["false_block_rate"], round(6 / 7, 4))
         self.assertIn("codex/family-x", r["by_critic"])
         self.assertFalse([k for k in r if k.startswith("_")])
 
@@ -148,7 +151,8 @@ class InsightsV2Tests(unittest.TestCase):
         recs = self.report["recommendations"]
         codes = [rec["code"] for rec in recs]
         self.assertLessEqual(len(recs), 5)
-        for expected in ("high_review_churn", "high_false_block_rate", "high_human_wait"):
+        self.assertNotIn("high_review_churn", codes)  # Historical proximity labels cannot trigger advice.
+        for expected in ("high_false_block_rate", "high_human_wait"):
             self.assertIn(expected, codes)
         for rec in recs:
             self.assertEqual(set(rec), {"code", "severity", "title", "evidence", "action"})
@@ -178,7 +182,7 @@ class InsightsV2Tests(unittest.TestCase):
             audit = build_insights_report(self.conn, now_iso=NOW, managed_files=[big, small, Path(td, "gone.md")])["bloat_audit"]
         self.assertEqual(audit["active_lessons_by_repo"], {"repo-a": 11})
         self.assertEqual(audit["over_cap_repos"], ["repo-a"])
-        self.assertEqual(len(audit["stale_lesson_candidates"]), 10)
+        self.assertEqual(len(audit["stale_lesson_candidates"]), 11)
         self.assertEqual([r["rule_key"] for r in audit["net_negative_rules"]], ["r1"])
         budgets = {Path(b["path"]).name: b for b in audit["managed_file_budgets"]}
         self.assertTrue(budgets["big.md"]["over_budget"])
@@ -227,14 +231,14 @@ class InsightsRegressionTests(unittest.TestCase):
                 "VALUES (?,?,'claude','s','2026-12-07T09:00:00Z','executor','m',100)", (key, sup))
         self.assertEqual(build_insights_report(conn, now_iso=NOW)["tokens_and_cost"]["total_tokens"], 100)
 
-    def test_clean_merged_counts_as_merge_but_plain_archive_does_not(self) -> None:
+    def test_clean_and_archive_cannot_grant_final_credit(self) -> None:
         conn = _legacy_db()
         self.addCleanup(conn.close)
         for tid, source in (("a", "clean:merged"), ("b", "queue"), ("c", "cli"), ("d", "clean")):
             _task(conn, tid, transitions=[("running", "2026-12-07T08:00:00Z", "cli"),
                                           ("archived", "2026-12-07T10:00:00Z", source)])
         report = build_insights_report(conn, now_iso=NOW)
-        self.assertEqual((report["time_and_friction"]["tasks_total"], report["time_and_friction"]["tasks_merged"]), (4, 2))
+        self.assertEqual((report["time_and_friction"]["tasks_total"], report["time_and_friction"]["tasks_final_merged"]), (4, 0))
 
     def test_round2_in_window_is_not_first_pass(self) -> None:
         conn = _legacy_db()
@@ -280,7 +284,7 @@ class InsightsLegacyTests(unittest.TestCase):
         _review(conn, "t0", 1, "approve")
         conn.commit()
         report = build_insights_report(conn, now_iso=NOW)
-        self.assertEqual(report["time_and_friction"]["tasks_merged"], 1)
+        self.assertEqual(report["time_and_friction"]["tasks_final_merged"], 0)
         self.assertEqual(report["review_health"]["total_reviews"], 1)
         self.assertEqual(report["review_health"]["first_pass_approve_rate"], 1.0)
         self.assertIsNone(report["review_health"]["resolution_rate"])
@@ -297,6 +301,137 @@ class InsightsLegacyTests(unittest.TestCase):
         report = build_insights_report(conn, now_iso=NOW)
         self.assertEqual(report["time_and_friction"]["tasks_total"], 0)
         self.assertTrue(render_insights_text(report, include_prune=True))
+
+
+class MeasurementTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "metrics.db"
+        conn = sqlite3.connect(self.db)
+        self.addCleanup(conn.close)
+        conn.executescript(SQLITE_DDL)
+        _task(conn, "a", transitions=[("needs_you", NOW, "wave_merge"), ("archived", NOW, "clean")])
+        _task(conn, "b")
+        conn.commit()
+        self.receipt = dict(kind="integration", event_id="merge", destination_ref="main",
+                            destination_sha="a"*40, changes={"a": "one", "b": "two"},
+                            action_id="accept", approval="reviewed")
+        self.check = dict(self.receipt, kind="verification", event_id="pass", check="tests",
+                          passed=True, independent=True)
+
+    def report(self, *events):
+        from ocx import cli
+        args = ["--db", str(self.db), "--state-out", str(self.db.with_suffix(".json")),
+                "insights", "--project", "proj", "--since", "2020-01-01", "--json", "--no-sync"]
+        for event in events:
+            args.extend(["--record", json.dumps({"batch_id": "squash", **event})])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(args), 0)
+        return json.loads(output.getvalue())["report"]["time_and_friction"]
+
+    def ratios(self, report, actions, minutes):
+        self.assertEqual(report["human_interventions_per_final_merge"], actions)
+        self.assertEqual(report["active_human_minutes_per_final_merge"], minutes)
+
+    def test_candidate_attempts_and_abandonment_are_separate(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET attempt_id=2 WHERE task_id='a'")
+        grade = dict(kind="candidate", task_id="a", event_id="grade", attempt_id=2,
+                     candidate_sha="f"*40, check="held-out", independent=True, passed=True)
+        report = self.report(grade, grade, dict(kind="abandon", task_id="a", event_id="close"))
+        self.assertEqual((report["tasks_started"], report["attempts_started"]), (2, 3))
+        self.assertEqual((report["tasks_verified"], report["attempts_verified"]), (1, 1))
+        self.assertEqual((report["tasks_final_merged"], report["tasks_abandoned"], report["tasks_unresolved"]),
+                         (0, 1, 1))
+
+    def test_reject_nonindependent_and_wrong_destination(self):
+        from ocx.insights import record_measurement
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            for event in (dict(self.check, independent=False), dict(self.receipt, destination_ref="wave/dev"),
+                          dict(self.receipt, destination_sha="HEAD")):
+                with self.assertRaises(ValueError):
+                    record_measurement(conn, "proj", dict(event, batch_id="test"))
+        report = self.report(self.receipt, dict(self.check, destination_sha="b"*40))
+        self.assertEqual(report["tasks_final_merged"], 0)
+        failed = dict(self.check, event_id="failed", passed=False)
+        self.assertEqual(self.report(failed)["tasks_final_merged"], 0)
+
+    def test_attention_window_excludes_old_and_future_actions_and_clips_intervals(self):
+        from ocx.insights import record_measurement
+        with closing(sqlite3.connect(self.db)) as conn:
+            def record(**event):
+                record_measurement(conn, "proj", dict(batch_id="squash", **event))
+
+            record(**dict(self.receipt, approved_at="2026-12-09T12:00:00Z"))
+            record(**self.check)
+            record(kind="coverage", event_id="coverage", action_coverage="complete", interval_coverage="complete")
+            for label, time in (("old", "2026-12-07T11:00:00Z"), ("inside", "2026-12-08T10:00:00Z"),
+                                ("future", "2026-12-08T13:00:00Z")):
+                record(kind="action", event_id=label, action_id=label, action="reply")
+                conn.execute("UPDATE measurement_events SET created_at=? WHERE event_id=?", (time, label))
+            record(kind="interval", actor="one", event_id="left",
+                   start="2026-12-07T11:58:00Z", end="2026-12-07T12:03:00Z")
+            record(kind="interval", actor="one", event_id="right",
+                   start="2026-12-08T11:58:00Z", end="2026-12-08T12:03:00Z")
+            record(kind="interval", actor="one", event_id="outside",
+                   start="2026-12-08T13:00:00Z", end="2026-12-08T14:00:00Z")
+            conn.execute("UPDATE tasks SET created_at='2026-12-07T13:00:00Z'")
+            report = build_insights_report(conn, since_days=1, now_iso=NOW)
+            self.ratios(report["time_and_friction"], 1, 5)
+
+    def test_generic_change_id_is_scoped_to_task_across_rebase(self):
+        changes = {"a": "fix", "b": "fix"}
+        for sha in ("a"*40, "b"*40):
+            receipt = dict(self.receipt, changes=changes, destination_sha=sha, event_id="merge-" + sha)
+            check = dict(self.check, changes=changes, destination_sha=sha, event_id="check-" + sha)
+            report = self.report(receipt, check, check)
+            self.assertEqual((report["tasks_final_merged"], report["final_merge_count"]), (2, 1))
+
+    def test_partial_squash_replay_changed_sha(self):
+        report = self.report(self.receipt)
+        self.assertEqual(report["tasks_wave_integrated"], 1)
+        self.assertEqual(report["tasks_final_merged"], 0)
+        self.assertEqual(report["tasks_destination_integrated"], 2)
+        self.ratios(report, None, None)
+        partial = dict(self.check, changes={"a": "one"})
+        self.assertEqual(self.report(partial, partial)["tasks_final_merged"], 1)
+        new = dict(self.receipt, event_id="replace", destination_sha="b"*40)
+        self.assertEqual(self.report(new, self.receipt, partial)["tasks_final_merged"], 0)
+        recheck = dict(self.check, event_id="recheck", destination_sha="b"*40)
+        self.assertEqual(self.report(recheck)["tasks_final_merged"], 2)
+
+    def test_unknown_approval_and_incomplete_cohort(self):
+        report = self.report(self.receipt, self.check)
+        self.ratios(report, "unknown", "unknown")
+        self.assertEqual((report["final_merge_count"], report["verified_changes_per_merge"]), (1, 2))
+        self.assertEqual(report["automated_needs_you_events"], 1)
+        observer = dict(event_id="observer", kind="action", action="approval", action_id="accept")
+        coverage = dict(event_id="observe", kind="coverage", action_coverage="complete")
+        self.ratios(self.report(observer, coverage), 1, "unknown")
+        permission = dict(event_id="policy", kind="policy_permission", run_id="test", permission="allowed")
+        self.assertEqual(self.report(permission)["human_interventions"], 1)
+        run = dict(event_id="run", kind="action", action="manual_run_start", run_id="test", action_id="start")
+        outcome = dict(event_id="end", kind="run_outcome", run_id="test", outcome="passed")
+        self.assertEqual(self.report(run, outcome)["human_interventions"], 2)
+        other = dict(self.receipt, batch_id="other", changes={"b": "two"}, event_id="other")
+        self.ratios(self.report(other, dict(self.check, batch_id="other", event_id="check2")), "unknown", "unknown")
+
+    def test_timing_only(self):
+        interval = dict(event_id="time", kind="interval", actor="one", start=NOW, end="2026-12-08T12:04:00Z")
+        coverage = dict(event_id="observe", kind="coverage", interval_coverage="complete")
+        self.ratios(self.report(self.receipt, self.check, interval, coverage), "unknown", 4)
+        self.ratios(self.report(dict(interval, event_id="overlap"),
+                                dict(interval, event_id="another", actor="two")), "unknown", 8)
+        incomplete = dict(kind="coverage", batch_id="failed", event_id="partial", interval_coverage="incomplete")
+        self.ratios(self.report(dict(kind="assignment", batch_id="failed", event_id="extra", task_id="a"),
+                                incomplete), "unknown", "unknown")
+
+    def test_explicit_zero(self):
+        receipt = dict(self.receipt, approved_at="2019-01-01T00:00:00Z")
+        coverage = dict(event_id="both", kind="coverage", action_coverage="complete", interval_coverage="complete")
+        self.ratios(self.report(receipt, self.check, coverage), 0, 0)
 
 
 if __name__ == "__main__":

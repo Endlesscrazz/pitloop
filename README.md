@@ -44,22 +44,25 @@ MCP delegation blocks its stream. Unattended loops omit automatic lessons.
 
 ---
 
-## Measured Production Impact (`S0 → v1.4.0`)
+## What the ledger recorded
 
-Pitloop measures itself from its own read-only SQLite ledger (`pitloop insights --json`, `pitloop calibrate --routing --json`). All repository and workspace identifiers are anonymized; full raw records and reproduction commands live in [`docs/benchmarks/METHODOLOGY.md`](docs/benchmarks/METHODOLOGY.md).
+Of **320 verification runs**, 263 passed and 57 stopped before review. A task can run verification more than once.
+The [benchmark methodology](docs/benchmarks/METHODOLOGY.md) explains the historical snapshots and how to analyze a disposable copy.
 
 <p align="center">
-  <img src="docs/assets/pitloop-benchmarks.svg" alt="Pitloop Measured Production Impact S0 to v1.4.0" width="100%" />
+  <img src="docs/assets/pitloop-benchmarks.svg" alt="263 passes and 57 pre-review stops in 320 runs. Separate cohorts of 103 and 53 tasks averaged 2.60 and 1.23 attention requests per task." width="100%" />
 </p>
 
-| Metric | S0 Baseline | Live `v1.4.0` | Measured Change |
-|---|---:|---:|---|
-| **Heavy review loops (`R3+` share)** | `33.3%` (`n=63`) | `13.8%` post-S0 (`n=58`) · `18.9%` native (`n=53`) | **`-19.5 pp`** / **`-14.5 pp`** fewer multi-round loops |
-| **Turn-1 startup prompt context** | `56,472` tok median | `39,576` tok median (`n=161` sessions) | **`-29.9%`** (`-16,896` tokens leaner) |
-| **Human touches / task (North Star)** | `2.60` (mixed legacy) | `1.23` (Pitloop-native lifecycle) | **`-52.7%`** touches · **`-93%`** wait · **`5.4x`** faster |
-| **7-day token volume & cache hit** | — | `9.67B` tokens · `96.51%` cache-hit | `$8,085` API-equiv value (`$0` marginal on subscriptions) |
-| **Opposite-vendor critic accuracy** | — | `316` reviews · `83` real product bugs fixed | **`0` missed real defects** (`13.8x` lower Codex API-equiv cost) |
-| **Deterministic gates & Shunt Guard** | `0` shunt events | `320` Stage-1 runs · `10` shunted reads | `57` pre-review blocks · `18,358` raw lines kept out of context |
+| Historical measure | Workspace A, mixed workflow (103 tasks) | Workspace B, native workflow (53 tasks) |
+|---|---:|---:|
+| Automated attention requests per task | 2.60 | 1.23 |
+| Median wall time | 150.1 min | 27.9 min |
+
+The cohorts differ in task mix and workflow. These figures cannot establish speedup or human effort saved.
+The 316 critic reviews had no exhaustive independent defect audit. The miss rate remains unknown.
+
+The post-baseline count of tasks reaching round three changed from 10/55 to 8/58.
+The snapshots recompute the active review history. The published aggregates cannot identify which tasks changed.
 
 ---
 
@@ -199,13 +202,13 @@ pitloop learn --match --repo demo --paths app.py
 pitloop learn --prune --days 60
 ```
 
-Approval updates the local database. Future matching `cut` commands inject the approved lesson into the worker prompt.
-Matching uses the project, paths, and domain. A verbatim `--prompt-file` reports matches but delivers no lessons;
-it records no exposure and earns no catch credit. Successfully delivered lessons earn catch credit once a clean review passes,
-provided their blocker category did not recur during the task's reviews.
+Approval updates the local database. Editing approved text or scope creates a revision with fresh counters.
+Matching respects project, paths and domain. An omitted domain matches only unrestricted domains.
+A verbatim prompt can match lessons without receiving them. Dispatch does not establish model reading or outcome improvement.
+A clean review records non-recurrence separately. Only an executed check detecting a violation earns a catch.
 
-`--prune` previews stale or zero-catch retirement candidates. Use `--prune --days 60 --apply` to retire eligible lessons.
-Some prose rules require review rather than automatic retirement. Retired lessons stop matching future tasks.
+`--prune` previews retirement candidates. Use `--prune --days 60 --apply` to retire eligible lessons.
+Prose stays active and comes up for review at 90 days by default. Explicit perishable deadlines still apply.
 
 ## How It Works
 

@@ -410,6 +410,9 @@ class TaskStateMachine:
                 return None
 
         self.connection.executescript(SQLITE_DDL)
+        from .lessons import ensure_task_lessons_schema
+        if not ensure_task_lessons_schema(self.connection):
+            raise sqlite3.OperationalError("Cannot migrate lesson history")
         with self.connection:
             goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
             if "owner_planner" not in goal_columns:
@@ -593,6 +596,7 @@ class TaskStateMachine:
             ("verifications", "COALESCE(attempt_id, 1)"),
             ("critic_reviews", "COALESCE(attempt_id, 1)"),
             ("waivers", "attempt_id"),
+            ("task_lessons", "attempt_id"),
         ):
             try:
                 row = self.connection.execute(

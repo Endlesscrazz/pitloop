@@ -1,6 +1,7 @@
 # Pitloop Benchmark Methodology & Reproducible Ledger Record (`S0 → v1.4.0`)
 
-Every number in the README and [`v14-results-2026-12-11.json`](v14-results-2026-12-11.json) comes directly from Pitloop's own read-only SQLite WAL ledgers and CLI reports — never hand-estimated. All repository, workspace, and author identifiers are anonymized.
+These anonymized snapshots describe different populations. Historical field names reflect the original instrumentation.
+See the [v1 protocol](PILOT-PROTOCOL.md) and its [dated feasibility clarification](PILOT-PROTOCOL-ADDENDUM-2026-12-13.md).
 
 ## Data Sources
 
@@ -8,41 +9,51 @@ Every number in the README and [`v14-results-2026-12-11.json`](v14-results-2026-
 2. **S4 Delta (`2026-12-10`):** [`s4-delta-2026-12-09.json`](s4-delta-2026-12-09.json) (`118` tasks, `R3+` reduced to `26.27%`, post-S0 cohort `18.18%`).
 3. **Live `v1.4.0` Snapshot (`2026-12-11`):** [`v14-results-2026-12-11.json`](v14-results-2026-12-11.json), generated from two active multi-agent workspace ledgers (Workspace A: `121` total tasks / `58` post-S0; Workspace B Pitloop-native: `53` tasks; `316` 7-day opposite-vendor reviews; `9.67B` 7-day tokens).
 
-## Summary Scorecard (`S0 → v1.4.0`)
+## Reading the snapshots
 
-| Metric | S0 Baseline (Dec 6) | Live `v1.4.0` (Dec 11) | Delta |
-|---|---:|---:|---:|
-| **Heavy review loops (`R3+` share)** | `33.33%` (`n=63`) | `13.79%` post-S0 (`n=58`) · `18.87%` native (`n=53`) | **`-19.54 pp`** / **`-14.46 pp`** |
-| **Claude Turn-1 startup context (median)** | `56,472` tokens | `39,576` tokens (`n=161` sessions) | **`-29.9%` (`-16,896` tok)** |
-| **Human touches / task (North Star)** | `2.60` (Workspace A) | `1.23` (Workspace B Pitloop-native) | **`-52.7%`** |
-| **Median human wait / task** | `54.6 min` | `3.8 min` | **`-93.0%`** |
-| **Median wall time / task** | `150.1 min` | `27.9 min` | **`5.4x faster`** |
-| **7-day prompt cache-hit ratio** | — | `96.51%` across `9.67B` tokens | `$8,084.74` API-equiv (`$0` marginal on subs) |
-| **Opposite-vendor critic missed defects** | — | `0` across `316` reviews | `83` real product bugs caught & fixed |
-| **Stage 1 deterministic verifications** | — | `320` runs (`263` pass, `57` pre-review blocks) | Caught before review/human |
-| **Large-read Shunt Guard** | `0` events | `10` blocked reads (`18,358` raw lines) | Kept out of LLM context |
-| **Automated test suite** | `822` Py + `330` Mod | `2,264` Py (80 modules) + `359` Mod | **`2,623` total (`+128%`)** |
+- Stage 1 recorded **263 passes and 57 pre-review stops in 320 runs**. Retries count as runs.
+- The seven-day reports counted automated attention requests per task. Workspace A averaged 2.60 over 103 mixed-workflow tasks. Workspace B averaged 1.23 over 53 native tasks. Median elapsed times were 150.1 and 27.9 minutes. The cohorts differ in work and approval practices. Neither alerts nor waiting measure active human effort. No causal speedup follows.
+- The 316 reviews include 83 findings labeled as fixed product bugs. Without independent follow-up, the number of missed defects remains unknown.
+- S4 counted 31/118 tasks reaching round three. Subtracting the original 21/63 gives 10/55. The next snapshot gives 29/121 (23.97%), hence 8/58 after the same subtraction. These totals reflect mutable review histories. Superseding previous attempts can remove earlier rounds. Three additional tasks alone cannot explain two fewer qualifying tasks. The snapshots lack task IDs and attempt histories, so the precise cause remains unresolved. Freeze membership and retain every attempt for future comparisons.
+- A match identifies an eligible lesson. Dispatch records text actually included in the prompt. Model reading remains unknown. Outcome improvement remains unknown. Category non-recurrence is descriptive. A catch requires an executed check detecting a violation.
 
-## Reproduce on Your Own Ledger
+## Reproduce on a disposable copy
 
-Run these read-only commands on any Pitloop workspace profile:
+From the repository root, replace the path below with a local SQLite ledger. The helper opens the source in read-only mode and uses SQLite backup to include committed WAL data. It directs the CLI to a temporary copy and disables token sync. Current reports use the corrected definitions, so historical totals can differ.
 
-```bash
-# 1. 7-day tokens, API-equivalent cost, cache-hit ratio, human touches, and critic health
-pitloop insights --json
-
-# 2. Per-repository empirical routing scores (pass rate, review rounds, first-pass rate, mean tokens)
-pitloop calibrate --routing --json
-
-# 3. Blocker patterns mined from repeated Stage 2 critic reviews (dry-run proposals)
-pitloop learn --mine --json
-
-# 4. Critic precision and Cohen's kappa
-pitloop calibrate --json
+```sh
+python3 -B docs/benchmarks/reproduce.py /path/to/ledger.db
 ```
 
-## Notes & Caveats
+### State-changing fixture
 
-- **API-equivalent cost vs. actual spend:** `pitloop insights` prices every recorded turn using weighted public API rates (including prompt-cache discounts). On fixed developer subscriptions (Claude Max, ChatGPT Plus/Pro, etc.), actual marginal API spend is `$0`; the API-equivalent dollar figure measures relative model/harness burn and quota pressure.
-- **Cross-workspace velocity comparison:** Workspace A (`2.60` human touches/task) includes mixed legacy and long-running manual approvals, whereas Workspace B (`1.23` human touches/task, `27.9 min` median wall time) ran end-to-end through Pitloop's `cut → run → verify → review → clean` pool lifecycle.
-- **Self-learning graduation:** Invisible Middleware (`PITLOOP_AUTO_MW`) became default-on in `v1.4.0`. Subsequent benchmark snapshots will track approved-lesson catch rates (`lessons.catch_count`) and routing lift over time.
+`pitloop learn --mine --json` creates or updates SQLite proposals. The following command runs mining only on a fresh disposable copy.
+
+```sh
+python3 -B docs/benchmarks/reproduce.py /path/to/ledger.db --mine
+```
+
+## Recording explicit observations
+
+Use `pitloop insights --project PROJECT --no-sync --record EVENT --json`. Repeat `--record` for multiple JSON objects.
+Every event needs a unique `event_id`, a `batch_id` and a `kind`. A single task can use its task ID as the batch ID.
+Identical replays are inert. Use new event IDs for corrections. The ledger timestamps each receipt.
+These are operator attestations. The recorder does not run checks or authorize integration.
+
+| Kind | Additional fields |
+|---|---|
+| assignment, abandon | task_id |
+| candidate | task_id, attempt_id, candidate_sha, check, independent=true, passed |
+| integration | destination_ref, destination_sha, changes (task ID to stable change ID), approval, action_id, optional approved_at |
+| verification | same ref and SHA, changes covered by this check, check, independent=true, passed |
+| action | action_id, action (reply, correction, rescue, override, accept, decision, approval, manual_run_start). Include run_id for a manual start. |
+| policy_permission, run_outcome | run_id and respectively permission or outcome |
+| interval | actor, start and end in ISO 8601 |
+| coverage | action_coverage and/or interval_coverage (complete, incomplete or unknown) |
+
+A passing independent candidate grade counts toward verified tasks. Active wave decisions count toward wave integration.
+A new destination SHA for the batch invalidates prior credit. Partial verification credits only covered changes.
+The denominator for attention is distinct verified destination merges. A squash with two verified changes contributes one merge.
+Reuse the approval action ID in the observer. Approval time defaults to receipt time. Earlier approvals outside the reporting window stay outside attention totals.
+Intervals overlap only once per actor. Include failed assignments. Each coverage dimension defaults to unknown.
+Observed actions are lower bounds until coverage is complete. With no qualifying merge both ratios are null.

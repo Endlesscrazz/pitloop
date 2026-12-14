@@ -125,7 +125,7 @@ from .critic import (
 )
 from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
-from .insights import build_insights_report, render_insights_text
+from .insights import build_insights_report, record_measurement, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import (
     current_pane_from_env,
@@ -915,6 +915,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--otlp-endpoint", help="POST OTLP v1 JSON trace to HTTP collector URL")
             command.add_argument("--json", action="store_true", help="Print OTLP v1 JSON payload")
         elif name == "insights":
+            command.add_argument("--record", type=json.loads, action="append", default=[],
+                                 help="Append a measurement event as JSON (requires --project)")
             command.add_argument("--since", default="7d", help="Lookback as Nd or YYYY-MM-DD (default: 7d)")
             command.add_argument("--project", help="Filter to one project")
             command.add_argument("--prune", action="store_true", help="Maintain lessons and show cleanup audit")
@@ -1143,6 +1145,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--domain", help="Task domain hint for JIT lesson matching")
             command.add_argument("--top-k", type=int, default=3, help="Max JIT lessons returned (capped at 3)")
             command.add_argument("--approve", type=int, help="Approve a proposed lesson ID")
+            command.add_argument("--priority", type=int, help="Human ranking priority on --approve")
             command.add_argument("--tier", choices=LESSON_TIERS, default="aging", help="Lesson decay tier on --approve")
             command.add_argument("--kind", choices=LESSON_KINDS, help="Override escalation-ladder kind on --approve")
             command.add_argument("--summary", help="Override summary wording on --approve")
@@ -4743,6 +4746,9 @@ def _insights(arguments: argparse.Namespace) -> int:
         except ValueError:
             raise ValueError("--since must be a positive Nd or YYYY-MM-DD") from None
     with _open_machine(arguments.db, arguments.state_out) as machine:
+        with machine.connection:
+            for event in arguments.record:
+                record_measurement(machine.connection, arguments.project, event)
         if not arguments.no_sync:
             _passive_telemetry(machine.connection, "insights", lambda: _auto_sync_tokens(machine.connection))
         if arguments.scan_regressions:
@@ -7566,7 +7572,8 @@ def _learn(arguments: argparse.Namespace) -> int:
                 scope = " · ".join(str(row[k]) for k in ("repo", "path_glob", "domain") if row.get(k))
                 print(
                     f"[#{row['lesson_id']} {row['status']} {row['kind']}/{row['tier']} "
-                    f"catches={row['catch_count']}] ({scope}) {row['summary']}"
+                    f"catches={row['catch_count']}] ({scope}) {row['summary']} "
+                    f"(non-recurrence={row['non_recurrence_count']})"
                 )
         return 0
     with _open_machine(arguments.db, arguments.state_out) as machine:
@@ -7574,6 +7581,7 @@ def _learn(arguments: argparse.Namespace) -> int:
             row = approve_lesson(
                 machine.connection,
                 arguments.approve,
+                priority=arguments.priority,
                 tier=arguments.tier,
                 kind=arguments.kind,
                 summary=arguments.summary,
@@ -7624,7 +7632,7 @@ def _learn(arguments: argparse.Namespace) -> int:
                 ))
             else:
                 if not candidates:
-                    print("No stale lessons to prune or review. Next: pitloop learn --list --status approved to inspect catches from clean reviews.")
+                    print("No stale lessons to prune or review. Next: pitloop learn --list --status approved to inspect approved rules.")
                 for item in candidates:
                     if not applying:
                         tag = "dry-run"

@@ -52,6 +52,20 @@ class SchemaTests(unittest.TestCase):
         connection.rollback()
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM critic_reviews").fetchone()[0], 1)
 
+    def test_fold_novelty_migration_preserves_existing_evidence(self):
+        with sqlite3.connect(":memory:") as conn:
+            self.addCleanup(conn.close)
+            conn.executescript(SQLITE_DDL)
+            conn.execute("ALTER TABLE fold_evidence DROP COLUMN report_novelty")
+            conn.execute("""INSERT INTO fold_evidence
+                         (finding_id, baseline_sha, head_sha, observed_introduction, learning_eligible)
+                         VALUES (1, 'base', 'head', 'persistent', 1)""")
+            ensure_telemetry_v2_schema(conn)
+            ensure_telemetry_v2_schema(conn)
+            self.assertEqual(conn.execute(
+                "SELECT observed_introduction, report_novelty FROM fold_evidence"
+            ).fetchall(), [("persistent", "unknown")])
+
     def test_category_and_path_normalization(self):
         for category in CANONICAL_CATEGORIES:
             self.assertEqual(canonicalize_category(category), category)
@@ -109,6 +123,41 @@ class GitAttributionTests(unittest.TestCase):
         lines = p.read_text().splitlines()
         lines[line - 1] += " changed"
         p.write_text("\n".join(lines) + "\n")
+
+    def test_same_line_report_novelty_and_behavior_preserve_dispositions(self):
+        save_critic_review(self.connection, report(finding(title="Count is too low"), head=self.base))
+        self.change("other.py")
+        unreviewed = self.commit("unreviewed baseline")
+        self.change("module.py")
+        head = self.commit("fold")
+        controls = {
+            "Count is too low": ("repeat_fingerprint", "persistent"),
+            "Incorrect total": ("newly_reported", "unknown"),  # persistent_reworded
+            "Incorrect sum": ("newly_reported", "persistent"),
+            "Empty input crashes": ("newly_reported", "introduced"),
+        }
+        save_critic_review(self.connection, replace(
+            report(*(finding(title=title) for title in controls), head=head), round_num=2))
+        self.connection.execute("UPDATE critic_findings SET disposition='fold_induced_churn' WHERE round_num=2")
+        self.connection.execute(
+            """INSERT INTO verifications(project,task_id,base_sha,head_sha,passed,checks_json,created_at)
+               VALUES ('demo','task',?,?,1,'[]','2026-12-01')""", (self.base, head))
+        ids = dict(self.connection.execute("SELECT title, finding_id FROM critic_findings WHERE round_num=2"))
+        probes = {ids["Incorrect sum"]: (False, False), ids["Empty input crashes"]: (True, False)}
+        for base in (self.base, unreviewed):
+            attribute_fold_churn(self.connection, self.root, "demo", "task",
+                                 prev_head_sha=base, curr_head_sha=head, round_num=2,
+                                 behavioral_comparisons=probes if base == self.base else None)
+            rows = self.connection.execute(
+                "SELECT title, report_novelty, observed_introduction, edit_proximity, verification_outcome, "
+                "learning_eligible, disposition FROM fold_evidence JOIN critic_findings USING(finding_id) "
+                "WHERE baseline_sha=?", (base,)
+            ).fetchall()
+            self.assertEqual(len(rows), len(controls))
+            for title, *evidence in rows:
+                with self.subTest(title=title, base=base):
+                    expected = controls[title] if base == self.base else ("unknown", "unknown")
+                    self.assertEqual(evidence, [*expected, 1, "passed", 1, "fold_induced_churn"])
 
     def test_fold_proximity_round_scope_and_git_errors(self):
         r = report(finding(line=25), finding(line=26), finding(line=None), head=self.base)
