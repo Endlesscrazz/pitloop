@@ -6904,7 +6904,10 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 refs_before = _local_refs()
                 synced_tip = _sync_with_wave(spec, Path(row.worktree))
                 # Merging the wave tip moved this task's branch: the loop made that change.
-                _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
+                _authorize_orchestrated_refs(
+                    machine, project, refs_before, _local_refs(),
+                    only=f"refs/heads/{str(row.branch).removeprefix('refs/heads/')}",
+                )
                 if synced_tip and row.base_sha != synced_tip:
                     # Verification scopes the diff to base_sha; move it so prerequisite files are not
                     # reported as this task's scope violations.
@@ -6918,7 +6921,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         cut_base = tip or envelope.base_sha
         refs_before = _local_refs()
         worktree_path, branch, base_sha = create_worktree(repo_root, spec.task_id, base_ref=cut_base)
-        _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
+        # Only the new sibling task branch is the loop's own change.
+        _authorize_orchestrated_refs(machine, project, refs_before, _local_refs(), only=f"refs/heads/{branch}")
         contract = build_contract(
             task_id=spec.task_id,
             project=project,
@@ -7517,9 +7521,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     admission_fn=_recheck,
                 )
             finally:
-                # The merge queue (wave advance, rollback) is loop orchestration: record exactly
-                # what it changed in every task's ref baseline.
-                _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
+                # Only the wave branch advance (or rollback) is the loop's own change; any other
+                # ref the queue's acceptance commands moved stays unauthorized and fails closed.
+                _authorize_orchestrated_refs(
+                    machine, project, refs_before, _local_refs(), only=f"refs/heads/{wave_branch}",
+                )
         except Exception as error:
             return False, f"{type(error).__name__}: {error}"
         return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
