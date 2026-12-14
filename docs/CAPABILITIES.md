@@ -50,6 +50,7 @@ A turn that added, deleted or moved a non-packet local ref marks the baseline vi
 Stage 1 verification checks refs after acceptance and lint. It fails closed on a recorded violation, a changed ref, or an unreadable baseline.
 `build_worker_env` also sets two non-secret switches, `AZURE_LOGGING_ENABLE_LOG_FILE=false` and `AZURE_CORE_COLLECT_TELEMETRY=false`.
 They stop CLI-backed Git credential helpers from writing command logs under `$HOME`, so pushes work while `$HOME` stays read-only and no credential or token cache becomes writable.
+When a repo configures an Azure CLI credential helper, Codex launches also derive the single `<azure config dir>/az.sess` file, and the config dir, `commands/` and credential or profile files stay read-only.
 
 - Claude Code: **tested**. [Offline argv tests](../tests/test_worktree_sandbox_git_writes.py) cover this.
   The live local-stub probe passed with `sandbox.enabled=true` (Claude Code 2.1.346 (Claude Code), macOS Seatbelt, 2026-12-13).

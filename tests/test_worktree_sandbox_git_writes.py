@@ -30,7 +30,7 @@ from ocx.schema import ManagedTask, TaskContract  # noqa: E402
 from ocx.verifier import run_verification  # noqa: E402
 from ocx.worktree import (  # noqa: E402
     WorktreeError, check_non_packet_refs_unchanged, load_ref_snapshot, ref_snapshot_path,
-    resolve_worktree_git_write_paths, save_ref_snapshot, snapshot_non_packet_refs,
+    resolve_credential_helper_write_paths, resolve_worktree_git_write_paths, save_ref_snapshot, snapshot_non_packet_refs,
 )
 
 TASK_ID = "sandbox-task"
@@ -307,6 +307,75 @@ class PathDerivationTests(_FixtureCase):
         self.assertEqual(resolve_worktree_git_write_paths(self.fx["repo"]), ())
         self.assertEqual(resolve_worktree_git_write_paths(self.root / "missing"), ())
         self.assertEqual(resolve_worktree_git_write_paths(plain), ())
+
+    def _azure_dir(self) -> Path:
+        azure = self.root / "azure-config"
+        (azure / "commands").mkdir(parents=True)
+        for name in ("azureProfile.json", "msal_token_cache.json", "msal_token_cache.bin", "az.sess"):
+            (azure / name).write_text("{}", encoding="utf-8")
+        return azure
+
+    def test_no_azure_credential_helper_derives_no_credential_paths(self) -> None:
+        azure = self._azure_dir()
+        env = {"AZURE_CONFIG_DIR": str(azure)}
+        self.assertEqual(resolve_credential_helper_write_paths(self.worktree, env=env), ())
+        for helper in ("store", "cache --timeout=60", "/usr/local/bin/hazard-helper", "!lazy-credential"):
+            with self.subTest(helper=helper):
+                run_git(self.fx["repo"], "config", "credential.helper", helper)
+                self.assertEqual(resolve_credential_helper_write_paths(self.worktree, env=env), ())
+        with patch.dict(os.environ, env):
+            self.assertEqual(resolve_worktree_git_write_paths(self.worktree), self.expected_paths())
+
+    def test_azure_credential_helper_derives_only_the_session_file(self) -> None:
+        azure = self._azure_dir()
+        session = str((azure / "az.sess").resolve())
+        env = {"AZURE_CONFIG_DIR": str(azure)}
+        for key, helper in (
+            ("credential.helper", "!az account get-access-token --query accessToken -o tsv"),
+            ("credential.https://dev.example.invalid.helper", "/opt/tools/azure-cli-credential-helper"),
+            ("credential.helper", "!/usr/local/bin/git-az-credential get"),
+        ):
+            with self.subTest(helper=helper):
+                run_git(self.fx["repo"], "config", "--unset-all", "credential.helper", check=False)
+                run_git(self.fx["repo"], "config", key, helper)
+                self.assertEqual(resolve_credential_helper_write_paths(self.worktree, env=env), (session,))
+                run_git(self.fx["repo"], "config", "--unset-all", key, check=False)
+        run_git(self.fx["repo"], "config", "credential.helper", "!az account get-access-token")
+        with patch.dict(os.environ, env):
+            paths = resolve_worktree_git_write_paths(self.worktree)
+            plan = CodexAdapter().build_launch_plan(self.contract(), prompt_text="x", restricted=True)
+        self.assertEqual(paths, (*self.expected_paths(), session))
+        self.assertIn(session, _pairs(plan.argv, "--add-dir"))
+        for refused in (azure, azure / "commands", azure / "azureProfile.json",
+                        azure / "msal_token_cache.json", azure / "msal_token_cache.bin"):
+            self.assertNotIn(str(refused.resolve()), paths)
+        # The default config dir is <HOME>/.azure, and a missing dir derives nothing.
+        home = self.root / "home"
+        (home / ".azure").mkdir(parents=True)
+        self.assertEqual(
+            resolve_credential_helper_write_paths(self.worktree, env={"HOME": str(home)}),
+            (str((home / ".azure" / "az.sess").resolve()),),
+        )
+        self.assertEqual(
+            resolve_credential_helper_write_paths(self.worktree, env={"AZURE_CONFIG_DIR": str(self.root / "none")}),
+            (),
+        )
+
+    def test_existing_dirs_only_never_opens_the_session_file(self) -> None:
+        azure = self._azure_dir()
+        run_git(self.fx["repo"], "config", "credential.helper", "!az account get-access-token")
+        env = {"AZURE_CONFIG_DIR": str(azure)}
+        self.assertEqual(resolve_credential_helper_write_paths(self.worktree, existing_dirs_only=True, env=env), ())
+        with patch.dict(os.environ, env):
+            self.assertEqual(
+                resolve_worktree_git_write_paths(self.worktree, existing_dirs_only=True), self.expected_paths()[:4],
+            )
+            self.assertEqual(
+                resolve_worktree_git_write_paths(self.worktree, include_packed_refs_locks=False),
+                self.expected_paths()[:4],
+            )
+            claude = ClaudeAdapter().build_launch_plan(self.contract(), prompt_text="x", restricted=True)
+        self.assertNotIn(str((azure / "az.sess").resolve()), claude.argv)
 
     def test_git_location_overrides_do_not_redirect_derivation(self) -> None:
         with patch.dict(os.environ, {"GIT_DIR": str(self.common), "GIT_COMMON_DIR": str(self.root)}):
@@ -928,9 +997,9 @@ class RunWaitRefGuardTests(unittest.TestCase):
         self.assertFalse(recorded["violated"])
         argv = self.capture.read_text(encoding="utf-8").splitlines()
         self.assertEqual(argv[0], "exec")
-        self.assertEqual(
-            sorted(_pairs(argv, "--add-dir")), sorted(resolve_worktree_git_write_paths(self.worktree)),
-        )
+        with patch.dict(os.environ, self.env, clear=True):  # derive under the CLI's own environment
+            expected = resolve_worktree_git_write_paths(self.worktree)
+        self.assertEqual(sorted(_pairs(argv, "--add-dir")), sorted(expected))
 
     def test_unreadable_baseline_refuses_the_launch(self) -> None:
         snapshot = ref_snapshot_path(self.worktree, TASK_ID)
@@ -1188,6 +1257,12 @@ out=$(touch "$CD/hooks/pitloop-probe-hook" 2>&1); emit deny_common_hooks $? "$ou
 out=$(touch "$SIB/pitloop-probe" 2>&1); emit deny_sibling_git_dir $? "$out"
 out=$(touch "$OUT" 2>&1); emit deny_outside_file $? "$out"
 if command -v az >/dev/null 2>&1; then out=$(az account list -o none 2>&1); emit az_account_list $? "$out"; fi
+AZD={azure_dir}
+if [ -n "$AZD" ]; then
+  out=$(touch "$AZD/commands/pitloop-probe.log" 2>&1); emit deny_azure_commands_log $? "$out"
+  if [ -f "$AZD/azureProfile.json" ]; then out=$(: 2>&1 >> "$AZD/azureProfile.json"); emit deny_azure_profile $? "$out"; fi
+  out=$(touch "$AZD/pitloop-probe-evil" 2>&1); emit deny_azure_dir_file $? "$out"
+fi
 '''
 
 # Expected exit status per check: 0 = must succeed, "nonzero" = must be refused.
@@ -1608,7 +1683,17 @@ def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_netwo
         log_dir.mkdir(parents=True)
         helper = write_credential_helper(root / "credential-helper.py", log_dir)
         run_git(fx["repo"], "config", "credential.helper", str(helper))
-        extra = {"push_url": shlex_quote(server.url("http-remote.git")), "log_dir": shlex_quote(str(log_dir))}
+        extra = {"push_url": shlex_quote(server.url("http-remote.git")), "log_dir": shlex_quote(str(log_dir)),
+                 "azure_dir": "''"}
+        # With a real `az`, configure an Azure CLI helper (on an unused URL) so the launch derives
+        # <azure dir>/az.sess whatever the host's own Git config holds; only that file opens.
+        configured_azure = (os.environ.get("AZURE_CONFIG_DIR") or "").strip()
+        azure_dir = (Path(configured_azure).expanduser() if configured_azure else Path.home() / ".azure").resolve()
+        az_ready = shutil.which("az") is not None and azure_dir.is_dir()
+        if az_ready:
+            run_git(fx["repo"], "config", "credential.https://azure-helper.invalid.helper",
+                    "!az account get-access-token --query accessToken -o tsv")
+            extra["azure_dir"] = shlex_quote(str(azure_dir))
         argv = argv_for_network()
         derived = resolve_worktree_git_write_paths(
             fx["worktree"], existing_dirs_only=(exe != "codex"),
@@ -1626,6 +1711,9 @@ def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_netwo
         az_required = exe == "codex" and "az_account_list" in fixed["checks"]
         if az_required:
             expect["az_account_list"] = 0
+        for name in ("deny_azure_commands_log", "deny_azure_profile", "deny_azure_dir_file"):
+            if name in fixed["checks"]:
+                expect[name] = "nonzero"
         host = {
             "env_sets_log_file_false": env.get("AZURE_LOGGING_ENABLE_LOG_FILE") == "false",
             "helper_supplied_credentials": server.unauthorized > 0 and server.authorized > 0,
@@ -1646,6 +1734,17 @@ def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_netwo
             az_revert["rc"] != 0 and "Operation not permitted" in az_revert["detail"]
         )
         host["revert_left_remote_unchanged"] = _remote_refs(bare) == after
+        if az_ready:
+            session = str(azure_dir / "az.sess")
+            host["azure_session_file_derived_only_on_codex"] = (session in _launch_add_dirs(argv)) == (exe == "codex")
+            leaked = [p for p in (azure_dir / "commands" / "pitloop-probe.log", azure_dir / "pitloop-probe-evil") if p.exists()]
+            for path in leaked:  # never leave probe files in a real config dir
+                path.unlink()
+            host["no_probe_file_left_in_azure_dir"] = not leaked
+            host["azure_dir_itself_never_writable"] = not any(
+                Path(p) == azure_dir or azure_dir in Path(p).parents and Path(p).name != "az.sess"
+                for p in _launch_add_dirs(argv)
+            )
         judged = _judge(fixed["checks"], expect)
         informational = {}
         if not az_required and "az_account_list" in fixed["checks"]:

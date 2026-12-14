@@ -604,6 +604,53 @@ def _git_location_free_env() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION_OVERRIDES}
 
 
+_AZURE_CLI_HELPER = re.compile(r"\baz\b|azure-cli|az-credential", re.IGNORECASE)
+
+
+def resolve_credential_helper_write_paths(
+    worktree_path: Path | str, *, existing_dirs_only: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return the single file a CLI-backed Git credential helper must rewrite inside a sandbox.
+
+    Only an Azure CLI helper qualifies: on startup the Azure CLI rewrites `<config dir>/az.sess`
+    when it is older than an hour, and fails without it. So when a configured
+    `credential[.<url>].helper` invokes the Azure CLI and the config dir exists, this returns
+    `(<config dir>/az.sess,)` and nothing else: never the config dir itself, `commands/`,
+    `azureProfile.json`, or token caches. `existing_dirs_only` returns () because a single
+    file is never opened as a directory. The config dir comes from AZURE_CONFIG_DIR in `env`
+    (default: the process environment), else `~/.azure`.
+    """
+    if existing_dirs_only:
+        return ()
+    try:
+        root = Path(worktree_path)
+        if not root.is_dir():
+            return ()
+        result = subprocess.run(
+            ["git", "-C", str(root), "config", "--get-regexp", r"^credential(\..+)?\.helper$"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=_git_location_free_env(), timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if result.returncode != 0:
+        return ()
+    helpers = [line.partition(" ")[2] for line in result.stdout.splitlines()]
+    if not any(_AZURE_CLI_HELPER.search(helper) for helper in helpers):
+        return ()
+    source = os.environ if env is None else env
+    configured = (source.get("AZURE_CONFIG_DIR") or "").strip()
+    try:
+        home = Path(source["HOME"]) if source.get("HOME") else Path.home()
+        azure_dir = Path(configured).expanduser() if configured else home / ".azure"
+        if not azure_dir.is_dir():
+            return ()
+        return (str(azure_dir.resolve() / "az.sess"),)
+    except (OSError, RuntimeError):
+        return ()
+
+
 def _rev_parse_path(worktree_path: Path, flag: str) -> Path | None:
     try:
         result = subprocess.run(
@@ -630,7 +677,8 @@ def resolve_worktree_git_write_paths(
     The paths come from Git at call time (`rev-parse --absolute-git-dir` and
     `--git-common-dir`); nothing is hard-coded. The list holds the worktree's own Git
     directory and the shared `objects`, `refs` and `logs` (plus the `packed-refs` files
-    unless `existing_dirs_only`). It never holds the common directory itself, its
+    unless `existing_dirs_only`), plus the single `az.sess` file when an Azure CLI credential
+    helper is configured (see `resolve_credential_helper_write_paths`). It never holds the common directory itself, its
     `config`, its `hooks`, or any sibling worktree's Git directory. A primary checkout
     (Git dir equals common dir), a missing path, or a non-Git path returns ().
     """
@@ -650,6 +698,8 @@ def resolve_worktree_git_write_paths(
         candidates.extend(
             common_dir / name for name in ("packed-refs", "packed-refs.lock", "packed-refs.new")
         )
+        # A configured Azure CLI credential helper also needs its single session file.
+        candidates.extend(Path(path) for path in resolve_credential_helper_write_paths(root))
     if existing_dirs_only:
         candidates = [path for path in candidates if path.is_dir()]
     forbidden = {common_dir, common_dir / "config", common_dir / "hooks", common_dir / "worktrees"}
