@@ -82,16 +82,17 @@ class HeadlessArgvTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
                 self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
 
-    def test_codex_headless_uses_exec_sandbox_and_approve_for_me(self):
+    def test_codex_headless_uses_exec_and_approve_for_me_without_sandbox(self):
+        # codex-cli refuses --sandbox together with --approve-for-me; the latter implies workspace-write.
         plan = self.codex_plan()
         argv = build_headless_argv(plan)
-        self.assertEqual(argv[:5], ("codex", "exec", "--sandbox", "workspace-write", "--approve-for-me"))
+        self.assertEqual(argv[:3], ("codex", "exec", "--approve-for-me"))
         self.assertNotIn("--full-auto", argv)
         self.assertIn("--cd", argv)
         self.assertEqual(argv[-1], "Do the task.")
         self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
         self.assertEqual(argv.count("exec"), 1)
-        self.assertEqual(argv.count("--sandbox"), 1)
+        self.assertEqual(argv.count("--sandbox"), 0)
         self.assertEqual(argv.count("--approve-for-me"), 1)
         self.assertEqual(plan.argv[:2], ("codex", "--model"))
         self.assertNotIn("exec", plan.argv)
@@ -100,10 +101,28 @@ class HeadlessArgvTests(unittest.TestCase):
         base = self.codex_plan()
         restricted = replace(base, argv=("codex", "--sandbox", "read-only", "--full-auto", "Do the task."))
         argv = build_headless_argv(restricted)
-        self.assertEqual(argv, ("codex", "exec", "--approve-for-me", "--sandbox", "read-only", "Do the task."))
+        self.assertEqual(argv, (
+            "codex", "exec", "-c", 'approval_policy="never"', "--sandbox", "read-only", "Do the task.",
+        ))
+        self.assertEqual(build_headless_argv(replace(base, argv=argv)), argv)
         short = replace(base, argv=("codex", "-s", "read-only", "Do the task."))
         self.assertEqual(build_headless_argv(short).count("--sandbox"), 0)
         self.assertEqual(build_headless_argv(short).count("-s"), 1)
+        self.assertNotIn("--approve-for-me", build_headless_argv(short))
+        # A stray --approve-for-me next to an explicit sandbox is dropped; a set policy is kept.
+        both = replace(base, argv=(
+            "codex", "--sandbox", "workspace-write", "--approve-for-me",
+            "-c", 'approval_policy="on-request"', "Do the task.",
+        ))
+        argv = build_headless_argv(both)
+        self.assertNotIn("--approve-for-me", argv)
+        self.assertEqual(argv.count("-c"), 1)
+        self.assertIn('approval_policy="on-request"', argv)
+        bypass = replace(base, argv=("codex", "--dangerously-bypass-approvals-and-sandbox", "Do the task."))
+        self.assertEqual(
+            build_headless_argv(bypass),
+            ("codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "Do the task."),
+        )
 
     def test_other_commands_pass_through(self):
         base = self.claude_plan()

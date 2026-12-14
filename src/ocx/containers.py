@@ -19,7 +19,7 @@ from typing import Any
 import unicodedata
 import uuid
 
-from .adapters import _codex_sandbox_mode, missing_codex_git_add_dirs
+from .adapters import codex_unattended_policy_args
 from .backends import BackendError, RuntimeBackend
 from .harnesses import build_registry
 from .schema import BackendHandle, ContainerSpec, LaunchPlan, SQLITE_DDL, default_db_path
@@ -170,19 +170,13 @@ def build_unattended_harness_argv(
         filtered: list[str] = []
         start_idx = 2 if (len(raw_argv) >= 2 and raw_argv[1] == "exec") else 1
         idx = start_idx
-        has_sandbox = False
-        has_approve = False
         has_cd = False
         while idx < len(raw_argv):
             tok = raw_argv[idx]
             if tok == "-c" and idx + 1 < len(raw_argv) and raw_argv[idx + 1].startswith("notify="):
                 idx += 2
                 continue
-            if tok in ("-s", "--sandbox"):
-                has_sandbox = True
-            elif tok == "--approve-for-me":
-                has_approve = True
-            elif tok in ("--cd", "-C") or tok.startswith("--cd=") or tok.startswith("-C="):
+            if tok in ("--cd", "-C") or tok.startswith("--cd=") or tok.startswith("-C="):
                 has_cd = True
             filtered.append(tok)
             idx += 1
@@ -199,16 +193,11 @@ def build_unattended_harness_argv(
             # Host Git paths mean nothing inside the container's standalone clone.
             filtered = _drop_host_dir_pairs(filtered, "--add-dir", workdir)
         prefix = [raw_argv[0], "exec"]
-        if not has_sandbox:
-            prefix.extend(["--sandbox", "workspace-write"])
-        if not has_approve:
-            prefix.append("--approve-for-me")
         if not has_cd:
             prefix.extend(["--cd", workdir])
-        sandbox_mode = _codex_sandbox_mode(filtered) if has_sandbox else "workspace-write"
-        if not in_container and sandbox_mode == "workspace-write":
-            prefix.extend(missing_codex_git_add_dirs(filtered, workdir))
-        return [*prefix, *filtered]
+        # Never --sandbox together with --approve-for-me (codex-cli exits 2 on that pair).
+        filtered, added = codex_unattended_policy_args(filtered, workdir, add_git_dirs=not in_container)
+        return [*prefix, *added, *filtered]
 
     if exe == "gemini":
         rest: list[str] = []

@@ -608,6 +608,48 @@ def _codex_add_dir_values(tokens: Sequence[str]) -> set[str]:
     return values
 
 
+_CODEX_NEVER_APPROVE = 'approval_policy="never"'
+
+
+def _codex_has_approval_policy(tokens: Sequence[str]) -> bool:
+    for index, token in enumerate(tokens):
+        if token in ("-c", "--config") and index + 1 < len(tokens):
+            if tokens[index + 1].replace(" ", "").startswith("approval_policy="):
+                return True
+        elif token.startswith(("--config=approval_policy=", "-c=approval_policy=")):
+            return True
+    return False
+
+
+def codex_unattended_policy_args(
+    tokens: Sequence[str], cwd: str | Path | None, *, add_git_dirs: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Return (tokens without conflicting flags, flags to add) for an unattended `codex exec`.
+
+    codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), and
+    `--approve-for-me` already implies the workspace-write sandbox. So:
+    - bypass flag present: nothing is added.
+    - explicit `-s/--sandbox`: any `--approve-for-me` is stripped and
+      `-c approval_policy="never"` is added unless an approval policy is set; derived
+      worktree Git `--add-dir` paths are added only for workspace-write.
+    - no explicit sandbox: `--approve-for-me` plus the derived `--add-dir` paths.
+    """
+    rest = list(tokens)
+    if "--dangerously-bypass-approvals-and-sandbox" in rest:
+        return rest, []
+    mode = _codex_sandbox_mode(rest)
+    added: list[str] = []
+    if mode is not None:
+        rest = [token for token in rest if token != "--approve-for-me"]
+        if not _codex_has_approval_policy(rest):
+            added.extend(("-c", _CODEX_NEVER_APPROVE))
+    elif "--approve-for-me" not in rest:
+        added.append("--approve-for-me")
+    if add_git_dirs and (mode is None or mode == "workspace-write"):
+        added.extend(missing_codex_git_add_dirs(rest, cwd))
+    return rest, added
+
+
 def missing_codex_git_add_dirs(tokens: Sequence[str], cwd: str | Path | None) -> list[str]:
     """`--add-dir <path>` pairs for derived worktree Git paths not yet present in `tokens`."""
     if not cwd:
@@ -624,7 +666,8 @@ def missing_codex_git_add_dirs(tokens: Sequence[str], cwd: str | Path | None) ->
 def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
     """Return the non-interactive argv for a plan (used by the subprocess backend only).
 
-    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --sandbox workspace-write --approve-for-me`.
+    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --approve-for-me` (which implies workspace-write) or, when the plan
+    names a sandbox, that sandbox with `approval_policy="never"`; never both (codex-cli refuses that).
     Any other command (agy, gemini, custom, synthetic) is returned unchanged. The call is
     idempotent and never mutates `plan.argv`, which interactive backends keep using.
     """
@@ -656,20 +699,9 @@ def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
             rest = rest[1:]
         # codex-cli rejects --full-auto (exit 2); drop a stray one and never add it.
         rest = [tok for tok in rest if tok != "--full-auto"]
-        bypass = "--dangerously-bypass-approvals-and-sandbox" in rest
-        has_sandbox = bypass or any(
-            tok in ("-s", "--sandbox") or tok.startswith("--sandbox=") for tok in rest
-        )
-        has_approve = bypass or "--approve-for-me" in rest
-        prefix = [argv[0], "exec"]
-        if not has_sandbox:
-            prefix.extend(["--sandbox", "workspace-write"])
-        if not has_approve:
-            prefix.append("--approve-for-me")
-        if (_codex_sandbox_mode(rest) if has_sandbox else "workspace-write") == "workspace-write":
-            # A workspace-write sandbox in a linked worktree also needs its Git dirs writable.
-            prefix.extend(missing_codex_git_add_dirs(rest, plan.cwd))
-        return (*prefix, *_prompt_separator(rest, _CODEX_VALUE_OPTS))
+        # A workspace-write sandbox in a linked worktree also needs its Git dirs writable.
+        rest, added = codex_unattended_policy_args(rest, plan.cwd)
+        return (argv[0], "exec", *added, *_prompt_separator(rest, _CODEX_VALUE_OPTS))
     return argv
 
 

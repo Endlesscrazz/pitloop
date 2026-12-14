@@ -33,12 +33,13 @@ class WorktreeError(RuntimeError):
 
 def _git(
     repo_root: Path, *arguments: str, allowed_codes: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repo_root), *arguments]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=False,
+            check=False, env=None if env is None else dict(env),
         )
     except OSError as error:
         raise WorktreeError(command, str(error)) from error
@@ -313,7 +314,7 @@ def _branch_delete_flag(
 def remove_worktree(
     repo_root: Path, worktree_path: Path, *, branch: str | None = None,
     base_ref: str = "main", force: bool = False, delete_branch: bool = True,
-    strict_base_ref: bool = False,
+    strict_base_ref: bool = False, task_id: str | None = None,
 ) -> dict[str, Any]:
     checked = check_worktree_removable(
         repo_root,
@@ -332,7 +333,9 @@ def remove_worktree(
     if path_exists:
         _git(repo_root, *remove_arguments)
     sidecar_name = worktree_path.name
-    if branch and branch.startswith("ocx/"):
+    if task_id is not None:
+        sidecar_name = validate_task_id(task_id)
+    elif branch and branch.startswith("ocx/"):
         try:
             sidecar_name = validate_task_id(branch[4:])
         except ValueError:
@@ -590,9 +593,15 @@ REF_SNAPSHOT_SUFFIX = ".refs-snapshot.json"
 _REF_SNAPSHOT_VERSION = 1
 
 
+GIT_LOCATION_OVERRIDES = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+})
+
+
 def _git_location_free_env() -> dict[str, str]:
-    """The current environment without GIT_* overrides, so Git reports the real locations."""
-    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    """The current environment without Git location overrides, so Git reads the real repository."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION_OVERRIDES}
 
 
 def _rev_parse_path(worktree_path: Path, flag: str) -> Path | None:
@@ -653,13 +662,30 @@ def resolve_worktree_git_write_paths(
     return tuple(paths)
 
 
+def is_git_repository(path: Path | str) -> bool:
+    """True when `path` is inside a Git work tree (Git location overrides ignored)."""
+    try:
+        if not Path(path).is_dir():
+            return False
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--git-dir"], capture_output=True, text=True,
+            env=_git_location_free_env(), timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _packet_ref(packet_branch: str) -> str:
     return f"refs/heads/{_normalize_branch(str(packet_branch))}"
 
 
 def snapshot_non_packet_refs(repo_root: Path | str, packet_branch: str) -> dict[str, str]:
     """Every local ref and its object, except remote-tracking refs and the packet branch."""
-    output = _git(Path(repo_root), "for-each-ref", "--format=%(refname)%09%(objectname)").stdout
+    output = _git(
+        Path(repo_root), "for-each-ref", "--format=%(refname)%09%(objectname)",
+        env=_git_location_free_env(),
+    ).stdout
     packet = _packet_ref(packet_branch)
     refs: dict[str, str] = {}
     for line in output.splitlines():
@@ -785,3 +811,38 @@ def load_ref_snapshot(snapshot_path: Path) -> dict[str, Any]:
         **data, "refs": dict(refs), "violated": violated, "checked_clean": checked_clean,
         "violations": list(violations),
     }
+
+
+def authorize_ref_update(
+    snapshot_path: Path, ref_name: str, old_sha: str | None, new_sha: str | None,
+) -> bool:
+    """Record one orchestrator-made ref change (`old_sha -> new_sha`) in a launch baseline.
+
+    Only Pitloop's own loop orchestration calls this, for the exact refs it moves. The
+    baseline is changed only when it is readable, carries no recorded violation, does not
+    belong to that ref's own packet branch, and still holds `old_sha` for the ref (None means
+    absent); otherwise it stays as it is, so the change fails closed. `new_sha` None deletes.
+    Returns whether the baseline was updated.
+    """
+    snapshot_path = Path(snapshot_path)
+    if not (snapshot_path.exists() or snapshot_path.is_symlink()):
+        return False
+    try:
+        snapshot = load_ref_snapshot(snapshot_path)
+    except WorktreeError:
+        return False
+    if snapshot["violated"] or ref_name == _packet_ref(snapshot["packet_branch"]):
+        return False
+    refs = dict(snapshot["refs"])
+    if refs.get(ref_name) != old_sha:
+        return False
+    if new_sha is None:
+        refs.pop(ref_name, None)
+    else:
+        refs[ref_name] = new_sha
+    save_ref_snapshot(
+        snapshot_path, project=snapshot["project"], task_id=snapshot["task_id"],
+        attempt_id=snapshot["attempt_id"], packet_branch=snapshot["packet_branch"], refs=refs,
+        checked_clean=snapshot["checked_clean"],
+    )
+    return True

@@ -477,8 +477,11 @@ class ContainerLaunchTests(unittest.TestCase):
                 ef.unlink(missing_ok=True)
             dcmd = cb.build_docker_run_command(r_plan, project="sec-repo", task_id="wt-sec", wait=True)
             self.assertIn("npm_config_offline=true", option_values(dcmd, "-e"))
-            self.assertIn("--approve-for-me", dcmd)
+            # Restricted keeps its explicit sandbox, so --approve-for-me (which codex-cli refuses
+            # beside --sandbox) is replaced by a never-ask approval policy.
+            self.assertNotIn("--approve-for-me", dcmd)
             self.assertIn("workspace-write", dcmd)
+            self.assertIn('approval_policy="never"', dcmd)
 
             c_claude = build_contract(
                 task_id="wt-sec", project="sec-repo", repo_root=str(repo), goal="g",

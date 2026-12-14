@@ -41,20 +41,23 @@ Restricted launches now add the paths that [`resolve_worktree_git_write_paths`](
 These are the worktree's Git dir and the shared `objects`, `refs` and `logs`. Codex also gets the `packed-refs` files.
 The common dir, its `config` and `hooks`, and sibling worktree Git dirs stay read-only.
 Write access to `refs` lets a worker move other local branches.
-So every launch saves a ref baseline beside (outside) the worktree.
-Synchronous turns (`run --wait`, autofix repairs, unattended-loop workers) are judged as soon as the worker exits.
+So every launch saves a ref baseline beside (outside) the worktree. A launch that cannot save or read it is refused.
+The baseline of an attempt never changes, so a ref moved between turns still fails.
+The one exception is the unattended loop's own work: a sibling task's branch, its clean worker commits, and the wave branch.
+The loop records each exact `ref: old -> new` change it made in the other tasks' baselines.
+Synchronous turns (`run --wait`, in-place runs, autofix repairs, loop workers) are judged as soon as the worker exits.
 A turn that added, deleted or moved a non-packet local ref marks the baseline violated, and that attempt then fails for good.
-A clean turn marks it checked. The next turn on the same attempt then takes a fresh baseline, because Pitloop may move wave or sibling branches between turns.
-Stage 1 verification fails closed on a recorded violation, a changed ref, or an unreadable baseline.
+Stage 1 verification checks refs after acceptance and lint. It fails closed on a recorded violation, a changed ref, or an unreadable baseline.
 
 - Claude Code: **tested**. [Offline argv tests](../tests/test_worktree_sandbox_git_writes.py) cover this.
   The live local-stub probe passed with `sandbox.enabled=true` (Claude Code 2.1.346 (Claude Code), macOS Seatbelt, 2026-12-13).
   The live probe without the derived paths also passed `git add`. Claude Code already lets the worktree write its own index.
   So a Claude hand-revert proves nothing; the required negative control is on Codex.
-- Codex: **tested**. Offline argv tests cover this. The live local-stub probe passed with `--sandbox workspace-write` (codex-cli 0.177.3, macOS Seatbelt, 2026-12-13).
-  It deleted a `refs/preflight/<id>` ref, which takes `packed-refs.lock`.
-  Without the derived `--add-dir` paths the same launch fails: `index.lock: Operation not permitted`, exit 128.
-  The probe drops `--approve-for-me`, because codex-cli 0.177.3 refuses it together with `--sandbox`.
+- Codex: **tested**. Offline argv tests cover this. The live local-stub probe passed with the production argv (codex-cli 0.177.3, macOS Seatbelt, 2026-12-13).
+  It ran both modes: restricted `--sandbox workspace-write` with `approval_policy="never"`, and headless `--approve-for-me`.
+  codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), so Pitloop never sends both.
+  The probe deleted a `refs/preflight/<id>` ref, which takes `packed-refs.lock`.
+  Without the derived `--add-dir` paths, both modes fail: `index.lock: Operation not permitted`, exit 128.
 - Antigravity (agy): **unknown**. Only the `--add-dir` argv is unit-tested. Live sandbox execution needs credentials and is unverified.
 - Gemini CLI: **unknown**. Only the `--include-directories` argv is unit-tested. Live sandbox execution is unverified.
 - Bundled manifests (Aider, OpenCode, Goose, Ollama): **unknown**.

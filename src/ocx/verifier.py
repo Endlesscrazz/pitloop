@@ -1115,21 +1115,8 @@ def _ref_snapshot_check(
         path: Path | None = ref_snapshot_path(worktree, task.task_id)
     except ValueError:
         path = None
-    has_sidecar = path is not None and (path.exists() or path.is_symlink())
-    if has_sidecar and baseline_refs is not None:
-        # An explicit baseline (unit tests) never hides a violation a worker turn recorded.
-        try:
-            recorded = load_ref_snapshot(path)
-        except WorktreeError:
-            recorded = None
-        if recorded is not None and recorded["violated"]:
-            return result(
-                False, "A worker turn moved non-packet local Git ref(s) (recorded; fail closed).",
-                "\n".join(recorded["violations"]),
-            )
-    if baseline_refs is None:
-        if not has_sidecar:
-            return None
+    if path is not None and (path.exists() or path.is_symlink()):
+        # A sidecar is always validated, even when an explicit baseline (unit tests) is given.
         try:
             snapshot = load_ref_snapshot(path)
         except WorktreeError as error:
@@ -1147,7 +1134,10 @@ def _ref_snapshot_check(
                 False, "A worker turn moved non-packet local Git ref(s) (recorded; fail closed).",
                 "\n".join(snapshot["violations"]),
             )
-        baseline_refs = snapshot["refs"]
+        if baseline_refs is None:
+            baseline_refs = snapshot["refs"]
+    elif baseline_refs is None:
+        return None
     try:
         ok, violations = check_non_packet_refs_unchanged(repo_root, branch, baseline_refs)
     except WorktreeError as error:
@@ -1296,10 +1286,6 @@ def run_verification(
             output_excerpt=_excerpt("\n".join(test_integrity_violations)),
         ))
 
-    ref_check = _ref_snapshot_check(task, worktree, bound_attempt, baseline_refs)
-    if ref_check is not None:
-        checks.append(ref_check)
-
     effective_acceptance = (
         fast_acceptance_cmd
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
@@ -1339,6 +1325,10 @@ def run_verification(
             "lint", lint_cmd, worktree, timeout_sec=timeout_sec, runner=runner, log_path=lint_log,
             repo_key=task_repo_key, port_offset=task_port_offset,
         ))
+    # After acceptance and lint, so refs those commands move are caught too.
+    ref_check = _ref_snapshot_check(task, worktree, bound_attempt, baseline_refs)
+    if ref_check is not None:
+        checks.append(ref_check)
     patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
     from .admission import flags_are_strict, relaxed_check_flags
 

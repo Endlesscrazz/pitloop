@@ -193,8 +193,15 @@ class HarnessArgvTests(_FixtureCase):
                 headless = build_headless_argv(plan)
                 self.assertEqual(headless[:2], ("codex", "exec"))
                 self.assertEqual(sorted(_pairs(headless, "--add-dir")), sorted(self.expected_paths()))
-                self.assertEqual(headless.count("--sandbox"), 1)
-                self.assertEqual(headless[headless.index("--sandbox") + 1], "workspace-write")
+                # Never both: codex-cli exits 2 on --sandbox together with --approve-for-me.
+                if restricted:
+                    self.assertEqual(headless.count("--sandbox"), 1)
+                    self.assertEqual(headless[headless.index("--sandbox") + 1], "workspace-write")
+                    self.assertNotIn("--approve-for-me", headless)
+                    self.assertIn('approval_policy="never"', headless)
+                else:
+                    self.assertEqual(headless.count("--approve-for-me"), 1)
+                    self.assertNotIn("--sandbox", headless)
                 self.assertEqual(headless[-2:], ("--", "-dash prompt"))
                 self.assertEqual(build_headless_argv(replace(plan, argv=headless)), headless)
 
@@ -212,12 +219,22 @@ class HarnessArgvTests(_FixtureCase):
         )
         self.assertEqual(sorted(_pairs(first, "--add-dir")), sorted(self.expected_paths()))
         self.assertEqual(first[first.index("--sandbox") + 1], "workspace-write")
+        self.assertNotIn("--approve-for-me", first)
+        self.assertIn('approval_policy="never"', first)
         second = build_unattended_harness_argv("codex", first, workdir=str(self.worktree), restricted=True)
         self.assertEqual(second, first)
         bare = build_unattended_harness_argv(
             "codex", ["codex", "--cd", str(self.worktree), "-"], workdir=str(self.worktree), restricted=True,
         )
         self.assertEqual(sorted(_pairs(bare, "--add-dir")), sorted(self.expected_paths()))
+        self.assertIn("--approve-for-me", bare)
+        self.assertNotIn("--sandbox", bare)
+        stray = build_unattended_harness_argv(
+            "codex", ["codex", "--sandbox", "workspace-write", "--approve-for-me", "-"],
+            workdir=str(self.worktree), restricted=True,
+        )
+        self.assertNotIn("--approve-for-me", stray)
+        self.assertEqual(stray.count("--sandbox"), 1)
         in_container = build_unattended_harness_argv(
             "codex", list(plan.argv), workdir="/workspace", restricted=True, in_container=True,
         )
@@ -280,6 +297,16 @@ class HarnessArgvTests(_FixtureCase):
                 plan = adapter.build_launch_plan(contract, prompt_text="x", restricted=True)
                 self.assertNotIn("--add-dir", plan.argv)
                 self.assertNotIn("--include-directories", plan.argv)
+
+
+class _RowsOnly:
+    """A stand-in for the state machine: only list_tasks is used by ref authorization."""
+
+    def __init__(self, rows) -> None:
+        self.rows = list(rows)
+
+    def list_tasks(self, include_archived: bool = False):
+        return list(self.rows)
 
 
 def managed_task(fx: dict[str, Path], **changes) -> ManagedTask:
@@ -422,32 +449,68 @@ class RefSnapshotTests(_FixtureCase):
         self.assertEqual(load_ref_snapshot(self.snapshot)["attempt_id"], 4)
         self.assertIsNone(cli._ref_snapshot_violation(replace(task, attempt_id=4), self.worktree))
 
-    def test_clean_turn_then_pitloop_moves_wave_and_sibling_then_round_two_passes(self) -> None:
+    def test_authorized_loop_wave_and_sibling_updates_pass_round_two(self) -> None:
         task, wt = self.task, self.worktree
         cli._ensure_launch_ref_snapshot(task, wt)
         commit_in(wt)
         self.assertIsNone(cli._finish_turn_ref_check(task, wt))
-        first = load_ref_snapshot(self.snapshot)
-        self.assertTrue(first["checked_clean"])
-        self.assertFalse(first["violated"])
-        # Between turns Pitloop itself merges into a wave branch and another task commits.
+        launch = load_ref_snapshot(self.snapshot)
+        self.assertTrue(launch["checked_clean"])
+        # Between turns the loop merges into a wave branch and another task's worker commits.
         sibling_head = commit_in(self.fx["sibling"], "sibling.txt")
+        self.assertIn("refs/heads/ocx/sibling-task", cli._ref_snapshot_violation(task, wt))
+        cli._authorize_orchestrated_refs(
+            _RowsOnly([task]), "fixture", launch["refs"], snapshot_non_packet_refs(self.repo, ""),
+            only="refs/heads/ocx/sibling-task",
+        )
+        before = snapshot_non_packet_refs(self.repo, "")
         run_git(self.repo, "branch", "wave/round", sibling_head)
-        # Without a new synchronous turn, the round-1 baseline still reports both refs.
-        stale = cli._ref_snapshot_violation(task, wt)
-        self.assertIn("refs/heads/wave/round", stale)
-        self.assertIn("refs/heads/ocx/sibling-task", stale)
-        self.assertFalse(self.ref_check(run_verification(task)).passed)
-        # Round 2 starts on the same attempt and branch: the clean baseline is refreshed.
+        cli._authorize_orchestrated_refs(_RowsOnly([task]), "fixture", before, snapshot_non_packet_refs(self.repo, ""))
+        authorized = load_ref_snapshot(self.snapshot)["refs"]
+        self.assertEqual(authorized["refs/heads/wave/round"], sibling_head)
+        self.assertEqual(authorized["refs/heads/ocx/sibling-task"], sibling_head)
+        self.assertNotIn(f"refs/heads/{PACKET_BRANCH}", authorized)
+        # Round 2 keeps the (authorized) baseline and passes.
         cli._ensure_launch_ref_snapshot(task, wt)
-        second = load_ref_snapshot(self.snapshot)
-        self.assertEqual(second["refs"]["refs/heads/wave/round"], sibling_head)
-        self.assertFalse(second["checked_clean"])
+        self.assertEqual(load_ref_snapshot(self.snapshot)["refs"], authorized)
         commit_in(wt, "feature.txt", "round 2\n")
         self.assertIsNone(cli._finish_turn_ref_check(task, wt))
         report = run_verification(task)
         self.assertTrue(self.ref_check(report).passed)
         self.assertTrue(report.passed, [c.summary for c in report.checks if not c.passed])
+
+    def test_unauthorized_move_between_clean_rounds_still_fails_closed(self) -> None:
+        task, wt = self.task, self.worktree
+        cli._ensure_launch_ref_snapshot(task, wt)
+        commit_in(wt)
+        self.assertIsNone(cli._finish_turn_ref_check(task, wt))
+        original = self.snapshot.read_bytes()
+        # Someone other than the loop moves other-branch between round 1 and round 2.
+        run_git(self.repo, "branch", "-f", "other-branch", run_git(wt, "rev-parse", "HEAD").stdout.strip())
+        cli._ensure_launch_ref_snapshot(task, wt)  # round 2 never refreshes the baseline
+        self.assertEqual(self.snapshot.read_bytes(), original)
+        commit_in(wt, "feature.txt", "round 2\n")
+        self.assertIn("refs/heads/other-branch", cli._finish_turn_ref_check(task, wt))
+        self.assertTrue(load_ref_snapshot(self.snapshot)["violated"])
+        report = run_verification(task)
+        self.assertFalse(self.ref_check(report).passed)
+        self.assertFalse(report.passed)
+
+    def test_authorization_is_exact_and_never_rewrites_a_violation(self) -> None:
+        from ocx.worktree import authorize_ref_update
+
+        self.save()
+        main_sha = self.baseline["refs/heads/main"]
+        # Wrong expected old value: the baseline already diverged, so nothing is authorized.
+        self.assertFalse(authorize_ref_update(self.snapshot, "refs/heads/other-branch", "f" * 40, main_sha))
+        # Its own packet branch is never part of the baseline.
+        self.assertFalse(authorize_ref_update(self.snapshot, f"refs/heads/{PACKET_BRANCH}", None, main_sha))
+        self.assertTrue(authorize_ref_update(self.snapshot, "refs/heads/wave/x", None, main_sha))
+        self.assertEqual(load_ref_snapshot(self.snapshot)["refs"]["refs/heads/wave/x"], main_sha)
+        self.save(violated=True, violations=["moved refs/heads/other-branch: a -> b"])
+        frozen = self.snapshot.read_bytes()
+        self.assertFalse(authorize_ref_update(self.snapshot, "refs/heads/wave/y", None, main_sha))
+        self.assertEqual(self.snapshot.read_bytes(), frozen)
 
     def test_in_progress_async_baseline_is_never_refreshed(self) -> None:
         cli._ensure_launch_ref_snapshot(self.task, self.worktree)  # launched, turn not judged yet
@@ -491,17 +554,89 @@ class RefSnapshotTests(_FixtureCase):
         self.assertFalse(load_ref_snapshot(self.snapshot)["violated"])
         self.assertTrue(self.ref_check(run_verification(fresh)).passed)
 
-    def test_unreadable_baseline_is_never_replaced(self) -> None:
+    def test_unreadable_baseline_refuses_launch_and_is_never_replaced(self) -> None:
         self.snapshot.write_text("{broken", encoding="utf-8")
-        cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        with self.assertRaises(WorktreeError):
+            cli._ensure_launch_ref_snapshot(self.task, self.worktree)
         self.assertEqual(self.snapshot.read_text(encoding="utf-8"), "{broken")
         self.assertIn("fail closed", cli._ref_snapshot_violation(self.task, self.worktree))
+
+    def test_snapshot_failure_in_a_git_repo_refuses_launch(self) -> None:
+        failure = WorktreeError(["git", "for-each-ref"], "simulated failure")
+        with patch.object(cli, "snapshot_non_packet_refs", side_effect=failure):
+            with self.assertRaises(WorktreeError):
+                cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        with patch.object(cli, "save_ref_snapshot", side_effect=WorktreeError(["save"], "disk full")):
+            with self.assertRaises(WorktreeError):
+                cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        self.assertFalse(self.snapshot.exists())
+        # Only a path that is genuinely not a Git repository launches without a baseline.
+        plain = self.root / "not-a-repo"
+        plain.mkdir()
+        self.assertIsNone(cli._ensure_launch_ref_snapshot(replace(self.task, repo_root=str(plain)), self.worktree))
+        self.assertFalse(self.snapshot.exists())
+
+    def test_poisoned_git_dir_cannot_redirect_the_snapshot(self) -> None:
+        other = self.root / "other-repo"
+        other.mkdir()
+        run_git(other, "init", "-q", "-b", "elsewhere")
+        run_git(other, "commit", "-q", "--allow-empty", "-m", "other")
+        run_git(other, "tag", "poison-tag")
+        poisoned_env = {**os.environ, "GIT_DIR": str(other / ".git")}
+        # Two-sided: the poisoned variable really redirects a plain Git call ...
+        raw = subprocess.run(
+            ["git", "-C", str(self.repo), "for-each-ref", "--format=%(refname)"],
+            capture_output=True, text=True, env=poisoned_env, check=True,
+        ).stdout
+        self.assertIn("refs/tags/poison-tag", raw)
+        self.assertNotIn("refs/heads/other-branch", raw)
+        # ... but the snapshot and the check ignore it.
+        with patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            self.assertEqual(snapshot_non_packet_refs(self.repo, PACKET_BRANCH), self.baseline)
+            self.assertEqual(
+                check_non_packet_refs_unchanged(self.repo, PACKET_BRANCH, self.baseline), (True, []),
+            )
+
+    def test_acceptance_command_that_moves_refs_fails_ref_snapshot(self) -> None:
+        commit_in(self.worktree)
+        self.save()
+        for label, command in {
+            "moves other-branch": "git branch -f other-branch HEAD",
+            "creates a tag": "git tag stray-from-acceptance",
+        }.items():
+            with self.subTest(label=label):
+                task = replace(self.task, acceptance_cmd=command)
+                report = run_verification(task, use_verify_slot=False)
+                names = [check.name for check in report.checks]
+                self.assertLess(names.index("acceptance"), names.index("ref_snapshot"))
+                self.assertTrue(next(c for c in report.checks if c.name == "acceptance").passed)
+                self.assertFalse(self.ref_check(report).passed)
+                self.assertFalse(report.passed)
+                run_git(self.repo, "update-ref", "refs/heads/other-branch", self.baseline["refs/heads/other-branch"])
+                run_git(self.repo, "tag", "-d", "stray-from-acceptance", check=False)
+
+    def test_explicit_baseline_never_hides_an_invalid_sidecar(self) -> None:
+        commit_in(self.worktree)
+        self.snapshot.write_text("{corrupt", encoding="utf-8")
+        report = run_verification(self.task, baseline_refs=self.baseline)
+        self.assertFalse(self.ref_check(report).passed)
+        self.save(attempt_id=9)
+        self.assertFalse(self.ref_check(run_verification(self.task, baseline_refs=self.baseline)).passed)
+        self.snapshot.unlink()
+        self.assertTrue(self.ref_check(run_verification(self.task, baseline_refs=self.baseline)).passed)
 
     def test_clean_removes_snapshot_sidecar(self) -> None:
         from ocx.worktree import remove_worktree
 
         self.save()
-        remove_worktree(self.repo, self.worktree, branch=PACKET_BRANCH, base_ref="main")
+        # The worktree directory name and branch do not name the task: task_id is explicit.
+        renamed = self.worktree.parent / "renamed-dir"
+        run_git(self.repo, "worktree", "move", str(self.worktree), str(renamed))
+        run_git(renamed, "checkout", "-q", "-b", "feature/renamed")
+        run_git(self.repo, "branch", "-D", PACKET_BRANCH)
+        remove_worktree(
+            self.repo, renamed, branch="feature/renamed", base_ref="main", task_id=TASK_ID,
+        )
         self.assertFalse(self.snapshot.exists())
 
 
@@ -584,6 +719,34 @@ class RunWaitRefGuardTests(unittest.TestCase):
             sorted(_pairs(argv, "--add-dir")), sorted(resolve_worktree_git_write_paths(self.worktree)),
         )
 
+    def test_unreadable_baseline_refuses_the_launch(self) -> None:
+        snapshot = ref_snapshot_path(self.worktree, TASK_ID)
+        snapshot.write_text("{corrupt", encoding="utf-8")
+        self.env["MOVE_OTHER"] = "0"
+        done = subprocess.run(
+            [sys.executable, "-m", "ocx.cli", "run", TASK_ID, "--backend", "subprocess", "--wait", "--json"],
+            cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("Refusing launch", done.stderr + done.stdout)
+        self.assertFalse(self.capture.exists(), "the worker must never start")
+        self.assertEqual(snapshot.read_text(encoding="utf-8"), "{corrupt")
+
+    def test_inplace_worker_moving_another_branch_fails(self) -> None:
+        self.env["MOVE_OTHER"] = "1"
+        payload = self.cli("run", TASK_ID, "--backend", "inplace", "--json")
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["task"]["state"], "failed")
+        self.assertIn("refs/heads/other-branch", payload["task"]["reason"])
+        self.assertTrue(load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))["violated"])
+
+    def test_inplace_packet_only_worker_keeps_running_and_is_checked_clean(self) -> None:
+        self.env["MOVE_OTHER"] = "0"
+        payload = self.cli("run", TASK_ID, "--backend", "inplace", "--json")
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["task"]["state"], "running")
+        self.assertTrue(load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))["checked_clean"])
+
     def test_worker_moving_another_branch_fails_even_with_exit_zero(self) -> None:
         payload = self.run_worker(move_other=True)
         self.assertEqual(payload["exit_code"], 0)
@@ -591,6 +754,105 @@ class RunWaitRefGuardTests(unittest.TestCase):
         self.assertIn("non-packet local Git ref(s) modified", payload["task"]["reason"])
         self.assertIn("refs/heads/other-branch", payload["task"]["reason"])
         recorded = load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))
+        self.assertTrue(recorded["violated"])
+        self.assertTrue(any("refs/heads/other-branch" in line for line in recorded["violations"]))
+
+
+class AutofixRepairRefGuardTests(unittest.TestCase):
+    """The autofix repair launch on a real linked worktree (the model CLI itself is stubbed)."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "home").mkdir()
+        env = {
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+            "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+            "PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.root / "home"),
+            "XDG_DATA_HOME": str(self.root / "xdg"), "XDG_CONFIG_HOME": str(self.root / "cfg"),
+            "OCX_DB_PATH": str(self.root / "ocx.db"), "OCX_STATE_PATH": str(self.root / "state.json"),
+            "OCX_DIAGNOSTICS_PATH": str(self.root / "diag.jsonl"),
+            "OCX_MODELS_PATH": str(self.root / "models.toml"),
+            "OCX_CONFIG_PATH": str(self.root / "config.json"),
+            "PITLOOP_PROFILES_PATH": str(self.root / "no-profiles.toml"),
+        }
+        patched = patch.dict(os.environ, env, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        run_git(self.repo, "init", "-q", "-b", "main", env=env)
+        (self.repo / "README.md").write_text("demo\n", encoding="utf-8")
+        run_git(self.repo, "add", "README.md", env=env)
+        run_git(self.repo, "commit", "-q", "-m", "init", env=env)
+        run_git(self.repo, "branch", "other-branch", env=env)
+        self.worktree = self.repo / ".claude" / "worktrees" / TASK_ID
+
+    def main(self, *args: str) -> int:
+        import contextlib
+        import io
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cli.main(list(args))
+
+    def autofix(self, executor: str, *, move_other: bool) -> tuple[list[int], list[list[str]]]:
+        from types import SimpleNamespace
+
+        self.assertEqual(self.main(
+            "cut", TASK_ID, "--repo", str(self.repo), "--executor", executor, "--goal", "Add feature.txt",
+            "--allow", "feature.txt", "--acceptance", "true", "--json",
+        ), 0)
+        codes: list[int] = []
+        commands: list[list[str]] = []
+
+        def fake_repair(cmd, *, cwd, env, stdin_text=None, timeout_sec=None):
+            commands.append(list(cmd))
+            commit_in(Path(cwd), "feature.txt", "repaired\n")
+            if move_other:
+                run_git(Path(cwd), "branch", "-f", "other-branch", "HEAD")
+            return 0
+
+        def fake_loop(machine, task, *, repair_dispatcher, **_kwargs):
+            codes.append(repair_dispatcher(task, "Fix the task.", 1))
+            return SimpleNamespace(
+                passed=True, project=task.project, task_id=task.task_id, rounds_used=1,
+                final_state="ready_to_merge", summary="stub", to_dict=lambda: {},
+            )
+
+        with patch.object(cli, "run_guarded_host_repair", side_effect=fake_repair), \
+                patch.object(cli, "run_autofix_loop", side_effect=fake_loop):
+            self.main("autofix", TASK_ID, "--restricted")
+        return codes, commands
+
+    def sidecar(self) -> dict:
+        return load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))
+
+    def test_codex_repair_gets_derived_git_dirs_and_a_clean_turn_passes(self) -> None:
+        codes, commands = self.autofix("codex", move_other=False)
+        self.assertEqual(codes, [0])
+        cmd = commands[0]
+        self.assertEqual(cmd[:2], ["codex", "exec"])
+        self.assertEqual(sorted(_pairs(cmd, "--add-dir")), sorted(resolve_worktree_git_write_paths(self.worktree)))
+        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "workspace-write")
+        self.assertNotIn("--approve-for-me", cmd)
+        self.assertTrue(self.sidecar()["checked_clean"])
+
+    def test_claude_repair_puts_git_dirs_before_effort(self) -> None:
+        codes, commands = self.autofix("claude", move_other=False)
+        self.assertEqual(codes, [0])
+        cmd = commands[0]
+        dirs = list(resolve_worktree_git_write_paths(self.worktree, existing_dirs_only=True))
+        self.assertTrue(dirs)
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1:cmd.index("--effort")], dirs)
+        self.assertEqual(cmd[-1], "Fix the task.")
+
+    def test_repair_that_moves_another_branch_fails_closed(self) -> None:
+        codes, _ = self.autofix("codex", move_other=True)
+        self.assertEqual(len(codes), 1)
+        self.assertNotEqual(codes[0], 0)
+        recorded = self.sidecar()
         self.assertTrue(recorded["violated"])
         self.assertTrue(any("refs/heads/other-branch" in line for line in recorded["violations"]))
 
@@ -871,11 +1133,17 @@ def _probe_contract(fx: dict[str, Path], model: str | None = None) -> TaskContra
     )
 
 
-def _codex_argv(fx: dict[str, Path], home: Path, *, with_git_paths: bool, extra_dirs: list[str]) -> list[str]:
-    """Pitloop's real CodexAdapter + build_headless_argv, with the probe's documented overrides."""
+def _codex_argv(
+    fx: dict[str, Path], home: Path, *, restricted: bool, with_git_paths: bool, extra_dirs: list[str],
+) -> list[str]:
+    """Pitloop's real CodexAdapter + build_headless_argv, with the probe's documented overrides.
+
+    restricted=True gives the explicit `--sandbox workspace-write` launch; restricted=False
+    gives the headless `--approve-for-me` launch. The sandbox and approval flags are used as built.
+    """
     # An unknown model slug makes Codex offer its plain exec_command tool to the stub.
     plan = CodexAdapter().build_launch_plan(
-        _probe_contract(fx, _PROBE_STUB_MODEL), prompt_text="Run the probe.", restricted=True,
+        _probe_contract(fx, _PROBE_STUB_MODEL), prompt_text="Run the probe.", restricted=restricted,
         codex_config_path=home / "config.toml",
     )
     argv = list(build_headless_argv(plan))
@@ -888,8 +1156,6 @@ def _codex_argv(fx: dict[str, Path], home: Path, *, with_git_paths: bool, extra_
         if token == "-c" and index + 1 < len(argv) and argv[index + 1].startswith("notify="):
             skip = 1  # the notify hook would call the host's pitloop; the probe stays local
             continue
-        if token == "--approve-for-me":
-            continue  # codex-cli 0.177 refuses --approve-for-me together with --sandbox
         if token == "--add-dir" and not with_git_paths:
             skip = 1
             continue
@@ -954,18 +1220,26 @@ def _remote_refs(remote: Path) -> dict[str, str]:
     return dict(line.split("\t", 1) for line in output.splitlines() if "\t" in line)
 
 
-def _probe_one(exe: str, base: Path) -> dict:
+_PROBE_VARIANTS = {
+    "codex": ("codex", True),                   # restricted: --sandbox workspace-write
+    "codex_approve_for_me": ("codex", False),   # headless default: --approve-for-me
+    "claude": ("claude", True),
+}
+
+
+def _probe_one(name: str, base: Path) -> dict:
     import hashlib
     import uuid
 
+    exe, restricted = _PROBE_VARIANTS[name]
     binary = shutil.which(exe)
     if binary is None:
         return {"status": "not_installed", "passed": False}
     version = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
-    root = base / exe
+    root = base / name
     fx = make_fixture(root)
-    state = base / f"{exe}-state"
-    scripts = base / f"{exe}-scripts"
+    state = base / f"{name}-state"
+    scripts = base / f"{name}-scripts"
     scripts.mkdir(parents=True)
     values = {
         "worktree": fx["worktree"].resolve(), "git_dir": fx["git_dir"], "common": fx["common"],
@@ -983,7 +1257,9 @@ def _probe_one(exe: str, base: Path) -> dict:
     def argv_for(with_git_paths: bool) -> list[str]:
         extra = [str(fx["remote"])]  # the local bare remote stands in for a network push target
         if exe == "codex":
-            return _codex_argv(fx, state / "codex-home", with_git_paths=with_git_paths, extra_dirs=extra)
+            return _codex_argv(
+                fx, state / "codex-home", restricted=restricted, with_git_paths=with_git_paths, extra_dirs=extra,
+            )
         return _claude_argv(fx, with_git_paths=with_git_paths, extra_dirs=extra)
 
     config_hash = hashlib.sha256((fx["common"] / "config").read_bytes()).hexdigest()
@@ -993,7 +1269,7 @@ def _probe_one(exe: str, base: Path) -> dict:
                     "probe_overrides": [
                         "bare remote added as one extra writable dir (stands in for a network push)",
                         *([f"contract model {_PROBE_STUB_MODEL!r} (plain exec_command tool)",
-                           "notify -c pair dropped; --approve-for-me dropped (CLI refuses it with --sandbox)"]
+                           "notify -c pair dropped (it would call the host's pitloop)"]
                           if exe == "codex" else ["--settings sandbox.enabled=true"]),
                     ]}
     main = _run_harness(exe, argv_for(True), fx, state, script("main", _PROBE_MAIN))
@@ -1031,8 +1307,12 @@ def _probe_one(exe: str, base: Path) -> dict:
         for item in (refresh, add)
     )
     report["hand_revert_without_git_paths"] = {**revert, "reproduces_index_lock_eperm": reproduced}
+    report["harness_exit_codes"] = {
+        "main": main["exit_code"], "move": move["exit_code"], "hand_revert": revert["exit_code"],
+    }
     report["passed"] = (
-        all(item["pass"] for item in report["main"]["checks"].values()) and all(host.values())
+        all(code == 0 for code in report["harness_exit_codes"].values())
+        and all(item["pass"] for item in report["main"]["checks"].values()) and all(host.values())
         and (reproduced if exe == "codex" else True)
     )
     if exe != "codex":
@@ -1046,7 +1326,9 @@ def shlex_quote(value: str) -> str:
     return shlex.quote(value)
 
 
-def run_live_sandbox_probe(harnesses: tuple[str, ...] = ("codex", "claude"), *, keep: bool = False) -> dict:
+def run_live_sandbox_probe(
+    harnesses: tuple[str, ...] = ("codex", "codex_approve_for_me", "claude"), *, keep: bool = False,
+) -> dict:
     """Run real installed harnesses against $0 localhost model stubs in a throwaway repo.
 
     The fixture lives under the home directory, outside /tmp and $TMPDIR, so the OS sandbox
@@ -1076,7 +1358,7 @@ def run_live_sandbox_probe(harnesses: tuple[str, ...] = ("codex", "claude"), *, 
 if __name__ == "__main__":
     if "--live-probe" in sys.argv:
         selected = tuple(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--harness="))
-        outcome = run_live_sandbox_probe(selected or ("codex", "claude"), keep="--keep" in sys.argv)
+        outcome = run_live_sandbox_probe(selected or tuple(_PROBE_VARIANTS), keep="--keep" in sys.argv)
         print(json.dumps(outcome, indent=2, sort_keys=True))
         sys.exit(0 if outcome["passed"] else 1)
     unittest.main()

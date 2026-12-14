@@ -251,6 +251,8 @@ from .worktree import (
     resolve_worktree_git_write_paths,
     save_ref_snapshot,
     snapshot_non_packet_refs,
+    authorize_ref_update,
+    is_git_repository,
 )
 from .verifier import (
     DEFAULT_REVIEW_EXCLUDES,
@@ -2064,7 +2066,7 @@ def _cut(arguments: argparse.Namespace) -> int:
             try:
                 remove_worktree(
                     repo_root, worktree_path, branch=branch, base_ref=arguments.base,
-                    force=True, delete_branch=True,
+                    force=True, delete_branch=True, task_id=arguments.task_id,
                 )
                 prune_worktree_trust(worktree_path)
             except WorktreeError:
@@ -2845,9 +2847,22 @@ def _run(arguments: argparse.Namespace) -> int:
                 flush=True,
             )
         handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
+        # The in-place worker ran synchronously: judge its refs before anything else moves them.
+        inplace_ref_problem = _finish_turn_ref_check(task, worktree_path)
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
-                if handle.exit_code not in (None, 0, 130, -2):
+                if inplace_ref_problem:
+                    updated = machine.transition_task(
+                        project_name,
+                        task_name,
+                        "failed",
+                        source="exit:inplace",
+                        reason=inplace_ref_problem[:500],
+                        herdr_pane_id="",
+                        herdr_state="closed",
+                        expected_from_states=("running",),
+                    )
+                elif handle.exit_code not in (None, 0, 130, -2):
                     updated = machine.transition_task(
                         project_name,
                         task_name,
@@ -3069,11 +3084,12 @@ def _ref_snapshot_identity(task: Any) -> tuple[str, str, int, str]:
 def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
     """Save the launch baseline of non-packet local Git refs beside the worktree.
 
-    For the same attempt and branch, an existing baseline is replaced only when it is
-    readable, matches the task, has no recorded violation, and its last synchronous turn was
-    checked clean (Pitloop may have moved wave or sibling branches between turns). An
-    in-progress asynchronous, unreadable, or violated baseline is never replaced, so a retry
-    cannot erase a ref an earlier turn moved. Returns the snapshot path, or None when none exists.
+    The baseline of an attempt and branch is immutable: a retry or a later turn never
+    replaces it, so a ref moved earlier (or between turns by anyone but Pitloop's own loop
+    orchestration, see `authorize_ref_update`) still fails closed. A new attempt or branch
+    starts a fresh baseline. Fails closed: when the repository is a real Git repository and
+    the baseline cannot be read or written, WorktreeError refuses the launch. Returns None
+    only when the task has no repository or branch, or the path is not a Git repository.
     """
     identity = _ref_snapshot_identity(task)
     branch, attempt = identity[3], identity[2]
@@ -3083,22 +3099,18 @@ def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
         path = ref_snapshot_path(worktree_path, task.task_id)
     except ValueError:
         return None
+    if not is_git_repository(task.repo_root):
+        return None
     if path.exists() or path.is_symlink():
         try:
             existing = load_ref_snapshot(path)
         except WorktreeError as error:
-            record_diagnostic(
-                "ref_snapshot_unreadable", str(error), command="run",
-                project=task.project, task_id=task.task_id,
-            )
-            return path
+            raise WorktreeError(
+                ["ref-snapshot", str(path)],
+                f"Refusing launch: the existing ref baseline is unreadable (fail closed): {error.stderr}",
+            ) from error
         if existing["attempt_id"] == attempt and existing["packet_branch"] == branch:
-            refreshable = (
-                _snapshot_identity(existing) == identity
-                and not existing["violated"] and existing["checked_clean"]
-            )
-            if not refreshable:
-                return path
+            return path
     try:
         refs = snapshot_non_packet_refs(Path(task.repo_root), branch)
         save_ref_snapshot(
@@ -3106,12 +3118,44 @@ def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
             packet_branch=branch, refs=refs,
         )
     except WorktreeError as error:
-        record_diagnostic(
-            "ref_snapshot_failed", str(error), command="run",
-            project=task.project, task_id=task.task_id,
-        )
-        return None
+        raise WorktreeError(
+            ["ref-snapshot", str(path)],
+            f"Refusing launch: cannot save the ref baseline (fail closed): {error.stderr}",
+        ) from error
     return path
+
+
+def _authorize_orchestrated_refs(
+    machine: Any, project: str, before: Mapping[str, str], after: Mapping[str, str],
+    *, only: str | None = None,
+) -> None:
+    """Record ref changes Pitloop's loop orchestration just made in every task's baseline.
+
+    Each change is the exact `ref: before -> after` pair; `only` limits it to one ref.
+    `authorize_ref_update` skips violated, unreadable, or already-diverged baselines.
+    """
+    changes = [
+        (name, before.get(name), after.get(name))
+        for name in sorted(set(before) | set(after))
+        if before.get(name) != after.get(name) and (only is None or name == only)
+    ]
+    if not changes:
+        return
+    for row in machine.list_tasks(include_archived=False):
+        if row.project != project or not row.worktree:
+            continue
+        try:
+            path = ref_snapshot_path(row.worktree, row.task_id)
+        except ValueError:
+            continue
+        for name, old, new in changes:
+            try:
+                authorize_ref_update(path, name, old, new)
+            except WorktreeError as error:
+                record_diagnostic(
+                    "ref_snapshot_authorize_failed", str(error), command="loop",
+                    project=row.project, task_id=row.task_id,
+                )
 
 
 def _snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, int, str]:
@@ -4451,6 +4495,7 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 force=False,
                 delete_branch=not keep_branch,
                 strict_base_ref=bool(into_ref),
+                task_id=task.task_id,
             )
             prune_worktree_trust(worktree_path)
             stopped = stop_task_containers(task.project, task.task_id)
@@ -4664,6 +4709,7 @@ def _clean(arguments: argparse.Namespace) -> int:
             force=arguments.force,
             delete_branch=not arguments.keep_branch,
             strict_base_ref=bool(into_ref),
+            task_id=task.task_id,
         )
         prune_worktree_trust(worktree_path)
         stopped_containers = stop_task_containers(task.project, task.task_id)
@@ -6846,12 +6892,19 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             raise _LoopContractMismatch(f"cannot merge wave tip {tip[:12]} into {spec.task_id}: {merged.stderr.strip()[-200:]}")
         return tip
 
+    def _local_refs() -> dict[str, str]:
+        # Every local non-remote ref ("refs/heads/" is never a real packet ref).
+        return snapshot_non_packet_refs(repo_root, "")
+
     def _cut_or_reuse(spec: Any, executor: str) -> Any:
         row = machine.get_task(project, spec.task_id)
         if row is not None:
             _check_contract(row, spec)
             if row.worktree and Path(row.worktree).is_dir():
+                refs_before = _local_refs()
                 synced_tip = _sync_with_wave(spec, Path(row.worktree))
+                # Merging the wave tip moved this task's branch: the loop made that change.
+                _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
                 if synced_tip and row.base_sha != synced_tip:
                     # Verification scopes the diff to base_sha; move it so prerequisite files are not
                     # reported as this task's scope violations.
@@ -6863,7 +6916,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
         tip = _wave_tip() if spec.depends_on else None
         cut_base = tip or envelope.base_sha
+        refs_before = _local_refs()
         worktree_path, branch, base_sha = create_worktree(repo_root, spec.task_id, base_ref=cut_base)
+        _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
         contract = build_contract(
             task_id=spec.task_id,
             project=project,
@@ -7041,6 +7096,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 return captured["proc"]
 
             _ensure_launch_ref_snapshot(row, worktree)
+            turn_refs_before = _local_refs()
             # wait=False: the backend returns right after spawn, so supervision below stays bounded.
             handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=False)
             proc = captured.get("proc")
@@ -7063,6 +7119,12 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             if ref_problem:
                 exit_code = exit_code if exit_code not in (0, None) else 1
                 note = (note + "\n" if note else "") + f"ref_snapshot_violation: {ref_problem}"[:2000]
+            else:
+                # A clean turn moved only its own packet branch; sibling baselines accept that move.
+                _authorize_orchestrated_refs(
+                    machine, project, turn_refs_before, _local_refs(),
+                    only=f"refs/heads/{str(row.branch).removeprefix('refs/heads/')}",
+                )
             texts = []
             for key in ("out", "err"):
                 stream = captured.get(key)
@@ -7443,15 +7505,21 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     _admission_refused("loop:recheck", row, late)
                 return late
 
-            merge_report = run_wave_merge_queue(
-                repo_root,
-                wave_branch=wave_branch,
-                base_ref=envelope.base_sha,
-                task_candidates=[(row.task_id, cand_sha, row.acceptance_cmd)],
-                conn=machine.connection,
-                project=row.project,
-                admission_fn=_recheck,
-            )
+            refs_before = _local_refs()
+            try:
+                merge_report = run_wave_merge_queue(
+                    repo_root,
+                    wave_branch=wave_branch,
+                    base_ref=envelope.base_sha,
+                    task_candidates=[(row.task_id, cand_sha, row.acceptance_cmd)],
+                    conn=machine.connection,
+                    project=row.project,
+                    admission_fn=_recheck,
+                )
+            finally:
+                # The merge queue (wave advance, rollback) is loop orchestration: record exactly
+                # what it changed in every task's ref baseline.
+                _authorize_orchestrated_refs(machine, project, refs_before, _local_refs())
         except Exception as error:
             return False, f"{type(error).__name__}: {error}"
         return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
