@@ -90,6 +90,22 @@ class TaskLessonTests(HygieneBase):
         self.assertEqual(newer["revision"], 3)
         self.assertEqual(rank(), [a])
 
+    def test_unscoped_pin_cannot_displace_a_wildcard_domain_match(self):
+        global_id = self.add_lesson("global", repo=None, status="approved", tier="pinned")
+        self.conn.execute("UPDATE lessons SET kind='global_rule' WHERE lesson_id=?", (global_id,))
+        wildcard = self.add_lesson("wildcard", path_glob="src/*", status="approved")
+        scoped = self.add_lesson("python", path_glob="src/*", status="approved", tier="pinned")
+        self.conn.execute("UPDATE lessons SET domain='python' WHERE lesson_id=?", (scoped,))
+
+        def matches(repo, **kwargs):
+            return [row["lesson_id"] for row in match_lessons(
+                self.conn, repo=repo, changed_paths=["src/main.py"], **kwargs)]
+
+        self.assertEqual(matches("other-repo"), [])
+        self.assertEqual(matches("repo-a"), [wildcard])
+        self.assertEqual(matches("repo-a", top_k=1), [wildcard])
+        self.assertEqual(matches("repo-a", domain="python"), [scoped, wildcard])
+
     def test_priority_and_pinning_outrank_observations(self):
         first = self.add_lesson("first", status="approved", catches=100)
         high = self.add_lesson("high", status="approved")

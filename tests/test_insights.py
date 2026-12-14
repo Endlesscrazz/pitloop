@@ -358,6 +358,37 @@ class MeasurementTests(unittest.TestCase):
         failed = dict(self.check, event_id="failed", passed=False)
         self.assertEqual(self.report(failed)["tasks_final_merged"], 0)
 
+    def test_attention_window_excludes_old_and_future_actions_and_clips_intervals(self):
+        from ocx.insights import record_measurement
+        with closing(sqlite3.connect(self.db)) as conn:
+            def record(**event):
+                record_measurement(conn, "proj", dict(batch_id="squash", **event))
+
+            record(**dict(self.receipt, approved_at="2026-12-09T12:00:00Z"))
+            record(**self.check)
+            record(kind="coverage", event_id="coverage", action_coverage="complete", interval_coverage="complete")
+            for label, time in (("old", "2026-12-07T11:00:00Z"), ("inside", "2026-12-08T10:00:00Z"),
+                                ("future", "2026-12-08T13:00:00Z")):
+                record(kind="action", event_id=label, action_id=label, action="reply")
+                conn.execute("UPDATE measurement_events SET created_at=? WHERE event_id=?", (time, label))
+            record(kind="interval", actor="one", event_id="left",
+                   start="2026-12-07T11:58:00Z", end="2026-12-07T12:03:00Z")
+            record(kind="interval", actor="one", event_id="right",
+                   start="2026-12-08T11:58:00Z", end="2026-12-08T12:03:00Z")
+            record(kind="interval", actor="one", event_id="outside",
+                   start="2026-12-08T13:00:00Z", end="2026-12-08T14:00:00Z")
+            conn.execute("UPDATE tasks SET created_at='2026-12-07T13:00:00Z'")
+            report = build_insights_report(conn, since_days=1, now_iso=NOW)
+            self.ratios(report["time_and_friction"], 1, 5)
+
+    def test_generic_change_id_is_scoped_to_task_across_rebase(self):
+        changes = {"a": "fix", "b": "fix"}
+        for sha in ("a"*40, "b"*40):
+            receipt = dict(self.receipt, changes=changes, destination_sha=sha, event_id="merge-" + sha)
+            check = dict(self.check, changes=changes, destination_sha=sha, event_id="check-" + sha)
+            report = self.report(receipt, check, check)
+            self.assertEqual((report["tasks_final_merged"], report["final_merge_count"]), (2, 1))
+
     def test_partial_squash_replay_changed_sha(self):
         report = self.report(self.receipt)
         self.assertEqual(report["tasks_wave_integrated"], 1)

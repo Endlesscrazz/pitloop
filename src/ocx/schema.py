@@ -1305,6 +1305,7 @@ CREATE TABLE IF NOT EXISTS fold_evidence (
     baseline_sha TEXT NOT NULL,
     head_sha TEXT NOT NULL,
     edit_proximity INTEGER,
+    report_novelty TEXT NOT NULL DEFAULT 'unknown',
     observed_introduction TEXT NOT NULL,
     verification_outcome TEXT NOT NULL DEFAULT 'unknown',
     learning_eligible INTEGER NOT NULL,
@@ -1378,6 +1379,9 @@ def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
     for statement in TELEMETRY_V2_DDL.split(";"):
         if statement.strip():
             connection.execute(statement)
+    fold_columns = {row[1] for row in connection.execute("PRAGMA table_info(fold_evidence)")}
+    if "report_novelty" not in fold_columns:
+        connection.execute("ALTER TABLE fold_evidence ADD COLUMN report_novelty TEXT NOT NULL DEFAULT 'unknown'")
     ensure_admission_schema(connection)
 
 

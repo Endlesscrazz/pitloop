@@ -215,7 +215,7 @@ def record_measurement(conn: sqlite3.Connection, project: str, event: dict[str, 
 
 
 def _destination_metrics(
-    conn: sqlite3.Connection, keys: set[tuple[str, str]], cutoff: str,
+    conn: sqlite3.Connection, keys: set[tuple[str, str]], cutoff: str, until: datetime,
 ) -> tuple[set[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str, int]], dict[str, Any]]:
     """Fold immutable receipt and observer events for the selected task cohort."""
     integrated, verified = {}, set()
@@ -228,8 +228,8 @@ def _destination_metrics(
     if keys and _has_table(conn, "measurement_events"):
         start_of_window = _parse_iso(cutoff)
         projects = {project for project, _ in keys}
-        for project, batch, raw in conn.execute(
-            "SELECT project, batch_id, payload FROM measurement_events ORDER BY sequence"
+        for project, batch, raw, created_at in conn.execute(
+            "SELECT project, batch_id, payload, created_at FROM measurement_events ORDER BY sequence"
         ):
             if project not in projects:
                 continue
@@ -244,9 +244,11 @@ def _destination_metrics(
                         abandoned.add(key)
                     if kind == "candidate" and event["passed"]:
                         candidates.add((*key, event["attempt_id"]))
-            approval_time = _parse_iso(event.get("approved_at"))
-            if kind == "action" or (kind == "integration" and (not approval_time or approval_time >= start_of_window)):
-                actions[group].add((project, event["action_id"]))
+            if kind in ("action", "integration"):
+                timestamp = event.get("approved_at") if kind == "integration" else None
+                action_time = _parse_iso(timestamp or created_at)
+                if action_time and start_of_window <= action_time <= until:
+                    actions[group].add((project, event["action_id"]))
             if kind == "integration":
                 destination = event["destination_ref"], event["destination_sha"]
                 if destinations.get(group) != destination:
@@ -278,7 +280,10 @@ def _destination_metrics(
                     if field in event:
                         coverage[group][field] = event[field]
             elif kind == "interval":
-                intervals[group].append((event["actor"], _parse_iso(event["start"]), _parse_iso(event["end"])))
+                start = max(start_of_window, _parse_iso(event["start"]))
+                end = min(until, _parse_iso(event["end"]))
+                if start < end:
+                    intervals[group].append((event["actor"], start, end))
 
     # Keep failed/ungraded work in the cohort. Unmapped tasks have unknown coverage.
     groups = {group for task in keys for group in assignments[task] or {task}}
@@ -294,7 +299,7 @@ def _destination_metrics(
     ]
 
     # A stable change may appear in more than one receipt after a retry.
-    changes = {(key[0], integrated[key][3]): key for key in sorted(verified)}
+    changes = {(*key, integrated[key][3]): key for key in verified}
     verified = set(changes.values())
     count = len({(key[0], *integrated[key][1:3]) for key in verified})
     interventions = len({action for group in groups for action in actions[group]})
@@ -327,13 +332,13 @@ def _destination_metrics(
     }
 
 
-def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | None) -> dict[str, Any]:
+def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | None, until: datetime) -> dict[str, Any]:
     result: dict[str, Any] = {
         "tasks_total": 0,
         "tasks_started": 0, "attempts": 0, "attempts_started": 0, "attempts_verified": 0,
         "tasks_verified": 0, "tasks_wave_integrated": 0, "tasks_abandoned": 0,
         "tasks_unresolved": 0, "automated_needs_you_events": 0,
-        **_destination_metrics(conn, set(), cutoff)[3],
+        **_destination_metrics(conn, set(), cutoff, until)[3],
         "median_wall_sec": None,
         "phase_medians_sec": {p: None for p in _PHASES},
         "attention_requests_per_task": 0.0,
@@ -376,7 +381,7 @@ def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | Non
     walls: list[float] = []
     phases: dict[str, list[float]] = {p: [] for p in _PHASES}
     touches = 0
-    final, abandoned, passed, destination = _destination_metrics(conn, keys, cutoff)
+    final, abandoned, passed, destination = _destination_metrics(conn, keys, cutoff, until)
     result.update(destination)
     waves = set()
     if {"project", "task_id", "category", "status"} <= _columns(conn, "decisions"):
@@ -749,7 +754,7 @@ def build_insights_report(
     if now is None:
         raise ValueError(f"Invalid now_iso {now_iso!r}")
     cutoff = _iso(now - timedelta(days=int(since_days)))
-    time_sec = _time_and_friction(connection, cutoff, project)
+    time_sec = _time_and_friction(connection, cutoff, project, now)
     tokens = _tokens_and_cost(connection, cutoff, project)
     review = _review_health(connection, cutoff, project)
     recs = _recommendations(connection, cutoff, project, time_sec, tokens, review)

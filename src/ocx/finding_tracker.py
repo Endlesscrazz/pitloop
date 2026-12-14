@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -140,7 +141,15 @@ def _resolve(connection, finding_id, disposition, source, sha):
     )
 
 
-def attribute_fold_churn(connection, worktree: Path, project: str, task_id: str, *, prev_head_sha: str, curr_head_sha: str, round_num: int) -> int:
+def attribute_fold_churn(
+    connection, worktree: Path, project: str, task_id: str, *,
+    prev_head_sha: str, curr_head_sha: str, round_num: int,
+    behavioral_comparisons: Mapping[int, tuple[bool, bool]] | None = None,
+) -> int:
+    """Compare reports and optional identical probes keyed by finding ID.
+
+    Each probe supplies (baseline_passed, candidate_passed) for this pair of commits.
+    """
     ensure_telemetry_v2_schema(connection)
     changes = _diff(worktree, prev_head_sha, curr_head_sha, added_only=True)
     # An exact-head verification describes the candidate, never causation or defect resolution.
@@ -173,17 +182,26 @@ def attribute_fold_churn(connection, worktree: Path, project: str, task_id: str,
         (project, task_id, round_num),
     ).fetchall():
         near = None if changes is None or line is None else _near(changes.get(_path(path), []), line, 5)
-        introduction = "unknown"
+        novelty = "unknown"
         if baseline and fingerprint:
             if fingerprint in prior:
-                introduction = "persistent"
+                novelty = "repeat_fingerprint"
             elif len(prior) == baseline[1] and all(prior):
-                introduction = "introduced"
+                novelty = "newly_reported"
+
+        introduction = "unknown"
+        before, after = (behavioral_comparisons or {}).get(finding_id, (None, None))
+        if novelty == "repeat_fingerprint" or (before is False and after is False):
+            introduction = "persistent"
+        elif before is True and after is False:
+            introduction = "introduced"
         inserted = connection.execute(
             """INSERT OR IGNORE INTO fold_evidence
-               (finding_id, baseline_sha, head_sha, edit_proximity, observed_introduction, verification_outcome, learning_eligible)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (finding_id, prev_head_sha, curr_head_sha, near, introduction, verification, not is_non_product_path(path)),
+               (finding_id, baseline_sha, head_sha, edit_proximity, report_novelty,
+                observed_introduction, verification_outcome, learning_eligible)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (finding_id, prev_head_sha, curr_head_sha, near, novelty, introduction,
+             verification, not is_non_product_path(path)),
         )
         if near:
             count += inserted.rowcount

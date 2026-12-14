@@ -1087,7 +1087,7 @@ def match_lessons(
         if lesson_domain is not None and norm_domain == lesson_domain:
             relevance += 2.5
 
-        if relevance <= 0.0 and lesson["kind"] != "global_rule":
+        if relevance <= 0.0:
             continue
 
         is_pinned = 1 if lesson.get("tier") == "pinned" else 0
