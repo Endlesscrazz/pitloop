@@ -29,6 +29,7 @@ from ocx.harness_sync import sync_harnesses
 from ocx.router import suggest_route
 from tests.test_outcomes import seed_strict_verification, seed_verified
 from ocx.schema import ContainerSpec, CriticFinding, CriticReport, OcxConfig
+from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.state_machine import TaskStateMachine
 from ocx.tokens import sync_token_logs
 def _encode_varint(val: int) -> bytes:
@@ -1408,7 +1409,8 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
                       env={**os.environ, "HOME": str(root / ".ocx-runtime-home"), "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
           self.assertEqual(result.returncode, 0, result.stderr)
           received = json.loads(result.stdout)
-          self.assertEqual(received, ["--model", "gemini-4-hydrogen-high", "--approval-mode", "auto_edit", f"--prompt={prompt}"])
+          expected_prompt = attach_sandbox_browser_note(prompt, restricted=True)
+          self.assertEqual(received, ["--model", "gemini-4-hydrogen-high", "--approval-mode", "auto_edit", f"--prompt={expected_prompt}"])
           self.assertNotIn("yolo", received)
           self.assertNotIn("wrong", received)
         for harness in ("claude", "codex"):
@@ -3904,14 +3906,15 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
       for restricted in (False, True):
         approval = ["--approval-mode", "auto_edit" if restricted else "yolo"]
         plan = adapter.build_launch_plan(contract, prompt_text="--fix this", restricted=restricted)
+        expected_prompt = attach_sandbox_browser_note("--fix this", restricted=True) if restricted else "--fix this"
         self.assertEqual(plan.argv, ("gemini", "--model", "gemini-2.5-pro",
-          *(["--sandbox"] if restricted else []), *approval, "--prompt-interactive=--fix this"))
+          *(["--sandbox"] if restricted else []), *approval, f"--prompt-interactive={expected_prompt}"))
         self.assertEqual(plan.herdr_kind, "gemini")
         self.assertEqual(plan.herdr_args, plan.argv[1:])
-        self.assertEqual(plan.herdr_args[slice(*plan.herdr_prompt_slot)], ("--prompt-interactive=--fix this",))
+        self.assertEqual(plan.herdr_args[slice(*plan.herdr_prompt_slot)], (f"--prompt-interactive={expected_prompt}",))
         self.assertIsNone(adapter.build_launch_plan(contract, prompt_text="").herdr_prompt_slot)
         boxed = translate_container_argv(plan)
-        self.assertEqual(boxed, ("gemini", *approval, "--model", "gemini-2.5-pro", "--prompt=--fix this"))
+        self.assertEqual(boxed, ("gemini", *approval, "--model", "gemini-2.5-pro", f"--prompt={expected_prompt}"))
         for prompt in (["--prompt-interactive=--fix this"], ["-i", "--fix this"],
             ["--prompt-interactive", "--fix this"], ["--fix this"], ["--", "--fix this"]):
           for in_container in (False, True):
@@ -3943,8 +3946,9 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
           "--config-path", str(config), "--json", *(["--restricted"] if restricted else [])])
         self.assertEqual(code, 0, err)
         self.assertTrue(json.loads(output)["passed"])
+        expected_prompt = attach_sandbox_browser_note("--fix", restricted=True) if restricted else "--fix"
         self.assertEqual(repair.call_args.args[0], ["gemini", *(["--sandbox"] if restricted else []),
-          "--approval-mode", "auto_edit" if restricted else "yolo", "--model", "gemini-2.5-pro", "--prompt=--fix"])
+          "--approval-mode", "auto_edit" if restricted else "yolo", "--model", "gemini-2.5-pro", f"--prompt={expected_prompt}"])
 
     for restricted in (False, True):
       plan = get_adapter("gemini").build_launch_plan(contract, prompt_text="Fix", restricted=restricted, db_path=db)

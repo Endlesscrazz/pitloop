@@ -27,6 +27,7 @@ from ocx.adapters import (  # noqa: E402
 )
 from ocx.containers import build_unattended_harness_argv  # noqa: E402
 from ocx.schema import ManagedTask, TaskContract  # noqa: E402
+from ocx.sandbox_browser import attach_sandbox_browser_note  # noqa: E402
 from ocx.verifier import run_verification  # noqa: E402
 from ocx.worktree import (  # noqa: E402
     WorktreeError, check_non_packet_refs_unchanged, load_ref_snapshot, ref_snapshot_path,
@@ -394,8 +395,9 @@ class HarnessArgvTests(_FixtureCase):
         self.assertEqual(argv[start:start + 2], ["--sandbox", "workspace-write"])
         expected = [tok for path in self.expected_paths() for tok in ("--add-dir", path)]
         self.assertEqual(argv[start + 2:start + 2 + len(expected)], expected)
-        self.assertEqual(argv[-1], "Do it.")
-        self.assertEqual(plan.herdr_args[plan.herdr_prompt_slot[0]], "Do it.")
+        prompt = attach_sandbox_browser_note("Do it.", restricted=True)
+        self.assertEqual(argv[-1], prompt)
+        self.assertEqual(plan.herdr_args[plan.herdr_prompt_slot[0]], prompt)
         again = CodexAdapter().build_launch_plan(self.contract(), prompt_text="Do it.", restricted=True)
         self.assertEqual(again.argv, plan.argv)
 
@@ -417,7 +419,8 @@ class HarnessArgvTests(_FixtureCase):
                 self.assertEqual(headless[headless.index("--sandbox") + 1], "workspace-write")
                 self.assertNotIn("--approve-for-me", headless)
                 self.assertEqual(headless.count('approval_policy="never"'), 1)
-                self.assertEqual(headless[-2:], ("--", "-dash prompt"))
+                expected_prompt = attach_sandbox_browser_note("-dash prompt", restricted=True) if restricted else "-dash prompt"
+                self.assertEqual(headless[-2:], ("--", expected_prompt))
                 self.assertEqual(build_headless_argv(replace(plan, argv=headless)), headless)
 
     def test_codex_headless_skips_paths_for_other_sandbox_modes(self) -> None:
@@ -468,18 +471,19 @@ class HarnessArgvTests(_FixtureCase):
                 effort = argv.index("--effort")
                 self.assertEqual(argv[add + 1:effort], dirs)
                 self.assertLess(effort, len(argv) - 1)
-                self.assertEqual(argv[-1], prompt)
+                expected_prompt = attach_sandbox_browser_note(prompt, restricted=True)
+                self.assertEqual(argv[-1], expected_prompt)
                 self.assertEqual(argv[-3:-1], ["--permission-mode", "auto"])
                 slot = plan.herdr_prompt_slot
-                self.assertEqual(plan.herdr_args[slot[0]:slot[1]], (prompt,))
-                self.assertEqual(argv[1 + slot[0]], prompt)
+                self.assertEqual(plan.herdr_args[slot[0]:slot[1]], (expected_prompt,))
+                self.assertEqual(argv[1 + slot[0]], expected_prompt)
                 headless = build_headless_argv(plan)
-                self.assertEqual(headless[-1], prompt)
+                self.assertEqual(headless[-1], expected_prompt)
                 self.assertNotEqual(headless[-2], dirs[-1])
                 unattended = build_unattended_harness_argv(
                     "claude", argv, workdir=str(self.worktree), restricted=True,
                 )
-                self.assertEqual(unattended[-1], prompt)
+                self.assertEqual(unattended[-1], expected_prompt)
                 self.assertEqual(unattended[unattended.index("--add-dir") + 1:unattended.index("--effort")], dirs)
         plain = ClaudeAdapter().build_launch_plan(self.contract(), prompt_text="x")
         self.assertNotIn("--add-dir", plain.argv)
@@ -1303,7 +1307,7 @@ class AutofixRepairRefGuardTests(unittest.TestCase):
         dirs = list(resolve_worktree_git_write_paths(self.worktree, existing_dirs_only=True))
         self.assertTrue(dirs)
         self.assertEqual(cmd[cmd.index("--add-dir") + 1:cmd.index("--effort")], dirs)
-        self.assertEqual(cmd[-1], "Fix the task.")
+        self.assertEqual(cmd[-1], attach_sandbox_browser_note("Fix the task.", restricted=True))
 
     def test_repair_that_moves_another_branch_fails_closed(self) -> None:
         codes, _ = self.autofix("codex", move_other=True)
