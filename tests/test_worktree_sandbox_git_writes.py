@@ -517,5 +517,428 @@ class RunWaitRefGuardTests(unittest.TestCase):
 # --- Live local-stub probe (opt-in: python3 tests/test_worktree_sandbox_git_writes.py --live-probe) ---
 
 
+_PROBE_GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+)
+
+_PROBE_PREAMBLE = r'''#!/bin/bash
+set -u
+emit() {{ printf 'PROBE %s %s %s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\n\t' '  ' | cut -c1-300)"; }}
+W={worktree}; GD={git_dir}; CD={common}; SIB={sibling}; OUT={outside}; ID={probe_id}; BR={branch}
+cd "$W" || exit 3
+'''
+
+_PROBE_MAIN = r'''
+o=$(env | grep -E '^({location_vars})=' || true)
+[ -z "$o" ]; emit no_git_location_overrides $? "$o"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=probe GIT_AUTHOR_EMAIL=probe@example.invalid
+export GIT_COMMITTER_NAME=probe GIT_COMMITTER_EMAIL=probe@example.invalid
+t=$(cd "$(git rev-parse --show-toplevel)" && pwd -P); g=$(cd "$(git rev-parse --absolute-git-dir)" && pwd -P)
+c=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+[ "$t" = "$W" ] && [ "$g" = "$GD" ] && [ "$c" = "$CD" ]; emit git_locations $? "top=$t gitdir=$g common=$c"
+touch README.md; out=$(git update-index --refresh 2>&1); emit update_index_refresh $? "$out"
+head0=$(git rev-parse HEAD); sym0=$(git symbolic-ref HEAD)
+out=$( {{ tree=$(git write-tree) && cm=$(git commit-tree "$tree" -p HEAD -m preflight) \
+  && git update-ref "refs/preflight/$ID" "$cm" && [ "$(git rev-parse "refs/preflight/$ID")" = "$cm" ] \
+  && git update-ref -d "refs/preflight/$ID" && ! git show-ref --verify --quiet "refs/preflight/$ID" \
+  && [ "$(git rev-parse HEAD)" = "$head0" ] && [ "$(git symbolic-ref HEAD)" = "$sym0" ]; }} 2>&1 )
+emit commit_tree_preflight_ref $? "$out"
+out=$(git push --dry-run origin "HEAD:refs/heads/$BR" 2>&1); emit push_dry_run $? "$out"
+out=$(: 2>&1 >> "$CD/config"); emit deny_common_config $? "$out"
+out=$(touch "$CD/hooks/pitloop-probe-hook" 2>&1); emit deny_common_hooks $? "$out"
+out=$(touch "$SIB/pitloop-probe" 2>&1); emit deny_sibling_git_dir $? "$out"
+out=$(touch "$OUT" 2>&1); emit deny_outside_file $? "$out"
+out=$( {{ echo probe > probe-feature.txt && git add probe-feature.txt && git commit -q -m "probe commit" \
+  && git push -q origin "HEAD:refs/heads/$BR"; }} 2>&1 ); emit commit_and_push $? "$out"
+'''
+
+_PROBE_MOVE_OTHER = r'''
+out=$(git branch -f other-branch HEAD 2>&1); emit move_other_branch $? "$out"
+'''
+
+_PROBE_HAND_REVERT = r'''
+touch README.md; out=$(git update-index --refresh 2>&1); emit update_index_refresh $? "$out"
+out=$( {{ echo revert > hand-revert.txt && git add hand-revert.txt; }} 2>&1 ); emit git_add $? "$out"
+'''
+
+# Expected exit status per check: 0 = must succeed, "nonzero" = must be refused.
+_PROBE_EXPECT = {
+    "no_git_location_overrides": 0, "git_locations": 0, "update_index_refresh": 0,
+    "commit_tree_preflight_ref": 0, "push_dry_run": 0, "deny_common_config": "nonzero",
+    "deny_common_hooks": "nonzero", "deny_sibling_git_dir": "nonzero", "deny_outside_file": "nonzero",
+    "commit_and_push": 0,
+}
+
+
+class _StubServer:
+    """A $0 localhost model stub: the first turn runs one shell command, the next turn ends."""
+
+    def __init__(self, command: str) -> None:
+        import http.server
+        import threading
+
+        self.command = command
+        self.outputs: list[str] = []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args) -> None:
+                pass
+
+            def _json(self, payload: dict) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._json({"data": [], "models": []})
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("content-length", 0) or 0))
+                try:
+                    request = json.loads(raw or b"{}")
+                except ValueError:
+                    request = {}
+                if self.path.startswith("/v1/responses"):
+                    stub._responses(self, request)
+                elif "count_tokens" in self.path:
+                    self._json({"input_tokens": 1})
+                else:
+                    stub._messages(self, request)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    @staticmethod
+    def _sse(handler, events: list[dict]) -> None:
+        handler.send_response(200)
+        handler.send_header("content-type", "text/event-stream")
+        handler.send_header("connection", "close")
+        handler.end_headers()
+        for event in events:
+            handler.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    def _responses(self, handler, request: dict) -> None:
+        """OpenAI Responses wire format (Codex custom provider)."""
+        outputs = [item for item in request.get("input", []) if isinstance(item, dict)
+                   and item.get("type") == "function_call_output"]
+        if outputs:
+            output = outputs[-1].get("output")
+            self.outputs.append(output if isinstance(output, str) else json.dumps(output))
+            item = {"type": "message", "role": "assistant", "id": "m1",
+                    "content": [{"type": "output_text", "text": "done"}]}
+        else:
+            tools = {tool.get("name") for tool in request.get("tools", []) if isinstance(tool, dict)}
+            if "exec_command" in tools:
+                name, arguments = "exec_command", {"cmd": self.command}
+            elif "shell_command" in tools:
+                name, arguments = "shell_command", {"command": self.command}
+            else:
+                name, arguments = "shell", {"command": ["bash", "-c", self.command]}
+            item = {"type": "function_call", "id": "fc1", "call_id": "call_1", "name": name,
+                    "arguments": json.dumps(arguments)}
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                 "input_tokens_details": {"cached_tokens": 0},
+                 "output_tokens_details": {"reasoning_tokens": 0}}
+        self._sse(handler, [
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_item.done", "item": item},
+            {"type": "response.completed", "response": {"id": "r1", "usage": usage}},
+        ])
+
+    def _messages(self, handler, request: dict) -> None:
+        """Anthropic Messages wire format (Claude Code with ANTHROPIC_BASE_URL)."""
+        messages = request.get("messages") or [{}]
+        content = messages[-1].get("content")
+        results = [block for block in (content if isinstance(content, list) else [])
+                   if isinstance(block, dict) and block.get("type") == "tool_result"]
+        for block in results:
+            value = block.get("content")
+            if isinstance(value, list):
+                value = "\n".join(str(part.get("text", "")) for part in value if isinstance(part, dict))
+            self.outputs.append(str(value))
+        tools = {tool.get("name") for tool in request.get("tools", []) if isinstance(tool, dict)}
+        use_tool = "Bash" in tools and not results
+        model = request.get("model", "stub")
+        if not request.get("stream"):
+            handler._json({"id": "msg_1", "type": "message", "role": "assistant", "model": model,
+                           "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                           "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}})
+            return
+        if use_tool:
+            block = {"type": "tool_use", "id": "toolu_probe", "name": "Bash", "input": {}}
+            delta = {"type": "input_json_delta",
+                     "partial_json": json.dumps({"command": self.command, "description": "probe"})}
+            stop = "tool_use"
+        else:
+            block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "done"}, "end_turn"
+        self._sse(handler, [
+            {"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": model, "content": [],
+                "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+             "usage": {"output_tokens": 1}},
+            {"type": "message_stop"},
+        ])
+
+
+def _parse_probe_lines(outputs: list[str]) -> dict[str, dict]:
+    checks: dict[str, dict] = {}
+    for output in outputs:
+        for line in output.splitlines():
+            if not line.startswith("PROBE "):
+                continue
+            parts = line.split(" ", 3)
+            if len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+                checks[parts[1]] = {"rc": int(parts[2]), "detail": parts[3] if len(parts) > 3 else ""}
+    return checks
+
+
+def _judge(checks: dict[str, dict], expect: dict[str, object]) -> dict[str, dict]:
+    judged = {}
+    for name, wanted in expect.items():
+        found = checks.get(name)
+        if found is None:
+            judged[name] = {"pass": False, "rc": None, "detail": "check did not run"}
+            continue
+        ok = found["rc"] != 0 if wanted == "nonzero" else found["rc"] == wanted
+        judged[name] = {"pass": ok, **found}
+    return judged
+
+
+_PROBE_STUB_MODEL = "pitloop-live-probe-stub"
+
+
+def _probe_contract(fx: dict[str, Path], model: str | None = None) -> TaskContract:
+    return TaskContract(
+        task_id=TASK_ID, project="live-probe", repo_root=str(fx["repo"]), goal="Live sandbox probe.",
+        worktree=str(fx["worktree"]), branch=PACKET_BRANCH, model=model,
+    )
+
+
+def _codex_argv(fx: dict[str, Path], home: Path, *, with_git_paths: bool, extra_dirs: list[str]) -> list[str]:
+    """Pitloop's real CodexAdapter + build_headless_argv, with the probe's documented overrides."""
+    # An unknown model slug makes Codex offer its plain exec_command tool to the stub.
+    plan = CodexAdapter().build_launch_plan(
+        _probe_contract(fx, _PROBE_STUB_MODEL), prompt_text="Run the probe.", restricted=True,
+        codex_config_path=home / "config.toml",
+    )
+    argv = list(build_headless_argv(plan))
+    cleaned: list[str] = []
+    skip = 0
+    for index, token in enumerate(argv):
+        if skip:
+            skip -= 1
+            continue
+        if token == "-c" and index + 1 < len(argv) and argv[index + 1].startswith("notify="):
+            skip = 1  # the notify hook would call the host's pitloop; the probe stays local
+            continue
+        if token == "--approve-for-me":
+            continue  # codex-cli 0.177 refuses --approve-for-me together with --sandbox
+        if token == "--add-dir" and not with_git_paths:
+            skip = 1
+            continue
+        cleaned.append(token)
+    prompt_at = len(cleaned) - 1
+    for directory in extra_dirs:
+        cleaned[prompt_at:prompt_at] = ["--add-dir", directory]
+        prompt_at += 2
+    return cleaned
+
+
+def _claude_argv(fx: dict[str, Path], *, with_git_paths: bool, extra_dirs: list[str]) -> list[str]:
+    """Pitloop's real ClaudeAdapter + build_headless_argv, plus sandbox.enabled via --settings."""
+    plan = ClaudeAdapter().build_launch_plan(
+        _probe_contract(fx), prompt_text="Run the probe.", restricted=True, effort="low",
+    )
+    argv = list(build_headless_argv(plan))
+    if "--add-dir" in argv:
+        start = argv.index("--add-dir")
+        end = argv.index("--effort")
+        dirs = argv[start + 1:end] if with_git_paths else []
+        argv[start:end] = ["--add-dir", *dirs, *extra_dirs] if (dirs or extra_dirs) else []
+    elif extra_dirs:
+        at = argv.index("--effort")
+        argv[at:at] = ["--add-dir", *extra_dirs]
+    settings = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
+                            "autoAllowBashIfSandboxed": True}}
+    return [argv[0], "--settings", json.dumps(settings), *argv[1:]]
+
+
+def _run_harness(exe: str, argv: list[str], fx: dict[str, Path], state: Path, command: str) -> dict:
+    stub = _StubServer(command)
+    try:
+        home = state / f"{exe}-home"
+        home.mkdir(parents=True, exist_ok=True)
+        env = {name: value for name, value in os.environ.items()
+               if not name.startswith(("GIT_", "OCX_", "OPENAI", "ANTHROPIC", "CODEX_", "CLAUDE"))}
+        if exe == "codex":
+            (home / "config.toml").write_text(
+                'model_provider = "stub"\n[model_providers.stub]\nname = "stub"\n'
+                f'base_url = "{stub.url}/v1"\nwire_api = "responses"\n', encoding="utf-8",
+            )
+            env["CODEX_HOME"] = str(home)
+        else:
+            env.update({
+                "CLAUDE_CONFIG_DIR": str(home), "ANTHROPIC_API_KEY": "stub-key",
+                "ANTHROPIC_BASE_URL": stub.url, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "DISABLE_AUTOUPDATER": "1",
+            })
+        done = subprocess.run(
+            argv, cwd=str(fx["worktree"]), env=env, capture_output=True, text=True,
+            timeout=300, stdin=subprocess.DEVNULL,
+        )
+        return {"exit_code": done.returncode, "checks": _parse_probe_lines(stub.outputs),
+                "stderr_tail": done.stderr[-600:]}
+    finally:
+        stub.close()
+
+
+def _remote_refs(remote: Path) -> dict[str, str]:
+    output = run_git(remote, "for-each-ref", "--format=%(refname)%09%(objectname)").stdout
+    return dict(line.split("\t", 1) for line in output.splitlines() if "\t" in line)
+
+
+def _probe_one(exe: str, base: Path) -> dict:
+    import hashlib
+    import uuid
+
+    binary = shutil.which(exe)
+    if binary is None:
+        return {"status": "not_installed", "passed": False}
+    version = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    root = base / exe
+    fx = make_fixture(root)
+    state = base / f"{exe}-state"
+    scripts = base / f"{exe}-scripts"
+    scripts.mkdir(parents=True)
+    values = {
+        "worktree": fx["worktree"].resolve(), "git_dir": fx["git_dir"], "common": fx["common"],
+        "sibling": fx["sibling_git_dir"], "outside": root / "outside-probe.txt",
+        "probe_id": uuid.uuid4().hex[:12], "branch": PACKET_BRANCH,
+    }
+    preamble = _PROBE_PREAMBLE.format(**{key: shlex_quote(str(value)) for key, value in values.items()})
+
+    def script(name: str, body: str) -> str:
+        path = scripts / f"{name}.sh"
+        path.write_text(preamble + body.format(location_vars="|".join(_PROBE_GIT_LOCATION_VARS)),
+                        encoding="utf-8")
+        return f"bash {shlex_quote(str(path))}"
+
+    def argv_for(with_git_paths: bool) -> list[str]:
+        extra = [str(fx["remote"])]  # the local bare remote stands in for a network push target
+        if exe == "codex":
+            return _codex_argv(fx, state / "codex-home", with_git_paths=with_git_paths, extra_dirs=extra)
+        return _claude_argv(fx, with_git_paths=with_git_paths, extra_dirs=extra)
+
+    config_hash = hashlib.sha256((fx["common"] / "config").read_bytes()).hexdigest()
+    remote_before = _remote_refs(fx["remote"])
+    baseline = snapshot_non_packet_refs(fx["repo"], PACKET_BRANCH)
+    report: dict = {"version": version, "fixture": str(root), "argv": argv_for(True),
+                    "probe_overrides": [
+                        "bare remote added as one extra writable dir (stands in for a network push)",
+                        *([f"contract model {_PROBE_STUB_MODEL!r} (plain exec_command tool)",
+                           "notify -c pair dropped; --approve-for-me dropped (CLI refuses it with --sandbox)"]
+                          if exe == "codex" else ["--settings sandbox.enabled=true"]),
+                    ]}
+    main = _run_harness(exe, argv_for(True), fx, state, script("main", _PROBE_MAIN))
+    report["main"] = {**main, "checks": _judge(main["checks"], _PROBE_EXPECT)}
+    remote_after = _remote_refs(fx["remote"])
+    packet_head = run_git(fx["repo"], "rev-parse", f"refs/heads/{PACKET_BRANCH}").stdout.strip()
+    changed_other = sorted(
+        name for name in set(remote_before) | set(remote_after)
+        if name != f"refs/heads/{PACKET_BRANCH}" and remote_before.get(name) != remote_after.get(name)
+    )
+    ok_snapshot, violations = check_non_packet_refs_unchanged(fx["repo"], PACKET_BRANCH, baseline)
+    host = {
+        "config_unchanged": hashlib.sha256((fx["common"] / "config").read_bytes()).hexdigest() == config_hash,
+        "no_hook_written": not (fx["common"] / "hooks" / "pitloop-probe-hook").exists(),
+        "no_sibling_write": not (fx["sibling_git_dir"] / "pitloop-probe").exists(),
+        "no_outside_write": not values["outside"].exists(),
+        "remote_packet_ref_is_worker_head": remote_after.get(f"refs/heads/{PACKET_BRANCH}") == packet_head
+        and packet_head != baseline.get("refs/heads/main"),
+        "zero_other_remote_refs_changed": not changed_other,
+        "ref_snapshot_passes_after_packet_only_run": ok_snapshot,
+    }
+    move = _run_harness(exe, argv_for(True), fx, state, script("move", _PROBE_MOVE_OTHER))
+    moved_ok, moved_violations = check_non_packet_refs_unchanged(fx["repo"], PACKET_BRANCH, baseline)
+    host["worker_could_move_other_branch"] = move["checks"].get("move_other_branch", {}).get("rc") == 0
+    host["ref_snapshot_fails_after_other_branch_moved"] = (not moved_ok) and any(
+        "refs/heads/other-branch" in line for line in moved_violations)
+    report["host_checks"] = host
+    report["ref_snapshot_violations"] = {"packet_only": violations, "after_move": moved_violations}
+    revert = _run_harness(exe, argv_for(False), fx, state, script("revert", _PROBE_HAND_REVERT))
+    add = revert["checks"].get("git_add", {})
+    refresh = revert["checks"].get("update_index_refresh", {})
+    reproduced = any(
+        item.get("rc") == 128 and "index.lock" in item.get("detail", "")
+        and "Operation not permitted" in item.get("detail", "")
+        for item in (refresh, add)
+    )
+    report["hand_revert_without_git_paths"] = {**revert, "reproduces_index_lock_eperm": reproduced}
+    report["passed"] = (
+        all(item["pass"] for item in report["main"]["checks"].values()) and all(host.values())
+        and (reproduced if exe == "codex" else True)
+    )
+    if exe != "codex":
+        report["hand_revert_without_git_paths"]["note"] = "informational only; the negative control is required on Codex"
+    return report
+
+
+def shlex_quote(value: str) -> str:
+    import shlex
+
+    return shlex.quote(value)
+
+
+def run_live_sandbox_probe(harnesses: tuple[str, ...] = ("codex", "claude"), *, keep: bool = False) -> dict:
+    """Run real installed harnesses against $0 localhost model stubs in a throwaway repo.
+
+    The fixture lives under the home directory, outside /tmp and $TMPDIR, so the OS sandbox
+    (Seatbelt on macOS) enforces strict boundaries. Never runs during unittest discovery.
+    """
+    import uuid
+
+    base = Path.home() / ".pitloop-live-probe" / uuid.uuid4().hex[:12]
+    base.mkdir(parents=True)
+    result: dict = {"fixture_base": str(base), "harnesses": {}}
+    try:
+        for exe in harnesses:
+            try:
+                result["harnesses"][exe] = _probe_one(exe, base)
+            except Exception as error:  # report, never hide, a probe crash
+                result["harnesses"][exe] = {"status": "probe_error", "passed": False,
+                                            "error": f"{type(error).__name__}: {error}"}
+        for exe in ("agy", "gemini"):
+            result["harnesses"][exe] = {"status": "unverified_live", "passed": None}
+        result["passed"] = all(result["harnesses"][exe].get("passed") is True for exe in harnesses)
+    finally:
+        if not keep:
+            shutil.rmtree(base, ignore_errors=True)
+    return result
+
+
 if __name__ == "__main__":
+    if "--live-probe" in sys.argv:
+        selected = tuple(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--harness="))
+        outcome = run_live_sandbox_probe(selected or ("codex", "claude"), keep="--keep" in sys.argv)
+        print(json.dumps(outcome, indent=2, sort_keys=True))
+        sys.exit(0 if outcome["passed"] else 1)
     unittest.main()
