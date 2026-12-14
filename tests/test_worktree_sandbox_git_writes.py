@@ -375,6 +375,13 @@ class RefSnapshotTests(_FixtureCase):
                                    "packet_branch": PACKET_BRANCH, "refs": {"refs/heads/main": "zz"}}),
             "missing refs": json.dumps({"project": "fixture", "task_id": TASK_ID, "attempt_id": 1,
                                         "packet_branch": PACKET_BRANCH}),
+            "violated and clean": json.dumps({"project": "fixture", "task_id": TASK_ID, "attempt_id": 1,
+                                              "packet_branch": PACKET_BRANCH, "refs": {},
+                                              "violated": True, "violations": ["x"], "checked_clean": True}),
+            "violated without detail": json.dumps({"project": "fixture", "task_id": TASK_ID, "attempt_id": 1,
+                                                   "packet_branch": PACKET_BRANCH, "refs": {}, "violated": True}),
+            "flag not boolean": json.dumps({"project": "fixture", "task_id": TASK_ID, "attempt_id": 1,
+                                            "packet_branch": PACKET_BRANCH, "refs": {}, "checked_clean": "yes"}),
         }
         for label, text in cases.items():
             with self.subTest(label=label):
@@ -414,6 +421,75 @@ class RefSnapshotTests(_FixtureCase):
         cli._ensure_launch_ref_snapshot(replace(task, attempt_id=4), self.worktree)
         self.assertEqual(load_ref_snapshot(self.snapshot)["attempt_id"], 4)
         self.assertIsNone(cli._ref_snapshot_violation(replace(task, attempt_id=4), self.worktree))
+
+    def test_clean_turn_then_pitloop_moves_wave_and_sibling_then_round_two_passes(self) -> None:
+        task, wt = self.task, self.worktree
+        cli._ensure_launch_ref_snapshot(task, wt)
+        commit_in(wt)
+        self.assertIsNone(cli._finish_turn_ref_check(task, wt))
+        first = load_ref_snapshot(self.snapshot)
+        self.assertTrue(first["checked_clean"])
+        self.assertFalse(first["violated"])
+        # Between turns Pitloop itself merges into a wave branch and another task commits.
+        sibling_head = commit_in(self.fx["sibling"], "sibling.txt")
+        run_git(self.repo, "branch", "wave/round", sibling_head)
+        # Without a new synchronous turn, the round-1 baseline still reports both refs.
+        stale = cli._ref_snapshot_violation(task, wt)
+        self.assertIn("refs/heads/wave/round", stale)
+        self.assertIn("refs/heads/ocx/sibling-task", stale)
+        self.assertFalse(self.ref_check(run_verification(task)).passed)
+        # Round 2 starts on the same attempt and branch: the clean baseline is refreshed.
+        cli._ensure_launch_ref_snapshot(task, wt)
+        second = load_ref_snapshot(self.snapshot)
+        self.assertEqual(second["refs"]["refs/heads/wave/round"], sibling_head)
+        self.assertFalse(second["checked_clean"])
+        commit_in(wt, "feature.txt", "round 2\n")
+        self.assertIsNone(cli._finish_turn_ref_check(task, wt))
+        report = run_verification(task)
+        self.assertTrue(self.ref_check(report).passed)
+        self.assertTrue(report.passed, [c.summary for c in report.checks if not c.passed])
+
+    def test_in_progress_async_baseline_is_never_refreshed(self) -> None:
+        cli._ensure_launch_ref_snapshot(self.task, self.worktree)  # launched, turn not judged yet
+        original = self.snapshot.read_bytes()
+        run_git(self.repo, "branch", "wave/round", "main")
+        cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        self.assertEqual(self.snapshot.read_bytes(), original)
+        self.assertIn("refs/heads/wave/round", cli._ref_snapshot_violation(self.task, self.worktree))
+
+    def test_violated_turn_is_never_cleared_by_a_later_turn(self) -> None:
+        task, wt = self.task, self.worktree
+        cli._ensure_launch_ref_snapshot(task, wt)
+        head = commit_in(wt)
+        original_other = run_git(self.repo, "rev-parse", "other-branch").stdout.strip()
+        run_git(self.repo, "branch", "-f", "other-branch", head)
+        reason = cli._finish_turn_ref_check(task, wt)
+        self.assertIn("refs/heads/other-branch", reason)
+        recorded = load_ref_snapshot(self.snapshot)
+        self.assertTrue(recorded["violated"])
+        self.assertFalse(recorded["checked_clean"])
+        self.assertTrue(any("other-branch" in line for line in recorded["violations"]))
+        # The ref is moved back, so a plain comparison would now pass ...
+        run_git(self.repo, "branch", "-f", "other-branch", original_other)
+        self.assertTrue(check_non_packet_refs_unchanged(self.repo, PACKET_BRANCH, recorded["refs"])[0])
+        # ... but round 2 neither refreshes nor clears the record.
+        violated_bytes = self.snapshot.read_bytes()
+        cli._ensure_launch_ref_snapshot(task, wt)
+        self.assertEqual(self.snapshot.read_bytes(), violated_bytes)
+        commit_in(wt, "feature.txt", "round 2\n")
+        self.assertIn("other-branch", cli._finish_turn_ref_check(task, wt))
+        self.assertEqual(self.snapshot.read_bytes(), violated_bytes)
+        report = run_verification(task)
+        self.assertFalse(self.ref_check(report).passed)
+        self.assertIn("other-branch", self.ref_check(report).output_excerpt)
+        self.assertFalse(report.passed)
+        explicit = run_verification(task, baseline_refs=recorded["refs"])
+        self.assertFalse(self.ref_check(explicit).passed)
+        # Only a new attempt starts from a fresh baseline.
+        fresh = replace(task, attempt_id=2)
+        cli._ensure_launch_ref_snapshot(fresh, wt)
+        self.assertFalse(load_ref_snapshot(self.snapshot)["violated"])
+        self.assertTrue(self.ref_check(run_verification(fresh)).passed)
 
     def test_unreadable_baseline_is_never_replaced(self) -> None:
         self.snapshot.write_text("{broken", encoding="utf-8")
@@ -499,7 +575,9 @@ class RunWaitRefGuardTests(unittest.TestCase):
         payload = self.run_worker(move_other=False)
         self.assertEqual(payload["exit_code"], 0)
         self.assertEqual(payload["task"]["state"], "ready_to_merge", payload["task"].get("reason"))
-        self.assertTrue(ref_snapshot_path(self.worktree, TASK_ID).is_file())
+        recorded = load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))
+        self.assertTrue(recorded["checked_clean"])
+        self.assertFalse(recorded["violated"])
         argv = self.capture.read_text(encoding="utf-8").splitlines()
         self.assertEqual(argv[0], "exec")
         self.assertEqual(
@@ -512,6 +590,66 @@ class RunWaitRefGuardTests(unittest.TestCase):
         self.assertEqual(payload["task"]["state"], "failed")
         self.assertIn("non-packet local Git ref(s) modified", payload["task"]["reason"])
         self.assertIn("refs/heads/other-branch", payload["task"]["reason"])
+        recorded = load_ref_snapshot(ref_snapshot_path(self.worktree, TASK_ID))
+        self.assertTrue(recorded["violated"])
+        self.assertTrue(any("refs/heads/other-branch" in line for line in recorded["violations"]))
+
+
+def _load_loop_harness():
+    """The unattended-loop harness from test_v11_cli_wiring, loaded by path under a private name."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / "test_v11_cli_wiring.py"
+    spec = importlib.util.spec_from_file_location("_sandbox_git_loop_harness", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_LOOP = _load_loop_harness()
+
+
+class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
+    """The unattended loop judges each worker turn's refs the moment the worker exits."""
+
+    def run_worker(self, callbacks, spec, script):
+        backend = _LOOP.make_worker_backend(script)
+        with patch.object(cli, "SubprocessBackend", backend), \
+                patch.object(cli, "ensure_claude_worktree_trusted"):
+            return callbacks["worker_fn"](spec, 1, None)
+
+    def sidecar(self, task_id="t1"):
+        return load_ref_snapshot(ref_snapshot_path(self.task_state(task_id).worktree, task_id))
+
+    def test_clean_worker_turn_exits_zero_and_is_checked_clean(self):
+        _, envelope, callbacks = self.callbacks()
+        spec = envelope.tasks[0]
+        result = self.run_worker(
+            callbacks, spec, lambda plan, task_id, index: _LOOP.commit_file(plan.cwd, spec.allowed_paths[0], "x\n"),
+        )
+        self.assertEqual(result["exit_code"], 0, result["stderr"])
+        self.assertTrue(self.sidecar()["checked_clean"])
+        self.assertTrue(callbacks["verify_fn"](spec)["passed"])
+
+    def test_worker_turn_moving_another_ref_returns_nonzero_and_stays_failed(self):
+        _, envelope, callbacks = self.callbacks()
+        spec = envelope.tasks[0]
+
+        def script(plan, task_id, index):
+            _LOOP.commit_file(plan.cwd, spec.allowed_paths[0], "x\n")
+            subprocess.run(["git", "-C", plan.cwd, "branch", "stray-branch", "HEAD"], check=True)
+
+        result = self.run_worker(callbacks, spec, script)
+        self.assertNotEqual(result["exit_code"], 0)
+        self.assertIn("ref_snapshot_violation", result["stderr"])
+        self.assertIn("refs/heads/stray-branch", result["stderr"])
+        self.assertTrue(self.sidecar()["violated"])
+        # Deleting the stray ref afterwards does not clear the recorded violation.
+        self.git("branch", "-D", "stray-branch")
+        verdict = callbacks["verify_fn"](spec)
+        self.assertFalse(verdict["passed"])
+        checks = {check["name"]: check for check in verdict["checks"]}
+        self.assertFalse(checks["ref_snapshot"]["passed"])
 
 
 # --- Live local-stub probe (opt-in: python3 tests/test_worktree_sandbox_git_writes.py --live-probe) ---

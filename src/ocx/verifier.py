@@ -1111,12 +1111,24 @@ def _ref_snapshot_check(
             summary=summary, output_excerpt=_excerpt(detail),
         )
 
-    if baseline_refs is None:
+    try:
+        path: Path | None = ref_snapshot_path(worktree, task.task_id)
+    except ValueError:
+        path = None
+    has_sidecar = path is not None and (path.exists() or path.is_symlink())
+    if has_sidecar and baseline_refs is not None:
+        # An explicit baseline (unit tests) never hides a violation a worker turn recorded.
         try:
-            path = ref_snapshot_path(worktree, task.task_id)
-        except ValueError:
-            return None
-        if not (path.exists() or path.is_symlink()):
+            recorded = load_ref_snapshot(path)
+        except WorktreeError:
+            recorded = None
+        if recorded is not None and recorded["violated"]:
+            return result(
+                False, "A worker turn moved non-packet local Git ref(s) (recorded; fail closed).",
+                "\n".join(recorded["violations"]),
+            )
+    if baseline_refs is None:
+        if not has_sidecar:
             return None
         try:
             snapshot = load_ref_snapshot(path)
@@ -1128,6 +1140,12 @@ def _ref_snapshot_check(
             return result(
                 False, "Ref snapshot belongs to another task, attempt, or branch (fail closed).",
                 f"snapshot={identity} task={expected}",
+            )
+        if snapshot["violated"]:
+            # Permanent for this attempt, even if the ref was later moved back.
+            return result(
+                False, "A worker turn moved non-packet local Git ref(s) (recorded; fail closed).",
+                "\n".join(snapshot["violations"]),
             )
         baseline_refs = snapshot["refs"]
     try:

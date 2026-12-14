@@ -701,9 +701,17 @@ def ref_snapshot_path(worktree_path: Path | str, task_id: str) -> Path:
 
 def save_ref_snapshot(
     snapshot_path: Path, *, project: str, task_id: str, attempt_id: int,
-    packet_branch: str, refs: Mapping[str, str],
+    packet_branch: str, refs: Mapping[str, str], violated: bool = False,
+    violations: Sequence[str] = (), checked_clean: bool = False,
 ) -> None:
-    """Write the baseline atomically (temp file in the same directory, then os.replace)."""
+    """Write the baseline atomically (temp file in the same directory, then os.replace).
+
+    `violated` and `violations` record a synchronous turn that moved a non-packet ref; such a
+    record is permanent for its attempt. `checked_clean` records a turn that ended with no
+    violation, which lets the next synchronous turn take a fresh baseline.
+    """
+    if violated and checked_clean:
+        raise WorktreeError(["save_ref_snapshot", str(snapshot_path)], "A violated snapshot cannot be clean")
     snapshot_path = Path(snapshot_path)
     body = {
         "version": _REF_SNAPSHOT_VERSION,
@@ -712,6 +720,9 @@ def save_ref_snapshot(
         "attempt_id": int(attempt_id),
         "packet_branch": _normalize_branch(str(packet_branch)),
         "refs": {str(name): str(sha) for name, sha in sorted(refs.items())},
+        "violated": bool(violated),
+        "violations": [str(line) for line in violations],
+        "checked_clean": bool(checked_clean),
     }
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -759,4 +770,18 @@ def load_ref_snapshot(snapshot_path: Path) -> dict[str, Any]:
         for name, sha in refs.items()
     ):
         raise WorktreeError(command, "Ref snapshot field 'refs' is missing or invalid")
-    return {**data, "refs": dict(refs)}
+    violated = data.get("violated", False)
+    checked_clean = data.get("checked_clean", False)
+    violations = data.get("violations", [])
+    if not isinstance(violated, bool) or not isinstance(checked_clean, bool):
+        raise WorktreeError(command, "Ref snapshot fields 'violated' and 'checked_clean' must be booleans")
+    if violated and checked_clean:
+        raise WorktreeError(command, "Ref snapshot cannot be both violated and checked clean")
+    if not isinstance(violations, list) or not all(isinstance(line, str) for line in violations):
+        raise WorktreeError(command, "Ref snapshot field 'violations' is invalid")
+    if violated and not violations:
+        raise WorktreeError(command, "Violated ref snapshot lists no violations")
+    return {
+        **data, "refs": dict(refs), "violated": violated, "checked_clean": checked_clean,
+        "violations": list(violations),
+    }

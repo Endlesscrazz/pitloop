@@ -2785,8 +2785,8 @@ def _run(arguments: argparse.Namespace) -> int:
                     if handle.exit_code == 0
                     else f"worker exited with code {handle.exit_code}"
                 )
-                ref_problem = _ref_snapshot_violation(task, worktree_path) if handle.exit_code == 0 else None
-                if ref_problem:
+                ref_problem = _finish_turn_ref_check(task, worktree_path)
+                if ref_problem and handle.exit_code == 0:
                     final_state, final_reason = "failed", ref_problem[:500]
                 updated = machine.transition_task(
                     task.project,
@@ -2821,8 +2821,8 @@ def _run(arguments: argparse.Namespace) -> int:
                 if handle.exit_code == 0
                 else f"worker exited with code {handle.exit_code}"
             )
-            ref_problem = _ref_snapshot_violation(task, worktree_path) if handle.exit_code == 0 else None
-            if ref_problem:
+            ref_problem = _finish_turn_ref_check(task, worktree_path)
+            if ref_problem and handle.exit_code == 0:
                 final_state, final_reason = "failed", ref_problem[:500]
             try:
                 updated = machine.transition_task(
@@ -3061,21 +3061,28 @@ def _attempt_value(task: Any) -> int:
     return int(_attempt_marker(getattr(task, "attempt_id", None)))
 
 
+def _ref_snapshot_identity(task: Any) -> tuple[str, str, int, str]:
+    branch = str(getattr(task, "branch", "") or "").removeprefix("refs/heads/")
+    return (task.project, task.task_id, _attempt_value(task), branch)
+
+
 def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
     """Save the launch baseline of non-packet local Git refs beside the worktree.
 
-    A baseline already saved for the same attempt and branch is never replaced, so a retry
-    cannot erase a ref the earlier run moved. An unreadable baseline is left in place:
-    verification then fails closed on it. Returns the snapshot path, or None when none exists.
+    For the same attempt and branch, an existing baseline is replaced only when it is
+    readable, matches the task, has no recorded violation, and its last synchronous turn was
+    checked clean (Pitloop may have moved wave or sibling branches between turns). An
+    in-progress asynchronous, unreadable, or violated baseline is never replaced, so a retry
+    cannot erase a ref an earlier turn moved. Returns the snapshot path, or None when none exists.
     """
-    branch = str(getattr(task, "branch", "") or "").removeprefix("refs/heads/")
+    identity = _ref_snapshot_identity(task)
+    branch, attempt = identity[3], identity[2]
     if not branch or not getattr(task, "repo_root", None) or not getattr(task, "task_id", None):
         return None
     try:
         path = ref_snapshot_path(worktree_path, task.task_id)
     except ValueError:
         return None
-    attempt = _attempt_value(task)
     if path.exists() or path.is_symlink():
         try:
             existing = load_ref_snapshot(path)
@@ -3086,7 +3093,12 @@ def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
             )
             return path
         if existing["attempt_id"] == attempt and existing["packet_branch"] == branch:
-            return path
+            refreshable = (
+                _snapshot_identity(existing) == identity
+                and not existing["violated"] and existing["checked_clean"]
+            )
+            if not refreshable:
+                return path
     try:
         refs = snapshot_non_packet_refs(Path(task.repo_root), branch)
         save_ref_snapshot(
@@ -3102,30 +3114,72 @@ def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
     return path
 
 
-def _ref_snapshot_violation(task: Any, worktree_path: Path) -> str | None:
-    """Why the saved launch baseline fails (None when it passes or no baseline exists)."""
+def _snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, int, str]:
+    return (snapshot["project"], snapshot["task_id"], snapshot["attempt_id"], snapshot["packet_branch"])
+
+
+def _ref_snapshot_judgement(task: Any, worktree_path: Path) -> tuple[str | None, dict[str, Any] | None, list[str]]:
+    """(failure reason, loaded snapshot, fresh violations); reason None means the refs pass."""
     try:
         path = ref_snapshot_path(worktree_path, task.task_id)
     except ValueError:
-        return None
+        return None, None, []
     if not (path.exists() or path.is_symlink()):
-        return None
-    branch = str(task.branch or "").removeprefix("refs/heads/")
+        return None, None, []
     try:
         snapshot = load_ref_snapshot(path)
     except WorktreeError as error:
-        return f"ref snapshot unreadable (fail closed): {error.stderr}"
-    identity = (snapshot["project"], snapshot["task_id"], snapshot["attempt_id"], snapshot["packet_branch"])
-    expected = (task.project, task.task_id, _attempt_value(task), branch)
+        return f"ref snapshot unreadable (fail closed): {error.stderr}", None, []
+    identity, expected = _snapshot_identity(snapshot), _ref_snapshot_identity(task)
     if identity != expected:
-        return f"ref snapshot does not match the task (fail closed): {identity} != {expected}"
+        return f"ref snapshot does not match the task (fail closed): {identity} != {expected}", None, []
+    if snapshot["violated"]:
+        return (
+            "non-packet local Git ref(s) modified (recorded): " + "; ".join(snapshot["violations"]),
+            snapshot, [],
+        )
     try:
-        ok, violations = check_non_packet_refs_unchanged(Path(task.repo_root), branch, snapshot["refs"])
+        ok, violations = check_non_packet_refs_unchanged(Path(task.repo_root), expected[3], snapshot["refs"])
     except WorktreeError as error:
-        return f"ref snapshot check failed (fail closed): {error.stderr}"
+        return f"ref snapshot check failed (fail closed): {error.stderr}", None, []
     if ok:
-        return None
-    return "non-packet local Git ref(s) modified: " + "; ".join(violations)
+        return None, snapshot, []
+    return "non-packet local Git ref(s) modified: " + "; ".join(violations), snapshot, violations
+
+
+def _ref_snapshot_violation(task: Any, worktree_path: Path) -> str | None:
+    """Why the saved launch baseline fails (None when it passes or no baseline exists); read-only."""
+    return _ref_snapshot_judgement(task, worktree_path)[0]
+
+
+def _finish_turn_ref_check(task: Any, worktree_path: Path) -> str | None:
+    """Judge one synchronous worker turn as soon as it exits, and record the verdict.
+
+    A turn that moved a non-packet ref marks the baseline violated (permanent for this
+    attempt, even if the ref is later moved back). A clean turn marks it checked clean.
+    Returns the failure reason, or None when the turn passed or no baseline exists.
+    """
+    reason, snapshot, violations = _ref_snapshot_judgement(task, worktree_path)
+    if snapshot is None or snapshot["violated"]:
+        return reason
+    fields = dict(
+        project=snapshot["project"], task_id=snapshot["task_id"], attempt_id=snapshot["attempt_id"],
+        packet_branch=snapshot["packet_branch"], refs=snapshot["refs"],
+    )
+    try:
+        if violations:
+            save_ref_snapshot(
+                ref_snapshot_path(worktree_path, task.task_id), **fields,
+                violated=True, violations=violations,
+            )
+        else:
+            save_ref_snapshot(ref_snapshot_path(worktree_path, task.task_id), **fields, checked_clean=True)
+    except WorktreeError as error:
+        record_diagnostic(
+            "ref_snapshot_record_failed", str(error), command="run",
+            project=task.project, task_id=task.task_id,
+        )
+    return reason
 
 
 class _ReceiptWriteFailed(Exception):
@@ -5809,6 +5863,18 @@ def _autofix(arguments: argparse.Namespace) -> int:
 
         def _dispatch_repair(current: Any, prompt_text: str, round_idx: int) -> int:
             wt = Path(current.worktree) if current.worktree else default_worktree_path(Path(current.repo_root), current.task_id)
+            exit_code = _launch_repair(current, prompt_text, wt)
+            # The repair ran synchronously: judge its refs now, before anything else moves them.
+            ref_problem = _finish_turn_ref_check(current, wt)
+            if ref_problem:
+                record_diagnostic(
+                    "ref_snapshot_violation", ref_problem[:500], command="autofix",
+                    project=current.project, task_id=current.task_id,
+                )
+                return exit_code if exit_code not in (0, None) else 1
+            return exit_code
+
+        def _launch_repair(current: Any, prompt_text: str, wt: Path) -> int:
             prompt_sidecar = wt.parent / f"{current.task_id}.prompt.md"
             orig_prompt = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
             auto_restricted = bool(re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", orig_prompt))
@@ -6992,6 +7058,11 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 extra = verdict
             else:
                 exit_code = handle.exit_code
+            # The worker turn has ended: judge its refs before the loop moves wave or sibling branches.
+            ref_problem = _finish_turn_ref_check(row, worktree)
+            if ref_problem:
+                exit_code = exit_code if exit_code not in (0, None) else 1
+                note = (note + "\n" if note else "") + f"ref_snapshot_violation: {ref_problem}"[:2000]
             texts = []
             for key in ("out", "err"):
                 stream = captured.get(key)

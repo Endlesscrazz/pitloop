@@ -42,7 +42,10 @@ These are the worktree's Git dir and the shared `objects`, `refs` and `logs`. Co
 The common dir, its `config` and `hooks`, and sibling worktree Git dirs stay read-only.
 Write access to `refs` lets a worker move other local branches.
 So every launch saves a ref baseline beside (outside) the worktree.
-Stage 1 verification and `run --wait` fail closed when a non-packet local ref was added, deleted or moved.
+Synchronous turns (`run --wait`, autofix repairs, unattended-loop workers) are judged as soon as the worker exits.
+A turn that added, deleted or moved a non-packet local ref marks the baseline violated, and that attempt then fails for good.
+A clean turn marks it checked. The next turn on the same attempt then takes a fresh baseline, because Pitloop may move wave or sibling branches between turns.
+Stage 1 verification fails closed on a recorded violation, a changed ref, or an unreadable baseline.
 
 - Claude Code: **tested**. [Offline argv tests](../tests/test_worktree_sandbox_git_writes.py) cover this.
   The live local-stub probe passed with `sandbox.enabled=true` (Claude Code 2.1.346 (Claude Code), macOS Seatbelt, 2026-12-13).
