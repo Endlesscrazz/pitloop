@@ -97,6 +97,13 @@ SECRET_ENV_PATTERNS = (
     "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH", "COOKIE",
     "AZURE_", "AWS_", "DATABASE_URL",
 )
+# Non-secret switches that stop CLI-backed Git credential helpers (such as the Azure CLI) from
+# writing command logs and telemetry under a read-only $HOME config dir inside the sandbox.
+# They hold no credential; token caches and config dirs stay read-only.
+NON_SECRET_CLI_ENV_DEFAULTS = {
+    "AZURE_LOGGING_ENABLE_LOG_FILE": "false",
+    "AZURE_CORE_COLLECT_TELEMETRY": "false",
+}
 
 
 def _inherited_planner(source: Mapping[str, str]) -> tuple[str, str]:
@@ -189,6 +196,12 @@ def build_worker_env(
     if state_path is not None:
         worker_env["OCX_STATE_PATH"] = str(state_path)
     worker_env.update(worker_profile_env(source))
+    # Added after scrubbing, so inherited AZURE_* secrets stay removed under scrub.
+    if scrub:
+        worker_env.update(NON_SECRET_CLI_ENV_DEFAULTS)
+    else:
+        for name, value in NON_SECRET_CLI_ENV_DEFAULTS.items():
+            worker_env.setdefault(name, value)
     return worker_env
 
 

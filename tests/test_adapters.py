@@ -16,6 +16,7 @@ from ocx.adapters import (
     DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     HarnessAdapter,
+    NON_SECRET_CLI_ENV_DEFAULTS,
     SAFE_ENV_PASSTHROUGH,
     SECRET_ENV_PATTERNS,
     build_headless_argv,
@@ -146,6 +147,7 @@ class WorkerEnvironmentTests(unittest.TestCase):
             "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
             "OCX_TASK_ID": "task-001", "OCX_TIER": "3", "OCX_ATTEMPT_ID": "1",
             "OCX_DB_PATH": "/state/ocx.db", "OCX_STATE_PATH": "/state/state.json",
+            **NON_SECRET_CLI_ENV_DEFAULTS,
         })
 
     def test_claude_keeps_standard_environment_and_removes_stale_ocx(self):
@@ -185,10 +187,37 @@ class WorkerEnvironmentTests(unittest.TestCase):
         self.assertEqual(environment, {
             **safe, "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
             "OCX_TASK_ID": "task-001", "OCX_TIER": "2", "OCX_ATTEMPT_ID": "1",
+            **NON_SECRET_CLI_ENV_DEFAULTS,
         })
         self.assertEqual(parent, original)
         for name in secrets:
             self.assertNotIn(name, environment)
+
+    def test_cli_log_file_and_telemetry_defaults_are_set_without_leaking_azure_secrets(self):
+        self.assertEqual(NON_SECRET_CLI_ENV_DEFAULTS, {
+            "AZURE_LOGGING_ENABLE_LOG_FILE": "false", "AZURE_CORE_COLLECT_TELEMETRY": "false",
+        })
+        parent = {
+            "PATH": "/bin", "HOME": "/home/fixture",
+            "AZURE_CLIENT_SECRET": "fixture-azure-secret", "AZURE_STORAGE_KEY": "fixture-storage-key",
+            "AZURE_LOGGING_ENABLE_LOG_FILE": "true", "AZURE_CORE_COLLECT_TELEMETRY": "true",
+        }
+        scrubbed = build_worker_env(task_contract(), base_env=parent, scrub=True)
+        self.assertEqual(scrubbed["AZURE_LOGGING_ENABLE_LOG_FILE"], "false")
+        self.assertEqual(scrubbed["AZURE_CORE_COLLECT_TELEMETRY"], "false")
+        self.assertEqual(
+            {name for name in scrubbed if name.startswith("AZURE_")}, set(NON_SECRET_CLI_ENV_DEFAULTS),
+        )
+        self.assertNotIn("fixture-azure-secret", scrubbed.values())
+        self.assertNotIn("fixture-storage-key", scrubbed.values())
+        # Without scrub the defaults apply only where the caller set nothing.
+        unset = build_worker_env(task_contract(), base_env={"PATH": "/bin"})
+        self.assertEqual(unset["AZURE_LOGGING_ENABLE_LOG_FILE"], "false")
+        self.assertEqual(unset["AZURE_CORE_COLLECT_TELEMETRY"], "false")
+        explicit = build_worker_env(task_contract(), base_env=parent)
+        self.assertEqual(explicit["AZURE_LOGGING_ENABLE_LOG_FILE"], "true")
+        self.assertEqual(explicit["AZURE_CORE_COLLECT_TELEMETRY"], "true")
+        self.assertEqual(explicit["AZURE_CLIENT_SECRET"], "fixture-azure-secret")
 
     def test_allowlist_is_the_required_base_environment(self):
         self.assertEqual(SAFE_ENV_PASSTHROUGH, {

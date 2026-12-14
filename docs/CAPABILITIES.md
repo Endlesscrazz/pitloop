@@ -48,6 +48,8 @@ The loop records each exact `ref: old -> new` change it made in the other tasks'
 Synchronous turns (`run --wait`, in-place runs, autofix repairs, loop workers) are judged as soon as the worker exits.
 A turn that added, deleted or moved a non-packet local ref marks the baseline violated, and that attempt then fails for good.
 Stage 1 verification checks refs after acceptance and lint. It fails closed on a recorded violation, a changed ref, or an unreadable baseline.
+`build_worker_env` also sets two non-secret switches, `AZURE_LOGGING_ENABLE_LOG_FILE=false` and `AZURE_CORE_COLLECT_TELEMETRY=false`.
+They stop CLI-backed Git credential helpers from writing command logs under `$HOME`, so pushes work while `$HOME` stays read-only and no credential or token cache becomes writable.
 
 - Claude Code: **tested**. [Offline argv tests](../tests/test_worktree_sandbox_git_writes.py) cover this.
   The live local-stub probe passed with `sandbox.enabled=true` (Claude Code 2.1.346 (Claude Code), macOS Seatbelt, 2026-12-13).
@@ -66,6 +68,8 @@ The probe uses $0 localhost model stubs and a throwaway repo under the home dire
 Run it with `PYTHONPATH=src python3 -B tests/test_worktree_sandbox_git_writes.py --live-probe`.
 It prints pass or fail JSON per harness and marks agy and gemini `unverified_live`.
 Its local bare remote is one extra writable dir and stands in for a network push target.
+A second phase pushes over authenticated localhost HTTP through a CLI-like credential helper, with no extra writable dir.
+Only that phase allows localhost network. Without the log-file switch the push fails with `Operation not permitted` (exit 128).
 
 ## Reviewer independence
 

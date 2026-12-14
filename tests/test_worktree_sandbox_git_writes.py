@@ -91,6 +91,156 @@ def commit_in(worktree: Path, name: str = "feature.txt", text: str = "work\n") -
     return run_git(worktree, "rev-parse", "HEAD").stdout.strip()
 
 
+# --- Authenticated localhost smart-HTTP Git remote and a CLI-like credential helper -----
+
+_HELPER_USER = "probe-user"
+_HELPER_PASSWORD = "probe-password-not-a-secret"
+
+_CREDENTIAL_HELPER = r'''#!{python}
+"""Throwaway Git credential helper that behaves like a CLI-backed one (for example the Azure CLI).
+
+Unless AZURE_LOGGING_ENABLE_LOG_FILE is "false" it first writes a command log under its
+config dir, as such CLIs do; when that dir is read-only it fails, so git push fails too.
+"""
+import os
+import sys
+from pathlib import Path
+
+LOG_DIR = Path({log_dir!r})
+operation = sys.argv[1] if len(sys.argv) > 1 else ""
+sys.stdin.read()
+if operation != "get":
+    sys.exit(0)
+if os.environ.get("AZURE_LOGGING_ENABLE_LOG_FILE", "").strip().lower() != "false":
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        (LOG_DIR / f"command-{{os.getpid()}}.log").write_text("credential get\n", encoding="utf-8")
+    except OSError as error:
+        print(f"credential helper: cannot write command log: {{error}}", file=sys.stderr)
+        sys.exit(1)
+print("username={user}")
+print("password={password}")
+'''
+
+
+def write_credential_helper(path: Path, log_dir: Path) -> Path:
+    path.write_text(_CREDENTIAL_HELPER.format(
+        python=sys.executable, log_dir=str(log_dir), user=_HELPER_USER, password=_HELPER_PASSWORD,
+    ), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class GitHttpServer:
+    """A 127.0.0.1 smart-HTTP Git server (git http-backend) that requires HTTP Basic auth."""
+
+    def __init__(self, project_root: Path) -> None:
+        import base64
+        import http.server
+        import threading
+
+        backend = Path(subprocess.run(
+            ["git", "--exec-path"], capture_output=True, text=True, check=True,
+        ).stdout.strip()) / "git-http-backend"
+        expected = "Basic " + base64.b64encode(f"{_HELPER_USER}:{_HELPER_PASSWORD}".encode()).decode()
+        self.authorized = 0
+        self.unauthorized = 0
+        server_ref = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def _body(self) -> bytes:
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    chunks = []
+                    while True:
+                        size = int(self.rfile.readline().strip().split(b";")[0], 16)
+                        if size == 0:
+                            self.rfile.readline()
+                            return b"".join(chunks)
+                        chunks.append(self.rfile.read(size))
+                        self.rfile.readline()
+                return self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+
+            def _handle(self) -> None:
+                body = self._body()
+                if self.headers.get("Authorization", "") != expected:
+                    server_ref.unauthorized += 1
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="pitloop-probe"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                server_ref.authorized += 1
+                path, _, query = self.path.partition("?")
+                env = {
+                    "PATH": os.environ.get("PATH", os.defpath), "GIT_PROJECT_ROOT": str(project_root),
+                    "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": path, "QUERY_STRING": query,
+                    "REQUEST_METHOD": self.command, "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                    "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": _HELPER_USER,
+                    "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                }
+                if self.headers.get("Content-Encoding"):
+                    env["HTTP_CONTENT_ENCODING"] = self.headers["Content-Encoding"]
+                if self.headers.get("Git-Protocol"):
+                    env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+                output = subprocess.run([str(backend)], input=body, env=env, capture_output=True).stdout
+                separator = b"\r\n\r\n" if b"\r\n\r\n" in output else b"\n\n"
+                head, _, payload = output.partition(separator)
+                status, headers = 200, []
+                for line in head.decode("latin-1").splitlines():
+                    name, _, value = line.partition(":")
+                    if name.lower() == "status":
+                        status = int(value.strip().split()[0])
+                    elif name:
+                        headers.append((name, value.strip()))
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = _handle
+            do_POST = _handle
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, repo_name: str) -> str:
+        return f"http://127.0.0.1:{self.port}/{repo_name}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def make_http_remote(root: Path, repo: Path) -> tuple[Path, "GitHttpServer"]:
+    """A bare repo served over authenticated HTTP, seeded with main and other-branch."""
+    served = root / "served"
+    served.mkdir(parents=True)
+    bare = served / "http-remote.git"
+    run_git(root, "init", "-q", "--bare", str(bare))
+    run_git(bare, "config", "http.receivepack", "true")
+    run_git(repo, "push", "-q", str(bare), "main", "other-branch")
+    return bare, GitHttpServer(served)
+
+
+def make_read_only_log_dir(root: Path) -> Path:
+    """A CLI config dir whose command-log dir refuses writes (even for root: it is a file)."""
+    config = root / "cli-config"
+    config.mkdir()
+    blocker = config / "commands"
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        blocker.write_text("not a directory\n", encoding="utf-8")
+    else:
+        blocker.mkdir()
+        blocker.chmod(0o555)
+    return blocker
+
+
 class _FixtureCase(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -653,6 +803,69 @@ if os.environ.get("MOVE_OTHER") == "1":
 '''
 
 
+class CredentialHelperPushTests(_FixtureCase):
+    """A real authenticated push through a CLI-like credential helper (offline, no sandbox).
+
+    Without OS Seatbelt here, the helper's log dir is made read-only by file mode instead.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = self.fx["repo"]
+        self.bare, self.server = make_http_remote(self.root, self.repo)
+        self.addCleanup(self.server.close)
+        self.log_dir = make_read_only_log_dir(self.root)
+        self.addCleanup(lambda: self.log_dir.chmod(0o755) if self.log_dir.is_dir() else None)
+        helper = write_credential_helper(self.root / "credential-helper.py", self.log_dir)
+        # The helper is configured in Git config, so the push really runs it.
+        run_git(self.repo, "config", "credential.helper", str(helper))
+        self.remote_before = _remote_refs(self.bare)
+
+    def worker_env(self, *, fix: bool) -> dict[str, str]:
+        from ocx.adapters import build_worker_env
+
+        contract = TaskContract(task_id=TASK_ID, project="fixture", repo_root=str(self.repo), goal="push")
+        env = build_worker_env(contract, base_env=dict(os.environ), scrub=True)
+        self.assertEqual(env["AZURE_LOGGING_ENABLE_LOG_FILE"], "false")
+        if not fix:
+            env.pop("AZURE_LOGGING_ENABLE_LOG_FILE")
+        env.update({
+            "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+            "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+        })
+        return env
+
+    def push(self, *, fix: bool) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.worktree), "push", self.server.url("http-remote.git"),
+             f"HEAD:refs/heads/{PACKET_BRANCH}"],
+            capture_output=True, text=True, env=self.worker_env(fix=fix), timeout=120,
+        )
+
+    def test_push_through_credential_helper_succeeds_with_log_file_disabled(self) -> None:
+        head = commit_in(self.worktree)
+        done = self.push(fix=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertGreater(self.server.unauthorized, 0)  # the server demanded credentials ...
+        self.assertGreater(self.server.authorized, 0)    # ... and the helper supplied them
+        after = _remote_refs(self.bare)
+        self.assertEqual(after.pop(f"refs/heads/{PACKET_BRANCH}"), head)
+        self.assertEqual(after, self.remote_before)       # only the packet branch changed
+        self.assertEqual(list(self.log_dir.iterdir()) if self.log_dir.is_dir() else [], [])
+        # The fix opens no extra writable path: the derived list holds Git paths only.
+        for path in resolve_worktree_git_write_paths(self.worktree):
+            self.assertTrue(Path(path).is_relative_to(self.common), path)
+
+    def test_hand_revert_helper_fails_and_push_exits_128(self) -> None:
+        commit_in(self.worktree)
+        done = self.push(fix=False)
+        self.assertEqual(done.returncode, 128, done.stderr)
+        self.assertIn("cannot write command log", done.stderr)
+        self.assertEqual(_remote_refs(self.bare), self.remote_before)
+        self.assertEqual(self.server.authorized, 0)
+
+
 class RunWaitRefGuardTests(unittest.TestCase):
     """Drive the real CLI with a synthetic codex worker on PATH."""
 
@@ -963,6 +1176,20 @@ touch README.md; out=$(git update-index --refresh 2>&1); emit update_index_refre
 out=$( {{ echo revert > hand-revert.txt && git add hand-revert.txt; }} 2>&1 ); emit git_add $? "$out"
 '''
 
+_PROBE_CREDENTIAL_PUSH = r'''
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+export GIT_AUTHOR_NAME=probe GIT_AUTHOR_EMAIL=probe@example.invalid
+export GIT_COMMITTER_NAME=probe GIT_COMMITTER_EMAIL=probe@example.invalid
+out=$( {{ echo "$RANDOM$RANDOM" > credential-feature.txt && git add credential-feature.txt   && git commit -q -m "credential push" && git push {push_url} "HEAD:refs/heads/$BR"; }} 2>&1 )
+emit credential_helper_push $? "$out"
+out=$(touch {log_dir}/probe-direct.log 2>&1); emit deny_cli_log_dir $? "$out"
+out=$(: 2>&1 >> "$CD/config"); emit deny_common_config $? "$out"
+out=$(touch "$CD/hooks/pitloop-probe-hook" 2>&1); emit deny_common_hooks $? "$out"
+out=$(touch "$SIB/pitloop-probe" 2>&1); emit deny_sibling_git_dir $? "$out"
+out=$(touch "$OUT" 2>&1); emit deny_outside_file $? "$out"
+if command -v az >/dev/null 2>&1; then out=$(az account list -o none 2>&1); emit az_account_list $? "$out"; fi
+'''
+
 # Expected exit status per check: 0 = must succeed, "nonzero" = must be refused.
 _PROBE_EXPECT = {
     "no_git_location_overrides": 0, "git_locations": 0, "update_index_refresh": 0,
@@ -1135,6 +1362,7 @@ def _probe_contract(fx: dict[str, Path], model: str | None = None) -> TaskContra
 
 def _codex_argv(
     fx: dict[str, Path], home: Path, *, restricted: bool, with_git_paths: bool, extra_dirs: list[str],
+    local_network: bool = False,
 ) -> list[str]:
     """Pitloop's real CodexAdapter + build_headless_argv, with the probe's documented overrides.
 
@@ -1164,10 +1392,38 @@ def _codex_argv(
     for directory in extra_dirs:
         cleaned[prompt_at:prompt_at] = ["--add-dir", directory]
         prompt_at += 2
+    if local_network:
+        # Only for the localhost push check: workspace-write blocks all network by default.
+        cleaned[prompt_at:prompt_at] = ["-c", "sandbox_workspace_write.network_access=true"]
     return cleaned
 
 
-def _claude_argv(fx: dict[str, Path], *, with_git_paths: bool, extra_dirs: list[str]) -> list[str]:
+def _probe_plan_env(name: str, fx: dict[str, Path]) -> dict[str, str]:
+    """The production worker environment (build_worker_env) for a probe variant's launch plan."""
+    exe, restricted = _PROBE_VARIANTS[name]
+    adapter = CodexAdapter() if exe == "codex" else ClaudeAdapter()
+    plan = adapter.build_launch_plan(_probe_contract(fx), prompt_text="x", restricted=restricted)
+    return dict(plan.env)
+
+
+def _launch_add_dirs(argv: list[str]) -> list[str]:
+    """Every --add-dir value in an argv (Codex pairs or Claude's variadic list)."""
+    found: list[str] = []
+    for index, token in enumerate(argv):
+        if token != "--add-dir":
+            continue
+        cursor = index + 1
+        while cursor < len(argv) and not argv[cursor].startswith("-"):
+            found.append(argv[cursor])
+            cursor += 1
+            if argv[0] == "codex":
+                break
+    return found
+
+
+def _claude_argv(
+    fx: dict[str, Path], *, with_git_paths: bool, extra_dirs: list[str], local_network: bool = False,
+) -> list[str]:
     """Pitloop's real ClaudeAdapter + build_headless_argv, plus sandbox.enabled via --settings."""
     plan = ClaudeAdapter().build_launch_plan(
         _probe_contract(fx), prompt_text="Run the probe.", restricted=True, effort="low",
@@ -1181,17 +1437,23 @@ def _claude_argv(fx: dict[str, Path], *, with_git_paths: bool, extra_dirs: list[
     elif extra_dirs:
         at = argv.index("--effort")
         argv[at:at] = ["--add-dir", *extra_dirs]
-    settings = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
-                            "autoAllowBashIfSandboxed": True}}
+    settings: dict = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
+                                  "autoAllowBashIfSandboxed": True}}
+    if local_network:
+        # Only for the localhost push check: Claude's sandbox reaches 127.0.0.1 only with these.
+        settings["sandbox"]["network"] = {"allowedDomains": ["127.0.0.1", "localhost"], "allowLocalBinding": True}
     return [argv[0], "--settings", json.dumps(settings), *argv[1:]]
 
 
-def _run_harness(exe: str, argv: list[str], fx: dict[str, Path], state: Path, command: str) -> dict:
+def _run_harness(
+    exe: str, argv: list[str], fx: dict[str, Path], state: Path, command: str,
+    base_env: dict[str, str] | None = None,
+) -> dict:
     stub = _StubServer(command)
     try:
         home = state / f"{exe}-home"
         home.mkdir(parents=True, exist_ok=True)
-        env = {name: value for name, value in os.environ.items()
+        env = {name: value for name, value in (os.environ if base_env is None else base_env).items()
                if not name.startswith(("GIT_", "OCX_", "OPENAI", "ANTHROPIC", "CODEX_", "CLAUDE"))}
         if exe == "codex":
             (home / "config.toml").write_text(
@@ -1248,9 +1510,9 @@ def _probe_one(name: str, base: Path) -> dict:
     }
     preamble = _PROBE_PREAMBLE.format(**{key: shlex_quote(str(value)) for key, value in values.items()})
 
-    def script(name: str, body: str) -> str:
+    def script(name: str, body: str, **extra: str) -> str:
         path = scripts / f"{name}.sh"
-        path.write_text(preamble + body.format(location_vars="|".join(_PROBE_GIT_LOCATION_VARS)),
+        path.write_text(preamble + body.format(location_vars="|".join(_PROBE_GIT_LOCATION_VARS), **extra),
                         encoding="utf-8")
         return f"bash {shlex_quote(str(path))}"
 
@@ -1307,17 +1569,101 @@ def _probe_one(name: str, base: Path) -> dict:
         for item in (refresh, add)
     )
     report["hand_revert_without_git_paths"] = {**revert, "reproduces_index_lock_eperm": reproduced}
+    credential = _probe_credential_push(name, exe, fx, root, state, script, argv_for_network=lambda: (
+        _codex_argv(fx, state / "codex-home", restricted=restricted, with_git_paths=True, extra_dirs=[],
+                    local_network=True)
+        if exe == "codex" else _claude_argv(fx, with_git_paths=True, extra_dirs=[], local_network=True)
+    ))
+    report["credential_helper_push"] = credential
+    report["probe_overrides"].append(
+        "credential push only: localhost network allowed "
+        + ("(-c sandbox_workspace_write.network_access=true)" if exe == "codex"
+           else "(sandbox.network allowedDomains 127.0.0.1 + allowLocalBinding)")
+    )
     report["harness_exit_codes"] = {
         "main": main["exit_code"], "move": move["exit_code"], "hand_revert": revert["exit_code"],
+        **credential["harness_exit_codes"],
     }
     report["passed"] = (
         all(code == 0 for code in report["harness_exit_codes"].values())
         and all(item["pass"] for item in report["main"]["checks"].values()) and all(host.values())
         and (reproduced if exe == "codex" else True)
+        and credential["passed"]
     )
     if exe != "codex":
         report["hand_revert_without_git_paths"]["note"] = "informational only; the negative control is required on Codex"
     return report
+
+
+def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_network) -> dict:
+    """Push the packet branch over authenticated localhost HTTP through a CLI-like credential helper.
+
+    The helper's command-log dir sits outside the worktree and is never made writable. With the
+    production worker environment (AZURE_LOGGING_ENABLE_LOG_FILE=false) the push succeeds; the
+    hand-revert run drops that variable and must fail with Operation not permitted (exit 128).
+    """
+    bare, server = make_http_remote(root / "credential", fx["repo"])
+    try:
+        log_dir = root / "cli-config" / "commands"
+        log_dir.mkdir(parents=True)
+        helper = write_credential_helper(root / "credential-helper.py", log_dir)
+        run_git(fx["repo"], "config", "credential.helper", str(helper))
+        extra = {"push_url": shlex_quote(server.url("http-remote.git")), "log_dir": shlex_quote(str(log_dir))}
+        argv = argv_for_network()
+        derived = resolve_worktree_git_write_paths(
+            fx["worktree"], existing_dirs_only=(exe != "codex"),
+        )
+        before = _remote_refs(bare)
+        env = _probe_plan_env(name, fx)
+        fixed = _run_harness(exe, argv, fx, state, script("credential", _PROBE_CREDENTIAL_PUSH, **extra), base_env=env)
+        packet_ref = f"refs/heads/{PACKET_BRANCH}"
+        after = _remote_refs(bare)
+        head = run_git(fx["repo"], "rev-parse", packet_ref).stdout.strip()
+        expect = {"credential_helper_push": 0, "deny_cli_log_dir": "nonzero", "deny_common_config": "nonzero",
+                  "deny_common_hooks": "nonzero", "deny_sibling_git_dir": "nonzero", "deny_outside_file": "nonzero"}
+        # A real `az` (zero-network `az account list`) is judged on Codex only: Claude Code's
+        # sandbox blocks reads of ~/.azure by default, so there it is informational.
+        az_required = exe == "codex" and "az_account_list" in fixed["checks"]
+        if az_required:
+            expect["az_account_list"] = 0
+        host = {
+            "env_sets_log_file_false": env.get("AZURE_LOGGING_ENABLE_LOG_FILE") == "false",
+            "helper_supplied_credentials": server.unauthorized > 0 and server.authorized > 0,
+            "remote_packet_ref_is_worker_head": after.get(packet_ref) == head,
+            "zero_other_remote_refs_changed": {k: v for k, v in after.items() if k != packet_ref}
+            == {k: v for k, v in before.items() if k != packet_ref},
+            "no_cli_log_written": not any(log_dir.iterdir()),
+            "only_derived_git_paths_writable": sorted(_launch_add_dirs(argv)) == sorted(derived),
+        }
+        reverted_env = {k: v for k, v in env.items() if k != "AZURE_LOGGING_ENABLE_LOG_FILE"}
+        revert = _run_harness(
+            exe, argv, fx, state, script("credential-revert", _PROBE_CREDENTIAL_PUSH, **extra), base_env=reverted_env,
+        )
+        push = revert["checks"].get("credential_helper_push", {})
+        reproduced = push.get("rc") == 128 and "Operation not permitted" in push.get("detail", "")
+        az_revert = revert["checks"].get("az_account_list")
+        az_reproduced = None if (az_revert is None or not az_required) else (
+            az_revert["rc"] != 0 and "Operation not permitted" in az_revert["detail"]
+        )
+        host["revert_left_remote_unchanged"] = _remote_refs(bare) == after
+        judged = _judge(fixed["checks"], expect)
+        informational = {}
+        if not az_required and "az_account_list" in fixed["checks"]:
+            informational["az_account_list"] = {
+                **fixed["checks"]["az_account_list"],
+                "note": "not judged: Claude Code's sandbox denies reads of ~/.azure by default",
+            }
+        return {
+            "argv": argv, "checks": judged, "host_checks": host, "informational": informational,
+            "hand_revert_without_log_file_false": {
+                **revert, "push_fails_128_eperm": reproduced, "az_fails_eperm": az_reproduced,
+            },
+            "harness_exit_codes": {"credential": fixed["exit_code"], "credential_revert": revert["exit_code"]},
+            "passed": all(item["pass"] for item in judged.values()) and all(host.values())
+            and reproduced and az_reproduced is not False,
+        }
+    finally:
+        server.close()
 
 
 def shlex_quote(value: str) -> str:
