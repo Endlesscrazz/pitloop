@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 692" width="1200" height="692" role="img" aria-labelledby="pitloop-bench-title pitloop-bench-desc">
-  <title id="pitloop-bench-title">Pitloop Measured Production Impact (S0 Baseline to v1.4.0)</title>
-  <desc id="pitloop-bench-desc">Anonymized multi-agent ledger telemetry across 2,623 automated tests showing heavy review loops dropping from 33.3% to 13.8%, startup prompt context reduced by 29.9%, human touches halved from 2.60 to 1.23, zero missed defects across 316 critic reviews, and 7-day volume of 9.67 billion tokens at zero marginal API spend.</desc>
+  <title id="pitloop-bench-title">Pitloop Historical Ledger Snapshots (S0 Baseline to v1.4.0)</title>
+  <desc id="pitloop-bench-desc">320 verification runs produced 263 passes and 57 pre-review stops. Separate cohorts of 103 and 53 tasks averaged 2.60 and 1.23 automated attention requests per task. Human effort and the defect miss rate remain unknown. Charts show review rounds and token use.</desc>
 
   <!-- Self-contained rounded canvas card for GitHub Light & Dark readability -->
   <rect x="2" y="2" width="1196" height="688" rx="14" fill="#f6f8fa" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -8,7 +8,7 @@
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 
     <!-- ─── HEADER ─── -->
-    <text x="24" y="46" font-size="22" font-weight="700" fill="#0f172a" letter-spacing="-0.3">Pitloop · Measured Production Impact (S0 Baseline → v1.4.0)</text>
+    <text x="24" y="46" font-size="22" font-weight="700" fill="#0f172a" letter-spacing="-0.3">Pitloop · Historical Ledger Snapshots (S0 Baseline → v1.4.0)</text>
     <text x="24" y="68" font-size="13" font-weight="400" fill="#475569">Anonymized multi-agent ledger telemetry · 2,623 automated tests (2,264 Python + 359 Mod) · MIT Open Source</text>
 
     <rect x="952" y="26" width="224" height="28" rx="6" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
@@ -36,28 +36,28 @@
     <text x="400" y="180" font-size="12" font-weight="500" fill="#475569">leaner startup</text>
     <text x="332" y="200" font-size="11.5" font-weight="400" fill="#64748b">across 161 sessions</text>
 
-    <!-- Card 3: Human Touches / Task (North Star) -->
+    <!-- Card 3: Attention requests per task -->
     <rect x="608" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
-    <text x="624" y="120" font-size="12" font-weight="700" fill="#0f172a">Human Touches / Task (North Star)</text>
-    <text x="624" y="154" font-size="22" font-weight="700" fill="#64748b">2.60 → <tspan fill="#047857">1.23</tspan></text>
+    <text x="624" y="120" font-size="12" font-weight="700" fill="#0f172a">Attention requests per task</text>
+    <text x="624" y="154" font-size="22" font-weight="700" fill="#64748b">2.60 vs <tspan fill="#047857">1.23</tspan></text>
     <rect x="624" y="166" width="60" height="20" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
-    <text x="654" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">-52.7%</text>
-    <text x="692" y="180" font-size="12" font-weight="500" fill="#475569">fewer touches</text>
-    <text x="624" y="200" font-size="11.5" font-weight="600" fill="#047857">5.4x faster cycle · -93% wait</text>
+    <text x="654" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#047857" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">A vs B</text>
+    <text x="692" y="180" font-size="12" font-weight="500" fill="#475569">103 vs 53 tasks</text>
+    <text x="624" y="200" font-size="11.5" font-weight="600" fill="#047857">Unmatched cohorts · automated alerts</text>
 
-    <!-- Card 4: Opposite-Vendor Critic Quality -->
+    <!-- Card 4: Stage 1 verification -->
     <rect x="900" y="96" width="276" height="116" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
-    <text x="916" y="120" font-size="12.5" font-weight="600" fill="#334155">Opposite-Vendor Critic Quality</text>
-    <text x="916" y="154" font-size="21" font-weight="700" fill="#047857">0 missed defects</text>
+    <text x="916" y="120" font-size="12.5" font-weight="600" fill="#334155">Stage 1 verification</text>
+    <text x="916" y="154" font-size="21" font-weight="700" fill="#047857">263 passes</text>
     <rect x="916" y="166" width="90" height="20" rx="4" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
-    <text x="961" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">316 reviews</text>
-    <text x="1014" y="180" font-size="12" font-weight="500" fill="#475569">83 real product bugs</text>
-    <text x="916" y="200" font-size="11.5" font-weight="400" fill="#64748b">caught &amp; fixed</text>
+    <text x="961" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">320 runs</text>
+    <text x="1014" y="180" font-size="12" font-weight="500" fill="#475569">57 pre-review stops</text>
+    <text x="916" y="200" font-size="11.5" font-weight="400" fill="#64748b">A task may have multiple runs</text>
 
     <!-- ─── MIDDLE ROW: TWO SIDE-BY-SIDE VISUAL CHARTS ─── -->
     <!-- LEFT CHART: Review Churn Reduction -->
     <rect x="24" y="228" width="568" height="304" rx="10" fill="#ffffff" stroke="#d8dee4" stroke-width="1"/>
-    <text x="44" y="254" font-size="14.5" font-weight="700" fill="#0f172a">Review Churn Reduction (R3+ Task Share, Lower is Better)</text>
+    <text x="44" y="254" font-size="14.5" font-weight="700" fill="#0f172a">Tasks reaching review round three</text>
     <text x="44" y="272" font-size="12" font-weight="400" fill="#64748b">Share of tasks needing 3+ review rounds · 0-based scale</text>
 
     <!-- Vertical gridlines (0% to 40%, 8px per 1%) -->

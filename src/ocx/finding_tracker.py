@@ -143,21 +143,50 @@ def _resolve(connection, finding_id, disposition, source, sha):
 def attribute_fold_churn(connection, worktree: Path, project: str, task_id: str, *, prev_head_sha: str, curr_head_sha: str, round_num: int) -> int:
     ensure_telemetry_v2_schema(connection)
     changes = _diff(worktree, prev_head_sha, curr_head_sha, added_only=True)
-    if changes is None:
-        return 0
+    # An exact-head verification describes the candidate, never causation or defect resolution.
+    verification = "unknown"
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verifications'").fetchone():
+        checked = connection.execute(
+            """SELECT passed FROM verifications WHERE project=? AND task_id=? AND head_sha=?
+               AND superseded=0 AND pending=0 ORDER BY verification_id DESC LIMIT 1""",
+            (project, task_id, curr_head_sha),
+        ).fetchone()
+        if checked:
+            verification = "passed" if checked[0] else "failed"
+    baseline = connection.execute(
+        """SELECT review_id, blocker_count FROM critic_reviews WHERE project=? AND task_id=? AND head_sha=?
+           AND round_num=? AND superseded=0 ORDER BY review_id DESC LIMIT 1""",
+        (project, task_id, prev_head_sha, round_num - 1),
+    ).fetchone()
+    prior = []
+    if baseline:
+        prior = [row[0] for row in connection.execute(
+            "SELECT fingerprint FROM critic_findings WHERE review_id=? AND severity='blocker'", (baseline[0],)
+        )]
     count = 0
-    for finding_id, path, line in connection.execute(
-        """SELECT f.finding_id, f.file_path, f.line_number
+    for finding_id, path, line, fingerprint in connection.execute(
+        """SELECT f.finding_id, f.file_path, f.line_number, f.fingerprint
         FROM critic_findings f LEFT JOIN critic_reviews r ON r.review_id = f.review_id
         WHERE f.project = ? AND f.task_id = ? AND f.round_num = ?
-        AND f.severity = 'blocker' AND f.disposition = 'pending'
+        AND f.severity = 'blocker' AND f.disposition IN ('pending', 'fold_induced_churn')
         AND COALESCE(r.superseded, 0) = 0""",
         (project, task_id, round_num),
     ).fetchall():
-        ranges = changes.get(_path(path), [])
-        if line is not None and ranges and _near(ranges, line, 5):
-            _resolve(connection, finding_id, "fold_induced_churn", "git_fold_diff", curr_head_sha)
-            count += 1
+        near = None if changes is None or line is None else _near(changes.get(_path(path), []), line, 5)
+        introduction = "unknown"
+        if baseline and fingerprint:
+            if fingerprint in prior:
+                introduction = "persistent"
+            elif len(prior) == baseline[1] and all(prior):
+                introduction = "introduced"
+        inserted = connection.execute(
+            """INSERT OR IGNORE INTO fold_evidence
+               (finding_id, baseline_sha, head_sha, edit_proximity, observed_introduction, verification_outcome, learning_eligible)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (finding_id, prev_head_sha, curr_head_sha, near, introduction, verification, not is_non_product_path(path)),
+        )
+        if near:
+            count += inserted.rowcount
     return count
 
 

@@ -1086,7 +1086,7 @@ class SelfLearningMcpTests(McpTestCase):
         self.assertEqual(payload["stage2"]["verdict"], "approve")
         return payload
 
-    def test_dispatch_and_gate_close_catch_loop(self):
+    def test_dispatch_and_gate_record_non_recurrence(self):
         repo = self.make_repo()
         lid = self.seed_lesson()
         with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
@@ -1096,8 +1096,8 @@ class SelfLearningMcpTests(McpTestCase):
             self.assertIsNotNone(self.rows("SELECT last_triggered_at FROM lessons")[0][0])
             self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
             self.assertTrue(self.gate_approval()["passed"])
-        self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(1,)])
-        self.assertEqual(self.rows("SELECT outcome FROM task_lessons"), [("caught",)])
+        self.assertEqual(self.rows("SELECT non_recurrence_count, catch_count FROM lessons"), [(1, 0)])
+        self.assertEqual(self.rows("SELECT outcome FROM task_lessons"), [("non_recurrence",)])
 
     def archive_dispatch(self, repo, task):
         with self.server._machine() as machine:
@@ -1105,7 +1105,7 @@ class SelfLearningMcpTests(McpTestCase):
         remove_worktree(repo, Path(task["task"]["worktree"]), branch="ocx/task-one",
                         base_ref="HEAD", force=True, delete_branch=True)
 
-    def test_reused_dispatch_earns_one_catch_per_approved_run(self):
+    def test_reused_dispatch_records_non_recurrence_once_per_attempt(self):
         repo = self.make_repo()
         lid = self.seed_lesson()
         with mock.patch.dict(os.environ, {"PITLOOP_AUTO_MW": "1"}):
@@ -1113,7 +1113,7 @@ class SelfLearningMcpTests(McpTestCase):
                 task = self.dispatch_task(repo)
                 self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
                 self.assertTrue(self.gate_approval()["passed"])
-                self.assertEqual(self.rows("SELECT catch_count FROM lessons WHERE lesson_id = ?", (lid,)), [(expected,)])
+                self.assertEqual(self.rows("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (lid,)), [(expected,)])
                 self.archive_dispatch(repo, task)
 
     def test_reused_dispatch_without_lesson_has_no_stale_credit(self):
@@ -1127,7 +1127,8 @@ class SelfLearningMcpTests(McpTestCase):
                 task = self.dispatch_task(repo)
             self.commit_change(Path(task["task"]["worktree"]), "src/helper.py")
             self.assertTrue(self.gate_approval()["passed"])
-        self.assertEqual(self.rows("SELECT * FROM task_lessons"), [])
+        self.assertEqual(self.rows("SELECT * FROM task_lessons WHERE superseded=0"), [])
+        self.assertEqual(self.rows("SELECT superseded FROM task_lessons"), [(1,)])
         self.assertEqual(self.rows("SELECT catch_count FROM lessons"), [(0,)])
 
     def test_failed_dispatch_publish_clears_injections(self):
@@ -1141,7 +1142,8 @@ class SelfLearningMcpTests(McpTestCase):
             })
         self.assertTrue(is_error, payload)
         record.assert_called_once()
-        self.assertEqual(self.rows("SELECT * FROM task_lessons"), [])
+        self.assertEqual(self.rows("SELECT * FROM task_lessons WHERE superseded=0"), [])
+        self.assertEqual(self.rows("SELECT superseded FROM task_lessons"), [(1,)])
         self.assertEqual(self.rows("SELECT * FROM tasks"), [])
 
     def test_stage1_failure_after_critic_approval_never_credits_catches(self):

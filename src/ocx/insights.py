@@ -1,6 +1,6 @@
 """Zero-LLM insights and cleanup engine over the local SQLite telemetry store.
 
-Everything here is read-only SQL plus arithmetic. It works on legacy databases and on
+Reporting uses read-only SQL. Only explicit recording writes measurement events. It works on legacy databases and on
 Telemetry v2 databases: any missing table or column degrades to empty or null values.
 """
 
@@ -11,11 +11,14 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
+import json
+import re
 import sqlite3
 from typing import Any
 
 from .evals import _finding_metrics, active_findings_source
 from .lessons import (
+    _PROSE_LESSON_KINDS,
     LESSON_TTL_DAYS,
     MAX_ACTIVE_LESSONS_PER_REPO,
     MAX_MANAGED_PROFILE_LINES,
@@ -30,11 +33,10 @@ OVER_TIER_DIFF_CHARS = 2000
 OVER_TIER_MIN_TASKS = 3
 OVER_TIER_SHARE = 0.50
 ROUND3_PLUS_RATE = 0.20
-FOLD_CHURN_MIN = 3
 FALSE_BLOCK_RATE = 0.30
 FALSE_BLOCK_MIN_RESOLVED = 5
 HUMAN_WAIT_SHARE = 0.30
-HUMAN_TOUCHES_PER_TASK = 2.0
+ATTENTION_REQUESTS_PER_TASK = 2.0
 LOW_CACHE_HIT_RATIO = 0.50
 LOW_CACHE_MIN_TOKENS = 100_000
 WAIT_POLL_SHARE = 0.25
@@ -50,7 +52,7 @@ _PHASE_BY_STATE = {
     "held": "human_wait",
 }
 _PHASES = ("coding", "verify", "review", "fold", "human_wait")
-_MERGE_SOURCES = frozenset({"queue", "merge", "clean:merged"})
+
 
 # Cache-weighted USD per million tokens by model family: (input, cache_create, cache_read, output).
 # A coarse estimate for ranking spend, not a billing figure. Matching is by family substring so
@@ -127,13 +129,214 @@ def _weighted_cost_usd(model: str, inp: int, create: int, read: int, out: int) -
 # ---------------------------------------------------------------- section 1
 
 
+_ACTION_TYPES = {"reply", "override", "accept", "decision", "manual_run_start", "approval", "correction", "rescue"}
+
+
+def record_measurement(conn: sqlite3.Connection, project: str, event: dict[str, Any]) -> None:
+    """Append an explicit observation. Replaying the same event cannot reorder history."""
+    if not isinstance(event, dict) or not project:
+        raise ValueError("Supply a project and a JSON object")
+
+    def require(*fields: str) -> None:
+        for field in fields:
+            if not isinstance(event.get(field), str) or not event[field].strip():
+                raise ValueError(f"Missing {field}")
+
+    def require_commit(field: str) -> None:
+        require(field)
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", event[field]):
+            raise ValueError(f"Expected a full commit SHA for {field}")
+
+    require("event_id", "batch_id", "kind")
+    kind = event["kind"]
+    if kind in ("assignment", "abandon", "candidate"):
+        require("task_id")
+        if not conn.execute("SELECT 1 FROM tasks WHERE project=? AND task_id=?", (project, event["task_id"])).fetchone():
+            raise ValueError("Unknown task")
+        if kind == "candidate":
+            require_commit("candidate_sha")
+            require("check")
+            if type(event.get("attempt_id")) is not int or event["attempt_id"] < 1:
+                raise ValueError("Missing candidate attempt")
+            if event.get("independent") is not True or type(event.get("passed")) is not bool:
+                raise ValueError("Expected an independent candidate result")
+    elif kind in ("integration", "verification"):
+        require_commit("destination_sha")
+        require("destination_ref")
+        if event["destination_ref"].strip().removeprefix("refs/heads/").startswith("wave/"):
+            raise ValueError("A wave branch cannot be a final destination")
+        changes = event.get("changes")
+        if not isinstance(changes, dict) or not changes or any(
+            not isinstance(task, str) or not task.strip() or not isinstance(change, str) or not change.strip()
+            for task, change in changes.items()
+        ):
+            raise ValueError("changes must map task IDs to stable change IDs")
+        for task in changes:
+            if not conn.execute("SELECT 1 FROM tasks WHERE project=? AND task_id=?", (project, task)).fetchone():
+                raise ValueError(f"Unknown task {task}")
+        if kind == "integration":
+            require("approval", "action_id")
+            if "approved_at" in event and not _parse_iso(event["approved_at"]):
+                raise ValueError("Invalid approval timestamp")
+        else:
+            require("check")
+            if event.get("independent") is not True or type(event.get("passed")) is not bool:
+                raise ValueError("Record the independent check and its boolean result")
+    elif kind == "action":
+        require("action_id", "action")
+        if event["action"] == "manual_run_start":
+            require("run_id")
+        if event["action"] not in _ACTION_TYPES:
+            raise ValueError("Unsupported human action")
+    elif kind == "interval":
+        require("actor")
+        start, end = _parse_iso(event.get("start")), _parse_iso(event.get("end"))
+        if not start or not end or end <= start:
+            raise ValueError("Expected an increasing active interval")
+    elif kind == "coverage":
+        for field in ("action_coverage", "interval_coverage"):
+            if event.get(field, "unknown") not in ("complete", "unknown", "incomplete"):
+                raise ValueError(f"Invalid {field}")
+    elif kind in ("policy_permission", "run_outcome"):
+        require("run_id", "permission" if kind == "policy_permission" else "outcome")
+    else:
+        raise ValueError("Unsupported measurement kind")
+    payload = json.dumps(event, sort_keys=True)
+    inserted = conn.execute(
+        """INSERT INTO measurement_events (project, batch_id, event_id, kind, payload, created_at)
+           VALUES (?,?,?,?,?,?) ON CONFLICT(project, event_id) DO NOTHING""",
+        (project, event["batch_id"], event["event_id"], kind, payload, _utc_now_iso()),
+    )
+    if not inserted.rowcount:
+        old = conn.execute("SELECT payload FROM measurement_events WHERE project=? AND event_id=?",
+                           (project, event["event_id"])).fetchone()
+        if old[0] != payload:
+            raise ValueError("Conflicting event ID")
+
+
+def _destination_metrics(
+    conn: sqlite3.Connection, keys: set[tuple[str, str]], cutoff: str,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str, int]], dict[str, Any]]:
+    """Fold immutable receipt and observer events for the selected task cohort."""
+    integrated, verified = {}, set()
+    actions, intervals = defaultdict(set), defaultdict(list)
+    coverage = defaultdict(dict)
+    assignments = defaultdict(set)
+    abandoned, candidates = set(), set()
+    destinations = {}
+    assignments_by_batch = defaultdict(set)
+    if keys and _has_table(conn, "measurement_events"):
+        start_of_window = _parse_iso(cutoff)
+        projects = {project for project, _ in keys}
+        for project, batch, raw in conn.execute(
+            "SELECT project, batch_id, payload FROM measurement_events ORDER BY sequence"
+        ):
+            if project not in projects:
+                continue
+            event = json.loads(raw)
+            group = project, batch
+            kind = event["kind"]
+            if kind in ("assignment", "abandon", "candidate"):
+                key = project, event["task_id"]
+                if key in keys:
+                    assignments[key].add(group)
+                    if kind == "abandon":
+                        abandoned.add(key)
+                    if kind == "candidate" and event["passed"]:
+                        candidates.add((*key, event["attempt_id"]))
+            approval_time = _parse_iso(event.get("approved_at"))
+            if kind == "action" or (kind == "integration" and (not approval_time or approval_time >= start_of_window)):
+                actions[group].add((project, event["action_id"]))
+            if kind == "integration":
+                destination = event["destination_ref"], event["destination_sha"]
+                if destinations.get(group) != destination:
+                    for old_key in assignments_by_batch[group]:
+                        if old_key in integrated and integrated[old_key][0] == group:
+                            verified.discard(old_key)
+                            del integrated[old_key]
+                    assignments_by_batch[group].clear()
+                    destinations[group] = destination
+            if kind in ("integration", "verification"):
+                for task, change in event["changes"].items():
+                    key = project, task
+                    if key not in keys:
+                        continue
+                    receipt = group, event["destination_ref"], event["destination_sha"], change
+                    if kind == "integration":
+                        if integrated.get(key) != receipt:
+                            verified.discard(key)
+                        integrated[key] = receipt
+                        assignments[key].add(group)
+                        assignments_by_batch[group].add(key)
+                    elif integrated.get(key) == receipt:
+                        if event["passed"]:
+                            verified.add(key)
+                        else:
+                            verified.discard(key)
+            elif kind == "coverage":
+                for field in ("action_coverage", "interval_coverage"):
+                    if field in event:
+                        coverage[group][field] = event[field]
+            elif kind == "interval":
+                intervals[group].append((event["actor"], _parse_iso(event["start"]), _parse_iso(event["end"])))
+
+    # Keep failed/ungraded work in the cohort. Unmapped tasks have unknown coverage.
+    groups = {group for task in keys for group in assignments[task] or {task}}
+
+    def complete(field):
+        return bool(groups) and all(coverage[g].get(field) == "complete" for g in groups)
+
+    batch_coverage = [
+        {"project": group[0], "batch_id": group[1],
+         "action_coverage": coverage[group].get("action_coverage", "unknown"),
+         "interval_coverage": coverage[group].get("interval_coverage", "unknown")}
+        for group in sorted(groups)
+    ]
+
+    # A stable change may appear in more than one receipt after a retry.
+    changes = {(key[0], integrated[key][3]): key for key in sorted(verified)}
+    verified = set(changes.values())
+    count = len({(key[0], *integrated[key][1:3]) for key in verified})
+    interventions = len({action for group in groups for action in actions[group]})
+    seconds = 0.0
+    ends = {}
+    for actor, start, end in sorted(pair for group in groups for pair in intervals[group]):
+        last = ends.get(actor, start)
+        if end > last:
+            seconds += (end - max(start, last)).total_seconds()
+            ends[actor] = end
+
+    def per_merge(value, field):
+        if not count:
+            return None
+        return value / count if complete(field) else "unknown"
+
+    return verified, abandoned, candidates, {
+        "batch_coverage": batch_coverage,
+        "tasks_destination_integrated": len(integrated),
+        "tasks_final_merged": len(verified),
+        "final_merge_count": count,
+        "verified_changes_per_merge": _ratio(len(verified), count),
+        "action_coverage": "complete" if complete("action_coverage") else "unknown",
+        "interval_coverage": "complete" if complete("interval_coverage") else "unknown",
+        "human_interventions": interventions if interventions or complete("action_coverage") else "unknown",
+        "observed_active_minutes": seconds / 60,
+        "active_human_minutes": seconds / 60 if complete("interval_coverage") else "unknown",
+        "human_interventions_per_final_merge": per_merge(interventions, "action_coverage"),
+        "active_human_minutes_per_final_merge": per_merge(seconds / 60, "interval_coverage"),
+    }
+
+
 def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "tasks_total": 0,
-        "tasks_merged": 0,
+        "tasks_started": 0, "attempts": 0, "attempts_started": 0, "attempts_verified": 0,
+        "tasks_verified": 0, "tasks_wave_integrated": 0, "tasks_abandoned": 0,
+        "tasks_unresolved": 0, "automated_needs_you_events": 0,
+        **_destination_metrics(conn, set(), cutoff)[3],
         "median_wall_sec": None,
         "phase_medians_sec": {p: None for p in _PHASES},
-        "human_touches_per_task": 0.0,
+        "attention_requests_per_task": 0.0,
     }
     if not _has_table(conn, "tasks"):
         return result
@@ -142,9 +345,10 @@ def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | Non
     if project is not None:
         clauses.append("project = ?")
         params.append(project)
+    attempt = "attempt_id" if "attempt_id" in _columns(conn, "tasks") else "1"
     tasks = _rows(
         conn,
-        "SELECT project, task_id, state, tier, started_at, completed_at, created_at FROM tasks"
+        f"SELECT project, task_id, state, tier, started_at, completed_at, created_at, {attempt} AS attempt FROM tasks"
         + _where(clauses),
         params,
     )
@@ -172,7 +376,18 @@ def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | Non
     walls: list[float] = []
     phases: dict[str, list[float]] = {p: [] for p in _PHASES}
     touches = 0
-    merged = 0
+    final, abandoned, passed, destination = _destination_metrics(conn, keys, cutoff)
+    result.update(destination)
+    waves = set()
+    if {"project", "task_id", "category", "status"} <= _columns(conn, "decisions"):
+        waves = set(map(tuple, conn.execute(
+            "SELECT project, task_id FROM decisions WHERE category='wave_merge' AND status='active'"
+        ))) & keys
+    result["tasks_started"] = len(keys)
+    result["attempts_started"] = sum(t["attempt"] for t in tasks)
+    result["attempts"] = result["attempts_started"]
+    result["attempts_verified"] = len(passed)
+    result["tasks_verified"] = len({(p, t) for p, t, _ in passed})
     for task in tasks:
         key = (task["project"], task["task_id"])
         evs = events.get(key, [])
@@ -189,14 +404,17 @@ def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | Non
         for phase, secs in per_phase.items():
             phases[phase].append(secs)
         touches += sum(1 for ev in evs if ev["to_state"] == "needs_you")
-        if task["state"] == "archived" and any(
-            ev["to_state"] == "archived" and str(ev["source"] or "") in _MERGE_SOURCES for ev in evs
-        ):
-            merged += 1
-    result["tasks_merged"] = merged
+        if any(ev["source"] == "wave_merge" for ev in evs):
+            waves.add(key)
+        if task["state"] == "abandoned" or any(ev["source"] == "abandon" for ev in evs):
+            abandoned.add(key)
+    result["tasks_wave_integrated"] = len(waves)
+    result["tasks_abandoned"] = len(abandoned - final)
+    result["tasks_unresolved"] = len(keys - final - abandoned)
+    result["automated_needs_you_events"] = touches
     result["median_wall_sec"] = _median(walls)
     result["phase_medians_sec"] = {p: _median(v) for p, v in phases.items()}
-    result["human_touches_per_task"] = round(touches / len(tasks), 2)
+    result["attention_requests_per_task"] = round(touches / len(tasks), 2)
     return result
 
 
@@ -349,11 +567,15 @@ def _review_health(conn: sqlite3.Connection, cutoff: str, project: str | None) -
                 fparams,
             )
             triples = [(str(r["severity"] or "").lower(), str(r["disposition"]), "") for r in frows]
-            overall = _finding_metrics(triples)
-            for key in ("resolution_rate", "false_block_rate", "fold_induced_churn", "missed_real_defect"):
+            # Retain historical labels as diagnostics, never as evidence of false blocks.
+            result["fold_induced_churn"] = sum(t[1] == "fold_induced_churn" for t in triples)
+            overall = _finding_metrics([t for t in triples if t[1] != "fold_induced_churn"])
+            for key in ("resolution_rate", "false_block_rate", "missed_real_defect"):
                 result[key] = overall[key]
             groups: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
             for r, t in zip(frows, triples):
+                if t[1] == "fold_induced_churn":
+                    continue
                 groups[f"{r['reviewer'] or 'unknown'}/{r['model'] or 'unknown'}"].append(t)
             for name, sel in groups.items():
                 by_critic.setdefault(name, {"reviews": 0, "approvals": 0}).update(_finding_metrics(sel))
@@ -376,16 +598,16 @@ def _bloat_audit(
     }
     if _has_table(conn, "lessons"):
         approved = _rows(
-            conn, "SELECT lesson_id, repo, tier, summary, catch_count, created_at "
-            "FROM lessons WHERE status = 'approved' ORDER BY lesson_id",
+            conn, "SELECT * FROM lessons WHERE status = 'approved' ORDER BY lesson_id",
         )
         counts: dict[str, int] = defaultdict(int)
         for lesson in approved:
             counts[str(lesson["repo"] or "(global)")] += 1
-            created = _parse_iso(lesson["created_at"])
+            created = _parse_iso(lesson.get("last_triggered_at") or lesson.get("last_hit_at") or lesson["created_at"])
             if (
                 lesson["tier"] != "pinned"
-                and int(lesson["catch_count"] or 0) == 0
+                and lesson.get("kind") not in _PROSE_LESSON_KINDS
+                and not lesson.get("hit_count")
                 and created is not None
                 and now - created > timedelta(days=LESSON_TTL_DAYS)
             ):
@@ -470,10 +692,9 @@ def _recommendations(
                 "Cut small tasks as Tier 1 (deterministic checks only).")
 
     r3 = review["round3_plus_rate"]
-    fold = review["fold_induced_churn"] or 0
-    if (r3 is not None and r3 > ROUND3_PLUS_RATE and review["_tasks_reviewed"] >= 3) or fold >= FOLD_CHURN_MIN:
+    if r3 is not None and r3 > ROUND3_PLUS_RATE and review["_tasks_reviewed"] >= 3:
         add("high_review_churn", "high", "Review loops run too long",
-            f"Round 3+ rate {0 if r3 is None else r3:.0%}; fold-induced churn findings: {fold}.",
+            f"Round 3+ rate {r3:.0%}.",
             "Tighten packet scope and fold fewer changes per review round.")
 
     for name, stats in review["by_critic"].items():
@@ -487,11 +708,11 @@ def _recommendations(
 
     wall = time_sec["median_wall_sec"]
     wait = time_sec["phase_medians_sec"].get("human_wait")
-    touches = time_sec["human_touches_per_task"]
-    if (wall and wait is not None and wait / wall > HUMAN_WAIT_SHARE) or touches > HUMAN_TOUCHES_PER_TASK:
+    touches = time_sec["attention_requests_per_task"]
+    if (wall and wait is not None and wait / wall > HUMAN_WAIT_SHARE) or touches > ATTENTION_REQUESTS_PER_TASK:
         share = f"{wait / wall:.0%}" if wall and wait is not None else "n/a"
         add("high_human_wait", "high", "Tasks wait on a human too often",
-            f"Median human wait is {share} of wall time; {touches} needs_you touches per task.",
+            f"Median human wait is {share} of wall time; {touches} attention requests per task.",
             "Pre-approve routine decisions in the packet and batch questions.")
 
     total = tokens["total_tokens"]
@@ -568,8 +789,12 @@ def render_insights_text(report: Mapping[str, Any], *, include_prune: bool = Fal
     ph = t["phase_medians_sec"]
     lines += [
         "Time & friction",
-        f"  tasks {t['tasks_total']} (merged {t['tasks_merged']}) · median wall {_dur(t['median_wall_sec'])}"
-        f" · human touches/task {t['human_touches_per_task']}",
+        f"  tasks {t['tasks_total']} (verified {t['tasks_verified']}, wave {t['tasks_wave_integrated']}, final {t['tasks_final_merged']}) · median wall {_dur(t['median_wall_sec'])}"
+        f" · attention requests/task {t['attention_requests_per_task']}",
+        f"  attempts {t['attempts']} · destination tasks {t['tasks_destination_integrated']} · "
+        f"verified merges {t['final_merge_count']} · abandoned {t['tasks_abandoned']} · unresolved {t['tasks_unresolved']}",
+        f"  interventions/final merge {t['human_interventions_per_final_merge']} · "
+        f"active minutes/final merge {t['active_human_minutes_per_final_merge']}",
         "  phases: " + " · ".join(f"{p} {_dur(ph.get(p))}" for p in _PHASES),
         "",
         "Tokens & cost",
@@ -587,7 +812,7 @@ def render_insights_text(report: Mapping[str, Any], *, include_prune: bool = Fal
         f"  reviews {r['total_reviews']} · first-pass approve {_pct(r['first_pass_approve_rate'])}"
         f" · round 3+ {_pct(r['round3_plus_rate'])}",
         f"  resolution {_pct(r['resolution_rate'])} · false-block {_pct(r['false_block_rate'])}"
-        f" · fold churn {r['fold_induced_churn']} · missed defects {r['missed_real_defect']}"
+        f" · historical fold labels {r['fold_induced_churn']} · recorded miss labels {r['missed_real_defect']}"
         f" · downgraded {r['downgraded_total']}",
         "",
         "Recommendations",
@@ -604,7 +829,7 @@ def render_insights_text(report: Mapping[str, Any], *, include_prune: bool = Fal
             f"{n} {c}/{MAX_ACTIVE_LESSONS_PER_REPO}" for n, c in a["active_lessons_by_repo"].items()) or "none"))
         if a["over_cap_repos"]:
             lines.append("  over cap: " + ", ".join(a["over_cap_repos"]))
-        lines.append(f"  stale lessons (>{LESSON_TTL_DAYS}d, 0 catches): {len(a['stale_lesson_candidates'])}")
+        lines.append(f"  stale lessons (>{LESSON_TTL_DAYS}d idle): {len(a['stale_lesson_candidates'])}")
         for item in a["stale_lesson_candidates"][:5]:
             lines.append(f"    #{item['lesson_id']} {item['summary']} ({item['age_days']}d)")
         lines.append(f"  net-negative rules: {len(a['net_negative_rules'])}")

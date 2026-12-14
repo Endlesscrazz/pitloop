@@ -110,6 +110,27 @@ class GitAttributionTests(unittest.TestCase):
         lines[line - 1] += " changed"
         p.write_text("\n".join(lines) + "\n")
 
+    def test_same_line_different_baselines_preserve_dispositions(self):
+        save_critic_review(self.connection, report(finding(), head=self.base))
+        self.change("module.py")
+        head = self.commit("fold")
+        save_critic_review(self.connection, replace(
+            report(finding(), finding(title="Different bug"), head=head), round_num=2))
+        self.connection.execute("UPDATE critic_findings SET disposition='fold_induced_churn' WHERE round_num=2")
+        self.connection.execute(
+            """INSERT INTO verifications(project,task_id,base_sha,head_sha,passed,checks_json,created_at)
+               VALUES ('demo','task',?,?,1,'[]','2026-12-01')""", (self.base, head))
+        for base in (self.base, head):
+            attribute_fold_churn(self.connection, self.root, "demo", "task",
+                                 prev_head_sha=base, curr_head_sha=head, round_num=2)
+        rows = self.connection.execute(
+            "SELECT observed_introduction, verification_outcome, learning_eligible, disposition "
+            "FROM fold_evidence JOIN critic_findings USING(finding_id) ORDER BY observed_introduction"
+        ).fetchall()
+        self.assertEqual(rows, [(value, "passed", 1, "fold_induced_churn")
+                                for value in ("introduced", "persistent", "unknown", "unknown")])
+        self.assertEqual(self.connection.execute("SELECT SUM(edit_proximity) FROM fold_evidence").fetchone()[0], 2)
+
     def test_fold_proximity_round_scope_and_git_errors(self):
         r = report(finding(line=25), finding(line=26), finding(line=None), head=self.base)
         save_critic_review(self.connection, r)

@@ -353,14 +353,15 @@ def _auto_mw_diagnostic(kind: str, detail: str, *, diagnostic: Any = None, **kwa
 def _apply_auto_mw_on_review(
     machine: Any, task: Any, report: Any, *, target_state: str | None = None, diagnostic: Any = None,
 ) -> int | None:
-    """Mine blocker proposals or attribute catches after clean approval. Fail-open."""
+    """Mine blocker proposals or observe recurrence after approval. Fail-open."""
     try:
         from .lessons import attribute_task_lesson_catches, mine_repeated_blockers
 
         if report.blockers:
             return len(mine_repeated_blockers(machine.connection))
         if report.verdict == "approve" and target_state == "ready_to_merge":
-            attribute_task_lesson_catches(machine.connection, project=task.project, task_id=task.task_id)
+            attribute_task_lesson_catches(machine.connection, project=task.project, task_id=task.task_id,
+                                          attempt_id=task.attempt_id)
         return None
     except Exception as mw_err:
         _auto_mw_diagnostic(
@@ -549,7 +550,7 @@ def _apply_auto_mw_on_cut(
             try:
                 record_task_lessons(
                     machine.connection, project=task.project, task_id=task.task_id,
-                    lesson_ids=delivered_ids,
+                    lesson_ids=delivered_ids, attempt_id=task.attempt_id,
                 )
                 recorded_ids = delivered_ids
             except Exception as exc:

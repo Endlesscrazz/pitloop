@@ -250,7 +250,7 @@ class TriggerTests(DecayBase):
         self.assertEqual(record_lesson_trigger(self.conn, []), 0)
 
     def test_increment_catch(self) -> None:
-        a = self.add("a")
+        a = self.add("a", kind="check")
         record_lesson_trigger(self.conn, [a], triggered_at=NOW, increment_catch=True)
         self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 1)
 
@@ -331,7 +331,7 @@ class DecayTests(DecayBase):
         self.assertEqual(self.status_of(lid), "retired")
 
     def test_recent_catch_counts_as_trigger(self) -> None:
-        lid = self.add("caught", catches=0, created_days=200)
+        lid = self.add("caught", kind="check", catches=0, created_days=200)
         record_lesson_catch(self.conn, lid, now_iso=_days_ago(5))
         self.assertEqual(self.reasons(), {})
 

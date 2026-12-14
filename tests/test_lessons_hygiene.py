@@ -64,6 +64,51 @@ class TaskLessonTests(HygieneBase):
     def attribute(self, task="t1", **kwargs):
         return attribute_task_lesson_catches(self.conn, project="repo-a", task_id=task, now_iso=NOW, **kwargs)
 
+    def test_revision_attempts_and_unbiased_order(self):
+        a, b, c = [self.add_lesson(fp, status="approved") for fp in ("a", "b", "c")]
+        self.conn.execute("UPDATE lessons SET domain='python' WHERE lesson_id=?", (c,))
+        def rank():
+            return [r["lesson_id"] for r in match_lessons(self.conn, repo="repo-a")]
+        self.assertEqual(rank(), [a, b])
+        self.record([b])
+        self.attribute(blocker_categories=[])
+        self.assertEqual(self.conn.execute(
+            "SELECT catch_count, non_recurrence_count FROM lessons WHERE lesson_id=?", (b,)).fetchone(), (0, 1))
+        self.assertEqual(rank(), [a, b])
+        reset_task_lessons(self.conn, project="repo-a", task_id="t1")
+        self.record([b])
+        self.attribute(blocker_categories=["runtime_defect"])
+        self.assertEqual(self.conn.execute(
+            "SELECT attempt_id, lesson_revision, superseded, outcome FROM task_lessons ORDER BY attempt_id"
+        ).fetchall(), [(1, 1, 1, "non_recurrence"), (2, 1, 0, "recurred")])
+        child = approve_lesson(self.conn, b, summary="Edited text")
+        self.assertEqual((child["parent_lesson_id"], child["revision"], child["non_recurrence_count"],
+                          child["catch_count"], child["evidence_count"]), (b, 2, 0, 0, 0))
+        self.record([child["lesson_id"]])
+        self.assertEqual(self.conn.execute("SELECT MAX(lesson_revision) FROM task_lessons").fetchone()[0], 2)
+        newer = approve_lesson(self.conn, child["lesson_id"], domain="go")
+        self.assertEqual(newer["revision"], 3)
+        self.assertEqual(rank(), [a])
+
+    def test_priority_and_pinning_outrank_observations(self):
+        first = self.add_lesson("first", status="approved", catches=100)
+        high = self.add_lesson("high", status="approved")
+        pinned = self.add_lesson("pinned", status="approved", tier="pinned")
+        approve_lesson(self.conn, high, priority=10)
+        self.assertEqual([item["lesson_id"] for item in match_lessons(self.conn, repo="repo-a")],
+                         [pinned, high, first])
+
+    def test_migrate_legacy_delivery(self):
+        self.conn.executescript("""
+            DROP TABLE task_lessons;
+            CREATE TABLE task_lessons(project, task_id, lesson_id, injected_at, attributed_at, outcome,
+                PRIMARY KEY(project, task_id, lesson_id));
+            INSERT INTO task_lessons VALUES ('p','t',2,'a','b','caught');
+        """)
+        self.assertTrue(ensure_task_lessons_schema(self.conn))
+        self.assertEqual(self.conn.execute(
+            "SELECT attempt_id, lesson_revision, outcome FROM task_lessons").fetchone(), (1, 1, "caught"))
+
     def test_record_deduplicates_ids_and_stamps_only_approved(self):
         approved = self.add_lesson("approved", status="approved")
         proposed = self.add_lesson("proposed")
@@ -104,19 +149,19 @@ class TaskLessonTests(HygieneBase):
         self.conn.execute("PRAGMA query_only=ON")
         self.assertFalse(ensure_task_lessons_schema(self.conn))
         self.assertEqual(self.record([1]), 0)
-        self.assertEqual(self.attribute(), {"caught": [], "recurred": []})
+        self.assertEqual(self.attribute(), {"non_recurrence": [], "recurred": []})
 
     def test_catches_are_canonical_idempotent_and_task_scoped(self):
         security = self.add_lesson("auth", status="approved", category="auth")
         runtime = self.add_lesson("runtime", status="approved", category="null_safety")
         self.record([security, runtime])
         self.record([runtime], task="other")
-        self.assertEqual(self.attribute(blocker_categories=["secrets"]), {"caught": [runtime], "recurred": [security]})
-        self.assertEqual(self.attribute(blocker_categories=[]), {"caught": [], "recurred": []})
-        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons ORDER BY lesson_id").fetchall(), [(0,), (1,)])
+        self.assertEqual(self.attribute(blocker_categories=["secrets"]), {"non_recurrence": [runtime], "recurred": [security]})
+        self.assertEqual(self.attribute(blocker_categories=[]), {"non_recurrence": [], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT non_recurrence_count FROM lessons ORDER BY lesson_id").fetchall(), [(0,), (1,)])
         self.assertEqual(self.conn.execute(
             "SELECT outcome, attributed_at FROM task_lessons WHERE task_id = 't1' ORDER BY lesson_id"
-        ).fetchall(), [("recurred", NOW), ("caught", NOW)])
+        ).fetchall(), [("recurred", NOW), ("non_recurrence", NOW)])
         self.assertEqual(self.conn.execute(
             "SELECT last_triggered_at, updated_at FROM lessons WHERE lesson_id = ?", (runtime,)
         ).fetchone(), (NOW, NOW))
@@ -124,10 +169,10 @@ class TaskLessonTests(HygieneBase):
             "SELECT attributed_at FROM task_lessons WHERE task_id = 'other'"
         ).fetchone()[0])
         self.conn.execute("BEGIN")
-        self.assertEqual(self.attribute(task="other", blocker_categories=[])["caught"], [runtime])
+        self.assertEqual(self.attribute(task="other", blocker_categories=[])["non_recurrence"], [runtime])
         self.assertTrue(self.conn.in_transaction)
         self.conn.rollback()
-        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons WHERE lesson_id = ?", (runtime,)).fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT non_recurrence_count FROM lessons WHERE lesson_id = ?", (runtime,)).fetchone()[0], 1)
 
     def test_all_rounds_and_both_review_formats_ignore_notes_and_bad_json(self):
         security = self.add_lesson("security", status="approved", category="security")
@@ -145,13 +190,13 @@ class TaskLessonTests(HygieneBase):
             self.add_review("t1", [])
             self.conn.execute("UPDATE critic_reviews SET findings_json = ? WHERE review_id = (SELECT MAX(review_id) FROM critic_reviews)", (raw,))
             self.conn.commit()
-        self.assertEqual(self.attribute(), {"caught": [runtime], "recurred": [security, tests]})
+        self.assertEqual(self.attribute(), {"non_recurrence": [runtime], "recurred": [security, tests]})
 
     def test_explicit_empty_categories_override_review_history(self):
         lid = self.add_lesson("no-scan", status="approved", category="auth")
         self.record([lid])
         self.add_review("t1", [{"category": "security", "severity": "blocker"}])
-        self.assertEqual(self.attribute(blocker_categories=[]), {"caught": [lid], "recurred": []})
+        self.assertEqual(self.attribute(blocker_categories=[]), {"non_recurrence": [lid], "recurred": []})
 
     def test_missing_reviews_table_and_retired_lesson_do_not_raise_or_gain_credit(self):
         lid = self.add_lesson("retired", status="approved")
@@ -159,8 +204,8 @@ class TaskLessonTests(HygieneBase):
         self.conn.execute("DROP TABLE critic_reviews")
         self.conn.execute("UPDATE lessons SET status = 'retired'")
         self.conn.commit()
-        self.assertEqual(self.attribute(), {"caught": [lid], "recurred": []})
-        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 0)
+        self.assertEqual(self.attribute(), {"non_recurrence": [lid], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT non_recurrence_count FROM lessons").fetchone()[0], 0)
 
     def test_ledger_and_trigger_updates_are_atomic(self):
         lid = self.add_lesson("atomic", status="approved")
@@ -190,7 +235,7 @@ class TaskLessonTests(HygieneBase):
         self.conn.rollback()
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM task_lessons").fetchone()[0], 3)
         reset_task_lessons(self.conn, project="repo-a", task_id="t1")
-        self.assertEqual(self.conn.execute("SELECT project, task_id FROM task_lessons ORDER BY project").fetchall(),
+        self.assertEqual(self.conn.execute("SELECT project, task_id FROM task_lessons WHERE superseded=0 ORDER BY project").fetchall(),
                          [("repo-a", "other"), ("repo-b", "t1")])
         self.conn.execute("DROP TABLE task_lessons")
         self.conn.execute("PRAGMA query_only=ON")
@@ -206,15 +251,15 @@ class TaskLessonTests(HygieneBase):
                           (json.dumps([{"category": "secrets"}]),))
         self.conn.commit()
         self.add_review("t1", [])
-        self.assertEqual(self.attribute(), {"caught": [lid], "recurred": []})
-        self.assertEqual(self.conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 1)
+        self.assertEqual(self.attribute(), {"non_recurrence": [lid], "recurred": []})
+        self.assertEqual(self.conn.execute("SELECT non_recurrence_count FROM lessons").fetchone()[0], 1)
 
     def test_legacy_reviews_without_superseded_still_prevent_false_credit(self):
         lid = self.add_lesson("legacy-review", status="approved", category="security")
         self.record([lid])
         self.add_review("t1", [{"category": "auth", "severity": "blocker"}])
         self.conn.execute("ALTER TABLE critic_reviews DROP COLUMN superseded")
-        self.assertEqual(self.attribute(), {"caught": [], "recurred": [lid]})
+        self.assertEqual(self.attribute(), {"non_recurrence": [], "recurred": [lid]})
 
 
 class LessonScopeAndListTests(HygieneBase):
@@ -226,10 +271,10 @@ class LessonScopeAndListTests(HygieneBase):
         self.assertEqual((row["repo"], row["domain"], row["path_glob"]), ("repo-a", "python", "old/*"))
         row = approve_lesson(self.conn, lid, domain=" ", path_glob=" ./src\\* ", now_iso=NOW)
         self.assertEqual((row["repo"], row["domain"], row["path_glob"]), ("repo-a", None, "src/*"))
-        row = approve_lesson(self.conn, lid, repo=None, domain=" security ", path_glob="", now_iso=NOW)
+        row = approve_lesson(self.conn, row["lesson_id"], repo=None, domain=" security ", path_glob="", now_iso=NOW)
         self.assertEqual((row["repo"], row["domain"], row["path_glob"]), (None, "security", None))
         for field in ("repo", "domain", "path_glob"):
-            row = approve_lesson(self.conn, lid, **{field: None}, now_iso=NOW)
+            row = approve_lesson(self.conn, row["lesson_id"], **{field: None}, now_iso=NOW)
             self.assertIsNone(row[field])
 
     def test_moving_scope_respects_destination_cap(self):
@@ -341,16 +386,16 @@ class AutoMaintainTests(HygieneBase):
         self.conn.execute("DROP TABLE rule_metrics")  # Exercise legacy databases without rule telemetry.
         old = "2026-10-01T00:00:00Z"
         idle = self.add_lesson("idle", status="approved", created=old)
-        caught = self.add_lesson("caught", status="approved", created=old, catches=2)
+        caught = self.add_lesson("non_recurrence", status="approved", created=old, catches=2)
         pinned = self.add_lesson("pinned", status="approved", created=old, tier="pinned")
         fresh = self.add_lesson("fresh", status="approved", created="2026-12-01T00:00:00Z")
         result = auto_maintain_lessons(self.conn, now_iso=NOW)
-        self.assertEqual([r["lesson_id"] for r in result["retired_lessons"]], [idle])
+        self.assertEqual([r["lesson_id"] for r in result["retired_lessons"]], [idle, caught])
         status = dict(self.conn.execute("SELECT lesson_id, status FROM lessons"))
         self.assertEqual(status[idle], "retired")
-        for lid in (caught, pinned, fresh):
+        for lid in (pinned, fresh):
             self.assertEqual(status[lid], "approved")
-        self.assertEqual(result["active_by_repo"], {"repo-a": 3})
+        self.assertEqual(result["active_by_repo"], {"repo-a": 2})
         self.assertEqual(result["paused_rules"], [])  # no rule_metrics table: graceful
 
     def test_ttl_boundary_and_custom_ttl(self) -> None:
@@ -456,6 +501,16 @@ class MiningTests(HygieneBase):
         self.assertEqual(len(proposals), 1)
         self.assertIn("real defect", proposals[0]["summary"])
         self.assertEqual(proposals[0]["fixed_product_bug_tasks"], 2)
+
+    def test_historical_fold_labels_remain_mineable(self):
+        for task in ("first", "second"):
+            self.add_review(task, [self.finding("Parser loses data")])
+            self.conn.execute(
+                "INSERT INTO critic_findings (project, task_id, round_num, severity, title, disposition, created_at) "
+                "VALUES ('repo-a', ?, 2, 'blocker', 'Parser loses data', 'fold_induced_churn', ?)", (task, NOW))
+        self.assertEqual(len(mine_repeated_blockers(self.conn, now_iso=NOW)), 1)
+        self.assertEqual(self.conn.execute("SELECT DISTINCT disposition FROM critic_findings").fetchall(),
+                         [("fold_induced_churn",)])
 
     def test_fixed_bug_clusters_sort_first(self) -> None:
         ensure_telemetry_v2_schema(self.conn)

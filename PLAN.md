@@ -81,6 +81,12 @@ The [offline demo](examples/cross-harness-demo/) and [capability matrix](docs/CA
 cover B1. The release freeze stays active through B1 and the C1a benchmark audit.
 Keep the package version at 1.4.0 during the freeze.
 
+### C1a benchmark audit · 2026-12-13
+
+The draft separates delivery from lesson outcomes and destination integration from independent verification.
+See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility addendum](docs/benchmarks/PILOT-PROTOCOL-ADDENDUM-2026-12-13.md).
+The release freeze continues. Complete the disposable observer rehearsal before any canary or enrollment.
+
 ## Next Milestones
 
 ### `v1.5.0` — Release after the freeze

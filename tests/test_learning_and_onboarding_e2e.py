@@ -113,7 +113,7 @@ class LearningAndOnboardingE2E(unittest.TestCase):
             self.assertIsNone(conn.execute("SELECT last_triggered_at FROM lessons").fetchone()[0])
             self.assertEqual(attribute_task_lesson_catches(
                 conn, project="demo", task_id="verbatim", blocker_categories=[],
-            ), {"caught": [], "recurred": []})
+            ), {"non_recurrence": [], "recurred": []})
             self.assertEqual(conn.execute("SELECT catch_count FROM lessons").fetchone()[0], 0)
         delivered = self.cut("delivered")
         self.assertTrue(delivered["auto_mw"]["prompt_injected"])

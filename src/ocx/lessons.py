@@ -13,7 +13,7 @@ import re
 import sqlite3
 from typing import Any
 
-from .schema import SQLITE_DDL
+from .schema import SQLITE_DDL, TASK_LESSONS_DDL
 
 LESSON_KINDS = ("code_invariant", "check", "review", "repo_rule", "global_rule")
 LESSON_TIERS = ("pinned", "aging", "perishable")
@@ -54,7 +54,7 @@ _CANONICAL_BUCKET_BY_CATEGORY: dict[str, str] = {
 # Paths whose findings are artefact noise (evidence dumps, snapshots, junit reports), never lesson material.
 _EXCLUDED_PATH_GLOBS = ("evidence/**", "*/evidence/**", "*.snap", "*.junit.xml")
 _NOISE_DISPOSITIONS = frozenset({
-    "noise_excluded", "process_churn", "fold_induced_churn", "trivial_accepted", "validator_dropped",
+    "noise_excluded", "process_churn", "trivial_accepted", "validator_dropped",
 })
 
 _CODE_INVARIANT_CATEGORIES = frozenset({
@@ -208,56 +208,77 @@ def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
 
 
 def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
-    """Create the injection ledger without committing a caller's transaction."""
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
-    ).fetchone() is not None:
+    """Upgrade deliveries and split legacy non-recurrence from executable catches."""
+    if ({"attempt_id", "lesson_revision", "superseded"} <= _table_columns(conn, "task_lessons")
+            and {"revision", "priority", "non_recurrence_count", "parent_lesson_id"} <= _table_columns(conn, "lessons")):
         return True
+
     try:
         with _write_tx(conn):
-            conn.execute("""CREATE TABLE IF NOT EXISTS task_lessons (
-                project TEXT NOT NULL,
-                task_id TEXT NOT NULL,
-                lesson_id INTEGER NOT NULL,
-                injected_at TEXT NOT NULL,
-                attributed_at TEXT,
-                outcome TEXT,
-                PRIMARY KEY (project, task_id, lesson_id)
-            )""")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_task_lessons_lesson "
-                "ON task_lessons(lesson_id, attributed_at)"
-            )
+            columns = _table_columns(conn, "lessons")
+            if columns:
+                for name, definition in (
+                    ("parent_lesson_id", "INTEGER"), ("revision", "INTEGER NOT NULL DEFAULT 1"),
+                    ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                    ("non_recurrence_count", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if name not in columns:
+                        conn.execute(f"ALTER TABLE lessons ADD COLUMN {name} {definition}")
+                        if name == "non_recurrence_count" and "catch_count" in columns:
+                            conn.execute("UPDATE lessons SET non_recurrence_count = catch_count, catch_count = 0")
+            old = _table_columns(conn, "task_lessons")
+            migrate = old and "attempt_id" not in old
+            if migrate:
+                conn.execute("ALTER TABLE task_lessons RENAME TO old_task_lessons")
+            table, index, _ = TASK_LESSONS_DDL.split(";")
+            conn.execute(table)
+            if migrate:
+                fields = "project, task_id, lesson_id, injected_at, attributed_at, outcome"
+                conn.execute(f"INSERT INTO task_lessons ({fields}) SELECT {fields} FROM old_task_lessons")
+                conn.execute("DROP TABLE old_task_lessons")
+            conn.execute(index)
     except sqlite3.OperationalError:
         return False
     return True
 
 
 def reset_task_lessons(conn: sqlite3.Connection, *, project: str, task_id: str) -> None:
-    """Clear a task's injection ledger before reuse or after a failed cut."""
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_lessons'"
-    ).fetchone() is None:
-        return
-    with _write_tx(conn):
-        conn.execute("DELETE FROM task_lessons WHERE project = ? AND task_id = ?", (project, task_id))
+    if _table_columns(conn, "task_lessons") and ensure_task_lessons_schema(conn):
+        with _write_tx(conn):
+            conn.execute("UPDATE task_lessons SET superseded = 1 WHERE project = ? AND task_id = ?",
+                         (project, task_id))
+
+
+def _active_attempt(conn: sqlite3.Connection, project: str, task_id: str) -> int:
+    if "attempt_id" in _table_columns(conn, "tasks"):
+        row = conn.execute("SELECT attempt_id FROM tasks WHERE project=? AND task_id=?",
+                           (project, task_id)).fetchone()
+        if row:
+            return int(row[0])
+    return conn.execute(
+        "SELECT COALESCE(MAX(attempt_id + superseded), 1) FROM task_lessons WHERE project=? AND task_id=?",
+        (project, task_id),
+    ).fetchone()[0]
 
 
 def record_task_lessons(
     conn: sqlite3.Connection, *, project: str, task_id: str,
-    lesson_ids: Sequence[int], now_iso: str | None = None,
+    lesson_ids: Sequence[int], attempt_id: int | None = None, now_iso: str | None = None,
 ) -> int:
-    """Record injected IDs once per task and refresh approved lessons' triggers."""
+    """Record each delivered revision once per attempt and refresh its trigger."""
     ids = sorted({lid for lid in lesson_ids if isinstance(lid, int) and not isinstance(lid, bool)})
     if not ids or not ensure_lessons_decay_schema(conn) or not ensure_task_lessons_schema(conn):
         return 0
     ts = now_iso or _utc_now_iso()
     inserted = 0
     with _write_tx(conn):
+        attempt = attempt_id or _active_attempt(conn, project, task_id)
         for lid in ids:
             cur = conn.execute(
-                "INSERT OR IGNORE INTO task_lessons (project, task_id, lesson_id, injected_at) "
-                "VALUES (?, ?, ?, ?)", (project, task_id, lid, ts),
+                "INSERT OR IGNORE INTO task_lessons "
+                "(project, task_id, attempt_id, lesson_id, lesson_revision, injected_at) "
+                "SELECT ?, ?, ?, lesson_id, revision, ? FROM lessons WHERE lesson_id = ?",
+                (project, task_id, attempt, ts, lid),
             )
             inserted += cur.rowcount
             conn.execute(
@@ -269,23 +290,24 @@ def record_task_lessons(
 
 def attribute_task_lesson_catches(
     conn: sqlite3.Connection, *, project: str, task_id: str,
-    blocker_categories: Sequence[str] | None = None, now_iso: str | None = None,
+    attempt_id: int | None = None, blocker_categories: Sequence[str] | None = None, now_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Credit ledgered prompt deliveries once, using every review round's blockers.
+    """Observe recurrence once per delivery across the active attempt’s review rounds.
 
     Only IDs in the task_lessons delivery ledger qualify. Matching results
     are not queried for attribution.
     """
-    result: dict[str, Any] = {"caught": [], "recurred": []}
+    result: dict[str, Any] = {"non_recurrence": [], "recurred": []}
     if not ensure_lessons_decay_schema(conn) or not ensure_task_lessons_schema(conn):
         return result
     ts = now_iso or _utc_now_iso()
     with _write_tx(conn):
+        attempt = attempt_id or _active_attempt(conn, project, task_id)
         rows = _fetch_dicts(conn.execute(
-            "SELECT tl.lesson_id, l.category FROM task_lessons tl "
+            "SELECT tl.lesson_id, tl.lesson_revision, l.category FROM task_lessons tl "
             "JOIN lessons l ON l.lesson_id = tl.lesson_id "
             "WHERE tl.project = ? AND tl.task_id = ? AND tl.attributed_at IS NULL "
-            "ORDER BY tl.lesson_id", (project, task_id),
+            "AND tl.superseded = 0 AND tl.attempt_id = ? ORDER BY tl.lesson_id", (project, task_id, attempt),
         ))
         if not rows:
             return result
@@ -295,12 +317,16 @@ def attribute_task_lesson_catches(
             # can supply a separate blockers_json column; both contribute to history.
             columns = _table_columns(conn, "critic_reviews")
             active_filter = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
+            params = (project, task_id)
+            if "attempt_id" in columns:
+                active_filter += " AND COALESCE(attempt_id, 1) = ?"
+                params += (attempt,)
             for column in ("blockers_json", "findings_json"):
                 if column not in columns:
                     continue
                 for (raw,) in conn.execute(
                     f"SELECT {column} FROM critic_reviews WHERE project = ? AND task_id = ?{active_filter}",
-                    (project, task_id),
+                    params,
                 ):
                     try:
                         findings = json.loads(raw)
@@ -319,16 +345,17 @@ def attribute_task_lesson_catches(
         recurred_buckets = {canonical_blocker_category(c) for c in categories}
         for row in rows:
             lid = row["lesson_id"]
-            outcome = "recurred" if canonical_blocker_category(row["category"]) in recurred_buckets else "caught"
+            outcome = "recurred" if canonical_blocker_category(row["category"]) in recurred_buckets else "non_recurrence"
             conn.execute(
                 "UPDATE task_lessons SET attributed_at = ?, outcome = ? "
-                "WHERE project = ? AND task_id = ? AND lesson_id = ? AND attributed_at IS NULL",
-                (ts, outcome, project, task_id, lid),
+                "WHERE project = ? AND task_id = ? AND lesson_id = ? AND attributed_at IS NULL "
+                "AND superseded = 0 AND attempt_id = ? AND lesson_revision = ?",
+                (ts, outcome, project, task_id, lid, attempt, row["lesson_revision"]),
             )
-            if outcome == "caught":
+            if outcome == "non_recurrence":
                 conn.execute(
-                    "UPDATE lessons SET catch_count = catch_count + 1, last_triggered_at = ?, updated_at = ? "
-                    "WHERE lesson_id = ? AND status = 'approved'", (ts, ts, lid),
+                    "UPDATE lessons SET non_recurrence_count = non_recurrence_count + 1, updated_at = ? "
+                    "WHERE lesson_id = ? AND status = 'approved'", (ts, lid),
                 )
             result[outcome].append(lid)
     return result
@@ -359,7 +386,12 @@ def list_lessons(
 
 def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
     columns = [col[0] for col in (cursor.description or ())]
-    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    # Read-only callers may see a ledger from before counters were split.
+    if "catch_count" in columns and "non_recurrence_count" not in columns:
+        for row in rows:
+            row["non_recurrence_count"], row["catch_count"] = row["catch_count"], 0
+    return rows
 
 
 def _normalize_category(category: str) -> str:
@@ -401,15 +433,21 @@ def _load_finding_dispositions(conn: sqlite3.Connection) -> tuple[set[tuple[str,
         return set(), set()
     noise: set[tuple[str, str, str]] = set()
     fixed: set[tuple[str, str, str]] = set()
-    for project, task_id, title, disposition in conn.execute(
-        "SELECT project, task_id, title, disposition FROM critic_findings"
+    eligible = set()
+    has_evidence = "finding_id" in columns and _table_columns(conn, "fold_evidence")
+    evidence = ("(SELECT learning_eligible FROM fold_evidence e WHERE e.finding_id=f.finding_id LIMIT 1)"
+                if has_evidence else "NULL")
+    for project, task_id, title, disposition, learn in conn.execute(
+        f"SELECT project, task_id, title, disposition, {evidence} FROM critic_findings f"
     ):
         key = (str(project or ""), str(task_id or ""), _normalize_title(str(title or "")))
         if disposition == "fixed_product_bug":
             fixed.add(key)
-        elif disposition in _NOISE_DISPOSITIONS:
+        elif disposition in _NOISE_DISPOSITIONS or learn == 0:
             noise.add(key)
-    return noise, fixed
+        else:
+            eligible.add(key)
+    return noise - eligible - fixed, fixed
 
 
 def _group_category(norm_category: str) -> str:
@@ -793,6 +831,7 @@ def approve_lesson(
     kind: str | None = None,
     summary: str | None = None,
     review_days: int = 90,
+    priority: int | None = None,
     repo: Any = _UNSET,
     domain: Any = _UNSET,
     path_glob: Any = _UNSET,
@@ -800,6 +839,8 @@ def approve_lesson(
 ) -> dict[str, Any]:
     """Approve a lesson with an explicit tier and optional review date."""
     _ensure_tables(conn)
+    if not ensure_task_lessons_schema(conn):
+        raise sqlite3.OperationalError("Cannot version lessons")
     if tier not in LESSON_TIERS:
         raise ValueError(f"Invalid lesson tier {tier!r}; expected one of {LESSON_TIERS}")
     if kind is not None and kind not in LESSON_KINDS:
@@ -825,6 +866,8 @@ def approve_lesson(
         if not rows:
             raise ValueError(f"Lesson {lesson_id} not found")
         current = rows[0]
+        if conn.execute("SELECT 1 FROM lessons WHERE parent_lesson_id=?", (lesson_id,)).fetchone():
+            raise ValueError("Edit the latest revision of this lesson")
         scope_values = {}
         for column, value in (("repo", repo), ("domain", domain), ("path_glob", path_glob)):
             if value is _UNSET:
@@ -851,6 +894,18 @@ def approve_lesson(
                 )
         next_kind = kind if kind is not None else current["kind"]
         next_summary = summary.strip() if summary is not None and summary.strip() else current["summary"]
+        changed = (next_summary != current["summary"] or next_kind != current["kind"]
+                   or any(current[k] != v for k, v in scope_values.items()))
+        if current["status"] != "proposed" and changed:
+            conn.execute("UPDATE lessons SET status='retired', updated_at=? WHERE lesson_id=?", (ts, lesson_id))
+            child = conn.execute(
+                """INSERT INTO lessons (parent_lesson_id, revision, fingerprint, category, priority,
+                       summary, evidence_count, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                (lesson_id, current["revision"] + 1, f"revision:{lesson_id}:{ts}",
+                 current["category"], current["priority"], next_summary, ts, ts),
+            )
+            lesson_id = child.lastrowid
         conn.execute(
             """UPDATE lessons
                SET status = 'approved',
@@ -860,11 +915,12 @@ def approve_lesson(
                    repo = ?,
                    domain = ?,
                    path_glob = ?,
+                   priority = COALESCE(?, priority),
                    review_by = ?,
                    updated_at = ?
              WHERE lesson_id = ?""",
             (tier, next_kind, next_summary, scope_values["repo"], scope_values["domain"],
-             scope_values["path_glob"], review_by, ts, lesson_id),
+             scope_values["path_glob"], priority, review_by, ts, lesson_id),
         )
         updated = _fetch_dicts(
             conn.execute("SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))
@@ -900,19 +956,22 @@ def record_lesson_catch(
     *,
     now_iso: str | None = None,
 ) -> None:
-    """Record a real catch attributed to a lesson."""
+    """Record an executed check that reported a violation."""
     _ensure_tables(conn)
+    if not ensure_task_lessons_schema(conn):
+        raise sqlite3.OperationalError("Cannot split legacy lesson observations")
     ts = now_iso or _utc_now_iso()
     # A real catch is a trigger: stamp it so decay sees the lesson as recently used.
     stamp = ", last_triggered_at = ?" if ensure_lessons_decay_schema(conn) else ""
     params: tuple[Any, ...] = (ts, ts, lesson_id) if stamp else (ts, lesson_id)
     with _write_tx(conn):
         cur = conn.execute(
-            f"UPDATE lessons SET catch_count = catch_count + 1, updated_at = ?{stamp} WHERE lesson_id = ?",
+            f"UPDATE lessons SET catch_count = catch_count + 1, updated_at = ?{stamp} "
+            "WHERE lesson_id = ? AND kind = 'check'",
             params,
         )
         if cur.rowcount == 0:
-            raise ValueError(f"Lesson {lesson_id} not found")
+            raise ValueError(f"Executable check lesson {lesson_id} not found")
 
 
 def record_lesson_trigger(
@@ -922,7 +981,7 @@ def record_lesson_trigger(
     triggered_at: str | None = None,
     increment_catch: bool = False,
 ) -> int:
-    """Stamp `last_triggered_at` on approved lessons; returns the updated row count."""
+    """Stamp triggers. Set increment_catch only for an executed check reporting a violation."""
     ids = sorted({
         int(i) for i in lesson_ids
         if isinstance(i, int) and not isinstance(i, bool)
@@ -935,7 +994,9 @@ def record_lesson_trigger(
     ts = triggered_at or _utc_now_iso()
     sets = "last_triggered_at = ?, updated_at = ?"
     if increment_catch:
-        sets += ", catch_count = catch_count + 1"
+        if not ensure_task_lessons_schema(conn):
+            return 0
+        sets += ", catch_count = catch_count + (kind = 'check')"
     placeholders = ",".join("?" for _ in ids)
     with _write_tx(conn):
         cur = conn.execute(
@@ -977,7 +1038,7 @@ def match_lessons(
     cur = conn.execute("SELECT * FROM lessons WHERE status = 'approved'")
     candidates = _fetch_dicts(cur)
 
-    scored: list[tuple[tuple[float, int, int, int, int], dict[str, Any]]] = []
+    scored: list[tuple[tuple[int, int, float, int], dict[str, Any]]] = []
     for lesson in candidates:
         # Exclude expired perishable lessons.
         if lesson.get("tier") == "perishable" and lesson.get("review_by"):
@@ -1007,7 +1068,7 @@ def match_lessons(
         if lesson_repo is not None:
             if norm_repo is None or lesson_repo != norm_repo:
                 continue
-        if lesson_domain is not None and norm_domain is not None and lesson_domain != norm_domain:
+        if lesson_domain is not None and lesson_domain != norm_domain:
             continue
 
         path_matched = False
@@ -1026,15 +1087,14 @@ def match_lessons(
         if lesson_domain is not None and norm_domain == lesson_domain:
             relevance += 2.5
 
-        if relevance <= 0.0:
+        if relevance <= 0.0 and lesson["kind"] != "global_rule":
             continue
 
         is_pinned = 1 if lesson.get("tier") == "pinned" else 0
         sort_key = (
-            relevance,
             is_pinned,
-            int(lesson.get("catch_count") or 0),
-            int(lesson.get("evidence_count") or 0),
+            int(lesson.get("priority") or 0),
+            relevance,
             -int(lesson["lesson_id"]),
         )
         enriched = dict(lesson)
@@ -1059,6 +1119,16 @@ def _lessons_table_exists(conn: sqlite3.Connection) -> bool:
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lessons'"
     ).fetchone() is not None
+
+
+def _review_due(lesson: dict[str, Any], now: datetime) -> bool:
+    try:
+        deadline = lesson.get("review_by")
+        if deadline:
+            return _parse_iso(deadline) <= now
+        return lesson["tier"] != "perishable" and now - _parse_iso(lesson["created_at"]) >= timedelta(days=90)
+    except (ValueError, TypeError):
+        return False
 
 
 def prune_stale_lessons(
@@ -1123,18 +1193,6 @@ def prune_stale_lessons(
                     candidates.append(item)
                     continue
 
-            if kind in _PROSE_LESSON_KINDS and tier != "pinned" and review_by:
-                try:
-                    due = _parse_iso(str(review_by)) <= now_dt
-                except ValueError:
-                    due = False
-                if due:
-                    item = dict(lesson)
-                    item["prune_reason"] = "review_due"
-                    item["recommended_action"] = "review_keep_promote_or_retire"
-                    candidates.append(item)
-                    continue
-
             if tier == "perishable" and review_by:
                 try:
                     expired = _parse_iso(str(review_by)) <= now_dt
@@ -1148,6 +1206,11 @@ def prune_stale_lessons(
                     continue
 
             if tier == "pinned":
+                continue
+            if kind in _PROSE_LESSON_KINDS:
+                if _review_due(lesson, now_dt):
+                    candidates.append(dict(lesson, prune_reason="review_due",
+                                           recommended_action="review_keep_promote_or_retire"))
                 continue
             activity_ref = (
                 triggered_at or lesson.get("last_hit_at") or lesson.get("created_at")
@@ -1186,17 +1249,12 @@ def auto_maintain_lessons(
     now_iso: str | None = None,
     ttl_days: int = LESSON_TTL_DAYS,
 ) -> dict[str, Any]:
-    """Retire idle lessons and pause net-negative rules; never touches pinned lessons.
-
-    A lesson is idle when it has no catches/uses and its last activity
-    (`last_triggered_at`, else `last_hit_at` when the column exists, else `created_at`) is older than `ttl_days`.
-    """
+    """Retire expired or idle executable lessons and queue due prose for review."""
     _ensure_tables(conn)
     ts = now_iso or _utc_now_iso()
     now_dt = _parse_iso(ts)
     ttl = timedelta(days=int(ttl_days))
-    lesson_cols = _table_columns(conn, "lessons")
-
+    review_due = []
     retired: list[dict[str, Any]] = []
     paused: list[dict[str, Any]] = []
     with _write_tx(conn):
@@ -1206,14 +1264,16 @@ def auto_maintain_lessons(
         for lesson in rows:
             if lesson.get("tier") == "pinned":
                 continue
-            uses = int(lesson.get("catch_count") or 0)
-            if "hit_count" in lesson_cols:
-                uses += int(lesson.get("hit_count") or 0)
-            if uses > 0:
+            expired = lesson["tier"] == "perishable" and _review_due(lesson, now_dt)
+            if lesson["kind"] in _PROSE_LESSON_KINDS and not expired:
+                if _review_due(lesson, now_dt):
+                    review_due.append(lesson)
+                continue
+            if lesson.get("hit_count") and not expired:
                 continue
             ref = (
                 lesson.get("last_triggered_at")
-                or (lesson.get("last_hit_at") if "last_hit_at" in lesson_cols else None)
+                or lesson.get("last_hit_at")
                 or lesson.get("created_at")
             )
             if not ref:
@@ -1222,7 +1282,7 @@ def auto_maintain_lessons(
                 age = now_dt - _parse_iso(str(ref))
             except ValueError:
                 continue
-            if age <= ttl:
+            if age <= ttl and not expired:
                 continue
             conn.execute(
                 "UPDATE lessons SET status = 'retired', updated_at = ? WHERE lesson_id = ?",
@@ -1233,7 +1293,7 @@ def auto_maintain_lessons(
                 "repo": lesson.get("repo"),
                 "summary": lesson.get("summary"),
                 "age_days": age.days,
-                "reason": f"zero_catches_in_{int(ttl_days)}_days",
+                "reason": "perishable_expired" if expired else f"idle_for_{int(ttl_days)}_days",
             })
 
         has_rules = conn.execute(
@@ -1273,4 +1333,4 @@ def auto_maintain_lessons(
             "SELECT repo, COUNT(*) FROM lessons WHERE status = 'approved' GROUP BY repo ORDER BY repo"
         )
     }
-    return {"retired_lessons": retired, "paused_rules": paused, "active_by_repo": active_by_repo}
+    return {"review_due": review_due, "retired_lessons": retired, "paused_rules": paused, "active_by_repo": active_by_repo}

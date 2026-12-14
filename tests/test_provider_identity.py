@@ -742,7 +742,9 @@ class McpLessonDeliveryTests(_McpCase):
                             base_ref="HEAD", force=True, delete_branch=True)
             second, is_error = self.dispatch(repo, launch=True)
         self.assertFalse(is_error, second)
-        self.assertEqual(self.rows("SELECT lesson_id FROM task_lessons"), [(lid,)])
+        self.assertEqual(self.rows(
+            "SELECT lesson_id, attempt_id, superseded FROM task_lessons ORDER BY attempt_id"
+        ), [(lid, 1, 1), (lid, 2, 0)])
         self.assertEqual(second["lesson_delivery"]["dispatched"]["prompt_sha256"],
                          sha256_file(Path(second["prompt_path"])))
 
