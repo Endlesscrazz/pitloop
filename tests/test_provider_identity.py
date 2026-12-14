@@ -29,7 +29,7 @@ from ocx import middleware
 from ocx.admission import resolve_review_policy
 from ocx.critic import review_identity_payload, run_critic_review
 from ocx.adapters import get_adapter
-from ocx.backends import ExecutorPoolBackend, InPlaceBackend, SubprocessBackend
+from ocx.backends import BackendError, ExecutorPoolBackend, InPlaceBackend, SubprocessBackend
 from ocx.containers import ContainerBackend
 from ocx.schema import ContainerSpec, LaunchPlan
 from ocx.harness_manifests import (
@@ -1475,9 +1475,9 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
         popen.procs = procs
         return popen, spawned
 
-    def foreground(self, popen, events: list, inspect, **launch_kwargs):
+    def foreground(self, popen, events: list, inspect, *, inspect_interval_sec=0.02, **launch_kwargs):
         backend = ContainerBackend(popen_fn=popen, inspect_fn=inspect, watchdog_fn=lambda *a: None,
-                                   inspect_interval_sec=0.02)
+                                   inspect_interval_sec=inspect_interval_sec)
         with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
             return backend.launch(self.container_plan(), task_id="t", wait=True,
                                   on_launch=self.on_launch(events), **launch_kwargs)
@@ -1624,27 +1624,22 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
                 self.assertEqual((handle.exit_code, events), (code, []))
 
     def test_fast_exit_wakes_the_loop_before_a_long_inspect_interval(self) -> None:
-        # R6-3: 0.15 s budget, 0.5 s polling interval, a process that exits 0 at once: the loop
-        # must wake on the exit, finish cleanly, and confirm with the PID.
+        # R6-3: even a wait clamped to the 0.8 s budget would be too slow.
         events: list = []
         popen, _ = self.real_spawn("pass")
-        backend = ContainerBackend(popen_fn=popen, inspect_fn=lambda name: None, watchdog_fn=lambda *a: None,
-                                   inspect_interval_sec=0.5)
-        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
-            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
-                                    on_launch=self.on_launch(events), run_timeout_sec=0.15)
+        started = time.monotonic()
+        handle = self.foreground(popen, events, lambda name: None, inspect_interval_sec=2.0, run_timeout_sec=0.8)
+        self.assertLess(time.monotonic() - started, 0.7)
         self.assertEqual(handle.exit_code, 0)
         self.assertEqual([pid for _, pid in events], [popen.procs[0].pid])
 
     def test_real_child_exiting_near_the_deadline_completes_cleanly(self) -> None:
-        # R7: a real child exits at ~0.07 s inside a 0.11 s budget. Popen.wait(timeout) polling
-        # backoff used to notice it only at ~0.11 s and report a false timeout; the waiter
-        # thread stamps the real exit time, so this run completes and confirms with its PID.
-        # (/bin/sleep, not Python, so interpreter start-up does not eat the budget.)
+        # R7: leave room for process and thread startup on busy CI hosts. The controlled
+        # clock below covers exits within a millisecond of the deadline.
         procs: list = []
 
         def popen(command, **kwargs):
-            procs.append(subprocess.Popen(["/bin/sleep", "0.07"], **kwargs))
+            procs.append(subprocess.Popen(["/bin/sleep", "0.1"], **kwargs))
             return procs[0]
 
         def inspect(name):
@@ -1652,18 +1647,14 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
             return self.CREATED if procs[0].poll() is None else None
 
         events: list = []
-        backend = ContainerBackend(popen_fn=popen, inspect_fn=inspect, watchdog_fn=lambda *a: None,
-                                   inspect_interval_sec=1.0)
-        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
-            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
-                                    on_launch=self.on_launch(events), run_timeout_sec=0.11)
+        started = time.monotonic()
+        handle = self.foreground(popen, events, inspect, inspect_interval_sec=2.0, run_timeout_sec=0.8)
+        self.assertLess(time.monotonic() - started, 0.7)
         self.assertEqual(handle.exit_code, 0)
         self.assertEqual([pid for _, pid in events], [procs[0].pid])
 
     def test_exit_stamped_before_the_deadline_wins_over_a_slow_inspect(self) -> None:
-        # R7 (deterministic side): the child exits at ~0.02 s while a 0.2 s inspect is running
-        # inside a 0.1 s budget. Its exit time is stamped when waitpid returns, so the run
-        # succeeds even though the loop only observes the exit after the deadline.
+        # R7: the waiter stamps the exit before the deadline while inspect runs past it.
         procs: list = []
 
         def popen(command, **kwargs):
@@ -1671,17 +1662,56 @@ class BlockingLaunchConfirmationTests(unittest.TestCase):
             return procs[0]
 
         def slow_inspect(name):
-            time.sleep(0.2)
+            time.sleep(0.9)
             return None
 
         events: list = []
-        backend = ContainerBackend(popen_fn=popen, inspect_fn=slow_inspect, watchdog_fn=lambda *a: None,
-                                   inspect_interval_sec=0.01)
-        with mock.patch("ocx.containers._confirm_container_stopped", return_value=False):
-            handle = backend.launch(self.container_plan(), task_id="t", wait=True,
-                                    on_launch=self.on_launch(events), run_timeout_sec=0.1)
+        handle = self.foreground(popen, events, slow_inspect, inspect_interval_sec=0.01, run_timeout_sec=0.6)
         self.assertEqual(handle.exit_code, 0)
         self.assertEqual([pid for _, pid in events], [procs[0].pid])
+
+    def test_exit_stamp_must_be_strictly_before_the_deadline(self) -> None:
+        import threading
+
+        deadline = 1.0  # The clock starts at zero.
+        for offset in (-0.001, 0.0, 0.001):
+            with self.subTest(offset=offset):
+                clock = _Clock(step=0.0)
+                inspecting = threading.Barrier(2, timeout=5)
+                waiter: threading.Thread
+                proc = mock.Mock(pid=1234, stdout=None, stderr=None, returncode=None)
+
+                def wait():
+                    nonlocal waiter
+                    waiter = threading.current_thread()
+                    inspecting.wait()
+                    clock.now = deadline + offset
+                    proc.returncode = 0
+                    return 0
+
+                def slow_inspect(name):
+                    if proc.returncode is None:
+                        # Release the child during inspect, then let the real waiter stamp
+                        # the exit before advancing the clock past the deadline.
+                        inspecting.wait()
+                        waiter.join(timeout=5)
+                        clock.now = deadline + 1
+                    return None
+
+                proc.wait.side_effect = wait
+                popen = mock.Mock(return_value=proc)
+                events: list = []
+                with mock.patch("ocx.containers.time.monotonic", clock):
+                    if offset < 0:
+                        handle = self.foreground(popen, events, slow_inspect, run_timeout_sec=deadline)
+                        self.assertEqual(handle.exit_code, 0)
+                        self.assertEqual(events, [("launched", proc.pid)])
+                    else:
+                        with self.assertRaisesRegex(BackendError, "timed out"):
+                            self.foreground(popen, events, slow_inspect, run_timeout_sec=deadline)
+                proc.wait.assert_called_once_with()
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(clock.now, deadline + 1)
 
     def test_inspect_status_parsing(self) -> None:
         backend = ContainerBackend(inspect_fn=lambda name: name)
