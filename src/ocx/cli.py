@@ -7550,22 +7550,33 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 the wave branch and never another branch. A failing result makes the queue roll
                 the wave back, keep its accumulated checks, and record no wave_merge decision.
                 """
-                check = _run_guarded_check(cmd, wt)
                 problems: list[str] = []
-                head = subprocess.run(
-                    ["git", "-C", str(wt), "symbolic-ref", "-q", "HEAD"],
-                    capture_output=True, text=True, timeout=30.0,
-                )
-                head_ref = head.stdout.strip() if head.returncode == 0 else ""
-                if head_ref != wave_ref:
-                    reattach = subprocess.run(
-                        ["git", "-C", str(wt), "symbolic-ref", "HEAD", wave_ref],
-                        capture_output=True, text=True, timeout=30.0,
-                    )
-                    problems.append(
-                        f"integration check moved HEAD off {wave_ref} (to {head_ref or 'a detached HEAD'})"
-                        + ("" if reattach.returncode == 0 else f"; re-attaching failed: {reattach.stderr.strip()}")
-                    )
+                try:
+                    check = _run_guarded_check(cmd, wt)
+                finally:
+                    # Also on a timeout or any other exception: the queue's rollback must rewind
+                    # the wave branch, so HEAD goes back to it before the exception propagates.
+                    try:
+                        head = subprocess.run(
+                            ["git", "-C", str(wt), "symbolic-ref", "-q", "HEAD"],
+                            capture_output=True, text=True, timeout=30.0,
+                        )
+                        head_ref = head.stdout.strip() if head.returncode == 0 else ""
+                        if head_ref != wave_ref:
+                            reattach = subprocess.run(
+                                ["git", "-C", str(wt), "symbolic-ref", "HEAD", wave_ref],
+                                capture_output=True, text=True, timeout=30.0,
+                            )
+                            problems.append(
+                                f"integration check moved HEAD off {wave_ref} (to {head_ref or 'a detached HEAD'})"
+                                + ("" if reattach.returncode == 0 else f"; re-attaching failed: {reattach.stderr.strip()}")
+                            )
+                    except Exception as error:  # never mask the check's own exception
+                        problems.append(f"cannot verify or re-attach HEAD to {wave_ref}: {error}")
+                        record_diagnostic(
+                            "ref_snapshot_violation", problems[-1][:500], command="loop:merge",
+                            project=row.project, task_id=row.task_id,
+                        )
                 moved = _non_wave_moves()
                 if moved:
                     problems.append("non-wave local ref(s) moved during integration: " + "; ".join(moved))

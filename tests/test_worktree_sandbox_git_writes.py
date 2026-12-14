@@ -1411,7 +1411,7 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
                     self.assertIn("t1", checks_text)
                     self.assertEqual(decisions, 1)
 
-    def _merge_with_integration_check(self, action: str):
+    def _merge_with_integration_check(self, action: str, check_override=None):
         """t2 holds a launch baseline; t1's integration check runs `action` in the queue worktree."""
         self.write_goal([
             self.task("t1", "src/a.py", acceptance=f"case $(pwd) in *_queue-*) {action};; esac; test -f src/a.py"),
@@ -1426,7 +1426,11 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
             )
             self.assertEqual(result["exit_code"], 0, result["stderr"])
         self.assertTrue(callbacks["verify_fn"](t1)["passed"])
-        merged, detail = callbacks["merge_fn"](t1, envelope.wave_branch)
+        if check_override is None:
+            merged, detail = callbacks["merge_fn"](t1, envelope.wave_branch)
+        else:
+            with patch.object(cli, "_run_guarded_check", side_effect=check_override):
+                merged, detail = callbacks["merge_fn"](t1, envelope.wave_branch)
         queue_wt = next(path for path in (self.repo / ".claude" / "worktrees").glob("_queue-*") if path.is_dir())
         wave_ref = f"refs/heads/{envelope.wave_branch}"
         return envelope, merged, detail, queue_wt, wave_ref
@@ -1444,6 +1448,25 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
         self.assertNotEqual(rejected, prev_sha)  # the other branch was never rewound
         self.assertEqual(self.git("-C", str(queue_wt), "symbolic-ref", "HEAD"), wave_ref)
         sibling = self.sidecar("t2")
+        self.assertFalse(sibling["violated"])
+        self.assertNotEqual(sibling["refs"].get(wave_ref), rejected)
+        self.assertIn(sibling["refs"].get(wave_ref), (None, prev_sha))
+
+    def test_integration_check_timing_out_after_switching_branch_still_rolls_back_the_wave(self):
+        def switch_then_time_out(cmd, wt, timeout_sec=180.0):
+            subprocess.run(["git", "-C", str(wt), "switch", "-q", "-c", "integration-test"], check=True)
+            raise subprocess.TimeoutExpired(cmd, timeout_sec)
+
+        envelope, merged, detail, queue_wt, wave_ref = self._merge_with_integration_check(
+            ":", check_override=switch_then_time_out,
+        )
+        self.assertFalse(merged)                                            # (a)
+        prev_sha = envelope.base_sha  # the wave branch did not exist before this merge
+        self.assertEqual(self.git("rev-parse", envelope.wave_branch), prev_sha)  # (b)
+        rejected = self.git("rev-parse", "integration-test")
+        self.assertNotEqual(rejected, prev_sha)                             # (c) never rewound
+        self.assertEqual(self.git("-C", str(queue_wt), "symbolic-ref", "HEAD"), wave_ref)  # (d)
+        sibling = self.sidecar("t2")                                        # (e)
         self.assertFalse(sibling["violated"])
         self.assertNotEqual(sibling["refs"].get(wave_ref), rejected)
         self.assertIn(sibling["refs"].get(wave_ref), (None, prev_sha))
