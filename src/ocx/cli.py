@@ -240,11 +240,17 @@ from .worktree import (
     inspect_task_branch,
     is_branch_merged,
     is_worktree_dirty,
+    check_non_packet_refs_unchanged,
+    load_ref_snapshot,
     missing_branch_blockers,
+    ref_snapshot_path,
     remove_clean_worktree,
     remove_worktree,
     resolve_ref_sha,
     resolve_repo_root,
+    resolve_worktree_git_write_paths,
+    save_ref_snapshot,
+    snapshot_non_packet_refs,
 )
 from .verifier import (
     DEFAULT_REVIEW_EXCLUDES,
@@ -2552,6 +2558,7 @@ def _run(arguments: argparse.Namespace) -> int:
         cfg = run_cfg
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
+        _ensure_launch_ref_snapshot(task, worktree_path)
         # Fingerprint the exact prompt bytes handed to the worker now; the dispatched stage is
         # recorded only after a backend actually accepted the launch (a pane was acquired, a
         # process started), so any failure before that leaves dispatched=false.
@@ -2778,6 +2785,9 @@ def _run(arguments: argparse.Namespace) -> int:
                     if handle.exit_code == 0
                     else f"worker exited with code {handle.exit_code}"
                 )
+                ref_problem = _ref_snapshot_violation(task, worktree_path) if handle.exit_code == 0 else None
+                if ref_problem:
+                    final_state, final_reason = "failed", ref_problem[:500]
                 updated = machine.transition_task(
                     task.project,
                     task.task_id,
@@ -2811,6 +2821,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 if handle.exit_code == 0
                 else f"worker exited with code {handle.exit_code}"
             )
+            ref_problem = _ref_snapshot_violation(task, worktree_path) if handle.exit_code == 0 else None
+            if ref_problem:
+                final_state, final_reason = "failed", ref_problem[:500]
             try:
                 updated = machine.transition_task(
                     project_name,
@@ -3046,6 +3059,73 @@ class EvidencePersistenceError(VerificationError):
 def _attempt_value(task: Any) -> int:
     """The active attempt of a task row for launch plans (1 for legacy or unknown rows)."""
     return int(_attempt_marker(getattr(task, "attempt_id", None)))
+
+
+def _ensure_launch_ref_snapshot(task: Any, worktree_path: Path) -> Path | None:
+    """Save the launch baseline of non-packet local Git refs beside the worktree.
+
+    A baseline already saved for the same attempt and branch is never replaced, so a retry
+    cannot erase a ref the earlier run moved. An unreadable baseline is left in place:
+    verification then fails closed on it. Returns the snapshot path, or None when none exists.
+    """
+    branch = str(getattr(task, "branch", "") or "").removeprefix("refs/heads/")
+    if not branch or not getattr(task, "repo_root", None) or not getattr(task, "task_id", None):
+        return None
+    try:
+        path = ref_snapshot_path(worktree_path, task.task_id)
+    except ValueError:
+        return None
+    attempt = _attempt_value(task)
+    if path.exists() or path.is_symlink():
+        try:
+            existing = load_ref_snapshot(path)
+        except WorktreeError as error:
+            record_diagnostic(
+                "ref_snapshot_unreadable", str(error), command="run",
+                project=task.project, task_id=task.task_id,
+            )
+            return path
+        if existing["attempt_id"] == attempt and existing["packet_branch"] == branch:
+            return path
+    try:
+        refs = snapshot_non_packet_refs(Path(task.repo_root), branch)
+        save_ref_snapshot(
+            path, project=task.project, task_id=task.task_id, attempt_id=attempt,
+            packet_branch=branch, refs=refs,
+        )
+    except WorktreeError as error:
+        record_diagnostic(
+            "ref_snapshot_failed", str(error), command="run",
+            project=task.project, task_id=task.task_id,
+        )
+        return None
+    return path
+
+
+def _ref_snapshot_violation(task: Any, worktree_path: Path) -> str | None:
+    """Why the saved launch baseline fails (None when it passes or no baseline exists)."""
+    try:
+        path = ref_snapshot_path(worktree_path, task.task_id)
+    except ValueError:
+        return None
+    if not (path.exists() or path.is_symlink()):
+        return None
+    branch = str(task.branch or "").removeprefix("refs/heads/")
+    try:
+        snapshot = load_ref_snapshot(path)
+    except WorktreeError as error:
+        return f"ref snapshot unreadable (fail closed): {error.stderr}"
+    identity = (snapshot["project"], snapshot["task_id"], snapshot["attempt_id"], snapshot["packet_branch"])
+    expected = (task.project, task.task_id, _attempt_value(task), branch)
+    if identity != expected:
+        return f"ref snapshot does not match the task (fail closed): {identity} != {expected}"
+    try:
+        ok, violations = check_non_packet_refs_unchanged(Path(task.repo_root), branch, snapshot["refs"])
+    except WorktreeError as error:
+        return f"ref snapshot check failed (fail closed): {error.stderr}"
+    if ok:
+        return None
+    return "non-packet local Git ref(s) modified: " + "; ".join(violations)
 
 
 class _ReceiptWriteFailed(Exception):
@@ -5735,6 +5815,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
             effective_restricted = bool(getattr(arguments, "restricted", False) or auto_restricted)
 
             adapter = get_adapter(current.executor)
+            _ensure_launch_ref_snapshot(current, wt)
             contract = build_contract(
                 task_id=current.task_id,
                 project=current.project,
@@ -5779,9 +5860,14 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 return run_guarded_host_repair(
                     cmd, cwd=wt, env=base_plan.env, stdin_text=prompt_text, timeout_sec=arguments.timeout
                 )
+            # Restricted repairs get the same derived worktree Git paths as the first launch.
+            # (Codex gets them inside build_unattended_harness_argv for any workspace-write run.)
+            git_dirs = resolve_worktree_git_write_paths(wt, existing_dirs_only=True) if effective_restricted else ()
             if adapter.kind == "gemini":
                 cmd = build_unattended_harness_argv(
-                    "gemini", ["gemini", *model_cli_args(base_plan.model), f"--prompt={prompt_text}"],
+                    "gemini", ["gemini", *model_cli_args(base_plan.model),
+                               *(tok for path in git_dirs for tok in ("--include-directories", path)),
+                               f"--prompt={prompt_text}"],
                     workdir=str(wt), restricted=effective_restricted,
                 )
                 return run_guarded_host_repair(
@@ -5790,7 +5876,9 @@ def _autofix(arguments: argparse.Namespace) -> int:
             if adapter.kind == "agy":
                 cmd = build_unattended_harness_argv(
                     "agy",
-                    ["agy", *model_cli_args(base_plan.model), "--effort", "high", f"--prompt={prompt_text}"],
+                    ["agy", *model_cli_args(base_plan.model),
+                     *(tok for path in git_dirs for tok in ("--add-dir", path)),
+                     "--effort", "high", f"--prompt={prompt_text}"],
                     workdir=str(wt),
                     restricted=effective_restricted,
                 )
@@ -5803,7 +5891,8 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 )
             cmd = build_unattended_harness_argv(
                 "claude",
-                ["claude", *model_cli_args(base_plan.model), "--effort", "high", prompt_text],
+                ["claude", *model_cli_args(base_plan.model), *(("--add-dir", *git_dirs) if git_dirs else ()),
+                 "--effort", "high", prompt_text],
                 workdir=str(wt),
                 restricted=effective_restricted,
             )
@@ -6885,6 +6974,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 )
                 return captured["proc"]
 
+            _ensure_launch_ref_snapshot(row, worktree)
             # wait=False: the backend returns right after spawn, so supervision below stays bounded.
             handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=False)
             proc = captured.get("proc")

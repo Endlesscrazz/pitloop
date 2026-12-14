@@ -15,6 +15,7 @@ from .schema import ExecutorKind, LaunchPlan, TaskContract
 from .workspace_profiles import worker_profile_env
 
 from .harness_manifests import render_argv_template
+from .worktree import resolve_worktree_git_write_paths
 from .harnesses import HarnessSpec, resolve_harness_spec, template_sends_model
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
@@ -56,6 +57,23 @@ def codex_mcp_disable_args(allowlist: Sequence[str], *, codex_config_path: Path 
             continue
         args.extend(("-c", f"mcp_servers.{name}.enabled=false"))
     return args
+
+
+def worktree_git_dir_args(
+    cwd: str | Path | None, flag: str, *, existing_dirs_only: bool = True,
+    include_packed_refs_locks: bool = True,
+) -> tuple[str, ...]:
+    """Return repeatable `<flag> <path>` pairs for the Git paths a sandboxed worktree must write.
+
+    Empty for a primary checkout, a missing path, or a non-Git path (see
+    `resolve_worktree_git_write_paths`).
+    """
+    if not cwd:
+        return ()
+    paths = resolve_worktree_git_write_paths(
+        cwd, include_packed_refs_locks=include_packed_refs_locks, existing_dirs_only=existing_dirs_only,
+    )
+    return tuple(token for path in paths for token in (flag, path))
 
 
 def model_cli_args(model: str | None) -> tuple[str, ...]:
@@ -247,8 +265,14 @@ class ClaudeAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
+        # --add-dir is variadic in Claude Code, so the directories go before --effort, which
+        # ends the list; they never sit directly before the positional prompt.
+        git_dirs = (
+            resolve_worktree_git_write_paths(cwd, existing_dirs_only=True) if restricted else ()
+        )
+        add_dir_args = ("--add-dir", *git_dirs) if git_dirs else ()
         harness_args = (
-            *model_cli_args(model), "--effort", effort,
+            *model_cli_args(model), *add_dir_args, "--effort", effort,
             "--permission-mode", "auto",
         )
         prompt_args = (prompt_text,) if prompt_text else ()
@@ -297,7 +321,12 @@ class CodexAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
-        sandbox_args = ("--sandbox", "workspace-write") if restricted else ()
+        sandbox_args = (
+            ("--sandbox", "workspace-write", *worktree_git_dir_args(
+                cwd, "--add-dir", existing_dirs_only=False, include_packed_refs_locks=True,
+            ))
+            if restricted else ()
+        )
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
         mcp_args = tuple(codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path))
         try:
@@ -360,7 +389,10 @@ class AgyAdapter(HarnessAdapter):
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
-        sandbox_args = ("--sandbox", "--mode", "accept-edits") if restricted else ("--mode", "auto")
+        sandbox_args = (
+            ("--sandbox", *worktree_git_dir_args(cwd, "--add-dir"), "--mode", "accept-edits")
+            if restricted else ("--mode", "auto")
+        )
         harness_args = (*model_cli_args(model), "--effort", effort, *sandbox_args)
         prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
         return LaunchPlan(
@@ -411,7 +443,12 @@ class GeminiAdapter(HarnessAdapter):
         attempt_id: int = 1,
     ) -> LaunchPlan:
         model = self.default_model if contract.model is None else contract.model
-        approval_args = ("--sandbox", "--approval-mode", "auto_edit") if restricted else ("--approval-mode", "yolo")
+        approval_args = (
+            ("--sandbox", *worktree_git_dir_args(
+                contract.worktree or contract.repo_root, "--include-directories",
+            ), "--approval-mode", "auto_edit")
+            if restricted else ("--approval-mode", "yolo")
+        )
         harness_args = (*model_cli_args(model), *approval_args)
         prompt_args = (f"--prompt-interactive={prompt_text}",) if prompt_text else ()
         return LaunchPlan(
@@ -540,11 +577,48 @@ def _prompt_separator(rest: list[str], value_opts: frozenset[str]) -> list[str]:
 
 
 _CLAUDE_VALUE_OPTS = frozenset({
-    "--model", "--effort", "--permission-mode", "--permission-prompts", "--allowedTools",
+    "--model", "--effort", "--permission-mode", "--permission-prompts", "--allowedTools", "--add-dir",
 })
 _CODEX_VALUE_OPTS = frozenset({
     "-m", "--model", "-s", "--sandbox", "-C", "--cd", "-c", "--config", "-p", "--profile",
+    "--add-dir",
 })
+
+
+def _codex_sandbox_mode(tokens: Sequence[str]) -> str | None:
+    """The Codex sandbox mode named in `tokens` (None when absent; "bypass" for the bypass flag)."""
+    mode: str | None = None
+    for index, token in enumerate(tokens):
+        if token == "--dangerously-bypass-approvals-and-sandbox":
+            return "bypass"
+        if token in ("-s", "--sandbox") and index + 1 < len(tokens):
+            mode = tokens[index + 1]
+        elif token.startswith("--sandbox="):
+            mode = token.split("=", 1)[1]
+    return mode
+
+
+def _codex_add_dir_values(tokens: Sequence[str]) -> set[str]:
+    values: set[str] = set()
+    for index, token in enumerate(tokens):
+        if token == "--add-dir" and index + 1 < len(tokens):
+            values.add(tokens[index + 1])
+        elif token.startswith("--add-dir="):
+            values.add(token.split("=", 1)[1])
+    return values
+
+
+def missing_codex_git_add_dirs(tokens: Sequence[str], cwd: str | Path | None) -> list[str]:
+    """`--add-dir <path>` pairs for derived worktree Git paths not yet present in `tokens`."""
+    if not cwd:
+        return []
+    present = _codex_add_dir_values(tokens)
+    missing: list[str] = []
+    for path in resolve_worktree_git_write_paths(cwd, include_packed_refs_locks=True):
+        if path not in present:
+            missing.extend(("--add-dir", path))
+            present.add(path)
+    return missing
 
 
 def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
@@ -592,6 +666,9 @@ def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
             prefix.extend(["--sandbox", "workspace-write"])
         if not has_approve:
             prefix.append("--approve-for-me")
+        if (_codex_sandbox_mode(rest) if has_sandbox else "workspace-write") == "workspace-write":
+            # A workspace-write sandbox in a linked worktree also needs its Git dirs writable.
+            prefix.extend(missing_codex_git_add_dirs(rest, plan.cwd))
         return (*prefix, *_prompt_separator(rest, _CODEX_VALUE_OPTS))
     return argv
 

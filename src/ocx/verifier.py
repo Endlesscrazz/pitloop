@@ -1088,6 +1088,59 @@ def _resolve_project_scope(
     return mode, tuple(walls)
 
 
+def _ref_snapshot_check(
+    task: ManagedTask, worktree: Path, attempt_id: int, baseline_refs: Mapping[str, str] | None,
+) -> CheckResult | None:
+    """Compare non-packet local refs with the launch baseline; None when no baseline exists.
+
+    An unreadable baseline, or one saved for another project, task, attempt, or branch,
+    fails closed.
+    """
+    from .worktree import (
+        WorktreeError, check_non_packet_refs_unchanged, load_ref_snapshot, ref_snapshot_path,
+    )
+
+    started = time.perf_counter()
+    branch = str(task.branch or "").removeprefix("refs/heads/")
+    repo_root = Path(task.repo_root) if task.repo_root else worktree
+
+    def result(passed: bool, summary: str, detail: str = "") -> CheckResult:
+        return CheckResult(
+            name="ref_snapshot", passed=passed, command="git for-each-ref",
+            exit_code=0 if passed else 1, duration_sec=time.perf_counter() - started,
+            summary=summary, output_excerpt=_excerpt(detail),
+        )
+
+    if baseline_refs is None:
+        try:
+            path = ref_snapshot_path(worktree, task.task_id)
+        except ValueError:
+            return None
+        if not (path.exists() or path.is_symlink()):
+            return None
+        try:
+            snapshot = load_ref_snapshot(path)
+        except WorktreeError as error:
+            return result(False, "Ref snapshot is unreadable or invalid (fail closed).", str(error))
+        identity = (snapshot["project"], snapshot["task_id"], snapshot["attempt_id"], snapshot["packet_branch"])
+        expected = (task.project, task.task_id, int(attempt_id), branch)
+        if identity != expected:
+            return result(
+                False, "Ref snapshot belongs to another task, attempt, or branch (fail closed).",
+                f"snapshot={identity} task={expected}",
+            )
+        baseline_refs = snapshot["refs"]
+    try:
+        ok, violations = check_non_packet_refs_unchanged(repo_root, branch, baseline_refs)
+    except WorktreeError as error:
+        return result(False, "Cannot read local Git refs (fail closed).", str(error))
+    if ok:
+        return result(True, "Only the packet branch moved; other local refs are unchanged.")
+    return result(
+        False, f"{len(violations)} non-packet local Git ref(s) modified.", "\n".join(violations),
+    )
+
+
 def run_verification(
     task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
     base_override: str | None = None,
@@ -1114,12 +1167,15 @@ def run_verification(
     attempt_id: int | None = None,
     contract_fingerprint: str | None = None,
     contract_policy: Any = None,
+    baseline_refs: Mapping[str, str] | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
     Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
     ``attempt_id`` and ``contract_fingerprint`` bind the report to the contract captured
     before the run; relaxed flags are recorded so admission can refuse a weaker run.
+    ``baseline_refs`` (or the launch ref snapshot beside the worktree) adds a ``ref_snapshot``
+    check that fails when any non-packet local Git ref was added, deleted, or moved.
     """
     started = time.perf_counter()
     bound_attempt = int(attempt_id if attempt_id is not None else (getattr(task, "attempt_id", 1) or 1))
@@ -1221,6 +1277,10 @@ def run_verification(
             summary="Test deletion explicitly overridden.",
             output_excerpt=_excerpt("\n".join(test_integrity_violations)),
         ))
+
+    ref_check = _ref_snapshot_check(task, worktree, bound_attempt, baseline_refs)
+    if ref_check is not None:
+        checks.append(ref_check)
 
     effective_acceptance = (
         fast_acceptance_cmd
