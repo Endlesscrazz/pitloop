@@ -28,7 +28,7 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [usage](../tests/test_tokens.py) | tested | tested | unknown | [tested](../tests/test_phase7_universal_harness.py) | unknown | unknown | unknown | unknown |
 | [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 | [worktree_sandbox_git_writes](#worktree-sandbox-git-writes) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
-| [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | tested | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 
 Loop and recovery evidence covers simulated quota failover from Claude to Codex.
 [External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
@@ -76,10 +76,11 @@ Pitloop still launches with `--sandbox workspace-write` and `approval_policy="ne
 - Claude Code: **tested**. The planner's 2026-12-13 macOS host run of the local-stub probe passed all three cases
   with `sandbox.enabled=true`: revert control, one-attempt stop, and browser navigation through MCP.
   It captured `PITLOOP_BROWSER_PROBE_ERR`, saved a 6,493-byte PNG, closed the browser, and produced zero new diagnostic reports.
-- Codex: **unknown** for completed sandboxed browser execution. The planner's macOS host probe passed control and stop cases
-  with `--sandbox workspace-write` and `approval_policy="never"`. MCP saved a 4,254-byte PNG with zero new diagnostic reports,
-  but navigation and close were refused because those tools lacked MCP approval. A host rerun with the per-tool config above remains required.
-  Earlier registration checks advertised 25 `mcp__playwright` tools; the revert control advertised zero browser tools.
+- Codex: **tested**. The planner's 2026-12-13 macOS host run of the local-stub probe on `f188d2b8076c` passed all three cases
+  with `--sandbox workspace-write`, `approval_policy="never"`, and the per-tool approvals above in the temporary config.
+  The revert control advertised zero browser tools. The stop probe detected `mach_permission_denied_1100` after one attempt and reported to the planner.
+  The browser probe advertised 25 `mcp__playwright` tools, navigated to localhost, captured `PITLOOP_BROWSER_PROBE_ERR`,
+  saved a 6,493-byte PNG, and closed the browser. The full host probe exited 0 with `passed=true`, $0 cost, and zero new diagnostic reports.
 - An enclosing macOS sandbox can refuse nested shell execution with `sandbox-exec: sandbox_apply: Operation not permitted`.
   Such an executor run cannot prove live acceptance; use the planner's host probe results and retain all worker sandbox flags.
 - Antigravity (agy) and Gemini CLI: **unknown**. Their restricted prompt notes are unit-tested; live sandbox MCP execution is unverified.
