@@ -74,8 +74,8 @@ from .admission import (
     resolve_review_policy,
 )
 from .dag import (
-    DagValidationError, MergeQueueError, build_wave_plan, load_wave_spec, run_wave_merge_queue,
-    validate_wave_branch,
+    DagValidationError, MergeQueueError, _run_guarded_check, build_wave_plan, load_wave_spec,
+    run_wave_merge_queue, validate_wave_branch,
 )
 from .backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, TmuxBackend,
@@ -7533,6 +7533,34 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
 
             refs_before = _local_refs()
             wave_ref = f"refs/heads/{wave_branch}"
+
+            def _non_wave_moves() -> list[str]:
+                refs_now = _local_refs()
+                return [
+                    f"{name}: {refs_before.get(name) or '(none)'} -> {refs_now.get(name) or '(none)'}"
+                    for name in sorted(set(refs_before) | set(refs_now))
+                    if name != wave_ref and refs_before.get(name) != refs_now.get(name)
+                ]
+
+            def _ref_guarded_check_runner(cmd: str, wt: Path) -> subprocess.CompletedProcess[str]:
+                """Run one integration check, then fail it if any non-wave local ref moved.
+
+                A failing result makes the merge queue roll the wave branch back to its previous
+                tip, keep its accumulated checks, and record no wave_merge decision.
+                """
+                check = _run_guarded_check(cmd, wt)
+                moved = _non_wave_moves()
+                if moved:
+                    detail = "ref violation: non-wave local ref(s) moved during integration: " + "; ".join(moved)
+                    record_diagnostic(
+                        "ref_snapshot_violation", detail[:500], command="loop:merge",
+                        project=row.project, task_id=row.task_id,
+                    )
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=1, stdout=check.stdout or "", stderr=detail,
+                    )
+                return check
+
             try:
                 merge_report = run_wave_merge_queue(
                     repo_root,
@@ -7542,6 +7570,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     conn=machine.connection,
                     project=row.project,
                     admission_fn=_recheck,
+                    check_runner=_ref_guarded_check_runner,
                 )
             finally:
                 # Only the wave branch advance (or rollback) is the loop's own change; any other
@@ -7549,13 +7578,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 _authorize_orchestrated_refs(
                     machine, project, refs_before, _local_refs(), only=f"refs/heads/{wave_branch}",
                 )
-            # Integration and its acceptance commands may move only the wave branch.
-            refs_after = _local_refs()
-            moved = [
-                f"{name}: {refs_before.get(name) or '(none)'} -> {refs_after.get(name) or '(none)'}"
-                for name in sorted(set(refs_before) | set(refs_after))
-                if name != wave_ref and refs_before.get(name) != refs_after.get(name)
-            ]
+            # Belt and suspenders: something outside the guarded checks (with no acceptance
+            # command the queue runs none) may still have moved a non-wave ref.
+            moved = _non_wave_moves()
             if moved:
                 record_diagnostic(
                     "ref_snapshot_violation", "; ".join(moved)[:500], command="loop:merge",

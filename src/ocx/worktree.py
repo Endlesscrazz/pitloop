@@ -728,8 +728,12 @@ def is_git_repository(path: Path | str) -> bool:
     """
     command = ["git", "-C", str(path), "rev-parse", "--git-dir"]
     try:
-        if not os.path.lexists(path):
-            return False
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:  # EIO, EACCES, ...: never read as "not a repository"
+        raise WorktreeError(command, f"Cannot inspect the repository path: {error}") from error
+    try:
         env = {**_git_location_free_env(), "LC_ALL": "C", "LANGUAGE": "C"}
         result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30, check=False)
     except subprocess.TimeoutExpired as error:

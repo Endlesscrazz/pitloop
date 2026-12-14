@@ -828,6 +828,63 @@ class RefSnapshotTests(_FixtureCase):
         ))
         self.assertFalse(self.snapshot.exists())
 
+    def test_repository_path_io_error_refuses_launch(self) -> None:
+        import errno
+
+        from ocx import worktree as worktree_module
+
+        real_lstat = os.lstat
+        target = str(self.repo)
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == target:
+                raise OSError(errno.EIO, "i/o error")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(worktree_module.os, "lstat", side_effect=lstat):
+            with self.assertRaises(WorktreeError):
+                worktree_module.is_git_repository(self.repo)
+            with self.assertRaises(WorktreeError):
+                cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        self.assertFalse(self.snapshot.exists())
+        # Two-sided: missing and not-a-directory paths are genuinely "not a repository".
+        self.assertFalse(worktree_module.is_git_repository(self.root / "missing"))
+        self.assertFalse(worktree_module.is_git_repository(self.repo / "README.md" / "below-a-file"))
+        self.assertTrue(worktree_module.is_git_repository(self.repo))
+
+    def test_structurally_valid_snapshot_replacement_during_acceptance_fails_closed(self) -> None:
+        commit_in(self.worktree)
+        rewrite = (
+            "import json, subprocess, sys\n"
+            "path, move = sys.argv[1], sys.argv[2] == 'move'\n"
+            "data = json.load(open(path))\n"
+            "head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()\n"
+            "if move:\n"
+            "    subprocess.run(['git', 'branch', '-f', 'other-branch', head], check=True)\n"
+            "    data['refs']['refs/heads/other-branch'] = head\n"
+            "else:\n"
+            "    data['refs']['refs/heads/phantom'] = head\n"
+            "json.dump(data, open(path, 'w'))\n"
+        )
+        script = self.root / "rewrite_snapshot.py"
+        script.write_text(rewrite, encoding="utf-8")
+        for mode in ("move", "phantom"):
+            with self.subTest(mode=mode):
+                self.save()
+                command = " ".join(shlex_quote(part) for part in (sys.executable, str(script), str(self.snapshot), mode))
+                report = run_verification(replace(self.task, acceptance_cmd=command), use_verify_slot=False)
+                self.assertTrue(next(c for c in report.checks if c.name == "acceptance").passed)
+                replaced = load_ref_snapshot(self.snapshot)  # still structurally valid, same identity
+                self.assertEqual(
+                    (replaced["project"], replaced["task_id"], replaced["attempt_id"], replaced["packet_branch"]),
+                    ("fixture", TASK_ID, 1, PACKET_BRANCH),
+                )
+                check = self.ref_check(report)
+                self.assertFalse(check.passed)
+                self.assertIn("changed during verification", check.summary)
+                self.assertFalse(report.passed)
+                run_git(self.repo, "update-ref", "refs/heads/other-branch", self.baseline["refs/heads/other-branch"])
+
     def test_snapshot_disappearing_during_the_worker_turn_fails_closed(self) -> None:
         path = cli._ensure_launch_ref_snapshot(self.task, self.worktree)
         self.assertEqual(path, self.snapshot)
@@ -1305,6 +1362,54 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
 
         with patch.object(cli, "run_wave_merge_queue", side_effect=fake_queue):
             return callbacks["merge_fn"](spec, envelope.wave_branch)
+
+    def test_integration_check_moving_a_non_wave_ref_rolls_the_merge_back(self):
+        import sqlite3
+
+        for stray in (False, True):
+            with self.subTest(stray=stray):
+                self.setUp()
+                action = "git branch -f stray-from-merge HEAD" if stray else ":"
+                # Moves a ref only inside the integration worktree, never during Stage 1 verify.
+                self.write_goal([self.task(
+                    "t1", "src/a.py", acceptance=f"case $(pwd) in *_queue-*) {action};; esac; test -f src/a.py",
+                )])
+                machine, envelope, callbacks = self.callbacks()
+                spec = envelope.tasks[0]
+                result = self.run_worker(
+                    callbacks, spec,
+                    lambda plan, task_id, index: _LOOP.commit_file(plan.cwd, spec.allowed_paths[0], "x\n"),
+                )
+                self.assertEqual(result["exit_code"], 0, result["stderr"])
+                self.assertTrue(callbacks["verify_fn"](spec)["passed"])
+                candidate = self.git("rev-parse", "ocx/t1")
+                merged, detail = callbacks["merge_fn"](spec, envelope.wave_branch)
+                wave_tip = self.git("rev-parse", envelope.wave_branch)
+                checks_files = sorted((self.repo / ".claude" / "worktrees").glob("_queue-*.checks.json"))
+                self.assertEqual(len(checks_files), 1)
+                checks_text = checks_files[0].read_text(encoding="utf-8")
+                try:
+                    decisions = machine.connection.execute(
+                        "SELECT COUNT(*) FROM decisions WHERE category = 'wave_merge' AND task_id = 't1'",
+                    ).fetchone()[0]
+                except sqlite3.OperationalError:
+                    decisions = 0
+                ancestor = subprocess.run(
+                    ["git", "-C", str(self.repo), "merge-base", "--is-ancestor", candidate, wave_tip],
+                ).returncode == 0
+                if stray:
+                    self.assertFalse(merged)                          # (a)
+                    self.assertIn("ref violation", detail)
+                    self.assertIn("refs/heads/stray-from-merge", detail)
+                    self.assertEqual(wave_tip, envelope.base_sha)     # (b) rolled back to prev_sha
+                    self.assertFalse(ancestor)
+                    self.assertNotIn("t1", checks_text)              # (c)
+                    self.assertEqual(decisions, 0)                    # (d)
+                else:
+                    self.assertTrue(merged, detail)
+                    self.assertTrue(ancestor)
+                    self.assertIn("t1", checks_text)
+                    self.assertEqual(decisions, 1)
 
     def test_merge_that_moves_a_non_wave_ref_fails_closed(self):
         for stray in (False, True):
