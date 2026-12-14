@@ -12,6 +12,9 @@ import tempfile
 import tomllib
 
 from .schema import ExecutorKind, LaunchPlan, TaskContract
+from .sandbox_browser import (
+    attach_sandbox_browser_note, codex_browser_mcp_configured, effective_executor_mcp_allowlist,
+)
 from .workspace_profiles import worker_profile_env
 
 from .harness_manifests import render_argv_template
@@ -33,14 +36,17 @@ def codex_config_toml_path() -> Path:
     return base / "config.toml"
 
 
-def codex_mcp_disable_args(allowlist: Sequence[str], *, codex_config_path: Path | None = None) -> list[str]:
+def codex_mcp_disable_args(
+    allowlist: Sequence[str], *, codex_config_path: Path | None = None,
+    browser_mcp_server: str | None = None,
+) -> list[str]:
     """Return `-c mcp_servers.<name>.enabled=false` pairs for Codex MCP servers not in `allowlist`.
 
     An empty allowlist returns nothing, so existing launches are unchanged. A missing, unreadable,
     or invalid Codex config also returns nothing (fail open). Names outside `[A-Za-z0-9_-]+`
     are skipped because they cannot form a safe dotted `-c` key.
     """
-    allowed = {name.strip() for name in allowlist if isinstance(name, str) and name.strip()}
+    allowed = set(effective_executor_mcp_allowlist(allowlist, browser_mcp_server))
     if not allowed:
         return []
     path = codex_config_path if codex_config_path is not None else codex_config_toml_path()
@@ -246,6 +252,7 @@ class HarnessAdapter(ABC):
         effort: str = "high",
         restricted: bool = False,
         attempt_id: int = 1,
+        browser_mcp_server: str = "",
     ) -> LaunchPlan:
         """Return the command, environment, and working directory."""
         raise NotImplementedError
@@ -275,7 +282,11 @@ class ClaudeAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
         attempt_id: int = 1,
+        browser_mcp_server: str = "",
     ) -> LaunchPlan:
+        prompt_text = attach_sandbox_browser_note(
+            prompt_text, restricted=restricted, browser_mcp_server=browser_mcp_server,
+        )
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         # --add-dir is variadic in Claude Code, so the directories go before --effort, which
@@ -331,7 +342,14 @@ class CodexAdapter(HarnessAdapter):
         mcp_allowlist: Sequence[str] = (),
         codex_config_path: Path | None = None,
         attempt_id: int = 1,
+        browser_mcp_server: str = "",
     ) -> LaunchPlan:
+        prompt_text = attach_sandbox_browser_note(
+            prompt_text, restricted=restricted, browser_mcp_server=browser_mcp_server,
+            browser_mcp_available=(codex_browser_mcp_configured(
+                browser_mcp_server, codex_config_path=codex_config_path,
+            ) if restricted and browser_mcp_server else None),
+        )
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = (
@@ -341,7 +359,9 @@ class CodexAdapter(HarnessAdapter):
             if restricted else ()
         )
         notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
-        mcp_args = tuple(codex_mcp_disable_args(mcp_allowlist, codex_config_path=codex_config_path))
+        mcp_args = tuple(codex_mcp_disable_args(
+            mcp_allowlist, codex_config_path=codex_config_path, browser_mcp_server=browser_mcp_server,
+        ))
         try:
             local_settings = any(
                 (Path(p) / ".codex" / name).exists()
@@ -399,7 +419,11 @@ class AgyAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
         attempt_id: int = 1,
+        browser_mcp_server: str = "",
     ) -> LaunchPlan:
+        prompt_text = attach_sandbox_browser_note(
+            prompt_text, restricted=restricted, browser_mcp_server=browser_mcp_server,
+        )
         model = self.default_model if contract.model is None else contract.model
         cwd = contract.worktree or contract.repo_root
         sandbox_args = (
@@ -454,7 +478,11 @@ class GeminiAdapter(HarnessAdapter):
         effort: str = "high",
         restricted: bool = False,
         attempt_id: int = 1,
+        browser_mcp_server: str = "",
     ) -> LaunchPlan:
+        prompt_text = attach_sandbox_browser_note(
+            prompt_text, restricted=restricted, browser_mcp_server=browser_mcp_server,
+        )
         model = self.default_model if contract.model is None else contract.model
         approval_args = (
             ("--sandbox", *worktree_git_dir_args(

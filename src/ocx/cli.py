@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import is_dataclass, replace
@@ -96,7 +97,7 @@ from .config import (
 )
 from .gate_policy import (
     _effective_mcp_allowlist, _project_scope_kwargs, _verify_load_kwargs,
-    build_gate_execution_plan, check_stage1_prerequisite,
+    build_gate_execution_plan, check_stage1_prerequisite, resolve_browser_mcp_server,
 )
 from .contracts import (
     build_contract,
@@ -2313,6 +2314,14 @@ def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, 
     return {"mcp_allowlist": allowlist} if allowlist else {}
 
 
+def _executor_browser_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, Any]:
+    """Built-in executor browser options; custom manifests retain their own interface."""
+    if adapter.kind not in ("codex", "claude", "agy", "gemini"):
+        return {}
+    return {"browser_mcp_server": resolve_browser_mcp_server(cfg, project),
+            **_codex_mcp_kwargs(adapter, cfg, project)}
+
+
 def _latest_task_event_id(connection: sqlite3.Connection, project: str, task_id: str) -> int:
     """The newest task_events id for a task (0 when it has none)."""
     row = connection.execute(
@@ -2510,7 +2519,7 @@ def _run(arguments: argparse.Namespace) -> int:
             effort=effective_effort,
             restricted=effective_restricted,
             attempt_id=_attempt_value(task),
-            **_codex_mcp_kwargs(adapter, run_cfg, task.project),
+            **_executor_browser_kwargs(adapter, run_cfg, task.project),
         )
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
@@ -2575,7 +2584,11 @@ def _run(arguments: argparse.Namespace) -> int:
             sends_for is None or sends_for(restricted=effective_restricted)
         ) else "auto"
         launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
-        launch_prompt_sha = middleware.prompt_sha256(launch_prompt)
+        launch_prompt_sha = (
+            hashlib.sha256((plan.prompt_text or "").encode("utf-8")).hexdigest()
+            if plan.executor in ("codex", "claude", "agy", "gemini")
+            else middleware.prompt_sha256(launch_prompt)
+        )
 
         def _mark_dispatched(launcher: str, *, preserve_existing: bool = False) -> None:
             middleware.mark_dispatched(
@@ -5972,7 +5985,9 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 state_path=arguments.state_out,
                 restricted=effective_restricted,
                 attempt_id=_attempt_value(current),
+                **_executor_browser_kwargs(adapter, cfg, current.project),
             )
+            prompt_text = base_plan.prompt_text or ""
 
             if current.backend == "container":
                 c_backend = ContainerBackend(cfg.container, custom_harnesses=cfg.harnesses)
@@ -5985,9 +6000,8 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 return int(handle.exit_code or 0)
 
             if adapter.kind == "codex":
-                base_tokens = ["codex", *model_cli_args(base_plan.model), "--cd", str(wt), "-"]
-                if effective_restricted:
-                    base_tokens = ["codex", *model_cli_args(base_plan.model), "--sandbox", "workspace-write", "--cd", str(wt), "-"]
+                # Keep the adapter's MCP policy and sandbox flags when supplying stdin.
+                base_tokens = [*(base_plan.argv[:-1] if base_plan.prompt_text else base_plan.argv), "-"]
                 cmd = build_unattended_harness_argv(
                     "codex", base_tokens, workdir=str(wt), restricted=effective_restricted
                 )
@@ -6748,14 +6762,16 @@ _LOOP_POLL_SEC = 0.25
 _LOOP_HEARTBEAT_SAMPLE_SEC = 2.0
 
 
-def _headless_loop_argv(plan: Any, workdir: Path) -> tuple[str, ...]:
+def _headless_loop_argv(plan: Any, workdir: Path, *, restricted: bool = False) -> tuple[str, ...]:
     """Return a non-interactive argv for any harness so unattended workers never open a TUI."""
     argv = tuple(plan.argv)
     if not argv:
         return argv
     exe = os.path.basename(argv[0])
     if exe in ("gemini", "agy"):
-        converted = build_unattended_harness_argv(exe, list(argv), workdir=str(workdir), restricted=False)
+        converted = build_unattended_harness_argv(
+            exe, list(argv), workdir=str(workdir), restricted=restricted or "--sandbox" in argv,
+        )
         converted_argv = tuple(
             "--prompt=" + tok.split("=", 1)[1] if tok.startswith("--prompt-interactive=") else tok
             for tok in converted if tok not in ("-i", "--prompt-interactive")
@@ -7099,6 +7115,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 model=adapter.default_model,
                 custom_harnesses=cfg.harnesses,
             )
+            loop_restricted = bool(getattr(arguments, "restricted", False) or re.search(
+                r"(?im)^\s*CAPABILITIES:\s*restricted\b", prompt_text,
+            ))
             plan = adapter.build_launch_plan(
                 contract,
                 prompt_text=prompt_text,
@@ -7106,8 +7125,10 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 db_path=arguments.db,
                 state_path=arguments.state_out,
                 attempt_id=_attempt_value(row),
+                restricted=loop_restricted,
+                **_executor_browser_kwargs(adapter, cfg, row.project),
             )
-            plan = replace(plan, argv=_headless_loop_argv(plan, worktree))
+            plan = replace(plan, argv=_headless_loop_argv(plan, worktree, restricted=loop_restricted))
             loop_authors[spec.task_id] = (
                 plan.executor, plan.model if getattr(adapter, "sends_model", True) else "auto",
             )
