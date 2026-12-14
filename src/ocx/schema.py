@@ -688,11 +688,15 @@ class ProjectConfig:
     executor_mcp_allowlist: tuple[str, ...] = ()
     verify_load_threshold: float | None = None
     verify_load_workers: int | None = None
+    browser_mcp_server: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"executor_mcp_allowlist": list(self.executor_mcp_allowlist),
-                "verify_load_threshold": self.verify_load_threshold,
-                "verify_load_workers": self.verify_load_workers}
+        payload = {"executor_mcp_allowlist": list(self.executor_mcp_allowlist),
+                   "verify_load_threshold": self.verify_load_threshold,
+                   "verify_load_workers": self.verify_load_workers}
+        if self.browser_mcp_server:
+            payload["browser_mcp_server"] = self.browser_mcp_server
+        return payload
 
 
 @dataclass(frozen=True)
@@ -726,6 +730,7 @@ class OcxConfig:
     mcp: McpSpec = field(default_factory=McpSpec)
     rollover: RolloverSpec = field(default_factory=RolloverSpec)
     guardrails: GuardrailsSpec = field(default_factory=GuardrailsSpec)
+    default_browser_mcp_server: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -757,6 +762,8 @@ class OcxConfig:
             payload["defaults"]["pool_tab"] = self.default_pool_tab
         if self.default_executor_mcp_allowlist:
             payload["defaults"]["executor_mcp_allowlist"] = list(self.default_executor_mcp_allowlist)
+        if self.default_browser_mcp_server:
+            payload["defaults"]["browser_mcp_server"] = self.default_browser_mcp_server
         if self.default_require_acceptance is not None:
             payload["defaults"]["require_acceptance"] = self.default_require_acceptance
         if self.default_acceptance_cmd is not None:

@@ -67,7 +67,14 @@ def _validate_project_port_settings(project: str, overrides: dict[str, Any]) -> 
         raise ValueError(f"projects.{project}.compose_teardown_cmd must be a non-empty list of non-empty strings or null")
 
 
-_PROJECT_RUNTIME_KEYS = ("executor_mcp_allowlist", "verify_load_threshold", "verify_load_workers")
+_PROJECT_RUNTIME_KEYS = ("executor_mcp_allowlist", "browser_mcp_server", "verify_load_threshold", "verify_load_workers")
+_MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _browser_mcp_server(value: Any, label: str) -> str:
+    if not isinstance(value, str) or (value and _MCP_SERVER_NAME.fullmatch(value) is None):
+        raise ValueError(f"{label} must be empty or an MCP server name matching [A-Za-z0-9_-]+")
+    return value
 
 
 def _mcp_allowlist(value: Any, label: str) -> tuple[str, ...]:
@@ -81,6 +88,8 @@ def _validate_project_runtime_settings(project: str, overrides: dict[str, Any]) 
     """Validate the optional MCP allowlist and load-aware verify keys (null means unset)."""
     if "executor_mcp_allowlist" in overrides:
         _mcp_allowlist(overrides["executor_mcp_allowlist"], f"projects.{project}.executor_mcp_allowlist")
+    if "browser_mcp_server" in overrides:
+        _browser_mcp_server(overrides["browser_mcp_server"], f"projects.{project}.browser_mcp_server")
     threshold = overrides.get("verify_load_threshold")
     if threshold is not None:
         message = f"projects.{project}.verify_load_threshold must be a positive finite number or null"
@@ -236,6 +245,7 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged["defaults"].setdefault("pool_session", "")
     merged["defaults"].setdefault("pool_tab", "")
     merged["defaults"].setdefault("executor_mcp_allowlist", [])
+    merged["defaults"].setdefault("browser_mcp_server", "")
     merged["defaults"].setdefault("require_acceptance", None)
     merged["defaults"].setdefault("acceptance_cmd", None)
     merged.setdefault("override", {"exclude_paths": []})
@@ -302,6 +312,7 @@ def _parse_config(payload: Any) -> OcxConfig:
             raise ValueError(f"defaults.{pool_key} must be a string")
         defaults[pool_key] = defaults[pool_key].strip()
     default_mcp_allowlist = _mcp_allowlist(defaults["executor_mcp_allowlist"], "defaults.executor_mcp_allowlist")
+    default_browser = _browser_mcp_server(defaults["browser_mcp_server"], "defaults.browser_mcp_server")
     for setting in ("image", "memory", "cpus", "network"):
         value = container[setting]
         if not isinstance(value, str) or not value.strip():
@@ -398,6 +409,7 @@ def _parse_config(payload: Any) -> OcxConfig:
         default_tier=defaults["tier"],
         default_pool_session=defaults["pool_session"], default_pool_tab=defaults["pool_tab"],
         default_executor_mcp_allowlist=default_mcp_allowlist,
+        default_browser_mcp_server=default_browser,
         default_require_acceptance=defaults.get("require_acceptance"),
         default_acceptance_cmd=defaults.get("acceptance_cmd"),
         projects=merged["projects"],
@@ -574,6 +586,7 @@ def resolve_project_config(config: OcxConfig, project: str | None) -> ProjectCon
     workers = settings.get("verify_load_workers")
     return ProjectConfig(
         executor_mcp_allowlist=allowlist or tuple(config.default_executor_mcp_allowlist),
+        browser_mcp_server=settings.get("browser_mcp_server") or config.default_browser_mcp_server,
         verify_load_threshold=None if threshold is None else float(threshold),
         verify_load_workers=None if workers is None else int(workers),
     )

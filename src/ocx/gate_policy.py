@@ -31,6 +31,11 @@ def _effective_mcp_allowlist(cfg: Any, project: str | None) -> tuple[str, ...]:
     return tuple(resolve_project_config(cfg, project).executor_mcp_allowlist)
 
 
+def resolve_browser_mcp_server(cfg: Any, project: str | None) -> str:
+    """Resolve the executor browser route without widening critic MCP access."""
+    return resolve_project_config(cfg, project).browser_mcp_server
+
+
 @dataclass(frozen=True)
 class GateExecutionPlan:
     verify_timeout_sec: float

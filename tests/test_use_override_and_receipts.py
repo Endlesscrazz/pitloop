@@ -28,7 +28,8 @@ from ocx.adapters import ClaudeAdapter, build_worker_env
 from ocx.backends import ExecutorPoolBackend
 from ocx.contracts import TaskContract
 from ocx.critic import resolve_executed_model_id, run_critic_review
-from ocx.schema import CriticReport
+from ocx.schema import CriticReport, OcxConfig
+from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.hooks import HookAction, notify_planner_pane, process_codex_notify, process_hook_stdin
 from tests.test_critic import managed_task, response_payload
 from tests.test_mcp_server import McpTestCase
@@ -977,7 +978,7 @@ class AutofixRepairModelArgsTests(unittest.TestCase):
             task_id="task-001", project="repo-alpha", restricted=restricted,
             max_rounds=1, timeout=5, json=True, override_reason=None, config_path=None,
         )
-        with mock.patch.object(cli, "load_config", return_value=mock.Mock(harnesses={})), \
+        with mock.patch.object(cli, "load_config", return_value=OcxConfig()), \
              mock.patch.object(cli, "_open_machine", return_value=machine), \
              mock.patch.object(cli, "run_autofix_loop", side_effect=fake_loop), \
              mock.patch.object(cli, "run_guarded_host_repair", return_value=0) as repair, \
@@ -998,7 +999,8 @@ class AutofixRepairModelArgsTests(unittest.TestCase):
                     index = explicit_cmd.index("--model")
                     self.assertEqual(explicit_cmd[index + 1], "gpt-6-astra")
                     if executor == "codex":
-                        self.assertEqual(call.kwargs["stdin_text"], self.PROMPT)
+                        expected_prompt = attach_sandbox_browser_note(self.PROMPT, restricted=True) if restricted else self.PROMPT
+                        self.assertEqual(call.kwargs["stdin_text"], expected_prompt)
                     else:
                         self.assertTrue(any(self.PROMPT in tok for tok in explicit_cmd))
                     if restricted and executor == "codex":

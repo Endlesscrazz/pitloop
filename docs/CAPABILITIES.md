@@ -28,10 +28,63 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [usage](../tests/test_tokens.py) | tested | tested | unknown | [tested](../tests/test_phase7_universal_harness.py) | unknown | unknown | unknown | unknown |
 | [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 | [worktree_sandbox_git_writes](#worktree-sandbox-git-writes) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
+| [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 
 Loop and recovery evidence covers simulated quota failover from Claude to Codex.
 [External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
 Usage covers log parsing. It gives no guarantee of complete cost data.
+
+## Sandboxed browser MCP route
+
+Install and register the external browser MCP server in your harness's user configuration.
+Set `defaults.browser_mcp_server` or `projects.<name>.browser_mcp_server` to its server name (for example, `playwright`).
+Names must contain only letters, digits, `_`, or `-`. An empty project value inherits the default.
+For Codex executors, a non-empty `executor_mcp_allowlist` also preserves that browser server.
+An empty allowlist leaves all configured servers unchanged. Critics retain their explicit allowlist and gain no automatic browser access.
+
+Restricted launches append an idempotent browser note to the actual prompt.
+It directs workers to browser MCP tools for navigation, console errors, and screenshots.
+It also limits local GUI startup failures to one attempt: never retry another engine or channel.
+Use browser MCP or report the sandbox limit to the planner after a Mach/window-server failure.
+The reusable detector classifies `Permission denied (1100)`, `_RegisterApplication` aborts, and browser closure during launch.
+This is prompt guidance, not a runtime interceptor for arbitrary worker shell commands.
+The route adds no OS sandbox exceptions or broader sandbox flags.
+
+[`test_sandbox_browser_route.py`](../tests/test_sandbox_browser_route.py) covers configuration, both sides of allowlist preservation,
+critic isolation, all four built-in prompt notes, exact prompt delivery hashes, repairs, crash classification, and a synthetic one-attempt worker.
+Run the opt-in installed-CLI probe with `PYTHONPATH=src python3 -B tests/test_sandbox_browser_route.py --live-probe`.
+It uses cached `@playwright/mcp`, a localhost HTML page, $0 localhost OpenAI/Anthropic model stubs, and temporary harness configurations.
+It checks console error capture, a non-empty PNG, revert controls, synthetic stop behavior, and new macOS diagnostic reports.
+Missing prerequisites or failed checks return failure; they never become skipped tests.
+Use `--case route` to check advertised MCP tools without launching a browser, or `--case control --case stop` for narrower diagnostics.
+
+Codex non-read-only browser MCP tools need explicit user configuration when `approval_policy="never"`.
+In `~/.codex/config.toml`, set `default_tools_approval_mode="approve"` under `[mcp_servers.playwright]`
+to approve all tools from that server, or approve individual tools:
+
+```toml
+[mcp_servers.playwright.tools.browser_navigate]
+approval_mode = "approve"
+
+[mcp_servers.playwright.tools.browser_close]
+approval_mode = "approve"
+```
+
+The Codex browser probe adds only these per-tool approvals to its temporary config.
+Pitloop still launches with `--sandbox workspace-write` and `approval_policy="never"`.
+
+- Claude Code: **tested**. The planner's 2026-12-13 macOS host run of the local-stub probe passed all three cases
+  with `sandbox.enabled=true`: revert control, one-attempt stop, and browser navigation through MCP.
+  It captured `PITLOOP_BROWSER_PROBE_ERR`, saved a 6,493-byte PNG, closed the browser, and produced zero new diagnostic reports.
+- Codex: **tested**. The planner's 2026-12-13 macOS host run of the local-stub probe on `f188d2b8076c` passed all three cases
+  with `--sandbox workspace-write`, `approval_policy="never"`, and the per-tool approvals above in the temporary config.
+  The revert control advertised zero browser tools. The stop probe detected `mach_permission_denied_1100` after one attempt and reported to the planner.
+  The browser probe advertised 25 `mcp__playwright` tools, navigated to localhost, captured `PITLOOP_BROWSER_PROBE_ERR`,
+  saved a 6,493-byte PNG, and closed the browser. The full host probe exited 0 with `passed=true`, $0 cost, and zero new diagnostic reports.
+- An enclosing macOS sandbox can refuse nested shell execution with `sandbox-exec: sandbox_apply: Operation not permitted`.
+  Such an executor run cannot prove live acceptance; use the planner's host probe results and retain all worker sandbox flags.
+- Antigravity (agy) and Gemini CLI: **unknown**. Their restricted prompt notes are unit-tested; live sandbox MCP execution is unverified.
+- Bundled manifests (Aider, OpenCode, Goose, Ollama): **unknown**.
 
 ## Worktree sandbox Git writes
 
