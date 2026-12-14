@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import fnmatch
 import json
 import os
@@ -12,7 +13,13 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any
+
+try:  # snapshot sidecar lock (POSIX); other hosts rely on the atomic replace alone
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None
 
 from .contracts import validate_task_id
 from .worktree_provisioner import (
@@ -340,7 +347,7 @@ def remove_worktree(
             sidecar_name = validate_task_id(branch[4:])
         except ValueError:
             pass
-    for suffix in (".ocx.json", ".prompt.md", ".receipt.json", REF_SNAPSHOT_SUFFIX):
+    for suffix in (".ocx.json", ".prompt.md", ".receipt.json", REF_SNAPSHOT_SUFFIX, REF_SNAPSHOT_SUFFIX + ".lock"):
         sidecar = worktree_path.parent / f"{sidecar_name}{suffix}"
         try:
             sidecar.unlink(missing_ok=True)
@@ -713,17 +720,27 @@ def resolve_worktree_git_write_paths(
 
 
 def is_git_repository(path: Path | str) -> bool:
-    """True when `path` is inside a Git work tree (Git location overrides ignored)."""
+    """True when `path` is inside a Git repository (Git location overrides ignored).
+
+    False only when the path does not exist, or `git rev-parse --git-dir` exits 128 saying
+    "not a git repository". Anything else (timeout, OSError, permission error, another exit)
+    raises WorktreeError, so callers fail closed instead of treating the path as non-Git.
+    """
+    command = ["git", "-C", str(path), "rev-parse", "--git-dir"]
     try:
-        if not Path(path).is_dir():
+        if not os.path.lexists(path):
             return False
-        result = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--git-dir"], capture_output=True, text=True,
-            env=_git_location_free_env(), timeout=30, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        env = {**_git_location_free_env(), "LC_ALL": "C", "LANGUAGE": "C"}
+        result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise WorktreeError(command, f"Timed out checking for a Git repository: {error}") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise WorktreeError(command, f"Cannot check for a Git repository: {error}") from error
+    if result.returncode == 0:
+        return True
+    if result.returncode == 128 and "not a git repository" in (result.stderr or "").lower():
         return False
-    return result.returncode == 0
+    raise WorktreeError(command, result.stderr or result.stdout or f"exit {result.returncode}")
 
 
 def _packet_ref(packet_branch: str) -> str:
@@ -775,6 +792,47 @@ def ref_snapshot_path(worktree_path: Path | str, task_id: str) -> Path:
     return Path(os.path.abspath(worktree_path)).parent / f"{task_id}{REF_SNAPSHOT_SUFFIX}"
 
 
+_SNAPSHOT_LOCKS = threading.local()
+
+
+@contextlib.contextmanager
+def ref_snapshot_lock(snapshot_path: Path | str) -> Iterator[None]:
+    """Exclusive lock on `<snapshot_path>.lock` for every snapshot read-modify-write.
+
+    Re-entrant within one thread (an outer holder may call helpers that lock again). Where
+    fcntl is unavailable (non-POSIX), it degrades to the atomic replace alone.
+    """
+    key = str(Path(os.path.abspath(snapshot_path)))
+    held = getattr(_SNAPSHOT_LOCKS, "held", None)
+    if held is None:
+        held = _SNAPSHOT_LOCKS.held = {}
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    lock_path = Path(key + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+", encoding="utf-8")
+    except OSError as error:
+        raise WorktreeError(["ref-snapshot-lock", str(lock_path)], str(error)) from error
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 def save_ref_snapshot(
     snapshot_path: Path, *, project: str, task_id: str, attempt_id: int,
     packet_branch: str, refs: Mapping[str, str], violated: bool = False,
@@ -784,11 +842,22 @@ def save_ref_snapshot(
 
     `violated` and `violations` record a synchronous turn that moved a non-packet ref; such a
     record is permanent for its attempt. `checked_clean` records a turn that ended with no
-    violation, which lets the next synchronous turn take a fresh baseline.
+    violation. Holds the sidecar lock (see `ref_snapshot_lock`).
     """
     if violated and checked_clean:
         raise WorktreeError(["save_ref_snapshot", str(snapshot_path)], "A violated snapshot cannot be clean")
-    snapshot_path = Path(snapshot_path)
+    with ref_snapshot_lock(snapshot_path):
+        _write_ref_snapshot(
+            Path(snapshot_path), project=project, task_id=task_id, attempt_id=attempt_id,
+            packet_branch=packet_branch, refs=refs, violated=violated, violations=violations,
+            checked_clean=checked_clean,
+        )
+
+
+def _write_ref_snapshot(
+    snapshot_path: Path, *, project: str, task_id: str, attempt_id: int, packet_branch: str,
+    refs: Mapping[str, str], violated: bool, violations: Sequence[str], checked_clean: bool,
+) -> None:
     body = {
         "version": _REF_SNAPSHOT_VERSION,
         "project": str(project),
@@ -877,22 +946,51 @@ def authorize_ref_update(
     snapshot_path = Path(snapshot_path)
     if not (snapshot_path.exists() or snapshot_path.is_symlink()):
         return False
-    try:
+    with ref_snapshot_lock(snapshot_path):
+        # Re-read inside the lock: a violation recorded meanwhile is never overwritten.
+        try:
+            snapshot = load_ref_snapshot(snapshot_path)
+        except WorktreeError:
+            return False
+        if snapshot["violated"] or ref_name == _packet_ref(snapshot["packet_branch"]):
+            return False
+        refs = dict(snapshot["refs"])
+        if refs.get(ref_name) != old_sha:
+            return False
+        if new_sha is None:
+            refs.pop(ref_name, None)
+        else:
+            refs[ref_name] = new_sha
+        _rewrite_ref_snapshot(snapshot_path, snapshot, refs=refs)
+    return True
+
+
+def _rewrite_ref_snapshot(snapshot_path: Path, snapshot: Mapping[str, Any], **changes: Any) -> None:
+    fields = {
+        "project": snapshot["project"], "task_id": snapshot["task_id"],
+        "attempt_id": snapshot["attempt_id"], "packet_branch": snapshot["packet_branch"],
+        "refs": snapshot["refs"], "violated": snapshot["violated"],
+        "violations": snapshot["violations"], "checked_clean": snapshot["checked_clean"],
+    }
+    fields.update(changes)
+    _write_ref_snapshot(snapshot_path, **fields)
+
+
+def record_ref_snapshot_violation(snapshot_path: Path, violations: Sequence[str]) -> None:
+    """Mark a baseline violated (permanent for its attempt); re-read under the lock."""
+    if not violations:
+        raise WorktreeError(["record_ref_snapshot_violation", str(snapshot_path)], "No violations given")
+    with ref_snapshot_lock(snapshot_path):
         snapshot = load_ref_snapshot(snapshot_path)
-    except WorktreeError:
-        return False
-    if snapshot["violated"] or ref_name == _packet_ref(snapshot["packet_branch"]):
-        return False
-    refs = dict(snapshot["refs"])
-    if refs.get(ref_name) != old_sha:
-        return False
-    if new_sha is None:
-        refs.pop(ref_name, None)
-    else:
-        refs[ref_name] = new_sha
-    save_ref_snapshot(
-        snapshot_path, project=snapshot["project"], task_id=snapshot["task_id"],
-        attempt_id=snapshot["attempt_id"], packet_branch=snapshot["packet_branch"], refs=refs,
-        checked_clean=snapshot["checked_clean"],
-    )
+        merged = list(snapshot["violations"]) + [line for line in violations if line not in snapshot["violations"]]
+        _rewrite_ref_snapshot(Path(snapshot_path), snapshot, violated=True, violations=merged, checked_clean=False)
+
+
+def mark_ref_snapshot_clean(snapshot_path: Path) -> bool:
+    """Mark the last synchronous turn clean unless a violation is recorded; re-read under the lock."""
+    with ref_snapshot_lock(snapshot_path):
+        snapshot = load_ref_snapshot(snapshot_path)
+        if snapshot["violated"]:
+            return False
+        _rewrite_ref_snapshot(Path(snapshot_path), snapshot, checked_clean=True)
     return True

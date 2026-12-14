@@ -639,26 +639,26 @@ def codex_unattended_policy_args(
 ) -> tuple[list[str], list[str]]:
     """Return (tokens without conflicting flags, flags to add) for an unattended `codex exec`.
 
-    codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), and
-    `--approve-for-me` already implies the workspace-write sandbox. So:
+    The sandbox is always explicit. codex-cli refuses `--sandbox` together with
+    `--approve-for-me` (exit 2), so `--approve-for-me` is always stripped:
     - bypass flag present: nothing is added.
-    - explicit `-s/--sandbox`: any `--approve-for-me` is stripped and
-      `-c approval_policy="never"` is added unless an approval policy is set; derived
-      worktree Git `--add-dir` paths are added only for workspace-write.
-    - no explicit sandbox: `--approve-for-me` plus the derived `--add-dir` paths.
+    - explicit `-s/--sandbox`: kept as the caller set it.
+    - no explicit sandbox: `--sandbox workspace-write` is added.
+    `-c approval_policy="never"` is added unless an approval policy is set, and derived
+    worktree Git `--add-dir` paths are added for workspace-write.
     """
     rest = list(tokens)
     if "--dangerously-bypass-approvals-and-sandbox" in rest:
         return rest, []
+    rest = [token for token in rest if token != "--approve-for-me"]
     mode = _codex_sandbox_mode(rest)
     added: list[str] = []
-    if mode is not None:
-        rest = [token for token in rest if token != "--approve-for-me"]
-        if not _codex_has_approval_policy(rest):
-            added.extend(("-c", _CODEX_NEVER_APPROVE))
-    elif "--approve-for-me" not in rest:
-        added.append("--approve-for-me")
-    if add_git_dirs and (mode is None or mode == "workspace-write"):
+    if mode is None:
+        added.extend(("--sandbox", "workspace-write"))
+        mode = "workspace-write"
+    if not _codex_has_approval_policy(rest):
+        added.extend(("-c", _CODEX_NEVER_APPROVE))
+    if add_git_dirs and mode == "workspace-write":
         added.extend(missing_codex_git_add_dirs(rest, cwd))
     return rest, added
 
@@ -679,8 +679,8 @@ def missing_codex_git_add_dirs(tokens: Sequence[str], cwd: str | Path | None) ->
 def build_headless_argv(plan: LaunchPlan) -> tuple[str, ...]:
     """Return the non-interactive argv for a plan (used by the subprocess backend only).
 
-    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec --approve-for-me` (which implies workspace-write) or, when the plan
-    names a sandbox, that sandbox with `approval_policy="never"`; never both (codex-cli refuses that).
+    Claude gets `-p --permission-mode bypassPermissions`; Codex gets `exec` with an explicit sandbox (the plan's, else `--sandbox workspace-write`) and
+    `approval_policy="never"`; never `--approve-for-me`, which codex-cli refuses beside `--sandbox`.
     Any other command (agy, gemini, custom, synthetic) is returned unchanged. The call is
     idempotent and never mutates `plan.argv`, which interactive backends keep using.
     """

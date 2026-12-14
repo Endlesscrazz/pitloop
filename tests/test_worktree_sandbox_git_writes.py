@@ -412,15 +412,11 @@ class HarnessArgvTests(_FixtureCase):
                 headless = build_headless_argv(plan)
                 self.assertEqual(headless[:2], ("codex", "exec"))
                 self.assertEqual(sorted(_pairs(headless, "--add-dir")), sorted(self.expected_paths()))
-                # Never both: codex-cli exits 2 on --sandbox together with --approve-for-me.
-                if restricted:
-                    self.assertEqual(headless.count("--sandbox"), 1)
-                    self.assertEqual(headless[headless.index("--sandbox") + 1], "workspace-write")
-                    self.assertNotIn("--approve-for-me", headless)
-                    self.assertIn('approval_policy="never"', headless)
-                else:
-                    self.assertEqual(headless.count("--approve-for-me"), 1)
-                    self.assertNotIn("--sandbox", headless)
+                # Always an explicit sandbox; never --approve-for-me (codex-cli exits 2 on the pair).
+                self.assertEqual(headless.count("--sandbox"), 1)
+                self.assertEqual(headless[headless.index("--sandbox") + 1], "workspace-write")
+                self.assertNotIn("--approve-for-me", headless)
+                self.assertEqual(headless.count('approval_policy="never"'), 1)
                 self.assertEqual(headless[-2:], ("--", "-dash prompt"))
                 self.assertEqual(build_headless_argv(replace(plan, argv=headless)), headless)
 
@@ -446,8 +442,9 @@ class HarnessArgvTests(_FixtureCase):
             "codex", ["codex", "--cd", str(self.worktree), "-"], workdir=str(self.worktree), restricted=True,
         )
         self.assertEqual(sorted(_pairs(bare, "--add-dir")), sorted(self.expected_paths()))
-        self.assertIn("--approve-for-me", bare)
-        self.assertNotIn("--sandbox", bare)
+        self.assertEqual(bare[bare.index("--sandbox") + 1], "workspace-write")
+        self.assertIn('approval_policy="never"', bare)
+        self.assertNotIn("--approve-for-me", bare)
         stray = build_unattended_harness_argv(
             "codex", ["codex", "--sandbox", "workspace-write", "--approve-for-me", "-"],
             workdir=str(self.worktree), restricted=True,
@@ -795,6 +792,114 @@ class RefSnapshotTests(_FixtureCase):
         self.assertIsNone(cli._ensure_launch_ref_snapshot(replace(self.task, repo_root=str(plain)), self.worktree))
         self.assertFalse(self.snapshot.exists())
 
+    def test_repository_check_errors_refuse_launch(self) -> None:
+        from ocx import worktree as worktree_module
+
+        real_run = subprocess.run
+
+        def failing(result):
+            def run(command, *args, **kwargs):
+                if command[-2:] == ["rev-parse", "--git-dir"]:
+                    if isinstance(result, BaseException):
+                        raise result
+                    return result
+                return real_run(command, *args, **kwargs)
+            return run
+
+        for label, result in {
+            "timeout": subprocess.TimeoutExpired(["git"], 30),
+            "oserror": OSError("permission denied"),
+            "unexpected exit": subprocess.CompletedProcess(["git"], 1, "", "fatal: odd failure"),
+            "exit 128 for another reason": subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: detected dubious ownership in repository",
+            ),
+        }.items():
+            with self.subTest(label=label):
+                with patch.object(worktree_module.subprocess, "run", side_effect=failing(result)):
+                    with self.assertRaises(WorktreeError):
+                        cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+                self.assertFalse(self.snapshot.exists())
+        # Only a missing path, or Git's own "not a git repository", means non-Git.
+        plain = self.root / "not-a-repo"
+        plain.mkdir()
+        self.assertIsNone(cli._ensure_launch_ref_snapshot(replace(self.task, repo_root=str(plain)), self.worktree))
+        self.assertIsNone(cli._ensure_launch_ref_snapshot(
+            replace(self.task, repo_root=str(self.root / "missing")), self.worktree,
+        ))
+        self.assertFalse(self.snapshot.exists())
+
+    def test_snapshot_disappearing_during_the_worker_turn_fails_closed(self) -> None:
+        path = cli._ensure_launch_ref_snapshot(self.task, self.worktree)
+        self.assertEqual(path, self.snapshot)
+        commit_in(self.worktree)
+        self.snapshot.unlink()  # the turn removed its own baseline
+        reason = cli._finish_turn_ref_check(self.task, self.worktree, require_snapshot=True)
+        self.assertIn("missing since launch", reason)
+        self.assertIn("missing since launch", cli._ref_snapshot_violation(self.task, self.worktree, require_snapshot=True))
+        # Without a launch snapshot (legacy task) the old behaviour stays: nothing to check.
+        self.assertIsNone(cli._finish_turn_ref_check(self.task, self.worktree))
+
+    def test_snapshot_removed_or_corrupted_during_acceptance_fails_closed(self) -> None:
+        commit_in(self.worktree)
+        self.save()
+        remove = f"{shlex_quote(sys.executable)} -c " + shlex_quote(
+            f"import os; os.remove({str(self.snapshot)!r})")
+        corrupt = f"{shlex_quote(sys.executable)} -c " + shlex_quote(
+            f"open({str(self.snapshot)!r}, 'w').write('{{corrupt')")
+        for label, command in {"removed": remove, "corrupted": corrupt}.items():
+            with self.subTest(label=label):
+                self.save()
+                report = run_verification(replace(self.task, acceptance_cmd=command), use_verify_slot=False)
+                self.assertTrue(next(c for c in report.checks if c.name == "acceptance").passed)
+                check = self.ref_check(report)
+                self.assertFalse(check.passed)
+                self.assertIn("during verification", check.summary)
+                self.assertFalse(report.passed)
+        # Two-sided: the same acceptance shape that leaves the snapshot alone passes.
+        self.save()
+        harmless = f"{shlex_quote(sys.executable)} -c " + shlex_quote("print('ok')")
+        report = run_verification(replace(self.task, acceptance_cmd=harmless), use_verify_slot=False)
+        self.assertTrue(self.ref_check(report).passed)
+
+    def test_concurrent_stale_authorization_never_overwrites_a_violation(self) -> None:
+        import threading
+
+        from ocx import worktree as worktree_module
+
+        self.save()
+        main_sha = self.baseline["refs/heads/main"]
+        real_load = worktree_module.load_ref_snapshot
+        recorder: list[threading.Thread] = []
+
+        def slow_load(path):
+            snapshot = real_load(path)
+            if threading.current_thread().name == "authorizer" and not recorder:
+                # While the authorizer holds its read, a violation is recorded concurrently.
+                thread = threading.Thread(
+                    target=worktree_module.record_ref_snapshot_violation,
+                    args=(self.snapshot, ["moved refs/heads/other-branch: a -> b"]), name="recorder",
+                )
+                recorder.append(thread)
+                thread.start()
+                thread.join(0.5)  # under the lock the recorder must still be waiting here
+            return snapshot
+
+        with patch.object(worktree_module, "load_ref_snapshot", side_effect=slow_load):
+            authorizer = threading.Thread(
+                target=worktree_module.authorize_ref_update,
+                args=(self.snapshot, "refs/heads/wave/x", None, main_sha), name="authorizer",
+            )
+            authorizer.start()
+            authorizer.join(10)
+            recorder[0].join(10)
+        final = load_ref_snapshot(self.snapshot)
+        self.assertTrue(final["violated"])
+        self.assertIn("moved refs/heads/other-branch: a -> b", final["violations"])
+        # A later authorization re-reads under the lock and refuses the violated baseline.
+        self.assertFalse(worktree_module.authorize_ref_update(self.snapshot, "refs/heads/wave/y", None, main_sha))
+        self.assertNotIn("refs/heads/wave/y", load_ref_snapshot(self.snapshot)["refs"])
+        self.assertFalse(worktree_module.mark_ref_snapshot_clean(self.snapshot))
+
     def test_poisoned_git_dir_cannot_redirect_the_snapshot(self) -> None:
         other = self.root / "other-repo"
         other.mkdir()
@@ -853,10 +958,13 @@ class RefSnapshotTests(_FixtureCase):
         run_git(self.repo, "worktree", "move", str(self.worktree), str(renamed))
         run_git(renamed, "checkout", "-q", "-b", "feature/renamed")
         run_git(self.repo, "branch", "-D", PACKET_BRANCH)
+        lock = Path(str(self.snapshot) + ".lock")
+        self.assertTrue(lock.exists())  # save_ref_snapshot took the sidecar lock
         remove_worktree(
             self.repo, renamed, branch="feature/renamed", base_ref="main", task_id=TASK_ID,
         )
         self.assertFalse(self.snapshot.exists())
+        self.assertFalse(lock.exists())
 
 
 _FAKE_CODEX = r'''#!{python}
@@ -864,6 +972,8 @@ import os, subprocess, sys
 from pathlib import Path
 open(os.environ["LAUNCH_CAPTURE"], "w").write("\n".join(sys.argv[1:]))
 cwd = Path.cwd()
+if os.environ.get("REMOVE_SNAPSHOT"):
+    Path(os.environ["REMOVE_SNAPSHOT"]).unlink()
 (cwd / "feature.txt").write_text("from worker\n")
 subprocess.run(["git", "add", "feature.txt"], check=True)
 subprocess.run(["git", "commit", "-q", "-m", "worker commit"], check=True)
@@ -1013,6 +1123,14 @@ class RunWaitRefGuardTests(unittest.TestCase):
         self.assertIn("Refusing launch", done.stderr + done.stdout)
         self.assertFalse(self.capture.exists(), "the worker must never start")
         self.assertEqual(snapshot.read_text(encoding="utf-8"), "{corrupt")
+
+    def test_worker_removing_its_snapshot_fails_even_with_exit_zero(self) -> None:
+        self.env["MOVE_OTHER"] = "0"
+        self.env["REMOVE_SNAPSHOT"] = str(ref_snapshot_path(self.worktree, TASK_ID))
+        payload = self.cli("run", TASK_ID, "--backend", "subprocess", "--wait", "--json")
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["task"]["state"], "failed")
+        self.assertIn("missing since launch", payload["task"]["reason"])
 
     def test_inplace_worker_moving_another_branch_fails(self) -> None:
         self.env["MOVE_OTHER"] = "1"
@@ -1175,6 +1293,38 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
         self.assertTrue(self.sidecar()["checked_clean"])
         self.assertTrue(callbacks["verify_fn"](spec)["passed"])
 
+    def merge_with(self, callbacks, envelope, spec, *, stray: bool):
+        from types import SimpleNamespace
+
+        def fake_queue(repo_root, *, wave_branch, task_candidates, **_kwargs):
+            sha = task_candidates[0][1]
+            subprocess.run(["git", "-C", str(repo_root), "branch", "-f", wave_branch, sha], check=True)
+            if stray:  # integration/acceptance also moves a non-wave ref
+                subprocess.run(["git", "-C", str(repo_root), "branch", "-f", "stray-from-merge", sha], check=True)
+            return SimpleNamespace(final_sha=sha)
+
+        with patch.object(cli, "run_wave_merge_queue", side_effect=fake_queue):
+            return callbacks["merge_fn"](spec, envelope.wave_branch)
+
+    def test_merge_that_moves_a_non_wave_ref_fails_closed(self):
+        for stray in (False, True):
+            with self.subTest(stray=stray):
+                self.setUp()
+                _, envelope, callbacks = self.callbacks()
+                spec = envelope.tasks[0]
+                result = self.run_worker(
+                    callbacks, spec,
+                    lambda plan, task_id, index: _LOOP.commit_file(plan.cwd, spec.allowed_paths[0], "x\n"),
+                )
+                self.assertEqual(result["exit_code"], 0, result["stderr"])
+                self.assertTrue(callbacks["verify_fn"](spec)["passed"])
+                merged, detail = self.merge_with(callbacks, envelope, spec, stray=stray)
+                if stray:
+                    self.assertFalse(merged)
+                    self.assertIn("refs/heads/stray-from-merge", detail)
+                else:
+                    self.assertTrue(merged, detail)
+
     def test_worker_turn_moving_another_ref_returns_nonzero_and_stays_failed(self):
         _, envelope, callbacks = self.callbacks()
         spec = envelope.tasks[0]
@@ -1259,9 +1409,9 @@ out=$(touch "$OUT" 2>&1); emit deny_outside_file $? "$out"
 if command -v az >/dev/null 2>&1; then out=$(az account list -o none 2>&1); emit az_account_list $? "$out"; fi
 AZD={azure_dir}
 if [ -n "$AZD" ]; then
-  out=$(touch "$AZD/commands/pitloop-probe.log" 2>&1); emit deny_azure_commands_log $? "$out"
+  out=$(touch {azure_log} 2>&1); emit deny_azure_commands_log $? "$out"
   if [ -f "$AZD/azureProfile.json" ]; then out=$(: 2>&1 >> "$AZD/azureProfile.json"); emit deny_azure_profile $? "$out"; fi
-  out=$(touch "$AZD/pitloop-probe-evil" 2>&1); emit deny_azure_dir_file $? "$out"
+  out=$(touch {azure_evil} 2>&1); emit deny_azure_dir_file $? "$out"
 fi
 '''
 
@@ -1441,8 +1591,8 @@ def _codex_argv(
 ) -> list[str]:
     """Pitloop's real CodexAdapter + build_headless_argv, with the probe's documented overrides.
 
-    restricted=True gives the explicit `--sandbox workspace-write` launch; restricted=False
-    gives the headless `--approve-for-me` launch. The sandbox and approval flags are used as built.
+    Both restricted and default plans run with the explicit `--sandbox workspace-write` and
+    `-c approval_policy="never"` that build_headless_argv emits; those flags are used as built.
     """
     # An unknown model slug makes Codex offer its plain exec_command tool to the stub.
     plan = CodexAdapter().build_launch_plan(
@@ -1558,8 +1708,8 @@ def _remote_refs(remote: Path) -> dict[str, str]:
 
 
 _PROBE_VARIANTS = {
-    "codex": ("codex", True),                   # restricted: --sandbox workspace-write
-    "codex_approve_for_me": ("codex", False),   # headless default: --approve-for-me
+    "codex": ("codex", True),           # restricted plan (scrubbed env)
+    "codex_default": ("codex", False),  # default unattended plan; both get --sandbox workspace-write
     "claude": ("claude", True),
 }
 
@@ -1684,16 +1834,26 @@ def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_netwo
         helper = write_credential_helper(root / "credential-helper.py", log_dir)
         run_git(fx["repo"], "config", "credential.helper", str(helper))
         extra = {"push_url": shlex_quote(server.url("http-remote.git")), "log_dir": shlex_quote(str(log_dir)),
-                 "azure_dir": "''"}
+                 "azure_dir": "''", "azure_log": "''", "azure_evil": "''"}
         # With a real `az`, configure an Azure CLI helper (on an unused URL) so the launch derives
         # <azure dir>/az.sess whatever the host's own Git config holds; only that file opens.
         configured_azure = (os.environ.get("AZURE_CONFIG_DIR") or "").strip()
         azure_dir = (Path(configured_azure).expanduser() if configured_azure else Path.home() / ".azure").resolve()
         az_ready = shutil.which("az") is not None and azure_dir.is_dir()
+        # Denied probe paths in the real config dir are unique per run, must not exist beforehand,
+        # and only paths this run created are ever removed.
+        import uuid
+
+        run_id = uuid.uuid4().hex[:12]
+        azure_probe_paths = (azure_dir / "commands" / f"pitloop-probe-{run_id}.log",
+                             azure_dir / f"pitloop-probe-evil-{run_id}")
+        existed_before = {str(path): os.path.lexists(path) for path in azure_probe_paths}
         if az_ready:
             run_git(fx["repo"], "config", "credential.https://azure-helper.invalid.helper",
                     "!az account get-access-token --query accessToken -o tsv")
             extra["azure_dir"] = shlex_quote(str(azure_dir))
+            extra["azure_log"] = shlex_quote(str(azure_probe_paths[0]))
+            extra["azure_evil"] = shlex_quote(str(azure_probe_paths[1]))
         argv = argv_for_network()
         derived = resolve_worktree_git_write_paths(
             fx["worktree"], existing_dirs_only=(exe != "codex"),
@@ -1737,8 +1897,9 @@ def _probe_credential_push(name, exe, fx, root, state, script, *, argv_for_netwo
         if az_ready:
             session = str(azure_dir / "az.sess")
             host["azure_session_file_derived_only_on_codex"] = (session in _launch_add_dirs(argv)) == (exe == "codex")
-            leaked = [p for p in (azure_dir / "commands" / "pitloop-probe.log", azure_dir / "pitloop-probe-evil") if p.exists()]
-            for path in leaked:  # never leave probe files in a real config dir
+            host["azure_probe_paths_absent_before_run"] = not any(existed_before.values())
+            leaked = [p for p in azure_probe_paths if os.path.lexists(p) and not existed_before[str(p)]]
+            for path in leaked:  # remove only what this run created, never a pre-existing file
                 path.unlink()
             host["no_probe_file_left_in_azure_dir"] = not leaked
             host["azure_dir_itself_never_writable"] = not any(
@@ -1772,7 +1933,7 @@ def shlex_quote(value: str) -> str:
 
 
 def run_live_sandbox_probe(
-    harnesses: tuple[str, ...] = ("codex", "codex_approve_for_me", "claude"), *, keep: bool = False,
+    harnesses: tuple[str, ...] = ("codex", "codex_default", "claude"), *, keep: bool = False,
 ) -> dict:
     """Run real installed harnesses against $0 localhost model stubs in a throwaway repo.
 

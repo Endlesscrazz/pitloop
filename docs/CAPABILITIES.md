@@ -47,7 +47,10 @@ The one exception is the unattended loop's own work: a sibling task's branch, it
 The loop records each exact `ref: old -> new` change it made in the other tasks' baselines.
 Synchronous turns (`run --wait`, in-place runs, autofix repairs, loop workers) are judged as soon as the worker exits.
 A turn that added, deleted or moved a non-packet local ref marks the baseline violated, and that attempt then fails for good.
-Stage 1 verification checks refs after acceptance and lint. It fails closed on a recorded violation, a changed ref, or an unreadable baseline.
+Stage 1 verification loads the baseline before acceptance and lint and checks refs after them.
+It fails closed on a recorded violation, a changed ref, or a baseline that is unreadable, removed or changed.
+A launch also refuses to start when it cannot tell whether the repository is Git, and every baseline update holds a file lock.
+A loop merge fails when integration moves any local ref other than the wave branch.
 `build_worker_env` also sets two non-secret switches, `AZURE_LOGGING_ENABLE_LOG_FILE=false` and `AZURE_CORE_COLLECT_TELEMETRY=false`.
 They stop CLI-backed Git credential helpers from writing command logs under `$HOME`, so pushes work while `$HOME` stays read-only and no credential or token cache becomes writable.
 When a repo configures an Azure CLI credential helper, Codex launches also derive the single `<azure config dir>/az.sess` file, and the config dir, `commands/` and credential or profile files stay read-only.
@@ -57,8 +60,8 @@ When a repo configures an Azure CLI credential helper, Codex launches also deriv
   The live probe without the derived paths also passed `git add`. Claude Code already lets the worktree write its own index.
   So a Claude hand-revert proves nothing; the required negative control is on Codex.
 - Codex: **tested**. Offline argv tests cover this. The live local-stub probe passed with the production argv (codex-cli 0.177.3, macOS Seatbelt, 2026-12-13).
-  It ran both modes: restricted `--sandbox workspace-write` with `approval_policy="never"`, and headless `--approve-for-me`.
-  codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), so Pitloop never sends both.
+  Restricted and default unattended plans both run with an explicit `--sandbox workspace-write` and `approval_policy="never"`.
+  codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), so Pitloop never sends `--approve-for-me`.
   The probe deleted a `refs/preflight/<id>` ref, which takes `packed-refs.lock`.
   Without the derived `--add-dir` paths, both modes fail: `index.lock: Operation not permitted`, exit 128.
 - Antigravity (agy): **unknown**. Only the `--add-dir` argv is unit-tested. Live sandbox execution needs credentials and is unverified.
