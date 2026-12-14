@@ -191,7 +191,8 @@ def attribute_fold_churn(
 
         introduction = "unknown"
         before, after = (behavioral_comparisons or {}).get(finding_id, (None, None))
-        if novelty == "repeat_fingerprint" or (before is False and after is False):
+        # Fingerprints set report_novelty only; introduction needs comparable behavioral evidence.
+        if before is False and after is False:
             introduction = "persistent"
         elif before is True and after is False:
             introduction = "introduced"

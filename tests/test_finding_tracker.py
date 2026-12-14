@@ -131,7 +131,7 @@ class GitAttributionTests(unittest.TestCase):
         self.change("module.py")
         head = self.commit("fold")
         controls = {
-            "Count is too low": ("repeat_fingerprint", "persistent"),
+            "Count is too low": ("repeat_fingerprint", "unknown"),
             "Incorrect total": ("newly_reported", "unknown"),  # persistent_reworded
             "Incorrect sum": ("newly_reported", "persistent"),
             "Empty input crashes": ("newly_reported", "introduced"),
@@ -158,6 +158,35 @@ class GitAttributionTests(unittest.TestCase):
                 with self.subTest(title=title, base=base):
                     expected = controls[title] if base == self.base else ("unknown", "unknown")
                     self.assertEqual(evidence, [*expected, 1, "passed", 1, "fold_induced_churn"])
+
+    def test_reused_title_fingerprint_never_overrides_behavioral_replay(self):
+        # report_novelty comes only from baseline fingerprints; observed_introduction only from (before, after).
+        states = {"replayed_regression": (True, False), "no_comparison": None, "persistent": (False, False)}
+        controls = {}
+        for same_title in (False, True):
+            for state, probe in states.items():
+                title = f"{'Reused' if same_title else 'Fresh'} title {state}"
+                expected_novelty = "repeat_fingerprint" if same_title else "newly_reported"
+                expected_intro = {"replayed_regression": "introduced", "no_comparison": "unknown", "persistent": "persistent"}[state]
+                controls[title] = (probe, expected_novelty, expected_intro)
+        reused = [title for title in controls if title.startswith("Reused")]
+        save_critic_review(self.connection, report(*(finding(title=title) for title in reused), head=self.base))
+        self.change("module.py")
+        head = self.commit("fold")
+        save_critic_review(self.connection, replace(
+            report(*(finding(title=title) for title in controls), head=head), round_num=2))
+        self.assertEqual(len(controls), 6)
+        ids = dict(self.connection.execute("SELECT title, finding_id FROM critic_findings WHERE round_num=2"))
+        probes = {ids[title]: probe for title, (probe, _, _) in controls.items() if probe is not None}
+        attribute_fold_churn(self.connection, self.root, "demo", "task",
+                             prev_head_sha=self.base, curr_head_sha=head, round_num=2,
+                             behavioral_comparisons=probes)
+        rows = {title: (novelty, intro) for title, novelty, intro in self.connection.execute(
+            "SELECT title, report_novelty, observed_introduction FROM fold_evidence JOIN critic_findings USING(finding_id)")}
+        self.assertEqual(len(rows), 6)
+        for title, (_, novelty, intro) in controls.items():
+            with self.subTest(title=title):
+                self.assertEqual(rows[title], (novelty, intro))
 
     def test_fold_proximity_round_scope_and_git_errors(self):
         r = report(finding(line=25), finding(line=26), finding(line=None), head=self.base)
