@@ -1088,6 +1088,97 @@ def _resolve_project_scope(
     return mode, tuple(walls)
 
 
+def _ref_snapshot_prepare(
+    task: ManagedTask, worktree: Path, attempt_id: int, baseline_refs: Mapping[str, str] | None,
+) -> dict[str, Any] | None:
+    """Load and validate the ref baseline BEFORE acceptance and lint run.
+
+    Returns None when there is no sidecar and no explicit baseline (legacy tasks), else the
+    state `_ref_snapshot_finish` needs. A sidecar is always validated, even when an explicit
+    baseline (unit tests) is given; an unreadable, mismatched, or violated one fails closed.
+    """
+    from .worktree import WorktreeError, load_ref_snapshot, ref_snapshot_path
+
+    state: dict[str, Any] = {
+        "started": time.perf_counter(), "branch": str(task.branch or "").removeprefix("refs/heads/"),
+        "repo_root": Path(task.repo_root) if task.repo_root else worktree,
+        "expected": None, "path": None, "sidecar": None, "baseline": None, "failure": None,
+    }
+    expected = (task.project, task.task_id, int(attempt_id), state["branch"])
+    state["expected"] = expected
+    try:
+        path: Path | None = ref_snapshot_path(worktree, task.task_id)
+    except ValueError:
+        path = None
+    if path is not None and (path.exists() or path.is_symlink()):
+        state["path"] = path
+        try:
+            snapshot = load_ref_snapshot(path)
+        except WorktreeError as error:
+            state["failure"] = ("Ref snapshot is unreadable or invalid (fail closed).", str(error))
+            return state
+        failure = _ref_snapshot_problem(snapshot, expected)
+        if failure is not None:
+            state["failure"] = failure
+            return state
+        state["sidecar"] = snapshot
+        state["baseline"] = dict(snapshot["refs"]) if baseline_refs is None else dict(baseline_refs)
+        return state
+    if baseline_refs is None:
+        return None
+    state["baseline"] = dict(baseline_refs)
+    return state
+
+
+def _ref_snapshot_problem(snapshot: Mapping[str, Any], expected: tuple) -> tuple[str, str] | None:
+    identity = (snapshot["project"], snapshot["task_id"], snapshot["attempt_id"], snapshot["packet_branch"])
+    if identity != expected:
+        return ("Ref snapshot belongs to another task, attempt, or branch (fail closed).",
+                f"snapshot={identity} task={expected}")
+    if snapshot["violated"]:
+        # Permanent for this attempt, even if the ref was later moved back.
+        return ("A worker turn moved non-packet local Git ref(s) (recorded; fail closed).",
+                "\n".join(snapshot["violations"]))
+    return None
+
+
+def _ref_snapshot_finish(state: dict[str, Any]) -> CheckResult:
+    """AFTER acceptance and lint: the sidecar must still be there and unchanged, and refs must match."""
+    from .worktree import WorktreeError, check_non_packet_refs_unchanged, load_ref_snapshot
+
+    def result(passed: bool, summary: str, detail: str = "") -> CheckResult:
+        return CheckResult(
+            name="ref_snapshot", passed=passed, command="git for-each-ref",
+            exit_code=0 if passed else 1, duration_sec=time.perf_counter() - state["started"],
+            summary=summary, output_excerpt=_excerpt(detail),
+        )
+
+    if state["failure"] is not None:
+        return result(False, *state["failure"])
+    path = state["path"]
+    if path is not None:
+        if not (path.exists() or path.is_symlink()):
+            return result(False, "Ref snapshot disappeared during verification (fail closed).", str(path))
+        try:
+            again = load_ref_snapshot(path)
+        except WorktreeError as error:
+            return result(False, "Ref snapshot became unreadable during verification (fail closed).", str(error))
+        failure = _ref_snapshot_problem(again, state["expected"])
+        if failure is not None:
+            return result(False, *failure)
+        if dict(again["refs"]) != dict(state["sidecar"]["refs"]):
+            return result(False, "Ref snapshot changed during verification (fail closed).", str(path))
+    try:
+        ok, violations = check_non_packet_refs_unchanged(state["repo_root"], state["branch"], state["baseline"])
+    except WorktreeError as error:
+        return result(False, "Cannot read local Git refs (fail closed).", str(error))
+    if ok:
+        return result(True, "Only the packet branch moved; other local refs are unchanged.")
+    return result(
+        False, f"{len(violations)} non-packet local Git ref(s) modified.", "\n".join(violations),
+    )
+
+
 def run_verification(
     task: ManagedTask, *, lint_cmd: str | None = None, allow_dirty: bool = False,
     base_override: str | None = None,
@@ -1114,12 +1205,15 @@ def run_verification(
     attempt_id: int | None = None,
     contract_fingerprint: str | None = None,
     contract_policy: Any = None,
+    baseline_refs: Mapping[str, str] | None = None,
 ) -> VerificationReport:
     """Check the committed task diff and fail if any required check fails.
 
     Check logs go to ``log_dir`` when given (created on demand); otherwise beside the worktree.
     ``attempt_id`` and ``contract_fingerprint`` bind the report to the contract captured
     before the run; relaxed flags are recorded so admission can refuse a weaker run.
+    ``baseline_refs`` (or the launch ref snapshot beside the worktree) adds a ``ref_snapshot``
+    check that fails when any non-packet local Git ref was added, deleted, or moved.
     """
     started = time.perf_counter()
     bound_attempt = int(attempt_id if attempt_id is not None else (getattr(task, "attempt_id", 1) or 1))
@@ -1222,6 +1316,8 @@ def run_verification(
             output_excerpt=_excerpt("\n".join(test_integrity_violations)),
         ))
 
+    ref_state = _ref_snapshot_prepare(task, worktree, bound_attempt, baseline_refs)
+
     effective_acceptance = (
         fast_acceptance_cmd
         if (fast_acceptance_cmd and fast_acceptance_cmd.strip())
@@ -1261,6 +1357,10 @@ def run_verification(
             "lint", lint_cmd, worktree, timeout_sec=timeout_sec, runner=runner, log_path=lint_log,
             repo_key=task_repo_key, port_offset=task_port_offset,
         ))
+    # Checked after acceptance and lint (loaded before them), so refs those commands move, or a
+    # snapshot they remove or corrupt, are caught too.
+    if ref_state is not None:
+        checks.append(_ref_snapshot_finish(ref_state))
     patch_id = compute_patch_id(worktree, base_sha, head_sha) if include_patch_id else None
     from .admission import flags_are_strict, relaxed_check_flags
 

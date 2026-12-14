@@ -323,8 +323,10 @@ class SubprocessBackendTests(unittest.TestCase):
         argv = popen.call_args.args[0]
         self.assertEqual(argv[:2], ("codex", "exec"))
         self.assertNotIn("--full-auto", argv)
-        self.assertEqual(argv.count("--approve-for-me"), 1)
+        # The plan names its sandbox, so codex-cli must not also get --approve-for-me (it exits 2).
+        self.assertEqual(argv.count("--approve-for-me"), 0)
         self.assertEqual(argv.count("--sandbox"), 1)
+        self.assertIn('approval_policy="never"', argv)
         self.assertEqual(argv[-1], "Implement task-001.")
 
     def test_launch_os_errors_are_backend_errors(self):

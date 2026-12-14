@@ -27,10 +27,53 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [mid_turn_peer_delivery](#synchronous-delegation) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | [usage](../tests/test_tokens.py) | tested | tested | unknown | [tested](../tests/test_phase7_universal_harness.py) | unknown | unknown | unknown | unknown |
 | [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
+| [worktree_sandbox_git_writes](#worktree-sandbox-git-writes) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 
 Loop and recovery evidence covers simulated quota failover from Claude to Codex.
 [External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
 Usage covers log parsing. It gives no guarantee of complete cost data.
+
+## Worktree sandbox Git writes
+
+A linked worktree keeps its index and HEAD in `<common-dir>/worktrees/<name>`. It keeps shared objects and refs in `<common-dir>`.
+A sandbox that may write only the worktree cannot stage, commit or push there.
+Restricted launches now add the paths that [`resolve_worktree_git_write_paths`](../src/ocx/worktree.py) derives from Git at launch.
+These are the worktree's Git dir and the shared `objects`, `refs` and `logs`. Codex also gets the `packed-refs` files.
+The common dir, its `config` and `hooks`, and sibling worktree Git dirs stay read-only.
+Write access to `refs` lets a worker move other local branches.
+So every launch saves a ref baseline beside (outside) the worktree. A launch that cannot save or read it is refused.
+The baseline of an attempt never changes, so a ref moved between turns still fails.
+The one exception is the unattended loop's own work: a sibling task's branch, its clean worker commits, and the wave branch.
+The loop records each exact `ref: old -> new` change it made in the other tasks' baselines.
+Synchronous turns (`run --wait`, in-place runs, autofix repairs, loop workers) are judged as soon as the worker exits.
+A turn that added, deleted or moved a non-packet local ref marks the baseline violated, and that attempt then fails for good.
+Stage 1 verification loads the baseline before acceptance and lint and checks refs after them.
+It fails closed on a recorded violation, a changed ref, or a baseline that is unreadable, removed or changed.
+A launch also refuses to start when it cannot tell whether the repository is Git, and every baseline update holds a file lock.
+A loop merge fails when integration moves any local ref other than the wave branch.
+`build_worker_env` also sets two non-secret switches, `AZURE_LOGGING_ENABLE_LOG_FILE=false` and `AZURE_CORE_COLLECT_TELEMETRY=false`.
+They stop CLI-backed Git credential helpers from writing command logs under `$HOME`, so pushes work while `$HOME` stays read-only and no credential or token cache becomes writable.
+When a repo configures an Azure CLI credential helper, Codex launches also derive the single `<azure config dir>/az.sess` file, and the config dir, `commands/` and credential or profile files stay read-only.
+
+- Claude Code: **tested**. [Offline argv tests](../tests/test_worktree_sandbox_git_writes.py) cover this.
+  The live local-stub probe passed with `sandbox.enabled=true` (Claude Code 2.1.346 (Claude Code), macOS Seatbelt, 2026-12-13).
+  The live probe without the derived paths also passed `git add`. Claude Code already lets the worktree write its own index.
+  So a Claude hand-revert proves nothing; the required negative control is on Codex.
+- Codex: **tested**. Offline argv tests cover this. The live local-stub probe passed with the production argv (codex-cli 0.177.3, macOS Seatbelt, 2026-12-13).
+  Restricted and default unattended plans both run with an explicit `--sandbox workspace-write` and `approval_policy="never"`.
+  codex-cli refuses `--sandbox` together with `--approve-for-me` (exit 2), so Pitloop never sends `--approve-for-me`.
+  The probe deleted a `refs/preflight/<id>` ref, which takes `packed-refs.lock`.
+  Without the derived `--add-dir` paths, both modes fail: `index.lock: Operation not permitted`, exit 128.
+- Antigravity (agy): **unknown**. Only the `--add-dir` argv is unit-tested. Live sandbox execution needs credentials and is unverified.
+- Gemini CLI: **unknown**. Only the `--include-directories` argv is unit-tested. Live sandbox execution is unverified.
+- Bundled manifests (Aider, OpenCode, Goose, Ollama): **unknown**.
+
+The probe uses $0 localhost model stubs and a throwaway repo under the home directory (outside `/tmp` and `$TMPDIR`).
+Run it with `PYTHONPATH=src python3 -B tests/test_worktree_sandbox_git_writes.py --live-probe`.
+It prints pass or fail JSON per harness and marks agy and gemini `unverified_live`.
+Its local bare remote is one extra writable dir and stands in for a network push target.
+A second phase pushes over authenticated localhost HTTP through a CLI-like credential helper, with no extra writable dir.
+Only that phase allows localhost network. Without the log-file switch the push fails with `Operation not permitted` (exit 128).
 
 ## Reviewer independence
 

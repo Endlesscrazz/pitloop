@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import fnmatch
+import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
+import threading
 from typing import Any
+
+try:  # snapshot sidecar lock (POSIX); other hosts rely on the atomic replace alone
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None
 
 from .contracts import validate_task_id
 from .worktree_provisioner import (
@@ -31,12 +40,13 @@ class WorktreeError(RuntimeError):
 
 def _git(
     repo_root: Path, *arguments: str, allowed_codes: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repo_root), *arguments]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=False,
+            check=False, env=None if env is None else dict(env),
         )
     except OSError as error:
         raise WorktreeError(command, str(error)) from error
@@ -311,7 +321,7 @@ def _branch_delete_flag(
 def remove_worktree(
     repo_root: Path, worktree_path: Path, *, branch: str | None = None,
     base_ref: str = "main", force: bool = False, delete_branch: bool = True,
-    strict_base_ref: bool = False,
+    strict_base_ref: bool = False, task_id: str | None = None,
 ) -> dict[str, Any]:
     checked = check_worktree_removable(
         repo_root,
@@ -330,12 +340,14 @@ def remove_worktree(
     if path_exists:
         _git(repo_root, *remove_arguments)
     sidecar_name = worktree_path.name
-    if branch and branch.startswith("ocx/"):
+    if task_id is not None:
+        sidecar_name = validate_task_id(task_id)
+    elif branch and branch.startswith("ocx/"):
         try:
             sidecar_name = validate_task_id(branch[4:])
         except ValueError:
             pass
-    for suffix in (".ocx.json", ".prompt.md", ".receipt.json"):
+    for suffix in (".ocx.json", ".prompt.md", ".receipt.json", REF_SNAPSHOT_SUFFIX, REF_SNAPSHOT_SUFFIX + ".lock"):
         sidecar = worktree_path.parent / f"{sidecar_name}{suffix}"
         try:
             sidecar.unlink(missing_ok=True)
@@ -580,3 +592,409 @@ def list_worktrees(repo_root: Path) -> list[dict[str, str]]:
     if record:
         worktrees.append(record)
     return worktrees
+
+
+# --- Sandboxed worktree Git writes -------------------------------------------------------
+
+REF_SNAPSHOT_SUFFIX = ".refs-snapshot.json"
+_REF_SNAPSHOT_VERSION = 1
+
+
+GIT_LOCATION_OVERRIDES = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+})
+
+
+def _git_location_free_env() -> dict[str, str]:
+    """The current environment without Git location overrides, so Git reads the real repository."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION_OVERRIDES}
+
+
+_AZURE_CLI_HELPER = re.compile(r"\baz\b|azure-cli|az-credential", re.IGNORECASE)
+
+
+def resolve_credential_helper_write_paths(
+    worktree_path: Path | str, *, existing_dirs_only: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return the single file a CLI-backed Git credential helper must rewrite inside a sandbox.
+
+    Only an Azure CLI helper qualifies: on startup the Azure CLI rewrites `<config dir>/az.sess`
+    when it is older than an hour, and fails without it. So when a configured
+    `credential[.<url>].helper` invokes the Azure CLI and the config dir exists, this returns
+    `(<config dir>/az.sess,)` and nothing else: never the config dir itself, `commands/`,
+    `azureProfile.json`, or token caches. `existing_dirs_only` returns () because a single
+    file is never opened as a directory. The config dir comes from AZURE_CONFIG_DIR in `env`
+    (default: the process environment), else `~/.azure`.
+    """
+    if existing_dirs_only:
+        return ()
+    try:
+        root = Path(worktree_path)
+        if not root.is_dir():
+            return ()
+        result = subprocess.run(
+            ["git", "-C", str(root), "config", "--get-regexp", r"^credential(\..+)?\.helper$"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=_git_location_free_env(), timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if result.returncode != 0:
+        return ()
+    helpers = [line.partition(" ")[2] for line in result.stdout.splitlines()]
+    if not any(_AZURE_CLI_HELPER.search(helper) for helper in helpers):
+        return ()
+    source = os.environ if env is None else env
+    configured = (source.get("AZURE_CONFIG_DIR") or "").strip()
+    try:
+        home = Path(source["HOME"]) if source.get("HOME") else Path.home()
+        azure_dir = Path(configured).expanduser() if configured else home / ".azure"
+        if not azure_dir.is_dir():
+            return ()
+        return (str(azure_dir.resolve() / "az.sess"),)
+    except (OSError, RuntimeError):
+        return ()
+
+
+def _rev_parse_path(worktree_path: Path, flag: str) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(worktree_path), "rev-parse", flag],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=_git_location_free_env(), timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.strip()
+    if result.returncode != 0 or not value:
+        return None
+    path = Path(value)
+    # Older Git prints --git-common-dir relative to the directory it ran in.
+    return (path if path.is_absolute() else worktree_path / path).resolve()
+
+
+def resolve_worktree_git_write_paths(
+    worktree_path: Path | str, *, include_packed_refs_locks: bool = True,
+    existing_dirs_only: bool = False,
+) -> tuple[str, ...]:
+    """Return the narrow Git paths a sandboxed worker needs to commit and push in a linked worktree.
+
+    The paths come from Git at call time (`rev-parse --absolute-git-dir` and
+    `--git-common-dir`); nothing is hard-coded. The list holds the worktree's own Git
+    directory and the shared `objects`, `refs` and `logs` (plus the `packed-refs` files
+    unless `existing_dirs_only`), plus the single `az.sess` file when an Azure CLI credential
+    helper is configured (see `resolve_credential_helper_write_paths`). It never holds the common directory itself, its
+    `config`, its `hooks`, or any sibling worktree's Git directory. A primary checkout
+    (Git dir equals common dir), a missing path, or a non-Git path returns ().
+    """
+    try:
+        root = Path(worktree_path)
+        if not root.is_dir():
+            return ()
+        root = root.resolve()
+    except OSError:
+        return ()
+    git_dir = _rev_parse_path(root, "--absolute-git-dir")
+    common_dir = _rev_parse_path(root, "--git-common-dir")
+    if git_dir is None or common_dir is None or git_dir == common_dir:
+        return ()
+    candidates = [git_dir, common_dir / "objects", common_dir / "refs", common_dir / "logs"]
+    if include_packed_refs_locks and not existing_dirs_only:
+        candidates.extend(
+            common_dir / name for name in ("packed-refs", "packed-refs.lock", "packed-refs.new")
+        )
+        # A configured Azure CLI credential helper also needs its single session file.
+        candidates.extend(Path(path) for path in resolve_credential_helper_write_paths(root))
+    if existing_dirs_only:
+        candidates = [path for path in candidates if path.is_dir()]
+    forbidden = {common_dir, common_dir / "config", common_dir / "hooks", common_dir / "worktrees"}
+    paths: list[str] = []
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in forbidden or str(resolved) in paths:
+            continue
+        paths.append(str(resolved))
+    return tuple(paths)
+
+
+def is_git_repository(path: Path | str) -> bool:
+    """True when `path` is inside a Git repository (Git location overrides ignored).
+
+    False only when the path does not exist, or `git rev-parse --git-dir` exits 128 saying
+    "not a git repository". Anything else (timeout, OSError, permission error, another exit)
+    raises WorktreeError, so callers fail closed instead of treating the path as non-Git.
+    """
+    command = ["git", "-C", str(path), "rev-parse", "--git-dir"]
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:  # EIO, EACCES, ...: never read as "not a repository"
+        raise WorktreeError(command, f"Cannot inspect the repository path: {error}") from error
+    try:
+        env = {**_git_location_free_env(), "LC_ALL": "C", "LANGUAGE": "C"}
+        result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise WorktreeError(command, f"Timed out checking for a Git repository: {error}") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise WorktreeError(command, f"Cannot check for a Git repository: {error}") from error
+    if result.returncode == 0:
+        return True
+    if result.returncode == 128 and "not a git repository" in (result.stderr or "").lower():
+        return False
+    raise WorktreeError(command, result.stderr or result.stdout or f"exit {result.returncode}")
+
+
+def _packet_ref(packet_branch: str) -> str:
+    return f"refs/heads/{_normalize_branch(str(packet_branch))}"
+
+
+def snapshot_non_packet_refs(repo_root: Path | str, packet_branch: str) -> dict[str, str]:
+    """Every local ref and its object, except remote-tracking refs and the packet branch."""
+    output = _git(
+        Path(repo_root), "for-each-ref", "--format=%(refname)%09%(objectname)",
+        env=_git_location_free_env(),
+    ).stdout
+    packet = _packet_ref(packet_branch)
+    refs: dict[str, str] = {}
+    for line in output.splitlines():
+        name, _, sha = line.partition("\t")
+        name, sha = name.strip(), sha.strip()
+        if not name or name == packet or name.startswith("refs/remotes/"):
+            continue
+        refs[name] = sha
+    return refs
+
+
+def check_non_packet_refs_unchanged(
+    repo_root: Path | str, packet_branch: str, baseline_refs: Mapping[str, str],
+) -> tuple[bool, list[str]]:
+    """Compare current non-packet local refs with a baseline; list every added, deleted or moved ref."""
+    current = snapshot_non_packet_refs(repo_root, packet_branch)
+    baseline = dict(baseline_refs)
+    if current == baseline:
+        return True, []
+    violations: list[str] = []
+    for name in sorted(set(baseline) | set(current)):
+        before, after = baseline.get(name), current.get(name)
+        if before == after:
+            continue
+        if before is None:
+            violations.append(f"added {name}: (none) -> {after}")
+        elif after is None:
+            violations.append(f"deleted {name}: {before} -> (none)")
+        else:
+            violations.append(f"moved {name}: {before} -> {after}")
+    return False, violations
+
+
+def ref_snapshot_path(worktree_path: Path | str, task_id: str) -> Path:
+    """The launch ref baseline lives beside (outside) the worktree so the worker cannot edit it."""
+    validate_task_id(task_id)
+    return Path(os.path.abspath(worktree_path)).parent / f"{task_id}{REF_SNAPSHOT_SUFFIX}"
+
+
+_SNAPSHOT_LOCKS = threading.local()
+
+
+@contextlib.contextmanager
+def ref_snapshot_lock(snapshot_path: Path | str) -> Iterator[None]:
+    """Exclusive lock on `<snapshot_path>.lock` for every snapshot read-modify-write.
+
+    Re-entrant within one thread (an outer holder may call helpers that lock again). Where
+    fcntl is unavailable (non-POSIX), it degrades to the atomic replace alone.
+    """
+    key = str(Path(os.path.abspath(snapshot_path)))
+    held = getattr(_SNAPSHOT_LOCKS, "held", None)
+    if held is None:
+        held = _SNAPSHOT_LOCKS.held = {}
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    lock_path = Path(key + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+", encoding="utf-8")
+    except OSError as error:
+        raise WorktreeError(["ref-snapshot-lock", str(lock_path)], str(error)) from error
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def save_ref_snapshot(
+    snapshot_path: Path, *, project: str, task_id: str, attempt_id: int,
+    packet_branch: str, refs: Mapping[str, str], violated: bool = False,
+    violations: Sequence[str] = (), checked_clean: bool = False,
+) -> None:
+    """Write the baseline atomically (temp file in the same directory, then os.replace).
+
+    `violated` and `violations` record a synchronous turn that moved a non-packet ref; such a
+    record is permanent for its attempt. `checked_clean` records a turn that ended with no
+    violation. Holds the sidecar lock (see `ref_snapshot_lock`).
+    """
+    if violated and checked_clean:
+        raise WorktreeError(["save_ref_snapshot", str(snapshot_path)], "A violated snapshot cannot be clean")
+    with ref_snapshot_lock(snapshot_path):
+        _write_ref_snapshot(
+            Path(snapshot_path), project=project, task_id=task_id, attempt_id=attempt_id,
+            packet_branch=packet_branch, refs=refs, violated=violated, violations=violations,
+            checked_clean=checked_clean,
+        )
+
+
+def _write_ref_snapshot(
+    snapshot_path: Path, *, project: str, task_id: str, attempt_id: int, packet_branch: str,
+    refs: Mapping[str, str], violated: bool, violations: Sequence[str], checked_clean: bool,
+) -> None:
+    body = {
+        "version": _REF_SNAPSHOT_VERSION,
+        "project": str(project),
+        "task_id": str(task_id),
+        "attempt_id": int(attempt_id),
+        "packet_branch": _normalize_branch(str(packet_branch)),
+        "refs": {str(name): str(sha) for name, sha in sorted(refs.items())},
+        "violated": bool(violated),
+        "violations": [str(line) for line in violations],
+        "checked_clean": bool(checked_clean),
+    }
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=snapshot_path.parent,
+            prefix=f".{snapshot_path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(body, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, snapshot_path)
+        tmp_path = None
+    except OSError as error:
+        raise WorktreeError(["save_ref_snapshot", str(snapshot_path)], str(error)) from error
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def load_ref_snapshot(snapshot_path: Path) -> dict[str, Any]:
+    """Read and validate a baseline; any unreadable or malformed file raises WorktreeError."""
+    command = ["load_ref_snapshot", str(snapshot_path)]
+    try:
+        data = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise WorktreeError(command, f"Unreadable ref snapshot: {error}") from error
+    if not isinstance(data, dict):
+        raise WorktreeError(command, "Ref snapshot is not a JSON object")
+    for key in ("project", "task_id", "packet_branch"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise WorktreeError(command, f"Ref snapshot field {key!r} is missing or invalid")
+    attempt = data.get("attempt_id")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise WorktreeError(command, "Ref snapshot field 'attempt_id' is missing or invalid")
+    refs = data.get("refs")
+    if not isinstance(refs, dict) or not all(
+        isinstance(name, str) and name.startswith("refs/") and isinstance(sha, str)
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+        for name, sha in refs.items()
+    ):
+        raise WorktreeError(command, "Ref snapshot field 'refs' is missing or invalid")
+    violated = data.get("violated", False)
+    checked_clean = data.get("checked_clean", False)
+    violations = data.get("violations", [])
+    if not isinstance(violated, bool) or not isinstance(checked_clean, bool):
+        raise WorktreeError(command, "Ref snapshot fields 'violated' and 'checked_clean' must be booleans")
+    if violated and checked_clean:
+        raise WorktreeError(command, "Ref snapshot cannot be both violated and checked clean")
+    if not isinstance(violations, list) or not all(isinstance(line, str) for line in violations):
+        raise WorktreeError(command, "Ref snapshot field 'violations' is invalid")
+    if violated and not violations:
+        raise WorktreeError(command, "Violated ref snapshot lists no violations")
+    return {
+        **data, "refs": dict(refs), "violated": violated, "checked_clean": checked_clean,
+        "violations": list(violations),
+    }
+
+
+def authorize_ref_update(
+    snapshot_path: Path, ref_name: str, old_sha: str | None, new_sha: str | None,
+) -> bool:
+    """Record one orchestrator-made ref change (`old_sha -> new_sha`) in a launch baseline.
+
+    Only Pitloop's own loop orchestration calls this, for the exact refs it moves. The
+    baseline is changed only when it is readable, carries no recorded violation, does not
+    belong to that ref's own packet branch, and still holds `old_sha` for the ref (None means
+    absent); otherwise it stays as it is, so the change fails closed. `new_sha` None deletes.
+    Returns whether the baseline was updated.
+    """
+    snapshot_path = Path(snapshot_path)
+    if not (snapshot_path.exists() or snapshot_path.is_symlink()):
+        return False
+    with ref_snapshot_lock(snapshot_path):
+        # Re-read inside the lock: a violation recorded meanwhile is never overwritten.
+        try:
+            snapshot = load_ref_snapshot(snapshot_path)
+        except WorktreeError:
+            return False
+        if snapshot["violated"] or ref_name == _packet_ref(snapshot["packet_branch"]):
+            return False
+        refs = dict(snapshot["refs"])
+        if refs.get(ref_name) != old_sha:
+            return False
+        if new_sha is None:
+            refs.pop(ref_name, None)
+        else:
+            refs[ref_name] = new_sha
+        _rewrite_ref_snapshot(snapshot_path, snapshot, refs=refs)
+    return True
+
+
+def _rewrite_ref_snapshot(snapshot_path: Path, snapshot: Mapping[str, Any], **changes: Any) -> None:
+    fields = {
+        "project": snapshot["project"], "task_id": snapshot["task_id"],
+        "attempt_id": snapshot["attempt_id"], "packet_branch": snapshot["packet_branch"],
+        "refs": snapshot["refs"], "violated": snapshot["violated"],
+        "violations": snapshot["violations"], "checked_clean": snapshot["checked_clean"],
+    }
+    fields.update(changes)
+    _write_ref_snapshot(snapshot_path, **fields)
+
+
+def record_ref_snapshot_violation(snapshot_path: Path, violations: Sequence[str]) -> None:
+    """Mark a baseline violated (permanent for its attempt); re-read under the lock."""
+    if not violations:
+        raise WorktreeError(["record_ref_snapshot_violation", str(snapshot_path)], "No violations given")
+    with ref_snapshot_lock(snapshot_path):
+        snapshot = load_ref_snapshot(snapshot_path)
+        merged = list(snapshot["violations"]) + [line for line in violations if line not in snapshot["violations"]]
+        _rewrite_ref_snapshot(Path(snapshot_path), snapshot, violated=True, violations=merged, checked_clean=False)
+
+
+def mark_ref_snapshot_clean(snapshot_path: Path) -> bool:
+    """Mark the last synchronous turn clean unless a violation is recorded; re-read under the lock."""
+    with ref_snapshot_lock(snapshot_path):
+        snapshot = load_ref_snapshot(snapshot_path)
+        if snapshot["violated"]:
+            return False
+        _rewrite_ref_snapshot(Path(snapshot_path), snapshot, checked_clean=True)
+    return True

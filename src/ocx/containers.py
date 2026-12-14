@@ -19,6 +19,7 @@ from typing import Any
 import unicodedata
 import uuid
 
+from .adapters import codex_unattended_policy_args
 from .backends import BackendError, RuntimeBackend
 from .harnesses import build_registry
 from .schema import BackendHandle, ContainerSpec, LaunchPlan, SQLITE_DDL, default_db_path
@@ -100,6 +101,36 @@ def _is_plan_restricted(plan: LaunchPlan) -> bool:
     )
 
 
+def _drop_host_dir_pairs(
+    tokens: list[str], flag: str, workdir: str, *, variadic: bool = False,
+) -> list[str]:
+    """Drop `<flag> <path>` values naming host paths outside the container workdir.
+
+    With `variadic` (Claude Code's `--add-dir <dirs...>`) every following non-option
+    token belongs to the flag; the flag itself goes when none of its values remain.
+    """
+    def inside(value: str) -> bool:
+        return not os.path.isabs(value) or value == workdir or value.startswith(workdir.rstrip("/") + "/")
+
+    kept: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == flag and idx + 1 < len(tokens):
+            end = idx + 2
+            if variadic:
+                while end < len(tokens) and not tokens[end].startswith("-"):
+                    end += 1
+            values = [value for value in tokens[idx + 1:end] if inside(value)]
+            if values:
+                kept.extend((tok, *values))
+            idx = end
+            continue
+        kept.append(tok)
+        idx += 1
+    return kept
+
+
 def build_unattended_harness_argv(
     exe: str,
     raw_argv: list[str],
@@ -114,12 +145,15 @@ def build_unattended_harness_argv(
             rest and rest[-1].startswith("-") and "--" not in rest
             and (len(rest) < 2 or rest[-2] not in {
                 "--model", "--effort", "--permission-mode", "--permission-prompts", "--allowedTools",
+                "--add-dir",
             })
         ):
             rest.insert(len(rest) - 1, "--")
         has_perm = "--permission-mode" in rest
         has_prompts = "--permission-prompts" in rest
         has_tools = "--allowedTools" in rest
+        if in_container:
+            rest = _drop_host_dir_pairs(rest, "--add-dir", workdir, variadic=True)
         prefix = [raw_argv[0], "-p"]
         if not has_perm:
             prefix.extend(["--permission-mode", "acceptEdits" if restricted else "auto"])
@@ -136,19 +170,13 @@ def build_unattended_harness_argv(
         filtered: list[str] = []
         start_idx = 2 if (len(raw_argv) >= 2 and raw_argv[1] == "exec") else 1
         idx = start_idx
-        has_sandbox = False
-        has_approve = False
         has_cd = False
         while idx < len(raw_argv):
             tok = raw_argv[idx]
             if tok == "-c" and idx + 1 < len(raw_argv) and raw_argv[idx + 1].startswith("notify="):
                 idx += 2
                 continue
-            if tok in ("-s", "--sandbox"):
-                has_sandbox = True
-            elif tok == "--approve-for-me":
-                has_approve = True
-            elif tok in ("--cd", "-C") or tok.startswith("--cd=") or tok.startswith("-C="):
+            if tok in ("--cd", "-C") or tok.startswith("--cd=") or tok.startswith("-C="):
                 has_cd = True
             filtered.append(tok)
             idx += 1
@@ -157,17 +185,19 @@ def build_unattended_harness_argv(
             and "--" not in filtered
             and (len(filtered) < 2 or filtered[-2] not in {
                 "-m", "--model", "-s", "--sandbox", "-C", "--cd", "-c", "--config", "-p", "--profile",
+                "--add-dir",
             })
         ):
             filtered.insert(len(filtered) - 1, "--")
+        if in_container:
+            # Host Git paths mean nothing inside the container's standalone clone.
+            filtered = _drop_host_dir_pairs(filtered, "--add-dir", workdir)
         prefix = [raw_argv[0], "exec"]
-        if not has_sandbox:
-            prefix.extend(["--sandbox", "workspace-write"])
-        if not has_approve:
-            prefix.append("--approve-for-me")
         if not has_cd:
             prefix.extend(["--cd", workdir])
-        return [*prefix, *filtered]
+        # Never --sandbox together with --approve-for-me (codex-cli exits 2 on that pair).
+        filtered, added = codex_unattended_policy_args(filtered, workdir, add_git_dirs=not in_container)
+        return [*prefix, *added, *filtered]
 
     if exe == "gemini":
         rest: list[str] = []
@@ -198,6 +228,8 @@ def build_unattended_harness_argv(
             else:
                 rest.append(f"--prompt={tok}")
             idx += 1
+        if in_container:
+            rest = _drop_host_dir_pairs(rest, "--include-directories", workdir)
         sandbox = ["--sandbox"] if restricted and not in_container else []
         return [raw_argv[0], *sandbox, "--approval-mode", "auto_edit" if restricted else "yolo", *rest]
 
@@ -260,6 +292,8 @@ def build_unattended_harness_argv(
                 continue
             rest.append(tok)
             idx += 1
+        if in_container:
+            rest = _drop_host_dir_pairs(rest, "--add-dir", workdir)
         prefix = [raw_argv[0]] + ([] if has_inline_prompt else ["-p"])
         if not has_mode:
             prefix.extend(["--mode", "accept-edits" if restricted else "auto"])

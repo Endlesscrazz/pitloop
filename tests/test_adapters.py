@@ -16,6 +16,7 @@ from ocx.adapters import (
     DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     HarnessAdapter,
+    NON_SECRET_CLI_ENV_DEFAULTS,
     SAFE_ENV_PASSTHROUGH,
     SECRET_ENV_PATTERNS,
     build_headless_argv,
@@ -82,17 +83,24 @@ class HeadlessArgvTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
                 self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
 
-    def test_codex_headless_uses_exec_sandbox_and_approve_for_me(self):
+    def test_codex_headless_uses_exec_explicit_workspace_write_and_never_approval(self):
+        # The sandbox is always explicit; codex-cli refuses --approve-for-me beside --sandbox.
         plan = self.codex_plan()
         argv = build_headless_argv(plan)
-        self.assertEqual(argv[:5], ("codex", "exec", "--sandbox", "workspace-write", "--approve-for-me"))
+        self.assertEqual(argv[:6], (
+            "codex", "exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"',
+        ))
         self.assertNotIn("--full-auto", argv)
         self.assertIn("--cd", argv)
         self.assertEqual(argv[-1], "Do the task.")
         self.assertEqual(build_headless_argv(replace(plan, argv=argv)), argv)
         self.assertEqual(argv.count("exec"), 1)
         self.assertEqual(argv.count("--sandbox"), 1)
-        self.assertEqual(argv.count("--approve-for-me"), 1)
+        self.assertNotIn("--approve-for-me", argv)
+        stray = replace(plan, argv=("codex", "--approve-for-me", "Do the task."))
+        self.assertEqual(build_headless_argv(stray), (
+            "codex", "exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"', "Do the task.",
+        ))
         self.assertEqual(plan.argv[:2], ("codex", "--model"))
         self.assertNotIn("exec", plan.argv)
 
@@ -100,10 +108,28 @@ class HeadlessArgvTests(unittest.TestCase):
         base = self.codex_plan()
         restricted = replace(base, argv=("codex", "--sandbox", "read-only", "--full-auto", "Do the task."))
         argv = build_headless_argv(restricted)
-        self.assertEqual(argv, ("codex", "exec", "--approve-for-me", "--sandbox", "read-only", "Do the task."))
+        self.assertEqual(argv, (
+            "codex", "exec", "-c", 'approval_policy="never"', "--sandbox", "read-only", "Do the task.",
+        ))
+        self.assertEqual(build_headless_argv(replace(base, argv=argv)), argv)
         short = replace(base, argv=("codex", "-s", "read-only", "Do the task."))
         self.assertEqual(build_headless_argv(short).count("--sandbox"), 0)
         self.assertEqual(build_headless_argv(short).count("-s"), 1)
+        self.assertNotIn("--approve-for-me", build_headless_argv(short))
+        # A stray --approve-for-me next to an explicit sandbox is dropped; a set policy is kept.
+        both = replace(base, argv=(
+            "codex", "--sandbox", "workspace-write", "--approve-for-me",
+            "-c", 'approval_policy="on-request"', "Do the task.",
+        ))
+        argv = build_headless_argv(both)
+        self.assertNotIn("--approve-for-me", argv)
+        self.assertEqual(argv.count("-c"), 1)
+        self.assertIn('approval_policy="on-request"', argv)
+        bypass = replace(base, argv=("codex", "--dangerously-bypass-approvals-and-sandbox", "Do the task."))
+        self.assertEqual(
+            build_headless_argv(bypass),
+            ("codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "Do the task."),
+        )
 
     def test_other_commands_pass_through(self):
         base = self.claude_plan()
@@ -127,6 +153,7 @@ class WorkerEnvironmentTests(unittest.TestCase):
             "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
             "OCX_TASK_ID": "task-001", "OCX_TIER": "3", "OCX_ATTEMPT_ID": "1",
             "OCX_DB_PATH": "/state/ocx.db", "OCX_STATE_PATH": "/state/state.json",
+            **NON_SECRET_CLI_ENV_DEFAULTS,
         })
 
     def test_claude_keeps_standard_environment_and_removes_stale_ocx(self):
@@ -166,10 +193,37 @@ class WorkerEnvironmentTests(unittest.TestCase):
         self.assertEqual(environment, {
             **safe, "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha",
             "OCX_TASK_ID": "task-001", "OCX_TIER": "2", "OCX_ATTEMPT_ID": "1",
+            **NON_SECRET_CLI_ENV_DEFAULTS,
         })
         self.assertEqual(parent, original)
         for name in secrets:
             self.assertNotIn(name, environment)
+
+    def test_cli_log_file_and_telemetry_defaults_are_set_without_leaking_azure_secrets(self):
+        self.assertEqual(NON_SECRET_CLI_ENV_DEFAULTS, {
+            "AZURE_LOGGING_ENABLE_LOG_FILE": "false", "AZURE_CORE_COLLECT_TELEMETRY": "false",
+        })
+        parent = {
+            "PATH": "/bin", "HOME": "/home/fixture",
+            "AZURE_CLIENT_SECRET": "fixture-azure-secret", "AZURE_STORAGE_KEY": "fixture-storage-key",
+            "AZURE_LOGGING_ENABLE_LOG_FILE": "true", "AZURE_CORE_COLLECT_TELEMETRY": "true",
+        }
+        scrubbed = build_worker_env(task_contract(), base_env=parent, scrub=True)
+        self.assertEqual(scrubbed["AZURE_LOGGING_ENABLE_LOG_FILE"], "false")
+        self.assertEqual(scrubbed["AZURE_CORE_COLLECT_TELEMETRY"], "false")
+        self.assertEqual(
+            {name for name in scrubbed if name.startswith("AZURE_")}, set(NON_SECRET_CLI_ENV_DEFAULTS),
+        )
+        self.assertNotIn("fixture-azure-secret", scrubbed.values())
+        self.assertNotIn("fixture-storage-key", scrubbed.values())
+        # Without scrub the defaults apply only where the caller set nothing.
+        unset = build_worker_env(task_contract(), base_env={"PATH": "/bin"})
+        self.assertEqual(unset["AZURE_LOGGING_ENABLE_LOG_FILE"], "false")
+        self.assertEqual(unset["AZURE_CORE_COLLECT_TELEMETRY"], "false")
+        explicit = build_worker_env(task_contract(), base_env=parent)
+        self.assertEqual(explicit["AZURE_LOGGING_ENABLE_LOG_FILE"], "true")
+        self.assertEqual(explicit["AZURE_CORE_COLLECT_TELEMETRY"], "true")
+        self.assertEqual(explicit["AZURE_CLIENT_SECRET"], "fixture-azure-secret")
 
     def test_allowlist_is_the_required_base_environment(self):
         self.assertEqual(SAFE_ENV_PASSTHROUGH, {
