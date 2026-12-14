@@ -226,8 +226,9 @@ class BrowserRouteTests(unittest.TestCase):
 
         for restricted in (False, True):
             task_id = "restricted" if restricted else "parity"
-            payload = fixture.cut(task_id, {"PITLOOP_AUTO_MW": "1"})
+            payload = fixture.cut(task_id, {"PITLOOP_AUTO_MW": "1"}, "--goal", "Inspect OAuth. " * 400)
             path = Path(payload["prompt_path"])
+            self.assertGreater(path.stat().st_size, 4096)
             rendered_hash = middleware.read_delivery_record(path)["rendered"]["prompt_sha256"]
             with patch.object(cli, "ExecutorPoolBackend", RecordingPool), \
                     patch.object(cli, "resolve_pool_session", return_value=""), \
@@ -245,6 +246,61 @@ class BrowserRouteTests(unittest.TestCase):
             self.assertEqual(record["rendered"]["prompt_sha256"], rendered_hash)
             self.assertEqual(SANDBOX_BROWSER_NOTE_MARKER in plan.prompt_text, restricted)
             self.assertEqual(record["dispatched"]["matches_rendered"], not restricted)
+
+    def _assert_large_builtin_pointer_parity(self, *, restricted: bool, mutate_spec: bool = False) -> None:
+        from ocx import cli, middleware
+        from tests import test_provider_identity as fixtures
+
+        fixture = fixtures.CliLessonDeliveryTests("test_enabled_cut_then_pool_run_dispatches_the_rendered_prompt")
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        plans = []
+
+        class RecordingPool(fixtures.FakePool):
+            def launch(self, plan, **kwargs):
+                plans.append(plan)
+                return super().launch(plan, **kwargs)
+
+        for executor in ("codex", "claude", "agy", "gemini"):
+            with self.subTest(executor=executor, restricted=restricted):
+                task_id = f"pointer-{executor}"
+                payload = fixture.cut(task_id, {"PITLOOP_AUTO_MW": "1"}, "--goal", "Inspect OAuth. " * 400)
+                path = Path(payload["prompt_path"])
+                self.assertGreater(path.stat().st_size, 4096)
+                rendered_hash = middleware.read_delivery_record(path)["rendered"]["prompt_sha256"]
+                if mutate_spec:
+                    path.write_text(path.read_text(encoding="utf-8") + "\nChanged after cut.\n", encoding="utf-8")
+                with patch.object(cli, "ExecutorPoolBackend", RecordingPool), \
+                        patch.object(cli, "resolve_pool_session", return_value=""), \
+                        patch.object(cli, "resolve_pool_tab", return_value=""):
+                    code, out, err = fixtures.run_cli([
+                        "--db", str(fixture.db), "--state-out", str(fixture.st), "run", task_id,
+                        "--project", "cli-repo", "--executor", executor, "--pool", "--json",
+                        *(["--restricted"] if restricted else []),
+                    ])
+                self.assertEqual(code, 0, out + err)
+                plan = plans[-1]
+                self.assertIn("## Specification (on disk)", plan.prompt_text)
+                self.assertNotEqual(plan.prompt_text, path.read_text(encoding="utf-8"))
+                record = middleware.read_delivery_record(path)
+                self.assertEqual(record["dispatched"]["matches_rendered"], not mutate_spec)
+                self.assertEqual(record["dispatched"]["prompt_sha256"], middleware.prompt_sha256(path))
+                self.assertEqual(record["rendered"]["prompt_sha256"], rendered_hash)
+                self.assertEqual(SANDBOX_BROWSER_NOTE_MARKER in plan.prompt_text, restricted)
+                start, end = plan.herdr_prompt_slot
+                token, = plan.herdr_args[start:end]
+                self.assertEqual(token, ("--prompt-interactive=" if executor in ("agy", "gemini") else "")
+                                 + plan.prompt_text)
+                self.assertIn(token, plan.argv)
+
+    def test_unrestricted_large_builtin_pointer_preserves_rendered_parity(self) -> None:
+        self._assert_large_builtin_pointer_parity(restricted=False)
+
+    def test_restricted_large_builtin_pointer_preserves_parity_and_wire_note(self) -> None:
+        self._assert_large_builtin_pointer_parity(restricted=True)
+
+    def test_large_builtin_pointer_still_reports_actual_spec_drift(self) -> None:
+        self._assert_large_builtin_pointer_parity(restricted=False, mutate_spec=True)
 
     def test_repair_dispatch_preserves_browser_policy_and_delivers_note(self) -> None:
         from types import SimpleNamespace
@@ -325,6 +381,104 @@ def _synthetic_stop_worker(command: list[str]) -> dict:
             return {"attempts": len(engines), "engines": engines, "signature": signature,
                     "report": "Sandbox limit: use browser MCP or report to planner."}
     raise AssertionError("Worker did not obey the sandbox stop rule")
+
+
+class LoopCallbackBrowserTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from tests import test_provider_identity as fixtures
+
+        home = fixtures._HomeCase()
+        self.addCleanup(home.doCleanups)
+        home.setUp()
+        self.home = home.tmp
+        config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[mcp_servers.playwright]\ncommand="browser"\n'
+                          '[mcp_servers.other]\ncommand="other"\n', encoding="utf-8")
+
+    def _launch(self, executor: str, *, restricted: bool = False, capabilities: bool = False):
+        from argparse import Namespace
+        from dataclasses import replace
+        from ocx import cli
+        from ocx.loop_engine import compute_hook_set_hash, load_goal_envelope_toml
+        from ocx.state_machine import TaskStateMachine
+        from tests import test_v11_cli_wiring as fixtures
+
+        fixture = fixtures.ExecuteHarness()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.write_goal([fixture.task("browser-loop", "src/a.py", executor=executor)])
+        envelope = load_goal_envelope_toml(
+            fixture.goal, spend_cap_usd=5.0, base_sha=fixture.git("rev-parse", "HEAD"),
+            hook_set_hash=compute_hook_set_hash(()),
+        )
+        if capabilities:
+            spec = envelope.tasks[0]
+            envelope = replace(envelope, tasks=(replace(spec, goal=spec.goal + "\nCAPABILITIES: restricted"),))
+        config = fixture.root / "policy.json"
+        config.write_text(json.dumps({"defaults": {
+            "browser_mcp_server": "playwright", "executor_mcp_allowlist": ["context7", "pitloop"],
+        }}), encoding="utf-8")
+        args = Namespace(db=fixture.db, state_out=fixture.state, config_path=config, restricted=restricted)
+        machine = TaskStateMachine(fixture.db, fixture.state)
+        self.addCleanup(machine.close)
+        plans = []
+        backend = fixtures.make_worker_backend(lambda plan, task_id, index: plans.append(plan))
+        adapter = cli.get_adapter(executor)
+        with patch.object(cli, "get_adapter", return_value=adapter), \
+                patch.object(adapter, "build_launch_plan", wraps=adapter.build_launch_plan) as launch, \
+                patch.object(cli, "SubprocessBackend", backend), \
+                patch.object(cli, "ensure_claude_worktree_trusted"), \
+                patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-loop-fixture",
+                                        "UV_OFFLINE": "0", "npm_config_offline": "false"}):
+            callbacks = cli._build_loop_callbacks(machine, envelope, args)
+            result = callbacks["worker_fn"](envelope.tasks[0], 1, None)
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertEqual(len(plans), 1)
+        return plans[0], launch.call_args.kwargs
+
+    def test_default_callbacks_keep_unrestricted_runtime(self) -> None:
+        for executor in ("codex", "claude", "agy", "gemini"):
+            with self.subTest(executor=executor):
+                plan, kwargs = self._launch(executor)
+                self.assertFalse(kwargs["restricted"])
+                self.assertEqual(plan.env["OPENAI_API_KEY"], "synthetic-loop-fixture")
+                self.assertEqual(plan.env["UV_OFFLINE"], "0")
+                self.assertEqual(plan.env["npm_config_offline"], "false")
+                self.assertNotIn(SANDBOX_BROWSER_NOTE_MARKER, plan.prompt_text)
+                if executor in ("agy", "gemini"):
+                    self.assertNotIn("--sandbox", plan.argv)
+
+    def _assert_restricted_callbacks(self, *, restricted: bool = False, capabilities: bool = False) -> None:
+        for executor in ("codex", "claude", "agy", "gemini"):
+            with self.subTest(executor=executor):
+                plan, kwargs = self._launch(executor, restricted=restricted, capabilities=capabilities)
+                self.assertTrue(kwargs["restricted"])
+                self.assertEqual(kwargs["browser_mcp_server"], "playwright")
+                self.assertNotIn("OPENAI_API_KEY", plan.env)
+                self.assertEqual(plan.env["UV_OFFLINE"], "1")
+                self.assertEqual(plan.env["npm_config_offline"], "true")
+                self.assertIn("Use the playwright MCP tool", plan.prompt_text)
+                self.assertEqual(plan.prompt_text.count(SANDBOX_BROWSER_NOTE_MARKER), 1)
+                self.assertTrue(any(token == plan.prompt_text or token == "--prompt=" + plan.prompt_text
+                                    for token in plan.argv))
+                if executor in ("codex", "agy", "gemini"):
+                    self.assertIn("--sandbox", plan.argv)
+                if executor == "codex":
+                    self.assertEqual(kwargs["mcp_allowlist"], ("context7", "pitloop"))
+                    self.assertEqual(plan.argv[plan.argv.index("--sandbox") + 1], "workspace-write")
+                    self.assertNotIn("mcp_servers.playwright.enabled=false", plan.argv)
+                    self.assertIn("mcp_servers.other.enabled=false", plan.argv)
+                elif executor == "agy":
+                    self.assertNotIn("--dangerously-skip-permissions", plan.argv)
+                elif executor == "gemini":
+                    self.assertEqual(plan.argv[plan.argv.index("--approval-mode") + 1], "auto_edit")
+
+    def test_explicit_restriction_reaches_callbacks_and_runtime(self) -> None:
+        self._assert_restricted_callbacks(restricted=True)
+
+    def test_capabilities_restriction_reaches_callbacks_and_runtime(self) -> None:
+        self._assert_restricted_callbacks(capabilities=True)
 
 
 class CrashDetectionTests(unittest.TestCase):
@@ -529,7 +683,10 @@ def _live_case(harness: str, mode: str, root: Path, mcp_command: str, mcp_args: 
                 'model_provider="stub"\n[model_providers.stub]\nname="stub"\n'
                 f'base_url={json.dumps(stub.url + "/v1")}\nwire_api="responses"\n'
                 '[mcp_servers.playwright]\n'
-                f'command={json.dumps(mcp_command)}\nargs={json.dumps(mcp_args)}\n', encoding="utf-8",
+                f'command={json.dumps(mcp_command)}\nargs={json.dumps(mcp_args)}\n'
+                + ('[mcp_servers.playwright.tools.browser_navigate]\napproval_mode="approve"\n'
+                   '[mcp_servers.playwright.tools.browser_close]\napproval_mode="approve"\n'
+                   if mode == "browser" else ''), encoding="utf-8",
             )
             env["CODEX_HOME"] = str(home)
             plan = CodexAdapter().build_launch_plan(

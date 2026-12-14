@@ -2314,9 +2314,12 @@ def _codex_mcp_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, 
     return {"mcp_allowlist": allowlist} if allowlist else {}
 
 
+_BROWSER_EXECUTOR_KINDS = frozenset(("codex", "claude", "agy", "gemini"))
+
+
 def _executor_browser_kwargs(adapter: Any, cfg: Any, project: str | None) -> dict[str, Any]:
     """Built-in executor browser options; custom manifests retain their own interface."""
-    if adapter.kind not in ("codex", "claude", "agy", "gemini"):
+    if adapter.kind not in _BROWSER_EXECUTOR_KINDS:
         return {}
     return {"browser_mcp_server": resolve_browser_mcp_server(cfg, project),
             **_codex_mcp_kwargs(adapter, cfg, project)}
@@ -2573,7 +2576,8 @@ def _run(arguments: argparse.Namespace) -> int:
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
         launch_snapshot = _ensure_launch_ref_snapshot(task, worktree_path)
-        # Fingerprint the exact prompt bytes handed to the worker now; the dispatched stage is
+        # Pointer launches fingerprint the on-disk spec; inline launches fingerprint the
+        # delivered prompt, including any restricted browser note. The dispatched stage is
         # recorded only after a backend actually accepted the launch (a pane was acquired, a
         # process started), so any failure before that leaves dispatched=false.
         # The model the task records as its author model: a template the launch selects that
@@ -2586,7 +2590,7 @@ def _run(arguments: argparse.Namespace) -> int:
         launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
         launch_prompt_sha = (
             hashlib.sha256((plan.prompt_text or "").encode("utf-8")).hexdigest()
-            if plan.executor in ("codex", "claude", "agy", "gemini")
+            if plan.executor in _BROWSER_EXECUTOR_KINDS and not used_pointer_prompt
             else middleware.prompt_sha256(launch_prompt)
         )
 

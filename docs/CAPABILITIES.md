@@ -28,7 +28,7 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [usage](../tests/test_tokens.py) | tested | tested | unknown | [tested](../tests/test_phase7_universal_harness.py) | unknown | unknown | unknown | unknown |
 | [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 | [worktree_sandbox_git_writes](#worktree-sandbox-git-writes) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
-| [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | tested | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
 
 Loop and recovery evidence covers simulated quota failover from Claude to Codex.
 [External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
@@ -58,13 +58,30 @@ It checks console error capture, a non-empty PNG, revert controls, synthetic sto
 Missing prerequisites or failed checks return failure; they never become skipped tests.
 Use `--case route` to check advertised MCP tools without launching a browser, or `--case control --case stop` for narrower diagnostics.
 
-- Claude Code: **unknown** for completed sandboxed browser execution. The 2026-12-13 local-stub probe loaded browser tools through
-  `ToolSearch` with `sandbox.enabled=true`, but browser startup failed inside the enclosing sandbox. No screenshot or console capture was proved.
-- Codex: **unknown** for completed sandboxed browser execution. The 2026-12-13 local-stub registration probe advertised 25 `mcp__playwright` tools
-  with `--sandbox workspace-write`. The revert control disabled `playwright` and advertised zero browser tools.
-  The enclosing sandbox refused the synthetic shell command with `sandbox-exec: sandbox_apply: Operation not permitted`.
-- Both installed-CLI probes produced zero new crash reports. Their synthetic stop probes could not reach the fake command in this environment.
-  Full live acceptance remains blocked; offline tests alone do not certify external browser execution.
+Codex non-read-only browser MCP tools need explicit user configuration when `approval_policy="never"`.
+In `~/.codex/config.toml`, set `default_tools_approval_mode="approve"` under `[mcp_servers.playwright]`
+to approve all tools from that server, or approve individual tools:
+
+```toml
+[mcp_servers.playwright.tools.browser_navigate]
+approval_mode = "approve"
+
+[mcp_servers.playwright.tools.browser_close]
+approval_mode = "approve"
+```
+
+The Codex browser probe adds only these per-tool approvals to its temporary config.
+Pitloop still launches with `--sandbox workspace-write` and `approval_policy="never"`.
+
+- Claude Code: **tested**. The planner's 2026-12-13 macOS host run of the local-stub probe passed all three cases
+  with `sandbox.enabled=true`: revert control, one-attempt stop, and browser navigation through MCP.
+  It captured `PITLOOP_BROWSER_PROBE_ERR`, saved a 6,493-byte PNG, closed the browser, and produced zero new diagnostic reports.
+- Codex: **unknown** for completed sandboxed browser execution. The planner's macOS host probe passed control and stop cases
+  with `--sandbox workspace-write` and `approval_policy="never"`. MCP saved a 4,254-byte PNG with zero new diagnostic reports,
+  but navigation and close were refused because those tools lacked MCP approval. A host rerun with the per-tool config above remains required.
+  Earlier registration checks advertised 25 `mcp__playwright` tools; the revert control advertised zero browser tools.
+- An enclosing macOS sandbox can refuse nested shell execution with `sandbox-exec: sandbox_apply: Operation not permitted`.
+  Such an executor run cannot prove live acceptance; use the planner's host probe results and retain all worker sandbox flags.
 - Antigravity (agy) and Gemini CLI: **unknown**. Their restricted prompt notes are unit-tested; live sandbox MCP execution is unverified.
 - Bundled manifests (Aider, OpenCode, Goose, Ollama): **unknown**.
 
