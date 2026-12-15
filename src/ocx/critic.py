@@ -1363,8 +1363,20 @@ def _request_is_scoped(request: CriticFallbackRequest) -> bool:
     )
 
 
+# The contract terms of a captured task row re-compared against the live row at consume time.
+_FALLBACK_CONTRACT_TERMS = (
+    "repo_root", "branch", "base_ref", "base_sha", "worktree", "goal", "acceptance_cmd", "allowed_paths", "tier",
+)
+
+
+def _fallback_task_fields(task: Any) -> dict[str, Any]:
+    """The contract terms the deferred request captured (only those the task object carries)."""
+    return {name: getattr(task, name) for name in _FALLBACK_CONTRACT_TERMS if hasattr(task, name)}
+
+
 def _check_fallback_authority(
     request: CriticFallbackRequest, *, authority_connection: Any, authority_now_utc: Any, secondary_claim: Any,
+    live_contract_fingerprint_fn: Callable[[], str | None] | None = None,
 ) -> None:
     """Fail closed unless this deferred fallback may launch now; spend its claim exactly once.
 
@@ -1375,7 +1387,11 @@ def _check_fallback_authority(
     request. The claim is consumed (single-use) in one BEGIN IMMEDIATE write that re-checks the
     grant with the post-lock clock, so a replay of the same request and claim refuses. A legacy
     (unscoped) request without a claim keeps its old behaviour; with one, the claim is still
-    checked and consumed. Raises ScopedAuthorityError; nothing is launched on refusal.
+    checked and consumed. The consume transaction also re-reads the live task row: it must
+    still be the claim's attempt, still `reviewing`, still carry the contract terms the request
+    captured and, with `live_contract_fingerprint_fn`, the claim's contract fingerprint -- a
+    planner hold, recut or amendment after the secondary claim refuses with zero launches.
+    Raises ScopedAuthorityError; nothing is launched on refusal.
     """
     scoped = _request_is_scoped(request)
     snapshot = request.scoped_authority
@@ -1434,6 +1450,8 @@ def _check_fallback_authority(
         consume_launch_claim(
             authority_connection, getattr(secondary_claim, "launch_id", ""), expected=expected,
             actor="critic:fallback", authority_check=live_grant if scoped else None,
+            contract_fingerprint_fn=live_contract_fingerprint_fn, required_task_states=("reviewing",),
+            expected_task_fields=_fallback_task_fields(request.task),
         )
     except GovernanceError as error:
         code = {
@@ -1441,6 +1459,11 @@ def _check_fallback_authority(
             "unknown_launch_id": "fallback_claim_invalid",
             "launch_not_claimed": "fallback_claim_invalid",
             "launch_target_changed": "fallback_claim_invalid",
+            "task_missing": "fallback_task_changed",
+            "attempt_changed": "fallback_task_changed",
+            "task_not_launchable": "fallback_task_changed",
+            "task_state_changed": "fallback_task_changed",
+            "contract_changed": "fallback_task_changed",
         }.get(error.code, error.code)
         raise ScopedAuthorityError(
             code,
@@ -1452,6 +1475,7 @@ def _check_fallback_authority(
 def run_critic_fallback_review(
     request: CriticFallbackRequest, *, runner: Callable[..., Any] | None = None,
     authority_connection: Any = None, authority_now_utc: Any = None, secondary_claim: Any = None,
+    live_contract_fingerprint_fn: Callable[[], str | None] | None = None,
 ) -> CriticReport:
     """The explicit fallback-only path: exactly one secondary process, never a third.
 
@@ -1466,10 +1490,13 @@ def run_critic_fallback_review(
     grant that cannot be checked (no connection), raises ScopedAuthorityError with zero
     launches. A scoped request also needs `secondary_claim` (the owner's fresh `claimed`
     fallback claim); it is consumed once, so replaying the same request and claim refuses.
+    Consumption re-reads the live task row (attempt, `reviewing`, contract terms and, with
+    `live_contract_fingerprint_fn`, the fingerprint under the owner's config): a hold, recut
+    or amendment after the secondary claim raises ScopedAuthorityError with zero launches.
     """
     _check_fallback_authority(
         request, authority_connection=authority_connection, authority_now_utc=authority_now_utc,
-        secondary_claim=secondary_claim,
+        secondary_claim=secondary_claim, live_contract_fingerprint_fn=live_contract_fingerprint_fn,
     )
     return _run_critic_fallback_review(request, runner=runner)
 

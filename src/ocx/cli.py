@@ -136,6 +136,7 @@ from .critic import (
 )
 from .governance import (
     LAUNCH_POLICY_VERSION,
+    NON_LAUNCHABLE_TASK_STATES,
     GovernanceError,
     acquire_review_admission_lock,
     approved_base_round_cap,
@@ -147,6 +148,7 @@ from .governance import (
     issue_launch_claim,
     record_launch_outcome,
     release_review_admission_lock,
+    retire_pending_launch_claim,
     scoped_round_authority_check,
 )
 from .delegate_runner import DelegationRunError, run_delegation
@@ -2798,7 +2800,32 @@ def _run(arguments: argparse.Namespace) -> int:
             # Pool handoff is not a launch: the nested in-place run claims this single-use launch
             # atomically and is the single writer of dispatched/running (and the executed model),
             # only once its worker process actually started.
-            handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
+            handoff_warning: str | None = None
+            reconciled_status: str | None = None
+            try:
+                handle = pool_backend.launch(plan, task_id=task.task_id, wait=False)
+            except BaseException as launch_error:
+                # The nested command may already be typed into the pane (e.g. the backend timed out
+                # detecting the agent). Retire the still-pending claim atomically so a delayed
+                # command is refused; a claim the nested worker already took is reconciled instead.
+                try:
+                    reconciled, retired = retire_pending_launch_claim(
+                        machine.connection, pool_claim.launch_id,
+                        reason=f"pool handoff failed: {type(launch_error).__name__}: {launch_error}",
+                        actor="cli:run:pool",
+                    )
+                except Exception as retire_error:
+                    raise launch_error from retire_error
+                if retired or reconciled.claim_status not in ("claimed", "confirmed"):
+                    raise
+                handle = None
+                reconciled_status = reconciled.claim_status
+                handoff_warning = f"{type(launch_error).__name__}: {launch_error}"
+                print(
+                    f"warning: pool handoff reported {handoff_warning}, but the nested worker already "
+                    f"{reconciled_status} launch {pool_claim.launch_id}; not retrying",
+                    file=sys.stderr,
+                )
             current = machine.get_task(task.project, task.task_id) or task
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
@@ -2807,17 +2834,21 @@ def _run(arguments: argparse.Namespace) -> int:
                 "backend": "pool",
                 "handoff": True,
                 "launch_id": pool_claim.launch_id,
-                "pane_id": handle.pane_id,
+                "pane_id": handle.pane_id if handle is not None else None,
                 "pid": None,
                 "exit_code": None,
+                **({"reconciled_claim_status": reconciled_status, "handoff_warning": handoff_warning}
+                   if reconciled_status is not None else {}),
             }
             if arguments.json:
                 print(json.dumps(payload, ensure_ascii=False))
             else:
                 print(
                     f"Handed off {current.project}/{current.task_id} to pool "
-                    f"(pane {handle.pane_id}, launch {pool_claim.launch_id}) · executor={plan.executor} "
-                    f"state={current.state}{_profile_suffix()}"
+                    f"(pane {payload['pane_id']}, launch {pool_claim.launch_id}) · executor={plan.executor} "
+                    f"state={current.state}"
+                    + (f" · launch claim {reconciled_status} by the nested worker" if reconciled_status else "")
+                    + _profile_suffix()
                 )
             return 0
 
@@ -3228,6 +3259,60 @@ def _ensure_transition_ready(
         reason=f"started {target}",
         **bound,
     )
+
+
+class TaskNotLaunchableError(StaleAttemptError):
+    """The live task row is no longer launchable (a planner hold, cancel, archive...); nothing moved."""
+
+
+def _launchability_guard(issued_task_state: str | None, contract_guard: Any = None) -> Callable[[Any], bool]:
+    """A transition guard that also refuses a live row a reviewer may no longer launch for.
+
+    Runs inside each transition's BEGIN IMMEDIATE on the live row: a non-launchable state
+    (held, cancelled, archived, merged, superseded), or `failed` when the claim was not issued
+    from `failed`, raises TaskNotLaunchableError (rolled back, nothing changes); then the
+    caller's own contract guard decides.
+    """
+
+    def guard(current: Any) -> bool:
+        state = str(getattr(current, "state", "") or "")
+        if state in NON_LAUNCHABLE_TASK_STATES or (state == "failed" and issued_task_state != "failed"):
+            raise TaskNotLaunchableError(
+                f"{current.project}/{current.task_id}: task is {state}; the primary reviewer is not launched"
+            )
+        return contract_guard(current) if contract_guard is not None else True
+
+    return guard
+
+
+def _enter_primary_reviewing(
+    machine: TaskStateMachine, task: Any, *, source: str, attempt_id: int, contract_guard: Any,
+    claim: Any, actor: str,
+) -> Any:
+    """Move a task with a claimed primary reviewer into `reviewing` (CLI and both MCP gate paths).
+
+    Every step runs on the live row under BEGIN IMMEDIATE and is bound to the claimed attempt,
+    the captured contract and launchability -- also when the captured row already says
+    `reviewing` (never short-circuited on the snapshot): a planner hold committed after the
+    claim is preserved. On any refusal the unused claim is settled `refused` (never confirmed)
+    and the error is re-raised; no critic runs.
+    """
+    issued_state = getattr(claim, "issued_task_state", None) if claim is not None else getattr(task, "state", None)
+    guard = _launchability_guard(issued_state, contract_guard)
+    try:
+        if task.state == "reviewing":
+            # The snapshot may be stale: re-read and guard the live row (a no-op when it is still reviewing).
+            return machine.transition_task(
+                task.project, task.task_id, "reviewing", source=source,
+                expected_attempt_id=attempt_id, contract_guard=guard,
+            )
+        return _ensure_transition_ready(
+            machine, task, "reviewing", source=source, expected_attempt_id=attempt_id, contract_guard=guard,
+        )
+    except BaseException as refused:
+        _settle_launch_claim(machine, claim, "refused", f"{type(refused).__name__}: {refused}",
+                             actor=actor, confirm=False)
+        raise
 
 
 def _is_test_or_doc_path(path: str) -> bool:
@@ -4024,6 +4109,9 @@ def _owner_critic_fallback(
         # owning connection before the secondary process starts.
         report = run_critic_fallback_review(
             request, authority_connection=machine.connection, secondary_claim=secondary,
+            live_contract_fingerprint_fn=(
+                (lambda: _live_contract_fingerprint(machine, task, cfg)) if contract_fp else None
+            ),
         )
     except ScopedAuthorityError as error:
         _settle_launch_claim(machine, secondary, "refused", str(error), actor=claimed_by, confirm=False)
@@ -4456,15 +4544,12 @@ def _review(arguments: argparse.Namespace) -> int:
             except Exception:  # cannot prove the contract: fail closed
                 return False
 
-        try:
-            task = _ensure_transition_ready(
-                machine, task, "reviewing", source="review",
-                expected_attempt_id=claimed_attempt_id, contract_guard=_review_contract_guard,
-            )
-        except StaleAttemptError as stale:  # includes StaleContractError
-            _settle_launch_claim(machine, primary_claim, "refused", f"{type(stale).__name__}: {stale}",
-                                 actor="cli:review", confirm=False)
-            raise
+        # Launchability, attempt and contract are re-checked on the live row inside the transition
+        # (a planner hold committed after the claim is kept); a refusal settles the claim refused.
+        task = _enter_primary_reviewing(
+            machine, task, source="review", attempt_id=claimed_attempt_id, contract_guard=_review_contract_guard,
+            claim=primary_claim, actor="cli:review",
+        )
         latest_v = prerequisite.latest_verification
         v_summary = ""
         if latest_v is not None:

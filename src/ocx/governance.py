@@ -41,6 +41,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import socket
 import sqlite3
@@ -701,31 +702,12 @@ def _claim_problem(
         return "policy_version_changed", f"claim policy {claim.policy_version!r}, active {_text(policy_version)!r}"
     if attempt_id is not None and (isinstance(attempt_id, bool) or int(attempt_id) != claim.attempt_id):
         return "attempt_changed", f"claim is for attempt {claim.attempt_id}, requested {attempt_id}"
-    task_rows = _row_dicts(conn.execute(
-        "SELECT state, attempt_id FROM tasks WHERE project = ? AND task_id = ?", (claim.project, claim.task_id),
-    ))
-    if not task_rows:
-        return "task_missing", f"{claim.project}/{claim.task_id} no longer exists"
-    live_state = _text(task_rows[0].get("state"))
-    live_attempt = int(task_rows[0].get("attempt_id") or 1)
-    if live_attempt != claim.attempt_id:
-        return "attempt_changed", f"live attempt {live_attempt}, claim attempt {claim.attempt_id}"
-    if live_state in NON_LAUNCHABLE_TASK_STATES or (live_state == "failed" and claim.issued_task_state != "failed"):
-        return "task_not_launchable", f"task is {live_state}"
-    if required_live_states is not None:
-        required = sorted({_text(state) for state in required_live_states})
-        if live_state not in required:
-            return "task_state_changed", f"task is {live_state}; this launch needs it {'/'.join(required)}"
-    live_fp = live_contract_fingerprint
-    if live_fp is None and contract_fingerprint_fn is not None:
-        try:
-            live_fp = contract_fingerprint_fn()
-        except Exception as error:  # cannot prove the contract: fail closed
-            return "contract_changed", f"live contract fingerprint unavailable: {type(error).__name__}: {error}"
-        if live_fp is None:
-            return "contract_changed", "live contract fingerprint unavailable"
-    if live_fp is not None and _text(live_fp) != claim.contract_fingerprint:
-        return "contract_changed", "the task contract changed after the claim was issued"
+    problem = _live_task_row_problem(
+        conn, claim, live_contract_fingerprint=live_contract_fingerprint,
+        contract_fingerprint_fn=contract_fingerprint_fn, required_live_states=required_live_states,
+    )
+    if problem is not None:
+        return problem
     if claim.goal_control_version is not None and current_goal_control_version != claim.goal_control_version:
         return ("goal_control_version_changed",
                 f"claim fenced at control version {claim.goal_control_version}, current {current_goal_control_version}")
@@ -736,6 +718,72 @@ def _claim_problem(
             return "launch_stopped", f"stop check failed: {type(error).__name__}: {error}"
         if stop_reason:
             return "launch_stopped", _text(stop_reason)
+    return None
+
+
+def _normalized_contract_value(name: str, value: Any) -> Any:
+    """A stored task contract term in one comparable form (paths as a tuple, tier as an int)."""
+    if name in ("allowed_paths", "allowed_paths_json"):
+        if isinstance(value, (str, bytes)):
+            try:
+                value = json.loads(value or "[]")
+            except ValueError:
+                return ("<unparseable>", _text(value))
+        return tuple(_text(item) for item in (value or ()))
+    if name == "tier":
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return _text(value)
+    return _text(value)
+
+
+def _live_task_row_problem(
+    conn: sqlite3.Connection, claim: LaunchClaim, *, live_contract_fingerprint: str | None = None,
+    contract_fingerprint_fn: Callable[[], str | None] | None = None,
+    required_live_states: Collection[str] | None = None,
+    expected_task_fields: Mapping[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    """Why the live `tasks` row (read on `conn`, under the caller's write lock) refuses this claim.
+
+    The shared claim/task boundary: the row must exist, still be the claim's attempt, be
+    launchable (a post-claim `failed` only when the claim was issued from `failed`), be in one
+    of `required_live_states` when given, still have every `expected_task_fields` contract term
+    (compared with the stored column), and still have the claim's contract fingerprint when one
+    is supplied (`live_contract_fingerprint` or `contract_fingerprint_fn`, fail closed).
+    """
+    task_rows = _row_dicts(conn.execute(
+        "SELECT * FROM tasks WHERE project = ? AND task_id = ?", (claim.project, claim.task_id),
+    ))
+    if not task_rows:
+        return "task_missing", f"{claim.project}/{claim.task_id} no longer exists"
+    live = task_rows[0]
+    live_state = _text(live.get("state"))
+    live_attempt = int(live.get("attempt_id") or 1)
+    if live_attempt != claim.attempt_id:
+        return "attempt_changed", f"live attempt {live_attempt}, claim attempt {claim.attempt_id}"
+    if live_state in NON_LAUNCHABLE_TASK_STATES or (live_state == "failed" and claim.issued_task_state != "failed"):
+        return "task_not_launchable", f"task is {live_state}"
+    if required_live_states is not None:
+        required = sorted({_text(state) for state in required_live_states})
+        if live_state not in required:
+            return "task_state_changed", f"task is {live_state}; this launch needs it {'/'.join(required)}"
+    for name, expected_value in (expected_task_fields or {}).items():
+        column = "allowed_paths_json" if name == "allowed_paths" else name
+        if column not in live:
+            return "contract_changed", f"live task has no contract term {name!r}"
+        if _normalized_contract_value(column, live.get(column)) != _normalized_contract_value(column, expected_value):
+            return "contract_changed", f"the task contract term {name!r} changed after the claim was issued"
+    live_fp = live_contract_fingerprint
+    if live_fp is None and contract_fingerprint_fn is not None:
+        try:
+            live_fp = contract_fingerprint_fn()
+        except Exception as error:  # cannot prove the contract: fail closed
+            return "contract_changed", f"live contract fingerprint unavailable: {type(error).__name__}: {error}"
+        if live_fp is None:
+            return "contract_changed", "live contract fingerprint unavailable"
+    if live_fp is not None and _text(live_fp) != claim.contract_fingerprint:
+        return "contract_changed", "the task contract changed after the claim was issued"
     return None
 
 
@@ -803,14 +851,21 @@ def confirm_launch_claim(
 
 def consume_launch_claim(
     conn: sqlite3.Connection, launch_id: str, *, expected: Mapping[str, Any], actor: str | None = None,
-    authority_check: Callable[[datetime], Any] | None = None, now_utc: Clock = None,
+    authority_check: Callable[[datetime], Any] | None = None,
+    contract_fingerprint_fn: Callable[[], str | None] | None = None,
+    required_task_states: Collection[str] | None = None,
+    expected_task_fields: Mapping[str, Any] | None = None,
+    now_utc: Clock = None,
 ) -> LaunchClaim:
     """Spend a `claimed` claim's single launch right exactly once, or refuse fail-closed.
 
     Inside BEGIN IMMEDIATE: the claim is still `claimed` with no outcome, it was never consumed
-    before (no `consumed` event), every `expected` field matches, and `authority_check(now)`
-    (a live grant re-check; it raises GovernanceError to refuse) passes with the post-lock
-    clock. Then a `consumed` event is appended in the same write, so a replay refuses. The
+    before (no `consumed` event), every `expected` field matches, the live `tasks` row (always
+    re-read here) still has the claim's attempt, is launchable, is in `required_task_states`
+    when given (a fallback reviewer: `reviewing`), still has every `expected_task_fields`
+    contract term and, with `contract_fingerprint_fn`, the claim's contract fingerprint; and
+    `authority_check(now)` (a live grant re-check; it raises GovernanceError to refuse) passes
+    with the post-lock clock. Then a `consumed` event is appended in the same write, so a replay refuses. The
     status stays `claimed`: the owner still confirms it only once a process started, or records
     its outcome. A refusal appends a `refused` event, commits it, and raises GovernanceError.
     """
@@ -838,7 +893,13 @@ def consume_launch_claim(
             ]
             if mismatched:
                 problem = ("launch_target_changed", "; ".join(mismatched))
-            elif authority_check is not None:
+            else:
+                # A planner hold, a recut or an amendment committed after the claim refuses it.
+                problem = _live_task_row_problem(
+                    conn, claim, contract_fingerprint_fn=contract_fingerprint_fn,
+                    required_live_states=required_task_states, expected_task_fields=expected_task_fields,
+                )
+            if problem is None and authority_check is not None:
                 problem = _authority_problem(authority_check, now)
         if problem is not None:
             refusal = GovernanceError(*problem)
@@ -897,6 +958,42 @@ def record_launch_outcome(
         updated = _read_claim(conn, key)
     assert updated is not None
     return updated
+
+
+def retire_pending_launch_claim(
+    conn: sqlite3.Connection, launch_id: str, *, reason: str, actor: str | None = None,
+    now_utc: datetime | str | None = None,
+) -> tuple[LaunchClaim, bool]:
+    """Atomically retire a still-`pending` claim whose handoff failed; returns (claim, retired).
+
+    Inside BEGIN IMMEDIATE: a `pending` claim becomes `failed` (outcome `handoff_failed`) with an
+    `outcome` audit event, so a delayed nested command that later presents this launch id is
+    refused and launches nothing. A claim that is no longer pending (the nested worker already
+    claimed or confirmed it while the handoff was timing out, or it was settled) is returned
+    untouched with `retired=False`, so the caller reconciles that live status instead of
+    retrying into a second worker.
+    """
+    key = _text(launch_id)
+    text = (_text(reason) or "pool handoff failed")[:500]
+    retired = False
+    with _immediate(conn):
+        now = _resolve_now(now_utc)
+        current = _read_claim(conn, key)
+        if current is None:
+            raise GovernanceError("unknown_launch_id", f"no launch claim {key!r}")
+        if current.claim_status == "pending":
+            cursor = conn.execute(
+                "UPDATE launch_claims SET claim_status = 'failed', outcome = 'handoff_failed', outcome_reason = ?, "
+                "outcome_at = ? WHERE launch_id = ? AND claim_status = 'pending'",
+                (text, _iso(now), key),
+            )
+            if cursor.rowcount == 1:
+                _append_event(conn, key, "outcome", actor=_text(actor) or None,
+                              reason=f"handoff_failed: {text}"[:500], now=now)
+                retired = True
+        updated = _read_claim(conn, key)
+    assert updated is not None
+    return updated, retired
 
 
 def issue_and_claim_launch(
