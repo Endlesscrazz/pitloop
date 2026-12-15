@@ -4249,6 +4249,101 @@ class R5ReconcilePoolHandoffTests(LaunchClaimTestCase):
         self.assertEqual(self.reconcile("L-held"), (False, False, False), "a pending claim that can never start")
 
 
+class _SnapshotProbeConnection:
+    """Read-connection proxy: records each SELECT and, once, runs `between_reads` right after the
+    first SELECT that reads `launch_claims` has been fully fetched (between two separate reads)."""
+
+    def __init__(self, conn, between_reads=None):
+        self._conn = conn
+        self._between_reads = between_reads
+        self.selects = []
+        self.hook_ran = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.execute(sql, params)
+        if not sql.lstrip().upper().startswith("SELECT"):
+            return cursor
+        description, rows = cursor.description, cursor.fetchall()
+        self.selects.append(" ".join(sql.split()))
+        if self._between_reads is not None and "launch_claims" in sql:
+            hook, self._between_reads = self._between_reads, None
+            hook()
+            self.hook_ran = True
+        return SimpleNamespace(description=description, fetchall=lambda: rows)
+
+
+class R6ReconcileSnapshotRaceTests(LaunchClaimTestCase):
+    """Review 193: the claim and the live task are read in one snapshot across two connections."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn_read = sqlite3.connect(self.db, timeout=15.0)
+        self.addCleanup(self.conn_read.close)
+        self.conn_write = sqlite3.connect(self.db, timeout=15.0)
+        self.addCleanup(self.conn_write.close)
+
+    def reconcile(self, conn, launch_id="L1"):
+        from ocx.governance import reconcile_pool_handoff
+
+        return reconcile_pool_handoff(conn, launch_id, project="pitloop", task_id="t1", expected_attempt_id=1)
+
+    def confirmed_with_state(self, state):
+        self.issue()
+        self.claim()
+        confirm_launch_claim(self.conn, "L1", actor="nested", now_utc=self.CLAIM_NOW)
+        self.conn.execute("UPDATE tasks SET state = ? WHERE project = 'pitloop' AND task_id = 't1'", (state,))
+        self.conn.commit()
+
+    def outcome_then_hold(self):
+        """The worker records outcome=error, then the planner holds the failed task (same attempt)."""
+        record_launch_outcome(self.conn_write, "L1", "error", "worker crashed", now_utc=self.CLAIM_NOW)
+        self.conn_write.execute("UPDATE tasks SET state = 'held' WHERE project = 'pitloop' AND task_id = 't1'")
+        self.conn_write.commit()
+
+    def assertFailure(self, status, code="launch_failed"):
+        self.assertEqual((status.launched, status.launch_pending, status.dispatch_ok, status.code),
+                         (False, False, False, code), status)
+
+    def test_outcome_and_hold_committed_between_reads_is_still_a_launch_failure(self):
+        import re
+
+        self.confirmed_with_state("failed")  # recovery failed the task; the outcome is not written yet
+        self.assertFailure(self.reconcile(self.conn_read))  # before the interleaving
+
+        probe = _SnapshotProbeConnection(self.conn_read, self.outcome_then_hold)
+        status = self.reconcile(probe)
+        self.assertTrue(probe.hook_ran, "the second connection committed during reconciliation")
+        self.assertFailure(status)
+        claim_reads = [sql for sql in probe.selects if re.search(r"\blaunch_claims\b", sql)]
+        task_reads = [sql for sql in probe.selects if re.search(r"\btasks\b", sql)]
+        self.assertEqual(len(claim_reads), 1, probe.selects)
+        self.assertEqual(task_reads, claim_reads, "claim and live task are read by one SQL statement")
+
+        live = self.conn_read.execute(
+            "SELECT state, attempt_id FROM tasks WHERE project = 'pitloop' AND task_id = 't1'").fetchone()
+        self.assertEqual(live, ("held", 1), "same-attempt state change committed")
+        after = self.reconcile(self.conn_read)  # after the interleaving
+        self.assertFailure(after)
+        self.assertEqual((after.claim_status, after.outcome), ("confirmed", "error"))
+
+    def test_clean_confirmed_running_missing_task_and_missing_claim_keep_their_codes(self):
+        self.confirmed_with_state("running")
+        probe = _SnapshotProbeConnection(self.conn_read)
+        status = self.reconcile(probe)
+        self.assertEqual((status.launched, status.launch_pending, status.dispatch_ok, status.code),
+                         (True, False, True, "launched"), status)
+        self.assertEqual(len(probe.selects), 1, probe.selects)
+        self.assertFailure(self.reconcile(self.conn_read, "L-missing"), "missing_claim")
+        self.conn_write.execute("DELETE FROM tasks WHERE project = 'pitloop' AND task_id = 't1'")
+        self.conn_write.commit()
+        missing_task = self.reconcile(self.conn_read)
+        self.assertFailure(missing_task, "task_missing")
+        self.assertEqual(missing_task.claim_status, "confirmed")
+
+
 class _SyncPool(_RecordingPool):
     """A normal handoff whose nested command runs before launch() returns."""
 

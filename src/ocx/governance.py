@@ -1054,18 +1054,26 @@ def reconcile_pool_handoff(
         return failure("missing_claim", "the pool handoff carries no launch id")
     try:
         ensure_governance_schema(conn)
-        claim = _read_claim(conn, key)
+        # One statement = one SQLite read snapshot: the claim and the live task row can never
+        # come from different commits (a separate claim read then task read could interleave
+        # with a worker outcome write and a planner state change in between).
         rows = _row_dicts(conn.execute(
-            "SELECT state, attempt_id FROM tasks WHERE project = ? AND task_id = ?", (_text(project), _text(task_id)),
+            "SELECT lc.*, t.state AS live_task_state, t.attempt_id AS live_task_attempt_id, "
+            "t.task_id IS NOT NULL AS live_task_exists "
+            "FROM launch_claims lc LEFT JOIN tasks t ON t.project = ? AND t.task_id = ? "
+            "WHERE lc.launch_id = ?",
+            (_text(project), _text(task_id), key),
         ))
     except sqlite3.Error as error:
         return failure("claim_unreadable", f"{type(error).__name__}: {error}")
-    if claim is None:
-        return failure("missing_claim", f"no launch claim {key!r}")
     if not rows:
+        return failure("missing_claim", f"no launch claim {key!r}")
+    row = rows[0]
+    claim = _claim_from_row(row)
+    if not row.get("live_task_exists"):
         return failure("task_missing", f"{project}/{task_id} no longer exists", claim)
-    live_state = _text(rows[0].get("state"))
-    live_attempt = int(rows[0].get("attempt_id") or 1)
+    live_state = _text(row.get("live_task_state"))
+    live_attempt = int(row.get("live_task_attempt_id") or 1)
     if (claim.project, claim.task_id, claim.role) != (_text(project), _text(task_id), "worker"):
         return failure("stale_claim", f"{key} is {claim.project}/{claim.task_id} {claim.role}, not this task's worker",
                        claim)
