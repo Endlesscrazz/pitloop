@@ -55,10 +55,13 @@ from .governance import (
     acquire_review_admission_lock,
     approved_base_round_cap,
     decide_scoped_round_limit,
-    get_launch_claim,
+    reconcile_pool_handoff,
     release_review_admission_lock,
     scoped_round_authority_check,
 )
+
+# Reconciliation codes for a handoff whose claim is not this task's live worker claim.
+_STALE_HANDOFF_CODES = frozenset({"missing_claim", "stale_claim", "task_missing", "claim_unreadable"})
 
 # The critic runs on a worker thread that must not touch the owner's sqlite connection. The
 # owner validates the scoped grant live in _review_prepare and re-reads it inside every launch
@@ -1127,25 +1130,38 @@ class PitloopMcpServer:
                 # writer of its dispatch record. Handoff success (outer exit 0) and a confirmed
                 # worker start are reported separately, from the launch claim's live status.
                 handoff_ok = bool(launch.get("ok"))
+                # The same reconciliation the CLI pool parent uses (normal and timed-out
+                # handoffs alike): the live worker claim for this task's dispatched attempt, its
+                # outcome and the live task row decide; a confirmed worker that failed after its
+                # confirmation is a launch failure, never `launched`.
+                reconciled = self._reconcile_handoff(
+                    launch.get("launch_id"), project=project, task_id=task_id,
+                    expected_attempt_id=int(getattr(task, "attempt_id", None) or 1),
+                ) if handoff_ok else None
                 claim_status = (
-                    self._launch_claim_status(launch.get("launch_id"), project=project, task_id=task_id)
-                    if handoff_ok else None
+                    reconciled.claim_status
+                    if reconciled is not None and reconciled.code not in _STALE_HANDOFF_CODES else None
                 )
                 payload["handoff"] = True
                 payload["handoff_ok"] = handoff_ok
                 payload["launch_id"] = launch.get("launch_id")
                 payload["launch_claim_status"] = claim_status
+                if reconciled is not None:
+                    payload["launch_outcome"] = reconciled.outcome
+                    payload["launch_reconcile_code"] = reconciled.code
                 if launch.get("handoff_warning"):
                     payload["handoff_warning"] = launch.get("handoff_warning")
-                payload["launched"] = handoff_ok and claim_status == "confirmed"
-                payload["launch_pending"] = handoff_ok and claim_status in ("pending", "claimed")
+                payload["launched"] = bool(handoff_ok and reconciled is not None and reconciled.launched)
+                payload["launch_pending"] = bool(handoff_ok and reconciled is not None and reconciled.launch_pending)
                 # A pending handoff is a successful dispatch; a refused/expired/failed claim, a
-                # missing claim or a failed handoff is not.
+                # worker that failed after confirmation, a missing claim or a failed handoff is not.
                 dispatch_ok = payload["launched"] or payload["launch_pending"]
                 if handoff_ok and not dispatch_ok and not launch.get("error"):
                     launch["error"] = (
-                        f"pool handoff launch claim is {claim_status}" if claim_status
-                        else "pool handoff launch claim is missing, mismatched or stale (not this task's live worker claim)"
+                        "pool handoff launch claim is missing, mismatched or stale (not this task's live worker claim)"
+                        if claim_status is None else
+                        f"pool handoff launch claim is {claim_status}"
+                        + (f" [{reconciled.code}]: {reconciled.reason}" if reconciled is not None else "")
                     )
             elif payload["launched"] and not ((record or {}).get("dispatched") or {}).get("dispatched"):
                 middleware.mark_dispatched(
@@ -1163,37 +1179,22 @@ class PitloopMcpServer:
                 raise ToolFailure(f"Task was cut but launch failed: {launch.get('error')}", payload)
         return payload
 
-    def _launch_claim_status(
+    def _reconcile_handoff(
         self, launch_id: Any, *, project: str, task_id: str, expected_attempt_id: int | None = None,
-    ) -> str | None:
-        """The live status of this task's pool-handoff worker claim, or None (fail closed).
+    ) -> Any:
+        """The shared pool-handoff reconciliation (governance.reconcile_pool_handoff) on a fresh read.
 
-        A bare handoff is never trusted: the claim must exist and be the `worker` claim for
-        exactly this (project, task) and for the live task row's attempt (and for
-        `expected_attempt_id`, when given). A missing, mismatched or stale claim, a missing task
-        row, or an unreadable database returns None, so the dispatch reports no launch.
+        None when the database cannot be read (fail closed: no launch is reported).
         """
-        key = str(launch_id or "").strip()
-        if not key:
-            return None
         try:
             with self._machine() as machine:
-                claim = get_launch_claim(machine.connection, key)
-                live = machine.get_task(project, task_id)
+                return reconcile_pool_handoff(
+                    machine.connection, launch_id, project=project, task_id=task_id,
+                    expected_attempt_id=expected_attempt_id,
+                )
         except Exception as exc:  # cannot read the claim: never report a launch
-            _log(f"could not read launch claim {key}: {exc}")
+            _log(f"could not reconcile launch claim {launch_id}: {exc}")
             return None
-        if claim is None or live is None:
-            return None
-        live_attempt = int(live.attempt_id or 1)
-        if expected_attempt_id is not None and int(expected_attempt_id) != live_attempt:
-            return None
-        if (claim.project, claim.task_id, claim.role) != (project, task_id, "worker") \
-                or int(claim.attempt_id) != live_attempt:
-            _log(f"launch claim {key} is not this task's live worker claim "
-                 f"({claim.project}/{claim.task_id} {claim.role} attempt {claim.attempt_id})")
-            return None
-        return claim.claim_status
 
     def _reload_task(self, project: str, task_id: str) -> dict[str, Any] | None:
         try:
@@ -1491,6 +1492,8 @@ class PitloopMcpServer:
             failure = self._stage1_payload(task, report, verification_id, receipt)
             failure["state"] = machine.find_task(task.task_id, project=task.project).state
             failure["passed"] = False
+            self._mark_held(failure, exc, ocx_cli, candidate_sha=report.head_sha,
+                            attempt_id=task.attempt_id, contract_fp=contract_fp)
             raise ToolFailure(str(exc), failure) from exc
         payload = self._stage1_payload(task, report, verification_id, receipt)
         if parallel:
@@ -1687,6 +1690,8 @@ class PitloopMcpServer:
             failure = self._stage1_payload(task, report, verification_id, receipt)
             failure["state"] = machine.find_task(task.task_id, project=task.project).state
             failure["passed"] = False
+            self._mark_held(failure, exc, ocx_cli, candidate_sha=report.head_sha,
+                            attempt_id=task.attempt_id, contract_fp=verify_kwargs["contract_fingerprint"])
             raise ToolFailure(str(exc), failure) from exc
         payload = self._stage1_payload(published, report, verification_id, receipt)
         payload["parallel_review"] = True
@@ -1699,6 +1704,8 @@ class PitloopMcpServer:
                         task.project, task.task_id, "failed", source="mcp:gate:fail",
                         reason=f"Stage 1 failed: {failed}",
                         expected_attempt_id=captured_attempt, contract_guard=guard,
+                        # A planner hold committed after Stage 1 published is kept verbatim.
+                        expected_from_states=ocx_cli.NON_HELD_RECOVERY_STATES,
                     )
                     payload["stage2"] = {"error": f"{type(critic_error).__name__}: {critic_error}"}
                 else:
@@ -1782,15 +1789,33 @@ class PitloopMcpServer:
 
         return guard
 
+    @staticmethod
+    def _mark_held(failure: dict[str, Any], exc: BaseException, ocx_cli: Any, *, candidate_sha: Any,
+                   attempt_id: Any, contract_fp: Any) -> bool:
+        """Tag a failure payload as a held refusal (never admitted, never passed); True when held."""
+        if not isinstance(exc, ocx_cli.TaskHeldError):
+            return False
+        failure.update(
+            held=True, passed=False,
+            admission=ocx_cli._held_refusal(exc, candidate_sha=candidate_sha, attempt_id=attempt_id,
+                                            contract_fp=contract_fp),
+        )
+        return True
+
     def _leave_reviewing(self, machine: TaskStateMachine, task: Any, reason: str, *, guard: Any = None) -> None:
         try:  # clear any open transaction first so the recovery transition can BEGIN
             machine.connection.rollback()
         except sqlite3.Error as rollback_exc:
             _log(f"rollback after failed review failed: {rollback_exc}")
+        from . import cli as ocx_cli
+
         try:
+            # expected_from_states is checked inside the transition's own BEGIN IMMEDIATE: a
+            # planner hold (and its original reason) is never overwritten by this recovery.
             machine.transition_task(
                 task.project, task.task_id, "needs_you", source="mcp:gate:review-error", reason=reason,
                 expected_attempt_id=int(getattr(task, "attempt_id", 1) or 1), contract_guard=guard,
+                expected_from_states=ocx_cli.NON_HELD_RECOVERY_STATES,
             )
         except StaleAttemptError:  # includes StaleContractError: the amended/recreated task is not ours
             _log(f"{task.project}/{task.task_id}: attempt or contract changed; recovery skipped")
@@ -2094,7 +2119,11 @@ class PitloopMcpServer:
                 review_identity=review_identity,
             )
         except ocx_cli.EvidencePersistenceError as exc:
-            raise ToolFailure(str(exc), {"verdict": critic.verdict, "review_id": review_id}) from exc
+            failure = {"verdict": critic.verdict, "review_id": review_id}
+            if self._mark_held(failure, exc, ocx_cli, candidate_sha=head_sha, attempt_id=ctx.get("attempt_id"),
+                               contract_fp=ctx.get("contract_fingerprint")):
+                failure["state"] = machine.find_task(task.task_id, project=task.project).state
+            raise ToolFailure(str(exc), failure) from exc
         if _auto_mw_enabled():
             _apply_auto_mw_on_review(machine, task, critic, target_state=updated.state)
         result: dict[str, Any] = {

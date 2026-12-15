@@ -51,6 +51,11 @@ from tests.test_loop_cli_e2e import GIT, WORKER_SCRIPT, ZERO
 NOW = "2026-12-01T12:00:00+00:00"
 DIFF = "diff --git a/src/a.py b/src/a.py\n+A = 1\n"
 AIDER = {"aider": {"bundled": True}}
+# A known-independent fallback fixture: aider with pinned provider metadata, so the fallback
+# command (no --model, discovered model "auto") passes the pre-launch independence proof and the
+# post-launch executed-provider checks below are still exercised. Unpinned AIDER + "auto" is
+# refused before any secondary launch (R4 blocker 2).
+AIDER_PINNED_OPENAI = {"aider": {"bundled": True, "model_provider": "openai"}}
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -347,7 +352,7 @@ class CriticProviderPolicyTests(_HomeCase):
         envelope = json.dumps({"model": "claude-sonnet-5-5", "response": verdict_json()})
         runner, calls = self.fallback_runner(envelope)
         report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
-                             enforce_opposite_vendor=True)
+                             enforce_opposite_vendor=True, custom=AIDER_PINNED_OPENAI)
         self.assertEqual(len(calls), 2, "the fallback process ran")
         self.assertEqual(report.verdict, "error")
         self.assertIn("after model fallback", report.summary)
@@ -358,19 +363,65 @@ class CriticProviderPolicyTests(_HomeCase):
         self.assertEqual(report.provider_evidence_source["reviewer"], "model_name:claude-sonnet-5-5")
 
     def test_fallback_onto_an_unknown_provider_is_refused(self) -> None:
-        runner, calls = self.fallback_runner(verdict_json())  # no model evidence at all
+        # Pre-launch proof passes (pinned), but the executed model proves no vendor: post-launch refusal.
+        envelope = json.dumps({"model": "my-custom-endpoint", "response": verdict_json()})
+        runner, calls = self.fallback_runner(envelope)
         report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
-                             enforce_opposite_vendor=True)
+                             enforce_opposite_vendor=True, custom=AIDER_PINNED_OPENAI)
         self.assertEqual(len(calls), 2)
         self.assertEqual(report.verdict, "error")
         self.assertEqual(report.reviewer_provider, "unknown")
-        self.assertEqual(report.reviewer_executed_model, "auto")
+        self.assertEqual(report.reviewer_executed_model, "my-custom-endpoint")
+
+    def test_strict_inline_fallback_onto_an_unpinned_auto_harness_never_launches(self) -> None:
+        # R4 blocker 2: no discovered model ("auto") on an unpinned multi-provider harness is never
+        # classified as the registry default ("sonnet"); it fails closed with 0 secondary calls.
+        runner, calls = self.fallback_runner(json.dumps({"model": "gpt-6.1-mini", "response": verdict_json()}))
+        report = self.review(managed_task(executor="codex", model="gpt-6.1-sol"), runner, reviewer="aider",
+                             model="claude-opus-5-5", enforce_opposite_vendor=True)
+        self.assertEqual(len(calls), 1, "0 secondary runner calls")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("fallback not launched", report.summary)
+        self.assertIn("'auto'", report.summary)
+        self.assertIn("reviewer model provider is unknown", report.summary)
+        self.assertIsNone(report.reviewer_executed_model)
+
+    def test_deferred_fallback_onto_an_unpinned_auto_harness_never_launches(self) -> None:
+        from ocx.critic import CriticFallbackRequested, fallback_independence_problem, run_critic_fallback_review
+
+        runner, calls = self.fallback_runner(json.dumps({"model": "gpt-6.1-mini", "response": verdict_json()}))
+        with self.assertRaises(CriticFallbackRequested) as raised:
+            self.review(managed_task(executor="codex", model="gpt-6.1-sol"), runner, reviewer="aider",
+                        model="claude-opus-5-5", enforce_opposite_vendor=True, defer_fallback=True)
+        request = raised.exception.request
+        problem = fallback_independence_problem(request)
+        self.assertIsNotNone(problem, "an unpinned 'auto' fallback is never proven independent")
+        self.assertIn("'auto'", problem)
+        report = run_critic_fallback_review(request, runner=runner)
+        self.assertEqual(len(calls), 1, "0 secondary runner calls")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("fallback not launched", report.summary)
+
+    def test_deferred_fallback_positive_and_post_launch_controls(self) -> None:
+        from ocx.critic import CriticFallbackRequested, fallback_independence_problem, run_critic_fallback_review
+
+        for executed, verdict, provider in (("gpt-6.1-mini", "approve", "openai"),
+                                            ("claude-sonnet-5-5", "error", "anthropic")):
+            with self.subTest(executed=executed):
+                runner, calls = self.fallback_runner(json.dumps({"model": executed, "response": verdict_json()}))
+                with self.assertRaises(CriticFallbackRequested) as raised:
+                    self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
+                                enforce_opposite_vendor=True, defer_fallback=True, custom=AIDER_PINNED_OPENAI)
+                self.assertIsNone(fallback_independence_problem(raised.exception.request), "pinned: proven")
+                report = run_critic_fallback_review(raised.exception.request, runner=runner)
+                self.assertEqual(len(calls), 2, "exactly one secondary process")
+                self.assertEqual((report.verdict, report.reviewer_provider), (verdict, provider))
 
     def test_fallback_that_stays_opposite_is_accepted(self) -> None:
         envelope = json.dumps({"model": "gpt-6.1-mini", "response": verdict_json()})
         runner, _ = self.fallback_runner(envelope)
         report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
-                             enforce_opposite_vendor=True)
+                             enforce_opposite_vendor=True, custom=AIDER_PINNED_OPENAI)
         self.assertEqual(report.verdict, "approve")
         self.assertEqual(report.reviewer_provider, "openai")
         self.assertIsNotNone(report.fallback_reason)
@@ -399,7 +450,7 @@ class CriticProviderPolicyTests(_HomeCase):
             raise subprocess.TimeoutExpired(command, 5)
 
         report = self.review(managed_task(), runner, reviewer="aider", model="gpt-6.1-sol",
-                             enforce_opposite_vendor=True)
+                             enforce_opposite_vendor=True, custom=AIDER_PINNED_OPENAI)
         self.assertEqual(report.verdict, "error")
         self.assertIn("TimeoutExpired", report.summary)
         self.assertNotEqual(report.reviewer_executed_model, "gpt-6.1-sol")
@@ -1337,10 +1388,12 @@ class ExecutedModelClassificationTests(_HomeCase):
                 return subprocess.CompletedProcess(command, 1, "", "Error: model not found: gpt-6.1-sol")
             return subprocess.CompletedProcess(command, 0, envelope, "")
 
+        # Pinned (known-independent) fallback, so the strict pre-launch proof passes and the
+        # executed-ID classification below is what decides (R4 blocker 2 refuses unpinned "auto").
         return run_critic_review(
             managed_task(), base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
             reviewer="aider", model="gpt-6.1-sol", runner=runner, load_base_rules=False,
-            custom_harnesses=AIDER, available_fn=lambda exe: True, now_iso=NOW, **kwargs,
+            custom_harnesses=AIDER_PINNED_OPENAI, available_fn=lambda exe: True, now_iso=NOW, **kwargs,
         )
 
     def test_literal_profile_name_executed_is_unknown(self) -> None:

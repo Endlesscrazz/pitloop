@@ -1075,6 +1075,14 @@ class CriticFallbackRequest:
     # limit against the live grant row (the caller's round/cap request, the approved base cap,
     # the configured tier cap and the grant id). None for a legacy (unscoped) review.
     scoped_authority: Mapping[str, Any] | None = None
+    # The primary attempt's own metering, measured once when it ended: its cost and cost status
+    # (priced as the model it requested, `primary_priced_model`) and its execution duration.
+    # The resumed or declined round counts these exactly once and never re-prices the rejected
+    # primary; owner wait time between the two processes is never counted.
+    primary_cost_usd: Any = None
+    primary_cost_status: str = "unknown"
+    primary_duration_sec: float = 0.0
+    primary_priced_model: str | None = None
 
     @property
     def fallback_reason(self) -> str:
@@ -1440,9 +1448,10 @@ def _check_fallback_authority(
         expected["contract_fingerprint"] = request.contract_fingerprint
 
     def live_grant(now: Any) -> None:
-        # Inside the consume transaction: an explicit caller clock wins, else the post-lock clock.
+        # Inside the consume transaction, with the one post-lock clock reading that also judged
+        # the claim's own expiry (the injected `authority_now_utc`, sampled after the lock).
         try:
-            decide(authority_connection, authority_now_utc if authority_now_utc is not None else now)
+            decide(authority_connection, now)
         except ScopedAuthorityError as error:
             raise GovernanceError(error.code, str(error)) from error
 
@@ -1451,10 +1460,11 @@ def _check_fallback_authority(
             authority_connection, getattr(secondary_claim, "launch_id", ""), expected=expected,
             actor="critic:fallback", authority_check=live_grant if scoped else None,
             contract_fingerprint_fn=live_contract_fingerprint_fn, required_task_states=("reviewing",),
-            expected_task_fields=_fallback_task_fields(request.task),
+            expected_task_fields=_fallback_task_fields(request.task), now_utc=authority_now_utc,
         )
     except GovernanceError as error:
         code = {
+            "launch_claim_expired": "fallback_claim_expired",
             "launch_already_consumed": "fallback_claim_consumed",
             "unknown_launch_id": "fallback_claim_invalid",
             "launch_not_claimed": "fallback_claim_invalid",
@@ -1493,6 +1503,9 @@ def run_critic_fallback_review(
     Consumption re-reads the live task row (attempt, `reviewing`, contract terms and, with
     `live_contract_fingerprint_fn`, the fingerprint under the owner's config): a hold, recut
     or amendment after the secondary claim raises ScopedAuthorityError with zero launches.
+    `authority_now_utc` (an injected clock; None is the live UTC clock) is sampled once after
+    the consume transaction's write lock and judges both the claim's expiry and the live grant:
+    an expired (or malformed-expiry) claim raises `fallback_claim_expired` with zero launches.
     """
     _check_fallback_authority(
         request, authority_connection=authority_connection, authority_now_utc=authority_now_utc,
@@ -1518,28 +1531,43 @@ def _run_critic_fallback_review(
     )
 
 
+def _harness_default_independence_problem(
+    chosen_reviewer: str, custom: Mapping[str, Any] | None, *, author_provider: str, author_family: str,
+) -> str | None:
+    """Why the fallback command (built with no --model) is not provably independent, or None.
+
+    The fallback runs whatever model the harness is configured with. A concrete discovered
+    model is classified by name; an undiscovered one stays "auto" -- never None, which would
+    stand in the registry's default model (e.g. aider's "sonnet") that the command does not
+    send -- so only pinned provider metadata can prove it. An unpinned multi-provider harness
+    therefore fails closed before any secondary launch.
+    """
+    registry = build_registry(custom)
+    default_model = resolve_executed_model_id(chosen_reviewer, None)
+    default_provider, source = resolve_model_provider(
+        chosen_reviewer, default_model, custom=custom, role="critic", expand_aliases=False,
+    )
+    problem = provider_independence_problem(
+        author_provider, default_provider, author_family=author_family,
+        reviewer_family=registry[chosen_reviewer].family if chosen_reviewer in registry else "",
+    )
+    if problem is None:
+        return None
+    return f"harness-default reviewer {default_model!r} [{default_provider} via {source}] is not independent: {problem}"
+
+
 def fallback_independence_problem(request: CriticFallbackRequest) -> str | None:
     """Why the harness-default fallback reviewer is not provably independent, or None.
 
     Only meaningful under the opposite-vendor rule; checked before any fallback launch (and the
-    executed provider is checked again after it).
+    executed provider is checked again after it). Same rule as the strict inline fallback.
     """
     if not bool(request.review_kwargs.get("enforce_opposite_vendor", False)):
         return None
-    custom = request.review_kwargs.get("custom_harnesses")
-    registry = build_registry(custom)
-    default_model = resolve_executed_model_id(request.chosen_reviewer, None)
-    default_provider, _src = resolve_model_provider(
-        request.chosen_reviewer, None if default_model == "auto" else default_model,
-        custom=custom, role="critic", expand_aliases=False,
+    return _harness_default_independence_problem(
+        request.chosen_reviewer, request.review_kwargs.get("custom_harnesses"),
+        author_provider=request.author_provider, author_family=request.author_family,
     )
-    problem = provider_independence_problem(
-        request.author_provider, default_provider, author_family=request.author_family,
-        reviewer_family=registry[request.chosen_reviewer].family if request.chosen_reviewer in registry else "",
-    )
-    if problem is None:
-        return None
-    return f"harness-default reviewer {default_model!r} [{default_provider}] is not independent: {problem}"
 
 
 def decline_critic_fallback(request: CriticFallbackRequest, reason: str) -> CriticReport:
@@ -1816,6 +1844,9 @@ def _run_critic_review_unbound(
     # Processes this call starts are counted beyond the primary attempts a fallback resumes.
     baseline_attempts = len(resume.primary_attempts) if resume is not None else 0
     startup_failed = False
+    # Execution time of the secondary process this call started (resume path only); the
+    # resumed round adds it to the primary's own measured duration, never the owner's wait.
+    secondary_elapsed = 0.0
     try:
         if resume is None and len(effective_diff) > max_diff_chars:
             raise CriticError(
@@ -1869,6 +1900,8 @@ def _run_critic_review_unbound(
                     )
                 if defer_fallback:
                     # No second process here: the owner claims the fallback launch durably first.
+                    # The primary's metering is measured now, once, and carried on the request.
+                    primary_cost_usd, primary_cost_status = _attempt_cost(result.stdout or "", chosen_model)
                     raise CriticFallbackRequested(CriticFallbackRequest(
                         task=task, chosen_reviewer=chosen_reviewer, requested_model=str(chosen_model),
                         requested_provider=requested_provider, requested_src=requested_src,
@@ -1881,6 +1914,8 @@ def _run_critic_review_unbound(
                         worktree=worktree, use_stdin=use_stdin, send_stdin=send_stdin,
                         run_kwargs=dict(run_kwargs), runner=runner, created_at=created_at,
                         review_kwargs=dict(_fallback_review_kwargs),
+                        primary_cost_usd=primary_cost_usd, primary_cost_status=primary_cost_status,
+                        primary_duration_sec=time.perf_counter() - started, primary_priced_model=chosen_model,
                     ))
                 if _fallback_authority_check is not None:
                     # Scoped inline fallback: the live grant is re-read right before the second
@@ -1889,6 +1924,17 @@ def _run_critic_review_unbound(
                     if authority_refusal is not None:
                         raise CriticError(
                             f"Requested model {chosen_model!r} unavailable; fallback not launched: {authority_refusal}"
+                        )
+                if enforce_opposite_vendor:
+                    # Strict inline fallback: the same pre-launch independence proof as the
+                    # deferred path ("auto" stays "auto"); the executed provider is re-checked after.
+                    problem = _harness_default_independence_problem(
+                        chosen_reviewer, custom_harnesses, author_provider=author_provider,
+                        author_family=author_family,
+                    )
+                    if problem is not None:
+                        raise CriticError(
+                            f"Requested model {chosen_model!r} unavailable; fallback not launched: {problem}"
                         )
             elif _fallback_decline:
                 # The owner declined the fallback: no second process; the primary attempt stays.
@@ -1912,11 +1958,14 @@ def _run_critic_review_unbound(
             cli_text = ""
             fallback_reason = f"requested model {chosen_model!r} unavailable; fell back to the harness default"
             secondary_index = len(attempts)
+            secondary_clock = time.perf_counter()
             try:
                 result = exec_runner(command, **run_kwargs)
             except subprocess.TimeoutExpired:
                 attempts.append((None, None))
                 raise
+            finally:
+                secondary_elapsed = time.perf_counter() - secondary_clock
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
             attempts.append((result.stdout or "", None))
             fallback = result.returncode == 0
@@ -2020,22 +2069,33 @@ def _run_critic_review_unbound(
                 f"[{requested_provider}], executed {recorded_model!r} [{executed_provider}] via "
                 f"{executed_src}): {problem}; verdict not accepted"
             )
-    # The last process is priced as the model that actually ran (recorded_model); a fallback
-    # that never started leaves only the rejected primary, priced as the model it requested.
-    priced_last = not (fell_back and not secondary_started)
-    attempt_costs = [
-        (None, "unknown") if stdout is None
-        else _attempt_cost(
+    # The last process is priced as the model that actually ran (recorded_model) only when it
+    # did run as that model: a rejected primary with no started fallback (declined, refused,
+    # disabled, or a fallback that never started) is priced as the model it requested, never
+    # re-priced as "auto". A resumed or declined round counts the primary's carried metering
+    # exactly once (requested-model pricing), plus the secondary process it started, if any.
+    priced_last = secondary_started or not requested_model_rejected
+    attempt_costs: list[tuple[Any, str]] = (
+        [(resume.primary_cost_usd, resume.primary_cost_status)] if resume is not None else []
+    )
+    for index, (stdout, model_name) in enumerate(attempts):
+        if index < baseline_attempts:
+            continue  # the resumed primary: its carried metering is already counted above
+        attempt_costs.append((None, "unknown") if stdout is None else _attempt_cost(
             stdout, (recorded_model or "auto") if (priced_last and index == len(attempts) - 1) else model_name,
-        )
-        for index, (stdout, model_name) in enumerate(attempts)
-    ]
+        ))
     cost_usd, cost_status = _combine_attempt_costs(attempt_costs)
+    # Execution time only: the primary's measured duration plus this call's secondary process
+    # (resume), or this call's own run; the owner's wait between them is never counted.
+    duration_sec = (
+        float(resume.primary_duration_sec or 0.0) + secondary_elapsed
+        if resume is not None else time.perf_counter() - started
+    )
     return MeteredCriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
         reviewer=chosen_reviewer, model=recorded_model or model_for_record or "auto", base_sha=base_sha,
         head_sha=head_sha, verdict=verdict, blockers=blockers, notes=notes,
-        summary=summary, duration_sec=time.perf_counter() - started,
+        summary=summary, duration_sec=duration_sec,
         created_at=created_at, override_reason=override_reason,
         reviewed_files=reviewed_files,
         review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=downgraded_count,

@@ -146,6 +146,7 @@ from .governance import (
     get_launch_claim,
     issue_and_claim_launch,
     issue_launch_claim,
+    reconcile_pool_handoff,
     record_launch_outcome,
     release_review_admission_lock,
     retire_pending_launch_claim,
@@ -2816,7 +2817,16 @@ def _run(arguments: argparse.Namespace) -> int:
                     )
                 except Exception as retire_error:
                     raise launch_error from retire_error
-                if retired or reconciled.claim_status not in ("claimed", "confirmed"):
+                if retired:
+                    raise
+                # The shared reconciliation (same as MCP): only a still-pending/claimed or a
+                # cleanly confirmed worker is reported; a confirmed worker that failed after its
+                # confirmation (or a stale/missing claim) is a launch failure, never retried.
+                timed_out = reconcile_pool_handoff(
+                    machine.connection, pool_claim.launch_id, project=task.project, task_id=task.task_id,
+                    expected_attempt_id=pool_claim.attempt_id,
+                )
+                if not timed_out.dispatch_ok:
                     raise
                 handle = None
                 reconciled_status = reconciled.claim_status
@@ -2826,6 +2836,10 @@ def _run(arguments: argparse.Namespace) -> int:
                     f"{reconciled_status} launch {pool_claim.launch_id}; not retrying",
                     file=sys.stderr,
                 )
+            handoff_status = reconcile_pool_handoff(
+                machine.connection, pool_claim.launch_id, project=task.project, task_id=task.task_id,
+                expected_attempt_id=pool_claim.attempt_id,
+            )
             current = machine.get_task(task.project, task.task_id) or task
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
@@ -2839,6 +2853,13 @@ def _run(arguments: argparse.Namespace) -> int:
                 "exit_code": None,
                 **({"reconciled_claim_status": reconciled_status, "handoff_warning": handoff_warning}
                    if reconciled_status is not None else {}),
+                "launch_claim_status": handoff_status.claim_status,
+                "launched": handoff_status.launched,
+                "launch_pending": handoff_status.launch_pending,
+                "dispatch_ok": handoff_status.dispatch_ok,
+                **({} if handoff_status.dispatch_ok else {
+                    "launch_error": f"[{handoff_status.code}] {handoff_status.reason}",
+                }),
             }
             if arguments.json:
                 print(json.dumps(payload, ensure_ascii=False))
@@ -2850,6 +2871,15 @@ def _run(arguments: argparse.Namespace) -> int:
                     + (f" · launch claim {reconciled_status} by the nested worker" if reconciled_status else "")
                     + _profile_suffix()
                 )
+            if not handoff_status.dispatch_ok:
+                # The nested worker already took and spent this claim but failed (or the claim is
+                # stale): a launch failure, never success and never a blind retry.
+                print(
+                    f"error: pool launch {pool_claim.launch_id} failed [{handoff_status.code}]: "
+                    f"{handoff_status.reason}; not retrying",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
 
         want_spawn = bool(arguments.spawn or arguments.workspace or arguments.herdr_session)
@@ -3340,6 +3370,35 @@ class EvidencePersistenceError(VerificationError):
     """Gate evidence or its receipt could not be persisted; the run never counts for admission."""
 
 
+class TaskHeldError(EvidencePersistenceError):
+    """The live task is `held` by its planner: nothing was published, moved or admitted.
+
+    Raised by the publication boundary when the hold is seen inside (or right before) the
+    publication transaction. The hold and its original reason are untouched, and the gate's
+    evidence row stays pending (never admissible) -- a held refusal, never a success.
+    """
+
+    def __init__(self, message: str, *, task: Any = None) -> None:
+        super().__init__(message)
+        self.task = task
+        self.hold_reason = getattr(task, "reason", None)
+
+
+def _held_refusal(error: TaskHeldError, *, candidate_sha: Any, attempt_id: Any, contract_fp: Any) -> dict[str, Any]:
+    """The admission refusal every surface reports for a held task (never admitted, never queued)."""
+    return {
+        "admitted": False, "code": "task_held", "reason": str(error), "hold_reason": error.hold_reason,
+        "candidate_sha": candidate_sha, "attempt_id": attempt_id, "contract_fingerprint": contract_fp,
+    }
+
+
+# States a failed publication may park to needs_you from (checked inside the transition's own
+# transaction): never from a planner hold, never from a terminal state.
+_PARKABLE_STATES = frozenset(ALLOWED_TRANSITIONS) - {"needs_you", "held", "archived"}
+# States a refused/failed review may leave for needs_you: anything but a planner hold (or archive).
+NON_HELD_RECOVERY_STATES = frozenset(ALLOWED_TRANSITIONS) - {"held", "archived"}
+
+
 def _attempt_value(task: Any) -> int:
     """The active attempt of a task row for launch plans (1 for legacy or unknown rows)."""
     return int(_attempt_marker(getattr(task, "attempt_id", None)))
@@ -3516,6 +3575,10 @@ class _ReceiptOwnershipFailed(_ReceiptWriteFailed):
     """Internal: exclusive receipt ownership could not be taken (nothing was written)."""
 
 
+class _HeldInTransaction(Exception):
+    """Internal: the live task was `held` inside the publication transaction (rolled back)."""
+
+
 @contextlib.contextmanager
 def _receipt_ownership(receipt_target: Path) -> Iterator[None]:
     """Exclusive ownership of one receipt path across write, commit, and rollback.
@@ -3551,9 +3614,16 @@ def _publish_gate_evidence(
     section: str, section_payload: dict[str, Any], to_state: str, source: str, reason: str,
     command: str, contract_fp: str, config_path: Any = None,
     fingerprint_extras: dict[str, str] | None = None, on_failure: str = "block",
+    refuse_held: bool = True,
     **transition_kwargs: Any,
 ) -> Any:
     """The one evidence publication boundary for every gate (CLI, MCP, and loop).
+
+    Planner hold (`refuse_held`, on for every gate; only a planner's own `accept` opts out):
+    when the live task is `held` -- checked again inside the publication transaction, so a hold
+    committed at any moment before the commit wins -- the whole transaction rolls back and
+    TaskHeldError is raised: the task stays `held` with its original reason verbatim, no
+    receipt is written, and the evidence row stays pending (never admissible).
 
     The row was saved pending. Holding the receipt's ownership lock, one IMMEDIATE
     transaction checks the task is still the captured attempt AND its contract (under the
@@ -3620,10 +3690,13 @@ def _publish_gate_evidence(
         try:
             current = machine.get_task(task.project, task.task_id)
             if current is not None and current.state not in ("needs_you", "held", "archived"):
+                # expected_from_states is re-checked inside the transition's own transaction:
+                # a planner hold committed after the read above is never overwritten.
                 machine.transition_task(
                     task.project, task.task_id, "needs_you", source="publish:failed",
                     reason=f"Evidence could not be published; it is not admissible: {detail}"[:300],
                     expected_attempt_id=attempt, contract_guard=may_park,
+                    expected_from_states=_PARKABLE_STATES,
                 )
         except StaleAttemptError:
             pass  # a newer publication, attempt, or contract owns the task now
@@ -3654,6 +3727,19 @@ def _publish_gate_evidence(
         raise StaleContractError(
             f"{label}: the contract changed while this {section} ran; its result is ignored"
         )
+
+    def held_error(live: Any) -> TaskHeldError:
+        return TaskHeldError(
+            f"{label} is held by its planner; {section} evidence not published (it stays pending and is not "
+            f"admissible) and the hold is kept: {getattr(live, 'reason', None) or 'no reason recorded'}",
+            task=live,
+        )
+
+    def holds(live: Any) -> bool:
+        return bool(refuse_held and live is not None and live.state == "held" and to_state != "held")
+
+    if holds(fresh):
+        raise held_error(fresh)
 
     def read_or_none(path: Path) -> bytes | None:
         return path.read_bytes() if path.is_file() else None
@@ -3704,6 +3790,20 @@ def _publish_gate_evidence(
                 command=command, project=task.project, task_id=task.task_id,
             )
 
+    def publish_under_lock(current: Any) -> None:
+        # Inside the publication's BEGIN IMMEDIATE, on the live row: a hold committed after
+        # every earlier read still wins; raising here rolls the whole publication back.
+        if holds(current):
+            raise _HeldInTransaction(current)
+        write_receipt(current)
+
+    def live_hold() -> Any:
+        try:
+            live = machine.get_task(task.project, task.task_id)
+        except Exception:
+            return None
+        return live if holds(live) else None
+
     try:
         # Taking ownership can itself fail (for example an unopenable lock path): that is a
         # receipt failure too, handled below; nothing was written or published.
@@ -3711,10 +3811,14 @@ def _publish_gate_evidence(
             try:
                 updated = machine.transition_task(
                     task.project, task.task_id, to_state, source=source, reason=reason,
-                    expected_attempt_id=attempt, contract_guard=still_current, before_commit=write_receipt,
+                    expected_attempt_id=attempt, contract_guard=still_current, before_commit=publish_under_lock,
                     publish_evidence=[evidence] if evidence is not None else (),
                     publish=False, **transition_kwargs,
                 )
+            except _HeldInTransaction as held:
+                # Rolled back: the hold, its reason and the pending evidence row are untouched.
+                restore_receipt()
+                raise held_error(held.args[0]) from None
             except StaleAttemptError:  # includes StaleContractError: genuinely stale, retire it
                 restore_receipt()
                 retire()
@@ -3729,6 +3833,11 @@ def _publish_gate_evidence(
                 # run's receipt write and keep its row as the newest, blocking result, so an older
                 # pass or approval can never be resurrected.
                 restore_receipt()
+                held_now = live_hold() if not isinstance(error, (KeyboardInterrupt, SystemExit)) else None
+                if held_now is not None:
+                    # A hold seen by the transition itself (e.g. a skipped publication): the row
+                    # stays pending and the task stays held; never parked, never blocked.
+                    raise held_error(held_now) from error
                 if not isinstance(error, (KeyboardInterrupt, SystemExit)):
                     block(f"{type(error).__name__}: {error}")
                     record_diagnostic(
@@ -3978,8 +4087,11 @@ def _verify(arguments: argparse.Namespace) -> int:
 def _claim_reviewer_launch(
     machine: Any, task: Any, cfg: Any, *, contract_fp: str, executor: str, claimed_by: str,
     fallback_from: str | None = None, authority_check: Callable[[datetime], Any] | None = None,
+    now_utc: Any = None,
 ) -> Any:
     """Issue and atomically claim one reviewer launch on the owning connection (before any critic).
+
+    `now_utc` (an injected clock; None is the live UTC clock) is sampled after the write lock.
 
     `executor` is the canonical reviewer that will actually run (never "auto"). The live task's
     attempt, contract fingerprint (under the current config) and state, plus any scoped
@@ -3995,7 +4107,7 @@ def _claim_reviewer_launch(
         role="reviewer", executor=executor, claimed_by=claimed_by, fallback_from=fallback_from,
         contract_fingerprint_fn=(lambda: _live_contract_fingerprint(machine, task, cfg)) if contract_fp else None,
         issued_task_state=task.state, authority_check=authority_check,
-        required_live_states=("reviewing",) if fallback_from is not None else None,
+        required_live_states=("reviewing",) if fallback_from is not None else None, now_utc=now_utc,
     )
 
 
@@ -4072,8 +4184,12 @@ def _settle_launch_claim(
 def _owner_critic_fallback(
     machine: Any, task: Any, cfg: Any, request: Any, *, contract_fp: str, claimed_by: str,
     decline_reason: str | None = None, authority_check: Callable[[datetime], Any] | None = None,
+    now_utc: Any = None,
 ) -> tuple[Any, Any]:
     """Owner phase of a deferred critic fallback; returns (report, secondary claim or None).
+
+    `now_utc` is the one injected clock (None: the live UTC clock) for the secondary claim and
+    its consumption; each samples it only after taking the write lock.
 
     Runs on the thread that owns the task database. The fallback is declined (zero secondary
     processes, the primary attempt kept on the report) when the caller already knows why, when
@@ -4099,6 +4215,7 @@ def _owner_critic_fallback(
         secondary = _claim_reviewer_launch(
             machine, task, cfg, contract_fp=contract_fp, executor=request.chosen_reviewer,
             claimed_by=claimed_by, fallback_from=request.requested_model, authority_check=authority_check,
+            now_utc=now_utc,
         )
     except GovernanceError as error:
         return decline_critic_fallback(
@@ -4108,7 +4225,7 @@ def _owner_critic_fallback(
         # The public fallback boundary re-validates the live grant and this fresh claim on the
         # owning connection before the secondary process starts.
         report = run_critic_fallback_review(
-            request, authority_connection=machine.connection, secondary_claim=secondary,
+            request, authority_connection=machine.connection, authority_now_utc=now_utc, secondary_claim=secondary,
             live_contract_fingerprint_fn=(
                 (lambda: _live_contract_fingerprint(machine, task, cfg)) if contract_fp else None
             ),
@@ -4724,6 +4841,22 @@ def _review(arguments: argparse.Namespace) -> int:
                 review_rounds=task.review_rounds if report.verdict == "error" else max(task.review_rounds, report.round_num),
                 last_review_lane=report.reviewer,
             )
+        except TaskHeldError as held:
+            # A planner hold committed during the review wins inside the publication transaction:
+            # nothing published or admitted, the hold and its reason kept; report the raw verdict.
+            current = machine.get_task(task.project, task.task_id)
+            held_payload = {
+                "verdict": report.verdict, "passed": False, "held": True,
+                "admission": _held_refusal(held, candidate_sha=report.head_sha, attempt_id=task.attempt_id,
+                                           contract_fp=contract_fp),
+                "review_id": review_id, "head_sha": report.head_sha, "review_mode": report.review_mode,
+                "report": report.to_dict(), "review_identity": review_identity,
+                "task": current.to_dict() if current is not None else None,
+            }
+            if arguments.json:
+                print(json.dumps(held_payload, ensure_ascii=False))
+            print(f"OCX review not published: {held}", file=sys.stderr)
+            return 1
         except StaleContractError as stale:
             # The contract (or its policy) changed during this review: the evidence is retired
             # and the receipt on disk is untouched; report the raw verdict and the refusal.
@@ -4884,6 +5017,7 @@ def _accept(arguments: argparse.Namespace) -> int:
                 reason=f"Accepted on named checks (downgraded {downgraded_blockers} blocker(s)): {reason}",
                 command="accept",
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None), on_failure="discard",
+                refuse_held=False,  # the planner's own named-checks decision (unchanged behaviour)
             )
         except EvidencePersistenceError:
             raise

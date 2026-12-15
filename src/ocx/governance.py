@@ -860,7 +860,10 @@ def consume_launch_claim(
     """Spend a `claimed` claim's single launch right exactly once, or refuse fail-closed.
 
     Inside BEGIN IMMEDIATE: the claim is still `claimed` with no outcome, it was never consumed
-    before (no `consumed` event), every `expected` field matches, the live `tasks` row (always
+    before (no `consumed` event), its `expires_at` parses and is still in the future (a malformed,
+    equal or past expiry refuses -- judged with the same single post-lock clock reading that is
+    passed to `authority_check`, so a claim that expired while waiting for the lock is refused),
+    every `expected` field matches, the live `tasks` row (always
     re-read here) still has the claim's attempt, is launchable, is in `required_task_states`
     when given (a fallback reviewer: `reviewing`), still has every `expected_task_fields`
     contract term and, with `contract_fingerprint_fn`, the claim's contract fingerprint; and
@@ -886,6 +889,11 @@ def consume_launch_claim(
             "SELECT 1 FROM launch_claim_events WHERE launch_id = ? AND event_kind = 'consumed' LIMIT 1", (key,),
         ).fetchone() is not None:
             problem = ("launch_already_consumed", f"{key} was already consumed; a claim is single-use")
+        elif parse_utc(claim.expires_at) is None:
+            # The one post-lock clock reading below is shared with authority_check(now).
+            problem = ("launch_claim_expired", f"{key} has a malformed expires_at {claim.expires_at!r}")
+        elif parse_utc(claim.expires_at) <= now:
+            problem = ("launch_claim_expired", f"{key} expired at {claim.expires_at}")
         else:
             mismatched = [
                 f"{name}={getattr(claim, name, None)!r} (expected {value!r})"
@@ -994,6 +1002,92 @@ def retire_pending_launch_claim(
         updated = _read_claim(conn, key)
     assert updated is not None
     return updated, retired
+
+
+# A confirmed worker's recorded outcome that still means "the worker launched and ran".
+CLEAN_WORKER_OUTCOMES = frozenset({"exited"})
+# A live task in one of these states after a confirmation with no outcome yet was terminated
+# (e.g. failed by the post-confirmation recovery before the outcome was written).
+_TERMINATED_TASK_STATES = frozenset({"failed", "archived", "cancelled", "superseded"})
+
+
+@dataclass(frozen=True)
+class PoolHandoffStatus:
+    """One reconciled view of a pool handoff's worker launch (shared by CLI and MCP)."""
+
+    launched: bool
+    launch_pending: bool
+    dispatch_ok: bool
+    claim_status: str | None
+    outcome: str | None
+    code: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def reconcile_pool_handoff(
+    conn: sqlite3.Connection, launch_id: Any, *, project: str, task_id: str, expected_attempt_id: int | None = None,
+) -> PoolHandoffStatus:
+    """Reconcile a pool handoff (normal or timed out) against the live claim and task rows.
+
+    Reads, in one snapshot, the matching `worker` claim for (project, task_id) and the live task
+    row. Fail closed: a missing, mismatched or stale claim (other task, role or attempt, or an
+    attempt other than `expected_attempt_id`) is a launch failure. A confirmed claim counts as
+    launched only with no outcome or a clean one (`exited`) while the live task was not failed
+    or terminated -- a confirmed claim whose outcome is an error/failure, or whose task was
+    already failed by the post-confirmation recovery (before the outcome was written), is a
+    launch failure. A `pending`/`claimed` claim on a still-launchable task is pending. Every
+    other status (`failed`, `refused`, `expired`) is a launch failure. Never retries anything.
+    """
+
+    def failure(code: str, reason: str, claim: LaunchClaim | None = None) -> PoolHandoffStatus:
+        return PoolHandoffStatus(
+            launched=False, launch_pending=False, dispatch_ok=False,
+            claim_status=claim.claim_status if claim is not None else None,
+            outcome=claim.outcome if claim is not None else None, code=code, reason=reason,
+        )
+
+    key = _text(launch_id)
+    if not key:
+        return failure("missing_claim", "the pool handoff carries no launch id")
+    try:
+        ensure_governance_schema(conn)
+        claim = _read_claim(conn, key)
+        rows = _row_dicts(conn.execute(
+            "SELECT state, attempt_id FROM tasks WHERE project = ? AND task_id = ?", (_text(project), _text(task_id)),
+        ))
+    except sqlite3.Error as error:
+        return failure("claim_unreadable", f"{type(error).__name__}: {error}")
+    if claim is None:
+        return failure("missing_claim", f"no launch claim {key!r}")
+    if not rows:
+        return failure("task_missing", f"{project}/{task_id} no longer exists", claim)
+    live_state = _text(rows[0].get("state"))
+    live_attempt = int(rows[0].get("attempt_id") or 1)
+    if (claim.project, claim.task_id, claim.role) != (_text(project), _text(task_id), "worker"):
+        return failure("stale_claim", f"{key} is {claim.project}/{claim.task_id} {claim.role}, not this task's worker",
+                       claim)
+    if claim.attempt_id != live_attempt or (
+        expected_attempt_id is not None and int(expected_attempt_id) != claim.attempt_id
+    ):
+        return failure("stale_claim", f"{key} is for attempt {claim.attempt_id}; live attempt {live_attempt}", claim)
+    status = claim.claim_status
+    if status == "confirmed":
+        if claim.outcome is not None and claim.outcome not in CLEAN_WORKER_OUTCOMES:
+            return failure("launch_failed", f"the confirmed worker ended with outcome {claim.outcome!r}", claim)
+        if claim.outcome is None and live_state in _TERMINATED_TASK_STATES:
+            return failure("launch_failed", f"the confirmed worker's task is already {live_state}", claim)
+        return PoolHandoffStatus(True, False, True, status, claim.outcome, "launched", "the worker started")
+    if status in ("pending", "claimed") and claim.outcome is None:
+        if live_state in NON_LAUNCHABLE_TASK_STATES or (
+            live_state == "failed" and claim.issued_task_state != "failed"
+        ):
+            return failure("launch_failed", f"the task is {live_state}; the pending launch can never start", claim)
+        return PoolHandoffStatus(False, True, True, status, None, "launch_pending", f"the worker claim is {status}")
+    return failure("launch_failed", f"the worker claim is {status}"
+                   + (f" (outcome {claim.outcome!r})" if claim.outcome else ""), claim)
 
 
 def issue_and_claim_launch(
