@@ -592,13 +592,77 @@ class UnifiedRegistryTests(_McpCase):
 # --------------------------------------------------------------------------- 5. delivery stages
 
 
-class FakePool:
-    """Stands in for the herdr pane pool only: the pane is 'acquired' and launch succeeds."""
+class PaneWorkerProcess:
+    """The worker process the pane's nested in-place run starts (never a real harness)."""
 
-    def __init__(self, **_kwargs) -> None:
-        pass
+    started: list[list[str]] = []
+
+    def __init__(self, argv, **_kwargs) -> None:
+        self.args = list(argv)
+        self.pid = 4242
+        self.returncode: int | None = None
+        PaneWorkerProcess.started.append(self.args)
+
+    def wait(self, timeout=None) -> int:
+        self.returncode = 0 if self.returncode is None else self.returncode
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
+class PaneInPlaceBackend(InPlaceBackend):
+    """The real in-place backend (Popen -> on_launch -> wait) over a stub worker process."""
+
+    def __init__(self, *_args, **_kwargs) -> None:
+        super().__init__(isatty=lambda: True, env={}, popen=PaneWorkerProcess)
+
+
+def run_nested_pool_command(argv: list[str]) -> tuple[int, str, str]:
+    """Run the pool parent's nested 'run --backend inplace --launch-id' line as the pane would.
+
+    The nested run claims the pending launch, starts the worker through the real in-place
+    backend, and only on its launch confirmation writes dispatched, the model and running.
+    """
+    assert "--launch-id" in argv and argv[argv.index("--backend") + 1] == "inplace", argv
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(ocx_cli, "InPlaceBackend", PaneInPlaceBackend), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = ocx_cli.main(list(argv[1:]))  # drop the ocx2 binary path
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+    return code, out.getvalue(), err.getvalue()
+
+
+class FakePool:
+    """Stands in for the herdr pane pool only: the pane is 'acquired' and runs the handoff.
+
+    Deferred pool confirmation: the parent 'run --pool' only issues a pending launch claim and
+    hands off; inside the pane the nested 'run --backend inplace --launch-id <id>' claims it and
+    is the single writer of dispatched, the model and running once its worker started.
+    """
+
+    nested: list[tuple[int, str, str]] = []
+
+    def __init__(self, **kwargs) -> None:
+        self.builder = kwargs.get("ocx_argv_builder")
+
+    def run_pane(self) -> None:
+        argv = self.builder("p-9")
+        result = run_nested_pool_command(argv)
+        FakePool.nested.append(result)
+        if result[0] != 0:
+            raise AssertionError(f"nested pool run failed ({result[0]}): {result[2]}{result[1]}")
 
     def launch(self, plan, **_kwargs):
+        self.run_pane()
         return SimpleNamespace(pane_id="p-9", message="launched")
 
 
@@ -669,7 +733,8 @@ class McpLessonDeliveryTests(_McpCase):
         self.assertTrue(delivery["dispatched"]["matches_rendered"])
         self.assertEqual(delivery["model_ack"], "unknown")
         # MCP reports the launcher's record as-is; it never re-marks after the launcher returns.
-        self.assertEqual(delivery["dispatched"]["launcher"], "cli:run:pool")
+        # The pool parent only hands off: the nested in-place run records the launch.
+        self.assertEqual(delivery["dispatched"]["launcher"], "cli:run:inplace")
         self.assertEqual(middleware.read_delivery_record(prompt_path)["dispatched"], delivery["dispatched"])
 
     def test_pre_launch_failure_leaves_dispatched_false(self) -> None:
@@ -878,7 +943,8 @@ class CliLessonDeliveryTests(_HomeCase):
         self.assertTrue(record["dispatched"]["dispatched"])
         self.assertTrue(record["dispatched"]["matches_rendered"])
         self.assertEqual(record["dispatched"]["prompt_sha256"], sha256_file(prompt))
-        self.assertEqual(record["dispatched"]["launcher"], "cli:run:pool")
+        # Deferred pool confirmation: the nested in-place run, not the pool parent, records it.
+        self.assertEqual(record["dispatched"]["launcher"], "cli:run:inplace")
         self.assertEqual(record["model_ack"], "unknown")
 
     def test_real_pool_that_cannot_acquire_a_pane_leaves_dispatched_false(self) -> None:
@@ -2068,7 +2134,7 @@ class PoolParentNeverOverwritesTests(CliLessonDeliveryTests):
                 # nested in-place run records what it actually launched.
                 with prompt.open("a", encoding="utf-8") as handle:
                     handle.write("\nlate edit\n")
-                middleware.mark_dispatched(prompt, dispatched_prompt=prompt, launcher="cli:run:inplace")
+                self.run_pane()
                 return SimpleNamespace(pane_id="p-9", message="launched")
 
         with mock.patch.object(ocx_cli, "ExecutorPoolBackend", NestedWorkerPool), \
@@ -2081,7 +2147,8 @@ class PoolParentNeverOverwritesTests(CliLessonDeliveryTests):
         self.assertEqual(record["launcher"], "cli:run:inplace")
         self.assertEqual(record["prompt_sha256"], sha256_file(prompt))
         self.assertFalse(record["matches_rendered"])
-        self.assertEqual([r["launcher"] for r in record["relaunches"]], ["cli:run:pool"])
+        # The pool parent never writes a dispatch record (not even a relaunch note): single writer.
+        self.assertNotIn("relaunches", record)
 
 
 class McpDispatchFallbackAndExecutorTests(_McpCase):
@@ -2098,7 +2165,7 @@ class McpDispatchFallbackAndExecutorTests(_McpCase):
         self.server.runner = in_process_cli_launcher
         payload, is_error = self.dispatch(self.make_repo(), launch=True)
         self.assertFalse(is_error, payload)
-        self.assertEqual(payload["lesson_delivery"]["dispatched"]["launcher"], "cli:run:pool")
+        self.assertEqual(payload["lesson_delivery"]["dispatched"]["launcher"], "cli:run:inplace")
         self.assertNotIn("relaunches", payload["lesson_delivery"]["dispatched"])
 
     def test_explicit_empty_executor_is_refused_not_routed(self) -> None:
@@ -2178,9 +2245,9 @@ class PoolAliasCanonicalModelTests(_PoolRunCase):
         seen: list = []
 
         class RecordingPool(FakePool):
-            def launch(self, plan, **_kwargs):
+            def launch(self, plan, **kwargs):
                 seen.append(plan)
-                return SimpleNamespace(pane_id="p-9", message="launched")
+                return super().launch(plan, **kwargs)
         return RecordingPool, seen
 
     def test_alias_remap_is_canonicalized_and_review_refuses_codex(self) -> None:
@@ -2253,8 +2320,10 @@ class NestedPoolModelResolvedTests(_PoolRunCase):
             def is_available(self) -> bool:
                 return True
 
-            def launch(self, plan, *, task_id, wait=True, **_kwargs):
+            def launch(self, plan, *, task_id, wait=True, on_launch=None, **_kwargs):
                 launched.append(("nested", plan))
+                if on_launch is not None:
+                    on_launch(None)  # the worker started: the claimed launch is confirmed
                 return SimpleNamespace(backend="inplace", pane_id=None, pid=None, exit_code=0,
                                        container_id=None, message="ok")
 
@@ -2319,31 +2388,38 @@ class PoolSingleWriterModelTests(_PoolRunCase):
                                 run_args=("--model", "sonnet"))
         self.assertEqual(task.model, "gpt-6.1-sol")
 
-    def test_nested_write_racing_the_parent_transition_is_caught_atomically(self) -> None:
-        # The nested run commits after launch() returned, right before the parent's write.
+    def test_nested_write_after_the_handoff_is_never_raced_by_the_parent(self) -> None:
+        # Deferred pool confirmation: the parent never transitions the task, so a nested write
+        # that commits after launch() returned can never be overwritten by the parent.
         case = self
         real_transition = TaskStateMachine.transition_task
-        fired: list[bool] = []
+        sources: list[str] = []
 
         def transition(machine, project, task_id, to_state, **kwargs):
-            if kwargs.get("source") == "run:pool" and not fired:
-                fired.append(True)
-                case.nested_transition(task_id, "gpt-6.1-mini")
+            sources.append(kwargs.get("source"))
             return real_transition(machine, project, task_id, to_state, **kwargs)
 
-        with mock.patch.object(TaskStateMachine, "transition_task", transition):
-            task = self.cut_and_run("t-race", FakePool)
-        self.assertEqual(fired, [True])
-        self.assertEqual(task.model, "gpt-6.1-mini")
+        class LateNestedPool(FakePool):
+            def launch(self, plan, *, task_id, **_kwargs):
+                return SimpleNamespace(pane_id="p-9", message="launched")  # handoff only
 
-    def test_without_a_nested_event_the_parent_records_its_model(self) -> None:
+        with mock.patch.object(TaskStateMachine, "transition_task", transition):
+            task = self.cut_and_run("t-race", LateNestedPool)
+        self.assertNotIn("run:pool", sources, "the pool parent never writes running")
+        self.assertEqual(task.state, "queued")
+        case.nested_transition("t-race", "gpt-6.1-mini")
+        with TaskStateMachine(self.db, self.st) as sm:
+            self.assertEqual(sm.get_task("prepo", "t-race").model, "gpt-6.1-mini")
+
+    def test_the_nested_run_records_the_parents_resolved_model(self) -> None:
         task = self.cut_and_run("t-solo", FakePool, cut_args=("--model", "gpt-6.1-sol"), run_args=("--model", "sonnet"))
         self.assertEqual(task.model, "claude-sonnet-5-5")
+        self.assertEqual(task.state, "running")
         with TaskStateMachine(self.db, self.st) as sm:
             sources = [row[0] for row in sm.connection.execute(
                 "SELECT source FROM task_events WHERE task_id = 't-solo' ORDER BY event_id")]
-        self.assertIn("run:pool", sources)
-        self.assertNotIn("run:inplace", sources)
+        self.assertIn("run:inplace", sources)
+        self.assertNotIn("run:pool", sources)
 
 
 class PoolNestedModelTests(_PoolRunCase):
@@ -2362,18 +2438,32 @@ class PoolNestedModelTests(_PoolRunCase):
 
         self.assertEqual(self.cut_and_run("t-nested", NestedModelPool).model, "gpt-6.1-mini")
 
-    def test_parent_records_its_model_when_the_nested_run_wrote_none(self) -> None:
+    def test_nested_run_records_the_concrete_model_it_launched(self) -> None:
         self.assertEqual(self.cut_and_run("t-quiet", FakePool).model, "sonnet")
 
-    def test_nested_auto_is_not_treated_as_a_concrete_model(self) -> None:
+    def test_handoff_without_a_nested_launch_records_no_model(self) -> None:
+        class HandoffOnlyPool(FakePool):
+            def launch(self, plan, *, task_id, **_kwargs):
+                return SimpleNamespace(pane_id="p-9", message="launched")
+
+        before = self.cut_and_run("t-handoff", HandoffOnlyPool)
+        self.assertEqual(before.state, "queued", "a handoff alone is not a launch")
+        with TaskStateMachine(self.db, self.st) as sm:
+            sources = [row[0] for row in sm.connection.execute(
+                "SELECT source FROM task_events WHERE task_id = 't-handoff' ORDER BY event_id")]
+        self.assertNotIn("run:pool", sources)
+        self.assertNotIn("run:inplace", sources)
+
+    def test_stale_auto_is_replaced_by_the_nested_runs_concrete_model(self) -> None:
         db = self.db
 
         class NestedAutoPool(FakePool):
-            def launch(self, plan, *, task_id, **_kwargs):
+            def launch(self, plan, *, task_id, **kwargs):
+                # A stale 'auto' left on the row before the pane runs is never kept as executed.
                 with contextlib.closing(sqlite3.connect(db, timeout=5)) as conn:
                     conn.execute("UPDATE tasks SET model = 'auto' WHERE task_id = ?", (task_id,))
                     conn.commit()
-                return SimpleNamespace(pane_id="p-9", message="launched")
+                return super().launch(plan, task_id=task_id, **kwargs)
 
         self.assertEqual(self.cut_and_run("t-auto", NestedAutoPool).model, "sonnet")
 
