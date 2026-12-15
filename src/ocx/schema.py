@@ -358,6 +358,8 @@ class CriticReport:
     # Captured when the review started, so a review that outlives a contract change cannot count.
     attempt_id: int | None = None
     contract_fingerprint: str | None = None
+    # CP02: the scoped human authorization that let this round run past the cap.
+    review_auth_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -388,6 +390,8 @@ class CriticReport:
             payload["attempt_id"] = self.attempt_id
         if self.contract_fingerprint is not None:
             payload["contract_fingerprint"] = self.contract_fingerprint
+        if self.review_auth_id is not None:
+            payload["review_auth_id"] = self.review_auth_id
         return payload
 
 
@@ -1365,7 +1369,82 @@ CREATE TABLE IF NOT EXISTS rule_metrics (
     updated_at TEXT NOT NULL
 );
 """
-SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL
+# v1.6 control plane, package 16-A (Rev 4): CP02 scoped review-round authority and
+# single-use launch claims. Strictly additive sidecar tables: `tasks`, `goals` and
+# `task_goals` are never altered, and nothing here drops or rewrites an existing table
+# (older databases may still hold CP01 `control_decisions` / `governance_attestations`;
+# they are left exactly as they are).
+GOVERNANCE_DDL = """
+CREATE TABLE IF NOT EXISTS review_round_authorizations (
+    auth_id TEXT PRIMARY KEY,
+    decision_id TEXT,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    scope_kind TEXT NOT NULL,
+    extra_rounds INTEGER NOT NULL,
+    base_cap INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_round_authorizations_task ON review_round_authorizations(project, task_id, attempt_id);
+CREATE TABLE IF NOT EXISTS launch_claims (
+    launch_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    contract_fingerprint TEXT NOT NULL,
+    role TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    fallback_from TEXT,
+    expires_at TEXT NOT NULL,
+    claim_status TEXT NOT NULL,
+    claimed_at TEXT,
+    claimed_by TEXT,
+    confirmed_at TEXT,
+    outcome TEXT,
+    outcome_reason TEXT,
+    outcome_at TEXT,
+    goal_control_version INTEGER,
+    created_at TEXT NOT NULL,
+    issued_task_state TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_launch_claims_task ON launch_claims(project, task_id, attempt_id);
+CREATE TABLE IF NOT EXISTS launch_claim_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    launch_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    actor TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_launch_claim_events_launch ON launch_claim_events(launch_id, event_id);
+"""
+SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL
+
+
+# Review admission lock shared by CLI `review` and MCP `pitloop_gate` (and MCP dispatch): one
+# row per (project, task). The table predates 16-A (MCP); 16-A only shares it with the CLI.
+REVIEW_ADMISSION_LOCK_DDL = (
+    "CREATE TABLE IF NOT EXISTS mcp_review_locks ("
+    "project TEXT NOT NULL, task_id TEXT NOT NULL, owner TEXT NOT NULL, "
+    "claimed_at REAL NOT NULL, PRIMARY KEY (project, task_id))"
+)
+
+
+def ensure_governance_schema(connection: sqlite3.Connection) -> None:
+    """Create the control-plane governance tables on a fresh or existing database; idempotent.
+
+    Only CREATE ... IF NOT EXISTS statements run, so this never drops, rewrites or alters any
+    existing table or row (legacy ledgers stay exactly as they were).
+    """
+    for statement in GOVERNANCE_DDL.split(";"):
+        if statement.strip():
+            connection.execute(statement)
 
 
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:

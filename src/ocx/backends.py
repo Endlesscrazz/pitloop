@@ -677,6 +677,29 @@ class SubprocessBackend(RuntimeBackend):
         )
 
 
+def _stop_and_reap(process: Any, *, grace_sec: float = 5.0) -> None:
+    """Terminate a started child (kill it after `grace_sec`) and wait for it, so none is left."""
+    try:
+        process.terminate()
+    except (OSError, AttributeError):
+        pass
+    try:
+        process.wait(timeout=grace_sec)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except (OSError, AttributeError):
+        return
+    try:
+        process.kill()
+    except (OSError, AttributeError):
+        pass
+    try:
+        process.wait()
+    except (OSError, AttributeError):
+        pass
+
+
 class InPlaceBackend(RuntimeBackend):
     """Run the harness interactively inside the current terminal/Ghostty window (zero new windows)."""
 
@@ -712,7 +735,13 @@ class InPlaceBackend(RuntimeBackend):
                 process = self._popen(plan.argv, cwd=plan.cwd, env=plan.env)
             except OSError as error:
                 raise BackendError(f"In-place launch failed: {error}") from error
-            on_launch(getattr(process, "pid", None))
+            try:
+                on_launch(getattr(process, "pid", None))
+            except BaseException:
+                # The launch was not confirmed (stale attempt, refused claim, storage error):
+                # never leave an unsupervised worker running. Stop and reap it, then re-raise.
+                _stop_and_reap(process)
+                raise
             try:
                 code = process.wait()
             except KeyboardInterrupt:
