@@ -120,6 +120,7 @@ from .critic import (
     decline_critic_fallback,
     fallback_independence_problem,
     launch_claim_settlement,
+    normalize_reviewer_choice,
     resolve_primary_critic_target,
     run_critic_fallback_review,
     list_critic_reviews,
@@ -2370,13 +2371,17 @@ def _launch_claimed_inplace(
     the claim's outcome and nothing else.
     """
     started: list[Any] = []
+    claimed_attempt_id = running_fields.get("expected_attempt_id")
 
     def on_launch(_pid: Any = None) -> None:
         if started:
             return
         with _open_machine(arguments.db, arguments.state_out) as owner:
             confirm_launch_claim(owner.connection, launch_id, actor="cli:run:inplace")
-            started.append(owner.transition_task(project, task_id, "running", **running_fields))
+            # Commit first and record the committed running transition before publishing: a
+            # snapshot publication error must still trigger the failed recovery below.
+            started.append(owner.transition_task(project, task_id, "running", publish=False, **running_fields))
+            owner.publish_state()
         mark_dispatched("cli:run:inplace")
 
     try:
@@ -2390,7 +2395,10 @@ def _launch_claimed_inplace(
                         project, task_id, "failed", source="exit:inplace",
                         reason=f"launch confirmation failed: {type(error).__name__}: {error}"[:500],
                         herdr_pane_id="", herdr_state="closed", expected_from_states=("running",),
+                        expected_attempt_id=claimed_attempt_id,
                     )
+            except StaleAttemptError:
+                pass  # a replacement attempt owns the task now; never fail or detach it
             except Exception as recover_error:  # report, never mask the original failure
                 print(f"warning: {project}/{task_id} not moved out of running: {recover_error}", file=sys.stderr)
         _record_worker_outcome(arguments, launch_id, "error", f"{type(error).__name__}: {error}")
@@ -2967,6 +2975,11 @@ def _run(arguments: argparse.Namespace) -> int:
             task, worktree_path, require_snapshot=launch_snapshot is not None,
         ) if worker_started else None
         # A claimed launch that never started never reached running: there is nothing to finish.
+        # A claimed worker's exit only ever touches its own attempt: an old worker exiting after
+        # an archive and recut never fails or detaches the replacement running attempt.
+        exit_bound: dict[str, Any] = (
+            {"expected_attempt_id": inplace_running_fields.get("expected_attempt_id")} if launch_id is not None else {}
+        )
         if worker_started:
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 try:
@@ -2980,6 +2993,7 @@ def _run(arguments: argparse.Namespace) -> int:
                             herdr_pane_id="",
                             herdr_state="closed",
                             expected_from_states=("running",),
+                            **exit_bound,
                         )
                     elif handle.exit_code not in (None, 0, 130, -2):
                         updated = machine.transition_task(
@@ -2991,6 +3005,7 @@ def _run(arguments: argparse.Namespace) -> int:
                             herdr_pane_id="",
                             herdr_state="closed",
                             expected_from_states=("running",),
+                            **exit_bound,
                         )
                     else:
                         updated = machine.transition_task(
@@ -3000,9 +3015,12 @@ def _run(arguments: argparse.Namespace) -> int:
                             source="exit:inplace",
                             herdr_pane_id="",
                             expected_from_states=("running",),
+                            **exit_bound,
                         )
                 except TaskNotFoundError:
                     pass
+                except StaleAttemptError:
+                    pass  # superseded attempt: the claim outcome below is still recorded
         if launch_id is not None:
             _record_worker_outcome(
                 arguments, launch_id, "exited" if handle.exit_code in (None, 0, 130, -2) else "failed",
@@ -3839,7 +3857,8 @@ def _claim_reviewer_launch(
     `executor` is the canonical reviewer that will actually run (never "auto"). The live task's
     attempt, contract fingerprint (under the current config) and state, plus any scoped
     review-round grant (`authority_check`, read live), are checked inside the claim's BEGIN
-    IMMEDIATE transaction. Raises GovernanceError on refusal.
+    IMMEDIATE transaction. A fallback reviewer (`fallback_from`) also requires the live task to
+    still be `reviewing` inside that same transaction. Raises GovernanceError on refusal.
     """
     if not executor or executor.strip().lower() == "auto":
         raise GovernanceError("launch_target_unresolved", "a reviewer launch is claimed only for a resolved reviewer")
@@ -3849,6 +3868,7 @@ def _claim_reviewer_launch(
         role="reviewer", executor=executor, claimed_by=claimed_by, fallback_from=fallback_from,
         contract_fingerprint_fn=(lambda: _live_contract_fingerprint(machine, task, cfg)) if contract_fp else None,
         issued_task_state=task.state, authority_check=authority_check,
+        required_live_states=("reviewing",) if fallback_from is not None else None,
     )
 
 
@@ -3908,8 +3928,9 @@ def _owner_critic_fallback(
     processes, the primary attempt kept on the report) when the caller already knows why, when
     the task's attempt, contract or reviewing state drifted, or when the fresh secondary launch
     claim cannot be durably issued and claimed -- including when the scoped grant
-    (`authority_check`) was revoked or expired since the primary attempt: it is re-read live
-    inside the secondary claim. Otherwise exactly one fallback process runs.
+    (`authority_check`) was revoked or expired since the primary attempt, or the task left
+    `reviewing`: both are re-read live inside the secondary claim's write transaction (the
+    early checks here only decline sooner). Otherwise exactly one fallback process runs.
     """
     if decline_reason is None:
         fresh = machine.get_task(task.project, task.task_id)
@@ -3955,6 +3976,8 @@ def _run_cli_critic(
 
 
 def _review(arguments: argparse.Namespace) -> int:
+    # "--reviewer auto" (or blank) means automatic routing, exactly like no --reviewer.
+    arguments.reviewer = normalize_reviewer_choice(arguments.reviewer)
     if not arguments.reviewer and arguments.model:
         arguments.reviewer = infer_harness_from_model(arguments.model)
     cfg = load_config(getattr(arguments, "config_path", None))
@@ -4346,7 +4369,25 @@ def _review(arguments: argparse.Namespace) -> int:
             machine, task, cfg, contract_fp=contract_fp, executor=critic_target[0],
             claimed_by="cli:review", authority_check=authority_check,
         ) if critic_target is not None else None
-        task = _ensure_transition_ready(machine, task, "reviewing", source="review")
+        # Bound to the attempt and contract the claim was issued for (as MCP does): an amended
+        # or recreated task is never moved to reviewing and the unused claim is settled.
+        claimed_attempt_id = int(task.attempt_id or 1)
+
+        def _review_contract_guard(current: Any) -> bool:
+            try:
+                return contract_fingerprint_for_task(current, cfg) == contract_fp
+            except Exception:  # cannot prove the contract: fail closed
+                return False
+
+        try:
+            task = _ensure_transition_ready(
+                machine, task, "reviewing", source="review",
+                expected_attempt_id=claimed_attempt_id, contract_guard=_review_contract_guard,
+            )
+        except StaleAttemptError as stale:  # includes StaleContractError
+            _settle_launch_claim(machine, primary_claim, "refused", f"{type(stale).__name__}: {stale}",
+                                 actor="cli:review", confirm=False)
+            raise
         latest_v = prerequisite.latest_verification
         v_summary = ""
         if latest_v is not None:

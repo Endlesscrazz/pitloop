@@ -13,7 +13,9 @@ snapshot), and the owner re-checks it inside the launch claim's write transactio
 primary and before any fallback reviewer launch.
 
 Review admission — one shared DB lock row per (project, task) in `mcp_review_locks` serializes
-CLI `review` and MCP `pitloop_gate`, so two invocations can never spend the same round.
+CLI `review` and MCP `pitloop_gate`, so two invocations can never spend the same round. The
+owner token records the holder's host and pid: an expired lease is reclaimed only from a holder
+that is no longer a live process on this host.
 
 Launch claims — every governed launch (nested pool worker, primary reviewer, fallback
 reviewer) is a single-use row in `launch_claims`. A claim is issued `pending`, claimed
@@ -32,10 +34,12 @@ tables in older databases are left untouched; this module no longer creates or w
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import os
+import socket
 import sqlite3
 import time
 from typing import Any, Union
@@ -603,13 +607,15 @@ def claim_authorized_launch(
     current_goal_control_version: int | None = None,
     stop_check: Callable[[LaunchClaim], str | None] | None = None,
     authority_check: Callable[[datetime], Any] | None = None,
+    required_live_states: Collection[str] | None = None,
     now_utc: Clock = None,
 ) -> LaunchClaim:
     """Atomically move one claim `pending` -> `claimed`, or refuse fail-closed.
 
     Runs inside BEGIN IMMEDIATE: the row is pending and unexpired, the live task row still has
-    the claim's attempt and contract and is launchable, the requested (role, executor) and the
-    active policy version match, the stop/version fence passes, and `authority_check(now)` (a
+    the claim's attempt and contract and is launchable (and, with `required_live_states`, is in
+    one of those states -- a fallback reviewer only while the task is still `reviewing`), the
+    requested (role, executor) and the active policy version match, the stop/version fence passes, and `authority_check(now)` (a
     live re-check of any scoped review-round grant; it raises GovernanceError to refuse) passes.
     The clock is sampled only once the write lock is held, so a claim (or grant) that expired
     while this claimant waited for the lock is refused; `claimed_at` records that time. Any
@@ -650,6 +656,7 @@ def claim_authorized_launch(
                 task_id=task_id, attempt_id=attempt_id, live_contract_fingerprint=live_contract_fingerprint,
                 contract_fingerprint_fn=contract_fingerprint_fn,
                 current_goal_control_version=current_goal_control_version, stop_check=stop_check,
+                required_live_states=required_live_states,
             )
             if problem is None and authority_check is not None:
                 problem = _authority_problem(authority_check, now)
@@ -677,6 +684,7 @@ def _claim_problem(
     project: str | None, task_id: str | None, attempt_id: int | None,
     live_contract_fingerprint: str | None, contract_fingerprint_fn: Callable[[], str | None] | None,
     current_goal_control_version: int | None, stop_check: Callable[[LaunchClaim], str | None] | None,
+    required_live_states: Collection[str] | None = None,
 ) -> tuple[str, str] | None:
     """The first reason this pending, unexpired claim may not be claimed now, or None."""
     for name, expected in (("project", project), ("task_id", task_id)):
@@ -700,6 +708,10 @@ def _claim_problem(
         return "attempt_changed", f"live attempt {live_attempt}, claim attempt {claim.attempt_id}"
     if live_state in NON_LAUNCHABLE_TASK_STATES or (live_state == "failed" and claim.issued_task_state != "failed"):
         return "task_not_launchable", f"task is {live_state}"
+    if required_live_states is not None:
+        required = sorted({_text(state) for state in required_live_states})
+        if live_state not in required:
+            return "task_state_changed", f"task is {live_state}; this launch needs it {'/'.join(required)}"
     live_fp = live_contract_fingerprint
     if live_fp is None and contract_fingerprint_fn is not None:
         try:
@@ -806,6 +818,7 @@ def issue_and_claim_launch(
     issued_task_state: str | None = None,
     policy_version: str = LAUNCH_POLICY_VERSION,
     authority_check: Callable[[datetime], Any] | None = None,
+    required_live_states: Collection[str] | None = None,
     now_utc: Clock = None,
 ) -> LaunchClaim:
     """Issue and immediately claim one launch (owner thread, before any process starts)."""
@@ -818,7 +831,7 @@ def issue_and_claim_launch(
         conn, launch_id=claim.launch_id, role=role, executor=executor, claimed_by=claimed_by,
         policy_version=policy_version, project=project, task_id=task_id, attempt_id=attempt_id,
         live_contract_fingerprint=live_contract_fingerprint, contract_fingerprint_fn=contract_fingerprint_fn,
-        authority_check=authority_check, now_utc=now_utc,
+        authority_check=authority_check, required_live_states=required_live_states, now_utc=now_utc,
     )
 
 
@@ -852,6 +865,42 @@ def scoped_round_authority_check(
 # --------------------------------------------------------------------------- review admission
 
 REVIEW_ADMISSION_LOCK_TTL_SEC = 1800.0
+_LOCK_OWNER_PREFIX = "rl1"
+
+
+def _new_lock_owner() -> str:
+    """An owner token that carries the holder's host and pid, so its liveness can be checked."""
+    return "|".join((_LOCK_OWNER_PREFIX, socket.gethostname(), str(os.getpid()), uuid.uuid4().hex))
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # e.g. PermissionError: the process exists under another user
+        return True
+    return True
+
+
+def lock_owner_is_live(owner: str) -> bool:
+    """True when the owner token names a process on this host that is still running.
+
+    Legacy tokens (no host/pid) and tokens from another host cannot be checked here: they are
+    treated as abandoned once their lease (the TTL) has expired.
+    """
+    parts = str(owner or "").split("|")
+    if len(parts) != 4 or parts[0] != _LOCK_OWNER_PREFIX or parts[1] != socket.gethostname():
+        return False
+    try:
+        pid = int(parts[2])
+    except ValueError:
+        return False
+    return _pid_alive(pid)
 
 
 def acquire_review_admission_lock(
@@ -861,28 +910,48 @@ def acquire_review_admission_lock(
 
     CLI `review` and MCP `pitloop_gate` share this row (`mcp_review_locks`), taken inside
     BEGIN IMMEDIATE before any round is read, so a second concurrent invocation is refused
-    (`review_in_progress`) before it can validate a grant or start a critic. Only a lock older
-    than `ttl_sec` (a crashed holder) is replaced. Use a dedicated connection.
+    (`review_in_progress`) before it can validate a grant or start a critic. The owner token
+    records the holder's host and pid. An existing lock is replaced only when its lease
+    (`ttl_sec` since it was taken) expired AND its holder is not a live process on this host:
+    a long review (a timeout above the lease, or a primary plus a fallback) keeps its lock for
+    as long as its process lives; only a crashed holder's lock is reclaimed. Use a dedicated
+    connection.
     """
-    owner = uuid.uuid4().hex
+    owner = _new_lock_owner()
+
+    def in_progress() -> GovernanceError:
+        return GovernanceError(
+            "review_in_progress",
+            f"A gate, review or dispatch for {project}/{task_id} is already in progress; wait for it to finish.",
+        )
+
     try:
         conn.execute(REVIEW_ADMISSION_LOCK_DDL)
         conn.commit()
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND claimed_at < ?",
-                (project, task_id, time.time() - float(ttl_sec)),
-            )
+            now = time.time()
+            existing = conn.execute(
+                "SELECT owner, claimed_at FROM mcp_review_locks WHERE project = ? AND task_id = ?",
+                (project, task_id),
+            ).fetchone()
+            if existing is not None:
+                holder, claimed_at = existing[0], float(existing[1] or 0.0)
+                if claimed_at >= now - float(ttl_sec) or lock_owner_is_live(holder):
+                    raise in_progress()
+                # The lease expired and the holder is gone: a crashed owner's stale lock.
+                conn.execute(
+                    "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND owner = ?",
+                    (project, task_id, holder),
+                )
             conn.execute(
                 "INSERT INTO mcp_review_locks (project, task_id, owner, claimed_at) VALUES (?, ?, ?, ?)",
-                (project, task_id, owner, time.time()),
+                (project, task_id, owner, now),
             )
+    except GovernanceError:
+        raise
     except sqlite3.IntegrityError:
-        raise GovernanceError(
-            "review_in_progress",
-            f"A gate, review or dispatch for {project}/{task_id} is already in progress; wait for it to finish.",
-        ) from None
+        raise in_progress() from None
     except sqlite3.Error as error:
         raise GovernanceError("review_lock_failed", f"{type(error).__name__}: {error}") from error
     return owner

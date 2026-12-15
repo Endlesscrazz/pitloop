@@ -39,12 +39,14 @@ from .critic import (
     CriticError,
     CriticFallbackRequested,
     RoundCapError,
+    _run_critic_review_validated,
     default_max_rounds_for_tier,
     list_critic_reviews,
+    next_effective_round,
     next_state_from_critic,
+    normalize_reviewer_choice,
     resolve_primary_critic_target,
     review_identity_payload,
-    run_critic_review,
     save_critic_review,
     should_run_critic,
 )
@@ -56,6 +58,13 @@ from .governance import (
     release_review_admission_lock,
     scoped_round_authority_check,
 )
+
+# The critic runs on a worker thread that must not touch the owner's sqlite connection. The
+# owner validates the scoped grant live in _review_prepare and re-reads it inside every launch
+# claim, so the worker takes the internal post-validation path; the public
+# critic.run_critic_review always requires a live database connection.
+run_critic_review = _run_critic_review_validated
+
 from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, format_delegate_banner, run_delegation
 from .active_override import load_active_override, override_role_model
 from .harnesses import (
@@ -1111,7 +1120,13 @@ class PitloopMcpServer:
             # MCP never rewrites that record. Only when a successful launcher left no record
             # does MCP add one, with preserve_existing so a concurrent writer still wins.
             record = middleware.read_delivery_record(prompt_path)
-            if payload["launched"] and not ((record or {}).get("dispatched") or {}).get("dispatched"):
+            if launch.get("handoff"):
+                # A pending pool handoff, not a confirmed launch: the nested worker claims the
+                # launch and is the only writer of its dispatch record, once a process started.
+                payload["handoff"] = True
+                payload["launch_pending"] = True
+                payload["launch_id"] = launch.get("launch_id")
+            elif payload["launched"] and not ((record or {}).get("dispatched") or {}).get("dispatched"):
                 middleware.mark_dispatched(
                     prompt_path, dispatched_prompt=prompt_path, launcher="mcp:dispatch:fallback",
                     preserve_existing=True,
@@ -1261,7 +1276,7 @@ class PitloopMcpServer:
         return result
 
     def _resolve_reviewer(self, a: dict[str, Any], task: Any, cfg: Any) -> tuple[str | None, str | None]:
-        reviewer = a.get("reviewer") or infer_harness_from_model(a.get("model"))
+        reviewer = normalize_reviewer_choice(a.get("reviewer")) or infer_harness_from_model(a.get("model"))
         review_model = a.get("model")
         gate_override = load_active_override(
             for_path=task.repo_root, exclude_paths=cfg.override.exclude_paths,
@@ -1503,6 +1518,10 @@ class PitloopMcpServer:
                 expected_attempt_id=captured_attempt, contract_guard=guard,
             )
         except StaleAttemptError as exc:  # recreated or amended while the fast checks ran
+            # The claimed reviewer never launches: settle it unconfirmed so it can never be reused.
+            ocx_cli._settle_launch_claim(
+                machine, primary_claim, "refused", f"{type(exc).__name__}: {exc}", actor="mcp:gate", confirm=False,
+            )
             raise ToolFailure(str(exc), {"stage1": None, "stage2": None, "passed": False}) from exc
         ctx["task"] = task
         ctx["guard"] = guard
@@ -1753,7 +1772,9 @@ class PitloopMcpServer:
         if not diff_text.strip():
             raise CriticError("Empty diff: nothing to review")
         prior = list_critic_reviews(machine.connection, task.project, task.task_id)
-        round_num = max(task.review_rounds, max((int(r.get("round_num", 0)) for r in prior), default=0)) + 1
+        # Same rule as CLI review: a failed critic attempt (verdict "error") never spends a round,
+        # so retrying the last authorized round after a startup failure or timeout stays in scope.
+        round_num = next_effective_round(prior, fallback_rounds=task.review_rounds)
         review_spec = resolve_project_review_spec(cfg, task.project)
         configured_cap = review_spec.max_rounds_by_tier.get(task.tier)
         # A configured 0 stays 0 ("no AI review"); the same value is passed to the critic.
@@ -1946,7 +1967,10 @@ class PitloopMcpServer:
                 to_state=target_state, source=f"mcp:gate:review:{critic.reviewer}", reason=target_reason,
                 command="mcp:gate",
                 contract_fp=ctx.get("contract_fingerprint") or "", config_path=self.config_path,
-                review_rounds=max(task.review_rounds, critic.round_num),
+                # An error verdict spent no round: the task's round count stays unchanged.
+                review_rounds=(
+                    task.review_rounds if critic.verdict == "error" else max(task.review_rounds, critic.round_num)
+                ),
                 last_review_lane=critic.reviewer,
             )
         except StaleContractError as stale:
@@ -2001,10 +2025,17 @@ class PitloopMcpServer:
         )
         guard = self._contract_guard(ctx.get("contract_fingerprint"))
         primary_claim = self._claim_primary_review(machine, task, ctx, ocx_cli)
-        task = ocx_cli._ensure_transition_ready(
-            machine, task, "reviewing", source="mcp:gate:review",
-            expected_attempt_id=int(task.attempt_id or 1), contract_guard=guard,
-        )
+        try:
+            task = ocx_cli._ensure_transition_ready(
+                machine, task, "reviewing", source="mcp:gate:review",
+                expected_attempt_id=int(task.attempt_id or 1), contract_guard=guard,
+            )
+        except StaleAttemptError as exc:
+            # The claimed reviewer never launches: settle it unconfirmed so it can never be reused.
+            ocx_cli._settle_launch_claim(
+                machine, primary_claim, "refused", f"{type(exc).__name__}: {exc}", actor="mcp:gate", confirm=False,
+            )
+            raise
         ctx["task"] = task
         ctx["guard"] = guard
         try:

@@ -1714,16 +1714,18 @@ class R2CriticTests(GovernanceTestCase):
 
     def test_zero_cap_refuses_free_text_and_runs_only_with_a_grant(self):
         override = "Human approved one more review round"
-        for changes in (dict(configured_tier_cap=0, require_scoped_authority=True), dict(approved_base_cap=0)):
+        # A caller approved_base_cap is accepted only when it equals the derived cap (R1 #2).
+        for changes in (dict(configured_tier_cap=0, require_scoped_authority=True),
+                        dict(configured_tier_cap=0, approved_base_cap=0)):
             with self.subTest(**{k: str(v) for k, v in changes.items()}):
                 self.assertScopedRefusal("missing_round_authorization", round_num=1, override_reason=override, **changes)
         self.runner.assert_not_called()
-        for changes in (dict(configured_tier_cap=0), dict(approved_base_cap=0)):
+        for changes in (dict(configured_tier_cap=0), dict(configured_tier_cap=0, approved_base_cap=0)):
             with self.subTest(granted=str(changes)):
                 report = self.review(round_num=1, review_auth_id="rra-zero", **changes)
                 self.assertEqual((report.verdict, report.review_auth_id), ("approve", "rra-zero"))
         self.assertEqual(self.runner.call_count, 2)
-        self.assertScopedRefusal("round_exceeds_authorized_extension", round_num=2, approved_base_cap=0,
+        self.assertScopedRefusal("round_exceeds_authorized_extension", round_num=2, configured_tier_cap=0,
                                  review_auth_id="rra-zero")
 
     def test_a_revoked_snapshot_never_bypasses_the_live_row(self):
@@ -2215,10 +2217,9 @@ class R2McpGateTests(_McpGateCase):
         payload, is_error = self.gate(review_auth_id="rra-mcp-zero")
         self.assertFalse(is_error, payload)
         self.assertEqual((payload["stage2"]["verdict"], payload["stage2"]["review_auth_id"]), ("approve", "rra-mcp-zero"))
-        receipt = json.loads(Path(payload["stage2"]["receipt_path"]).read_text()) if "receipt_path" in payload["stage2"] \
-            else None
-        if receipt is not None:
-            self.assertEqual(receipt["review"]["review_auth_id"], "rra-mcp-zero")
+        # R1 #12: the receipt path is top-level and the assertion always runs.
+        receipt = json.loads(Path(payload["receipt_path"]).read_text())
+        self.assertEqual(receipt["review"]["review_auth_id"], "rra-mcp-zero")
         self.assertEqual([(r[4], r[5]) for r in self.claim_rows()], [("confirmed", "approve")])
 
     def test_granted_rounds_route_to_running_until_the_extended_cap(self):
@@ -2269,6 +2270,423 @@ class R2McpGateTests(_McpGateCase):
         self.assertEqual(executors[-1], (payload["stage2"]["reviewer"], "confirmed"))
         self.assertEqual(executors[-1][0], "codex")
 
+
+# --------------------------------------------------------------------------- Codex R1 (review 188) fixes
+
+
+class _R1HomeMixin:
+    def isolate_home(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name)
+        env = patch.dict(os.environ, {"HOME": str(home), "CODEX_HOME": str(home / ".codex"),
+                                      "PITLOOP_PROFILES_PATH": str(home / "no-profiles.toml")})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("PITLOOP_PROFILE", "OCX_MODELS_PATH"):
+            os.environ.pop(name, None)
+        models = patch("ocx.profile_models.default_models_path", return_value=None)
+        models.start()
+        self.addCleanup(models.stop)
+
+
+class R1DirectCriticAuthorityTests(_R1HomeMixin, GovernanceTestCase):
+    """R1 #1 (inline fallback re-checks the live grant), #2 (public API bypasses), #11 (fallback identity)."""
+
+    def setUp(self):
+        super().setUp()
+        self.isolate_home()
+        record_review_round_authorization(
+            self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
+            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
+        )
+
+    def review(self, runner, **changes):
+        arguments = dict(
+            base_sha="base-sha", head_sha="head-sha", diff_text="diff --git a/module.py b/module.py\n+x\n",
+            round_num=3, reviewer="codex", model="gpt-5.5", runner=runner, now_iso=NOW, load_base_rules=False,
+            authority_connection=self.conn, authority_now_utc=NOW, review_auth_id="rra-1",
+        )
+        arguments.update(changes)
+        return run_critic_review(managed_task(), **arguments)
+
+    def test_inline_fallback_refused_when_the_grant_is_revoked_between_attempts(self):
+        def reject_after_revoke(command):
+            revoke_review_round_authorization(self.conn, "rra-1", now_utc=NOW)
+            return model_not_found("gpt-5.5")(command)
+
+        runner = _RecordingRunner([reject_after_revoke, approve_for(["module.py"])])
+        report = self.review(runner)
+        self.assertEqual(len(runner.argvs), 1, "1 attempted primary, 0 secondary processes")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("fallback not launched", report.summary)
+        self.assertIn("authorization_revoked", report.summary)
+        self.assertIsNone(report.reviewer_executed_model)
+
+    def test_inline_fallback_refused_when_the_grant_expires_between_attempts(self):
+        clock = ["2026-12-15T12:00:00Z"]
+
+        def reject_after_expiry(command):
+            clock[0] = "2026-12-15T13:30:00Z"  # past the grant's expires_at
+            return model_not_found("gpt-5.5")(command)
+
+        runner = _RecordingRunner([reject_after_expiry, approve_for(["module.py"])])
+        report = self.review(runner, authority_now_utc=lambda: clock[0])
+        self.assertEqual(len(runner.argvs), 1, "1 attempted primary, 0 secondary processes")
+        self.assertEqual(report.verdict, "error")
+        self.assertIn("authorization_expired", report.summary)
+
+    def test_inline_fallback_still_runs_while_the_grant_stays_valid(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        report = self.review(runner)
+        self.assertEqual((len(runner.argvs), report.verdict, report.review_auth_id), (2, "approve", "rra-1"))
+
+    def test_validated_path_without_a_live_check_never_launches_an_inline_fallback(self):
+        from ocx.critic import _run_critic_review_validated
+
+        snapshot = load_review_round_authorization(self.conn, "rra-1")
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        report = _run_critic_review_validated(
+            managed_task(), base_sha="base-sha", head_sha="head-sha",
+            diff_text="diff --git a/module.py b/module.py\n+x\n", round_num=3, reviewer="codex", model="gpt-5.5",
+            runner=runner, now_iso=NOW, load_base_rules=False, authority_now_utc=NOW, review_auth_id="rra-1",
+            review_authorization=snapshot, approved_base_cap=2,
+        )
+        self.assertEqual((len(runner.argvs), report.verdict), (1, "error"))
+        self.assertIn("no live task database check", report.summary)
+
+    def test_public_api_refuses_a_snapshot_without_the_task_database(self):
+        snapshot = load_review_round_authorization(self.conn, "rra-1")
+        revoke_review_round_authorization(self.conn, "rra-1", now_utc=NOW)
+        for changes in (dict(review_authorization=snapshot), dict(review_authorization=snapshot, review_auth_id=None),
+                        dict(require_scoped_authority=True, round_num=1, review_auth_id=None)):
+            with self.subTest(changes=sorted(changes)):
+                runner = _RecordingRunner([approve_for(["module.py"])])
+                with self.assertRaises(ScopedAuthorityError) as raised:
+                    self.review(runner, authority_connection=None, **changes)
+                self.assertEqual(raised.exception.code, "missing_round_authorization")
+                self.assertIn("without the task database", str(raised.exception))
+                self.assertEqual(runner.argvs, [])
+
+    def test_public_api_derives_the_base_cap_and_refuses_a_caller_override(self):
+        runner = _RecordingRunner([approve_for(["module.py"])])
+        with self.assertRaises(ScopedAuthorityError) as raised:
+            self.review(runner, review_auth_id=None, require_scoped_authority=True,
+                        approved_base_cap=3, configured_tier_cap=0)
+        self.assertEqual(raised.exception.code, "approved_base_cap_mismatch")
+        self.assertEqual(runner.argvs, [])
+        # Without the override the derived cap (0) applies: round 3 needs a grant that allows it.
+        with self.assertRaises(ScopedAuthorityError) as raised:
+            self.review(runner, review_auth_id=None, require_scoped_authority=True, configured_tier_cap=0)
+        self.assertEqual(raised.exception.code, "missing_round_authorization")
+        self.assertEqual(runner.argvs, [])
+
+    def test_secondary_startup_failure_never_records_an_executed_model(self):
+        # Deferred (owner-mediated) fallback whose secondary process cannot start.
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), FileNotFoundError("codex")])
+        with self.assertRaises(CriticFallbackRequested) as raised:
+            self.review(runner, round_num=1, review_auth_id=None, require_scoped_authority=True, defer_fallback=True)
+        report = run_critic_fallback_review(raised.exception.request)
+        self.assertEqual(len(runner.argvs), 2)
+        self.assertEqual((report.verdict, report.process_started, report.launch_outcome), ("error", False, "failed"))
+        self.assertIn("FileNotFoundError", report.summary)
+        self.assertIsNone(report.reviewer_executed_model)
+        self.assertIn("did not start", report.fallback_reason)
+        # Inline fallback: the primary did run (process_started), the secondary did not.
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), FileNotFoundError("codex")])
+        inline = self.review(runner, round_num=1, review_auth_id=None, require_scoped_authority=True)
+        self.assertEqual((inline.verdict, inline.process_started), ("error", True))
+        self.assertIsNone(inline.reviewer_executed_model)
+
+
+class R1McpRoundRetryTests(_McpGateCase):
+    """R1 #3: a failed authorized round never consumes it (serial and parallel MCP gates)."""
+
+    def setUp(self):
+        super().setUp()
+        self.config.write_text(json.dumps({"review": {"max_rounds_by_tier": {"2": 0}}}))
+        grant(self.db, project="demo-repo", task_id="task-one", auth_id="rra-last", base_cap=0, extra_rounds=1)
+
+    def review_rounds(self):
+        return self.query("SELECT review_rounds FROM tasks WHERE task_id = 'task-one'")[0][0]
+
+    def retry_last_authorized_round(self, failure, **arguments):
+        runner = self.recording_runner(failure)
+        payload, is_error = self.call("pitloop_gate", {
+            "task_id": "task-one", "run_review": True, "review_auth_id": "rra-last", **arguments})
+        self.assertEqual(len(runner.argvs), 1)
+        self.assertIn('"error"', json.dumps(payload))
+        self.assertEqual(self.review_rounds(), 0, "an error verdict never advances review_rounds")
+        runner = self.recording_runner(approve_for(["src/helper.py"]))
+        payload, is_error = self.call("pitloop_gate", {
+            "task_id": "task-one", "run_review": True, "review_auth_id": "rra-last", **arguments})
+        self.assertFalse(is_error, payload)
+        self.assertEqual((payload["stage2"]["round_num"], payload["stage2"]["verdict"]), (1, "approve"))
+        self.assertEqual(len(runner.argvs), 1)
+        self.assertEqual(self.query("SELECT round_num, verdict FROM critic_reviews ORDER BY review_id"),
+                         [(1, "error"), (1, "approve")])
+
+    def test_serial_gate_retries_the_last_authorized_round_after_a_startup_failure(self):
+        self.retry_last_authorized_round(FileNotFoundError("codex"))
+
+    def test_parallel_gate_retries_the_last_authorized_round_after_a_timeout(self):
+        self.retry_last_authorized_round(subprocess.TimeoutExpired("codex", 1), parallel_review=True)
+
+
+class R1McpDispatchHandoffTests(_McpGateCase):
+    """R1 #5: a pending pool handoff is never marked dispatched by MCP."""
+
+    def test_async_handoff_returns_before_nested_confirmation_without_a_dispatch_record(self):
+        from ocx import middleware
+
+        handoff = {"handoff": True, "launch_id": "launch-worker-x", "backend": "pool", "pane_id": "w9:p1",
+                   "task": {"project": "demo-repo", "task_id": "task-two", "state": "queued"}}
+        self.server.runner = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, json.dumps(handoff), "")
+        repo = self.tmp / "repos" / "demo-repo"
+        payload, is_error = self.call("pitloop_dispatch", {
+            "task_id": "task-two", "repo": str(repo), "goal": "Add another helper", "allowed_paths": ["src/"],
+            "acceptance_cmd": "true", "tier": 2, "executor": "claude", "launch": True,
+        })
+        self.assertFalse(is_error, payload)
+        self.assertEqual((payload["handoff"], payload["launch_pending"], payload["launch_id"]),
+                         (True, True, "launch-worker-x"))
+        record = middleware.read_delivery_record(Path(payload["prompt_path"])) or {}
+        dispatched = record.get("dispatched") or {}
+        self.assertFalse(dispatched.get("dispatched"), "the nested worker owns the dispatch record")
+        self.assertNotEqual(dispatched.get("launcher"), "mcp:dispatch:fallback")
+
+
+class R1FallbackClaimStateTests(LaunchClaimTestCase):
+    """R1 #6: a fallback reviewer claim requires `reviewing` inside BEGIN IMMEDIATE."""
+
+    def test_state_changed_by_another_connection_before_the_claim_refuses_it(self):
+        with self.conn:
+            self.conn.execute("UPDATE tasks SET state = 'reviewing'")
+        reviewer = dict(role="reviewer", executor="codex")
+        self.issue("FB1", fallback_from="gpt-5.5", issued_task_state="reviewing", **reviewer)
+        self.issue("FB2", fallback_from="gpt-5.5", issued_task_state="reviewing", **reviewer)
+        # Still reviewing inside the claim transaction: the fallback claim succeeds.
+        self.assertEqual(self.claim("FB1", required_live_states=("reviewing",), **reviewer).claim_status, "claimed")
+        other = sqlite3.connect(self.db)  # another connection moves the task after the owner's check
+        try:
+            with other:
+                other.execute("UPDATE tasks SET state = 'needs_you'")
+        finally:
+            other.close()
+        self.assertClaimRefused("task_state_changed", "FB2", required_live_states=("reviewing",), **reviewer)
+        self.assertEqual(get_launch_claim(self.conn, "FB2").claim_status, "refused")
+
+
+class R1CliFallbackStateRaceTests(TwoPhaseFallbackCliTests):
+    """R1 #6 end to end: the task leaves reviewing after the owner's preliminary check."""
+
+    def test_task_leaving_reviewing_after_the_preliminary_check_launches_no_secondary(self):
+        self.verify()
+        from ocx import critic as critic_module
+
+        real_problem = critic_module.fallback_independence_problem
+
+        def move_then_check(request):
+            with self.machine() as machine:
+                machine.transition_task("sample", "candidate", "needs_you", source="test:other-connection")
+            return real_problem(request)
+
+        with patch("ocx.cli.fallback_independence_problem", side_effect=move_then_check):
+            code, payload, error = self.run_review(model_not_found("gpt-5.5"), approve_for(["module.py"]))
+        self.assertEqual(len(self.process.argvs), 1, "1 attempted primary, 0 secondary processes")
+        self.assertIn("task_state_changed", json.dumps(payload) + error)
+        self.assertEqual([(r[3], r[4], r[5]) for r in self.launch_claim_rows()], [
+            (None, "confirmed", "model_rejected"), ("gpt-5.5", "refused", None),
+        ])
+
+
+class R1CliTransitionBindingTests(_R2CliCase):
+    """R1 #7: CLI review moves only the claimed attempt/contract to reviewing (else 0 critic launches)."""
+
+    def change_between_claim_and_transition(self, sql):
+        real_claim = cli._claim_reviewer_launch
+
+        def claim_then_change(*args, **kwargs):
+            claim = real_claim(*args, **kwargs)
+            conn = sqlite3.connect(self.db)
+            try:
+                with conn:
+                    conn.execute(sql)
+            finally:
+                conn.close()
+            return claim
+
+        self.verify()
+        with patch("ocx.cli._claim_reviewer_launch", side_effect=claim_then_change):
+            code, payload, error = self.run_review(responses=[approve_for(["module.py"])])
+        self.assertNotEqual(code, 0)
+        self.assertEqual((self.calls, self.process.argvs, self.reviews()), ([], [], []))
+        [claim] = claim_details(self.db)
+        self.assertEqual((claim.claim_status, claim.confirmed_at, claim.outcome), ("failed", None, "refused"))
+        self.assertNotEqual(self.task_state(), "reviewing")
+        return error
+
+    def test_recreated_attempt_between_claim_and_transition_fails_closed(self):
+        error = self.change_between_claim_and_transition("UPDATE tasks SET attempt_id = 2")
+        self.assertIn("superseded", error)
+
+    def test_amended_contract_between_claim_and_transition_fails_closed(self):
+        error = self.change_between_claim_and_transition("UPDATE tasks SET acceptance_cmd = 'false'")
+        self.assertIn("contract changed", error)
+
+
+class _ExitAfterRecutInPlace(_RecordingInPlace):
+    """The old worker runs; meanwhile the task is archived and recut as a new running attempt."""
+
+    def launch(self, plan, *, task_id, wait=True, on_launch=None):
+        on_launch(4243)
+        _ExitAfterRecutInPlace.recut()
+        from ocx.schema import BackendHandle
+
+        return BackendHandle(backend="inplace", pid=4243, exit_code=1, message="old worker failed")
+
+
+class R1NestedWorkerAttemptTests(R2NestedLaunchFailureTests):
+    """R1 #8 (old worker never touches a replacement attempt) and #9 (publication failure)."""
+
+    def recut(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute("UPDATE tasks SET attempt_id = 2, state = 'running', herdr_pane_id = 'w2:p2', "
+                             "reason = 'replacement attempt'")
+        finally:
+            conn.close()
+
+    def task_row(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute(
+                "SELECT state, attempt_id, herdr_pane_id, reason FROM tasks WHERE task_id = 'candidate'").fetchone()
+        finally:
+            conn.close()
+
+    def test_old_worker_exit_never_fails_or_detaches_the_replacement_attempt(self):
+        _payload, nested = self.pool_handoff()
+        _ExitAfterRecutInPlace.recut = staticmethod(self.recut)
+        with patch("ocx.cli.InPlaceBackend", _ExitAfterRecutInPlace):
+            code, _, error = self.invoke([*nested, "--json"])
+        self.assertEqual(self.task_row(), ("running", 2, "w2:p2", "replacement attempt"))
+        [claim] = self.claims()
+        self.assertEqual((claim.claim_status, claim.outcome), ("confirmed", "failed"), "the outcome is still recorded")
+
+    def test_confirmation_failure_recovery_never_fails_the_replacement_attempt(self):
+        _payload, nested = self.pool_handoff()
+
+        def recut_then_fail(*_args, **_kwargs):
+            self.recut()
+            raise OSError("delivery record not writable")
+
+        with patch("ocx.middleware.mark_dispatched", side_effect=recut_then_fail):
+            code, error = self.run_nested_with_real_child(nested)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.task_row(), ("running", 2, "w2:p2", "replacement attempt"))
+        [claim] = self.claims()
+        self.assertEqual((claim.claim_status, claim.outcome), ("confirmed", "error"))
+
+    def test_state_publication_failure_after_commit_still_fails_the_terminated_worker(self):
+        _payload, nested = self.pool_handoff()
+        real_publish = TaskStateMachine.publish_state
+        raised = []
+
+        def publish_fails_once_running(machine, *args, **kwargs):
+            current = machine.get_task("sample", "candidate")
+            if not raised and current is not None and current.state == "running":
+                raised.append(True)
+                raise OSError("state snapshot not writable")
+            return real_publish(machine, *args, **kwargs)
+
+        with patch.object(TaskStateMachine, "publish_state", publish_fails_once_running):
+            code, error = self.run_nested_with_real_child(nested)
+        self.assertEqual(raised, [True])
+        self.assertNotEqual(code, 0)
+        self.assertIn("state snapshot not writable", error)
+        self.assertEqual(self.task_state(), "failed", "never left running without its worker")
+        [claim] = self.claims()
+        self.assertEqual((claim.claim_status, claim.outcome), ("confirmed", "error"))
+
+
+class R1ReviewLockLivenessTests(R2ReviewAdmissionTests):
+    """R1 #4: a live owner keeps the admission lock past the lease; a crashed owner's lock is reclaimed."""
+
+    def advance_clock(self, seconds):
+        real_time = time.time
+        return patch("ocx.governance.time", SimpleNamespace(time=lambda: real_time() + seconds))
+
+    def test_a_long_running_live_review_keeps_its_lock_past_the_lease(self):
+        self.verify()
+        conn = sqlite3.connect(self.db)
+        try:
+            owner = acquire_review_admission_lock(conn, "sample", "candidate")  # this live process holds it
+            self.assertIn(f"|{os.getpid()}|", owner)
+            with self.advance_clock(4000):  # well past the 1800 s lease
+                code, _, error = self.run_review(responses=[approve_for(["module.py"])])
+                self.assertEqual(code, 1)
+                self.assertIn("already in progress", error)
+                reply = self.mcp_server().handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "pitloop_gate", "arguments": {"task_id": "candidate", "run_review": True}}})
+                self.assertTrue(reply["result"]["isError"])
+                self.assertIn("already in progress", reply["result"]["content"][0]["text"])
+            self.assertEqual((self.calls, claim_details(self.db)), ([], []))
+            self.assertEqual([row[2] for row in self.lock_rows()], [owner])
+        finally:
+            release_review_admission_lock(conn, "sample", "candidate", owner)
+            conn.close()
+
+    def test_a_crashed_owner_lock_is_reclaimed_once_its_lease_expired(self):
+        import socket
+
+        self.verify()
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        crashed = f"rl1|{socket.gethostname()}|{dead.pid}|deadbeef"
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(REVIEW_ADMISSION_LOCK_DDL)
+            conn.execute("INSERT INTO mcp_review_locks VALUES ('sample', 'candidate', ?, ?)", (crashed, time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+        code, _, error = self.run_review(responses=[approve_for(["module.py"])])
+        self.assertEqual(code, 1)
+        self.assertIn("already in progress", error, "inside its lease even a dead owner's lock holds")
+        with self.advance_clock(4000):
+            code, payload, error = self.run_review(responses=[approve_for(["module.py"])])
+        self.assertEqual((code, payload["report"]["verdict"]), (0, "approve"), error or payload)
+        self.assertEqual(self.lock_rows(), [])
+
+
+class R1AutoReviewerTests(_R2CliCase):
+    """R1 #10: an explicit reviewer="auto" routes automatically (CLI) and binds the executed reviewer."""
+
+    def test_cli_reviewer_auto_routes_and_binds_the_claim_to_the_executed_reviewer(self):
+        self.verify()
+        code, payload, error = self.run_review("--reviewer", "auto", responses=[approve_for(["module.py"])])
+        self.assertEqual(code, 0, error or payload)
+        [argv] = self.process.argvs
+        [claim] = claim_details(self.db)
+        self.assertEqual((claim.executor, claim.claim_status), (argv[0], "confirmed"))
+        self.assertEqual(payload["report"]["reviewer"], argv[0])
+        self.assertNotEqual(argv[0], "auto")
+
+
+class R1McpAutoReviewerTests(_McpGateCase):
+    """R1 #10: an explicit reviewer="auto" routes automatically (MCP) and binds the executed reviewer."""
+
+    def test_mcp_reviewer_auto_routes_and_binds_the_claim_to_the_executed_reviewer(self):
+        runner = self.recording_runner(approve_for(["src/helper.py"]))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "auto"})
+        self.assertFalse(is_error, payload)
+        [argv] = runner.argvs
+        self.assertEqual(self.query("SELECT executor, claim_status FROM launch_claims"), [(argv[0], "confirmed")])
+        self.assertEqual(payload["stage2"]["reviewer"], argv[0])
+        self.assertNotEqual(argv[0], "auto")
 
 if __name__ == "__main__":
     unittest.main()
