@@ -279,6 +279,23 @@ def next_effective_round(
     return max(0, int(fallback_rounds)) + 1
 
 
+def next_governed_round(
+    prior_reviews: Sequence[Mapping[str, Any]], *, completed_rounds: int = 0,
+) -> int:
+    """The next review round for CLI `review` and MCP `pitloop_gate` (shared rule).
+
+    `completed_rounds` (the task's persisted `review_rounds`) is a floor: a material contract
+    amendment supersedes earlier review rows but keeps the attempt and its spent rounds, so an
+    `error` row written after the amendment never resets the count to round 1. An `error`
+    verdict never advances the count either, so the same round can be retried.
+    """
+    highest = max(
+        (int(row.get("round_num", 0) or 0) for row in prior_reviews if row.get("verdict") != "error"),
+        default=0,
+    )
+    return max(highest, max(0, int(completed_rounds or 0))) + 1
+
+
 def extract_prior_blockers(
     review_row: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any], ...]:
@@ -1054,6 +1071,10 @@ class CriticFallbackRequest:
     attempt_id: int | None = None
     contract_fingerprint: str | None = None
     review_auth_id: str | None = None
+    # Scoped (CP02) requests only: what the public fallback path needs to re-decide the round
+    # limit against the live grant row (the caller's round/cap request, the approved base cap,
+    # the configured tier cap and the grant id). None for a legacy (unscoped) review.
+    scoped_authority: Mapping[str, Any] | None = None
 
     @property
     def fallback_reason(self) -> str:
@@ -1271,6 +1292,15 @@ def _run_critic_review_validated(
         kwargs["allow_explicit_up_to_hard_cap"] = False
         kwargs["scoped_round_limit"] = decision.round_limit
         recorded_auth = decision.auth_id
+        scoped_authority: dict[str, Any] | None = {
+            "round_num": requested_kwargs.get("round_num"),
+            "max_rounds": requested_kwargs.get("max_rounds"),
+            "override_reason": requested_kwargs.get("override_reason"),
+            "approved_base_cap": decision.approved_base_cap,
+            "configured_tier_cap": configured_tier_cap,
+            "review_auth_id": auth_key,
+            "attempt_id": bound_attempt,
+        }
         if not kwargs.get("defer_fallback", False):
             kwargs["_fallback_authority_check"] = _live_fallback_authority_check(
                 task, requested_kwargs, attempt_id=bound_attempt, review_auth_id=auth_key,
@@ -1280,12 +1310,13 @@ def _run_critic_review_validated(
     else:
         bound_attempt = int(attempt_id if attempt_id is not None else task_attempt)
         recorded_auth = None
+        scoped_authority = None
     try:
         report = _run_critic_review_unbound(task, *args, **kwargs)
     except CriticFallbackRequested as deferred:
         deferred.request = replace(
             deferred.request, attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint,
-            review_auth_id=recorded_auth,
+            review_auth_id=recorded_auth, scoped_authority=scoped_authority,
         )
         raise
     return replace(
@@ -1325,8 +1356,102 @@ def _live_fallback_authority_check(
     return check
 
 
+def _request_is_scoped(request: CriticFallbackRequest) -> bool:
+    return bool(
+        request.scoped_authority is not None or request.review_auth_id
+        or request.review_kwargs.get("scoped_round_limit") is not None
+    )
+
+
+def _check_fallback_authority(
+    request: CriticFallbackRequest, *, authority_connection: Any, authority_now_utc: Any, secondary_claim: Any,
+) -> None:
+    """Fail closed unless this deferred fallback may launch now; spend its claim exactly once.
+
+    A scoped request re-decides its round limit against the persisted grant row on
+    `authority_connection` with a fresh clock reading (a revoked or expired grant refuses;
+    without a connection, a round that needs a grant cannot be proven and is refused), and it
+    needs a `secondary_claim`: the live, owner-issued `claimed` fallback claim for exactly this
+    request. The claim is consumed (single-use) in one BEGIN IMMEDIATE write that re-checks the
+    grant with the post-lock clock, so a replay of the same request and claim refuses. A legacy
+    (unscoped) request without a claim keeps its old behaviour; with one, the claim is still
+    checked and consumed. Raises ScopedAuthorityError; nothing is launched on refusal.
+    """
+    scoped = _request_is_scoped(request)
+    snapshot = request.scoped_authority
+    if scoped and snapshot is None:
+        raise ScopedAuthorityError(
+            "missing_round_authorization",
+            "scoped authorization refused [missing_round_authorization]: the deferred fallback request "
+            "carries no scoped decision to re-check",
+        )
+
+    def decide(conn: Any, now: Any) -> None:
+        assert snapshot is not None
+        _scoped_round_decision(
+            request.task,
+            {"round_num": snapshot.get("round_num"), "max_rounds": snapshot.get("max_rounds"),
+             "override_reason": snapshot.get("override_reason")},
+            attempt_id=int(snapshot.get("attempt_id") or request.attempt_id or 1),
+            review_auth_id=snapshot.get("review_auth_id"),
+            configured_tier_cap=snapshot.get("configured_tier_cap"),
+            authority_connection=conn, review_authorization=None,
+            authority_now_utc=now, approved_base_cap=snapshot.get("approved_base_cap"),
+        )
+
+    if scoped:
+        decide(authority_connection, authority_now_utc)  # early refusal with the grant's own code
+    if secondary_claim is None:
+        if scoped:
+            raise ScopedAuthorityError(
+                "fallback_claim_missing",
+                "a scoped deferred fallback needs the owner's fresh single-use secondary launch claim",
+            )
+        return
+    if authority_connection is None:
+        raise ScopedAuthorityError(
+            "fallback_claim_invalid", "the secondary launch claim cannot be checked without the task database",
+        )
+    from .governance import GovernanceError, consume_launch_claim
+
+    expected: dict[str, Any] = {
+        "role": "reviewer", "executor": request.chosen_reviewer, "fallback_from": request.requested_model,
+        "project": request.task.project, "task_id": request.task.task_id,
+    }
+    if request.attempt_id is not None:
+        expected["attempt_id"] = int(request.attempt_id)
+    if request.contract_fingerprint:
+        expected["contract_fingerprint"] = request.contract_fingerprint
+
+    def live_grant(now: Any) -> None:
+        # Inside the consume transaction: an explicit caller clock wins, else the post-lock clock.
+        try:
+            decide(authority_connection, authority_now_utc if authority_now_utc is not None else now)
+        except ScopedAuthorityError as error:
+            raise GovernanceError(error.code, str(error)) from error
+
+    try:
+        consume_launch_claim(
+            authority_connection, getattr(secondary_claim, "launch_id", ""), expected=expected,
+            actor="critic:fallback", authority_check=live_grant if scoped else None,
+        )
+    except GovernanceError as error:
+        code = {
+            "launch_already_consumed": "fallback_claim_consumed",
+            "unknown_launch_id": "fallback_claim_invalid",
+            "launch_not_claimed": "fallback_claim_invalid",
+            "launch_target_changed": "fallback_claim_invalid",
+        }.get(error.code, error.code)
+        raise ScopedAuthorityError(
+            code,
+            f"the secondary launch claim is not a live, unspent owner-issued fallback claim for this request "
+            f"[{error.code}]: {error.detail or error.code}",
+        ) from error
+
+
 def run_critic_fallback_review(
     request: CriticFallbackRequest, *, runner: Callable[..., Any] | None = None,
+    authority_connection: Any = None, authority_now_utc: Any = None, secondary_claim: Any = None,
 ) -> CriticReport:
     """The explicit fallback-only path: exactly one secondary process, never a third.
 
@@ -1335,7 +1460,24 @@ def run_critic_fallback_review(
     sent. Under the opposite-vendor rule the harness-default provider is checked before the
     launch and the executed provider after it. Both attempts are merged into one report for
     the same round (combined cost, `model_fallback` note, `fallback_reason`).
+
+    Public boundary (CP02): a scoped request is re-validated against the live grant row on
+    `authority_connection` before any secondary process; a revoked or expired grant, or a
+    grant that cannot be checked (no connection), raises ScopedAuthorityError with zero
+    launches. A scoped request also needs `secondary_claim` (the owner's fresh `claimed`
+    fallback claim); it is consumed once, so replaying the same request and claim refuses.
     """
+    _check_fallback_authority(
+        request, authority_connection=authority_connection, authority_now_utc=authority_now_utc,
+        secondary_claim=secondary_claim,
+    )
+    return _run_critic_fallback_review(request, runner=runner)
+
+
+def _run_critic_fallback_review(
+    request: CriticFallbackRequest, *, runner: Callable[..., Any] | None = None,
+) -> CriticReport:
+    """Unchecked resume of a deferred fallback; callers validate authority first (internal)."""
     kwargs = dict(request.review_kwargs)
     if runner is not None:
         kwargs["runner"] = runner

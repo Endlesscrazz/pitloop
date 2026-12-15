@@ -15,13 +15,16 @@ primary and before any fallback reviewer launch.
 Review admission — one shared DB lock row per (project, task) in `mcp_review_locks` serializes
 CLI `review` and MCP `pitloop_gate`, so two invocations can never spend the same round. The
 owner token records the holder's host and pid: an expired lease is reclaimed only from a holder
-that is no longer a live process on this host.
+that is no longer a live process on this host. A row of this very process is protected while its
+request is still running here and reclaimable as soon as that request finished (even when its
+release failed), so a long-lived MCP server never blocks itself.
 
 Launch claims — every governed launch (nested pool worker, primary reviewer, fallback
 reviewer) is a single-use row in `launch_claims`. A claim is issued `pending`, claimed
 atomically inside `BEGIN IMMEDIATE` only when the live task, target, policy and stop/version
-fence still match, confirmed only once a process actually started, and gets its outcome
-recorded separately. Every transition and every refusal appends to `launch_claim_events`;
+fence still match, spent at most once (a `consumed` event, for an owner-issued fallback claim
+handed to the public fallback path), confirmed only once a process actually started, and gets
+its outcome recorded separately. Every transition and every refusal appends to `launch_claim_events`;
 nothing is deleted or replayed. The claim's clock is sampled only after `BEGIN IMMEDIATE` is
 held, so a claim that expires while its claimant waits for the write lock is refused.
 
@@ -41,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import socket
 import sqlite3
+import threading
 import time
 from typing import Any, Union
 import uuid
@@ -59,7 +63,7 @@ MAX_EXTRA_REVIEW_ROUNDS = 3
 LAUNCH_POLICY_VERSION = "cp02.launch.v1"
 LAUNCH_ROLES = frozenset({"worker", "reviewer"})
 CLAIM_STATUSES = frozenset({"pending", "claimed", "confirmed", "failed", "expired", "refused"})
-CLAIM_EVENT_KINDS = frozenset({"issued", "claimed", "confirmed", "refused", "outcome"})
+CLAIM_EVENT_KINDS = frozenset({"issued", "claimed", "consumed", "confirmed", "refused", "outcome"})
 DEFAULT_LAUNCH_CLAIM_TTL_SEC = 900.0
 # A task in one of these states never gets a launch. "failed" is refused only when the task
 # failed after the claim was issued (a deliberate retry of a failed task is issued as failed).
@@ -748,25 +752,118 @@ def _authority_problem(authority_check: Callable[[datetime], Any], now: datetime
 
 def confirm_launch_claim(
     conn: sqlite3.Connection, launch_id: str, *, actor: str | None = None, now_utc: datetime | str | None = None,
+    live_task: Any = None, live_contract_fingerprint: str | None = None, in_transaction: bool = False,
 ) -> LaunchClaim:
-    """`claimed` -> `confirmed` once a process actually started; anything else is refused."""
+    """`claimed` -> `confirmed` once a process actually started; anything else is refused.
+
+    With `live_task` (the task row read under the caller's write lock) the claim is confirmed
+    only while that row still has the claim's attempt and exact contract fingerprint
+    (`live_contract_fingerprint`, required then) and is launchable: a planner hold, a
+    cancel/archive or a same-attempt amendment committed after the claim refuses it.
+    `in_transaction=True` runs inside the caller's open BEGIN IMMEDIATE transaction (the
+    caller commits or rolls back), so the confirmation and the caller's state change are one
+    atomic write. Refusals raise GovernanceError.
+    """
     now = _resolve_now(now_utc)
     key = _text(launch_id)
-    with _immediate(conn):
+
+    def confirm() -> LaunchClaim:
+        current = _read_claim(conn, key)
+        if current is None or current.claim_status != "claimed":
+            raise GovernanceError(
+                "launch_not_claimed", f"{key} is {current.claim_status if current else 'unknown'}; nothing to confirm",
+            )
+        if live_task is not None:
+            problem = _live_task_problem(current, live_task, live_contract_fingerprint)
+            if problem is not None:
+                raise GovernanceError(*problem)
         cursor = conn.execute(
             "UPDATE launch_claims SET claim_status = 'confirmed', confirmed_at = ? "
             "WHERE launch_id = ? AND claim_status = 'claimed'",
             (_iso(now), key),
         )
         if cursor.rowcount != 1:
-            current = _read_claim(conn, key)
-            raise GovernanceError(
-                "launch_not_claimed", f"{key} is {current.claim_status if current else 'unknown'}; nothing to confirm",
-            )
+            raise GovernanceError("launch_not_claimed", f"{key} was settled concurrently; nothing to confirm")
         _append_event(conn, key, "confirmed", actor=_text(actor) or None, reason=None, now=now)
         confirmed = _read_claim(conn, key)
-    assert confirmed is not None
+        assert confirmed is not None
+        return confirmed
+
+    if in_transaction:
+        if not conn.in_transaction:
+            raise GovernanceError("claim_storage_failed", "in_transaction=True needs the caller's open transaction")
+        try:
+            return confirm()
+        except sqlite3.Error as error:
+            raise GovernanceError("claim_storage_failed", f"{type(error).__name__}: {error}") from error
+    with _immediate(conn):
+        confirmed = confirm()
     return confirmed
+
+
+def consume_launch_claim(
+    conn: sqlite3.Connection, launch_id: str, *, expected: Mapping[str, Any], actor: str | None = None,
+    authority_check: Callable[[datetime], Any] | None = None, now_utc: Clock = None,
+) -> LaunchClaim:
+    """Spend a `claimed` claim's single launch right exactly once, or refuse fail-closed.
+
+    Inside BEGIN IMMEDIATE: the claim is still `claimed` with no outcome, it was never consumed
+    before (no `consumed` event), every `expected` field matches, and `authority_check(now)`
+    (a live grant re-check; it raises GovernanceError to refuse) passes with the post-lock
+    clock. Then a `consumed` event is appended in the same write, so a replay refuses. The
+    status stays `claimed`: the owner still confirms it only once a process started, or records
+    its outcome. A refusal appends a `refused` event, commits it, and raises GovernanceError.
+    """
+    key = _text(launch_id)
+    refusal: GovernanceError | None = None
+    consumed: LaunchClaim | None = None
+    with _immediate(conn):
+        now = _resolve_now(now_utc)
+        claim = _read_claim(conn, key) if key else None
+        problem: tuple[str, str] | None = None
+        if claim is None:
+            problem = ("unknown_launch_id", f"no launch claim {key!r}")
+        elif claim.claim_status == "pending":
+            problem = ("launch_not_claimed", f"{key} is pending; only a claimed launch can be consumed")
+        elif claim.claim_status != "claimed" or claim.outcome is not None:
+            problem = ("launch_already_consumed", f"{key} is {claim.claim_status}; a claim is single-use")
+        elif conn.execute(
+            "SELECT 1 FROM launch_claim_events WHERE launch_id = ? AND event_kind = 'consumed' LIMIT 1", (key,),
+        ).fetchone() is not None:
+            problem = ("launch_already_consumed", f"{key} was already consumed; a claim is single-use")
+        else:
+            mismatched = [
+                f"{name}={getattr(claim, name, None)!r} (expected {value!r})"
+                for name, value in expected.items() if getattr(claim, name, None) != value
+            ]
+            if mismatched:
+                problem = ("launch_target_changed", "; ".join(mismatched))
+            elif authority_check is not None:
+                problem = _authority_problem(authority_check, now)
+        if problem is not None:
+            refusal = GovernanceError(*problem)
+            _append_event(conn, key or "<missing>", "refused", actor=_text(actor) or None,
+                          reason=f"consume {problem[0]}: {problem[1]}"[:500], now=now)
+        else:
+            _append_event(conn, key, "consumed", actor=_text(actor) or None, reason=None, now=now)
+            consumed = _read_claim(conn, key)
+    if refusal is not None:
+        raise refusal
+    assert consumed is not None
+    return consumed
+
+
+def _live_task_problem(claim: LaunchClaim, task: Any, live_fp: str | None) -> tuple[str, str] | None:
+    """Why the live task row no longer matches this claimed launch, or None."""
+    live_attempt = int(getattr(task, "attempt_id", None) or 1)
+    if live_attempt != claim.attempt_id:
+        return "attempt_changed", f"live attempt {live_attempt}, claim attempt {claim.attempt_id}"
+    if live_fp is None or _text(live_fp) != claim.contract_fingerprint:
+        return "contract_changed", "the task contract changed after the launch was claimed"
+    state = _text(getattr(task, "state", None))
+    if state in NON_LAUNCHABLE_TASK_STATES or (state == "failed" and claim.issued_task_state != "failed"):
+        return "task_not_launchable", f"task is {state}"
+    return None
 
 
 def record_launch_outcome(
@@ -867,10 +964,38 @@ def scoped_round_authority_check(
 REVIEW_ADMISSION_LOCK_TTL_SEC = 1800.0
 _LOCK_OWNER_PREFIX = "rl1"
 
+# Owner tokens of review-admission locks whose request is still running in THIS process.
+# A token leaves the set when its request finishes (release), even when the row delete
+# failed, so a long-lived process (the MCP server) can reclaim its own abandoned row.
+_ACTIVE_LOCK_OWNERS: set[str] = set()
+_ACTIVE_LOCK_OWNERS_GUARD = threading.Lock()
+
 
 def _new_lock_owner() -> str:
     """An owner token that carries the holder's host and pid, so its liveness can be checked."""
     return "|".join((_LOCK_OWNER_PREFIX, socket.gethostname(), str(os.getpid()), uuid.uuid4().hex))
+
+
+def _activate_lock_owner(owner: str) -> None:
+    with _ACTIVE_LOCK_OWNERS_GUARD:
+        _ACTIVE_LOCK_OWNERS.add(owner)
+
+
+def _deactivate_lock_owner(owner: str) -> None:
+    with _ACTIVE_LOCK_OWNERS_GUARD:
+        _ACTIVE_LOCK_OWNERS.discard(owner)
+
+
+def lock_owner_is_active_here(owner: str) -> bool:
+    """True when `owner` is a lock token of a request still running in this process."""
+    with _ACTIVE_LOCK_OWNERS_GUARD:
+        return owner in _ACTIVE_LOCK_OWNERS
+
+
+def _owned_by_this_process(owner: str) -> bool:
+    parts = str(owner or "").split("|")
+    return (len(parts) == 4 and parts[0] == _LOCK_OWNER_PREFIX and parts[1] == socket.gethostname()
+            and parts[2] == str(os.getpid()))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -914,10 +1039,14 @@ def acquire_review_admission_lock(
     records the holder's host and pid. An existing lock is replaced only when its lease
     (`ttl_sec` since it was taken) expired AND its holder is not a live process on this host:
     a long review (a timeout above the lease, or a primary plus a fallback) keeps its lock for
-    as long as its process lives; only a crashed holder's lock is reclaimed. Use a dedicated
-    connection.
+    as long as its process lives; only a crashed holder's lock is reclaimed. A row owned by
+    this process is judged by its request instead: in flight, it is never stolen (whatever its
+    age); finished (its release failed), it is reclaimed at once. Use a dedicated connection.
     """
     owner = _new_lock_owner()
+    # Active before the row can be seen by anyone: a concurrent acquirer in this process must
+    # never mistake the in-flight insert for an abandoned row.
+    _activate_lock_owner(owner)
 
     def in_progress() -> GovernanceError:
         return GovernanceError(
@@ -937,9 +1066,15 @@ def acquire_review_admission_lock(
             ).fetchone()
             if existing is not None:
                 holder, claimed_at = existing[0], float(existing[1] or 0.0)
-                if claimed_at >= now - float(ttl_sec) or lock_owner_is_live(holder):
+                if _owned_by_this_process(holder):
+                    # This process holds it: protected while its request still runs (no lease
+                    # limit); once that request finished (its release failed), it is abandoned.
+                    if lock_owner_is_active_here(holder):
+                        raise in_progress()
+                elif claimed_at >= now - float(ttl_sec) or lock_owner_is_live(holder):
                     raise in_progress()
-                # The lease expired and the holder is gone: a crashed owner's stale lock.
+                # An abandoned row: a finished request of this process, or an expired lease
+                # whose holder is gone (a crashed owner).
                 conn.execute(
                     "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND owner = ?",
                     (project, task_id, holder),
@@ -949,18 +1084,36 @@ def acquire_review_admission_lock(
                 (project, task_id, owner, now),
             )
     except GovernanceError:
+        _deactivate_lock_owner(owner)
         raise
     except sqlite3.IntegrityError:
+        _deactivate_lock_owner(owner)
         raise in_progress() from None
     except sqlite3.Error as error:
+        _deactivate_lock_owner(owner)
         raise GovernanceError("review_lock_failed", f"{type(error).__name__}: {error}") from error
+    except BaseException:
+        _deactivate_lock_owner(owner)
+        raise
     return owner
 
 
-def release_review_admission_lock(conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> None:
-    """Release a lock this owner holds (never another owner's)."""
+def _delete_review_lock_row(conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> None:
     with conn:
         conn.execute(
             "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ? AND owner = ?",
             (project, task_id, owner),
         )
+
+
+def release_review_admission_lock(conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> None:
+    """Release a lock this owner holds (never another owner's).
+
+    The request is finished either way: its token stops being active in this process even
+    when the row delete fails (for example `database is locked`), so the left-over row is
+    reclaimable by the next request without restarting a long-lived process.
+    """
+    try:
+        _delete_review_lock_row(conn, project, task_id, owner)
+    finally:
+        _deactivate_lock_owner(owner)

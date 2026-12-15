@@ -42,7 +42,7 @@ from .critic import (
     _run_critic_review_validated,
     default_max_rounds_for_tier,
     list_critic_reviews,
-    next_effective_round,
+    next_governed_round,
     next_state_from_critic,
     normalize_reviewer_choice,
     resolve_primary_critic_target,
@@ -55,6 +55,7 @@ from .governance import (
     acquire_review_admission_lock,
     approved_base_round_cap,
     decide_scoped_round_limit,
+    get_launch_claim,
     release_review_admission_lock,
     scoped_round_authority_check,
 )
@@ -1115,17 +1116,35 @@ class PitloopMcpServer:
             launch = self._launch(project, task_id, executor, model)
             payload["launch"] = launch
             payload["launched"] = bool(launch.get("ok"))
+            dispatch_ok = payload["launched"]
             # The launcher ('pitloop run') records the dispatched stage itself, with the prompt
             # fingerprint taken at launch time, and only once a backend accepted the launch.
             # MCP never rewrites that record. Only when a successful launcher left no record
             # does MCP add one, with preserve_existing so a concurrent writer still wins.
             record = middleware.read_delivery_record(prompt_path)
             if launch.get("handoff"):
-                # A pending pool handoff, not a confirmed launch: the nested worker claims the
-                # launch and is the only writer of its dispatch record, once a process started.
+                # A pool handoff is not a launch: the nested worker claims it and is the only
+                # writer of its dispatch record. Handoff success (outer exit 0) and a confirmed
+                # worker start are reported separately, from the launch claim's live status.
+                handoff_ok = bool(launch.get("ok"))
+                claim_status = (
+                    self._launch_claim_status(launch.get("launch_id"), project=project, task_id=task_id)
+                    if handoff_ok else None
+                )
                 payload["handoff"] = True
-                payload["launch_pending"] = True
+                payload["handoff_ok"] = handoff_ok
                 payload["launch_id"] = launch.get("launch_id")
+                payload["launch_claim_status"] = claim_status
+                payload["launched"] = handoff_ok and claim_status == "confirmed"
+                payload["launch_pending"] = handoff_ok and claim_status in ("pending", "claimed")
+                # A pending handoff is a successful dispatch; a refused/expired/failed claim, a
+                # missing claim or a failed handoff is not.
+                dispatch_ok = payload["launched"] or payload["launch_pending"]
+                if handoff_ok and not dispatch_ok and not launch.get("error"):
+                    launch["error"] = (
+                        f"pool handoff launch claim is {claim_status}" if claim_status
+                        else "pool handoff launch claim is missing, mismatched or stale (not this task's live worker claim)"
+                    )
             elif payload["launched"] and not ((record or {}).get("dispatched") or {}).get("dispatched"):
                 middleware.mark_dispatched(
                     prompt_path, dispatched_prompt=prompt_path, launcher="mcp:dispatch:fallback",
@@ -1138,9 +1157,41 @@ class PitloopMcpServer:
                 payload["task"] = fresh
             elif isinstance(launch.get("task"), dict):
                 payload["task"] = launch["task"]
-            if not payload["launched"]:
+            if not dispatch_ok:
                 raise ToolFailure(f"Task was cut but launch failed: {launch.get('error')}", payload)
         return payload
+
+    def _launch_claim_status(
+        self, launch_id: Any, *, project: str, task_id: str, expected_attempt_id: int | None = None,
+    ) -> str | None:
+        """The live status of this task's pool-handoff worker claim, or None (fail closed).
+
+        A bare handoff is never trusted: the claim must exist and be the `worker` claim for
+        exactly this (project, task) and for the live task row's attempt (and for
+        `expected_attempt_id`, when given). A missing, mismatched or stale claim, a missing task
+        row, or an unreadable database returns None, so the dispatch reports no launch.
+        """
+        key = str(launch_id or "").strip()
+        if not key:
+            return None
+        try:
+            with self._machine() as machine:
+                claim = get_launch_claim(machine.connection, key)
+                live = machine.get_task(project, task_id)
+        except Exception as exc:  # cannot read the claim: never report a launch
+            _log(f"could not read launch claim {key}: {exc}")
+            return None
+        if claim is None or live is None:
+            return None
+        live_attempt = int(live.attempt_id or 1)
+        if expected_attempt_id is not None and int(expected_attempt_id) != live_attempt:
+            return None
+        if (claim.project, claim.task_id, claim.role) != (project, task_id, "worker") \
+                or int(claim.attempt_id) != live_attempt:
+            _log(f"launch claim {key} is not this task's live worker claim "
+                 f"({claim.project}/{claim.task_id} {claim.role} attempt {claim.attempt_id})")
+            return None
+        return claim.claim_status
 
     def _reload_task(self, project: str, task_id: str) -> dict[str, Any] | None:
         try:
@@ -1773,8 +1824,9 @@ class PitloopMcpServer:
             raise CriticError("Empty diff: nothing to review")
         prior = list_critic_reviews(machine.connection, task.project, task.task_id)
         # Same rule as CLI review: a failed critic attempt (verdict "error") never spends a round,
-        # so retrying the last authorized round after a startup failure or timeout stays in scope.
-        round_num = next_effective_round(prior, fallback_rounds=task.review_rounds)
+        # so retrying the last authorized round after a startup failure or timeout stays in scope;
+        # the persisted round count is a floor, so an amendment plus an error never resets it.
+        round_num = next_governed_round(prior, completed_rounds=task.review_rounds)
         review_spec = resolve_project_review_spec(cfg, task.project)
         configured_cap = review_spec.max_rounds_by_tier.get(task.tier)
         # A configured 0 stays 0 ("no AI review"); the same value is passed to the critic.

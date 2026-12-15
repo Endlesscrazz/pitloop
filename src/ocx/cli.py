@@ -126,6 +126,8 @@ from .critic import (
     list_critic_reviews,
     latest_non_error_review,
     next_effective_round,
+    next_governed_round,
+    ScopedAuthorityError,
     extract_prior_blockers,
     next_state_from_critic,
     run_critic_review,
@@ -249,6 +251,7 @@ from .state_machine import (
     TaskNotFoundError,
     TaskStateMachine,
     VALID_GOAL_STATUSES,
+    _ensure_planner_columns,
     is_task_accepted_for_head,
     list_goals_from_connection,
     mark_task_goal_merged,
@@ -320,7 +323,7 @@ def _open_store(db_path: Path) -> Any:
 
 def _persist_planner_owner(
     machine: TaskStateMachine, project: str, task_id: str, *, backend: str | None = None,
-    persist: bool = True,
+    persist: bool = True, defer_to: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Store the launching planner's return address; return the (pane, session) now saved.
 
@@ -328,6 +331,8 @@ def _persist_planner_owner(
     nothing is saved yet and the process is not an executor (OCX_ROLE=executor, the inplace
     backend, or the task's own executor pane), so an executor pane never replaces the planner.
     With persist=False (a dry-run preview) it resolves the same address but writes nothing.
+    With `defer_to` (a claimed nested launch) it writes nothing either and appends the address
+    it would write, so the caller persists it only inside its guarded launch transaction.
     Never raises.
     """
     saved, executor_pane = ("", ""), ""
@@ -353,6 +358,9 @@ def _persist_planner_owner(
                 pane = ""
         if pane and not session and pane == saved[0]:
             session = saved[1]  # never erase a known server with an incomplete re-statement
+        if pane and defer_to is not None:
+            defer_to.append((pane, session))
+            return pane, session
         if pane and not persist:
             return pane, session
         if pane and set_task_planner_owner(
@@ -2361,14 +2369,20 @@ def _live_contract_fingerprint(machine: Any, task: Any, cfg: Any) -> str | None:
 def _launch_claimed_inplace(
     arguments: argparse.Namespace, backend: Any, plan: Any, *, launch_id: str, project: str, task_id: str,
     running_fields: dict[str, Any], mark_dispatched: Callable[[str], None],
+    contract_fingerprint_fn: Callable[[Any], str | None],
+    planner_owner: tuple[str, str] | None = None,
 ) -> tuple[Any, Any]:
     """Run a claimed nested in-place worker; returns (handle, task after the running transition).
 
     Only once the backend confirms the process started (on_launch) is the claim confirmed, the
-    task moved to running (this run is the single writer) and the launch marked dispatched. If
-    on_launch fails, the backend stops and reaps the worker; a task this launch already moved to
-    running is failed, and the claim's outcome is recorded. A launch that never started records
-    the claim's outcome and nothing else.
+    task moved to running (this run is the single writer) and the launch marked dispatched.
+    The confirmation, the running transition and the planner return address (`planner_owner`,
+    never written before the claim succeeded) are one BEGIN IMMEDIATE write, made only while
+    the live task still has the claimed attempt and exact contract and is launchable: a
+    planner hold, cancel/archive or same-attempt amendment committed after the claim refuses
+    it. If on_launch fails, the backend stops and reaps the worker; a task this launch already
+    moved to running is failed, and the claim's outcome is recorded. A launch that never
+    started records the claim's outcome and nothing else.
     """
     started: list[Any] = []
     claimed_attempt_id = running_fields.get("expected_attempt_id")
@@ -2377,10 +2391,30 @@ def _launch_claimed_inplace(
         if started:
             return
         with _open_machine(arguments.db, arguments.state_out) as owner:
-            confirm_launch_claim(owner.connection, launch_id, actor="cli:run:inplace")
+            write_planner = bool(planner_owner and planner_owner[0]) and _ensure_planner_columns(owner.connection)
+
+            def confirm_under_lock(current: Any) -> None:
+                # Runs inside the running transition's BEGIN IMMEDIATE, on the live row.
+                try:
+                    live_fp = contract_fingerprint_fn(current)
+                except Exception:  # cannot prove the contract: fail closed
+                    live_fp = None
+                confirm_launch_claim(
+                    owner.connection, launch_id, actor="cli:run:inplace", live_task=current,
+                    live_contract_fingerprint=live_fp, in_transaction=True,
+                )
+                if write_planner:
+                    owner.connection.execute(
+                        "UPDATE tasks SET planner_pane_id = ?, planner_session = ? "
+                        "WHERE project = ? AND task_id = ? AND attempt_id = ?",
+                        (planner_owner[0], planner_owner[1] or None, project, task_id, int(current.attempt_id or 1)),
+                    )
+
             # Commit first and record the committed running transition before publishing: a
             # snapshot publication error must still trigger the failed recovery below.
-            started.append(owner.transition_task(project, task_id, "running", publish=False, **running_fields))
+            started.append(owner.transition_task(
+                project, task_id, "running", publish=False, before_commit=confirm_under_lock, **running_fields,
+            ))
             owner.publish_state()
         mark_dispatched("cli:run:inplace")
 
@@ -2426,9 +2460,15 @@ def _run(arguments: argparse.Namespace) -> int:
         contract_path = worktree_path.parent / f"{task.task_id}.ocx.json"
         prompt_path = worktree_path.parent / f"{task.task_id}.prompt.md"
         run_cfg = load_config(getattr(arguments, "config_path", None))
+        # A nested claimed launch (--launch-id) never writes the planner address before its
+        # claim succeeds: it is written with the running transition, bound to the claimed
+        # attempt and contract, so a stale handoff can never touch a replacement attempt.
+        nested_planner_owner: list[tuple[str, str]] | None = (
+            [] if (getattr(arguments, "launch_id", None) or "").strip() else None
+        )
         saved_owner = _persist_planner_owner(
             machine, task.project, task.task_id, backend=getattr(arguments, "backend", None),
-            persist=not getattr(arguments, "dry_run", False))
+            persist=not getattr(arguments, "dry_run", False), defer_to=nested_planner_owner)
 
         if contract_path.exists():
             contract = load_contract(contract_path)
@@ -2966,6 +3006,8 @@ def _run(arguments: argparse.Namespace) -> int:
             handle, claimed_running = _launch_claimed_inplace(
                 arguments, backend, plan, launch_id=launch_id, project=project_name, task_id=task_name,
                 running_fields=inplace_running_fields, mark_dispatched=_mark_dispatched,
+                contract_fingerprint_fn=lambda current: contract_fingerprint_for_task(current, cfg),
+                planner_owner=(nested_planner_owner or [None])[0],
             )
             worker_started = claimed_running is not None
             if claimed_running is not None:
@@ -3872,6 +3914,30 @@ def _claim_reviewer_launch(
     )
 
 
+def _recover_from_reviewing(
+    machine: Any, task: Any, *, attempt_id: int, contract_guard: Callable[[Any], bool], reason: str,
+) -> None:
+    """Move a claimed attempt that never started its critic out of `reviewing` to `needs_you`.
+
+    Guarded by (project, task, attempt, contract) and by the task still being `reviewing`, so
+    a replacement attempt, an amended contract or a state another writer set is never touched.
+    Reports (never raises) when recovery is not possible.
+    """
+    try:
+        machine.connection.rollback()
+    except sqlite3.Error:
+        pass
+    try:
+        machine.transition_task(
+            task.project, task.task_id, "needs_you", source="review:pre-launch-refusal", reason=reason,
+            expected_from_states=("reviewing",), expected_attempt_id=attempt_id, contract_guard=contract_guard,
+        )
+    except StaleAttemptError:  # includes StaleContractError: not this attempt's task any more
+        pass
+    except Exception as error:
+        print(f"warning: {task.project}/{task.task_id} not moved out of reviewing: {error}", file=sys.stderr)
+
+
 def _settle_critic_claim(machine: Any, claim: Any, report: Any, *, actor: str) -> None:
     """Settle a reviewer claim from its report: confirmed only when that critic process started."""
     confirm, outcome = launch_claim_settlement(report)
@@ -3953,7 +4019,16 @@ def _owner_critic_fallback(
         return decline_critic_fallback(
             request, f"fallback launch claim refused [{error.code}]: {error.detail or error.code}",
         ), None
-    return run_critic_fallback_review(request), secondary
+    try:
+        # The public fallback boundary re-validates the live grant and this fresh claim on the
+        # owning connection before the secondary process starts.
+        report = run_critic_fallback_review(
+            request, authority_connection=machine.connection, secondary_claim=secondary,
+        )
+    except ScopedAuthorityError as error:
+        _settle_launch_claim(machine, secondary, "refused", str(error), actor=claimed_by, confirm=False)
+        return decline_critic_fallback(request, f"fallback refused before launch [{error.code}]: {error}"), None
+    return report, secondary
 
 
 def _run_cli_critic(
@@ -4155,7 +4230,9 @@ def _review(arguments: argparse.Namespace) -> int:
                 effective_excludes.append(pat.strip())
 
         prior_reviews = list_critic_reviews(machine.connection, task.project, task.task_id)
-        min_next_round = next_effective_round(prior_reviews, fallback_rounds=task.review_rounds)
+        # Shared with MCP pitloop_gate: the persisted round count is a floor (an amendment's
+        # superseded rows plus a later error row never reset it), and an error spends no round.
+        min_next_round = next_governed_round(prior_reviews, completed_rounds=task.review_rounds)
         has_override = bool(arguments.override_reason and arguments.override_reason.strip())
         if getattr(arguments, "round_override", None) is not None:
             requested_round = int(arguments.round_override)
@@ -4442,10 +4519,19 @@ def _review(arguments: argparse.Namespace) -> int:
             **scoped_critic_kwargs,
             )
         except BaseException as critic_error:
+            pre_launch_refusal = isinstance(critic_error, RoundCapError)  # incl. ScopedAuthorityError
             for claim in critic_launch_claims:
                 # Unknown whether a process started: never confirmed, so the claim becomes "failed".
-                _settle_launch_claim(machine, claim, "error", f"{type(critic_error).__name__}: {critic_error}",
+                _settle_launch_claim(machine, claim, "refused" if pre_launch_refusal else "error",
+                                     f"{type(critic_error).__name__}: {critic_error}",
                                      actor="cli:review", confirm=False)
+            if pre_launch_refusal:
+                # Refused before any critic process (e.g. the grant was revoked or expired after
+                # the claim): never leave the task stuck in "reviewing" with no critic running.
+                _recover_from_reviewing(
+                    machine, task, attempt_id=claimed_attempt_id, contract_guard=_review_contract_guard,
+                    reason=f"Review refused before any critic started: {critic_error}"[:500],
+                )
             raise
         # Persist exactly the range and identity this gate sent to the critic.
         if is_dataclass(report):

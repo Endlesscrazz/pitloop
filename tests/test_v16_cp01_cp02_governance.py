@@ -2387,7 +2387,10 @@ class R1DirectCriticAuthorityTests(_R1HomeMixin, GovernanceTestCase):
         runner = _RecordingRunner([model_not_found("gpt-5.5"), FileNotFoundError("codex")])
         with self.assertRaises(CriticFallbackRequested) as raised:
             self.review(runner, round_num=1, review_auth_id=None, require_scoped_authority=True, defer_fallback=True)
-        report = run_critic_fallback_review(raised.exception.request)
+        request = raised.exception.request
+        claim = owner_fallback_claim(self.conn, request, "FB-startup")
+        report = run_critic_fallback_review(request, authority_connection=self.conn, authority_now_utc=NOW,
+                                            secondary_claim=claim)
         self.assertEqual(len(runner.argvs), 2)
         self.assertEqual((report.verdict, report.process_started, report.launch_outcome), ("error", False, "failed"))
         self.assertIn("FileNotFoundError", report.summary)
@@ -2442,7 +2445,19 @@ class R1McpDispatchHandoffTests(_McpGateCase):
 
         handoff = {"handoff": True, "launch_id": "launch-worker-x", "backend": "pool", "pane_id": "w9:p1",
                    "task": {"project": "demo-repo", "task_id": "task-two", "state": "queued"}}
-        self.server.runner = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, json.dumps(handoff), "")
+
+        def outer_pool(argv, **kw):
+            # Producer-shaped: the real outer `run --pool` issues the pending worker claim.
+            conn = sqlite3.connect(self.db)
+            try:
+                issue_launch_claim(conn, project="demo-repo", task_id="task-two", attempt_id=1,
+                                   contract_fingerprint="fp-handoff", role="worker", executor="claude",
+                                   launch_id="launch-worker-x", issued_task_state="queued")
+            finally:
+                conn.close()
+            return subprocess.CompletedProcess(argv, 0, json.dumps(handoff), "")
+
+        self.server.runner = outer_pool
         repo = self.tmp / "repos" / "demo-repo"
         payload, is_error = self.call("pitloop_dispatch", {
             "task_id": "task-two", "repo": str(repo), "goal": "Add another helper", "allowed_paths": ["src/"],
@@ -2451,6 +2466,7 @@ class R1McpDispatchHandoffTests(_McpGateCase):
         self.assertFalse(is_error, payload)
         self.assertEqual((payload["handoff"], payload["launch_pending"], payload["launch_id"]),
                          (True, True, "launch-worker-x"))
+        self.assertFalse(payload["launched"], "a pending handoff is not a launch")
         record = middleware.read_delivery_record(Path(payload["prompt_path"])) or {}
         dispatched = record.get("dispatched") or {}
         self.assertFalse(dispatched.get("dispatched"), "the nested worker owns the dispatch record")
@@ -2687,6 +2703,528 @@ class R1McpAutoReviewerTests(_McpGateCase):
         self.assertEqual(self.query("SELECT executor, claim_status FROM launch_claims"), [(argv[0], "confirmed")])
         self.assertEqual(payload["stage2"]["reviewer"], argv[0])
         self.assertNotEqual(argv[0], "auto")
+
+
+# --------------------------------------------------------------------------- Codex R2 (review 189) fixes
+
+
+def failing_critic(command):
+    return subprocess.CompletedProcess(command, 2, "", "critic crashed")
+
+
+class R3RoundFloorCliTests(_R2CliCase):
+    """R2 #1 (CLI): an amendment plus an error row never resets an exhausted round budget."""
+
+    def test_error_after_an_amendment_keeps_the_persisted_round_floor(self):
+        self.verify()
+        for value in (1, 2):
+            if value > 1:
+                self.change(f"value = {value}\n")
+                self.verify()
+            code, payload, error = self.run_review(responses=[changes_for(["module.py"])])
+            self.assertEqual((code, payload["report"]["round_num"]), (1, value), error)
+        with self.machine() as machine:
+            machine.amend_task_contract("sample", "candidate", reason="material scope change for the fix",
+                                        add_allowed_paths=("docs/",))
+            self.assertEqual(machine.get_task("sample", "candidate").review_rounds, 2)
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM critic_reviews WHERE COALESCE(superseded, 0) = 0")
+                             .fetchone()[0], 0, "the amendment superseded both review rows")
+        finally:
+            conn.close()
+        grant(self.db, auth_id="rra-floor", base_cap=2, extra_rounds=1)
+        self.verify()
+        code, payload, error = self.run_review("--review-auth-id", "rra-floor", responses=[failing_critic])
+        self.assertEqual((code, payload["report"]["round_num"], payload["report"]["verdict"]), (1, 3, "error"), error)
+        # Retry without authorization: still round 3 (never reset to 1), refused before any critic.
+        for flags in (("--require-scoped-authority",), ("--review-auth-id", "")):
+            with self.subTest(flags=flags):
+                code, _, error = self.run_review(*flags, responses=[approve_for(["module.py"])])
+                self.assertEqual(code, 1)
+                self.assertIn("Review round 3", error)
+                self.assertIn("missing_round_authorization", error)
+                self.assertEqual(self.process.argvs, [], "0 critic processes")
+        # The error spent no round: the authorized round 3 can still be retried with the grant.
+        code, payload, error = self.run_review("--review-auth-id", "rra-floor", responses=[approve_for(["module.py"])])
+        self.assertEqual((payload["report"]["round_num"], payload["report"]["verdict"]), (3, "approve"), error)
+
+
+class R3RoundFloorMcpTests(_McpGateCase):
+    """R2 #1 (MCP): the gate uses the same floor-preserving round calculation as CLI review."""
+
+    def test_error_after_an_amendment_keeps_the_persisted_round_floor(self):
+        for expected in (1, 2):
+            self.recording_runner(changes_for(["src/helper.py"]))
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+            self.assertFalse(is_error, payload)
+            self.assertEqual(payload["stage2"]["round_num"], expected)
+        with TaskStateMachine(self.db, self.tmp / "state.json") as machine:
+            machine.amend_task_contract("demo-repo", "task-one", reason="material scope change for the fix",
+                                        add_allowed_paths=("docs/",))
+            self.assertEqual(machine.get_task("demo-repo", "task-one").review_rounds, 2)
+        grant(self.db, project="demo-repo", task_id="task-one", auth_id="rra-mcp-floor", base_cap=2, extra_rounds=1)
+        runner = self.recording_runner(FileNotFoundError("codex"))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True,
+                                                       "review_auth_id": "rra-mcp-floor"})
+        self.assertEqual(len(runner.argvs), 1)
+        self.assertIn('"error"', json.dumps(payload))
+        self.assertEqual(self.query("SELECT round_num, verdict FROM critic_reviews WHERE COALESCE(superseded, 0) = 0"),
+                         [(3, "error")])
+        runner = self.recording_runner(approve_for(["src/helper.py"]))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertTrue(is_error)
+        self.assertIn("Review round 3", payload["error"])
+        self.assertIn("missing_round_authorization", payload["error"])
+        self.assertEqual(runner.argvs, [], "0 critic processes")
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True,
+                                                       "review_auth_id": "rra-mcp-floor"})
+        self.assertFalse(is_error, payload)
+        self.assertEqual((payload["stage2"]["round_num"], payload["stage2"]["verdict"]), (3, "approve"))
+
+
+def owner_fallback_claim(conn, request, launch_id):
+    """Producer-shaped owner phase: issue and claim (real governance calls) the fresh fallback claim.
+
+    Ensures the live task row the claim step re-reads exists (reviewing, the request's attempt).
+    """
+    fp = request.contract_fingerprint or "fp-1"
+    attempt = int(request.attempt_id or 1)
+    conn.execute(
+        "INSERT OR IGNORE INTO tasks (project, task_id, repo_root, branch, base_ref, goal, created_at, updated_at, "
+        "state, attempt_id) VALUES (?, ?, '/work/pitloop', 't1', 'main', 'Handle input.', ?, ?, 'reviewing', ?)",
+        (request.task.project, request.task.task_id, NOW, NOW, attempt),
+    )
+    conn.commit()
+    issue_launch_claim(conn, project=request.task.project, task_id=request.task.task_id, attempt_id=attempt,
+                       contract_fingerprint=fp, role="reviewer", executor=request.chosen_reviewer,
+                       fallback_from=request.requested_model, launch_id=launch_id,
+                       issued_task_state="reviewing", now_utc=NOW)
+    return claim_authorized_launch(conn, launch_id=launch_id, role="reviewer", executor=request.chosen_reviewer,
+                                   claimed_by="owner:fallback", project=request.task.project,
+                                   task_id=request.task.task_id, attempt_id=attempt,
+                                   live_contract_fingerprint=fp, required_live_states=("reviewing",), now_utc=NOW)
+
+
+class R3PublicFallbackAuthorityTests(_R1HomeMixin, GovernanceTestCase):
+    """R2 #2: the public deferred-fallback boundary needs a live grant AND a fresh single-use claim."""
+
+    def setUp(self):
+        super().setUp()
+        self.isolate_home()
+        record_review_round_authorization(
+            self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
+            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
+        )
+
+    def deferred_request(self, runner):
+        with self.assertRaises(CriticFallbackRequested) as raised:
+            run_critic_review(
+                managed_task(), base_sha="base-sha", head_sha="head-sha",
+                diff_text="diff --git a/module.py b/module.py\n+x\n", round_num=3, reviewer="codex", model="gpt-5.5",
+                runner=runner, now_iso=NOW, load_base_rules=False, authority_connection=self.conn,
+                authority_now_utc=NOW, review_auth_id="rra-1", defer_fallback=True,
+            )
+        self.assertEqual(len(runner.argvs), 1)
+        return raised.exception.request
+
+    def assertFallbackRefused(self, request, runner, code, *, runs=1, **kwargs):
+        with self.assertRaises(ScopedAuthorityError) as raised:
+            run_critic_fallback_review(request, **kwargs)
+        self.assertEqual(raised.exception.code, code, raised.exception)
+        self.assertEqual(len(runner.argvs), runs, "0 more secondary runner calls")
+
+    def consumed_events(self, launch_id):
+        return [e for e in list_launch_claim_events(self.conn, launch_id) if e["event_kind"] == "consumed"]
+
+    def test_grant_revoked_before_the_public_fallback_fails_closed(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        request = self.deferred_request(runner)
+        claim = owner_fallback_claim(self.conn, request, "FB-revoked")
+        revoke_review_round_authorization(self.conn, "rra-1", now_utc=NOW)
+        self.assertFallbackRefused(request, runner, "authorization_revoked",
+                                   authority_connection=self.conn, authority_now_utc=NOW, secondary_claim=claim)
+        # No database: the grant cannot be proven, so the cached limit is never trusted.
+        self.assertFallbackRefused(request, runner, "missing_round_authorization", secondary_claim=claim)
+        self.assertEqual(self.consumed_events("FB-revoked"), [], "a refused claim is never spent")
+
+    def test_grant_expired_before_the_public_fallback_fails_closed(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        request = self.deferred_request(runner)
+        claim = owner_fallback_claim(self.conn, request, "FB-expired")
+        self.assertFallbackRefused(request, runner, "authorization_expired", authority_connection=self.conn,
+                                   authority_now_utc="2026-12-15T13:30:00Z", secondary_claim=claim)
+        self.assertFallbackRefused(request, runner, "missing_round_authorization", secondary_claim=claim)
+
+    def test_missing_secondary_claim_on_a_scoped_public_fallback_refuses(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        request = self.deferred_request(runner)
+        # A live, valid grant alone is not enough: 0 secondary runner calls without the owner's claim.
+        self.assertFallbackRefused(request, runner, "fallback_claim_missing",
+                                   authority_connection=self.conn, authority_now_utc=NOW)
+
+    def test_a_secondary_claim_must_be_the_live_owner_issued_fallback_claim(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"])])
+        request = self.deferred_request(runner)
+        pending = issue_launch_claim(self.conn, project="pitloop", task_id="t1", attempt_id=1,
+                                     contract_fingerprint=request.contract_fingerprint or "fp-1", role="reviewer",
+                                     executor="codex", fallback_from="gpt-5.5", launch_id="FB-pending", now_utc=NOW)
+        self.assertFallbackRefused(request, runner, "fallback_claim_invalid", authority_connection=self.conn,
+                                   authority_now_utc=NOW, secondary_claim=pending)
+        wrong = owner_fallback_claim(self.conn, replace(request, chosen_reviewer="claude"), "FB-wrong-reviewer")
+        self.assertFallbackRefused(request, runner, "fallback_claim_invalid", authority_connection=self.conn,
+                                   authority_now_utc=NOW, secondary_claim=wrong)
+        self.assertFallbackRefused(request, runner, "fallback_claim_invalid", authority_connection=self.conn,
+                                   authority_now_utc=NOW, secondary_claim=SimpleNamespace(launch_id="FB-unknown"))
+
+    def test_fresh_claim_runs_once_and_a_replay_runs_zero_more_times(self):
+        runner = _RecordingRunner([model_not_found("gpt-5.5"), approve_for(["module.py"]), approve_for(["module.py"])])
+        request = self.deferred_request(runner)
+        claim = owner_fallback_claim(self.conn, request, "FB-once")
+        report = run_critic_fallback_review(request, authority_connection=self.conn, authority_now_utc=NOW,
+                                            secondary_claim=claim)
+        self.assertEqual((len(runner.argvs), report.verdict, report.review_auth_id), (2, "approve", "rra-1"))
+        self.assertEqual(len(self.consumed_events("FB-once")), 1)
+        # Immediate replay of the same request and claim (the owner has not settled it yet).
+        self.assertFallbackRefused(request, runner, "fallback_claim_consumed", runs=2,
+                                   authority_connection=self.conn, authority_now_utc=NOW, secondary_claim=claim)
+        # Replay after the owner settled it (confirmed + outcome) refuses too.
+        confirm_launch_claim(self.conn, "FB-once", actor="owner", now_utc=NOW)
+        record_launch_outcome(self.conn, "FB-once", "approve", actor="owner", now_utc=NOW)
+        self.assertFallbackRefused(request, runner, "fallback_claim_consumed", runs=2,
+                                   authority_connection=self.conn, authority_now_utc=NOW, secondary_claim=claim)
+        self.assertEqual(len(self.consumed_events("FB-once")), 1, "spent exactly once")
+
+
+class _ChangeBeforeConfirmInPlace(InPlaceBackend):
+    """The real in-place backend; a real child starts, then `change()` runs before on_launch."""
+
+    children: list = []
+    change = None
+
+    def __init__(self, *args, **kwargs):
+        def popen(argv, **popen_kwargs):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            _ChangeBeforeConfirmInPlace.children.append(child)
+            _ChangeBeforeConfirmInPlace.change()
+            return child
+
+        super().__init__(isatty=lambda: True, env={}, popen=popen)
+
+
+class _NestedRollbackAssertions:
+    """All four artefacts a refused nested confirmation must leave untouched (R2 #3/#4)."""
+
+    NESTED_PLANNER = {"OCX_PLANNER_PANE": "w-nested:p7", "OCX_PLANNER_SESSION": "nested-session"}
+
+    def planner(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute("SELECT planner_pane_id, planner_session, attempt_id FROM tasks "
+                                "WHERE task_id = 'candidate'").fetchone()
+        finally:
+            conn.close()
+
+    def delivery_dispatched(self):
+        from ocx import middleware
+
+        record = middleware.read_delivery_record(self.root / "candidate.prompt.md") or {}
+        return bool((record.get("dispatched") or {}).get("dispatched"))
+
+    def assertFullRollback(self, *, state, planner, claim_status):
+        # 1. task.state
+        self.assertEqual(self.task_state(), state)
+        self.assertEqual(self.running_transitions(), [], "never moved to running")
+        # 2. planner owner: the nested address was never written (nor anything else)
+        self.assertEqual(self.planner(), planner, "planner_pane_id/planner_session unchanged")
+        # 3. the launch claim is not confirmed
+        [claim] = self.claims()
+        self.assertNotEqual(claim.claim_status, "confirmed")
+        self.assertIsNone(claim.confirmed_at)
+        self.assertEqual(claim.claim_status, claim_status)
+        # 4. no dispatched delivery record
+        self.assertEqual(self.marked, [], "never marked dispatched")
+        self.assertFalse(self.delivery_dispatched(), "no dispatched delivery record")
+
+
+class R3NestedConfirmationFenceTests(_NestedRollbackAssertions, NestedPoolLaunchTests):
+    """R2 #3: the running transition re-checks attempt, exact contract and launchability."""
+
+    def run_with_change(self, nested, change):
+        _ChangeBeforeConfirmInPlace.children = []
+        _ChangeBeforeConfirmInPlace.change = staticmethod(change)
+        with patch("ocx.cli.InPlaceBackend", _ChangeBeforeConfirmInPlace), patch.dict(os.environ, self.NESTED_PLANNER):
+            code, _, error = self.invoke([*nested, "--json"])
+        [child] = _ChangeBeforeConfirmInPlace.children
+        self.assertIsNotNone(child.poll(), "the worker child was terminated and reaped")
+        return code, error
+
+    def assertRefusedUntouched(self, code, error, reason, state, planner):
+        self.assertNotEqual(code, 0)
+        self.assertIn(reason, error)
+        self.assertFullRollback(state=state, planner=planner, claim_status="failed")
+        [claim] = self.claims()
+        self.assertEqual(claim.outcome, "error")
+
+    def test_planner_hold_between_claim_and_on_launch_is_never_overridden(self):
+        _payload, nested = self.pool_handoff()
+        before = self.planner()
+
+        def hold():
+            with TaskStateMachine(self.db, self.state) as machine:
+                machine.transition_task("sample", "candidate", "held", source="planner", reason="hold this task")
+
+        code, error = self.run_with_change(nested, hold)
+        self.assertRefusedUntouched(code, error, "task_not_launchable", "held", before)
+
+    def test_same_attempt_amendment_between_claim_and_on_launch_refuses(self):
+        _payload, nested = self.pool_handoff()
+        before = self.planner()
+
+        def amend():
+            conn = sqlite3.connect(self.db)
+            try:
+                with conn:
+                    conn.execute("UPDATE tasks SET acceptance_cmd = 'false' WHERE task_id = 'candidate'")
+            finally:
+                conn.close()
+
+        code, error = self.run_with_change(nested, amend)
+        self.assertRefusedUntouched(code, error, "contract_changed", "queued", before)
+
+
+class R3NestedPlannerOwnerTests(_NestedRollbackAssertions, NestedPoolLaunchTests):
+    """R2 #4: a nested launch writes its planner address only with its claimed running transition."""
+
+    OLD = {"OCX_PLANNER_PANE": "w-old:p1", "OCX_PLANNER_SESSION": "old-session"}
+
+    def test_stale_nested_handoff_never_overwrites_the_replacement_planner(self):
+        with patch.dict(os.environ, self.OLD):
+            _payload, nested = self.pool_handoff()
+        self.assertEqual(self.planner(), ("w-old:p1", "old-session", 1))
+        # Archive and recut: a replacement attempt owned by a different planner.
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute("UPDATE tasks SET attempt_id = 2, state = 'queued', planner_pane_id = 'w-new:p2', "
+                             "planner_session = 'new-session' WHERE task_id = 'candidate'")
+        finally:
+            conn.close()
+        with patch.dict(os.environ, self.OLD):  # the pool forwards the original planner address
+            code, _, error = self.invoke([*nested, "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("attempt_changed", error)
+        self.assertEqual(_RecordingInPlace.launches, [], "0 worker processes")
+        # The stale claim is refused at claim time: never claimed, never confirmed.
+        self.assertFullRollback(state="queued", planner=("w-new:p2", "new-session", 2), claim_status="refused")
+
+    def test_a_claimed_nested_launch_writes_its_planner_with_the_running_transition(self):
+        _payload, nested = self.pool_handoff()
+        with patch.dict(os.environ, {"OCX_PLANNER_PANE": "w-live:p3", "OCX_PLANNER_SESSION": "live-session"}):
+            code, _, error = self.invoke([*nested, "--json"])
+        self.assertEqual(code, 0, error)
+        # Not written before the claim: the before-start observation still saw no address.
+        self.assertEqual(_RecordingInPlace.observations[0], ("before_start", ("queued", ["claimed"], [])))
+        self.assertEqual(self.planner(), ("w-live:p3", "live-session", 1))
+        self.assertEqual(self.task_state(), "running")
+
+
+class R3ScopedRefusalAfterReviewingTests(_R2CliCase):
+    """R2 #5: a scoped refusal after `reviewing` recovers the claimed attempt, releases the lock."""
+
+    def lock_rows(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(REVIEW_ADMISSION_LOCK_DDL)
+            return conn.execute("SELECT owner FROM mcp_review_locks").fetchall()
+        finally:
+            conn.close()
+
+    def refuse_after_reviewing(self, how, auth_id):
+        grant(self.db, auth_id=auth_id, base_cap=2, extra_rounds=1)
+        real_critic = self.critic
+        seen = []
+
+        def change_then_critic(task, **kwargs):
+            seen.append(self.task_state())  # the CLI already moved the task to reviewing
+            change_grant(self.db, auth_id, how)
+            return real_critic(task, **kwargs)
+
+        with patch("ocx.cli.run_critic_review", side_effect=change_then_critic):
+            code, _, error = self.run_review("--review-auth-id", auth_id, "--max-rounds", "3",
+                                             responses=[approve_for(["module.py"])])
+        self.assertEqual(seen, ["reviewing"])
+        return code, error
+
+    def test_revoked_or_expired_grant_after_reviewing_recovers_the_task(self):
+        self.verify()
+        for how, code_text in (("revoke", "authorization_revoked"), ("expire", "authorization_expired")):
+            with self.subTest(how):
+                code, error = self.refuse_after_reviewing(how, f"rra-late-{how}")
+                self.assertEqual(code, 1)
+                self.assertIn(code_text, error)
+                self.assertEqual(self.process.argvs, [], "0 runner calls")
+                claim = claim_details(self.db)[-1]
+                self.assertEqual((claim.claim_status, claim.confirmed_at, claim.outcome), ("failed", None, "refused"))
+                self.assertEqual(self.lock_rows(), [], "the admission lock was released")
+                self.assertEqual(self.task_state(), "needs_you", "recovered out of reviewing")
+                self.assertEqual(self.reviews(), [])
+
+
+class R3ReviewLockReclaimTests(_McpGateCase):
+    """R2 #6: a live MCP server reclaims its own abandoned lock; an in-flight lock is never stolen."""
+
+    def lock_owners(self):
+        return [row[0] for row in self.query("SELECT owner FROM mcp_review_locks")]
+
+    def test_failed_release_in_a_live_server_is_reclaimed_without_a_restart(self):
+        self.recording_runner(changes_for(["src/helper.py"]))
+        locked = sqlite3.OperationalError("database is locked")
+        with patch("ocx.governance._delete_review_lock_row", side_effect=locked):
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        [abandoned] = self.lock_owners()
+        self.assertIn(f"|{os.getpid()}|", abandoned, "left behind by this (still live) server process")
+        runner = self.recording_runner(changes_for(["src/helper.py"]))
+        payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["round_num"], 2)
+        self.assertEqual(len(runner.argvs), 1)
+        self.assertEqual(self.lock_owners(), [], "the reclaimed lock was released normally")
+
+    def test_an_in_flight_lock_of_this_process_is_never_stolen(self):
+        runner = self.recording_runner(approve_for(["src/helper.py"]))
+        holder = sqlite3.connect(self.db)
+        self.addCleanup(holder.close)
+        owner = acquire_review_admission_lock(holder, "demo-repo", "task-one")
+        real_time = time.time
+        with patch("ocx.governance.time", SimpleNamespace(time=lambda: real_time() + 4000)):  # past the lease
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True})
+            self.assertTrue(is_error)
+            self.assertIn("already in progress", payload["error"])
+            other = sqlite3.connect(self.db)
+            try:
+                with self.assertRaises(GovernanceError) as raised:
+                    acquire_review_admission_lock(other, "demo-repo", "task-one")
+            finally:
+                other.close()
+            self.assertEqual(raised.exception.code, "review_in_progress")
+        self.assertEqual((runner.argvs, self.lock_owners()), ([], [owner]))
+        release_review_admission_lock(holder, "demo-repo", "task-one", owner)
+        self.assertEqual(self.lock_owners(), [])
+
+    def test_a_failed_release_frees_the_token_but_keeps_other_rows_protected(self):
+        holder = sqlite3.connect(self.db)
+        self.addCleanup(holder.close)
+        owner = acquire_review_admission_lock(holder, "demo-repo", "task-one")
+        with patch("ocx.governance._delete_review_lock_row", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                release_review_admission_lock(holder, "demo-repo", "task-one", owner)
+        self.assertEqual(self.lock_owners(), [owner])
+        reclaimed = acquire_review_admission_lock(holder, "demo-repo", "task-one")  # no clock advance needed
+        self.assertNotEqual(reclaimed, owner)
+        self.assertEqual(self.lock_owners(), [reclaimed])
+        with self.assertRaises(GovernanceError):
+            acquire_review_admission_lock(holder, "demo-repo", "task-one")  # the new request is in flight
+        release_review_admission_lock(holder, "demo-repo", "task-one", reclaimed)
+
+
+class R3McpHandoffStatusTests(_McpGateCase):
+    """R2 #7: MCP reports handoff success and a confirmed worker launch separately."""
+
+    def dispatch_with_outer_pool(self, task_id, *, then=None, exit_code=0, issue=True, claim_changes=None):
+        launch_id = f"launch-worker-{task_id}"
+        handoff = {"handoff": True, "launch_id": launch_id, "backend": "pool", "pane_id": "w9:p1"}
+
+        def outer_pool(argv, **kw):
+            conn = sqlite3.connect(self.db)
+            try:
+                if issue:
+                    fields = dict(project="demo-repo", task_id=task_id, attempt_id=1,
+                                  contract_fingerprint="fp-handoff", role="worker", executor="claude",
+                                  launch_id=launch_id, issued_task_state="queued")
+                    fields.update(claim_changes or {})
+                    issue_launch_claim(conn, **fields)
+                if then is not None:
+                    then(conn, launch_id, task_id)
+            finally:
+                conn.close()
+            return subprocess.CompletedProcess(argv, exit_code, json.dumps(handoff), "" if exit_code == 0 else "boom")
+
+        self.server.runner = outer_pool
+        repo = self.tmp / "repos" / "demo-repo"
+        return self.call("pitloop_dispatch", {
+            "task_id": task_id, "repo": str(repo), "goal": "Add another helper", "allowed_paths": ["src/"],
+            "acceptance_cmd": "true", "tier": 2, "executor": "claude", "launch": True,
+        })
+
+    @staticmethod
+    def nested_confirms(conn, launch_id, task_id):
+        claim_authorized_launch(conn, launch_id=launch_id, role="worker", executor="claude", claimed_by="nested",
+                                project="demo-repo", task_id=task_id, attempt_id=1,
+                                live_contract_fingerprint="fp-handoff")
+        confirm_launch_claim(conn, launch_id, actor="nested")
+
+    @staticmethod
+    def nested_refused(conn, launch_id, task_id):
+        try:
+            claim_authorized_launch(conn, launch_id=launch_id, role="worker", executor="codex", claimed_by="nested",
+                                    project="demo-repo", task_id=task_id, attempt_id=1)
+        except GovernanceError:
+            pass
+
+    def status(self, payload):
+        return (payload.get("launched"), payload.get("launch_pending"), payload.get("launch_claim_status"))
+
+    def test_pending_handoff_is_a_successful_dispatch_but_not_a_launch(self):
+        payload, is_error = self.dispatch_with_outer_pool("task-pending")
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["handoff_ok"])
+        self.assertEqual(self.status(payload), (False, True, "pending"))
+
+    def test_already_confirmed_nested_launch_is_launched_and_not_pending(self):
+        payload, is_error = self.dispatch_with_outer_pool("task-confirmed", then=self.nested_confirms)
+        self.assertFalse(is_error, payload)
+        self.assertEqual(self.status(payload), (True, False, "confirmed"))
+
+    def test_refused_claim_or_failed_handoff_is_a_dispatch_failure(self):
+        payload, is_error = self.dispatch_with_outer_pool("task-refused", then=self.nested_refused)
+        self.assertTrue(is_error)
+        self.assertEqual(self.status(payload), (False, False, "refused"))
+        payload, is_error = self.dispatch_with_outer_pool("task-failed-handoff", exit_code=3)
+        self.assertTrue(is_error)
+        self.assertFalse(payload["handoff_ok"])
+        self.assertEqual(self.status(payload)[:2], (False, False))
+
+    def assertFailsClosed(self, payload, is_error):
+        self.assertTrue(is_error, payload)
+        self.assertTrue(payload["handoff_ok"], "the outer handoff itself succeeded")
+        self.assertEqual(self.status(payload), (False, False, None))
+        self.assertIn("missing, mismatched or stale", payload["error"])
+
+    def test_missing_claim_id_on_a_handoff_fails_closed(self):
+        self.assertFailsClosed(*self.dispatch_with_outer_pool("task-no-claim", issue=False))
+
+    def test_mismatched_claim_project_task_or_role_fails_closed(self):
+        for name, changes in (("project", {"project": "other-repo"}), ("task_id", {"task_id": "task-other"}),
+                              ("role", {"role": "reviewer"})):
+            with self.subTest(name):
+                self.assertFailsClosed(*self.dispatch_with_outer_pool(f"task-mismatch-{name}", claim_changes=changes))
+
+    def test_stale_attempt_claim_fails_closed(self):
+        def recut(conn, launch_id, task_id):
+            with conn:  # archive + recut after the handoff: the live row is now attempt 2
+                conn.execute("UPDATE tasks SET attempt_id = 2 WHERE project = 'demo-repo' AND task_id = ?", (task_id,))
+
+        self.assertFailsClosed(*self.dispatch_with_outer_pool("task-stale", then=recut))
+        # A claim already confirmed for the old attempt is stale too: never reported as launched.
+        def confirm_then_recut(conn, launch_id, task_id):
+            self.nested_confirms(conn, launch_id, task_id)
+            recut(conn, launch_id, task_id)
+
+        self.assertFailsClosed(*self.dispatch_with_outer_pool("task-stale-confirmed", then=confirm_then_recut))
+
 
 if __name__ == "__main__":
     unittest.main()
