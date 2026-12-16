@@ -685,11 +685,13 @@ def build_critic_command(
         base = ["gemini", "--output-format", "json", "--approval-mode", "plan", *model_args]
         return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer == "agy":
+        # agy's -p/--print/--prompt takes a string value, so never pass a bare -p.
+        # Piped stdin works without it; otherwise bind the prompt with --prompt=.
         base = [
-            "agy", "-p", "--output-format", "json", "--mode", "plan",
+            "agy", "--output-format", "json", "--mode", "plan",
             *model_args, "--effort", "high",
         ]
-        return base if use_stdin else [*base, prompt]
+        return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer in registry:
         spec = registry[reviewer]
         if not spec.critic_argv_template:

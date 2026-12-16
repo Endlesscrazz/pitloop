@@ -224,6 +224,47 @@ class PromptAndCommandTests(unittest.TestCase):
             "plan", "--output-format", "json", "Review diff",
         ])
 
+    def test_agy_stdin_command_has_no_print_flag_or_prompt(self):
+        argv = build_critic_command(
+            "agy", "critic-model", Path("/work/repo-alpha"), "Review diff", use_stdin=True,
+        )
+        self.assertEqual(argv, [
+            "agy", "--output-format", "json", "--mode", "plan",
+            "--model", "critic-model", "--effort", "high",
+        ])
+        self.assertNotIn("-p", argv)
+
+    def test_agy_argument_command_binds_prompt_with_prompt_flag(self):
+        argv = build_critic_command(
+            "agy", "critic-model", Path("/work/repo-alpha"), "Review diff", use_stdin=False,
+        )
+        self.assertEqual(argv, [
+            "agy", "--output-format", "json", "--mode", "plan",
+            "--model", "critic-model", "--effort", "high", "--prompt=Review diff",
+        ])
+        self.assertNotIn("-p", argv)
+
+    def test_agy_prompt_starting_with_dashes_is_not_parsed_as_flag(self):
+        prompt = "--output-format text"
+        argv = build_critic_command(
+            "agy", "critic-model", Path("/work/repo-alpha"), prompt, use_stdin=False,
+        )
+        self.assertEqual(argv[-1], f"--prompt={prompt}")
+        self.assertNotIn(prompt, argv)
+        self.assertNotIn("-p", argv)
+
+    def test_agy_command_omits_model_when_none_or_auto(self):
+        for model in (None, "auto", "AUTO", "  "):
+            for use_stdin in (True, False):
+                with self.subTest(model=model, use_stdin=use_stdin):
+                    argv = build_critic_command(
+                        "agy", model, Path("/work/repo-alpha"), "Review diff", use_stdin=use_stdin,
+                    )
+                    self.assertNotIn("--model", argv)
+                    self.assertNotIn("-p", argv)
+                    self.assertEqual(argv[:5], ["agy", "--output-format", "json", "--mode", "plan"])
+                    self.assertEqual(argv[5:7], ["--effort", "high"])
+
     def test_unknown_reviewer_is_refused(self):
         with self.assertRaises(ValueError):
             build_critic_command("unknown", "model", Path("/work/repo-alpha"), "")

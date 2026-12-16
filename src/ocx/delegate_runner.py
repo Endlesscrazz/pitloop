@@ -135,14 +135,12 @@ def build_delegate_command(
     if harness == "agy":
         return [
             "agy",
-            "-p",
             "--mode",
             "plan",
             *model_args,
             "--effort",
             plan.effort,
-            "--",
-            prompt,
+            f"--prompt={prompt}",
         ]
     raise DelegationRunError(
         f"Unsupported delegation harness: {plan.harness!r} "
