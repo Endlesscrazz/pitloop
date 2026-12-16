@@ -16,6 +16,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ocx import cli
 
@@ -37,6 +38,19 @@ SECRET_PATTERNS = (
 
 class InventoryError(AssertionError):
     """The inventory is incomplete or inconsistent; the message lists every finding."""
+
+
+def _username_identifier_patterns(user: str) -> tuple[re.Pattern[str], ...]:
+    """Patterns that match `user` only as part of a structured personal identifier."""
+    name = re.escape(user)
+    end = r"(?![A-Za-z0-9_.-])"
+    return (
+        re.compile(rf"/(?:Users|home)/{name}{end}"),                       # absolute home path
+        re.compile(rf"[A-Za-z]:[\\/]+Users[\\/]+{name}{end}"),              # Windows profile path
+        re.compile(rf"(?<![A-Za-z0-9_])~{name}(?=[/\\\s`'\")]|$)"),         # ~user/ home shorthand
+        re.compile(rf"(?<![A-Za-z0-9_.-]){name}@[A-Za-z0-9_.-]+"),          # user@host
+        re.compile(rf"(?:\$HOME|\$\{{HOME\}}|%USERPROFILE%|%HOME%)[/\\]+{name}{end}"),  # HOME prefix
+    )
 
 
 # ---- parsing -----------------------------------------------------------------------------------
@@ -272,10 +286,16 @@ def verify_inventory(root: Path, doc_text: str) -> list[str]:
         findings.append("integrations section is empty")
 
     # Privacy: nothing machine-specific may appear in the file.
-    private_values = {getpass.getuser(), str(Path.home()), os.path.expanduser("~")}
-    for value in sorted(v for v in private_values if v and len(v) > 2):
+    # Full home paths are matched as exact substrings. The bare user name is matched only inside
+    # structured identifiers, so ordinary prose (for example "test runner" under the CI account
+    # `runner`) is not a false positive.
+    home_values = {str(Path.home()), os.path.expanduser("~")}
+    for value in sorted(v for v in home_values if v and len(v) > 2):
         if value in doc_text:
             findings.append("inventory contains a machine-specific value (user name or home directory)")
+    user = getpass.getuser()
+    if user and len(user) > 2 and any(p.search(doc_text) for p in _username_identifier_patterns(user)):
+        findings.append("inventory contains a machine-specific value (user name or home directory)")
     for pattern in SECRET_PATTERNS:
         for match in pattern.finditer(doc_text):
             findings.append(f"inventory contains a private-looking value matching {pattern.pattern!r}: {match.group(0)[:12]}...")
@@ -316,6 +336,32 @@ class InventoryTests(unittest.TestCase):
         findings = verify_inventory(REPO, leaked)
         self.assertTrue(any("machine-specific" in f for f in findings), findings)
         self.assertTrue(any("private-looking" in f for f in findings), findings)
+
+    def test_ci_runner_account_does_not_false_positive_on_prose(self) -> None:
+        """Under the CI account `runner`, "Parallel test runner" prose passes; personal paths still fail."""
+        self.assertIn("runner", self.doc_text)  # the prose that triggered the CI false positive
+        with mock.patch.object(getpass, "getuser", return_value="runner"), \
+                mock.patch.object(Path, "home", return_value=Path("/home/runner")), \
+                mock.patch.dict(os.environ, {"HOME": "/home/runner"}):
+            self.assertEqual(verify_inventory(REPO, self.doc_text), [])
+            assert_inventory_complete(REPO, self.doc_text)
+            seeded = (
+                "/home/runner/.config/pitloop",
+                "/Users/runner/notes",
+                "C:\\Users\\runner\\x",
+                "~runner/.pitloop",
+                "runner@buildhost",
+                "$HOME/runner/data",
+            )
+            for leak in seeded:
+                with self.subTest(leak=leak):
+                    findings = verify_inventory(REPO, self.doc_text + f"\nSee {leak} here.\n")
+                    self.assertTrue(any("machine-specific" in f or "private-looking" in f for f in findings), findings)
+            # User-name identifiers alone (no other pattern covers them) must be caught by the user check.
+            for leak in ("~runner/.pitloop", "runner@buildhost", "$HOME/runner/data"):
+                with self.subTest(user_only=leak):
+                    findings = verify_inventory(REPO, self.doc_text + f"\nSee {leak} here.\n")
+                    self.assertTrue(any("machine-specific" in f for f in findings), findings)
 
     def test_every_row_is_a_complete_mapping(self) -> None:
         for section, rows in parse_tables(self.doc_text).items():
