@@ -301,6 +301,120 @@ def _pane_is_idle(
     return _herdr_pane_is_idle(pane, session, runner=runner)
 
 
+# Push is an optional wake-up on top of the pull inbox (16-C). It types text into a pane, so it
+# runs only with positive proof that the pane is the exact recipient and its input box is empty.
+_PUSH_RECIPIENT_FIELDS = ("recipient_endpoint", "recipient_session", "recipient_pane")
+_PUSH_STATUSES = frozenset({"pending"})
+
+
+def can_push_planner_delivery(
+    delivery: Mapping[str, Any], *, recipient_endpoint: str, recipient_session: str, recipient_pane: str,
+    recipient_generation: int, input_state: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Decide whether a delivery may be pushed into the live pane; else it stays pull-only.
+
+    `recipient_*` describe the live pane now. `input_state` is fresh evidence of its input box:
+    `{"draft": <current text>}`, optionally with `agent_status`. Missing or malformed evidence,
+    any draft text (whitespace too), a busy agent, a different server or session or pane, or a
+    different generation refuses the push. A refusal never sends anything; the item waits for
+    `claim`. Returns `{"push": bool, "mode": "push" | "pull_only", "reason": str}`.
+    """
+    def refuse(reason: str) -> dict[str, Any]:
+        return {"push": False, "mode": "pull_only", "reason": reason}
+
+    try:
+        if not isinstance(delivery, Mapping):
+            return refuse("delivery_unknown")
+        if delivery.get("binding_unresolved"):
+            return refuse("binding_unresolved")
+        if delivery.get("status") not in _PUSH_STATUSES:
+            return refuse("delivery_not_pending")
+        live = (recipient_endpoint, recipient_session, recipient_pane)
+        if not all(isinstance(part, str) and part and part == part.strip() for part in live):
+            return refuse("recipient_identity_unknown")
+        if tuple(delivery.get(name) for name in _PUSH_RECIPIENT_FIELDS) != live:
+            return refuse("recipient_mismatch")
+        if type(recipient_generation) is not int or delivery.get("recipient_generation") != recipient_generation:
+            return refuse("stale_generation")
+        if not isinstance(input_state, Mapping) or "draft" not in input_state:
+            return refuse("input_state_unknown")
+        draft = input_state["draft"]
+        if not isinstance(draft, str):
+            return refuse("input_state_unknown")
+        if draft:
+            return refuse("draft_in_progress")
+        status = input_state.get("agent_status")
+        if status is not None and (not isinstance(status, str) or status.strip().lower() not in _IDLE_AGENT_STATUSES):
+            return refuse("recipient_busy")
+        return {"push": True, "mode": "push", "reason": "safe_to_push"}
+    except Exception:
+        return refuse("push_gate_error")
+
+
+def _push_route(endpoint: str, pane: str) -> tuple[str, str] | None:
+    """Return (transport, server socket) when `endpoint` names exactly one server, else None.
+
+    Only an absolute socket path is an explicit address: `tmux:<path>` for a tmux pane (`%N`),
+    `herdr:<path>` for a Herdr pane. Any other endpoint (a label such as `herdr:server-a`) cannot
+    be addressed, and the push must not fall back to the ambient server.
+    """
+    transport, _, socket = (endpoint or "").partition(":")
+    if not socket.startswith("/") or socket != socket.strip():
+        return None
+    if transport == "tmux" and _is_tmux_pane(pane):
+        return transport, socket
+    if transport == "herdr" and pane and not _is_tmux_pane(pane):
+        return transport, socket
+    return None
+
+
+def _send_herdr_prompt_at(
+    socket: str, pane: str, message: str, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Prompt a Herdr pane on the server at `socket`, never on the inherited one.
+
+    Herdr selects its server from `HERDR_SOCKET_PATH`, and `--session` (or `HERDR_SESSION`)
+    overrides that socket, so both are left out (verified live 2026-12-16 against herdr CLI).
+    """
+    env = {name: value for name, value in os.environ.items() if name != "HERDR_SESSION"}
+    env["HERDR_SOCKET_PATH"] = socket
+    result = (runner or subprocess.run)(
+        ["herdr", "agent", "prompt", pane, message], capture_output=True, text=True, timeout=5, env=env)
+    return getattr(result, "returncode", 1) == 0
+
+
+def push_planner_delivery(
+    delivery: Mapping[str, Any], message: str, *, recipient_endpoint: str, recipient_session: str,
+    recipient_pane: str, recipient_generation: int, input_state: Mapping[str, Any] | None,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Push `message` only when `can_push_planner_delivery` allows it; never raises.
+
+    The send is addressed through the validated `recipient_endpoint` (the same pane ID can exist
+    on two servers). When the endpoint is not an explicit server address (`_push_route`), nothing
+    runs and the item stays pull-only with reason `endpoint_routing_unsupported`. Returns the gate
+    decision plus `sent`.
+    """
+    decision = can_push_planner_delivery(
+        delivery, recipient_endpoint=recipient_endpoint, recipient_session=recipient_session,
+        recipient_pane=recipient_pane, recipient_generation=recipient_generation, input_state=input_state)
+    if not decision["push"]:
+        return decision | {"sent": False}
+    route = _push_route(recipient_endpoint, recipient_pane)
+    if route is None:
+        return {"push": False, "mode": "pull_only", "reason": "endpoint_routing_unsupported", "sent": False}
+    transport, socket = route
+    try:
+        if transport == "tmux":
+            sent = _tmux_send_prompt(recipient_pane, message, runner=runner, socket=socket)
+        else:
+            sent = _send_herdr_prompt_at(socket, recipient_pane, message, runner=runner)
+    except Exception:
+        sent = False
+    return decision | {"sent": True} if sent else {"push": False, "mode": "pull_only",
+                                                   "reason": "push_send_failed", "sent": False}
+
+
 def notify_planner_message(
     message: str,
     env: Mapping[str, str],

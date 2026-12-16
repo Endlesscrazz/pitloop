@@ -408,18 +408,28 @@ class FencedWriteTests(InboxTestCase):
         self.assertRefused("unknown_delivery", self.inbox.ack, 999, **fence)
 
     def test_expired_and_superseded_leases_are_refused(self):
+        # CP07 / Pitloop-control-plane-v1.6-v1.7.md L108/L132: only a lease that lapsed before receipt is retried.
         self.put()
         delivery_id, old = self.claimed(lease_ttl=10)
-        self.inbox.confirm_receipt(delivery_id, **old)
         self.now += 10
         for label, call, extra in self.operations():
             with self.subTest(call=label, stage="expired"):
                 self.assertRefused("lease_expired", call, delivery_id, **extra, **old)
-        _, new = self.claimed()
+        _, new = self.claimed(lease_ttl=10)
         for label, call, extra in self.operations():
             with self.subTest(call=label, stage="superseded"):
                 self.assertRefused("stale_claim", call, delivery_id, **extra, **old)
         self.assertEqual(self.inbox.confirm_receipt(delivery_id, **new)["status"], "receipt_confirmed")
+        self.now += 10
+        for label, call, extra in self.operations():
+            with self.subTest(call=label, stage="expired_after_receipt"):
+                self.assertRefused("lease_expired", call, delivery_id, **extra, **new)
+        self.assertIsNone(self.inbox.claim(**RECIPIENT))
+        self.assertEqual(self.query("SELECT status, claim_token FROM planner_delivery_queue"),
+                         [{"status": "ambiguous", "claim_token": None}])
+        for label, call, extra in self.operations():
+            with self.subTest(call=label, stage="settled_after_receipt"):
+                self.assertRefused("stale_claim", call, delivery_id, **extra, **new)
 
     def test_fence_reads_the_clock_after_it_holds_the_write_lock(self):
         self.put()
@@ -455,14 +465,15 @@ class FencedWriteTests(InboxTestCase):
         self.assertEqual(self.inbox.status()["items"][0]["status"], "acted")
 
     def test_logical_key_deduplicates_actions_across_retries_and_resends(self):
+        # CP07 / Pitloop-control-plane-v1.6-v1.7.md L108/L132: retry only before receipt; dedup across re-sends.
         self.put("e1", logical_request_key="approve-merge")
         delivery_id, fence = self.claimed(lease_ttl=10)
-        self.inbox.confirm_receipt(delivery_id, **fence)
-        self.inbox.ack(delivery_id, **fence)
         self.now += 10
         retry_id, retry = self.claimed(lease_ttl=10)
         self.assertEqual(retry_id, delivery_id)
+        self.assertRefused("stale_claim", self.inbox.confirm_receipt, delivery_id, **fence)
         self.inbox.confirm_receipt(delivery_id, **retry)
+        self.inbox.ack(delivery_id, **retry)
         first = self.inbox.submit_action(delivery_id, action_payload={"merge": True}, **retry)
         self.assertFalse(first["duplicate"])
         self.put("e2", logical_request_key="approve-merge")
@@ -474,20 +485,37 @@ class FencedWriteTests(InboxTestCase):
         self.assertEqual(self.query("SELECT action_payload_json, claim_token FROM planner_delivery_actions"),
                          [{"action_payload_json": '{"merge":true}', "claim_token": retry["claim_token"]}])
         self.assertIsNone(self.inbox.claim(**RECIPIENT))
+        acked_id = self.put("e3", logical_request_key="approve-deploy")
+        _, acked = self.claimed(lease_ttl=10)
+        self.inbox.confirm_receipt(acked_id, **acked)
+        self.inbox.ack(acked_id, **acked)
+        self.now += 10
+        self.assertIsNone(self.inbox.claim(**RECIPIENT))
+        self.assertEqual(self.query("SELECT status FROM planner_delivery_queue WHERE delivery_id=?", (acked_id,)),
+                         [{"status": "ambiguous"}])
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM planner_delivery_actions WHERE action_at IS NOT NULL"),
+                         [{"n": 1}])
 
     def test_outcome_after_the_deadline_matches_the_evidence(self):
-        for event, steps, expected in (("a", 0, "expired"), ("b", 1, "ambiguous"), ("c", 2, "acked")):
+        # CP07 deadline settlement: without an action, a passed deadline is `expired`; the evidence stays.
+        for event, steps, expected in (("a", 0, "expired"), ("b", 1, "expired"), ("c", 2, "expired")):
             self.put(event, ttl_sec=50)
             delivery_id, fence = self.claimed()
             for step in (self.inbox.confirm_receipt, self.inbox.ack)[:steps]:
                 step(delivery_id, **fence)
         self.now += 50
         derived = [item["status"] for item in self.inbox.status()["items"]]
-        self.assertEqual(derived, ["expired", "ambiguous", "acked"])
+        self.assertEqual(derived, ["expired", "expired", "expired"])
         self.assertIsNone(self.inbox.claim(**RECIPIENT))
         stored = self.query("SELECT status FROM planner_delivery_queue ORDER BY delivery_id")
         self.assertEqual([row["status"] for row in stored], derived)
         self.assertEqual(self.inbox.status()["outstanding"], 0)
+        attempts = self.query("SELECT outcome, receipt_confirmed_at FROM planner_delivery_claim_attempts "
+                              "ORDER BY delivery_id")
+        self.assertEqual([(a["outcome"], a["receipt_confirmed_at"]) for a in attempts],
+                         [("expired", None), ("expired", T0), ("expired", T0)])
+        self.assertEqual(self.query("SELECT ack_at, action_at FROM planner_delivery_actions"),
+                         [{"ack_at": T0, "action_at": None}])
 
 
 class CreditTests(InboxTestCase):
@@ -755,16 +783,26 @@ class DelegationJobsTests(StoreTestCase):
         self.assertEqual(jobs.claim_job()["job_id"], waiting["job_id"])
 
     def test_deadlines_release_slots_of_lost_workers(self):
+        # CP06: a passed deadline ends the job; its slot is released only once the worker is proven dead.
         jobs = self.open()
         self.submit(jobs, "lost")
-        lost = jobs.claim_job(execution_ttl=10)
+        lost = jobs.claim_job(execution_ttl=10, worker_pid=4101)
         self.submit(jobs, "cancelled", task_id="t2", owner_session="side")
-        cancelled = jobs.claim_job(execution_ttl=10)
+        cancelled = jobs.claim_job(execution_ttl=10, worker_pid=4102)
         jobs.cancel_job(cancelled["job_id"])
         stale = self.submit(jobs, "expires", expires_at=T0 + 5)
         waiting = self.submit(jobs, "next")
         self.now += 10
         self.assertEqual(jobs.get_status(lost["job_id"])["reason"], "execution_deadline_expired")
+        self.assertIsNone(jobs.claim_job())  # both workers may still run
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM delegation_jobs WHERE slot_held=1"), [{"n": 2}])
+        self.assertEqual(jobs.get_status(waiting["job_id"])["reason"], "global_capacity")
+        self.assertEqual(jobs.reconcile_jobs(pid_alive=lambda pid: True)["alive"],
+                         [lost["job_id"], cancelled["job_id"]])
+        self.assertIsNone(jobs.claim_job())
+        released = jobs.reconcile_jobs(pid_alive=lambda pid: False)["released"]
+        self.assertEqual({item["job_id"]: item["reason"] for item in released},
+                         {lost["job_id"]: "worker_dead", cancelled["job_id"]: "worker_dead"})
         self.assertEqual(jobs.claim_job()["job_id"], waiting["job_id"])
         self.assertEqual((jobs.get_status(lost["job_id"])["state"], jobs.get_status(lost["job_id"])["terminal_state"]),
                          ("failed", "timed_out"))
