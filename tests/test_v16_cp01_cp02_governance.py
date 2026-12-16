@@ -66,6 +66,7 @@ from ocx.schema import (
     REVIEW_ADMISSION_LOCK_DDL, SQLITE_DDL, CriticReport, ManagedTask, ensure_governance_schema,
 )
 from ocx.state_machine import TaskStateMachine
+from tests._isolation import IsolatedTestCase
 
 NOW = "2026-12-15T12:00:00Z"
 LATER = "2026-12-15T12:30:00Z"
@@ -77,7 +78,7 @@ def memory_db():
     return conn
 
 
-class GovernanceTestCase(unittest.TestCase):
+class GovernanceTestCase(IsolatedTestCase):
     def setUp(self):
         self.conn = memory_db()
         self.addCleanup(self.conn.close)
@@ -230,7 +231,7 @@ def blocker(path="module.py"):
             "title": "Missing check", "detail": "Handle the missing input.", "suggested_fix": "Add the check."}
 
 
-class _CliReviewCase(unittest.TestCase):
+class _CliReviewCase(IsolatedTestCase):
     """Shared harness: `pitloop review` with real Git, SQLite and a stub critic (no tests here)."""
 
     def setUp(self):
@@ -623,7 +624,7 @@ class CP02CliPreFlagAndRewindTests(_CliReviewCase):
 # =========================================================================== launch claims
 
 
-class LaunchClaimTestCase(unittest.TestCase):
+class LaunchClaimTestCase(IsolatedTestCase):
     ISSUE_NOW = "2026-12-15T12:00:00Z"
     CLAIM_NOW = "2026-12-15T12:01:00Z"
 
@@ -896,7 +897,7 @@ class _RecordingInPlace:
         return BackendHandle(backend="inplace", pid=4242, exit_code=0, message="worker done")
 
 
-class NestedPoolLaunchTests(unittest.TestCase):
+class NestedPoolLaunchTests(IsolatedTestCase):
     """`run --pool` hands off only; the nested `run --backend inplace --launch-id` claims and launches."""
 
     def setUp(self):
@@ -1146,7 +1147,7 @@ class _RecordingRunner:
         return response(command)
 
 
-class TwoPhaseFallbackCriticTests(unittest.TestCase):
+class TwoPhaseFallbackCriticTests(IsolatedTestCase):
     """critic.py: defer_fallback raises instead of launching; the fallback-only path launches once."""
 
     def setUp(self):
@@ -1402,7 +1403,7 @@ class TwoPhaseFallbackCliTests(_CliReviewCase):
         self.assertEqual(len(self.launch_claim_rows()), 1, "no secondary claim")
 
 
-class _McpGateCase(unittest.TestCase):
+class _McpGateCase(IsolatedTestCase):
     """A real PitloopMcpServer over a real Git repo; the critic process is a recording stub."""
 
     def setUp(self):
@@ -1763,7 +1764,7 @@ class R2CriticTests(GovernanceTestCase):
             "p", "t", 1, "codex", "m", "a", "b", "approve", (), (), "ok", 0.1, NOW)), (False, "refused"))
 
 
-class R2NextStateTests(unittest.TestCase):
+class R2NextStateTests(IsolatedTestCase):
     def test_a_scoped_limit_is_used_without_the_tier_clamp(self):
         report = CriticReport("p", "t", 3, "codex", "m", "a", "b", "changes_requested",
                               (), (), "needs work", 0.1, NOW)
@@ -2125,7 +2126,7 @@ class R2ClaimClockTests(LaunchClaimTestCase):
         self.assertEqual(claimed.claimed_at, "2026-12-15T12:02:00.000000Z")
 
 
-class R2InPlaceReapTests(unittest.TestCase):
+class R2InPlaceReapTests(IsolatedTestCase):
     """R2-7: a failed on_launch never leaves the started child running."""
 
     def test_failed_on_launch_terminates_and_reaps_a_real_child(self):
@@ -3976,7 +3977,7 @@ class R5PublishFailedRecoveryHoldTests(_HeldAssertions, _R2CliCase):
         self.assertHoldKept(payload, marker=marker, review_rows_before=before)
 
 
-class R5ConsumeClaimExpiryTests(_R1HomeMixin, unittest.TestCase):
+class R5ConsumeClaimExpiryTests(_R1HomeMixin, IsolatedTestCase):
     """Blocker 3: one post-lock clock judges the secondary claim's expiry AND the live grant."""
 
     CLAIM_EXPIRES = "2026-12-15T12:15:00Z"  # issued at NOW with the 15-minute TTL
