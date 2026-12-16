@@ -13,6 +13,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from .herdr import agent_sort_key, extract_worktree_identity
@@ -179,6 +180,33 @@ def _summary(
     return summary if len(summary) < 60 else summary[:58] + "…"
 
 
+def _managed_runtime_is_durable(record: dict[str, Any]) -> bool:
+    """A managed record whose snapshot is authoritative over live Herdr evidence (CP03).
+
+    True when it carries a durable session-qualified binding (any status) or an outage
+    (`runtime_health` unknown); an unbound managed task keeps the live-agent reconciliation.
+    """
+    return bool(
+        record.get("herdr_session") or record.get("herdr_binding_status")
+        or record.get("binding_version") is not None or record.get("runtime_health") is not None
+    )
+
+
+def _overlay_live_agent(snapshot: TaskSnapshot, record: dict[str, Any], live_agent: HerdrAgent) -> TaskSnapshot:
+    """An unbound managed task's snapshot with its matched live agent's evidence (legacy rules).
+
+    The pane, agent, agent status and session come from the agent; a `blocked` agent asks for
+    attention (`needs_you`, as the legacy reconciliation did). Every other lifecycle state
+    stays the managed one.
+    """
+    state = "needs_you" if live_agent.agent_status == "blocked" else snapshot.state
+    return replace(
+        snapshot, state=state, herdr_pane_id=live_agent.pane_id, herdr_agent=live_agent.agent,
+        herdr_state=live_agent.agent_status, herdr_session=live_agent.session or None,
+        summary=_summary(state, record, live_agent) if state != snapshot.state else snapshot.summary,
+    )
+
+
 def reconcile_state(
     task_records: list[dict[str, Any]],
     herdr_agents: list[HerdrAgent],
@@ -196,14 +224,18 @@ def reconcile_state(
     ledger: one record per managed task (archived included), carrying its durable binding
     (`herdr_session`, `herdr_binding_pane`, `herdr_binding_status`) and `managed_snapshot`,
     the exact TaskSnapshot `publish_state` emits for it (None when it emits none). A managed
-    task replaces any ledger record of the same identity and is emitted verbatim, so `sync`
-    and `publish_state` agree on its lifecycle state and binding fields during a Herdr outage.
-    Managed records still take part in pane matching, so their agents are never re-attributed.
+    task replaces any ledger record of the same identity. A managed task with a durable binding
+    or an outage is emitted verbatim, so `sync` and `publish_state` agree on its lifecycle
+    state and binding fields during a Herdr outage; an unbound managed task keeps the legacy
+    live-agent reconciliation (its matched agent's pane, session, agent and a `blocked` ->
+    `needs_you` request surface). Managed records still take part in pane matching, so their
+    agents are never re-attributed.
 
     Binding rules: only an `active` session-qualified binding reserves its exact
     (session, pane), and a record with an active qualified binding matches nothing else (never
-    another session's agent by worktree or identity). A `closed`/`superseded` binding reserves
-    nothing and never claims an agent at its former (session, pane).
+    another session's agent by worktree or identity). An inactive qualified binding
+    (`closed`/`superseded`, or runtime health `closed`) matches no agent at all -- not its
+    former (session, pane), not by worktree, not by identity -- and reserves nothing.
     """
     if now_epoch is None:
         parsed_now = _timestamp(now_iso)
@@ -226,13 +258,14 @@ def reconcile_state(
     # first, so an identical pane ID in another session can never satisfy or steal it.
     by_key = {_pane_key(agent): agent for agent in agents if agent.session}
     qualified: set[int] = set()
-    former: dict[int, tuple[str, str]] = {}
+    inactive: set[int] = set()
     for record_index, record in enumerate(records):
         bound = (str(record.get("herdr_session") or ""), str(record.get("herdr_binding_pane") or ""))
         if not all(bound):
             continue
-        if str(record.get("herdr_binding_status") or "active") != "active":
-            former[record_index] = bound  # closed/superseded: never reserves or reclaims it
+        if (str(record.get("herdr_binding_status") or "active") != "active"
+                or str(record.get("runtime_health") or "") == "closed"):
+            inactive.add(record_index)  # closed/superseded: matches and reserves no agent at all
             continue
         qualified.add(record_index)
         agent = by_key.get(bound)
@@ -243,10 +276,10 @@ def reconcile_state(
     # a less-specific record from claiming a pane assigned to another task.
     for exact_only in (True, False):
         for record_index, record in enumerate(records):
-            if record_index in matches or record_index in qualified:
+            if record_index in matches or record_index in qualified or record_index in inactive:
                 continue
             for agent in agents:
-                if _pane_key(agent) in assigned_panes or _pane_key(agent) == former.get(record_index):
+                if _pane_key(agent) in assigned_panes:
                     continue
                 exact_match = bool(record.get("worktree")) and (
                     _normalized_path(agent.cwd) == _normalized_path(record["worktree"])
@@ -281,8 +314,12 @@ def reconcile_state(
     tasks = []
     for record_index, record in enumerate(records):
         if "managed_snapshot" in record:
-            if record["managed_snapshot"] is not None:
-                tasks.append(record["managed_snapshot"])
+            managed_snapshot = record["managed_snapshot"]
+            live_agent = matches.get(record_index)
+            if managed_snapshot is not None and live_agent is not None and not _managed_runtime_is_durable(record):
+                managed_snapshot = _overlay_live_agent(managed_snapshot, record, live_agent)
+            if managed_snapshot is not None:
+                tasks.append(managed_snapshot)
             continue
         live_agent = matches.get(record_index)
         worktree = record.get("worktree") or None

@@ -105,6 +105,129 @@ def runtime_binding_view(connection: sqlite3.Connection) -> dict[tuple[str, str]
 SNAPSHOT_BINDING_FIELDS = ("herdr_session", "binding_version", "runtime_health")
 
 
+class RuntimeAddressError(RuntimeError):
+    """A task's pane and its active runtime binding disagree (mismatched ownership)."""
+
+
+def _missing_bindings_table(error: BaseException) -> bool:
+    """Only a genuinely absent legacy `task_runtime_bindings` table counts as missing."""
+    return isinstance(error, sqlite3.OperationalError) and str(error).strip().lower().startswith(
+        "no such table: task_runtime_bindings",
+    )
+
+
+_RUNTIME_ROW_BINDING = (
+    ("binding_version", "rb_binding_version"), ("herdr_session", "rb_herdr_session"),
+    ("pane_id", "rb_pane_id"), ("status", "rb_status"), ("runtime_health", "rb_runtime_health"),
+)
+
+
+def task_runtime_rows(
+    connection: sqlite3.Connection, *, project: str | None = None, task_id: str | None = None,
+    include_archived: bool = True,
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Each task row with its current attempt's runtime binding, read in ONE SQLite statement (CP03).
+
+    One `tasks LEFT JOIN task_runtime_bindings` query (one consistent statement snapshot), so a
+    concurrent rebind can never pair one pane with another binding's session. The binding is
+    the attempt's active one, else its latest (None when the task has none). Only a legacy
+    database that genuinely lacks `task_runtime_bindings` falls back to the `tasks`-only query;
+    every other storage error (lock, busy, I/O, corruption) propagates: fail closed.
+    """
+    clauses: list[str] = []
+    parameters: list[Any] = []
+    for column, value in (("project", project), ("task_id", task_id)):
+        if value is not None:
+            clauses.append(f"t.{column} = ?")
+            parameters.append(value)
+    if not include_archived:
+        clauses.append("t.state != 'archived'")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order = " ORDER BY t.updated_at DESC, t.project, t.task_id"
+    joined = (
+        "SELECT t.*, " + ", ".join(f"b.{column} AS {alias}" for column, alias in _RUNTIME_ROW_BINDING)
+        + " FROM tasks t LEFT JOIN task_runtime_bindings b ON b.project = t.project AND b.task_id = t.task_id "
+        "AND b.attempt_id = COALESCE(t.attempt_id, 1) AND b.binding_version = ("
+        "SELECT x.binding_version FROM task_runtime_bindings x WHERE x.project = t.project "
+        "AND x.task_id = t.task_id AND x.attempt_id = COALESCE(t.attempt_id, 1) "
+        "ORDER BY (x.status = 'active') DESC, x.binding_version DESC LIMIT 1)"
+        + where + order
+    )
+    try:
+        rows = connection.execute(joined, parameters).fetchall()
+    except sqlite3.Error as error:
+        if not _missing_bindings_table(error):
+            raise
+        rows = connection.execute("SELECT t.* FROM tasks t" + where + order, parameters).fetchall()
+        return [(dict(row), None) for row in rows]
+    result: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for row in rows:
+        payload = dict(row)
+        binding = {name: payload.pop(alias, None) for name, alias in _RUNTIME_ROW_BINDING}
+        result.append((payload, binding if binding["binding_version"] is not None else None))
+    return result
+
+
+def _binding_snapshot_fields(task_pane: Any, binding: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The `runtime_binding_view` entry of one joined (task, binding) row ({} when none).
+
+    A legacy sessionless binding, a superseded latest binding, or an active binding the task
+    row no longer points at contributes nothing, so those snapshots stay byte-identical.
+    """
+    if binding is None:
+        return {}
+    session, pane, status = str(binding["herdr_session"] or ""), str(binding["pane_id"] or ""), str(binding["status"] or "")
+    if not session or status == "superseded":
+        return {}
+    if status == "active" and pane != (task_pane or ""):
+        return {}
+    return {
+        "herdr_session": session,
+        "binding_version": int(binding["binding_version"]),
+        "runtime_health": str(binding["runtime_health"] or "live"),
+        "pane_id": pane,
+        "binding_status": status,
+    }
+
+
+@dataclass(frozen=True)
+class TaskRuntimeAddress:
+    """Where a task-directed command targets a task, read in one statement (CP03)."""
+
+    project: str
+    task_id: str
+    pane_id: str | None
+    herdr_session: str | None  # None only for a legacy (sessionless) or unbound pane
+    binding_version: int | None
+    runtime_health: str | None
+
+
+def task_runtime_address(connection: sqlite3.Connection, project: str, task_id: str) -> TaskRuntimeAddress | None:
+    """The task's (pane, session, binding_version, runtime_health) from ONE joined read; None if no task.
+
+    An active binding of the current attempt supplies the session, version and health of that
+    same row; one that names a different pane than the task row raises RuntimeAddressError
+    (never silently stripped to a bare pane). A task with no active binding is legacy
+    (sessionless). Storage errors propagate (fail closed, see `task_runtime_rows`).
+    """
+    rows = task_runtime_rows(connection, project=project, task_id=task_id)
+    if not rows:
+        return None
+    task, binding = rows[0]
+    pane = task.get("herdr_pane_id") or None
+    if pane is None or binding is None or binding["status"] != "active":
+        return TaskRuntimeAddress(str(task["project"]), str(task["task_id"]), pane, None, None, None)
+    if str(binding["pane_id"] or "") != pane:
+        raise RuntimeAddressError(
+            f"{task['project']}/{task['task_id']}: task pane {pane} disagrees with its active runtime binding "
+            f"{binding['herdr_session'] or ''}/{binding['pane_id']} (version {binding['binding_version']})"
+        )
+    return TaskRuntimeAddress(
+        str(task["project"]), str(task["task_id"]), pane, _clean_session(binding["herdr_session"]) or None,
+        int(binding["binding_version"]), str(binding["runtime_health"] or "live"),
+    )
+
+
 @dataclass(frozen=True)
 class RuntimeObservation:
     """The result of one fenced runtime observation (CP03 `observe_runtime`)."""
@@ -129,7 +252,9 @@ def goal_execution_view(connection: sqlite3.Connection, goal_id: str) -> dict[st
       of the current attempt whose runtime health is `live` (a confirmed live worker wins over
       any extra or stale unresolved claim row);
     - `uncertain`: running without that evidence (no active binding, a superseded one, or
-      health `unknown`), or not running but holding a worker claim stuck in `claimed`.
+      health `unknown`), or -- whatever its state (even a `queued` task whose blocking direct
+      launch confirmed but whose running row is not written yet) -- holding an unresolved
+      worker claim of the current attempt (`claimed` or `confirmed`, no outcome).
     """
     if not _table_exists(connection, "goal_execution_controls"):
         return None
@@ -167,7 +292,7 @@ def goal_execution_view(connection: sqlite3.Connection, goal_id: str) -> dict[st
         stuck = {
             (str(r[0]), str(r[1]), int(r[2])) for r in connection.execute(
                 "SELECT project, task_id, attempt_id FROM launch_claims "
-                "WHERE role = 'worker' AND claim_status = 'claimed' AND outcome IS NULL"
+                "WHERE role = 'worker' AND claim_status IN ('claimed', 'confirmed') AND outcome IS NULL"
             )
         }
     live = uncertain = review = 0
@@ -741,15 +866,19 @@ class TaskStateMachine:
     def _binding_change_needed(
         self, task: ManagedTask, pane_id: str | None, herdr_session: str | None, *, rebind: bool = False,
     ) -> bool:
-        """Whether writing `pane_id` (with a known `herdr_session`) starts a new binding version.
+        """Whether writing `pane_id` starts a new binding version.
 
-        An explicit launch/rebind (`rebind=True`) always does, even onto the identical
-        (session, pane): a new worker never inherits the previous worker's binding version.
+        An explicit launch/rebind (`rebind=True`) always does, session-qualified or sessionless,
+        even onto the identical (session, pane): a new worker never inherits the previous
+        worker's binding version. Otherwise only a known `herdr_session` naming a different
+        (session, pane) does.
         """
-        if not pane_id or herdr_session is None:
+        if not pane_id:
             return False
         if rebind:
             return True
+        if herdr_session is None:
+            return False
         active = self._active_binding(task.project, task.task_id, int(task.attempt_id or 1))
         return (active is None or active["pane_id"] != pane_id
                 or _clean_session(active["herdr_session"]) != _clean_session(herdr_session))
@@ -762,8 +891,9 @@ class TaskStateMachine:
 
         A new (pane, session) starts a new binding version (MAX + 1 for the attempt, never
         reused); the attempt's previous active binding is superseded. An explicit launch/rebind
-        (`rebind=True`, with a known session) does so even for the identical (session, pane), so
-        a late observation of the previous worker's version can never touch the new worker.
+        (`rebind=True`, session-qualified or sessionless) does so even for the identical
+        (session, pane), so a late observation of the previous worker's version can never touch
+        the new worker.
         Clearing the pane closes the active binding. A legacy write (no session given, pane
         unchanged) and a metadata update that keeps ownership touch nothing.
         """
@@ -781,12 +911,12 @@ class TaskStateMachine:
             return
         previous_pane = previous.herdr_pane_id if previous is not None else None
         requested = _clean_session(herdr_session) if herdr_session is not None else None
-        if not (rebind and requested is not None) and active is not None and active["pane_id"] == pane and (
+        if not rebind and active is not None and active["pane_id"] == pane and (
             requested is None or requested == _clean_session(active["herdr_session"])
         ):
             self._release_pane_from_others(task.project, task.task_id, pane, _clean_session(active["herdr_session"]))
             return
-        if requested is None and active is None and previous_pane == pane:
+        if not rebind and requested is None and active is None and previous_pane == pane:
             # A legacy (sessionless) task keeping its pane: no binding history to start.
             self._release_pane_from_others(task.project, task.task_id, pane, "")
             return
@@ -1476,8 +1606,9 @@ class TaskStateMachine:
                 self._sync_binding(
                     current, task, herdr_session=herdr_session, agent=task.herdr_agent,
                     source=source.strip(), timestamp=timestamp,
-                    # Reopening into running with a known session is an explicit rebind.
-                    rebind=herdr_session is not None and to_state == "running",
+                    # Reopening into running onto an explicitly bound pane (session-qualified
+                    # or sessionless) is an explicit rebind.
+                    rebind=to_state == "running" and bool(herdr_pane_id) and bool(pane_val),
                 )
                 self._record_event(task, "archived", source.strip())
         if delegate_non_archived:
@@ -1491,6 +1622,7 @@ class TaskStateMachine:
                 herdr_agent=herdr_agent,
                 herdr_state=herdr_state,
                 herdr_session=herdr_session,
+                rebind=True if to_state == "running" and herdr_pane_id else None,
                 publish=publish,
                 now_iso=timestamp,
             )
@@ -1531,8 +1663,10 @@ class TaskStateMachine:
         bound to the same pane in the same session (an empty session is a legacy wildcard).
         A hook's `origin_session` that differs from the task's known bound session is skipped.
         `rebind` marks an explicit launch/rebind that must start a new binding version even on
-        the identical (session, pane); by default an explicit `herdr_session` written with a
-        transition into `running` from any other state is one. Hooks never rebind.
+        the identical (session, pane), session-qualified or sessionless (owning launch
+        boundaries pass `rebind=True`); by default an explicit pane written with a transition
+        into `running` from any other state is one. Hooks and metadata-only updates never
+        rebind.
         """
         if to_state not in ALLOWED_TRANSITIONS:
             raise InvalidTransitionError(f"Unknown lifecycle state: {to_state}")
@@ -1665,10 +1799,16 @@ class TaskStateMachine:
             binding_session = herdr_session
             if binding_session is None and hook_session and changes.get("herdr_pane_id"):
                 binding_session = hook_session
-            explicit_rebind = (
-                bool(rebind) if rebind is not None
-                else herdr_session is not None and effective_to_state == "running" and current.state != "running"
-            ) and herdr_session is not None and not is_hook_source
+            if is_hook_source:
+                explicit_rebind = False
+            elif rebind is not None:
+                explicit_rebind = bool(rebind) and bool(changes.get("herdr_pane_id"))
+            else:
+                # A pane written by a non-hook transition into running is a new launch onto it.
+                explicit_rebind = (
+                    effective_to_state == "running" and current.state != "running"
+                    and bool(changes.get("herdr_pane_id"))
+                )
             binding_changed = self._binding_change_needed(
                 current, changes.get("herdr_pane_id", current.herdr_pane_id), binding_session,
                 rebind=explicit_rebind,
@@ -2069,13 +2209,23 @@ class TaskStateMachine:
     def managed_task_snapshots(self, *, now_iso: str | None = None) -> dict[tuple[str, str], TaskSnapshot]:
         """The TaskSnapshot `publish_state` emits for each non-archived managed task."""
         timestamp = now_iso if now_iso is not None else _now_iso()
-        now_epoch = _timestamp(timestamp)
+        return self._snapshots_from_rows(
+            task_runtime_rows(self.connection, include_archived=False), now_iso=timestamp,
+        )
+
+    @staticmethod
+    def _snapshots_from_rows(
+        rows: list[tuple[dict[str, Any], dict[str, Any] | None]], *, now_iso: str,
+    ) -> dict[tuple[str, str], TaskSnapshot]:
+        """TaskSnapshots of joined (task, binding) rows: each pane with its own row's binding."""
+        now_epoch = _timestamp(now_iso)
         snapshots: dict[tuple[str, str], TaskSnapshot] = {}
-        bindings = runtime_binding_view(self.connection)
-        for task in self.list_tasks():
+        for row, binding in rows:
+            task = _managed_task(row)
             ui_state = LIFECYCLE_TO_UI_STATE[task.state]
             if ui_state is None:
                 continue
+            view = _binding_snapshot_fields(task.herdr_pane_id, binding)
             elapsed_sec = None
             if ui_state == "running" and task.started_at:
                 elapsed_sec = max(0, int(now_epoch - _timestamp(task.started_at)))
@@ -2086,8 +2236,7 @@ class TaskStateMachine:
                 herdr_state=task.herdr_state, review_rounds=task.review_rounds,
                 last_review_lane=task.last_review_lane, last_event_at=task.updated_at,
                 elapsed_sec=elapsed_sec, summary=_summary(task),
-                **{name: value for name, value in bindings.get((task.project, task.task_id), {}).items()
-                   if name in SNAPSHOT_BINDING_FIELDS},
+                **{name: value for name, value in view.items() if name in SNAPSHOT_BINDING_FIELDS},
             )
         return snapshots
 
@@ -2097,16 +2246,18 @@ class TaskStateMachine:
         Read from SQLite only -- never from telemetry ledgers -- so a managed task without any
         ledger event, and its durable binding, survive a Herdr outage in `sync`.
         """
-        snapshots = self.managed_task_snapshots(now_iso=now_iso)
-        bindings = runtime_binding_view(self.connection)
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        # One joined read: every snapshot and record pairs a pane with its own binding row.
+        rows = task_runtime_rows(self.connection, include_archived=True)
+        snapshots = self._snapshots_from_rows(rows, now_iso=timestamp)
         records: list[dict[str, Any]] = []
-        for task in self.list_tasks(include_archived=True):
-            key = (task.project, task.task_id)
+        for row, raw_binding in rows:
+            key = (str(row["project"]), str(row["task_id"]))
             record: dict[str, Any] = {
-                "project": task.project, "task_id": task.task_id, "worktree": task.worktree,
+                "project": key[0], "task_id": key[1], "worktree": row.get("worktree"),
                 "managed_snapshot": snapshots.get(key),
             }
-            binding = bindings.get(key)
+            binding = _binding_snapshot_fields(row.get("herdr_pane_id"), raw_binding)
             if binding:
                 record.update(
                     herdr_session=binding.get("herdr_session"),

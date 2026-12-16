@@ -253,6 +253,7 @@ from .process_utils import terminate_process_group
 from .state_machine import (
     GoalNotFoundError,
     InvalidTransitionError,
+    RuntimeAddressError,
     StaleAttemptError,
     StaleContractError,
     TaskNotFoundError,
@@ -263,6 +264,7 @@ from .state_machine import (
     list_goals_from_connection,
     mark_task_goal_merged,
     set_task_planner_owner,
+    task_runtime_address,
 )
 from .worktree import (
     WorktreeError,
@@ -2636,9 +2638,43 @@ def _authorize_direct_worker(
     )
 
 
-def _confirm_direct_claim(arguments: argparse.Namespace, claim: Any, *, actor: str) -> None:
+def _confirm_direct_claim(
+    arguments: argparse.Namespace, claim: Any, *, actor: str, running: dict[str, Any] | None = None,
+) -> bool:
     """Confirm a consumed direct launch claim once its process started (no goal re-check: a
-    process that started before a stop is live and is never refused or killed here)."""
+    process that started before a stop is live and is never refused or killed here).
+
+    With `running` (transition_task keyword arguments of a blocking launch) the confirmation
+    and the task's running transition are one BEGIN IMMEDIATE write, made before the backend
+    waits for the process to exit, so a confirmed worker never sits `queued`. When that
+    transition cannot apply (the task left its launch state or attempt), the claim is still
+    confirmed on its own. Returns whether this call moved the task to running. Never raises.
+    """
+    moved: list[bool] = []
+    if running is not None:
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as owner:
+
+                def confirm_under_lock(_current: Any) -> None:
+                    current_claim = get_launch_claim(owner.connection, claim.launch_id)
+                    if current_claim is None or current_claim.claim_status != "claimed" or current_claim.outcome:
+                        raise GovernanceError("launch_not_claimed", f"{claim.launch_id} is not claimed")
+                    confirm_launch_claim(owner.connection, claim.launch_id, actor=actor, in_transaction=True)
+                    moved.append(True)
+
+                fields = dict(running)
+                project, task_id = fields.pop("project"), fields.pop("task_id")
+                try:
+                    owner.transition_task(
+                        project, task_id, "running", publish=False, before_commit=confirm_under_lock, **fields,
+                    )
+                except Exception:
+                    moved.clear()  # a raise after before_commit rolled the whole write back
+                    raise
+                if moved:
+                    owner.publish_state()
+        except Exception as error:  # the process started: fall back to the plain confirmation
+            print(f"warning: {claim.launch_id} running transition not recorded at launch: {error}", file=sys.stderr)
     try:
         with _open_machine(arguments.db, arguments.state_out) as owner:
             current = get_launch_claim(owner.connection, claim.launch_id)
@@ -2646,6 +2682,7 @@ def _confirm_direct_claim(arguments: argparse.Namespace, claim: Any, *, actor: s
                 confirm_launch_claim(owner.connection, claim.launch_id, actor=actor)
     except (GovernanceError, sqlite3.Error) as error:
         print(f"warning: launch claim {claim.launch_id} not confirmed: {error}", file=sys.stderr)
+    return bool(moved)
 
 
 def _settle_direct_claim(
@@ -2980,6 +3017,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
         def _launch_marked(
             launch_backend: Any, *, wait: bool, launch_task_id: str, claim: Any = None,
+            running: dict[str, Any] | None = None,
         ) -> Any:
             """Launch and record dispatched=true at launch confirmation.
 
@@ -2987,9 +3025,11 @@ def _run(arguments: argparse.Namespace) -> int:
             started and before a blocking backend waits on it (so a running or timed-out
             worker still counts as dispatched), and may withhold it when nothing started; any
             other backend is confirmed when launch() returns. A launch that fails before
-            starting never records dispatched.
+            starting never records dispatched. With `running` (a blocking generic launch),
+            the claim confirmation also moves the task to running before the wait (CP04).
             """
             confirmed: list[bool] = []
+            moved_running: list[bool] = []
             claim_actor = f"cli:run:{getattr(launch_backend, 'name', 'backend')}"
 
             def on_launch(_pid: Any = None) -> None:
@@ -2997,7 +3037,8 @@ def _run(arguments: argparse.Namespace) -> int:
                     confirmed.append(True)
                     if claim is not None:
                         # The consumed claim is confirmed only once a process started (CP04).
-                        _confirm_direct_claim(arguments, claim, actor=claim_actor)
+                        if _confirm_direct_claim(arguments, claim, actor=claim_actor, running=running):
+                            moved_running.append(True)
                     _mark_dispatched(claim_actor)
 
             try:
@@ -3015,6 +3056,22 @@ def _run(arguments: argparse.Namespace) -> int:
             except BaseException as launch_error:
                 _settle_direct_claim(arguments, claim, "error", f"{type(launch_error).__name__}: {launch_error}",
                                      actor=claim_actor)
+                if moved_running and running is not None:
+                    # This launch moved the task to running: never leave it there after a failure.
+                    try:
+                        with _open_machine(arguments.db, arguments.state_out) as owner:
+                            owner.transition_task(
+                                running["project"], running["task_id"], "failed",
+                                source=f"exit:{getattr(launch_backend, 'name', 'backend')}",
+                                reason=f"launch failed: {type(launch_error).__name__}: {launch_error}"[:500],
+                                expected_from_states=("running",),
+                                expected_attempt_id=running.get("expected_attempt_id"),
+                            )
+                    except StaleAttemptError:
+                        pass
+                    except Exception as recover_error:
+                        print(f"warning: {launch_task_id} not moved out of running: {recover_error}",
+                              file=sys.stderr)
                 raise
             if claim is not None:
                 exit_code = getattr(launched, "exit_code", None)
@@ -3226,6 +3283,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 executor=plan.executor,
                 model=author_model_record,
                 expected_attempt_id=int(task.attempt_id or 1),
+                rebind=True,  # an owning launch: a new binding version, even on the same pane
             )
             updated = task
             project_name, task_name = task.project, task.task_id
@@ -3247,6 +3305,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     backend="inplace",
                     executor=plan.executor,
                     model=author_model_record,
+                    rebind=True,
                     before_commit=_goal_stop_fence(machine),
                 )
             except BaseException as error:
@@ -3269,6 +3328,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     backend="container",
                     executor=plan.executor,
                     model=author_model_record,
+                    rebind=True,
                     # CP04: checked under the running transition's write lock, before any container.
                     before_commit=_goal_stop_fence(machine),
                 )
@@ -3281,7 +3341,16 @@ def _run(arguments: argparse.Namespace) -> int:
             # CP04 final authorization of every other direct backend (subprocess, herdr, tmux,
             # generic), immediately before it spawns anything.
             direct_claim = _authorize_direct_worker(machine, task, cfg, plan, actor=f"cli:run:{backend.name}")
-            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id, claim=direct_claim)
+            # A blocking launch records running when its process starts, before the wait: a
+            # confirmed worker never sits `queued` (invisible to `goal stop` counts).
+            early_running = dict(
+                project=task.project, task_id=task.task_id, source=f"run:{backend.name}",
+                reason=f"launched on {plan.executor} ({backend.name})", backend=backend.name,
+                executor=plan.executor, model=author_model_record, expected_from_states=(task.state,),
+                expected_attempt_id=int(task.attempt_id or 1), rebind=True,
+            ) if effective_wait else None
+            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id, claim=direct_claim,
+                                    running=early_running)
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -3295,6 +3364,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 backend=handle.backend,
                 executor=plan.executor,
                 model=author_model_record,
+                rebind=True,
             )
             if effective_wait and handle.exit_code is not None:
                 final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
@@ -4490,7 +4560,7 @@ def _settle_launch_claim(
 def _owner_critic_fallback(
     machine: Any, task: Any, cfg: Any, request: Any, *, contract_fp: str, claimed_by: str,
     decline_reason: str | None = None, authority_check: Callable[[datetime], Any] | None = None,
-    now_utc: Any = None,
+    now_utc: Any = None, raise_on_refusal: bool = False,
 ) -> tuple[Any, Any]:
     """Owner phase of a deferred critic fallback; returns (report, secondary claim or None).
 
@@ -4504,6 +4574,8 @@ def _owner_critic_fallback(
     (`authority_check`) was revoked or expired since the primary attempt, or the task left
     `reviewing`: both are re-read live inside the secondary claim's write transaction (the
     early checks here only decline sooner). Otherwise exactly one fallback process runs.
+    `raise_on_refusal=True` re-raises a refused secondary claim (GovernanceError) or a refused
+    pre-launch consumption (ScopedAuthorityError) instead of declining, after auditing it.
     """
     if decline_reason is None:
         fresh = machine.get_task(task.project, task.task_id)
@@ -4524,6 +4596,8 @@ def _owner_critic_fallback(
             now_utc=now_utc,
         )
     except GovernanceError as error:
+        if raise_on_refusal:
+            raise
         return decline_critic_fallback(
             request, f"fallback launch claim refused [{error.code}]: {error.detail or error.code}",
         ), None
@@ -4538,6 +4612,8 @@ def _owner_critic_fallback(
         )
     except ScopedAuthorityError as error:
         _settle_launch_claim(machine, secondary, "refused", str(error), actor=claimed_by, confirm=False)
+        if raise_on_refusal:
+            raise GovernanceError(error.code, str(error)) from error
         return decline_critic_fallback(request, f"fallback refused before launch [{error.code}]: {error}"), None
     return report, secondary
 
@@ -5730,9 +5806,12 @@ def _clean(arguments: argparse.Namespace) -> int:
         # Decide pane ownership BEFORE archiving: transition_task clears other tasks' claims on this
         # pane, which would hide a still-active worker from a later check. Fail closed on any error.
         pane_shared: bool | None = False
+        pane_session: str | None = None
         if task.herdr_pane_id and not getattr(arguments, "keep_pane", False):
             try:
-                own_session = _task_runtime_session(machine, task)
+                # The pane's Herdr session is read before archiving, from one joined read (CP03):
+                # the release must target exactly that session, never another session's pane.
+                own_session = pane_session = _task_runtime_session(machine, task)
                 # A task bound in another known Herdr session only shares the pane ID (CP03).
                 pane_shared = any(
                     other.herdr_pane_id == task.herdr_pane_id
@@ -5742,10 +5821,7 @@ def _clean(arguments: argparse.Namespace) -> int:
                     if other.task_id != task.task_id or other.project != task.project
                 )
             except Exception:
-                pane_shared = None
-        # The pane's Herdr session is read before archiving (CP03): the release must target
-        # exactly that session, never another session's identical pane ID.
-        pane_session = _task_runtime_session(machine, task)
+                pane_shared = None  # fail closed: an unreadable binding releases no pane
         archived = machine.transition_task(
             task.project,
             task.task_id,
@@ -6511,16 +6587,21 @@ def _config(arguments: argparse.Namespace) -> int:
 
 def _task_runtime_session(machine: Any, task: Any) -> str | None:
     """The known Herdr session that owns the task's current pane (its active binding); None for
-    a legacy (sessionless) or unbound task, which keeps the bare pane-ID path."""
+    a legacy (sessionless) or unbound task, which keeps the bare pane-ID path.
+
+    Pane and binding come from one joined read (`task_runtime_address`). A storage error, a
+    binding that disagrees with the task row, or a pane that moved since `task` was read
+    raises (fail closed): it never degrades to a bare pane ID.
+    """
     if not getattr(task, "herdr_pane_id", None):
         return None
-    try:
-        binding = machine.get_runtime_binding(task.project, task.task_id)
-    except sqlite3.Error:
-        return None
-    if binding and binding.get("pane_id") == task.herdr_pane_id:
-        return (str(binding.get("herdr_session") or "")).strip() or None
-    return None
+    address = task_runtime_address(machine.connection, task.project, task.task_id)
+    if address is None or address.pane_id != task.herdr_pane_id:
+        raise RuntimeAddressError(
+            f"{task.project}/{task.task_id}: pane {task.herdr_pane_id} is no longer the task's pane "
+            f"(now {address.pane_id if address else 'missing'})"
+        )
+    return address.herdr_session
 
 
 def _session_kwargs(session: str | None) -> dict[str, str]:
@@ -6542,12 +6623,17 @@ def _resolve_task_runtime_address(
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 task = machine.find_task(arguments.task_id, project=arguments.project)
-                if task.herdr_pane_id:
-                    return task.herdr_pane_id, _task_runtime_session(machine, task), None
+                # Pane, session and version from ONE joined read: never a torn (old pane, None).
+                address = task_runtime_address(machine.connection, task.project, task.task_id)
+                if address is not None and address.pane_id:
+                    return address.pane_id, address.herdr_session, None
             except TaskNotFoundError:
                 pass
             except ValueError as error:
                 return None, None, str(error)
+            except (RuntimeAddressError, sqlite3.Error) as error:
+                # Fail closed: an unreadable or mismatched binding never becomes bare-ID targeting.
+                return None, None, f"Task '{arguments.task_id}' runtime binding unreadable: {error}"
     state = read_state(arguments.state_out)
     if state is not None:
         matches = [
@@ -7007,9 +7093,35 @@ def _autofix(arguments: argparse.Namespace) -> int:
 
         def _governed_critic(current: Any, **critic_kwargs: Any) -> Any:
             """The autofix critic behind the same governed reviewer claim + consume boundary as
-            CLI review and the MCP gate (CP04): a stopped goal starts zero critic processes."""
+            CLI review and the MCP gate (CP04): a stopped goal starts zero critic processes.
+
+            The primary reviewer target is resolved before its claim, and the critic runs with
+            its fallback deferred: a rejected primary model never starts an inline second
+            process. The fallback runs only behind a fresh secondary reviewer claim (the shared
+            claim + consume fence against the live goal stop/version); a refusal starts zero
+            secondary processes and raises RoundCapError (the primary claim stays settled).
+            """
+            critic_target: Any = None
+            critic_target_error: str | None = None
             try:
-                claim = _authorize_governed_reviewer(machine, current, cfg, claimed_by="cli:autofix:critic")
+                critic_target, critic_target_error = resolve_primary_critic_target(
+                    current, reviewer=critic_kwargs.get("reviewer"), model=critic_kwargs.get("model"),
+                    custom_harnesses=critic_kwargs.get("custom_harnesses"),
+                    enforce_opposite_vendor=bool(critic_kwargs.get("enforce_opposite_vendor", False)),
+                    available_fn=critic_kwargs.get("available_fn"), runner=critic_kwargs.get("runner"),
+                )
+            except Exception:
+                critic_target = None  # the critic reports the same resolution error itself
+            if critic_target is not None:
+                critic_kwargs["critic_target"] = critic_target
+            if critic_target_error is not None:
+                critic_kwargs["critic_target_error"] = critic_target_error
+            actor = "cli:autofix:critic"
+            try:
+                claim = _authorize_governed_reviewer(
+                    machine, current, cfg, claimed_by=actor,
+                    executor=critic_target[0] if critic_target is not None else "critic",
+                )
             except GovernanceError as error:
                 refused = RoundCapError(
                     f"critic launch refused before any process started [{error.code}]: {error.detail or error.code}"
@@ -7017,12 +7129,31 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 refused.code = error.code  # type: ignore[attr-defined]
                 raise refused from error
             try:
-                report = run_critic_review(current, **critic_kwargs)
+                report = run_critic_review(current, defer_fallback=True, **critic_kwargs)
+            except CriticFallbackRequested as deferred:
+                # The primary process ran and its model was rejected: settle its claim first.
+                _settle_launch_claim(machine, claim, "model_rejected", str(deferred), actor=actor)
+                try:
+                    report, secondary = _owner_critic_fallback(
+                        machine, current, cfg, deferred.request,
+                        contract_fp=contract_fingerprint_for_task(current, cfg),
+                        claimed_by=f"{actor}:fallback", raise_on_refusal=True,
+                    )
+                except GovernanceError as error:
+                    refused = RoundCapError(
+                        f"critic fallback refused before any secondary process started [{error.code}]: "
+                        f"{error.detail or error.code}"
+                    )
+                    refused.code = error.code  # type: ignore[attr-defined]
+                    raise refused from error
+                if secondary is not None:
+                    _settle_critic_claim(machine, secondary, report, actor=f"{actor}:fallback")
+                return report
             except BaseException as error:
                 _settle_launch_claim(machine, claim, "refused" if isinstance(error, RoundCapError) else "error",
-                                     f"{type(error).__name__}: {error}", actor="cli:autofix:critic", confirm=False)
+                                     f"{type(error).__name__}: {error}", actor=actor, confirm=False)
                 raise
-            _settle_critic_claim(machine, claim, report, actor="cli:autofix:critic")
+            _settle_critic_claim(machine, claim, report, actor=actor)
             return report
 
         def _spawn_repair(current: Any, prompt_text: str, wt: Path) -> int:

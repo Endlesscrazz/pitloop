@@ -484,15 +484,20 @@ def goal_stop_problem(conn: sqlite3.Connection, project: str, task_id: str) -> t
 
 def _worker_conflict_problem(
     conn: sqlite3.Connection, claim: "LaunchClaim", now: datetime, *, live_worker_check: bool = True,
+    spawn_boundary: bool = True,
 ) -> tuple[str, str] | None:
     """Why a new worker launch for this claim's attempt would be a second worker, or None.
 
-    Read under the caller's write lock. Only a `running` task of the claim's attempt can
-    already have a worker: it refuses (`worker_already_live`) when that attempt has an active
-    runtime binding, or any other worker claim that is still unresolved -- `confirmed` with no
-    outcome (a live worker) or `claimed` with no outcome (a spent launch right whose process
-    may be starting). A `pending` pool handoff is not a launch: it starts nothing until its
+    Read under the caller's write lock, whatever the live `tasks.state` is (a direct or nested
+    worker can hold a spent claim while its task is still `queued`): it refuses
+    (`worker_already_live`) when the claim's attempt has an active runtime binding, or any
+    other worker claim that is still unresolved -- `confirmed` with no outcome (a live worker)
+    or `claimed` with no outcome (a spent launch right whose process may be starting). A `pending` pool handoff is not a launch: it starts nothing until its
     nested worker claims it, and that claim (and its pre-spawn fence) runs this same check.
+    At the claim step (`spawn_boundary=False`) a `claimed` peer conflicts once its launch
+    right was spent (`consumed`); an unspent `claimed` peer is refused at the spawn boundaries
+    (consume, the pre-spawn fence and the pre-handoff fence), which count every unresolved
+    `claimed` peer. Both run whatever the task state is.
     The claim being authorized never conflicts with itself. Reviewer claims are unaffected.
     `live_worker_check=False` (only for an owner that already moved its own attempt to
     running, e.g. the autofix repair) skips this test.
@@ -501,10 +506,10 @@ def _worker_conflict_problem(
         return None
     try:
         task = conn.execute(
-            "SELECT state, COALESCE(attempt_id, 1) FROM tasks WHERE project = ? AND task_id = ?",
+            "SELECT COALESCE(attempt_id, 1) FROM tasks WHERE project = ? AND task_id = ?",
             (claim.project, claim.task_id),
         ).fetchone()
-        if task is None or int(task[1]) != claim.attempt_id or _text(task[0]) != "running":
+        if task is None or int(task[0]) != claim.attempt_id:
             return None  # the live task row check reports a missing task or a changed attempt
         try:
             bound = conn.execute(
@@ -519,8 +524,10 @@ def _worker_conflict_problem(
         others = _row_dicts(conn.execute(
             "SELECT launch_id, claim_status, expires_at FROM launch_claims WHERE project = ? AND task_id = ? "
             "AND attempt_id = ? AND role = 'worker' AND launch_id <> ? AND outcome IS NULL "
-            "AND claim_status IN ('claimed', 'confirmed') ORDER BY created_at, rowid",
-            (claim.project, claim.task_id, claim.attempt_id, claim.launch_id),
+            "AND (claim_status = 'confirmed' OR (claim_status = 'claimed' AND (? OR EXISTS ("
+            "SELECT 1 FROM launch_claim_events e WHERE e.launch_id = launch_claims.launch_id "
+            "AND e.event_kind = 'consumed')))) ORDER BY created_at, rowid",
+            (claim.project, claim.task_id, claim.attempt_id, claim.launch_id, 1 if spawn_boundary else 0),
         ))
     except sqlite3.Error as error:
         return ("launch_conflict_unreadable", f"{type(error).__name__}: {error}")
@@ -821,7 +828,9 @@ def claim_authorized_launch(
                 required_live_states=required_live_states,
             )
             if problem is None:
-                problem = _worker_conflict_problem(conn, claim, now, live_worker_check=live_worker_check)
+                problem = _worker_conflict_problem(
+                    conn, claim, now, live_worker_check=live_worker_check, spawn_boundary=False,
+                )
             if problem is None and authority_check is not None:
                 problem = _authority_problem(authority_check, now)
             if problem is not None:
