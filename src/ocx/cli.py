@@ -3169,7 +3169,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 if t.herdr_pane_id and t.state in ("running", "verifying", "reviewing") and t.task_id != task.task_id
             }
             # Refuse before any claim or pane side effect when `pitloop` cannot be resolved.
-            pitloop_cmd = resolve_pitloop_command()
+            pitloop_cmd = resolve_pitloop_command(
+                pythonpath=(getattr(plan, "env", None) or {}).get("PYTHONPATH"),
+            )
             # One pending, single-use worker launch claim, bound to this attempt and contract.
             pool_claim = issue_launch_claim(
                 machine.connection, project=task.project, task_id=task.task_id,
@@ -9945,10 +9947,51 @@ def _record_legacy_alias_use(alias: str, command: str | None, data_dir: Path) ->
         pass
 
 
+def _record_legacy_alias_parser_exit(alias: str, parser: argparse.ArgumentParser, argv: list[str]) -> None:
+    """Record a parser-handled alias run (--help/--version) under a fixed, safe route name.
+
+    The route is `version`, a subcommand name owned by the parser, or `help`. Argument values
+    are never stored; `--db` is read only to choose where the counter file lives.
+    """
+    commands: set[str] = set()
+    for action in getattr(parser, "_actions", []):
+        choices = getattr(action, "choices", None)
+        if isinstance(action, argparse._SubParsersAction) and choices:
+            commands.update(str(name) for name in choices)
+    route = "help"
+    if "--version" in argv:
+        route = "version"
+    else:
+        for token in argv:
+            if token in commands:
+                route = token
+                break
+    data_dir: Path | None = None
+    for index, token in enumerate(argv):
+        if token == "--db" and index + 1 < len(argv):
+            data_dir = Path(argv[index + 1]).expanduser().parent
+        elif token.startswith("--db="):
+            data_dir = Path(token[len("--db="):]).expanduser().parent
+    if data_dir is None:
+        try:
+            data_dir = default_db_path().parent
+        except (OSError, ValueError):
+            data_dir = Path(os.devnull).parent
+    _record_legacy_alias_use(alias, route, data_dir)
+
+
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     """Run one OCX/Pitloop command and return its process exit code."""
-    arguments = _parser(prog=prog).parse_args(argv)
     legacy_alias = _invoked_legacy_alias(prog)
+    parser = _parser(prog=prog)
+    try:
+        arguments = parser.parse_args(argv)
+    except SystemExit as parser_exit:
+        # argparse exits itself on --help/--version/subcommand --help; count those successful
+        # legacy-alias runs too. Errors (non-zero exit) are not usage and stay unrecorded.
+        if legacy_alias and parser_exit.code in (0, None):
+            _record_legacy_alias_parser_exit(legacy_alias, parser, list(sys.argv[1:] if argv is None else argv))
+        raise
     # Hooks must remain fail-open even if unrelated local configuration is broken.
     if arguments.command == "hook":
         if legacy_alias:

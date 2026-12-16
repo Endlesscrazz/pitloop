@@ -110,6 +110,9 @@ class MissingPitloopTests(PitloopFirstTestCase):
         self.assertIn("never falls back", message)
 
     def test_module_fallback_only_when_explicitly_allowed(self) -> None:
+        probe = mock.patch("ocx.backends._pitloop_module_importable", return_value=True)
+        probe.start()
+        self.addCleanup(probe.stop)
         self.assertEqual(
             resolve_pitloop_command(allow_module_fallback=True),
             [str(self.fake_python), "-m", "pitloop"],
@@ -119,6 +122,79 @@ class MissingPitloopTests(PitloopFirstTestCase):
         with mock.patch.dict(os.environ, {"PITLOOP_ALLOW_MODULE_FALLBACK": "0"}):
             with self.assertRaises(PitloopUnavailableError):
                 resolve_pitloop_command()
+
+    REAL_PYTHON = "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").exists() else "/usr/bin/python3"
+
+    @property
+    def src_dir(self) -> str:
+        return str(Path(ocx_cli.__file__).resolve().parents[1])
+
+    def test_source_checkout_fallback_runs_in_a_clean_pane_environment(self) -> None:
+        command = resolve_pitloop_command(
+            allow_module_fallback=True, which=lambda name: None, executable=self.REAL_PYTHON,
+            pythonpath=self.src_dir,
+        )
+        self.assertIn("-m", command)
+        self.assertEqual(command[-2:], ["-m", "pitloop"])
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        self.assertNotIn("PYTHONPATH", clean_env)
+        with tempfile.TemporaryDirectory(prefix="pitloop-pane-") as pane_cwd:
+            done = subprocess.run(
+                [*command, "--version"], env=clean_env, cwd=pane_cwd, capture_output=True, text=True,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("pitloop", done.stdout)
+
+    def test_fallback_that_cannot_import_pitloop_fails_closed(self) -> None:
+        with mock.patch("ocx.backends._pitloop_module_importable", return_value=False):
+            with self.assertRaises(PitloopUnavailableError) as caught:
+                resolve_pitloop_command(
+                    allow_module_fallback=True, which=lambda name: None, executable=self.REAL_PYTHON,
+                    pythonpath=self.src_dir,
+                )
+        self.assertIn("clean pane environment", str(caught.exception))
+        # A nonexistent interpreter can never import pitloop either.
+        with self.assertRaises(PitloopUnavailableError):
+            resolve_pitloop_command(allow_module_fallback=True, which=lambda name: None)
+
+    def test_pool_backend_unimportable_fallback_refuses_before_claim_or_pane(self) -> None:
+        runner = mock.Mock()
+        backend = ExecutorPoolBackend(tab_substr="executor", runner=runner)
+        plan = SimpleNamespace(
+            executor="claude", model="m", herdr_kind="claude", env={"PYTHONPATH": self.src_dir},
+        )
+        with mock.patch.dict(os.environ, {"PITLOOP_ALLOW_MODULE_FALLBACK": "1"}), \
+                mock.patch("ocx.backends._pitloop_module_importable", return_value=False), \
+                mock.patch("ocx.herdr.find_free_executor_pool_pane") as find_pane:
+            with self.assertRaises(PitloopUnavailableError):
+                backend.launch(plan, task_id="task-1")
+        find_pane.assert_not_called()
+        runner.assert_not_called()
+
+    def test_pool_backend_forwards_pythonpath_for_source_checkout_fallback(self) -> None:
+        sent: list[list[str]] = []
+
+        def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+            sent.append(list(command))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        backend = ExecutorPoolBackend(tab_substr="executor", runner=runner)
+        plan = SimpleNamespace(
+            executor="claude", model="m", herdr_kind="claude", env={"PYTHONPATH": self.src_dir},
+        )
+        slot = {"session": "s1", "pane_id": "p1", "tab_label": "executor"}
+
+        def probe(python: str, pythonpath: str | None) -> bool:
+            return pythonpath == self.src_dir  # importable only with the forwarded path
+
+        with mock.patch.dict(os.environ, {"PITLOOP_ALLOW_MODULE_FALLBACK": "1"}), \
+                mock.patch("ocx.backends._pitloop_module_importable", side_effect=probe), \
+                mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)), \
+                mock.patch.object(sys, "executable", self.REAL_PYTHON):
+            backend.launch(plan, task_id="task-1")
+        typed = [c for c in sent if "pane" in c and "run" in c][0][-1]
+        self.assertIn(f"PYTHONPATH={shlex.quote(self.src_dir)}", typed)
+        self.assertIn("-m pitloop run task-1", typed)
 
     def test_pool_backend_refuses_before_touching_any_pane(self) -> None:
         runner = mock.Mock()
@@ -304,6 +380,51 @@ class LegacyAliasTests(PitloopFirstTestCase):
         code, out, err = self.run_main("ocx2", "list", "--json", prog="pitloop")
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
+        self.assertFalse(self.counter_path.exists())
+
+    def run_exit(self, argv0: str, *args: str, prog: str | None = None) -> tuple[int, str, str]:
+        db = self.root / "data" / "ocx.db"
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, "argv", [argv0]), \
+                mock.patch.dict(os.environ, {"OCX_DB_PATH": str(db)}), \
+                redirect_stdout(out), redirect_stderr(err):
+            try:
+                ocx_cli.main(
+                    ["--db", str(db), "--state-out", str(self.root / "data" / "state.json"), *args], prog=prog,
+                )
+            except SystemExit as parser_exit:
+                code = int(parser_exit.code or 0)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_aliases_warn_and_count_on_help_and_version_exits(self) -> None:
+        cases = (("--help",), ("--version",), ("status", "--help"))
+        expected: dict[str, int] = {}
+        for alias in LEGACY_NAMES:
+            for args in cases:
+                code, out, err = self.run_exit(f"/usr/local/bin/{alias}", *args)
+                self.assertEqual(code, 0, err)
+                self.assertTrue(out.strip(), f"{alias} {args} printed no help/version")
+                self.assertIn(f"'{alias}' is deprecated", err)
+                self.assertNotIn("deprecated", out)
+                route = {"--help": "help", "--version": "version", "status": "status"}[args[0]]
+                self.assertIn(f"use 'pitloop {route}' instead", err)
+                expected[f"{alias}:{route}"] = 1
+        self.assertEqual(self.counts(), expected)
+        self.assertNotIn(self.SECRET, self.counter_path.read_text(encoding="utf-8"))
+
+    def test_parser_error_exit_is_not_counted_as_alias_use(self) -> None:
+        code, out, err = self.run_exit("ocx", "--no-such-flag")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(self.counter_path.exists())
+
+    def test_pitloop_help_and_version_stay_quiet(self) -> None:
+        for args in (("--help",), ("--version",), ("status", "--help")):
+            code, out, err = self.run_exit("/usr/local/bin/pitloop", *args, prog="pitloop")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(out.strip())
+            self.assertNotIn("deprecated", err + out)
+            self.assertEqual(err, "")
         self.assertFalse(self.counter_path.exists())
 
     def test_counter_keeps_only_alias_and_route(self) -> None:
