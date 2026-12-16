@@ -147,6 +147,7 @@ from .governance import (
     goal_stop_problem,
     authorize_direct_launch,
     fence_claimed_launch,
+    is_review_admission_lock_held,
     issue_and_claim_launch,
     issue_launch_claim,
     reconcile_pool_handoff,
@@ -4065,7 +4066,7 @@ def _publish_gate_evidence(
     section: str, section_payload: dict[str, Any], to_state: str, source: str, reason: str,
     command: str, contract_fp: str, config_path: Any = None,
     fingerprint_extras: dict[str, str] | None = None, on_failure: str = "block",
-    refuse_held: bool = True,
+    refuse_held: bool = True, admission_held: Callable[[], bool] | None = None,
     **transition_kwargs: Any,
 ) -> Any:
     """The one evidence publication boundary for every gate (CLI, MCP, and loop).
@@ -4096,6 +4097,9 @@ def _publish_gate_evidence(
     def still_current(current: Any) -> bool:
         # Authoritative policy is re-read here, at the boundary, from the run's own config
         # path: a policy that changed while the run was in flight makes its evidence stale.
+        # A revoked admission lock (`admission_held`, e.g. amended A -> B -> A) is stale whatever the text.
+        if admission_held is not None and not admission_held():
+            return False
         try:
             return contract_fingerprint_for_task(current, load_config(config_path), **extras) == contract_fp
         except Exception:
@@ -4593,16 +4597,24 @@ def _settle_critic_claim(machine: Any, claim: Any, report: Any, *, actor: str) -
 
 
 @contextlib.contextmanager
-def _review_admission(arguments: argparse.Namespace, project: str, task_id: str) -> Iterator[None]:
+def _review_admission(
+    arguments: argparse.Namespace, project: str, task_id: str,
+) -> Iterator[Callable[[], bool]]:
     """Hold the shared review-admission lock (the MCP gate's own row) on a dedicated connection.
 
     Taken before any round is read, so concurrent CLI reviews (or a CLI review and an MCP
     gate) can never spend the same round; released when the review finishes, error or not.
+    Yields a `lock_held()` probe: False once an amendment revoked this holder's row, so a
+    revoked holder can never adopt the amended contract (the row is owner-checked, not just present).
     """
     with _open_machine(arguments.db, arguments.state_out) as lock_machine:
         owner = acquire_review_admission_lock(lock_machine.connection, project, task_id)
+
+        def lock_held() -> bool:
+            return is_review_admission_lock_held(lock_machine.connection, project, task_id, owner)
+
         try:
-            yield
+            yield lock_held
         finally:
             try:
                 release_review_admission_lock(lock_machine.connection, project, task_id, owner)
@@ -4773,11 +4785,19 @@ def _review(arguments: argparse.Namespace) -> int:
 
     with _open_machine(arguments.db, arguments.state_out) as machine, contextlib.ExitStack() as admission:
         task = machine.find_task(arguments.task_id, project=arguments.project)
+        review_lock_held: Callable[[], bool] | None = None
         if not arguments.dry_run:
             # Serialize review admission with every other CLI review and MCP gate for this task
             # before any round is read: a second concurrent invocation fails closed here.
-            admission.enter_context(_review_admission(arguments, task.project, task.task_id))
+            review_lock_held = admission.enter_context(_review_admission(arguments, task.project, task.task_id))
             task = machine.find_task(arguments.task_id, project=arguments.project)
+            # An amendment between lock acquisition and this capture deletes our row: fail closed
+            # before adopting the amended contract, claiming a reviewer or spawning a critic.
+            if not review_lock_held():
+                raise StaleContractError(
+                    f"{task.project}/{task.task_id}: the contract changed before this review was admitted; "
+                    "its admission lock was revoked, rerun the review"
+                )
         # Bind this review to the attempt and contract as they are when it starts.
         contract_fp = contract_fingerprint_for_task(task, cfg)
         worktree_path = (
@@ -4860,6 +4880,7 @@ def _review(arguments: argparse.Namespace) -> int:
             updated = _publish_gate_evidence(
                 machine, task, evidence=None, receipt_target=receipt_target, section="review",
                 to_state=skip_state, source="review:tier1-skip", reason=skip_reason, command="review",
+                admission_held=review_lock_held,
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                 section_payload={
                     **skipped_identity,
@@ -5118,6 +5139,9 @@ def _review(arguments: argparse.Namespace) -> int:
         claimed_attempt_id = int(task.attempt_id or 1)
 
         def _review_contract_guard(current: Any) -> bool:
+            # A revoked admission lock (amended A -> B -> A included) never passes, whatever the text says.
+            if review_lock_held is not None and not review_lock_held():
+                return False
             try:
                 return contract_fingerprint_for_task(current, cfg) == contract_fp
             except Exception:  # cannot prove the contract: fail closed
@@ -5298,7 +5322,7 @@ def _review(arguments: argparse.Namespace) -> int:
                     **({"active_override": review_override_note} if review_override_note else {}),
                 },
                 to_state=target_state, source=f"review:{report.reviewer}", reason=target_reason,
-                command="review",
+                command="review", admission_held=review_lock_held,
                 contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                 review_rounds=task.review_rounds if report.verdict == "error" else max(task.review_rounds, report.round_num),
                 last_review_lane=report.reviewer,

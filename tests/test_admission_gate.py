@@ -1447,6 +1447,73 @@ class R3ContractBoundPublicationTests(_GateCase):
         self.assertEqual(len(self.live_rows("critic_reviews", "t1")), 1)
         self.assertTrue(self.admit("t1").admitted)
 
+    def _lock_rows(self, task_id: str) -> list[tuple]:
+        with self.machine() as machine:
+            return machine.connection.execute(
+                "SELECT owner FROM mcp_review_locks WHERE project = ? AND task_id = ?", (self.project(), task_id),
+            ).fetchall()
+
+    def test_amend_between_lock_acquisition_and_task_capture_cannot_adopt_new_contract(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        receipt = wt.parent / "t1.receipt.json"
+        after_new: dict = {}
+        real_acquire = cli.acquire_review_admission_lock
+        fired: list[bool] = []
+
+        def acquire_then_amend(conn, project, task_id, **kwargs):
+            owner = real_acquire(conn, project, task_id, **kwargs)
+            if fired:  # only the revoked review's own acquisition is hooked
+                return owner
+            fired.append(True)
+            # Between lock acquisition and task capture: amend (revokes the row), verify, review anew.
+            with self.machine() as machine:
+                machine.amend_task_contract(self.project(), "t1", reason="tighten", acceptance_cmd="true && true")
+            self.assertEqual(self.verify("t1")[0], 0)
+            code, _, err = self.review("t1", "approve")
+            self.assertEqual(code, 0, err)
+            task = self.task("t1")
+            after_new.update(state=task.state, rounds=task.review_rounds, lane=task.last_review_lane,
+                             receipt=receipt.read_bytes())
+            return owner
+
+        critic_calls: list[bool] = []
+        with patch.object(cli, "acquire_review_admission_lock", acquire_then_amend):
+            code, _, err = self.review("t1", "approve", during=lambda: critic_calls.append(True))
+        self.assertEqual(code, 1, err)
+        self.assertIn("contract changed", err)
+        self.assertTrue(fired)
+        self.assertEqual(critic_calls, [])  # the revoked holder never spawned a critic
+        task = self.task("t1")
+        self.assertEqual(after_new["state"], "ready_to_merge")
+        self.assertEqual((task.state, task.review_rounds, task.last_review_lane),
+                         (after_new["state"], after_new["rounds"], after_new["lane"]))  # no reviewer claimed
+        self.assertEqual(receipt.read_bytes(), after_new["receipt"])
+        self.assertEqual(len(self.live_rows("critic_reviews", "t1")), 1)
+        self.assertEqual(self._lock_rows("t1"), [])  # nobody's row left behind, none deleted early
+        self.assertTrue(self.admit("t1").admitted)
+
+    def test_revoked_lock_holder_fails_closed_even_when_contract_reverts(self) -> None:
+        wt = self.cut("t1")
+        self.commit(wt, "a.py")
+        self.assertEqual(self.verify("t1")[0], 0)
+        critic_calls: list[bool] = []
+
+        def amend_away_and_back() -> None:
+            critic_calls.append(True)
+            with self.machine() as machine:
+                machine.amend_task_contract(self.project(), "t1", reason="away", acceptance_cmd="true && true")
+                machine.amend_task_contract(self.project(), "t1", reason="back", acceptance_cmd="true")
+            self.assertEqual(self.verify("t1")[0], 0)
+
+        code, _, err = self.review("t1", "approve", during=amend_away_and_back)
+        self.assertEqual(code, 1, err)  # A -> B -> A: same text, but this holder's admission was revoked
+        self.assertIn("contract changed", err)
+        self.assertNotEqual(self.task("t1").state, "ready_to_merge")
+        self.assertEqual(self.live_rows("critic_reviews", "t1"), [])
+        self.assertEqual(self._lock_rows("t1"), [])
+
     def test_transition_contract_guard_runs_under_the_write_lock(self) -> None:
         self.cut("t1")
         with self.machine() as machine:
