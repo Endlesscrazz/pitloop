@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from ocx import cli, mcp_server
 from ocx.contracts import build_contract
+from ocx.harness_hooks import _is_executor_session
 from ocx.state_machine import TaskStateMachine
 from ocx.worktree import (
     SIBLING_PACKET_REF_PREFIXES, create_worktree, default_worktree_path, remove_worktree,
@@ -133,6 +134,31 @@ class SidecarCleanupTests(_RepoCase):
         self.assertFalse(directory_named.exists())
         for sidecar in sidecars:
             self.assertTrue(sidecar.exists(), sidecar)
+
+
+class ExecutorSessionClassificationTests(_RepoCase):
+    """A custom worktree path hides the .claude/worktrees/ hint, so the branch prefix decides the role."""
+
+    def _session_in_custom_worktree(self, task_id: str, branch: str) -> Path:
+        custom = self.tmp / "elsewhere" / f"checkout-{task_id}"
+        worktree, created, _base = create_worktree(self.repo, task_id, branch=branch, worktree_path=custom)
+        self.assertEqual(created, branch)
+        self.assertNotIn("/.claude/worktrees/", str(worktree))
+        self.assertNotIn("-worktrees/", str(worktree))
+        return worktree
+
+    def test_pitloop_and_legacy_ocx_branches_classify_as_executor_without_role(self) -> None:
+        for task_id, branch in (("task-p", "pitloop/task-p"), ("task-o", "ocx/task-o"), ("task-s", "session/task-s")):
+            with self.subTest(branch=branch):
+                worktree = self._session_in_custom_worktree(task_id, branch)
+                self.assertTrue(_is_executor_session(str(worktree), {}))
+
+    def test_non_packet_branches_and_explicit_delegate_role_stay_non_executor(self) -> None:
+        self.assertFalse(_is_executor_session(str(self.repo), {}))  # main checkout on main
+        worktree = self._session_in_custom_worktree("task-f", "feature/task-f")
+        self.assertFalse(_is_executor_session(str(worktree), {}))
+        packet = self._session_in_custom_worktree("task-d", "pitloop/task-d")
+        self.assertFalse(_is_executor_session(str(packet), {"OCX_ROLE": "delegate"}))
 
 
 class McpDispatchBranchTests(mcp_base.McpTestCase):

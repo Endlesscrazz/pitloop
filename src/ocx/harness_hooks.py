@@ -200,7 +200,7 @@ def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
         )
         if res.returncode == 0:
             br = res.stdout.strip()
-            if br.startswith(("session/", "ocx/")):
+            if br.startswith(("session/", "ocx/", "pitloop/")):
                 return True
     except Exception:
         pass
