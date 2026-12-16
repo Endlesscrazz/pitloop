@@ -11,22 +11,31 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
-import tempfile
+import stat
+import threading
 import unittest
+from unittest import mock
 
 from ocx import cli
+from ocx import profile_migration
+from ocx.delegate_jobs import DelegationJobs, PlannerInbox
 from ocx.profile_migration import (
+    FENCE_PREFIX,
     MIGRATION_PHASES,
     SENTINEL_NAME,
+    SOURCE_LOCK_NAME,
     _FACETS,
     _facet_values,
     upgrade_profile,
     verify_restore_manifest,
 )
-from ocx.workspace_profiles import load_workspace_profiles, resolve_workspace_profile
+from ocx.schema import OcxConfig
+from ocx.state_machine import TaskStateMachine
+from ocx.workspace_profiles import activate_workspace_profile, load_workspace_profiles, resolve_workspace_profile
 from tests.test_v16_m04_migration_preview import (
     LEGACY_BRANCH,
     SyntheticHomeCase,
@@ -37,8 +46,18 @@ from tests.test_v16_m04_migration_preview import (
 )
 
 
+START = datetime(2026, 12, 1, tzinfo=timezone.utc)
+EPOCH = START.timestamp()
+ENABLED = OcxConfig(background_delegation_enabled=True)
+RECIPIENT = {"recipient_endpoint": "herdr", "recipient_session": "s1", "recipient_pane": "p1", "recipient_generation": 1}
+
+
+def enqueue(inbox: PlannerInbox) -> dict:
+    return inbox.enqueue(project="demo", event_id="evt-1", request_id="req-1", message="please decide", **RECIPIENT)
+
+
 def ticking_clock():
-    moment = [datetime(2026, 12, 1, tzinfo=timezone.utc)]
+    moment = [START]
 
     def tick() -> datetime:
         moment[0] += timedelta(milliseconds=1)
@@ -67,8 +86,7 @@ class UpgradeCase(SyntheticHomeCase):
 class WalAwareUpgradeTests(UpgradeCase):
     def test_committed_wal_rows_reach_backup_and_destination(self) -> None:
         self.synthetic.ocx_v2()
-        writer = self.synthetic.open_wal_writer()
-        self.addCleanup(writer.close)
+        self.synthetic.leave_wal_frames()
         wal = Path(f"{self.synthetic.ocx_db}-wal")
         self.assertGreater(wal.stat().st_size, 0)
         # Prove the row lives only in the WAL: the main file alone does not have it.
@@ -88,11 +106,15 @@ class WalAwareUpgradeTests(UpgradeCase):
                 self.assertEqual(read_ro(path, "SELECT COUNT(*) FROM tasks"), [(3,)])
                 self.assertEqual(read_ro(path, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"), [(0,)])
 
-        # Split brain: the old store (even this already-open writer) rejects writes; the new one accepts.
-        with self.assertRaises(sqlite3.DatabaseError) as caught:
-            insert_task(writer, "late-write", "feature/late")
-        self.assertIn("fenced", str(caught.exception))
-        writer.rollback()
+        # Split brain: the old store is read-only, and stays fenced even if someone restores its mode.
+        self.assertEqual(self.synthetic.ocx_db.stat().st_mode & 0o222, 0)
+        for expected in ("readonly", "fenced"):
+            old_store = sqlite3.connect(self.synthetic.ocx_db)
+            with self.assertRaises(sqlite3.DatabaseError) as caught:
+                insert_task(old_store, "late-write", "feature/late")
+            old_store.close()
+            self.assertIn(expected, str(caught.exception))
+            os.chmod(self.synthetic.ocx_db, 0o600)
         new_store = sqlite3.connect(destination)
         insert_task(new_store, "after-switch", "feature/after")
         new_store.commit()
@@ -111,7 +133,7 @@ class ParityAndIsolationTests(UpgradeCase):
         hook = self.synthetic.ocx_config / "hooks" / "user-hook.sh"
         hook.parent.mkdir()
         hook.write_text("#!/bin/sh\n", encoding="utf-8")
-        source_facets = self._facets(self.synthetic.ocx_db)
+        source_facets = self._facets(self.synthetic.ocx_db, "work")  # with the documented profile re-keying
 
         result = self.upgrade("work")
         self.assertEqual(result["status"], "completed", result)
@@ -187,10 +209,10 @@ class ParityAndIsolationTests(UpgradeCase):
         self.assertEqual(tree_snapshot(self.synthetic.config) | {"data:" + k: v for k, v in tree_snapshot(self.synthetic.cache).items()}, before)
 
     @staticmethod
-    def _facets(path: Path) -> dict:
+    def _facets(path: Path, target: str | None = None) -> dict:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
-            return _facet_values(conn)
+            return _facet_values(conn, target)
         finally:
             conn.close()
 
@@ -239,6 +261,80 @@ class CutoverBlockerTests(UpgradeCase):
         self._seed(stale)
         self._assert_blocked("stale_binding")
 
+    def test_foreign_profile_request_blocks(self) -> None:
+        self._seed(lambda c: insert_delivery(c, "evt-foreign", "pending", profile="someone-else"))
+        self._assert_blocked("foreign_profile_request")
+
+    def test_running_loop_and_review_lock_block(self) -> None:
+        def loop(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO loop_runs (run_id, goal_id, wave_branch, base_sha, spend_cap_usd, wall_clock_sec, hook_set_hash, "
+                "envelope_json, started_at, updated_at) VALUES ('r1', 'g1', 'wave', 'a', 1, 1, 'h', '{}', 't', 't')")
+            conn.execute("CREATE TABLE mcp_review_locks (project TEXT, task_id TEXT, owner TEXT, claimed_at REAL)")
+            conn.execute("INSERT INTO mcp_review_locks VALUES ('demo', 'fixture-task', 'cli', ?)", (EPOCH,))
+        self._seed(loop)
+        self._assert_blocked("live_loop_run")
+        self._assert_blocked("active_review_lock")
+
+    # -- producer lifecycle: the states come from the real inbox and job store, not from raw rows
+
+    def _inbox(self) -> PlannerInbox:
+        return PlannerInbox(self.synthetic.ocx_db, profile="", config=ENABLED, now_fn=lambda: EPOCH)
+
+    def test_receipt_confirmed_and_acked_live_leases_block(self) -> None:
+        for step in ("receipt_confirmed", "acked"):
+            with self.subTest(step=step):
+                shutil.rmtree(self.synthetic.home)
+                self.synthetic.home.mkdir()
+                self.synthetic.ocx_v2(seed=False)
+                inbox = self._inbox()
+                enqueue(inbox)
+                claimed = inbox.claim(project="demo", **RECIPIENT, lease_ttl=600)
+                fence = {"project": "demo", "claim_token": claimed["claim_token"], "request_id": "req-1", **RECIPIENT}
+                inbox.confirm_receipt(claimed["delivery_id"], **fence)
+                if step == "acked":
+                    inbox.ack(claimed["delivery_id"], **fence)
+                self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT status FROM planner_delivery_queue"), [(step,)])
+                self._assert_blocked("active_inbox_claim")
+                # The same row with a lapsed lease is nobody's work any more.
+                late = lambda: datetime.fromtimestamp(EPOCH + 601, timezone.utc)  # noqa: E731
+                self.assertTrue(profile_migration.preview_profile_migration(
+                    home_dir=self.synthetic.home, target_profile="work", clock=late)["ready"])
+
+    def test_pending_delivery_with_unresolved_binding_blocks(self) -> None:
+        # The producer marks a row of the old push queue, which had no recipient endpoint, as unresolved.
+        self.synthetic.ocx_v2(seed=False)
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        for table in ("planner_delivery_actions", "planner_delivery_claim_attempts", "planner_delivery_events", "planner_delivery_queue"):
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute(
+            "CREATE TABLE planner_delivery_queue (delivery_id INTEGER PRIMARY KEY AUTOINCREMENT, profile TEXT NOT NULL, "
+            "project TEXT NOT NULL, event_id TEXT NOT NULL, request_id TEXT NOT NULL, recipient_session TEXT, "
+            "recipient_pane TEXT NOT NULL, recipient_generation INTEGER NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, "
+            "created_at REAL NOT NULL, expires_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'pending', UNIQUE (profile, event_id, recipient_pane, recipient_generation))")
+        conn.execute(
+            "INSERT INTO planner_delivery_queue (profile, project, event_id, request_id, recipient_pane, recipient_generation, "
+            "message, priority, created_at, expires_at, max_attempts) VALUES ('', 'demo', 'e', 'r', 'p', 1, 'm', 'routine', ?, ?, 3)",
+            (EPOCH, EPOCH + 9999))
+        conn.commit()
+        conn.close()
+        self._assert_blocked("unresolved_delivery_binding")
+        self._inbox()  # the real store opens the ledger and upgrades the queue
+        self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT status, binding_unresolved FROM planner_delivery_queue"), [("pending", 1)])
+        self._assert_blocked("unresolved_delivery_binding")
+
+    def test_running_and_slot_holding_jobs_block(self) -> None:
+        self.synthetic.ocx_v2(seed=False)
+        jobs = DelegationJobs(self.synthetic.ocx_db, profile="", config=ENABLED, now_fn=lambda: EPOCH)
+        job = jobs.submit_job(project="demo", request_key="k", payload={"x": 1}, owner_session="s1")
+        self.assertIsNotNone(jobs.claim_job(job_id=job["job_id"], worker_pid=os.getpid()))
+        self._assert_blocked("live_delegation_job")
+        # A cancel ends the job at once, but its worker may still run and keeps the slot.
+        self.assertEqual(jobs.cancel_job(job["job_id"])["state"], "cancelled")
+        self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT state, slot_held FROM delegation_jobs"), [("cancelled", 1)])
+        self._assert_blocked("live_delegation_job")
+
     def test_two_populated_ledgers_block(self) -> None:
         self.synthetic.ocx_v2()
         self.synthetic.add_profile("work", populated=True)
@@ -253,6 +349,223 @@ class CutoverBlockerTests(UpgradeCase):
         self.synthetic.ocx_v2()
         self.assertEqual(self.upgrade("work")["status"], "completed")
         self._assert_blocked("retired_source")
+
+
+class SourceOwnershipTests(UpgradeCase):
+    """Finding 1: one lock per canonical source ledger, and each migration owns only its own fence."""
+
+    def _triggers(self) -> list[str]:
+        return [row[0] for row in read_ro(self.synthetic.ocx_db, "SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+
+    def test_second_target_is_blocked_while_the_first_runs(self) -> None:
+        self.synthetic.ocx_v2()
+        seen: list[dict] = []
+        first = self.upgrade("first", after_stage=lambda _: seen.append(self.upgrade("second")))
+        self.assertEqual(seen[0]["status"], "blocked")
+        self.assertEqual([b["kind"] for b in seen[0]["blockers"]], ["migration_in_progress"])
+        self.assertEqual(first["status"], "completed", first)
+        prefix = FENCE_PREFIX + json.loads(Path(first["manifest_path"]).read_text())["migration_id"] + "_"
+        self.assertTrue(self._triggers() and all(name.startswith(prefix) for name in self._triggers()))
+        self.assertFalse((self.synthetic.ocx_data / SOURCE_LOCK_NAME).exists())
+
+    def test_parallel_migrations_into_two_targets_complete_once(self) -> None:
+        self.synthetic.ocx_v2()
+        barrier, results = threading.Barrier(2), {}
+
+        def run(target: str) -> None:
+            barrier.wait()
+            results[target] = self.upgrade(target)
+
+        threads = [threading.Thread(target=run, args=(name,)) for name in ("first", "second")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(sorted(r["status"] for r in results.values()), ["blocked", "completed"])
+        winner = next(name for name, r in results.items() if r["status"] == "completed")
+        _, profiles = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertEqual(list(profiles), [winner])
+
+    def test_retirement_is_rechecked_under_the_source_lock(self) -> None:
+        self.synthetic.ocx_v2()
+        real_lock, done = profile_migration._source_lock, []
+
+        def slow_lock(source_db: Path):  # the other migration finishes between the first check and the lock
+            if not done:
+                done.append(True)
+                self.assertEqual(self.upgrade("first")["status"], "completed")
+            return real_lock(source_db)
+
+        with mock.patch.object(profile_migration, "_source_lock", slow_lock):
+            late = self.upgrade("second")
+        self.assertEqual(late["status"], "blocked")
+        # "conflict" marks the recheck; the hold's own fence check behind it is only the second line.
+        self.assertIn(("retired_source", True), [(b["kind"], b.get("conflict")) for b in late["blockers"]])
+        self.assertTrue(self._triggers())
+        self.assertEqual(self.synthetic.ocx_db.stat().st_mode & 0o222, 0)
+
+    def test_release_keeps_a_fence_that_another_migration_owns(self) -> None:
+        self.synthetic.ocx_v2()
+        foreign = f"{FENCE_PREFIX}otherid_tasks_insert"
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        conn.execute(f"CREATE TRIGGER {foreign} BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'x'); END")
+        conn.close()
+        hold = profile_migration._SourceHold(self.synthetic.ocx_db, self.synthetic.ocx_data / SENTINEL_NAME, "mine")
+        self.assertEqual(hold.acquire()["kind"], "retired_source")
+        self.assertTrue(hold.release())
+        hold.conn.close()
+        self.assertEqual(self._triggers(), [foreign])
+
+    def test_open_client_blocks_and_the_source_stays_usable(self) -> None:
+        self.synthetic.ocx_v2()
+        writer = self.synthetic.open_wal_writer()
+        self.addCleanup(writer.close)
+        result = self.upgrade("work")
+        self.assertEqual([b["kind"] for b in result["blockers"]], ["source_in_use"])
+        self.assertFalse((self.synthetic.data / "pitloop").exists())
+        insert_task(writer, "still-writable", "feature/still")
+        writer.commit()
+
+    def test_failed_registry_switch_gives_the_source_back(self) -> None:
+        self.synthetic.ocx_v2()
+        os.chmod(self.synthetic.ocx_db, 0o640)
+        with mock.patch.object(profile_migration, "register_migrated_profile", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.upgrade("work")
+        self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), 0o640)
+        self.assertEqual(self._triggers(), [])
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+        self.assertFalse((self.synthetic.data / "pitloop").exists())
+        with TaskStateMachine(self.synthetic.ocx_db) as machine:  # the old store works again
+            self.assertEqual(machine.connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(self.upgrade("work")["status"], "completed")
+
+
+class ProfileRekeyTests(UpgradeCase):
+    """Finding 2: the new profile can reach the requests that the unnamed legacy store wrote."""
+
+    def test_inbox_and_jobs_work_under_the_destination_profile(self) -> None:
+        self.synthetic.ocx_v2(seed=False)
+        options = {"config": ENABLED, "now_fn": lambda: EPOCH}
+        old_inbox = PlannerInbox(self.synthetic.ocx_db, profile="", **options)
+        enqueue(old_inbox)
+        old_jobs = DelegationJobs(self.synthetic.ocx_db, profile="", **options)
+        owner = {"project": "demo", "task_id": "t1", "owner_session": "s1"}
+        old_jobs.bind_owner(**owner)
+        request = {**owner, "request_key": "k", "payload": {"x": 1}}
+        job_id = old_jobs.submit_job(**request)["job_id"]
+
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["profile_key_mapping"]["to"], "work")
+        self.assertEqual(result["profile_key_mapping"]["rows"]["planner_delivery_queue"], 1)
+        profile = resolve_workspace_profile(explicit="work", profiles_path=self.synthetic.registry, env={})
+        with activate_workspace_profile(profile):
+            jobs = DelegationJobs(profile.db_path, **options)
+            status = jobs.get_status(job_id)  # the handle that the owner already holds still works
+            self.assertEqual((status["profile"], status["state"]), ("work", "queued"))
+            self.assertFalse(jobs.submit_job(**request)["created"])
+            self.assertEqual(jobs.claim_job(job_id=job_id)["job_id"], job_id)
+            inbox = PlannerInbox(profile.db_path, **options)
+            self.assertFalse(enqueue(inbox)["created"])
+            claimed = inbox.claim(project="demo", **RECIPIENT)
+            self.assertEqual(claimed["message"], "please decide")
+            fence = {"project": "demo", "claim_token": claimed["claim_token"], "request_id": "req-1", **RECIPIENT}
+            inbox.confirm_receipt(claimed["delivery_id"], **fence)
+            self.assertFalse(inbox.submit_action(claimed["delivery_id"], action_payload={"ok": True}, **fence)["duplicate"])
+        # The backup keeps the original keys.
+        backup = Path(result["backup_dir"]) / "ocx.db"
+        self.assertEqual(read_ro(backup, "SELECT profile FROM planner_delivery_queue"), [("",)])
+
+    def test_wrong_rekeying_fails_parity(self) -> None:
+        self.synthetic.ocx_v2()
+
+        def undo_mapping(staged: Path) -> None:
+            conn = sqlite3.connect(staged)
+            conn.execute("UPDATE planner_delivery_queue SET profile = ''")
+            conn.commit()
+            conn.close()
+
+        result = self.upgrade("work", after_stage=undo_mapping)
+        self.assertEqual(result["status"], "aborted")
+        self.assertEqual(result["mismatches"], ["pending_requests", "table_digests"])
+
+    def test_colliding_profile_keys_abort(self) -> None:
+        self.synthetic.ocx_v2()
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        insert_delivery(conn, "evt-pending", "pending", profile="ocx")  # same event as the "" row
+        conn.commit()
+        conn.close()
+        result = self.upgrade("work")
+        self.assertEqual((result["status"], result["mismatches"]), ("aborted", ["profile_keys"]))
+        self.assertFalse((self.synthetic.data / "pitloop").exists())
+
+
+class RetiredSourceTests(UpgradeCase):
+    """Finding 4: a retired v1 ledger also refuses the schema that a later client would add."""
+
+    def test_v1_source_rejects_the_state_machine(self) -> None:
+        self.synthetic.ocx_v1()
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        before = tree_snapshot(self.synthetic.ocx_data)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+            TaskStateMachine(self.synthetic.ocx_db)
+        self.assertEqual(tree_snapshot(self.synthetic.ocx_data), before)
+        self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT name FROM sqlite_master WHERE type = 'table'"), [("launches",)])
+        with TaskStateMachine(Path(result["profile"]["db_path"])) as machine:  # the new store takes the schema
+            self.assertEqual(machine.connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+
+    def test_cli_refuses_a_retired_ledger_and_names_the_replacement(self) -> None:
+        self.synthetic.ocx_v2()
+        self.assertEqual(self.upgrade("work")["status"], "completed")
+        other = self.synthetic.ocx_data / "other.db"
+        for db, code, text in ((self.synthetic.ocx_db, 1, "moved to profile 'work'"), (other, 0, "")):
+            with self.subTest(db=db.name):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.main(["--db", str(db), "list", "--json"], prog="pitloop"), code)
+                self.assertIn(text, err.getvalue())
+
+
+class PermissionTests(UpgradeCase):
+    """Finding 5: private files stay private in the backup and in the destination."""
+
+    def test_private_source_is_never_widened(self) -> None:
+        self.synthetic.ocx_v2()
+        for directory in (self.synthetic.ocx_config, self.synthetic.ocx_data, self.synthetic.ocx_cache):
+            os.chmod(directory, 0o700)
+            for path in directory.iterdir():
+                os.chmod(path, 0o600)
+        old_umask = os.umask(0)  # nothing may depend on the umask
+        self.addCleanup(os.umask, old_umask)
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+
+        def mode(path: Path) -> int:
+            return stat.S_IMODE(path.lstat().st_mode)
+
+        self.assertEqual(mode(self.synthetic.ocx_db), 0o400)
+        targets = self.synthetic.profile_paths("work")
+        for path in targets.values():
+            self.assertEqual(mode(path), 0o600, path)
+            self.assertEqual(mode(path.parent), 0o700, path.parent)
+        staging = self.synthetic.data / "pitloop" / "migrations"
+        for path in (staging, *staging.rglob("*")):
+            self.assertEqual(mode(path) & 0o077, 0, path)
+        backups = [p for p in Path(result["backup_dir"]).rglob("*") if p.is_file()]
+        self.assertEqual(len(backups), len(targets))
+        for path in backups:
+            self.assertEqual(mode(path), 0o400, path)
+
+    def test_shared_source_keeps_its_mode_and_backups_lose_only_write_bits(self) -> None:
+        self.synthetic.ocx_v2()
+        config = self.synthetic.ocx_config / "config.json"
+        os.chmod(config, 0o640)
+        result = self.upgrade("work")
+        self.assertEqual(stat.S_IMODE(self.synthetic.profile_paths("work")["config_path"].stat().st_mode), 0o640)
+        saved = next(p for p in Path(result["backup_dir"]).rglob("config.json"))
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o440)
 
 
 class UpgradeCliTests(UpgradeCase):

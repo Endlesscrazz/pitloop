@@ -30,6 +30,8 @@ PROFILES_PATH_ENV = "PITLOOP_PROFILES_PATH"
 PROFILE_ENV = "PITLOOP_PROFILE"
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
+RETIRED_STORE_SENTINEL = "MIGRATED-TO-PITLOOP.json"
+
 _PATH_KEYS = ("config_path", "models_path", "db_path", "state_path", "diagnostics_path", "override_path")
 _PROFILE_KEYS = frozenset({"match_paths", *_PATH_KEYS})
 
@@ -158,6 +160,26 @@ def load_workspace_profiles(
     if not source.is_file():
         return None, {}
     return _profiles_from_raw(_read_registry_raw(source), Path.home() if home_dir is None else Path(home_dir))
+
+
+def retired_store_profile(db_path: Path | str) -> str | None:
+    """Name of the profile that replaced this ledger, or None when it was never migrated.
+
+    A migration leaves a sentinel file beside the retired ledger. An unreadable sentinel still
+    counts as retired: a damaged marker must not open the old store for writes again.
+    """
+    ledger = Path(db_path).expanduser().resolve()
+    try:
+        payload = json.loads(ledger.with_name(RETIRED_STORE_SENTINEL).read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get("source_db_name", "ocx.db") != ledger.name:
+        return None
+    return str(payload.get("migrated_to_profile") or "unknown")
 
 
 def _resolved(value: Path | str) -> Path:

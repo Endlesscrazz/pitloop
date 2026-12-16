@@ -220,6 +220,7 @@ from .workspace_profiles import (
     load_workspace_profiles,
     remove_workspace_profile,
     resolve_workspace_profile,
+    retired_store_profile,
 )
 from .profile_models import default_models_path, load_model_overrides, render_default_models_toml
 from .profile_manager import (
@@ -9961,6 +9962,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
 
 
 LEGACY_ALIASES = ("ocx", "ocx2")
+# Commands that still run when the selected ledger is retired: they inspect or repair the setup.
+_RETIRED_STORE_EXEMPT = frozenset({"profile", "config", "models", "harnesses", "doctor", "init"})
 ALIAS_USAGE_FILENAME = "alias-usage.json"
 
 
@@ -9974,16 +9977,20 @@ def _invoked_legacy_alias(prog: str | None) -> str | None:
     return name if name in LEGACY_ALIASES else None
 
 
+def _warn_legacy_alias(alias: str, route: str) -> None:
+    print(
+        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
+        file=sys.stderr,
+    )
+
+
 def _record_legacy_alias_use(alias: str, command: str | None, data_dir: Path) -> None:
     """Warn on stderr and bump a local counter keyed by alias and subcommand only.
 
     The counter stores no prompts, arguments, paths or other values. It never raises.
     """
     route = command or "(none)"
-    print(
-        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
-        file=sys.stderr,
-    )
+    _warn_legacy_alias(alias, route)
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         target = data_dir / ALIAS_USAGE_FILENAME
@@ -10060,6 +10067,8 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             _record_legacy_alias_use(legacy_alias, "hook", default_db_path().parent)
         return _hook(arguments)
     active_wp = None
+    # A migration run writes only what it reports, so it leaves no usage counter or diagnostic row.
+    migrates = arguments.command == "profile" and getattr(arguments, "profile_action", None) == "migrate"
     try:
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
             "add", "list", "which", "remove", "presets", "migrate",
@@ -10079,11 +10088,20 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
                     arguments.db = default_db_path()
                 if getattr(arguments, "state_out", None) is None:
                     arguments.state_out = default_state_path()
-            if legacy_alias:
+            if legacy_alias and migrates:
+                _warn_legacy_alias(legacy_alias, "profile migrate")
+            elif legacy_alias:
                 _record_legacy_alias_use(
                     legacy_alias, arguments.command,
                     Path(arguments.db).parent if getattr(arguments, "db", None) is not None else default_db_path().parent,
                 )
+            if arguments.command not in _RETIRED_STORE_EXEMPT and getattr(arguments, "db", None) is not None:
+                replacement = retired_store_profile(arguments.db)
+                if replacement is not None:
+                    raise ProfileError(
+                        f"{arguments.db} is retired: its work moved to profile {replacement!r}. "
+                        f"Use 'pitloop -P {replacement} {arguments.command}' instead."
+                    )
             active_custom = None
             cfg_override = getattr(arguments, "config_path", None)
             if cfg_override is None and active_wp is not None:
@@ -10120,7 +10138,7 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         EnvelopeValidationError,
         LoopBreakerTripped,
     ) as error:
-        if argv is None:
+        if argv is None and not migrates:
             # The with-block above has exited; re-enter it so the diagnostic lands in the profile's own log.
             with activate_workspace_profile(active_wp):
                 record_diagnostic(
