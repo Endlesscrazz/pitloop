@@ -299,11 +299,11 @@ class HarnessAdapterTests(unittest.TestCase):
         )
         self.assertEqual(parity_plan.env, claude_parity.env)
         self.assertEqual(parity_plan.argv, (
-            "codex", "--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]',
+            "codex", "--model", "gpt-6.1-sol", "-c", 'notify=["pitloop", "codex-notify"]',
             "--dangerously-bypass-hook-trust", "--cd", "/work/repo-alpha", "Implement task-001.",
         ))
         self.assertEqual(parity_plan.herdr_args, (
-            "--model", "gpt-6.1-sol", "-c", 'notify=["ocx2", "codex-notify"]',
+            "--model", "gpt-6.1-sol", "-c", 'notify=["pitloop", "codex-notify"]',
             "--dangerously-bypass-hook-trust", "Implement task-001.",
         ))
 

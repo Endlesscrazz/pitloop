@@ -375,7 +375,7 @@ def resolve_delegation(
 
     if cls_key == "bulk-read":
         command_hint = (
-            f'ocx2 bulk-read --harness {spec.name} --model {model} '
+            f'pitloop bulk-read --harness {spec.name} --model {model} '
             '--question "<question>" --paths <files...>'
         )
     elif spec.name == "claude":

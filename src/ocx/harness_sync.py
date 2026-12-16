@@ -63,7 +63,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--guardrail")
     parser.add_argument("--event", choices=("Stop", "Notification", "SessionEnd"))
-    parser.add_argument("--ocx", default="ocx2")
+    parser.add_argument("--ocx", default="pitloop")  # flag name kept for v1.6 compatibility
     args = parser.parse_args()
     try:
         payload = json.load(sys.stdin)
@@ -532,7 +532,7 @@ def sync_harnesses(
     agents_dir: Path | None = None,
     harnesses: Sequence[str] = SUPPORTED_SYNC_HARNESSES,
     mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
-    ocx_bin: str = "ocx2",
+    ocx_bin: str = "pitloop",
     python_bin: str = "/usr/bin/python3",
     dry_run: bool = False,
 ) -> dict[str, Any]:

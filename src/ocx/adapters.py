@@ -358,7 +358,7 @@ class CodexAdapter(HarnessAdapter):
             ))
             if restricted else ()
         )
-        notify_args = ("-c", 'notify=["ocx2", "codex-notify"]')
+        notify_args = ("-c", 'notify=["pitloop", "codex-notify"]')
         mcp_args = tuple(codex_mcp_disable_args(
             mcp_allowlist, codex_config_path=codex_config_path, browser_mcp_server=browser_mcp_server,
         ))

@@ -43,6 +43,91 @@ class BackendError(RuntimeError):
     """A runtime could not launch the worker."""
 
 
+class PitloopUnavailableError(BackendError):
+    """The `pitloop` executable cannot be found, so nothing may be dispatched."""
+
+
+MODULE_FALLBACK_ENV = "PITLOOP_ALLOW_MODULE_FALLBACK"
+
+
+def _pitloop_module_importable(python: str, pythonpath: str | None) -> bool:
+    """Return whether `python -m pitloop` can start in a fresh pane-like environment.
+
+    A pane shell does not inherit this process's `sys.path` tweaks, so the probe runs with
+    `PYTHONPATH` removed (or set to exactly `pythonpath`) from a neutral working directory.
+    """
+    import sys
+    import tempfile
+
+    probe_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if pythonpath:
+        probe_env["PYTHONPATH"] = pythonpath
+    code = (
+        "import importlib.util, sys; "
+        "sys.exit(0 if importlib.util.find_spec('pitloop.__main__') else 1)"
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="pitloop-probe-") as neutral_cwd:
+            done = subprocess.run(
+                [python, "-c", code], env=probe_env, cwd=neutral_cwd,
+                capture_output=True, timeout=20,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def resolve_pitloop_command(
+    *,
+    allow_module_fallback: bool | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    executable: str | None = None,
+    pythonpath: str | None = None,
+) -> list[str]:
+    """Return the argv prefix that runs Pitloop; never route through `ocx` or `ocx2`.
+
+    Order: `pitloop` on PATH, then a `pitloop` next to the running interpreter, then
+    `[python, -m, pitloop]` only when explicitly allowed (argument, or
+    PITLOOP_ALLOW_MODULE_FALLBACK=1). The module fallback is validated in a clean,
+    pane-like environment first. When `pitloop` imports only with a `PYTHONPATH` (a source
+    checkout), that path is forwarded explicitly as an absolute `env PYTHONPATH=...` prefix.
+    Raises PitloopUnavailableError otherwise, so callers fail before any dispatch side effect.
+    """
+    import sys
+
+    found = which("pitloop")
+    if found:
+        return [str(found)]
+    python = executable if executable is not None else sys.executable
+    if python:
+        sibling = Path(python).parent / "pitloop"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return [str(sibling)]
+    if allow_module_fallback is None:
+        allow_module_fallback = (os.environ.get(MODULE_FALLBACK_ENV) or "").strip() == "1"
+    if allow_module_fallback and python:
+        if _pitloop_module_importable(python, None):
+            return [python, "-m", "pitloop"]
+        raw_path = pythonpath if pythonpath is not None else os.environ.get("PYTHONPATH", "")
+        forwarded = os.pathsep.join(
+            os.path.abspath(os.path.expanduser(part)) for part in str(raw_path or "").split(os.pathsep) if part
+        )
+        if forwarded and _pitloop_module_importable(python, forwarded):
+            return ["/usr/bin/env", f"PYTHONPATH={forwarded}", python, "-m", "pitloop"]
+        raise PitloopUnavailableError(
+            f"{MODULE_FALLBACK_ENV}=1 was set, but 'python -m pitloop' cannot import pitloop in a "
+            "clean pane environment (no ambient PYTHONPATH), so the worker was not launched. "
+            "Install it (for example: uv tool install pitloop) or put 'pitloop' on PATH. "
+            "Pitloop never falls back to the legacy 'ocx' or 'ocx2' commands."
+        )
+    raise PitloopUnavailableError(
+        "The 'pitloop' executable was not found on PATH or next to the Python interpreter, "
+        "so the worker was not launched. Install it (for example: uv tool install pitloop) "
+        f"or set {MODULE_FALLBACK_ENV}=1 to allow 'python -m pitloop'. "
+        "Pitloop never falls back to the legacy 'ocx' or 'ocx2' commands."
+    )
+
+
 class RuntimeBackend(ABC):
     """Execute a launch plan without choosing the coding harness."""
 
@@ -1014,6 +1099,12 @@ class ExecutorPoolBackend(RuntimeBackend):
         import shlex
         from .herdr import find_free_executor_pool_pane, inspect_executor_pool, split_executor_pool_pane
 
+        # Resolve Pitloop first: a missing executable must refuse before any pane is touched.
+        pitloop_cmd = (
+            resolve_pitloop_command(pythonpath=(getattr(plan, "env", None) or {}).get("PYTHONPATH"))
+            if self._ocx_argv_builder is None else None
+        )
+
         slot, total = find_free_executor_pool_pane(
             tab_substr=self.tab_substr,
             session_filter=self.session_filter,
@@ -1057,9 +1148,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         if self._ocx_argv_builder is not None:
             cmd_tokens = self._ocx_argv_builder(pane_id)
         else:
-            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
-            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor,
-                          "--model", plan.model, "--model-resolved"]
+            cmd_tokens = [*pitloop_cmd, "run", task_id, "--backend", "inplace",
+                          "--executor", plan.executor, "--model", plan.model, "--model-resolved"]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
         plan_env = dict(getattr(plan, "env", None) or {})
         # The pane must write back to the same workspace profile's database.

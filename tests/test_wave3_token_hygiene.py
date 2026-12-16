@@ -70,7 +70,7 @@ class Wave3TokenHygieneTests(unittest.TestCase):
         self.assertTrue(used_ptr_big)
         self.assertLess(len(out_big.encode("utf-8")), 2000)
         self.assertIn(str(big_path.resolve()), out_big)
-        self.assertIn("ocx2 bulk-read", out_big)
+        self.assertIn("pitloop bulk-read", out_big)
 
         # Escape hatch: inline_prompt=True sends full text
         out_forced, used_ptr_forced = select_launch_prompt(
