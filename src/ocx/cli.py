@@ -279,6 +279,7 @@ from .worktree import (
     default_worktree_path,
     inspect_task_branch,
     is_branch_merged,
+    is_branch_tree_merged,
     is_worktree_dirty,
     check_non_packet_refs_unchanged,
     load_ref_snapshot,
@@ -5652,6 +5653,8 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 if into_ref:
                     resolve_ref_sha(repo_root, into_ref)
                 merged = is_branch_merged(repo_root, task.branch, merge_target)
+                if not merged:
+                    merged = is_branch_tree_merged(repo_root, task.branch, merge_target)
             except WorktreeError:
                 merged = False
             if not merged:
@@ -5859,6 +5862,7 @@ def _clean(arguments: argparse.Namespace) -> int:
                 "merge_target": merge_target,
                 "dirty": bool(checked["dirty"]),
                 "merged": bool(checked["merged"]),
+                "merged_via_tree_match": bool(checked.get("merged_via_tree_match")),
                 "keep_branch": bool(arguments.keep_branch),
                 "force": bool(arguments.force),
             }

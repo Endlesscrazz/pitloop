@@ -613,6 +613,84 @@ class RefSnapshotTests(_FixtureCase):
                         run_git(self.repo, "update-ref", name, sha)
                 self.assertEqual(snapshot_non_packet_refs(self.repo, PACKET_BRANCH), before)
 
+    def _check(self):
+        return check_non_packet_refs_unchanged(self.repo, PACKET_BRANCH, self.baseline)
+
+    def test_concurrent_sibling_branches_added_or_moved_are_tolerated(self) -> None:
+        head = commit_in(self.worktree)
+        self.save()
+        for name in ("ocx/sibling", "pitloop/sibling", "session/sibling"):
+            run_git(self.repo, "branch", name, "main")
+        run_git(self.repo, "update-ref", "refs/heads/ocx/sibling-task", head)  # moved existing sibling
+        self.assertEqual(self._check(), (True, []))
+        report = run_verification(self.task)
+        self.assertTrue(self.ref_check(report).passed)
+        self.assertTrue(report.passed, [c.summary for c in report.checks if not c.passed])
+        run_git(self.repo, "branch", "-f", "pitloop/sibling", head)  # moved again
+        self.assertEqual(self._check(), (True, []))
+
+    def test_deleting_a_sibling_branch_fails_closed(self) -> None:
+        commit_in(self.worktree)
+        self.save()
+        run_git(self.repo, "worktree", "remove", "--force", str(self.fx["sibling"]))
+        run_git(self.repo, "branch", "-D", "ocx/sibling-task")
+        ok, violations = self._check()
+        self.assertFalse(ok)
+        self.assertTrue(any(line.startswith("deleted refs/heads/ocx/sibling-task") for line in violations))
+        self.assertFalse(self.ref_check(run_verification(self.task)).passed)
+
+    def test_wave_branch_add_and_ancestor_advance_are_tolerated(self) -> None:
+        head = commit_in(self.worktree)
+        run_git(self.repo, "branch", "wave/v16-test", "main")
+        self.baseline = snapshot_non_packet_refs(self.repo, PACKET_BRANCH)
+        self.save()
+        # Fast-forward advance.
+        run_git(self.repo, "branch", "-f", "wave/v16-test", head)
+        self.assertEqual(self._check(), (True, []))
+        # Merge-commit advance (ancestor preserved).
+        run_git(self.fx["sibling"], "merge", "-q", "--no-ff", "-m", "merge", "wave/v16-test")
+        merged = run_git(self.fx["sibling"], "rev-parse", "HEAD").stdout.strip()
+        run_git(self.repo, "branch", "-f", "wave/v16-test", merged)
+        self.assertEqual(self._check(), (True, []))
+        report = run_verification(self.task)
+        self.assertTrue(self.ref_check(report).passed)
+
+    def test_new_wave_branch_is_tolerated(self) -> None:
+        commit_in(self.worktree)
+        self.save()
+        run_git(self.repo, "branch", "wave/v16-new", "main")
+        self.assertEqual(self._check(), (True, []))
+        self.assertTrue(self.ref_check(run_verification(self.task)).passed)
+
+    def test_wave_branch_non_ancestor_reset_or_delete_fails_closed(self) -> None:
+        head = commit_in(self.worktree)
+        run_git(self.repo, "branch", "wave/v16-test", head)
+        self.baseline = snapshot_non_packet_refs(self.repo, PACKET_BRANCH)
+        self.save()
+        main_sha = run_git(self.repo, "rev-parse", "main").stdout.strip()
+        run_git(self.repo, "branch", "-f", "wave/v16-test", main_sha)  # rewind: not an ancestor advance
+        ok, violations = self._check()
+        self.assertFalse(ok)
+        self.assertTrue(any(line.startswith("moved refs/heads/wave/v16-test") for line in violations))
+        self.assertFalse(self.ref_check(run_verification(self.task)).passed)
+        run_git(self.repo, "branch", "-f", "wave/v16-test", head)
+        self.assertEqual(self._check(), (True, []))
+        run_git(self.repo, "branch", "-D", "wave/v16-test")
+        ok, violations = self._check()
+        self.assertFalse(ok)
+        self.assertTrue(any(line.startswith("deleted refs/heads/wave/v16-test") for line in violations))
+
+    def test_wave_branch_diverged_rewrite_fails_closed(self) -> None:
+        packet_head = commit_in(self.worktree, "a.txt")
+        run_git(self.repo, "branch", "wave/v16-test", packet_head)
+        self.baseline = snapshot_non_packet_refs(self.repo, PACKET_BRANCH)
+        self.save()
+        diverged = commit_in(self.fx["sibling"], "diverged.txt")  # child of main, not of packet_head
+        run_git(self.repo, "branch", "-f", "wave/v16-test", diverged)
+        ok, violations = self._check()
+        self.assertFalse(ok)
+        self.assertTrue(any(line.startswith("moved refs/heads/wave/v16-test") for line in violations))
+
     def test_corrupt_or_mismatched_snapshot_fails_closed(self) -> None:
         commit_in(self.worktree)
         cases = {
@@ -678,13 +756,22 @@ class RefSnapshotTests(_FixtureCase):
         self.assertTrue(launch["checked_clean"])
         # Between turns the loop merges into a wave branch and another task's worker commits.
         sibling_head = commit_in(self.fx["sibling"], "sibling.txt")
-        self.assertIn("refs/heads/ocx/sibling-task", cli._ref_snapshot_violation(task, wt))
+        # A concurrent sibling advance is tolerated without authorization ...
+        self.assertIsNone(cli._ref_snapshot_violation(task, wt))
+        # ... but a non-sibling, non-wave ref (other-branch) is still a violation.
+        other_before = run_git(self.repo, "rev-parse", "other-branch").stdout.strip()
+        run_git(self.repo, "branch", "-f", "other-branch", sibling_head)
+        self.assertIn("refs/heads/other-branch", cli._ref_snapshot_violation(task, wt))
+        run_git(self.repo, "branch", "-f", "other-branch", other_before)
+        self.assertIsNone(cli._ref_snapshot_violation(task, wt))
         cli._authorize_orchestrated_refs(
             _RowsOnly([task]), "fixture", launch["refs"], snapshot_non_packet_refs(self.repo, ""),
             only="refs/heads/ocx/sibling-task",
         )
         before = snapshot_non_packet_refs(self.repo, "")
         run_git(self.repo, "branch", "wave/round", sibling_head)
+        # A new wave branch is tolerated before authorization too.
+        self.assertIsNone(cli._ref_snapshot_violation(task, wt))
         cli._authorize_orchestrated_refs(_RowsOnly([task]), "fixture", before, snapshot_non_packet_refs(self.repo, ""))
         authorized = load_ref_snapshot(self.snapshot)["refs"]
         self.assertEqual(authorized["refs/heads/wave/round"], sibling_head)
@@ -735,10 +822,10 @@ class RefSnapshotTests(_FixtureCase):
     def test_in_progress_async_baseline_is_never_refreshed(self) -> None:
         cli._ensure_launch_ref_snapshot(self.task, self.worktree)  # launched, turn not judged yet
         original = self.snapshot.read_bytes()
-        run_git(self.repo, "branch", "wave/round", "main")
+        run_git(self.repo, "branch", "stray-branch", "main")  # not a sibling or wave ref: a violation
         cli._ensure_launch_ref_snapshot(self.task, self.worktree)
         self.assertEqual(self.snapshot.read_bytes(), original)
-        self.assertIn("refs/heads/wave/round", cli._ref_snapshot_violation(self.task, self.worktree))
+        self.assertIn("refs/heads/stray-branch", cli._ref_snapshot_violation(self.task, self.worktree))
 
     def test_violated_turn_is_never_cleared_by_a_later_turn(self) -> None:
         task, wt = self.task, self.worktree
