@@ -25,6 +25,7 @@ from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
 from ocx.schema import CriticReport
 from ocx.worktree import default_worktree_path, remove_worktree
+from tests._isolation import IsolatedTestCase
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -57,7 +58,7 @@ def tool_call(name: str, arguments: dict, request_id: int = 1) -> dict:
     return rpc("tools/call", {"name": name, "arguments": arguments}, request_id)
 
 
-class McpTestCase(unittest.TestCase):
+class McpTestCase(IsolatedTestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

@@ -32,6 +32,7 @@ from ocx.schema import ContainerSpec, CriticFinding, CriticReport, OcxConfig
 from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.state_machine import TaskStateMachine
 from ocx.tokens import sync_token_logs
+from tests._isolation import IsolatedTestCase
 def _encode_varint(val: int) -> bytes:
   out = bytearray()
   v = int(val)
@@ -105,7 +106,44 @@ def _realistic_guard_script() -> str:
     "else:\n"
     "    if bad: print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny'}}))\n"
   )
-class Phase7UniversalHarnessTests(unittest.TestCase):
+EVICTED_OWNER_CASES = (
+  ("running", "2026-12-03T11:00:00Z", True), ("archived", "2026-12-03T11:00:00Z", True),
+  ("archived", "2026-12-03T10:00:00Z", True), ("archived", "2026-12-03T09:59:00Z", False),
+)
+def run_evicted_worker_cases(testcase, root, state_for=None) -> list[Path | None]:
+  """Replay the evicted-headless-worker hook cases; return the state path used by each case.
+
+  `state_for(index)` picks the case's state file. The default is `root / f"evicted-{index}.json"`.
+  Returning None (the old behaviour) makes the hook fall back to `default_state_path()`, the live
+  profile state.json; only the sentinel regression in test_test_isolation.py does that, on purpose.
+  """
+  from ocx.hooks import process_hook_stdin
+  state_for = state_for or (lambda index: root / f"evicted-{index}.json")
+  hook_env = {"OCX_ROLE": "executor", "OCX_PROJECT": "demo", "OCX_TASK_ID": "worker", "HERDR_PANE_ID": "w1:p1"}
+  used: list[Path | None] = []
+  for index, (owner_state, owner_ts, fenced) in enumerate(EVICTED_OWNER_CASES):
+    with testcase.subTest(owner_state=owner_state, owner_ts=owner_ts):
+      db, state = root / f"evicted-{index}.db", state_for(index)
+      used.append(state)
+      def fire(payload):
+        return process_hook_stdin(json.dumps(payload), env=hook_env, db_path=db, state_path=state)
+      with TaskStateMachine(db) as sm:
+        for tid in ("worker", "owner"):
+          sm.create_task(build_contract(task_id=tid, project="demo", repo_root=str(root), goal="Fence"))
+        sm.transition_task("demo", "worker", "running", source="run", herdr_pane_id="w1:p1",
+          now_iso="2026-12-03T10:00:00Z")
+        sm.transition_task("demo", "owner", "running", source="run", herdr_pane_id="w1:p1", now_iso=owner_ts)
+        if owner_state == "archived":
+          sm.transition_task("demo", "owner", "archived", source="archive", now_iso=owner_ts)
+        sm.transition_task("demo", "worker", "running", source="run", herdr_state="working")
+        restarted = sm.get_task("demo", "worker")
+        fire({"hook_event_name": "SessionEnd"})
+        if fenced:
+          testcase.assertEqual(sm.get_task("demo", "worker"), restarted)
+        else:
+          testcase.assertEqual(sm.get_task("demo", "worker").herdr_state, "closed")
+  return used
+class Phase7UniversalHarnessTests(IsolatedTestCase):
   def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -3720,26 +3758,8 @@ class Phase7UniversalHarnessTests(unittest.TestCase):
       fire({"hook_event_name": "Stop"}, current_env)
       self.assertEqual(sm.get_task("demo", "worker").state, "ready_to_merge")
     # An evicted headless worker is protected by both active and recent archived owners.
-    for index, (owner_state, owner_ts, fenced) in enumerate((("running", "2026-12-03T11:00:00Z", True),
-        ("archived", "2026-12-03T11:00:00Z", True), ("archived", "2026-12-03T10:00:00Z", True),
-        ("archived", "2026-12-03T09:59:00Z", False))):
-      with self.subTest(owner_state=owner_state, owner_ts=owner_ts):
-        db, state = root / f"evicted-{index}.db", None
-        with TaskStateMachine(db) as sm:
-          for tid in ("worker", "owner"):
-            sm.create_task(build_contract(task_id=tid, project="demo", repo_root=str(root), goal="Fence"))
-          sm.transition_task("demo", "worker", "running", source="run", herdr_pane_id="w1:p1",
-            now_iso="2026-12-03T10:00:00Z")
-          sm.transition_task("demo", "owner", "running", source="run", herdr_pane_id="w1:p1", now_iso=owner_ts)
-          if owner_state == "archived":
-            sm.transition_task("demo", "owner", "archived", source="archive", now_iso=owner_ts)
-          sm.transition_task("demo", "worker", "running", source="run", herdr_state="working")
-          restarted = sm.get_task("demo", "worker")
-          fire({"hook_event_name": "SessionEnd"})
-          if fenced:
-            self.assertEqual(sm.get_task("demo", "worker"), restarted)
-          else:
-            self.assertEqual(sm.get_task("demo", "worker").herdr_state, "closed")
+    # Each case gets its own state file: `state_path=None` would write the live profile state.json.
+    run_evicted_worker_cases(self, root)
 
     # Archived closed sessions reset their status and can process new hooks after reopen.
     db, state = root / "reopen.db", root / "reopen.json"
