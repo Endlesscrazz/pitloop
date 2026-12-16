@@ -188,8 +188,23 @@ def reconcile_state(
     path_exists: Callable[[str], bool] = os.path.exists,
     goals: list[GoalSummary] | None = None,
     planner_waits: list[dict[str, Any]] | None = None,
+    managed_records: list[dict[str, Any]] | None = None,
 ) -> StateSnapshot:
-    """Merge ledger evidence and live panes without retaining archived tasks."""
+    """Merge ledger evidence and live panes without retaining archived tasks.
+
+    `managed_records` (CP03) are the managed SQLite tasks, independent of any telemetry
+    ledger: one record per managed task (archived included), carrying its durable binding
+    (`herdr_session`, `herdr_binding_pane`, `herdr_binding_status`) and `managed_snapshot`,
+    the exact TaskSnapshot `publish_state` emits for it (None when it emits none). A managed
+    task replaces any ledger record of the same identity and is emitted verbatim, so `sync`
+    and `publish_state` agree on its lifecycle state and binding fields during a Herdr outage.
+    Managed records still take part in pane matching, so their agents are never re-attributed.
+
+    Binding rules: only an `active` session-qualified binding reserves its exact
+    (session, pane), and a record with an active qualified binding matches nothing else (never
+    another session's agent by worktree or identity). A `closed`/`superseded` binding reserves
+    nothing and never claims an agent at its former (session, pane).
+    """
     if now_epoch is None:
         parsed_now = _timestamp(now_iso)
         now_epoch = parsed_now if math.isfinite(parsed_now) else datetime.now(timezone.utc).timestamp()
@@ -200,16 +215,27 @@ def reconcile_state(
 
     # (priority, session, pane_id): identical output whatever order Herdr listed the agents in.
     agents = sorted(herdr_agents, key=agent_sort_key)
-    records = list(task_records)
+    managed = list(managed_records or [])
+    managed_ids = {(record["project"], record["task_id"]) for record in managed}
+    records = [record for record in task_records
+               if (record.get("project"), record.get("task_id")) not in managed_ids] + managed
     identities = {(record["project"], record["task_id"]) for record in records}
     assigned_panes: set[tuple[str, str]] = set()
     matches: dict[int, HerdrAgent] = {}
     # A record bound session-qualified (CP03) owns exactly its (session, pane): reserve those
     # first, so an identical pane ID in another session can never satisfy or steal it.
     by_key = {_pane_key(agent): agent for agent in agents if agent.session}
+    qualified: set[int] = set()
+    former: dict[int, tuple[str, str]] = {}
     for record_index, record in enumerate(records):
         bound = (str(record.get("herdr_session") or ""), str(record.get("herdr_binding_pane") or ""))
-        agent = by_key.get(bound) if all(bound) else None
+        if not all(bound):
+            continue
+        if str(record.get("herdr_binding_status") or "active") != "active":
+            former[record_index] = bound  # closed/superseded: never reserves or reclaims it
+            continue
+        qualified.add(record_index)
+        agent = by_key.get(bound)
         if agent is not None and bound not in assigned_panes:
             matches[record_index] = agent
             assigned_panes.add(bound)
@@ -217,10 +243,10 @@ def reconcile_state(
     # a less-specific record from claiming a pane assigned to another task.
     for exact_only in (True, False):
         for record_index, record in enumerate(records):
-            if record_index in matches:
+            if record_index in matches or record_index in qualified:
                 continue
             for agent in agents:
-                if _pane_key(agent) in assigned_panes:
+                if _pane_key(agent) in assigned_panes or _pane_key(agent) == former.get(record_index):
                     continue
                 exact_match = bool(record.get("worktree")) and (
                     _normalized_path(agent.cwd) == _normalized_path(record["worktree"])
@@ -254,6 +280,10 @@ def reconcile_state(
 
     tasks = []
     for record_index, record in enumerate(records):
+        if "managed_snapshot" in record:
+            if record["managed_snapshot"] is not None:
+                tasks.append(record["managed_snapshot"])
+            continue
         live_agent = matches.get(record_index)
         worktree = record.get("worktree") or None
         worktree_exists = bool(worktree) and path_exists(worktree)

@@ -145,6 +145,8 @@ from .governance import (
     decide_scoped_round_limit,
     get_launch_claim,
     goal_stop_problem,
+    authorize_direct_launch,
+    fence_claimed_launch,
     issue_and_claim_launch,
     issue_launch_claim,
     reconcile_pool_handoff,
@@ -1285,11 +1287,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 
 def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]:
-    from .state_machine import list_planner_waits_from_connection, runtime_binding_view
+    from .state_machine import write_state_snapshot
 
     telemetry = None
-    goals = None
-    planner_waits = None
     with _open_store(arguments.db) as store:
         store.sync_logs(arguments.logs_dir)
         records = store.get_task_records()
@@ -1299,31 +1299,27 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
             summary = get_today_telemetry(connection)
             if summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0:
                 telemetry = summary
-            try:
-                goals = list_goals_from_connection(connection, include_done=False) or None
-            except sqlite3.OperationalError:
-                goals = None
-            planner_waits = list_planner_waits_from_connection(connection) or None
-            # CP03 parity with publish_state: the same durable binding fields on each task.
-            bindings = runtime_binding_view(connection)
-            if bindings:
-                records = [_with_binding(record, bindings.get((record.get("project"), record.get("task_id"))))
-                           for record in records]
-    base_snapshot = reconcile_state(records, list_herdr_agents(), goals=goals, planner_waits=planner_waits)
-    snapshot = (
-        StateSnapshot(
-            version=base_snapshot.version,
-            updated_at=base_snapshot.updated_at,
-            counts=base_snapshot.counts,
-            tasks=base_snapshot.tasks,
-            telemetry=telemetry,
-            goals=base_snapshot.goals,
-            planner_waits=base_snapshot.planner_waits,
+    # Probe Herdr first; every SQLite fact (managed tasks, bindings, goals with their execution
+    # controls, claims, review locks, planner waits) is re-read afterwards, inside the shared
+    # snapshot lock, so a `goal stop` committed during the probe is never overwritten (CP04).
+    agents = list_herdr_agents()
+    # Opened before the snapshot lock is taken, so nothing under the lock but plain reads.
+    with contextlib.ExitStack() as stack:
+        machine = (
+            stack.enter_context(_open_machine(arguments.db, None)) if Path(arguments.db).is_file() else None
         )
-        if telemetry is not None
-        else base_snapshot
-    )
-    write_state_atomic(snapshot, arguments.state_out)
+
+        def rebuild() -> StateSnapshot:
+            goals, planner_waits, managed = _sync_sqlite_view(machine)
+            base = reconcile_state(
+                records, agents, goals=goals, planner_waits=planner_waits, managed_records=managed,
+            )
+            return replace(base, telemetry=telemetry) if telemetry is not None else base
+
+        snapshot = write_state_snapshot(
+            None, arguments.state_out, rebuild=rebuild,
+            writer=lambda built, path: write_state_atomic(built, path),
+        )
     payload = snapshot.to_dict()
     if emit:
         if getattr(arguments, "json", False):
@@ -1338,17 +1334,25 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
     return payload
 
 
-def _with_binding(record: dict[str, Any], binding: dict[str, Any] | None) -> dict[str, Any]:
-    """A sync record carrying its task's session-qualified runtime binding (when it has one)."""
-    if not binding:
-        return record
-    return {
-        **record,
-        "herdr_session": binding.get("herdr_session"),
-        "binding_version": binding.get("binding_version"),
-        "runtime_health": binding.get("runtime_health"),
-        "herdr_binding_pane": binding.get("pane_id"),
-    }
+def _sync_sqlite_view(
+    machine: Any,
+) -> tuple[list[Any] | None, list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """(goals, planner_waits, managed records) read fresh from the managed task database.
+
+    Reads only (it runs under the snapshot lock). The managed records come from SQLite only
+    (independent of the telemetry ledgers), with each task's lifecycle state and durable
+    runtime binding (CP03).
+    """
+    from .state_machine import list_planner_waits_from_connection
+
+    if machine is None:
+        return None, None, []
+    try:
+        goals = list_goals_from_connection(machine.connection, include_done=False) or None
+    except sqlite3.OperationalError:
+        goals = None
+    planner_waits = list_planner_waits_from_connection(machine.connection) or None
+    return goals, planner_waits, machine.managed_sync_records()
 
 
 def _state(arguments: argparse.Namespace) -> dict[str, Any]:
@@ -1446,45 +1450,51 @@ def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
             reap_stale_containers(active_tasks=active_keys)
 
     _reconcile_dead_tmux_panes(db_path, state_path)
-    session_bound = _reconcile_session_bound_panes(db_path, state_path)
+
+    # Every candidate -- session-qualified and legacy bare-ID -- is captured with its fence
+    # (attempt, binding version, session, pane) BEFORE Herdr is probed; each result is applied
+    # only under BEGIN IMMEDIATE while that fence still holds (CP03).
+    with _open_machine(db_path, state_path) as machine:
+        probes = machine.list_runtime_probes(include_idle=True)
+        legacy = machine.list_legacy_pane_candidates()
+    _reconcile_session_bound_panes(db_path, state_path, probes=probes)
+    if not legacy:
+        return
 
     live_pane_ids = list_all_live_pane_ids()
     if live_pane_ids is None:
         return
     live_agent_panes = {agent.pane_id for agent in list_herdr_agents()}
+    changed = False
     with _open_machine(db_path, state_path) as machine:
-        for task in machine.list_tasks(include_archived=False):
-            if not task.herdr_pane_id or task.backend == "tmux":
-                continue  # tmux panes are not Herdr panes; _reconcile_dead_tmux_panes owns them
-            if (task.project, task.task_id) in session_bound:
-                continue  # judged per (session, pane) above; a bare pane ID proves nothing
-            if task.state == "running" and task.herdr_pane_id not in live_agent_panes:
-                dead_pane = task.herdr_pane_id
+        for candidate in legacy:
+            pane = str(candidate["pane_id"])
+            if candidate["state"] == "running" and pane not in live_agent_panes:
+                fail_reason: str | None = f"no live agent in Herdr pane {pane} (exited or closed)"
+            elif pane not in live_pane_ids:
+                fail_reason = None
+            else:
+                continue
+            result = machine.apply_legacy_pane_observation(
+                str(candidate["project"]), str(candidate["task_id"]),
+                expected_attempt_id=int(candidate["attempt_id"]),
+                expected_state=str(candidate["state"]),
+                expected_pane_id=pane,
+                expected_binding_version=candidate["binding_version"],
+                fail_reason=fail_reason,
+                publish=False,
+            )
+            changed = changed or result.applied
+            if result.applied and fail_reason is not None:
                 record_diagnostic(
                     "dead_pane_reconcile",
-                    f"no live agent in Herdr pane {dead_pane}",
+                    f"no live agent in Herdr pane {pane}",
                     command="reconcile",
-                    project=task.project,
-                    task_id=task.task_id,
+                    project=str(candidate["project"]),
+                    task_id=str(candidate["task_id"]),
                 )
-                machine.transition_task(
-                    task.project,
-                    task.task_id,
-                    "failed",
-                    source="reconcile:herdr",
-                    reason=f"no live agent in Herdr pane {dead_pane} (exited or closed)",
-                    herdr_pane_id="",
-                    herdr_state="closed",
-                )
-            elif task.herdr_pane_id not in live_pane_ids:
-                machine.transition_task(
-                    task.project,
-                    task.task_id,
-                    task.state,
-                    source="reconcile:herdr",
-                    herdr_pane_id="",
-                    herdr_state="closed",
-                )
+        if changed:
+            machine.publish_state()
 
 
 def _runtime_observation_for(probe: dict[str, Any], observation: Any) -> str:
@@ -1500,15 +1510,20 @@ def _runtime_observation_for(probe: dict[str, Any], observation: Any) -> str:
     return "live" if (session, pane) in observation.live_pane_keys else "closed"
 
 
-def _reconcile_session_bound_panes(db_path: Path, state_path: Path) -> set[tuple[str, str]]:
-    """Judge running tasks bound session-qualified (CP03) per (session, pane); returns their keys.
+def _reconcile_session_bound_panes(
+    db_path: Path, state_path: Path, *, probes: list[dict[str, Any]] | None = None,
+) -> set[tuple[str, str]]:
+    """Judge tasks bound session-qualified (CP03) per (session, pane); returns their keys.
 
     Each task's (attempt_id, binding_version, herdr_session, pane_id) is captured BEFORE Herdr is
-    probed, and every result is applied only through `observe_runtime` with that fence: a task
-    rebound (or recut) while Herdr was being asked is refused as stale and left untouched.
+    probed (by the caller, or here), and every result is applied only through `observe_runtime`
+    with that fence: a task rebound (or recut) while Herdr was being asked is refused as stale
+    and left untouched. Only a running task is ever closed (failed); a non-running session-bound
+    task gets health updates only and is never judged by a bare pane ID.
     """
-    with _open_machine(db_path, state_path) as machine:
-        probes = machine.list_runtime_probes()
+    if probes is None:
+        with _open_machine(db_path, state_path) as machine:
+            probes = machine.list_runtime_probes(include_idle=True)
     if not probes:
         return set()
     observation = observe_herdr_sessions()
@@ -1519,6 +1534,8 @@ def _reconcile_session_bound_panes(db_path: Path, state_path: Path) -> set[tuple
             key = (str(probe["project"]), str(probe["task_id"]))
             handled.add(key)
             health = _runtime_observation_for(probe, observation)
+            if health == "closed" and probe.get("state", "running") != "running":
+                continue  # an idle session-bound pane is never closed from an agent list
             session, pane = str(probe["herdr_session"]), str(probe["pane_id"])
             result = machine.observe_runtime(
                 key[0], key[1],
@@ -1631,6 +1648,20 @@ def _planner_pane_line(prompt_path: Path) -> None:
     prompt_path.write_text(text.rstrip() + f"\n\n<!-- pitloop:planner-pane={pane_id} -->\n", encoding="utf-8")
 
 
+def _fresh_goal_dicts(db_path: Path) -> list[dict[str, Any]] | None:
+    """Active goals (with their live execution view) read from SQLite; None when unreadable."""
+    if not Path(db_path).is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(
+            f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0,
+        )) as conn:
+            conn.row_factory = sqlite3.Row
+            return [goal.to_dict() for goal in list_goals_from_connection(conn, include_done=False)]
+    except sqlite3.Error:
+        return None
+
+
 def _status(arguments: argparse.Namespace) -> int:
     _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
     active_override = _override_for(Path.cwd())
@@ -1656,6 +1687,11 @@ def _status(arguments: argparse.Namespace) -> int:
         for task in tasks
     ]
     raw_goals = state.get("goals")
+    fresh_goals = _fresh_goal_dicts(arguments.db)
+    if fresh_goals is not None:
+        # CP04: goal execution controls, claims and review locks are read live from SQLite; a
+        # cached state.json goal view is never served when the database is newer.
+        raw_goals = fresh_goals
     goals = [
         g for g in (raw_goals if isinstance(raw_goals, list) else [])
         if isinstance(g, dict) and (arguments.project is None or g.get("project") == arguments.project)
@@ -1806,7 +1842,9 @@ def _jump(arguments: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    success, message = focus_pane(pane_id)
+    # The snapshot carries the bound session with the pane (CP03); a legacy task has none.
+    session = str(matches[0].get("herdr_session") or "").strip() or None
+    success, message = focus_pane(pane_id, **_session_kwargs(session))
     print(message, file=sys.stdout if success else sys.stderr)
     return 0 if success else 1
 
@@ -2513,6 +2551,25 @@ def _launch_claimed_inplace(
             owner.publish_state()
         mark_dispatched("cli:run:inplace")
 
+    # CP04 final authorization: the nested worker's claimed (single-use, already spent) launch
+    # passes the shared pre-spawn fence immediately before the process starts. A `goal stop`
+    # committed after the claim (even followed by a resume) refuses here: zero processes, the
+    # claim's outcome recorded. A stop committed after this fence finds the launch visible as
+    # claimed and then confirmed: the started worker is never refused or killed.
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as owner:
+
+            def live_fingerprint() -> str | None:
+                current = owner.get_task(project, task_id)
+                return contract_fingerprint_fn(current) if current is not None else None
+
+            fence_claimed_launch(
+                owner.connection, launch_id, expected={"role": "worker", "executor": plan.executor},
+                actor="cli:run:inplace", contract_fingerprint_fn=live_fingerprint,
+            )
+    except GovernanceError as refused:
+        _record_worker_outcome(arguments, launch_id, "refused", f"{refused.code}: {refused.detail}")
+        raise
     try:
         handle = backend.launch(plan, task_id=task_id, wait=True, on_launch=on_launch)
     except BaseException as error:
@@ -2556,6 +2613,87 @@ def _goal_stop_fence(machine: Any) -> Callable[[Any], None]:
         _raise_if_goal_stopped(machine, current)
 
     return fence
+
+
+def _authorize_direct_worker(
+    machine: Any, task: Any, cfg: Any, plan: Any, *, actor: str, live_worker_check: bool = True,
+) -> Any:
+    """CP04 final launch authorization of a direct worker (inplace, subprocess, container, herdr,
+    tmux or any generic backend), called immediately before its process can start.
+
+    The shared issue -> claim -> consume boundary (`authorize_direct_launch`): each step runs
+    in BEGIN IMMEDIATE against the live goal stop/version fence, the live task row and the
+    second-worker conflict, so a `goal stop` committed at any point of the launch preparation
+    refuses here with an audited refused claim and zero processes. An admitted launch is
+    visible to `goal stop` as `claimed` (uncertain) until it is confirmed (live).
+    """
+    return authorize_direct_launch(
+        machine.connection, project=task.project, task_id=task.task_id,
+        attempt_id=int(task.attempt_id or 1), contract_fingerprint=contract_fingerprint_for_task(task, cfg),
+        role="worker", executor=plan.executor, claimed_by=actor, issued_task_state=task.state,
+        contract_fingerprint_fn=lambda: _live_contract_fingerprint(machine, task, cfg),
+        live_worker_check=live_worker_check,
+    )
+
+
+def _confirm_direct_claim(arguments: argparse.Namespace, claim: Any, *, actor: str) -> None:
+    """Confirm a consumed direct launch claim once its process started (no goal re-check: a
+    process that started before a stop is live and is never refused or killed here)."""
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as owner:
+            current = get_launch_claim(owner.connection, claim.launch_id)
+            if current is not None and current.claim_status == "claimed" and current.outcome is None:
+                confirm_launch_claim(owner.connection, claim.launch_id, actor=actor)
+    except (GovernanceError, sqlite3.Error) as error:
+        print(f"warning: launch claim {claim.launch_id} not confirmed: {error}", file=sys.stderr)
+
+
+def _settle_direct_claim(
+    arguments: argparse.Namespace, claim: Any, outcome: str, reason: str, *, actor: str,
+) -> None:
+    """Record a direct launch claim's outcome once (never confirms; never replays the claim)."""
+    if claim is None:
+        return
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as owner:
+            _settle_launch_claim(owner, claim, outcome, reason, actor=actor, confirm=False)
+    except sqlite3.Error as error:
+        print(f"warning: launch claim {claim.launch_id} outcome not recorded: {error}", file=sys.stderr)
+
+
+def _authorize_governed_reviewer(
+    machine: Any, task: Any, cfg: Any, *, claimed_by: str, contract_fp: str | None = None,
+    executor: str = "critic",
+) -> Any:
+    """CP04 final authorization of a critic process that has no other launch claim (the autofix
+    critic and the loop critic): issue -> claim -> consume a reviewer claim right before the
+    critic starts, against the live goal stop/version fence. Raises GovernanceError."""
+    fingerprint = contract_fp if contract_fp is not None else contract_fingerprint_for_task(task, cfg)
+    return authorize_direct_launch(
+        machine.connection, project=task.project, task_id=task.task_id,
+        attempt_id=int(task.attempt_id or 1), contract_fingerprint=fingerprint or "unbound",
+        role="reviewer", executor=executor, claimed_by=claimed_by, issued_task_state=task.state,
+    )
+
+
+def _fence_primary_reviewer_claim(machine: Any, claim: Any, *, actor: str) -> None:
+    """The primary reviewer's pre-spawn fence, immediately before the critic process starts (CLI
+    review and both MCP gate paths). The claimed launch's live goal stop/version fence, task row
+    and expiry are re-checked inside BEGIN IMMEDIATE (`fence_claimed_launch`); a refusal is
+    audited and raises RoundCapError (zero critic processes)."""
+    if claim is None:
+        return
+    try:
+        fence_claimed_launch(
+            machine.connection, claim.launch_id, expected={"role": "reviewer", "fallback_from": None},
+            actor=actor, required_task_states=("reviewing",),
+        )
+    except GovernanceError as error:
+        refused = RoundCapError(
+            f"Reviewer launch refused before any critic started [{error.code}]: {error.detail or error.code}"
+        )
+        refused.code = error.code  # type: ignore[attr-defined]
+        raise refused from error
 
 
 def _record_worker_outcome(arguments: argparse.Namespace, launch_id: str, outcome: str, reason: str) -> None:
@@ -2840,7 +2978,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 preserve_existing=preserve_existing,
             )
 
-        def _launch_marked(launch_backend: Any, *, wait: bool, launch_task_id: str) -> Any:
+        def _launch_marked(
+            launch_backend: Any, *, wait: bool, launch_task_id: str, claim: Any = None,
+        ) -> Any:
             """Launch and record dispatched=true at launch confirmation.
 
             A backend that supports on_launch confirms right after the process/container
@@ -2850,22 +2990,42 @@ def _run(arguments: argparse.Namespace) -> int:
             starting never records dispatched.
             """
             confirmed: list[bool] = []
+            claim_actor = f"cli:run:{getattr(launch_backend, 'name', 'backend')}"
 
             def on_launch(_pid: Any = None) -> None:
                 if not confirmed:
                     confirmed.append(True)
-                    _mark_dispatched(f"cli:run:{getattr(launch_backend, 'name', 'backend')}")
+                    if claim is not None:
+                        # The consumed claim is confirmed only once a process started (CP04).
+                        _confirm_direct_claim(arguments, claim, actor=claim_actor)
+                    _mark_dispatched(claim_actor)
 
             try:
                 accepts = "on_launch" in inspect.signature(launch_backend.launch).parameters
             except (TypeError, ValueError):
                 accepts = False
-            if accepts:
-                # The backend owns whether and when the launch is confirmed: one that withholds
-                # on_launch (e.g. docker rejected the startup with 125) is never marked here.
-                return launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
-            launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
-            on_launch()  # no launch hook: confirmed when launch() returns
+            try:
+                if accepts:
+                    # The backend owns whether and when the launch is confirmed: one that withholds
+                    # on_launch (e.g. docker rejected the startup with 125) is never marked here.
+                    launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
+                else:
+                    launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
+                    on_launch()  # no launch hook: confirmed when launch() returns
+            except BaseException as launch_error:
+                _settle_direct_claim(arguments, claim, "error", f"{type(launch_error).__name__}: {launch_error}",
+                                     actor=claim_actor)
+                raise
+            if claim is not None:
+                exit_code = getattr(launched, "exit_code", None)
+                if not confirmed:
+                    _settle_direct_claim(arguments, claim, "not_launched",
+                                         "the backend never confirmed a process start", actor=claim_actor)
+                elif wait and exit_code is not None:
+                    _settle_direct_claim(
+                        arguments, claim, "exited" if exit_code in (0, 130, -2) else "failed",
+                        f"worker exit code {exit_code}", actor=claim_actor,
+                    )
             return launched
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
@@ -3044,6 +3204,7 @@ def _run(arguments: argparse.Namespace) -> int:
         if launch_id is not None and backend.name != "inplace":
             raise ValueError("--launch-id is only valid for the nested in-place run of a pool launch")
         inplace_running_fields: dict[str, Any] = {}
+        direct_claim: Any = None
         if backend.name == "inplace" and launch_id is not None:
             # Claim atomically before any worker starts; a refusal launches nothing, marks
             # nothing dispatched and never moves the task to running.
@@ -3070,40 +3231,57 @@ def _run(arguments: argparse.Namespace) -> int:
             project_name, task_name = task.project, task.task_id
         elif backend.name == "inplace":
             current_pane = (os.environ.get("HERDR_PANE_ID") or "").strip() or None
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "running",
-                source="run:inplace",
-                reason=f"launched on {plan.executor} (inplace)",
-                herdr_pane_id=current_pane or "",
-                herdr_session=_current_herdr_session() if current_pane else None,
-                herdr_agent=plan.herdr_kind if current_pane else None,
-                herdr_state="working" if current_pane else None,
-                backend="inplace",
-                executor=plan.executor,
-                model=author_model_record,
-                before_commit=_goal_stop_fence(machine),
-            )
+            # CP04 final authorization, immediately before this process becomes the worker.
+            direct_claim = _authorize_direct_worker(machine, task, cfg, plan, actor="cli:run:inplace")
+            try:
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "running",
+                    source="run:inplace",
+                    reason=f"launched on {plan.executor} (inplace)",
+                    herdr_pane_id=current_pane or "",
+                    herdr_session=_current_herdr_session() if current_pane else None,
+                    herdr_agent=plan.herdr_kind if current_pane else None,
+                    herdr_state="working" if current_pane else None,
+                    backend="inplace",
+                    executor=plan.executor,
+                    model=author_model_record,
+                    before_commit=_goal_stop_fence(machine),
+                )
+            except BaseException as error:
+                _settle_launch_claim(machine, direct_claim, "not_launched", f"{type(error).__name__}: {error}",
+                                     actor="cli:run:inplace", confirm=False)
+                raise
             project_name, task_name = task.project, task.task_id
         elif blocking_foreground_container:
+            # CP04 final authorization, immediately before the container launch sequence.
+            direct_claim = _authorize_direct_worker(machine, task, cfg, plan, actor="cli:run:container")
             # Persist running state BEFORE blocking launch so concurrent reconciliation never reaps our live container!
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "running",
-                source="run:container",
-                reason=f"launched on {plan.executor} (container)",
-                herdr_pane_id="",
-                backend="container",
-                executor=plan.executor,
-                model=author_model_record,
-                # CP04: checked under the running transition's write lock, before any container.
-                before_commit=_goal_stop_fence(machine),
-            )
+            try:
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "running",
+                    source="run:container",
+                    reason=f"launched on {plan.executor} (container)",
+                    herdr_pane_id="",
+                    backend="container",
+                    executor=plan.executor,
+                    model=author_model_record,
+                    # CP04: checked under the running transition's write lock, before any container.
+                    before_commit=_goal_stop_fence(machine),
+                )
+            except BaseException as error:
+                _settle_launch_claim(machine, direct_claim, "not_launched", f"{type(error).__name__}: {error}",
+                                     actor="cli:run:container", confirm=False)
+                raise
             project_name, task_name = task.project, task.task_id
         else:
-            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id)
+            # CP04 final authorization of every other direct backend (subprocess, herdr, tmux,
+            # generic), immediately before it spawns anything.
+            direct_claim = _authorize_direct_worker(machine, task, cfg, plan, actor=f"cli:run:{backend.name}")
+            handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id, claim=direct_claim)
             updated = machine.transition_task(
                 task.project,
                 task.task_id,
@@ -3141,7 +3319,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
     if blocking_foreground_container:
         try:
-            handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
+            handle = _launch_marked(backend, wait=True, launch_task_id=task_name, claim=direct_claim)
         except BaseException as exc:
             with _open_machine(arguments.db, arguments.state_out) as machine:
                 try:
@@ -3190,7 +3368,7 @@ def _run(arguments: argparse.Namespace) -> int:
             )
         worker_started = True
         if launch_id is None:
-            handle = _launch_marked(backend, wait=True, launch_task_id=task_name)
+            handle = _launch_marked(backend, wait=True, launch_task_id=task_name, claim=direct_claim)
         else:
             handle, claimed_running = _launch_claimed_inplace(
                 arguments, backend, plan, launch_id=launch_id, project=project_name, task_id=task_name,
@@ -4368,7 +4546,12 @@ def _run_cli_critic(
     machine: Any, task: Any, cfg: Any, *, contract_fp: str, claims: list[Any],
     authority_check: Callable[[datetime], Any] | None = None, **critic_kwargs: Any,
 ) -> Any:
-    """Run the primary critic with the fallback deferred to this (owning) thread."""
+    """Run the primary critic with the fallback deferred to this (owning) thread.
+
+    The primary reviewer claim is consumed immediately before the critic process starts
+    (CP04): a goal stop committed after the claim refuses with zero critic processes.
+    """
+    _fence_primary_reviewer_claim(machine, claims[0] if claims else None, actor="cli:review")
     try:
         return run_critic_review(task, defer_fallback=True, **critic_kwargs)
     except CriticFallbackRequested as deferred:
@@ -5549,13 +5732,20 @@ def _clean(arguments: argparse.Namespace) -> int:
         pane_shared: bool | None = False
         if task.herdr_pane_id and not getattr(arguments, "keep_pane", False):
             try:
+                own_session = _task_runtime_session(machine, task)
+                # A task bound in another known Herdr session only shares the pane ID (CP03).
                 pane_shared = any(
                     other.herdr_pane_id == task.herdr_pane_id
+                    and not (own_session and (other_session := _task_runtime_session(machine, other))
+                             and other_session != own_session)
                     for other in machine.list_tasks(include_archived=False)
                     if other.task_id != task.task_id or other.project != task.project
                 )
             except Exception:
                 pane_shared = None
+        # The pane's Herdr session is read before archiving (CP03): the release must target
+        # exactly that session, never another session's identical pane ID.
+        pane_session = _task_runtime_session(machine, task)
         archived = machine.transition_task(
             task.project,
             task.task_id,
@@ -5577,6 +5767,7 @@ def _clean(arguments: argparse.Namespace) -> int:
                     clean_cfg = load_config(getattr(arguments, "config_path", None))
                     pane_report = release_executor_pool_pane(
                         task.herdr_pane_id,
+                        **_session_kwargs(pane_session),
                         tab_substr=(clean_cfg.default_pool_tab or None),
                         session_filter=(clean_cfg.default_pool_session or None),
                     )
@@ -6318,18 +6509,45 @@ def _config(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_task_pane(arguments: argparse.Namespace) -> tuple[str | None, str | None]:
-    """Find live Herdr pane_id for task_id across managed SQLite tasks and state.json."""
+def _task_runtime_session(machine: Any, task: Any) -> str | None:
+    """The known Herdr session that owns the task's current pane (its active binding); None for
+    a legacy (sessionless) or unbound task, which keeps the bare pane-ID path."""
+    if not getattr(task, "herdr_pane_id", None):
+        return None
+    try:
+        binding = machine.get_runtime_binding(task.project, task.task_id)
+    except sqlite3.Error:
+        return None
+    if binding and binding.get("pane_id") == task.herdr_pane_id:
+        return (str(binding.get("herdr_session") or "")).strip() or None
+    return None
+
+
+def _session_kwargs(session: str | None) -> dict[str, str]:
+    """`session=` for a Herdr call only when the bound session is known; a legacy (sessionless)
+    binding keeps the exact bare pane-ID call."""
+    return {"session": session} if session else {}
+
+
+def _resolve_task_runtime_address(
+    arguments: argparse.Namespace,
+) -> tuple[str | None, str | None, str | None]:
+    """(pane_id, herdr_session, error) for task_id from managed SQLite tasks, then state.json.
+
+    The session is resolved together with the pane (CP03): pane IDs repeat across Herdr
+    sessions, so a task-directed command must target exactly the bound session. It is None only
+    for a legacy (sessionless) binding, which keeps the bare pane-ID fallback.
+    """
     if arguments.db.exists():
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 task = machine.find_task(arguments.task_id, project=arguments.project)
                 if task.herdr_pane_id:
-                    return task.herdr_pane_id, None
+                    return task.herdr_pane_id, _task_runtime_session(machine, task), None
             except TaskNotFoundError:
                 pass
             except ValueError as error:
-                return None, str(error)
+                return None, None, str(error)
     state = read_state(arguments.state_out)
     if state is not None:
         matches = [
@@ -6338,14 +6556,21 @@ def _resolve_task_pane(arguments: argparse.Namespace) -> tuple[str | None, str |
             and (arguments.project is None or item.get("project") == arguments.project)
         ]
         if len(matches) > 1:
-            return None, f"Task '{arguments.task_id}' matches multiple projects; pass --project."
+            return None, None, f"Task '{arguments.task_id}' matches multiple projects; pass --project."
         if len(matches) == 1 and matches[0].get("herdr_pane_id"):
-            return str(matches[0]["herdr_pane_id"]), None
-    return None, f"Task '{arguments.task_id}' has no live Herdr pane."
+            session = str(matches[0].get("herdr_session") or "").strip() or None
+            return str(matches[0]["herdr_pane_id"]), session, None
+    return None, None, f"Task '{arguments.task_id}' has no live Herdr pane."
+
+
+def _resolve_task_pane(arguments: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Find live Herdr pane_id for task_id across managed SQLite tasks and state.json."""
+    pane_id, _session, error = _resolve_task_runtime_address(arguments)
+    return pane_id, error
 
 
 def _tell(arguments: argparse.Namespace) -> int:
-    pane_id, err = _resolve_task_pane(arguments)
+    pane_id, session, err = _resolve_task_runtime_address(arguments)
     if not pane_id:
         print(err, file=sys.stderr)
         return 1
@@ -6354,6 +6579,7 @@ def _tell(arguments: argparse.Namespace) -> int:
         arguments.message,
         wait=arguments.wait,
         timeout_sec=arguments.timeout,
+        **_session_kwargs(session),
     )
     task_state: str | None = None
     if ok:
@@ -6387,7 +6613,7 @@ def _tell_mark_running(arguments: argparse.Namespace) -> str | None:
 
 
 def _logs(arguments: argparse.Namespace) -> int:
-    pane_id, err = _resolve_task_pane(arguments)
+    pane_id, session, err = _resolve_task_runtime_address(arguments)
     if not pane_id:
         print(err, file=sys.stderr)
         return 1
@@ -6395,6 +6621,7 @@ def _logs(arguments: argparse.Namespace) -> int:
         pane_id,
         lines=arguments.lines,
         source=arguments.source,
+        **_session_kwargs(session),
     )
     if arguments.json:
         print(json.dumps({"ok": ok, "pane_id": pane_id, "output": output}, ensure_ascii=False))
@@ -6757,6 +6984,48 @@ def _autofix(arguments: argparse.Namespace) -> int:
 
         def _launch_repair(current: Any, prompt_text: str, wt: Path) -> int:
             _raise_if_goal_stopped(machine, current)  # CP04: a stopped goal launches no repair
+            # CP04 shared worker launch fence, immediately before the repair process. Autofix
+            # moved its own attempt to running for this repair, so the second-worker test is
+            # skipped; the goal stop/version fence, live task row and contract still refuse.
+            # A claim needs the real task database; the goal pre-check above runs regardless.
+            repair_claim = authorize_direct_launch(
+                machine.connection, project=current.project, task_id=current.task_id,
+                attempt_id=_attempt_value(current) or 1,
+                contract_fingerprint=contract_fingerprint_for_task(current, cfg),
+                role="worker", executor=current.executor or "claude", claimed_by="cli:autofix:repair",
+                issued_task_state=current.state, live_worker_check=False,
+            ) if isinstance(machine.connection, sqlite3.Connection) else None
+            try:
+                exit_code = _spawn_repair(current, prompt_text, wt)
+            except BaseException as error:
+                _settle_launch_claim(machine, repair_claim, "error", f"{type(error).__name__}: {error}",
+                                     actor="cli:autofix:repair", confirm=False)
+                raise
+            _settle_launch_claim(machine, repair_claim, "exited" if exit_code == 0 else "failed",
+                                 f"repair exit code {exit_code}", actor="cli:autofix:repair")
+            return exit_code
+
+        def _governed_critic(current: Any, **critic_kwargs: Any) -> Any:
+            """The autofix critic behind the same governed reviewer claim + consume boundary as
+            CLI review and the MCP gate (CP04): a stopped goal starts zero critic processes."""
+            try:
+                claim = _authorize_governed_reviewer(machine, current, cfg, claimed_by="cli:autofix:critic")
+            except GovernanceError as error:
+                refused = RoundCapError(
+                    f"critic launch refused before any process started [{error.code}]: {error.detail or error.code}"
+                )
+                refused.code = error.code  # type: ignore[attr-defined]
+                raise refused from error
+            try:
+                report = run_critic_review(current, **critic_kwargs)
+            except BaseException as error:
+                _settle_launch_claim(machine, claim, "refused" if isinstance(error, RoundCapError) else "error",
+                                     f"{type(error).__name__}: {error}", actor="cli:autofix:critic", confirm=False)
+                raise
+            _settle_critic_claim(machine, claim, report, actor="cli:autofix:critic")
+            return report
+
+        def _spawn_repair(current: Any, prompt_text: str, wt: Path) -> int:
             prompt_sidecar = wt.parent / f"{current.task_id}.prompt.md"
             orig_prompt = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
             auto_restricted = bool(re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", orig_prompt))
@@ -6855,6 +7124,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
             max_rounds=arguments.max_rounds,
             override_reason=getattr(arguments, "override_reason", None),
             budget_enforcer=_check_budget,
+            critic_fn=_governed_critic,
         )
     if arguments.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False))
@@ -8171,6 +8441,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
             }
         report = None
         review_started = False
+        loop_claim: Any = None
         diff_text = frame_text = ""
 
         def _critic_cost() -> dict[str, Any]:
@@ -8220,6 +8491,18 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 f"secrets={latest_v['secret_count']} scope_violations={latest_v['scope_violation_count']}"
                 if latest_v is not None else ""
             )
+            # CP04: the loop critic passes the same governed reviewer claim + consume boundary as
+            # CLI review and the MCP gate, immediately before it can start: a goal stop committed
+            # after the worker finished starts zero critic processes.
+            try:
+                loop_claim = _authorize_governed_reviewer(
+                    machine, stored, cfg, claimed_by="loop:critic", contract_fp=contract_fp,
+                )
+            except GovernanceError as error:
+                return {
+                    "verdict": "error", "summary": f"critic launch refused [{error.code}]: {error.detail or error.code}",
+                    "findings": [], **no_spend, "goal_stopped": error.code == "goal_stopped",
+                }
             row = _set_state(row, "reviewing", "loop:review", "loop review")
             # The loop runs the same strict policy as CLI review and MCP pitloop_gate (no opt-outs).
             loop_strictness, _loop_opt_outs = resolve_review_policy(resolve_project_review_spec(cfg, row.project))
@@ -8248,6 +8531,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     cost, status, spend_cap_usd=float(envelope.spend_cap_usd),
                 ),
             )
+            _settle_critic_claim(machine, loop_claim, report, actor="loop:critic")
             # The review covers exactly the range the loop sent, bound to the identity captured above.
             report = replace(
                 report, base_sha=base_sha, head_sha=head_sha, review_mode="full", prior_head_sha=None,
@@ -8305,6 +8589,9 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     "findings": [], **_critic_cost(),
                 }
         except Exception as error:
+            if loop_claim is not None and report is None:
+                _settle_launch_claim(machine, loop_claim, "error", f"{type(error).__name__}: {error}",
+                                     actor="loop:critic", confirm=False)
             # The review may have run (and spent) before failing: report its cost, or unknown.
             return {"verdict": "error", "summary": f"{type(error).__name__}: {error}", "findings": [], **_critic_cost()}
         findings = [item.to_dict() for item in (*report.blockers, *report.notes)]

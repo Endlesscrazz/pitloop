@@ -24,8 +24,15 @@ def parse_herdr_agents(raw_json: str, *, session: str = "") -> list[HerdrAgent]:
     return parsed if parsed is not None else []
 
 
-def _parse_herdr_agents_strict(raw_json: str, *, session: str = "") -> list[HerdrAgent] | None:
-    """Like parse_herdr_agents, but None when the response is not a valid agent list."""
+def _parse_herdr_agents_strict(
+    raw_json: str, *, session: str = "", incomplete: list[Any] | None = None,
+) -> list[HerdrAgent] | None:
+    """Like parse_herdr_agents, but None when the response is not a valid agent list.
+
+    Items that are dropped because their metadata is incomplete are appended to `incomplete`
+    (when given) as their pane ID (a non-empty string) or None (no usable pane ID), so a
+    strict observer never mistakes an incompletely reported working pane for a closed one.
+    """
     try:
         payload = json.loads(raw_json)
     except (ValueError, TypeError):
@@ -40,12 +47,17 @@ def _parse_herdr_agents_strict(raw_json: str, *, session: str = "") -> list[Herd
     agents = []
     for item in result["agents"]:
         if not isinstance(item, dict):
+            if incomplete is not None:
+                incomplete.append(None)
             continue
         cwd = item.get("foreground_cwd")
         if not isinstance(cwd, str) or not cwd.strip():
             cwd = item.get("cwd")
         required = (item.get("pane_id"), item.get("agent"), item.get("agent_status"), cwd)
         if not all(isinstance(value, str) and value.strip() for value in required):
+            if incomplete is not None:
+                pane = item.get("pane_id")
+                incomplete.append(pane.strip() if isinstance(pane, str) and pane.strip() else None)
             continue
         agents.append(
             HerdrAgent(
@@ -112,7 +124,10 @@ class HerdrObservation:
     session: nothing about any pane can be proven, so callers mutate nothing. Otherwise every
     listed session is either in `sessions_ok` (its agent list answered) or in `sessions_failed`
     (error or timeout; panes there are unknown, never closed). `live_pane_keys` holds
-    `(session, pane_id)` for every agent of every healthy session.
+    `(session, pane_id)` for every agent of every healthy session, including agent items whose
+    other metadata is incomplete (a working pane is never misread as closed). A healthy session
+    whose list contains an item without a usable pane ID proves nothing about any of its panes:
+    it is moved to `sessions_failed` (uncertain), never treated as proof of closure.
     """
 
     sessions_ok: frozenset[str] = frozenset()
@@ -158,6 +173,7 @@ def observe_herdr_sessions(
     ok: set[str] = set()
     failed: dict[str, str] = {}
     agents: list[HerdrAgent] = []
+    retained: set[tuple[str, str]] = set()
     for session_name in sessions:
         try:
             result = runner(
@@ -172,10 +188,15 @@ def observe_herdr_sessions(
                 _text(result.stderr).strip() or _text(result.stdout).strip() or f"exit {result.returncode}"
             )[:300]
             continue
-        parsed = _parse_herdr_agents_strict(_text(result.stdout), session=session_name)
+        incomplete: list[Any] = []
+        parsed = _parse_herdr_agents_strict(_text(result.stdout), session=session_name, incomplete=incomplete)
         if parsed is None:
             failed[session_name] = "invalid agent list response"
             continue
+        if any(pane is None for pane in incomplete):
+            failed[session_name] = "incomplete agent metadata without a pane ID"
+            continue
+        retained.update((session_name, pane) for pane in incomplete)
         ok.add(session_name)
         agents.extend(parsed)
     unique: dict[tuple[str, str], HerdrAgent] = {}
@@ -185,7 +206,7 @@ def observe_herdr_sessions(
     return HerdrObservation(
         sessions_ok=frozenset(ok),
         sessions_failed=failed,
-        live_pane_keys=frozenset((agent.session, agent.pane_id) for agent in ordered),
+        live_pane_keys=frozenset({(agent.session, agent.pane_id) for agent in ordered} | retained),
         agents=ordered,
     )
 

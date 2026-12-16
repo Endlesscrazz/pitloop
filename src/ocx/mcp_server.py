@@ -1254,7 +1254,7 @@ class PitloopMcpServer:
         try:
             with self._machine() as machine:
                 return goal_stop_problem(machine.connection, project, task_id)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, GovernanceError) as exc:
             return ("goal_control_unreadable", f"{type(exc).__name__}: {exc}")
 
     def _launch(self, project: str, task_id: str, executor: str, model: str | None) -> dict[str, Any]:
@@ -1605,6 +1605,14 @@ class PitloopMcpServer:
         self._revalidate_review_authority(
             machine, task, ctx, ocx_cli, primary_claim, attempt_id=captured_attempt, guard=guard,
         )
+        # CP04: spend the primary reviewer claim on this (owning) thread immediately before the
+        # critic is submitted; a goal stop committed after the claim starts zero critic processes.
+        try:
+            ocx_cli._fence_primary_reviewer_claim(machine, primary_claim, actor="mcp:gate")
+        except RoundCapError as refused:
+            self._refuse_before_launch(
+                machine, task, ctx, ocx_cli, primary_claim, refused, attempt_id=captured_attempt, guard=guard,
+            )
 
         # Workers touch no sqlite connection; all persistence happens below on this thread.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -2194,6 +2202,8 @@ class PitloopMcpServer:
         ctx["task"] = task
         ctx["guard"] = guard
         try:
+            # CP04: the primary reviewer claim is spent immediately before the critic starts.
+            ocx_cli._fence_primary_reviewer_claim(machine, primary_claim, actor="mcp:gate")
             # Serial: the critic runs on this (owning) thread, so it reads the live grant itself
             # right before launching; never the preparation snapshot.
             critic = self._review_call(

@@ -38,13 +38,18 @@ from ocx.governance import (
     list_launch_claim_events,
     list_launch_claims,
 )
-from ocx.schema import REVIEW_ADMISSION_LOCK_DDL, BackendHandle, SQLITE_DDL
+from ocx.backends import ExecutorPoolBackend
+from ocx.critic import RoundCapError
+from ocx.reconciler import reconcile_state
+from ocx.schema import REVIEW_ADMISSION_LOCK_DDL, BackendHandle, HerdrAgent, VerificationReport
+from ocx.worktree import remove_worktree
 from ocx.state_machine import (
     TaskStateMachine,
     goal_execution_view,
     list_goals_from_connection,
     runtime_binding_view,
 )
+from tests.test_backends import _fake_herdr
 from tests.test_mcp_server import McpTestCase
 
 os.environ.setdefault("OCX_DISABLE_PLANNER_NOTIFY", "1")
@@ -216,8 +221,9 @@ class SchemaAndMigrationTests(MachineTestCase):
 
 class ReconcileTestCase(MachineTestCase):
     def reconcile(self, runner, *, live_panes=frozenset(), legacy_agents=()):
-        with mock.patch("ocx.cli.observe_herdr_sessions",
-                        side_effect=lambda *a, **k: herdr_module.observe_herdr_sessions(runner=runner)), \
+        # `self.observer` is the very mock the CLI calls (never a replaced outer one).
+        self.observer = mock.Mock(side_effect=lambda *a, **k: herdr_module.observe_herdr_sessions(runner=runner))
+        with mock.patch("ocx.cli.observe_herdr_sessions", self.observer), \
                 mock.patch("ocx.cli.list_all_live_pane_ids", return_value=set(live_panes)), \
                 mock.patch("ocx.cli.list_herdr_agents", return_value=list(legacy_agents)), \
                 mock.patch("ocx.cli.record_diagnostic"):
@@ -328,10 +334,11 @@ class CP03CollisionAndRaceTests(ReconcileTestCase):
     def test_legacy_sessionless_task_keeps_the_legacy_path(self):
         self.cut("legacy")
         self.machine.transition_task("p", "legacy", "running", source="run:herdr", herdr_pane_id="w1:p4")
-        with mock.patch("ocx.cli.observe_herdr_sessions") as observe:
-            self.reconcile(herdr_runner({}), live_panes={"w1:p4"},
-                           legacy_agents=[SimpleNamespace(pane_id="w1:p4")])
-        observe.assert_not_called()  # no session-bound task: Herdr sessions are not probed
+        runner = mock.Mock(side_effect=herdr_runner({}))
+        self.reconcile(runner, live_panes={"w1:p4"}, legacy_agents=[SimpleNamespace(pane_id="w1:p4")])
+        # No session-bound task: neither the CLI's observer nor the Herdr runner is ever called.
+        self.observer.assert_not_called()
+        runner.assert_not_called()
         self.assertEqual(self.machine.get_task("p", "legacy").state, "running")
 
     def test_cp03_4_rebind_during_the_probe_is_refused_as_stale(self):
@@ -780,26 +787,79 @@ class CP04McpDispatchTests(McpTestCase):
         with TaskStateMachine(self.db, self.state) as machine:
             machine.create_goal("g1", "Goal")
             machine.stop_goal("g1")
-        with mock.patch.object(mcp_server, "match_skills", return_value=[]):
-            payload = self.dispatch_task(repo)
+        real_write = mcp_server.middleware.write_delivery_record
+
+        def link_then_write(*args, **kwargs):
+            # The same linking fixture as the launch=True test: the cut task is linked to g1.
+            with TaskStateMachine(self.db, self.state) as machine:
+                machine.link_task_to_goal("g1", repo.name, "task-one")
+            return real_write(*args, **kwargs)
+
+        with mock.patch.object(mcp_server.middleware, "write_delivery_record", side_effect=link_then_write), \
+                mock.patch.object(mcp_server, "match_skills", return_value=[]):
+            payload = self.dispatch_task(repo, launch=False)
         self.assertFalse(payload["launched"])
         self.assertEqual(self.rows("SELECT state FROM tasks WHERE task_id = 'task-one'"), [("queued",)])
+        self.assertEqual(self.rows("SELECT goal_id FROM task_goals WHERE task_id = 'task-one'"), [("g1",)])
+        with TaskStateMachine(self.db, self.state) as machine:
+            self.assertEqual(machine.get_goal_control("g1")["state"], "stopped")
 
-    def test_failed_launch_rollback_leaves_zero_active_bindings(self):
-        snap_tables = mcp_server.PitloopMcpServer._snapshot_task(
-            self.server, self._conn_with_binding(), "p", "t")
-        self.assertIn("task_runtime_bindings", snap_tables)
-        self.assertEqual(len(snap_tables["task_runtime_bindings"]), 1)
+    def test_failed_launch_rollback_restores_binding_history_and_leaves_zero_active_bindings(self):
+        """B13: the real pitloop_dispatch(launch=True) rollback path through _restore_task."""
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        project = repo.name
+        with TaskStateMachine(self.db, self.state) as machine:
+            # Historical bindings: v1 closed, v2 superseded by a same-pane rebind, v3 closed.
+            machine.transition_task(project, "task-one", "running", source="run:herdr", herdr_pane_id="w1:p1",
+                                    herdr_session="alpha", herdr_state="working")
+            machine.transition_task(project, "task-one", "needs_you", source="test")
+            machine.transition_task(project, "task-one", "running", source="run:herdr", herdr_pane_id="w1:p1",
+                                    herdr_session="alpha", herdr_state="working")
+            machine.transition_task(project, "task-one", "failed", source="exit:herdr", herdr_pane_id="",
+                                    herdr_state="closed")
+            machine.transition_task(project, "task-one", "archived", source="test", reason="done")
+        remove_worktree(repo, Path(task["worktree"]), branch="ocx/task-one", base_ref="HEAD",
+                        force=True, delete_branch=True)
+        history = self.rows("SELECT * FROM task_runtime_bindings ORDER BY binding_version")
+        self.assertEqual([(r[3], r[7]) for r in history], [(1, "superseded"), (2, "closed")])
 
-    def _conn_with_binding(self):
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        conn.executescript(SQLITE_DDL)
-        conn.execute("INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, "
-                     "herdr_session, pane_id, status, bound_at) VALUES ('p', 't', 1, 1, 's', 'w1:p1', 'closed', ?)",
-                     (NOW,))
-        self.addCleanup(conn.close)
-        return conn
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+        self.server.runner = runner
+
+        failed: list = []
+
+        def bind_then_fail(_machine, *args, **kwargs):
+            # A new active binding of the re-dispatched attempt exists when the dispatch fails,
+            # so the rollback (_restore_task) must remove it and bring the history back.
+            if failed:
+                return None  # the republish after the rollback
+            failed.append(True)
+            with contextlib.closing(sqlite3.connect(self.db)) as conn:
+                attempt = conn.execute("SELECT attempt_id FROM tasks WHERE task_id = 'task-one'").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, herdr_session, "
+                    "pane_id, agent, status, runtime_health, bound_at, last_observed_at, source) "
+                    "VALUES (?, 'task-one', ?, 1, 'beta', 'w1:p9', 'claude', 'active', 'live', ?, NULL, 'run:herdr')",
+                    (project, attempt, NOW),
+                )
+                conn.commit()
+            self.assertEqual(self.rows("SELECT COUNT(*) FROM task_runtime_bindings WHERE status = 'active'"), [(1,)])
+            raise RuntimeError("publish failed")
+
+        with mock.patch.object(mcp_server, "match_skills", return_value=[]), \
+                mock.patch.object(mcp_server.TaskStateMachine, "publish_state", autospec=True,
+                                  side_effect=bind_then_fail):
+            payload, is_error = self.call("pitloop_dispatch", {
+                "task_id": "task-one", "repo": str(repo), "goal": "reuse", "executor": "claude",
+                "allowed_paths": ["src/"], "acceptance_cmd": "true", "launch": True,
+            })
+        runner.assert_not_called()
+        self.assertTrue(is_error, payload)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM task_runtime_bindings WHERE status = 'active'"), [(0,)])
+        # The prior audit history comes back verbatim (no row of the failed launch survives).
+        self.assertEqual(self.rows("SELECT * FROM task_runtime_bindings ORDER BY binding_version"), history)
+        self.assertEqual(self.rows("SELECT state FROM tasks WHERE task_id = 'task-one'"), [("archived",)])
 
 
 # =========================================================================== CP04-4 races
@@ -924,6 +984,747 @@ class CP04RaceTests(MachineTestCase):
                                         executor="claude", claimed_by="replay")
             self.assertEqual(raised.exception.code, "launch_already_claimed")
             self.assertEqual(restarted.get_goal_control("g1")["state"], "stopped")
+
+
+# =========================================================================== R2: Codex R1 (#195) blockers
+
+
+def _other(db, state):
+    """A second, independent connection (another process committing concurrently)."""
+    return TaskStateMachine(db, state)
+
+
+class R2B01SamePaneRebindTests(MachineTestCase):
+    def test_rebind_to_identical_session_and_pane_after_needs_you_starts_a_new_version(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        self.machine.transition_task("p", "t", "needs_you", source="claude_hook", reason="question")
+        # Same (session, pane), no pane clear in between: an explicit launch/rebind.
+        self.bind("t", "alpha", "w1:p3")
+        rows = self.machine.connection.execute(
+            "SELECT binding_version, status, herdr_session, pane_id FROM task_runtime_bindings ORDER BY binding_version"
+        ).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(1, "superseded", "alpha", "w1:p3"), (2, "active", "alpha", "w1:p3")])
+        late = self.machine.observe_runtime("p", "t", expected_attempt_id=1, expected_binding_version=1,
+                                            herdr_session="alpha", pane_id="w1:p3", observed_health="closed")
+        self.assertEqual((late.applied, late.reason), (False, "stale_binding_version"))
+        task = self.machine.get_task("p", "t")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p3"))
+        self.assertEqual(self.machine.get_runtime_binding("p", "t")["binding_version"], 2)
+
+    def test_metadata_update_keeping_ownership_keeps_the_version(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        self.machine.transition_task("p", "t", "running", source="tell", herdr_state="working", herdr_agent="claude")
+        self.machine.transition_task("p", "t", "running", source="claude_hook", herdr_pane_id="w1:p3",
+                                     origin_pane_id="w1:p3", origin_session="alpha", herdr_state="working")
+        self.assertEqual(self.machine.get_runtime_binding("p", "t")["binding_version"], 1)
+
+
+class R2B02LegacyPassFenceTests(ReconcileTestCase):
+    def test_queued_task_bound_during_the_agent_probe_is_never_failed_by_the_legacy_pass(self):
+        self.cut("old")
+        self.machine.transition_task("p", "old", "running", source="run:herdr", herdr_pane_id="w9:p9")
+        self.cut("q")
+        machine = self.machine
+
+        def agents_while_binding(*_a, **_k):
+            # While the bare agent list is being read, `q` is launched session-qualified.
+            machine.transition_task("p", "q", "running", source="run:inplace", herdr_pane_id="w1:p5",
+                                    herdr_session="alpha", herdr_state="working")
+            return [SimpleNamespace(pane_id="w9:p9")]
+
+        with mock.patch("ocx.cli.observe_herdr_sessions",
+                        side_effect=lambda *a, **k: herdr_module.observe_herdr_sessions(
+                            runner=herdr_runner({"alpha": ["w1:p5"]}))), \
+                mock.patch("ocx.cli.list_all_live_pane_ids", return_value={"w9:p9"}), \
+                mock.patch("ocx.cli.list_herdr_agents", side_effect=agents_while_binding), \
+                mock.patch("ocx.cli.record_diagnostic") as diagnostic:
+            cli._reconcile_dead_managed_panes(self.db, self.state)
+        q = self.machine.get_task("p", "q")
+        self.assertEqual((q.state, q.herdr_pane_id), ("running", "w1:p5"))
+        self.assertEqual(self.machine.get_runtime_binding("p", "q")["status"], "active")
+        self.assertEqual(self.machine.get_task("p", "old").state, "running")
+        diagnostic.assert_not_called()
+
+    def test_session_bound_non_running_task_never_falls_through_to_bare_id_cleanup(self):
+        self.cut("nb")
+        self.bind("nb", "alpha", "w1:p6")
+        self.machine.transition_task("p", "nb", "needs_you", source="claude_hook", reason="question")
+        self.cut("old")
+        self.machine.transition_task("p", "old", "running", source="run:herdr", herdr_pane_id="w9:p9")
+        events = self.events("nb")
+        # The bare pane list no longer shows w1:p6 (another session answered for the bare ID).
+        self.reconcile(herdr_runner({"alpha": ["w1:p6"]}), live_panes={"w9:p9"},
+                       legacy_agents=[SimpleNamespace(pane_id="w9:p9")])
+        nb = self.machine.get_task("p", "nb")
+        self.assertEqual((nb.state, nb.herdr_pane_id), ("needs_you", "w1:p6"))
+        self.assertEqual(self.binding("nb")["status"], "active")
+        self.assertEqual(self.events("nb"), events)
+
+
+def _agent(pane, cwd, session, status="working"):
+    return HerdrAgent(pane_id=pane, agent="claude", agent_status=status, cwd=cwd, session=session)
+
+
+def _record(task_id, worktree, **binding):
+    return {"project": "p", "task_id": task_id, "worktree": worktree, "latest_dispatch_event": "start",
+            "review_rounds": 0, "last_event_at": NOW, **binding}
+
+
+class R2B03ReconcilerBindingStatusTests(unittest.TestCase):
+    def reconcile(self, records, agents):
+        snapshot = reconcile_state(records, agents, now_iso=NOW, path_exists=lambda _path: True)
+        return {task.task_id: task for task in snapshot.tasks}
+
+    def test_alpha_bound_task_never_acquires_a_beta_agent_in_the_same_worktree(self):
+        tasks = self.reconcile(
+            [_record("a", "/work/shared", herdr_session="alpha", herdr_binding_pane="w1:p1",
+                     herdr_binding_status="active")],
+            [_agent("w1:p2", "/work/shared", "beta")],
+        )
+        self.assertIsNone(tasks["a"].herdr_pane_id)
+
+    def test_closed_binding_never_steals_its_former_pane_from_the_active_owner(self):
+        tasks = self.reconcile(
+            [_record("a", "/work/a", herdr_session="alpha", herdr_binding_pane="w1:p3", herdr_binding_status="closed"),
+             _record("b", "/work/b", herdr_session="alpha", herdr_binding_pane="w1:p3", herdr_binding_status="active")],
+            [_agent("w1:p3", "/work/b", "alpha")],
+        )
+        self.assertEqual(tasks["b"].herdr_pane_id, "w1:p3")
+        self.assertIsNone(tasks["a"].herdr_pane_id)
+
+    def test_closed_binding_never_reclaims_its_former_pane_even_by_worktree(self):
+        tasks = self.reconcile(
+            [_record("a", "/work/a", herdr_session="alpha", herdr_binding_pane="w1:p3", herdr_binding_status="closed")],
+            [_agent("w1:p3", "/work/a", "alpha")],
+        )
+        self.assertIsNone(tasks["a"].herdr_pane_id)
+
+
+class R2B04SyncParityTests(ReconcileTestCase):
+    """B4: real OcxStore + real SQLite TaskStateMachine, zero telemetry ledger entries."""
+
+    def test_sync_and_publish_state_agree_for_live_unknown_and_closed_without_telemetry(self):
+        for task_id, session, pane in (("x", "alpha", "w1:p7"), ("y", "beta", "w1:p1"), ("z", "gamma", "w2:p9")):
+            self.cut(task_id)
+            self.bind(task_id, session, pane)
+        self.reconcile(herdr_runner({"alpha": 1, "beta": ["w1:p1"], "gamma": []}))
+        logs = self.root / "logs"
+        logs.mkdir()
+        published = self.machine.publish_state().to_dict()
+        arguments = argparse.Namespace(db=self.db, logs_dir=logs, state_out=self.root / "sync.json", json=False)
+        agents = herdr_module.observe_herdr_sessions(runner=herdr_runner({"beta": ["w1:p1"]})).agents
+        # The real OcxStore reads the (empty) telemetry ledgers; token logs on this host are not scanned.
+        with mock.patch("ocx.cli.list_herdr_agents", return_value=list(agents)), \
+                mock.patch("ocx.cli.sync_token_logs", return_value=None):
+            synced = cli._sync(arguments, emit=False)
+        with cli._open_store(self.db) as store:
+            self.assertEqual(store.get_task_records(), [])  # zero telemetry ledger records
+
+        def comparable(payload):
+            return [{k: v for k, v in task.items() if k != "elapsed_sec"} for task in payload["tasks"]]
+
+        self.assertEqual(comparable(synced), comparable(published))
+        self.assertEqual(synced["counts"], published["counts"])
+        by_id = {task["task_id"]: task for task in synced["tasks"]}
+        self.assertEqual({t: by_id[t]["state"] for t in "xyz"}, {"x": "running", "y": "running", "z": "failed"})
+        self.assertEqual(
+            {t: tuple(by_id[t].get(k) for k in BINDING_KEYS) for t in "xyz"},
+            {"x": ("alpha", 1, "unknown"), "y": ("beta", 1, "live"), "z": ("gamma", 1, "closed")},
+        )
+        self.assertEqual(by_id["x"]["herdr_pane_id"], "w1:p7")  # kept through the alpha outage
+
+
+class R2B05TaskDirectedSessionTests(CliLaunchTestCase):
+    def setUp(self):
+        super().setUp()
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.transition_task("sample", "a", "running", source="run:herdr", herdr_pane_id="w1:p3",
+                                    herdr_session="alpha", herdr_state="working")
+            machine.transition_task("sample", "b", "running", source="run:herdr", herdr_pane_id="w1:p3",
+                                    herdr_session="beta", herdr_state="working")
+            machine.publish_state()
+
+    def assert_session(self, mocked, session):
+        self.assertEqual(mocked.call_args.kwargs.get("session"), session, mocked.call_args)
+        self.assertEqual(mocked.call_args.args[0], "w1:p3")
+
+    def test_jump_tell_and_logs_target_the_bound_session(self):
+        for task_id, session in (("a", "alpha"), ("b", "beta")):
+            with self.subTest(task=task_id), \
+                    mock.patch("ocx.cli.focus_pane", return_value=(True, "focused")) as focus, \
+                    mock.patch("ocx.cli.send_agent_prompt", return_value=(True, "sent")) as tell, \
+                    mock.patch("ocx.cli.read_agent_output", return_value=(True, "out\n")) as logs:
+                self.assertEqual(self.cli("jump", task_id)[0], 0)
+                self.assertEqual(self.cli("tell", task_id, "hello", "--project", "sample")[0], 0)
+                self.assertEqual(self.cli("logs", task_id, "--project", "sample")[0], 0)
+                for mocked in (focus, tell, logs):
+                    self.assert_session(mocked, session)
+                # The exact Herdr argv those calls produce carries `--session <bound>`.
+                sent: list = []
+
+                def runner(cmd, **_kw):
+                    sent.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+                herdr_module.focus_pane("w1:p3", runner=runner, session=focus.call_args.kwargs["session"])
+                herdr_module.send_agent_prompt("w1:p3", "hello", runner=runner, session=tell.call_args.kwargs["session"])
+                herdr_module.read_agent_output("w1:p3", runner=runner, session=logs.call_args.kwargs["session"])
+                self.assertTrue(sent)
+                self.assertTrue(all(cmd[:3] == ["herdr", "--session", session] for cmd in sent), sent)
+
+    def test_legacy_sessionless_task_keeps_the_bare_call(self):
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.transition_task("sample", "a", "failed", source="exit", herdr_pane_id="", herdr_state="closed")
+            machine.create_task(build_contract(
+                task_id="legacy", project="sample", repo_root=self.repo, worktree=self.repo, goal="g",
+                base_ref="main", allowed_paths=("module.py",), executor="claude",
+            ))
+            machine.transition_task("sample", "legacy", "running", source="run:herdr", herdr_pane_id="w5:p5")
+            machine.publish_state()
+        with mock.patch("ocx.cli.send_agent_prompt", return_value=(True, "sent")) as tell:
+            self.assertEqual(self.cli("tell", "legacy", "hi", "--project", "sample")[0], 0)
+        self.assertNotIn("session", tell.call_args.kwargs)
+
+
+class R2B05CleanSessionTests(unittest.TestCase):
+    def test_clean_releases_exactly_the_bound_session_pane(self):
+        from ocx.config import save_config
+        from ocx.schema import OcxConfig
+
+        def git(repo, *a):
+            return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+        _clean_herdr_env(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo"
+            repo.mkdir()
+            for args in (("init", "-b", "main"), ("config", "user.email", "t@example.invalid"),
+                         ("config", "user.name", "T")):
+                git(repo, *args)
+            (repo / "README.md").write_text("x\n", encoding="utf-8")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-m", "init")
+            base = ["--db", str(root / "ocx.db"), "--state-out", str(root / "state.json")]
+            cfg_path = root / "config.json"
+            save_config(OcxConfig(), cfg_path)
+            errors = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors), \
+                    mock.patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"}):
+                for task_id in ("pkt-1", "pkt-2"):
+                    code = cli.main([*base, "cut", task_id, "--repo", str(repo), "--goal", "g",
+                                     "--acceptance", "true", "--json"])
+                    self.assertEqual(code, 0, errors.getvalue())
+            with TaskStateMachine(root / "ocx.db", root / "state.json") as machine:
+                machine.transition_task("demo", "pkt-1", "running", source="run:pool", herdr_pane_id="w1:p2",
+                                        herdr_session="alpha", herdr_state="working")
+                machine.transition_task("demo", "pkt-1", "ready_to_merge", source="test")
+                machine.transition_task("demo", "pkt-2", "running", source="run:pool", herdr_pane_id="w1:p2",
+                                        herdr_session="beta", herdr_state="working")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"}), \
+                    mock.patch("ocx.cli.release_executor_pool_pane", return_value={"released": True}) as release, \
+                    redirect_stdout(out):
+                code = cli.main([*base, "clean", "pkt-1", "--json", "--config-path", str(cfg_path)])
+            self.assertEqual(code, 0)
+            release.assert_called_once()
+            self.assertEqual(release.call_args.args[0], "w1:p2")
+            self.assertEqual(release.call_args.kwargs["session"], "alpha")
+            self.assertTrue(json.loads(out.getvalue())["pane_released"])
+
+
+class _StopDuringLaunch:
+    """A recording in-place backend that commits `goal stop` after its process started."""
+
+    name = "inplace"
+    launches: list = []
+    observed: dict = {}
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def is_available(self):
+        return True
+
+    def launch(self, plan, *, task_id, wait=True, on_launch=None):
+        _StopDuringLaunch.launches.append(task_id)
+        db, state = _StopDuringLaunch.observed["paths"]
+        with _other(db, state) as other:
+            other.stop_goal("g1", actor="planner")  # the process is already running here
+        if on_launch is not None:
+            on_launch(4242)
+        with _other(db, state) as other:
+            _StopDuringLaunch.observed["state"] = other.get_task("sample", task_id).state
+            _StopDuringLaunch.observed["claims"] = [c.claim_status for c in list_launch_claims(other.connection)]
+            _StopDuringLaunch.observed["execution"] = other.list_goals()[0].execution
+        return BackendHandle(backend="inplace", pid=4242, exit_code=0, message="done")
+
+
+class R2B06WorkerPreSpawnFenceTests(CliLaunchTestCase):
+    def nested_argv(self):
+        code, _out, err = self.run_pool("a")
+        self.assertEqual(code, 0, err)
+        return _RecordingPool.instances[-1].argv[1:][4:]
+
+    def run_nested_with(self, interleave):
+        nested = self.nested_argv()
+        real = cli._launch_claimed_inplace
+
+        def between_claim_and_spawn(*args, **kwargs):
+            interleave()
+            return real(*args, **kwargs)
+
+        with mock.patch("ocx.cli._launch_claimed_inplace", side_effect=between_claim_and_spawn):
+            return self.cli(*nested)
+
+    def test_stop_between_claim_and_spawn_refuses_with_zero_processes(self):
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                if resume:
+                    self.setUp_again()
+
+                def interleave():
+                    with _other(self.db, self.state) as other:
+                        other.stop_goal("g1")
+                        if resume:
+                            other.resume_goal("g1")
+
+                code, _out, err = self.run_nested_with(interleave)
+                self.assertNotEqual(code, 0)
+                self.assertIn("goal_control_version_mismatch" if resume else "goal_stopped", err)
+                self.assertEqual(_RecordingInPlace.launches, [])
+                claim = self.claims()[-1]
+                self.assertEqual((claim.claim_status, claim.outcome), ("failed", "refused"))
+                self.assertEqual(self.task("a").state, "queued")
+
+    def setUp_again(self):
+        with TaskStateMachine(self.db, self.state) as machine:
+            if machine.get_goal_control("g1")["state"] == "stopped":
+                machine.resume_goal("g1")
+        _RecordingPool.instances = []
+        _RecordingInPlace.launches = []
+
+    def test_stop_after_the_process_started_preserves_the_live_worker(self):
+        nested = self.nested_argv()
+        _StopDuringLaunch.launches = []
+        _StopDuringLaunch.observed = {"paths": (self.db, self.state)}
+        with mock.patch("ocx.cli.InPlaceBackend", _StopDuringLaunch):
+            code, _out, err = self.cli(*nested)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(_StopDuringLaunch.launches, ["a"])
+        self.assertEqual(_StopDuringLaunch.observed["state"], "running")  # never failed or killed
+        self.assertEqual(_StopDuringLaunch.observed["claims"], ["confirmed"])
+        execution = _StopDuringLaunch.observed["execution"]
+        self.assertEqual(execution["control"], "stopped")
+        self.assertEqual(execution["already_live"] + execution["uncertain"], 2)  # a (just started) and b
+        self.assertEqual(self.claims()[-1].outcome, "exited")
+
+
+class R2B06ReviewerPreSpawnFenceTests(MachineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cut("a")
+        self.machine.create_goal("g1", "Goal", now_iso=NOW)
+        self.machine.link_task_to_goal("g1", "p", "a", now_iso=NOW)
+        self.machine.transition_task("p", "a", "running", source="test")
+        self.machine.transition_task("p", "a", "reviewing", source="test")
+
+    def test_stop_or_stop_resume_between_reviewer_claim_and_critic_spawn_starts_zero_critics(self):
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                if self.machine.get_goal_control("g1")["state"] == "stopped":
+                    self.machine.resume_goal("g1")
+                task = self.machine.get_task("p", "a")
+                claim = cli._claim_reviewer_launch(self.machine, task, SimpleNamespace(), contract_fp="",
+                                                   executor="codex", claimed_by="cli:review")
+                with _other(self.db, self.state) as other:
+                    other.stop_goal("g1")
+                    if resume:
+                        other.resume_goal("g1")
+                with mock.patch("ocx.cli.run_critic_review") as critic:
+                    with self.assertRaises(RoundCapError) as raised:
+                        cli._run_cli_critic(self.machine, task, SimpleNamespace(), contract_fp="", claims=[claim])
+                critic.assert_not_called()
+                self.assertEqual(raised.exception.code,
+                                 "goal_control_version_mismatch" if resume else "goal_stopped")
+                self.assertEqual(list_launch_claim_events(self.machine.connection, claim.launch_id)[-1]["event_kind"],
+                                 "refused")
+
+
+class R2B06McpGateFenceTests(McpTestCase):
+    def test_stop_after_the_gate_claimed_its_reviewer_starts_zero_critics(self):
+        _clean_herdr_env(self)
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_goal("g1", "Goal")
+            machine.link_task_to_goal("g1", repo.name, "task-one")
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        from ocx import cli as ocx_cli
+
+        real_enter = ocx_cli._enter_primary_reviewing
+
+        def enter_then_stop(*args, **kwargs):
+            entered = real_enter(*args, **kwargs)
+            with TaskStateMachine(self.db, self.state) as other:
+                other.stop_goal("g1")  # committed after the reviewer claim, before the critic
+            return entered
+
+        with mock.patch.object(ocx_cli, "_enter_primary_reviewing", side_effect=enter_then_stop), \
+                mock.patch.object(mcp_server, "run_critic_review") as critic:
+            payload, is_error = self.call("pitloop_gate", {"task_id": "task-one", "run_review": True,
+                                                           "reviewer": "codex"})
+        self.assertTrue(is_error, payload)
+        critic.assert_not_called()
+        self.assertIn("goal_stopped", json.dumps(payload))
+        self.assertEqual(self.rows("SELECT state FROM tasks WHERE task_id = 'task-one'"), [("needs_you",)])
+
+
+class R2B07DirectBackendStopDuringPreparationTests(CliLaunchTestCase):
+    def test_stop_committed_during_preparation_launches_zero_processes(self):
+        for backend in ("subprocess", "inplace", "container"):
+            with self.subTest(backend=backend):
+                with TaskStateMachine(self.db, self.state) as machine:
+                    if machine.get_goal_control("g1")["state"] == "stopped":
+                        machine.resume_goal("g1")
+                before = len(self.claims())
+
+                def trust_then_stop(*_a, **_k):
+                    # The early pre-check already passed; the stop commits during preparation.
+                    with _other(self.db, self.state) as other:
+                        other.stop_goal("g1")
+                    return {"claude": True, "codex": True}
+
+                with mock.patch("ocx.cli.ensure_worktree_trusted", side_effect=trust_then_stop), \
+                        mock.patch("ocx.cli.ContainerBackend") as container, \
+                        mock.patch("ocx.cli.SubprocessBackend") as sub:
+                    code, _out, err = self.cli("run", "a", "--backend", backend, "--executor", "claude",
+                                               "--config-path", str(self.config))
+                self.assertEqual(code, 1, err)
+                self.assertIn("goal_stopped", err)
+                container.return_value.launch.assert_not_called()
+                sub.return_value.launch.assert_not_called()
+                self.assertEqual(_RecordingInPlace.launches, [])
+                new = self.claims()[before:]
+                self.assertEqual([(c.role, c.claim_status) for c in new], [("worker", "refused")])
+                self.assertEqual(self.task("a").state, "queued")
+
+
+class R2B08SecondWorkerTests(CliLaunchTestCase):
+    def test_run_on_an_already_live_task_after_stop_and_resume_is_refused(self):
+        self.json_cli("goal", "stop", "g1")
+        self.json_cli("goal", "resume", "g1")
+        binding_before = self.binding_rows()
+        dispatched = mock.Mock(return_value={})
+        with mock.patch("ocx.middleware.mark_dispatched", dispatched):
+            code, _out, err = self.run_pool("b")
+            self.assertEqual(code, 1, err)
+            self.assertIn("worker_already_live", err)
+            self.assertEqual(_RecordingPool.instances, [])  # nothing typed into any pane
+            with mock.patch("ocx.cli.SubprocessBackend") as sub:
+                code, _out, err = self.cli("run", "b", "--backend", "subprocess", "--executor", "claude",
+                                           "--config-path", str(self.config))
+            self.assertEqual(code, 1, err)
+            self.assertIn("worker_already_live", err)
+            sub.return_value.launch.assert_not_called()
+        dispatched.assert_not_called()
+        self.assertEqual(_RecordingInPlace.launches, [])
+        self.assertEqual(self.binding_rows(), binding_before)
+        b = self.task("b")
+        self.assertEqual((b.state, b.herdr_pane_id), ("running", "w2:p2"))
+        self.assertEqual(sorted(c.claim_status for c in self.claims()), ["refused", "refused"])
+
+    def binding_rows(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            return conn.execute("SELECT * FROM task_runtime_bindings ORDER BY task_id, binding_version").fetchall()
+
+
+def _passing_verification(task):
+    return VerificationReport(task.project, task.task_id, task.base_sha or "", task.base_sha or "", True,
+                              (), (), (), (), 0.1, NOW)
+
+
+class R2B09CriticFenceTests(CliLaunchTestCase):
+    def test_autofix_critic_on_a_stopped_goal_starts_zero_critics(self):
+        from ocx import autofix as autofix_module
+
+        real_loop = autofix_module.run_autofix_loop
+        ungoverned = mock.Mock(side_effect=AssertionError("ungoverned critic"))
+
+        def loop(machine, task, **kwargs):
+            kwargs.setdefault("critic_fn", ungoverned)  # what an unfenced caller would run
+            return real_loop(machine, task, verify_fn=_passing_verification, **kwargs)
+
+        self.json_cli("goal", "stop", "g1")
+        with mock.patch("ocx.cli.run_autofix_loop", side_effect=loop), \
+                mock.patch("ocx.cli.run_critic_review") as critic:
+            code, out, err = self.cli("autofix", "a", "--project", "sample", "--config-path", str(self.config),
+                                      "--json")
+        critic.assert_not_called()
+        ungoverned.assert_not_called()
+        self.assertEqual(code, 1, err)
+        self.assertIn("goal_stopped", out + err)
+        self.assertEqual([(c.role, c.claim_status) for c in self.claims()], [("reviewer", "refused")])
+
+    def test_stop_between_loop_author_completion_and_critic_launch_starts_zero_critics(self):
+        envelope = SimpleNamespace(
+            repo_root=str(self.repo), project="sample", wave_branch="wave/loop",
+            base_sha=self.git("rev-parse", "main"), hook_set_hash="hooks-v1", isolation="auto",
+            goal_id="g1", wall_clock_sec=600.0, worker_watchdog_sec=0.0,
+        )
+        arguments = argparse.Namespace(config_path=self.config, db=self.db, state_out=self.state)
+        spec = SimpleNamespace(task_id="a", tier=2, executor="claude", goal="a", allowed_paths=(),
+                               acceptance_cmd="true", depends_on=())
+        with TaskStateMachine(self.db, self.state) as machine:
+            callbacks = cli._build_loop_callbacks(machine, envelope, arguments)
+            # The loop worker finished; the stop commits before the critic launches.
+            with _other(self.db, self.state) as other:
+                other.stop_goal("g1")
+            with mock.patch("ocx.cli.run_critic_review") as critic:
+                result = callbacks["critic_fn"](spec, 1)
+            critic.assert_not_called()
+        self.assertEqual(result["verdict"], "error")
+        self.assertTrue(result.get("goal_stopped"))
+        self.assertEqual(result["cost_usd"], 0.0)
+        self.assertEqual([(c.role, c.claim_status) for c in self.claims()], [("reviewer", "refused")])
+        self.assertEqual(self.task("a").state, "queued")  # never moved to reviewing
+
+
+class _LockedReads:
+    """A connection proxy whose reads of one table fail like a locked or unreadable database."""
+
+    def __init__(self, conn, table, error):
+        self._conn, self._table, self._error = conn, table, error
+
+    def execute(self, sql, *args):
+        if self._table in sql and sql.lstrip().upper().startswith("SELECT"):
+            raise self._error
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class R2B10GoalControlReadFailureTests(MachineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cut("a")
+        self.machine.create_goal("g1", "Goal", now_iso=NOW)
+        self.machine.link_task_to_goal("g1", "p", "a", now_iso=NOW)
+
+    def test_legacy_database_without_the_control_table_is_allowed(self):
+        legacy = sqlite3.connect(":memory:")
+        self.addCleanup(legacy.close)
+        legacy.execute("CREATE TABLE task_goals (project TEXT, task_id TEXT, goal_id TEXT)")
+        legacy.execute("INSERT INTO task_goals VALUES ('p', 'a', 'g1')")
+        control = goal_control_for_task(legacy, "p", "a")
+        self.assertEqual((control.state, control.control_version), ("running", 0))
+        self.assertIsNone(goal_stop_problem(legacy, "p", "a"))
+        bare = sqlite3.connect(":memory:")
+        self.addCleanup(bare.close)
+        self.assertIsNone(goal_control_for_task(bare, "p", "a"))  # no task_goals: unlinked
+
+    def test_locked_control_tables_fail_closed(self):
+        # WAL mode: only an exclusive-locking-mode writer blocks readers ("database is locked"),
+        # and it can take that lock only while no other connection has the database open.
+        self.machine.close()
+        holder = sqlite3.connect(self.db, timeout=0, isolation_level=None)
+        reader = sqlite3.connect(self.db, timeout=0)
+        self.addCleanup(reader.close)
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("UPDATE goals SET title = title")
+        try:
+            with self.assertRaises(GovernanceError) as raised:
+                goal_control_for_task(reader, "p", "a")
+            self.assertEqual(raised.exception.code, "goal_control_unreadable")
+            self.assertEqual(goal_stop_problem(reader, "p", "a")[0], "goal_control_unreadable")
+            with self.assertRaises(GovernanceError):
+                cli._raise_if_goal_stopped(SimpleNamespace(connection=reader), SimpleNamespace(project="p", task_id="a"))
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+
+    def test_unreadable_control_table_refuses_the_claim_with_zero_launches(self):
+        for error in (sqlite3.OperationalError("database is locked"), sqlite3.DatabaseError("disk I/O error")):
+            with self.subTest(error=str(error)):
+                claim = issue_launch_claim(self.machine.connection, project="p", task_id="a", attempt_id=1,
+                                           contract_fingerprint="fp", role="worker", executor="claude")
+                proxy = _LockedReads(self.machine.connection, "goal_execution_controls", error)
+                launched = []
+                with self.assertRaises(GovernanceError) as raised:
+                    claim_authorized_launch(proxy, launch_id=claim.launch_id, role="worker", executor="claude",
+                                            claimed_by="t")
+                    launched.append(claim.launch_id)
+                self.assertEqual(raised.exception.code, "goal_control_unreadable")
+                self.assertEqual(launched, [])
+                self.assertEqual(get_launch_claim(self.machine.connection, claim.launch_id).claim_status, "refused")
+
+
+class R2B11ExecutionCountTests(MachineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.machine.create_goal("g1", "Goal", now_iso=NOW)
+
+    def linked(self, task_id):
+        self.cut(task_id)
+        self.machine.link_task_to_goal("g1", "p", task_id, now_iso=NOW)
+
+    def execution(self):
+        self.machine.stop_goal("g1")
+        view = self.machine.list_goals()[0].execution
+        return (view["already_live"], view["uncertain"])
+
+    def test_unhold_to_running_without_any_binding_is_uncertain(self):
+        self.linked("t")
+        self.machine.transition_task("p", "t", "held", source="hold:cli", reason="wait")
+        self.machine.transition_task("p", "t", "running", source="unhold:cli", reason="go")
+        self.assertEqual(self.execution(), (0, 1))
+
+    def test_superseded_binding_without_an_active_live_binding_is_uncertain(self):
+        self.linked("t")
+        self.bind("t", "alpha", "w1:p1")
+        self.cut("other")
+        self.bind("other", "alpha", "w1:p1")  # takes the pane: t's binding is superseded
+        self.assertEqual(self.machine.get_runtime_binding("p", "t", include_inactive=True)["status"], "superseded")
+        self.assertEqual(self.machine.get_task("p", "t").state, "running")
+        self.assertEqual(self.execution(), (0, 1))
+
+    def test_confirmed_live_binding_wins_over_a_stale_claim_and_is_counted_once(self):
+        self.linked("t")
+        stale = issue_launch_claim(self.machine.connection, project="p", task_id="t", attempt_id=1,
+                                   contract_fingerprint="fp", role="worker", executor="claude")
+        claim_authorized_launch(self.machine.connection, launch_id=stale.launch_id, role="worker",
+                                executor="claude", claimed_by="crashed")
+        self.bind("t", "alpha", "w1:p1")
+        self.assertEqual(self.execution(), (1, 0))
+
+
+class R2B12StopDuringSyncTests(CliLaunchTestCase):
+    def test_stop_committed_while_sync_probes_herdr_is_never_overwritten(self):
+        def probe_while_stopping(*_a, **_k):
+            with _other(self.db, self.state) as other:
+                other.stop_goal("g1", actor="planner")
+            return []
+
+        with mock.patch("ocx.cli.list_herdr_agents", side_effect=probe_while_stopping):
+            self.assertEqual(self.cli("sync", "--logs-dir", str(self.root / "logs"))[0], 0)
+        state_goal = json.loads(self.state.read_text())["goals"][0]
+        status_goal = self.json_cli("status")["goals"][0]
+        server = mcp_server.PitloopMcpServer(db_path=self.db, state_path=self.state, config_path=self.config,
+                                             skills_dir=self.root / "no-skills")
+        mcp_goal = server._tool_status({"include_pool": False})["goals"][0]
+        for goal in (state_goal, status_goal, mcp_goal):
+            self.assertEqual(goal["execution"]["control"], "stopped")
+        self.assertEqual(state_goal["execution"], status_goal["execution"])
+        self.assertEqual(state_goal["execution"], mcp_goal["execution"])
+        self.assertEqual((state_goal["execution"]["already_live"], state_goal["execution"]["uncertain"]), (1, 0))
+
+    def test_status_never_serves_an_obsolete_cached_execution_view(self):
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.publish_state()
+        cached = json.loads(self.state.read_text())
+        with TaskStateMachine(self.db, None) as machine:  # a write that never published state.json
+            machine.stop_goal("g1", publish=False)
+        self.assertEqual(json.loads(self.state.read_text()), cached)
+        status_goal = self.json_cli("status")["goals"][0]
+        self.assertEqual(status_goal["execution"]["control"], "stopped")
+
+
+class R2B14PoolSessionPropagationTests(CliLaunchTestCase):
+    """B14: the real ExecutorPoolBackend, a recording Herdr runner serving alpha and beta."""
+
+    SESSIONS = {"alpha": ("1-executor-sessions", "w1:p3"), "beta": ("2-executor-sessions", "w1:p3")}
+
+    def test_selected_session_flows_from_the_pool_into_the_nested_binding(self):
+        for selected in ("beta", "alpha"):
+            with self.subTest(selected=selected):
+                with TaskStateMachine(self.db, self.state) as machine:
+                    machine.transition_task("sample", "b", "failed", source="exit", herdr_pane_id="",
+                                            herdr_state="closed")
+                    if machine.get_task("sample", "a").state != "queued":
+                        machine.transition_task("sample", "a", "failed", source="exit", herdr_pane_id="",
+                                                herdr_state="closed")
+                sent: list = []
+                handles: list = []
+
+                def real_pool(**kwargs):
+                    backend = ExecutorPoolBackend(
+                        **{**kwargs, "session_filter": selected, "tab_substr": "executor-sessions"},
+                        runner=_fake_herdr(self.SESSIONS, sent),
+                    )
+                    launch = backend.launch
+
+                    def recording_launch(*args, **kw):
+                        handle = launch(*args, **kw)
+                        handles.append(handle)
+                        return handle
+
+                    backend.launch = recording_launch
+                    return backend
+
+                with mock.patch("ocx.cli.ExecutorPoolBackend", side_effect=real_pool):
+                    code, _out, err = self.run_pool("a")
+                self.assertEqual(code, 0, err)
+                runs = [cmd for cmd in sent if cmd[3:5] == ["pane", "run"]]
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(runs[0][:3], ["herdr", "--session", selected])
+                shell_line = runs[0][-1]
+                self.assertTrue(shell_line.startswith(f"HERDR_SESSION={selected} "), shell_line)
+                self.assertEqual((handles[0].session, handles[0].pane_id), (selected, "w1:p3"))
+                # Run the emitted nested command with exactly that environment (as the pane would).
+                import shlex
+                tokens = shlex.split(shell_line)
+                env = dict(token.split("=", 1) for token in tokens if "=" in token.split("/")[0] and
+                           not token.startswith("-"))
+                argv = [token for token in tokens if token not in {f"{k}={v}" for k, v in env.items()}]
+                self.assertEqual(env.get("HERDR_SESSION"), selected)
+                with mock.patch.dict(os.environ, {**env, "HERDR_PANE_ID": "w1:p3"}):
+                    code, _out, err = self.cli(*argv[1:][4:])
+                self.assertEqual(code, 0, err)
+                with TaskStateMachine(self.db, self.state) as machine:
+                    binding = machine.get_runtime_binding("sample", "a", include_inactive=True)
+                self.assertEqual((binding["herdr_session"], binding["pane_id"]), (selected, "w1:p3"))
+
+
+class R2Note3IncompleteAgentMetadataTests(ReconcileTestCase):
+    def runner(self, items):
+        def run(cmd, **_kw):
+            if cmd[1:3] == ["session", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="name status\nalpha running", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"result": {"agents": items}}), stderr="")
+        return run
+
+    def test_working_pane_with_incomplete_metadata_is_never_read_as_closed(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        observation = herdr_module.observe_herdr_sessions(runner=self.runner([{"pane_id": "w1:p3", "agent": "claude"}]))
+        self.assertIn(("alpha", "w1:p3"), observation.live_pane_keys)
+        self.assertEqual(observation.agents, ())
+        self.reconcile(self.runner([{"pane_id": "w1:p3", "agent": "claude"}]))
+        task = self.machine.get_task("p", "t")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p3"))
+        self.assertEqual(self.binding("t")["runtime_health"], "live")
+
+    def test_malformed_item_without_a_pane_makes_the_session_uncertain(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        items = [{"agent": "claude", "agent_status": "working"}, "garbage"]
+        observation = herdr_module.observe_herdr_sessions(runner=self.runner(items))
+        self.assertEqual(observation.session_health("alpha"), "failed")
+        self.reconcile(self.runner(items))
+        task = self.machine.get_task("p", "t")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p3"))
+        self.assertEqual(self.binding("t")["runtime_health"], "unknown")
+
+    def test_legacy_parser_filtering_is_unchanged(self):
+        raw = json.dumps({"result": {"agents": [
+            {"pane_id": "w1:p3", "agent": "claude"},
+            {"pane_id": "w1:p4", "agent": "claude", "agent_status": "idle", "cwd": "/x"},
+        ]}})
+        self.assertEqual([a.pane_id for a in herdr_module.parse_herdr_agents(raw)], ["w1:p4"])
 
 
 if __name__ == "__main__":
