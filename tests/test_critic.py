@@ -76,6 +76,9 @@ def setUpModule():
     unittest.addModuleCleanup(environment.stop)
 
 
+AGY_SETTINGS_PAIR = ["--settings", '{"permissions":{"deny":["command(*)"]}}']
+
+
 class SelectionAndPolicyTests(unittest.TestCase):
     def test_all_author_aliases_choose_opposite_family(self):
         for executor in ("claude", "sonnet", "opus", "haiku"):
@@ -231,6 +234,7 @@ class PromptAndCommandTests(unittest.TestCase):
         self.assertEqual(argv, [
             "agy", "--output-format", "json", "--mode", "plan",
             "--model", "critic-model", "--effort", "high",
+            "--settings", '{"permissions":{"deny":["command(*)"]}}',
         ])
         self.assertNotIn("-p", argv)
 
@@ -240,7 +244,8 @@ class PromptAndCommandTests(unittest.TestCase):
         )
         self.assertEqual(argv, [
             "agy", "--output-format", "json", "--mode", "plan",
-            "--model", "critic-model", "--effort", "high", "--prompt=Review diff",
+            "--model", "critic-model", "--effort", "high",
+            "--settings", '{"permissions":{"deny":["command(*)"]}}', "--prompt=Review diff",
         ])
         self.assertNotIn("-p", argv)
 
@@ -250,6 +255,7 @@ class PromptAndCommandTests(unittest.TestCase):
             "agy", "critic-model", Path("/work/repo-alpha"), prompt, use_stdin=False,
         )
         self.assertEqual(argv[-1], f"--prompt={prompt}")
+        self.assertIn(AGY_SETTINGS_PAIR, [argv[i:i+2] for i in range(len(argv) - 1)])
         self.assertNotIn(prompt, argv)
         self.assertNotIn("-p", argv)
 
@@ -264,6 +270,7 @@ class PromptAndCommandTests(unittest.TestCase):
                     self.assertNotIn("-p", argv)
                     self.assertEqual(argv[:5], ["agy", "--output-format", "json", "--mode", "plan"])
                     self.assertEqual(argv[5:7], ["--effort", "high"])
+                    self.assertIn(AGY_SETTINGS_PAIR, [argv[i:i+2] for i in range(len(argv) - 1)])
 
     def test_unknown_reviewer_is_refused(self):
         with self.assertRaises(ValueError):

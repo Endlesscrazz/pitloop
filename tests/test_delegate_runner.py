@@ -98,7 +98,8 @@ class BuildDelegateCommandTests(unittest.TestCase):
         argv = build_delegate_command(plan, "Trace module graph")
         self.assertEqual(
             argv,
-            ["agy", "--mode", "plan", "--model", "flash", "--effort", plan.effort, "--prompt=Trace module graph"],
+            ["agy", "--mode", "plan", "--model", "flash", "--effort", plan.effort,
+             "--settings", '{"permissions":{"deny":["command(*)"]}}', "--prompt=Trace module graph"],
         )
         self.assertNotIn("-p", argv)
 
@@ -106,13 +107,16 @@ class BuildDelegateCommandTests(unittest.TestCase):
         plan = replace(resolve_delegation("research", harness="agy"), model="auto")
         argv = build_delegate_command(plan, "Trace module graph")
         self.assertEqual(
-            argv, ["agy", "--mode", "plan", "--effort", plan.effort, "--prompt=Trace module graph"],
+            argv, ["agy", "--mode", "plan", "--effort", plan.effort,
+                   "--settings", '{"permissions":{"deny":["command(*)"]}}', "--prompt=Trace module graph"],
         )
 
     def test_agy_argv_prompt_starting_with_dashes_stays_bound_to_prompt_flag(self) -> None:
         plan = replace(resolve_delegation("research", harness="agy"), model="flash")
         argv = build_delegate_command(plan, "--output-format json")
         self.assertEqual(argv[-1], "--prompt=--output-format json")
+        self.assertIn(["--settings", '{"permissions":{"deny":["command(*)"]}}'],
+                      [argv[i:i+2] for i in range(len(argv) - 1)])
         self.assertNotIn("--output-format json", argv)
         self.assertNotIn("-p", argv)
 

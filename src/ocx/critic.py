@@ -36,6 +36,10 @@ DEFAULT_MAX_DIFF_CHARS = 400_000
 AUTO_COMPACT_THRESHOLD_CHARS = 120_000
 _MAX_REVIEW_RULES_CHARS = 20_000
 _VALID_FINDING_ACTIONS = frozenset({"fix", "ask", "no_action"})
+# Headless agy cannot prompt for shell-command confirmation: it auto-denies the
+# command and aborts the turn with an empty response. Denying commands via settings
+# returns a normal tool error to the model so it can finish a read-only review.
+_AGY_READONLY_SETTINGS = '{"permissions":{"deny":["command(*)"]}}'
 
 
 def default_max_rounds_for_tier(tier: int) -> int:
@@ -690,6 +694,7 @@ def build_critic_command(
         base = [
             "agy", "--output-format", "json", "--mode", "plan",
             *model_args, "--effort", "high",
+            "--settings", _AGY_READONLY_SETTINGS,
         ]
         return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer in registry:

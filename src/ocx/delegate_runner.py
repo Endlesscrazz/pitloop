@@ -20,7 +20,7 @@ import tempfile
 import time
 from typing import Any
 
-from .critic import _is_model_not_found_error
+from .critic import _AGY_READONLY_SETTINGS, _is_model_not_found_error
 from .harnesses import infer_harness_from_model, resolve_harness_spec, resolve_model_for_harness
 from .routing_policy import DelegationPlan, resolve_delegation
 
@@ -140,6 +140,8 @@ def build_delegate_command(
             *model_args,
             "--effort",
             plan.effort,
+            "--settings",
+            _AGY_READONLY_SETTINGS,
             f"--prompt={prompt}",
         ]
     raise DelegationRunError(
