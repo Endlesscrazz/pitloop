@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -49,6 +49,141 @@ class GoalNotFoundError(LookupError):
 
 _GOAL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 VALID_GOAL_STATUSES = ("active", "done", "paused")
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    try:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+RUNTIME_HEALTH_VALUES = ("live", "unknown", "closed")
+
+
+def runtime_binding_view(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Any]]:
+    """Snapshot fields of each task's latest session-qualified runtime binding (CP03).
+
+    Keyed by (project, task_id); only the task's current attempt counts. A legacy sessionless
+    binding, a superseded latest binding, or an active binding the task row no longer points at
+    contributes nothing, so those snapshots stay byte-identical. {} on legacy databases.
+    """
+    if not _table_exists(connection, "task_runtime_bindings"):
+        return {}
+    try:
+        rows = connection.execute(
+            "SELECT b.project, b.task_id, b.binding_version, b.herdr_session, b.pane_id, b.status, "
+            "b.runtime_health, t.herdr_pane_id AS task_pane "
+            "FROM task_runtime_bindings b JOIN tasks t ON t.project = b.project AND t.task_id = b.task_id "
+            "AND COALESCE(t.attempt_id, 1) = b.attempt_id "
+            "ORDER BY b.project, b.task_id, b.binding_version"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    latest: dict[tuple[str, str], Any] = {}
+    for row in rows:
+        latest[(str(row[0]), str(row[1]))] = row
+    view: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, row in latest.items():
+        session, pane, status = str(row[3] or ""), str(row[4] or ""), str(row[5] or "")
+        if not session or status == "superseded":
+            continue
+        if status == "active" and pane != (row[7] or ""):
+            continue
+        view[key] = {
+            "herdr_session": session,
+            "binding_version": int(row[2]),
+            "runtime_health": str(row[6] or "live"),
+            "pane_id": pane,
+        }
+    return view
+
+
+SNAPSHOT_BINDING_FIELDS = ("herdr_session", "binding_version", "runtime_health")
+
+
+@dataclass(frozen=True)
+class RuntimeObservation:
+    """The result of one fenced runtime observation (CP03 `observe_runtime`)."""
+
+    applied: bool
+    reason: str | None = None
+    changed: bool = False
+    task: ManagedTask | None = None
+
+
+def _clean_session(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def goal_execution_view(connection: sqlite3.Connection, goal_id: str) -> dict[str, Any] | None:
+    """The CP04 execution view of one goal; None unless the goal is stopped.
+
+    A never-stopped (or resumed) goal has no view, so its GoalSummary stays byte-identical.
+    Each open linked task is counted once: `open_review` (verifying/reviewing, or holding a
+    review-admission lock), then `uncertain` (a worker claim stuck in `claimed`, or a running
+    task whose runtime health is `unknown`), then `already_live` (any other running task).
+    """
+    if not _table_exists(connection, "goal_execution_controls"):
+        return None
+    try:
+        control = connection.execute(
+            "SELECT state, control_version, stopped_at, stopped_by, stopped_reason "
+            "FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if control is None or control[0] != "stopped":
+        return None
+    try:
+        linked = connection.execute(
+            "SELECT t.project, t.task_id, t.state, COALESCE(t.attempt_id, 1) "
+            "FROM task_goals tg JOIN tasks t ON t.project = tg.project AND t.task_id = tg.task_id "
+            "WHERE tg.goal_id = ? AND tg.merged_at IS NULL",
+            (goal_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        linked = []
+    health: dict[tuple[str, str, int], str] = {}
+    if _table_exists(connection, "task_runtime_bindings"):
+        for row in connection.execute(
+            "SELECT project, task_id, attempt_id, runtime_health FROM task_runtime_bindings WHERE status = 'active'"
+        ):
+            health[(str(row[0]), str(row[1]), int(row[2]))] = str(row[3] or "live")
+    locks: set[tuple[str, str]] = set()
+    if _table_exists(connection, "mcp_review_locks"):
+        locks = {(str(r[0]), str(r[1])) for r in connection.execute("SELECT project, task_id FROM mcp_review_locks")}
+    stuck: set[tuple[str, str, int]] = set()
+    if _table_exists(connection, "launch_claims"):
+        stuck = {
+            (str(r[0]), str(r[1]), int(r[2])) for r in connection.execute(
+                "SELECT project, task_id, attempt_id FROM launch_claims "
+                "WHERE role = 'worker' AND claim_status = 'claimed' AND outcome IS NULL"
+            )
+        }
+    live = uncertain = review = 0
+    for project, task_id, state, attempt in linked:
+        key = (str(project), str(task_id))
+        attempt_key = (*key, int(attempt))
+        if state in ("verifying", "reviewing") or key in locks:
+            review += 1
+        elif attempt_key in stuck or (state == "running" and health.get(attempt_key) == "unknown"):
+            uncertain += 1
+        elif state == "running":
+            live += 1
+    return {
+        "control": "stopped",
+        "control_version": int(control[1] or 0),
+        "intake": "stopped",
+        "already_live": live,
+        "uncertain": uncertain,
+        "open_review": review,
+        "stopped_at": control[2],
+        "stopped_by": control[3],
+        "stopped_reason": control[4],
+    }
 
 
 def list_goals_from_connection(
@@ -111,6 +246,11 @@ def list_goals_from_connection(
             needs_you=int(row["needs_you_count"] or 0),
             failed=int(row["failed_count"] or 0),
         ))
+    if summaries and _table_exists(connection, "goal_execution_controls"):
+        summaries = [
+            replace(summary, execution=goal_execution_view(connection, summary.goal_id))
+            for summary in summaries
+        ]
     return summaries
 
 
@@ -495,6 +635,357 @@ class TaskStateMachine:
             (task.project, task.task_id, from_state, task.state, source, task.reason, task.updated_at),
         )
 
+    # ------------------------------------------------------------ CP03 runtime bindings
+
+    def _active_binding(
+        self, project: str, task_id: str, attempt_id: int | None = None,
+    ) -> sqlite3.Row | None:
+        """The task's active runtime binding (of `attempt_id` when given); None when unbound."""
+        query = ("SELECT * FROM task_runtime_bindings WHERE project = ? AND task_id = ? "
+                 "AND status = 'active'")
+        params: list[Any] = [project, task_id]
+        if attempt_id is not None:
+            query += " AND attempt_id = ?"
+            params.append(int(attempt_id))
+        try:
+            return self.connection.execute(
+                query + " ORDER BY binding_version DESC LIMIT 1", params,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+
+    def _bound_session(self, project: str, task_id: str) -> str:
+        """The known Herdr session of the task's active binding; "" when legacy or unbound."""
+        row = self._active_binding(project, task_id)
+        return _clean_session(row["herdr_session"]) if row is not None else ""
+
+    @staticmethod
+    def _sessions_coexist(session_a: str, session_b: str) -> bool:
+        """Two known, different sessions: the same pane ID names two different panes."""
+        return bool(session_a) and bool(session_b) and session_a != session_b
+
+    def _pane_owners(
+        self, query: str, params: tuple[Any, ...], session: str,
+    ) -> bool:
+        """Whether any task row selected by `query` (project, task_id) owns the pane in `session`.
+
+        A task bound in another known session merely shares the pane ID and is never an owner.
+        """
+        for row in self.connection.execute(query, params).fetchall():
+            if not self._sessions_coexist(session, self._bound_session(str(row[0]), str(row[1]))):
+                return True
+        return False
+
+    def _release_pane_from_others(
+        self, project: str, task_id: str, pane_id: str, session: str,
+    ) -> None:
+        """Take `pane_id` away from every other task bound to the same pane in the same session.
+
+        Pane IDs repeat across Herdr sessions: a task bound to the same pane ID in another known
+        session keeps its pane. An empty session on either side is a legacy wildcard and still
+        collides. The loser's active binding is superseded (kept as audit history).
+        """
+        others = self.connection.execute(
+            "SELECT project, task_id FROM tasks WHERE herdr_pane_id = ? AND NOT (project = ? AND task_id = ?)",
+            (pane_id, project, task_id),
+        ).fetchall()
+        for other in others:
+            other_project, other_task = str(other[0]), str(other[1])
+            if self._sessions_coexist(session, self._bound_session(other_project, other_task)):
+                continue
+            self.connection.execute(
+                "UPDATE tasks SET herdr_pane_id = NULL WHERE project = ? AND task_id = ? AND herdr_pane_id = ?",
+                (other_project, other_task, pane_id),
+            )
+            self.connection.execute(
+                "UPDATE task_runtime_bindings SET status = 'superseded' "
+                "WHERE project = ? AND task_id = ? AND status = 'active' AND pane_id = ?",
+                (other_project, other_task, pane_id),
+            )
+        if session:
+            # Any other active binding of exactly (session, pane) loses it too.
+            self.connection.execute(
+                "UPDATE task_runtime_bindings SET status = 'superseded' WHERE status = 'active' "
+                "AND herdr_session = ? AND pane_id = ? AND NOT (project = ? AND task_id = ?)",
+                (session, pane_id, project, task_id),
+            )
+
+    def _binding_change_needed(
+        self, task: ManagedTask, pane_id: str | None, herdr_session: str | None,
+    ) -> bool:
+        """Whether writing `pane_id` (with a known `herdr_session`) starts a new binding version."""
+        if not pane_id or herdr_session is None:
+            return False
+        active = self._active_binding(task.project, task.task_id, int(task.attempt_id or 1))
+        return (active is None or active["pane_id"] != pane_id
+                or _clean_session(active["herdr_session"]) != _clean_session(herdr_session))
+
+    def _sync_binding(
+        self, previous: ManagedTask | None, task: ManagedTask, *, herdr_session: str | None,
+        agent: str | None, source: str, timestamp: str,
+    ) -> None:
+        """Keep `task_runtime_bindings` in step with the task row just written (same transaction).
+
+        A new (pane, session) starts a new binding version (MAX + 1 for the attempt, never
+        reused); the attempt's previous active binding is superseded. Clearing the pane closes
+        the active binding. A legacy write (no session given, pane unchanged) touches nothing.
+        """
+        attempt = int(task.attempt_id or 1)
+        active = self._active_binding(task.project, task.task_id, attempt)
+        pane = task.herdr_pane_id or None
+        if not pane:
+            if active is not None:
+                self.connection.execute(
+                    "UPDATE task_runtime_bindings SET status = 'closed', runtime_health = 'closed', "
+                    "last_observed_at = ? WHERE project = ? AND task_id = ? AND attempt_id = ? "
+                    "AND binding_version = ?",
+                    (timestamp, task.project, task.task_id, attempt, int(active["binding_version"])),
+                )
+            return
+        previous_pane = previous.herdr_pane_id if previous is not None else None
+        requested = _clean_session(herdr_session) if herdr_session is not None else None
+        if active is not None and active["pane_id"] == pane and (
+            requested is None or requested == _clean_session(active["herdr_session"])
+        ):
+            self._release_pane_from_others(task.project, task.task_id, pane, _clean_session(active["herdr_session"]))
+            return
+        if requested is None and active is None and previous_pane == pane:
+            # A legacy (sessionless) task keeping its pane: no binding history to start.
+            self._release_pane_from_others(task.project, task.task_id, pane, "")
+            return
+        session = requested if requested is not None else (
+            _clean_session(active["herdr_session"]) if active is not None and active["pane_id"] == pane else ""
+        )
+        if active is not None:
+            self.connection.execute(
+                "UPDATE task_runtime_bindings SET status = 'superseded' WHERE project = ? AND task_id = ? "
+                "AND attempt_id = ? AND binding_version = ?",
+                (task.project, task.task_id, attempt, int(active["binding_version"])),
+            )
+        self._release_pane_from_others(task.project, task.task_id, pane, session)
+        version = int(self.connection.execute(
+            "SELECT COALESCE(MAX(binding_version), 0) FROM task_runtime_bindings "
+            "WHERE project = ? AND task_id = ? AND attempt_id = ?",
+            (task.project, task.task_id, attempt),
+        ).fetchone()[0]) + 1
+        self.connection.execute(
+            "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, herdr_session, "
+            "pane_id, agent, status, runtime_health, bound_at, last_observed_at, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'live', ?, NULL, ?)",
+            (task.project, task.task_id, attempt, version, session, pane, agent, timestamp, source),
+        )
+
+    def get_runtime_binding(
+        self, project: str, task_id: str, *, include_inactive: bool = False,
+    ) -> dict[str, Any] | None:
+        """The task's current-attempt binding (active only, or the latest of any status)."""
+        task = self.get_task(project, task_id)
+        if task is None:
+            return None
+        attempt = int(task.attempt_id or 1)
+        if not include_inactive:
+            row = self._active_binding(project, task_id, attempt)
+            return dict(row) if row is not None else None
+        try:
+            row = self.connection.execute(
+                "SELECT * FROM task_runtime_bindings WHERE project = ? AND task_id = ? AND attempt_id = ? "
+                "ORDER BY binding_version DESC LIMIT 1",
+                (project, task_id, attempt),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(row) if row is not None else None
+
+    def list_runtime_probes(self) -> list[dict[str, Any]]:
+        """Running tasks with a session-qualified active binding, captured before a Herdr probe.
+
+        Each entry carries the (attempt_id, binding_version, herdr_session, pane_id) fence the
+        later `observe_runtime` call must still match.
+        """
+        try:
+            rows = self.connection.execute(
+                "SELECT t.project, t.task_id, COALESCE(t.attempt_id, 1) AS attempt_id, t.state, "
+                "b.binding_version, b.herdr_session, b.pane_id, b.runtime_health "
+                "FROM tasks t JOIN task_runtime_bindings b ON b.project = t.project AND b.task_id = t.task_id "
+                "AND b.attempt_id = COALESCE(t.attempt_id, 1) AND b.status = 'active' "
+                "WHERE t.state = 'running' AND b.herdr_session <> '' AND t.herdr_pane_id = b.pane_id "
+                "ORDER BY t.project, t.task_id"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in rows]
+
+    def observe_runtime(
+        self,
+        project: str,
+        task_id: str,
+        *,
+        expected_attempt_id: int,
+        expected_binding_version: int,
+        herdr_session: str,
+        pane_id: str,
+        observed_health: str,
+        close_reason: str | None = None,
+        source: str = "reconcile:herdr",
+        publish: bool = True,
+        now_iso: str | None = None,
+    ) -> RuntimeObservation:
+        """Apply one Herdr observation to one task binding, fenced by attempt and binding version.
+
+        Inside BEGIN IMMEDIATE the live task row and its active binding are re-read. A different
+        attempt (`stale_attempt`), a different active binding version (`stale_binding_version`)
+        or a different (session, pane) (`binding_mismatch`) refuses with zero writes. `unknown`
+        and `live` only update the binding's runtime health, and only when it changed. `closed`
+        closes the binding and fails a running task (pane cleared) in the same transaction.
+        """
+        if observed_health not in RUNTIME_HEALTH_VALUES:
+            raise ValueError(f"observed_health must be one of {RUNTIME_HEALTH_VALUES} (got {observed_health!r})")
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        session = _clean_session(herdr_session)
+        result: RuntimeObservation
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get_task(project, task_id)
+            if current is None:
+                return RuntimeObservation(False, "task_missing")
+            attempt = int(current.attempt_id or 1)
+            if attempt != int(expected_attempt_id):
+                return RuntimeObservation(False, "stale_attempt", task=current)
+            active = self._active_binding(project, task_id, attempt)
+            if active is None or int(active["binding_version"]) != int(expected_binding_version):
+                return RuntimeObservation(False, "stale_binding_version", task=current)
+            if (_clean_session(active["herdr_session"]), active["pane_id"]) != (session, pane_id) or (
+                current.herdr_pane_id != pane_id
+            ):
+                return RuntimeObservation(False, "binding_mismatch", task=current)
+            key = (project, task_id, attempt, int(active["binding_version"]))
+            if observed_health != "closed":
+                if active["runtime_health"] == observed_health:
+                    return RuntimeObservation(True, None, changed=False, task=current)
+                self.connection.execute(
+                    "UPDATE task_runtime_bindings SET runtime_health = ?, last_observed_at = ? "
+                    "WHERE project = ? AND task_id = ? AND attempt_id = ? AND binding_version = ?",
+                    (observed_health, timestamp, *key),
+                )
+                result = RuntimeObservation(True, None, changed=True, task=current)
+            else:
+                self.connection.execute(
+                    "UPDATE task_runtime_bindings SET status = 'closed', runtime_health = 'closed', "
+                    "last_observed_at = ? WHERE project = ? AND task_id = ? AND attempt_id = ? "
+                    "AND binding_version = ?",
+                    (timestamp, *key),
+                )
+                changes: dict[str, Any] = {
+                    "herdr_pane_id": None, "herdr_state": "closed", "updated_at": timestamp,
+                }
+                if current.state == "running":
+                    changes.update(
+                        state="failed", completed_at=timestamp,
+                        reason=(close_reason or f"no live agent in Herdr pane {session}/{pane_id} (exited or closed)")[:500],
+                    )
+                task = replace(current, **changes)
+                self._store_task(task)
+                self._record_event(task, current.state, source)
+                result = RuntimeObservation(True, None, changed=True, task=task)
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return result
+
+    # ------------------------------------------------------------ CP04 goal execution control
+
+    def get_goal_control(self, goal_id: str) -> dict[str, Any]:
+        """The goal's durable execution control; a never-stopped goal reads `running` at version 0."""
+        row = None
+        if _table_exists(self.connection, "goal_execution_controls"):
+            row = self.connection.execute(
+                "SELECT * FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+        if row is None:
+            return {"goal_id": goal_id, "state": "running", "control_version": 0}
+        return dict(row)
+
+    def _change_goal_control(
+        self, goal_id: str, action: str, *, actor: str | None, reason: str | None,
+        publish: bool, now_iso: str | None,
+    ) -> dict[str, Any]:
+        target = "stopped" if action == "stop" else "running"
+        timestamp = now_iso if now_iso is not None else _now_iso()
+        who = (actor or "").strip() or None
+        why = (reason or "").strip() or None
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            goal = self.connection.execute(
+                "SELECT goal_id, status FROM goals WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            if goal is None:
+                raise GoalNotFoundError(f"Goal not found: {goal_id}")
+            row = self.connection.execute(
+                "SELECT * FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            state = str(row["state"]) if row is not None else "running"
+            prev_version = int(row["control_version"] or 0) if row is not None else 0
+            if state == target:
+                # Idempotent: no version bump, no event row.
+                return {
+                    "goal_id": goal_id, "action": action, "changed": False, "state": state,
+                    "control_version": prev_version, "prev_version": prev_version,
+                }
+            linked = [dict(r) for r in self.connection.execute(
+                "SELECT t.project, t.task_id, t.state FROM task_goals tg "
+                "JOIN tasks t ON t.project = tg.project AND t.task_id = tg.task_id "
+                "WHERE tg.goal_id = ? AND tg.merged_at IS NULL ORDER BY t.project, t.task_id",
+                (goal_id,),
+            )]
+            snapshot = json.dumps(
+                {"goal_status": goal["status"], "prev_state": state, "linked_tasks": linked},
+                ensure_ascii=False, sort_keys=True,
+            )
+            cursor = self.connection.execute(
+                "INSERT INTO goal_control_events (goal_id, action, actor, reason, prev_version, new_version, "
+                "snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (goal_id, action, who, why, prev_version, prev_version, snapshot, timestamp),
+            )
+            new_version = int(cursor.lastrowid)
+            # Globally unique: the version is the event id of this change.
+            self.connection.execute(
+                "UPDATE goal_control_events SET new_version = ? WHERE event_id = ?", (new_version, new_version),
+            )
+            if action == "stop":
+                self.connection.execute(
+                    "INSERT INTO goal_execution_controls (goal_id, state, control_version, stopped_at, stopped_by, "
+                    "stopped_reason, updated_at) VALUES (?, 'stopped', ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(goal_id) DO UPDATE SET state = 'stopped', control_version = excluded.control_version, "
+                    "stopped_at = excluded.stopped_at, stopped_by = excluded.stopped_by, "
+                    "stopped_reason = excluded.stopped_reason, updated_at = excluded.updated_at",
+                    (goal_id, new_version, timestamp, who, why, timestamp),
+                )
+            else:
+                self.connection.execute(
+                    "UPDATE goal_execution_controls SET state = 'running', control_version = ?, resumed_at = ?, "
+                    "resumed_by = ?, resumed_reason = ?, updated_at = ? WHERE goal_id = ?",
+                    (new_version, timestamp, who, why, timestamp, goal_id),
+                )
+        if publish:
+            self.publish_state(now_iso=timestamp)
+        return {
+            "goal_id": goal_id, "action": action, "changed": True, "state": target,
+            "control_version": new_version, "prev_version": prev_version, "event_id": new_version,
+        }
+
+    def stop_goal(
+        self, goal_id: str, *, actor: str | None = None, reason: str | None = None,
+        publish: bool = True, now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Durably stop new launches for a goal (live workers keep running; goals.status unchanged)."""
+        return self._change_goal_control(goal_id, "stop", actor=actor, reason=reason, publish=publish, now_iso=now_iso)
+
+    def resume_goal(
+        self, goal_id: str, *, actor: str | None = None, reason: str | None = None,
+        publish: bool = True, now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-enable future explicit launches for a stopped goal; launches nothing itself."""
+        return self._change_goal_control(goal_id, "resume", actor=actor, reason=reason, publish=publish, now_iso=now_iso)
+
     def create_task(
         self,
         contract: TaskContract,
@@ -530,6 +1021,15 @@ class TaskStateMachine:
                 supersede_task_evidence(
                     self.connection, contract.project, contract.task_id, include_tokens=True,
                 )
+            if current is not None or max_seen > 0:
+                # Bindings stay as audit history; the old attempt's active one is retired, so a
+                # late observation of attempt N can never touch attempt N+1.
+                self.connection.execute(
+                    "UPDATE task_runtime_bindings SET status = 'superseded' "
+                    "WHERE project = ? AND task_id = ? AND status = 'active'",
+                    (contract.project, contract.task_id),
+                )
+            if current is not None:
                 try:
                     self.connection.execute(
                         "DELETE FROM task_goals WHERE project = ? AND task_id = ?",
@@ -597,6 +1097,7 @@ class TaskStateMachine:
             ("critic_reviews", "COALESCE(attempt_id, 1)"),
             ("waivers", "attempt_id"),
             ("task_lessons", "attempt_id"),
+            ("task_runtime_bindings", "attempt_id"),
         ):
             try:
                 row = self.connection.execute(
@@ -797,6 +1298,7 @@ class TaskStateMachine:
         herdr_pane_id: str | None = None,
         herdr_agent: str | None = None,
         herdr_state: str | None = None,
+        herdr_session: str | None = None,
         publish: bool = True,
         now_iso: str | None = None,
     ) -> ManagedTask:
@@ -820,18 +1322,18 @@ class TaskStateMachine:
                     None if herdr_pane_id == ""
                     else (herdr_pane_id if herdr_pane_id is not None else current.herdr_pane_id)
                 )
+                reopen_session = (
+                    _clean_session(herdr_session) if herdr_session is not None
+                    else self._bound_session(project, task_id)
+                )
                 if pane_val:
                     if herdr_pane_id is not None:
-                        self.connection.execute(
-                            "UPDATE tasks SET herdr_pane_id = NULL WHERE herdr_pane_id = ? "
-                            "AND NOT (project = ? AND task_id = ?)",
-                            (pane_val, project, task_id),
-                        )
-                    elif self.connection.execute(
-                        "SELECT 1 FROM tasks WHERE herdr_pane_id = ? AND state != 'archived' "
-                        "AND NOT (project = ? AND task_id = ?) LIMIT 1",
-                        (pane_val, project, task_id),
-                    ).fetchone():
+                        self._release_pane_from_others(project, task_id, pane_val, reopen_session)
+                    elif self._pane_owners(
+                        "SELECT project, task_id FROM tasks WHERE herdr_pane_id = ? AND state != 'archived' "
+                        "AND NOT (project = ? AND task_id = ?)",
+                        (pane_val, project, task_id), reopen_session,
+                    ):
                         pane_val = None
                 effective_herdr_state = herdr_state if herdr_state is not None else current.herdr_state
                 if herdr_state is None and current.herdr_state == "closed":
@@ -857,6 +1359,10 @@ class TaskStateMachine:
                     updated_at=timestamp,
                 )
                 self._store_task(task)
+                self._sync_binding(
+                    current, task, herdr_session=herdr_session, agent=task.herdr_agent,
+                    source=source.strip(), timestamp=timestamp,
+                )
                 self._record_event(task, "archived", source.strip())
         if delegate_non_archived:
             return self.transition_task(
@@ -868,6 +1374,7 @@ class TaskStateMachine:
                 herdr_pane_id=herdr_pane_id,
                 herdr_agent=herdr_agent,
                 herdr_state=herdr_state,
+                herdr_session=herdr_session,
                 publish=publish,
                 now_iso=timestamp,
             )
@@ -884,6 +1391,8 @@ class TaskStateMachine:
         expected_from_states: Collection[LifecycleState] | None = None,
         preserve_held: bool = False,
         origin_pane_id: str | None = None,
+        herdr_session: str | None = None,
+        origin_session: str | None = None,
         publish: bool = True, now_iso: str | None = None,
         expected_attempt_id: int | None = None,
         publish_evidence: Collection[tuple[str, str, int]] = (),
@@ -899,6 +1408,11 @@ class TaskStateMachine:
         `before_commit(current)` runs under the same write lock (for example to write the
         receipt), and `publish_evidence` rows (table, key, id) become admissible in the same
         transaction, so readiness, receipt, and evidence appear together or not at all.
+
+        `herdr_session` names the Herdr session that owns `herdr_pane_id` (CP03): the pane is
+        then bound session-qualified (a new binding version), and it is taken only from tasks
+        bound to the same pane in the same session (an empty session is a legacy wildcard).
+        A hook's `origin_session` that differs from the task's known bound session is skipped.
         """
         if to_state not in ALLOWED_TRANSITIONS:
             raise InvalidTransitionError(f"Unknown lifecycle state: {to_state}")
@@ -956,17 +1470,24 @@ class TaskStateMachine:
                 effective_to_state = "held"
                 changes.pop("reason", None)
             is_hook_source = (source == "claude_hook" or source.startswith("hook") or source.endswith("_hook"))
+            hook_session = _clean_session(origin_session) if is_hook_source else ""
+            if hook_session:
+                # A hook from another Herdr session reports a different pane that merely shares
+                # this pane ID: it never touches a task bound in a known session.
+                bound_session = self._bound_session(project, task_id)
+                if bound_session and bound_session != hook_session:
+                    return skipped()
             if is_hook_source and origin_pane_id:
                 if current.herdr_pane_id and current.herdr_pane_id != origin_pane_id:
                     return skipped()
                 if current.herdr_pane_id is None and current.state == "running" and herdr_state == "closed":
-                    owner = self.connection.execute(
-                        "SELECT 1 FROM tasks WHERE herdr_pane_id = ? "
+                    if self._pane_owners(
+                        "SELECT project, task_id FROM tasks WHERE herdr_pane_id = ? "
                         "AND NOT (project = ? AND task_id = ?) "
-                        "AND (state != 'archived' OR (? IS NOT NULL AND updated_at >= ?)) LIMIT 1",
+                        "AND (state != 'archived' OR (? IS NOT NULL AND updated_at >= ?))",
                         (origin_pane_id, project, task_id, current.started_at, current.started_at),
-                    ).fetchone()
-                    if owner:
+                        hook_session,
+                    ):
                         return skipped()
             if is_hook_source and current.herdr_state == "closed" and current.state != "running":
                 if effective_to_state != "failed":
@@ -977,14 +1498,15 @@ class TaskStateMachine:
             if (claimed_pane and current.herdr_pane_id != claimed_pane
                     and is_hook_source):
                 # Archived owners fence delayed hooks only after this task started.
-                owner = self.connection.execute(
-                    "SELECT 1 FROM tasks WHERE herdr_pane_id = ? "
+                owner = self._pane_owners(
+                    "SELECT project, task_id FROM tasks WHERE herdr_pane_id = ? "
                     "AND NOT (project = ? AND task_id = ?) "
                     "AND (state != 'archived' OR (? IS NOT NULL AND "
-                    "CASE WHEN ? IS NULL THEN updated_at ELSE COALESCE(started_at, updated_at) END >= ?)) LIMIT 1",
+                    "CASE WHEN ? IS NULL THEN updated_at ELSE COALESCE(started_at, updated_at) END >= ?))",
                     (claimed_pane, project, task_id, current.started_at,
                      current.herdr_pane_id, current.started_at),
-                ).fetchone()
+                    hook_session,
+                )
                 if owner:
                     changes.pop("herdr_pane_id", None)
                     if effective_to_state == "needs_you" and (reason or "").strip().lower() in {
@@ -1018,7 +1540,15 @@ class TaskStateMachine:
             metadata_changed = any(
                 getattr(current, name) != value for name, value in changes.items()
             )
-            if not state_changed and not metadata_changed:
+            # The session that owns the pane written here: explicit, or the hook's own session
+            # when a hook claims a pane; None keeps the existing binding (legacy writers).
+            binding_session = herdr_session
+            if binding_session is None and hook_session and changes.get("herdr_pane_id"):
+                binding_session = hook_session
+            binding_changed = self._binding_change_needed(
+                current, changes.get("herdr_pane_id", current.herdr_pane_id), binding_session,
+            )
+            if not state_changed and not metadata_changed and not binding_changed:
                 return current
             if state_changed:
                 changes["reason"] = reason
@@ -1029,12 +1559,12 @@ class TaskStateMachine:
                 )
             task = replace(current, state=effective_to_state, updated_at=timestamp, **changes)
             self._store_task(task)
-            if task.herdr_pane_id:
-                self.connection.execute(
-                    "UPDATE tasks SET herdr_pane_id = NULL WHERE herdr_pane_id = ? "
-                    "AND NOT (project = ? AND task_id = ?)",
-                    (task.herdr_pane_id, project, task_id),
-                )
+            # Session-aware pane ownership: binds (session, pane) and releases it from other tasks
+            # bound to the same pane in the same session only (CP03).
+            self._sync_binding(
+                current, task, herdr_session=binding_session, agent=task.herdr_agent,
+                source=source, timestamp=timestamp,
+            )
             self._record_event(task, current.state, source)
             if effective_to_state == "archived" and source in ("clean", "clean:merged"):
                 self.mark_task_goal_merged(project, task_id, now_iso=timestamp)
@@ -1377,6 +1907,7 @@ class TaskStateMachine:
         timestamp = now_iso if now_iso is not None else _now_iso()
         now_epoch = _timestamp(timestamp)
         tasks = []
+        bindings = runtime_binding_view(self.connection)
         for task in self.list_tasks():
             ui_state = LIFECYCLE_TO_UI_STATE[task.state]
             if ui_state is None:
@@ -1391,6 +1922,8 @@ class TaskStateMachine:
                 herdr_state=task.herdr_state, review_rounds=task.review_rounds,
                 last_review_lane=task.last_review_lane, last_event_at=task.updated_at,
                 elapsed_sec=elapsed_sec, summary=_summary(task),
+                **{name: value for name, value in bindings.get((task.project, task.task_id), {}).items()
+                   if name in SNAPSHOT_BINDING_FIELDS},
             ))
         tasks.sort(key=lambda task: (
             STATE_PRIORITY[task.state], -_timestamp(task.last_event_at), task.project, task.task_id,

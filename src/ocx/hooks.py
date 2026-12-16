@@ -48,6 +48,14 @@ class HookAction:
     origin_pane_id: str | None = None
     # The attempt that launched this executor (OCX_ATTEMPT_ID); None for legacy workers.
     attempt_id: int | None = None
+    # The Herdr session the hook fired in (HERDR_SESSION); None when unknown (CP03). A task
+    # bound in another known session ignores this hook: pane IDs repeat across sessions.
+    origin_session: str | None = None
+
+
+def _origin_session_kwargs(action: HookAction) -> dict[str, str]:
+    """`origin_session` for transition_task, only when the hook's Herdr session is known."""
+    return {"origin_session": action.origin_session} if action.origin_session else {}
 
 
 def _attempt_from_env(env: Mapping[str, str]) -> int | None:
@@ -91,6 +99,8 @@ def classify_claude_hook(
     event_name = payload.get("hook_event_name")
     herdr_pane_id = env.get("HERDR_PANE_ID") or None
     origin_pane_id = herdr_pane_id
+    # Only a Herdr pane has a Herdr session; a tmux worker's address already names its server.
+    origin_session = ((env.get("HERDR_SESSION") or "").strip() or None) if herdr_pane_id else None
     if origin_pane_id is None:
         tmux_pane = (env.get("TMUX_PANE") or "").strip()
         if tmux_pane.startswith("%"):
@@ -153,6 +163,7 @@ def classify_claude_hook(
         herdr_state=herdr_state,
         origin_pane_id=origin_pane_id,
         attempt_id=_attempt_from_env(env),
+        origin_session=origin_session,
     )
 
 
@@ -1036,6 +1047,7 @@ def process_hook_stdin(
                         reason="executor fix-up turn after failed verification",
                         herdr_pane_id=action.herdr_pane_id,
                         origin_pane_id=action.origin_pane_id,
+                        **_origin_session_kwargs(action),
                         preserve_held=True,
                         expected_attempt_id=action.attempt_id,
                     )
@@ -1048,6 +1060,7 @@ def process_hook_stdin(
                     herdr_pane_id=action.herdr_pane_id,
                     herdr_state=action.herdr_state,
                     origin_pane_id=action.origin_pane_id,
+                    **_origin_session_kwargs(action),
                     preserve_held=True,
                     expected_attempt_id=action.attempt_id,
                 )

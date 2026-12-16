@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from .herdr import extract_worktree_identity
+from .herdr import agent_sort_key, extract_worktree_identity
 from .schema import GoalSummary, HerdrAgent, STATE_VERSION, StateSnapshot, TaskSnapshot, TaskState
 
 _LOCK_STATE = threading.local()
@@ -92,7 +92,11 @@ def state_snapshot_lock(
 
 
 STATE_PRIORITY = {"needs_you": 0, "failed": 1, "ready_to_merge": 2, "running": 3}
-_AGENT_PRIORITY = {"blocked": 0, "working": 1, "done": 2, "idle": 3}
+
+
+def _pane_key(agent: HerdrAgent) -> tuple[str, str]:
+    """(session, pane_id): pane IDs repeat across Herdr sessions. "" is a legacy sessionless agent."""
+    return (agent.session or "", agent.pane_id)
 
 
 def _normalized_path(value: str) -> str:
@@ -194,14 +198,21 @@ def reconcile_state(
             timespec="seconds"
         ).replace("+00:00", "Z")
 
-    agents = sorted(
-        herdr_agents,
-        key=lambda agent: (_AGENT_PRIORITY.get(agent.agent_status, 4), agent.pane_id),
-    )
+    # (priority, session, pane_id): identical output whatever order Herdr listed the agents in.
+    agents = sorted(herdr_agents, key=agent_sort_key)
     records = list(task_records)
     identities = {(record["project"], record["task_id"]) for record in records}
-    assigned_panes = set()
+    assigned_panes: set[tuple[str, str]] = set()
     matches: dict[int, HerdrAgent] = {}
+    # A record bound session-qualified (CP03) owns exactly its (session, pane): reserve those
+    # first, so an identical pane ID in another session can never satisfy or steal it.
+    by_key = {_pane_key(agent): agent for agent in agents if agent.session}
+    for record_index, record in enumerate(records):
+        bound = (str(record.get("herdr_session") or ""), str(record.get("herdr_binding_pane") or ""))
+        agent = by_key.get(bound) if all(bound) else None
+        if agent is not None and bound not in assigned_panes:
+            matches[record_index] = agent
+            assigned_panes.add(bound)
     # Reserve every exact path match before matching identities. This prevents
     # a less-specific record from claiming a pane assigned to another task.
     for exact_only in (True, False):
@@ -209,7 +220,7 @@ def reconcile_state(
             if record_index in matches:
                 continue
             for agent in agents:
-                if agent.pane_id in assigned_panes:
+                if _pane_key(agent) in assigned_panes:
                     continue
                 exact_match = bool(record.get("worktree")) and (
                     _normalized_path(agent.cwd) == _normalized_path(record["worktree"])
@@ -220,12 +231,12 @@ def reconcile_state(
                 candidate_matches = exact_match if exact_only else identity_match
                 if candidate_matches:
                     matches[record_index] = agent
-                    assigned_panes.add(agent.pane_id)
+                    assigned_panes.add(_pane_key(agent))
                     break
 
     for agent in agents:
         identity = extract_worktree_identity(agent.cwd)
-        if agent.pane_id in assigned_panes or identity is None or identity in identities:
+        if _pane_key(agent) in assigned_panes or identity is None or identity in identities:
             continue
         project, task_id = identity
         records.append({
@@ -239,7 +250,7 @@ def reconcile_state(
         })
         matches[len(records) - 1] = agent
         identities.add(identity)
-        assigned_panes.add(agent.pane_id)
+        assigned_panes.add(_pane_key(agent))
 
     tasks = []
     for record_index, record in enumerate(records):
@@ -275,6 +286,11 @@ def reconcile_state(
             last_event_at=record.get("last_event_at") or now_iso,
             elapsed_sec=elapsed_sec,
             summary=_summary(state, record, live_agent),
+            # Binding fields come only from the durable binding (never from a live agent), so
+            # `sync` and `publish_state` emit the same keys and unbound tasks stay byte-identical.
+            herdr_session=record.get("herdr_session") or None,
+            binding_version=record.get("binding_version"),
+            runtime_health=record.get("runtime_health"),
         ))
     tasks.sort(key=lambda task: (
         STATE_PRIORITY[task.state], -_timestamp(task.last_event_at), task.project, task.task_id

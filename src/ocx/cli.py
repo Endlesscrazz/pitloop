@@ -144,9 +144,11 @@ from .governance import (
     confirm_launch_claim,
     decide_scoped_round_limit,
     get_launch_claim,
+    goal_stop_problem,
     issue_and_claim_launch,
     issue_launch_claim,
     reconcile_pool_handoff,
+    refuse_launch_claim_if_goal_fenced,
     record_launch_outcome,
     release_review_admission_lock,
     retire_pending_launch_claim,
@@ -155,7 +157,7 @@ from .governance import (
 from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, record_measurement, render_insights_text
-from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
+from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, observe_herdr_sessions, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import (
     current_pane_from_env,
     notify_planner_review_verdict,
@@ -1097,6 +1099,17 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             _add_paths(g_status, inherited=True)
             g_status.add_argument("goal_id", nargs="?", help="Optional goal ID for detailed status")
             g_status.add_argument("--json", action="store_true", help="Print JSON")
+
+            for control_action, control_help in (
+                ("stop", "Durably stop new launches for a goal (live workers keep running)"),
+                ("resume", "Re-enable explicit launches for a stopped goal (launches nothing)"),
+            ):
+                g_control = goal_sub.add_parser(control_action, help=control_help)
+                _add_paths(g_control, inherited=True)
+                g_control.add_argument("goal_id", help="Existing goal ID")
+                g_control.add_argument("--reason", help="Why the goal execution control changed")
+                g_control.add_argument("--actor", help="Who changed it (default: cli)")
+                g_control.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "profile":
             profile_sub = command.add_subparsers(dest="profile_action", required=True)
 
@@ -1272,7 +1285,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 
 def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]:
-    from .state_machine import list_planner_waits_from_connection
+    from .state_machine import list_planner_waits_from_connection, runtime_binding_view
 
     telemetry = None
     goals = None
@@ -1291,6 +1304,11 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
             except sqlite3.OperationalError:
                 goals = None
             planner_waits = list_planner_waits_from_connection(connection) or None
+            # CP03 parity with publish_state: the same durable binding fields on each task.
+            bindings = runtime_binding_view(connection)
+            if bindings:
+                records = [_with_binding(record, bindings.get((record.get("project"), record.get("task_id"))))
+                           for record in records]
     base_snapshot = reconcile_state(records, list_herdr_agents(), goals=goals, planner_waits=planner_waits)
     snapshot = (
         StateSnapshot(
@@ -1318,6 +1336,19 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
                 f"{counts['ready_to_merge']} ready · {counts['running']} running"
             )
     return payload
+
+
+def _with_binding(record: dict[str, Any], binding: dict[str, Any] | None) -> dict[str, Any]:
+    """A sync record carrying its task's session-qualified runtime binding (when it has one)."""
+    if not binding:
+        return record
+    return {
+        **record,
+        "herdr_session": binding.get("herdr_session"),
+        "binding_version": binding.get("binding_version"),
+        "runtime_health": binding.get("runtime_health"),
+        "herdr_binding_pane": binding.get("pane_id"),
+    }
 
 
 def _state(arguments: argparse.Namespace) -> dict[str, Any]:
@@ -1415,6 +1446,7 @@ def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
             reap_stale_containers(active_tasks=active_keys)
 
     _reconcile_dead_tmux_panes(db_path, state_path)
+    session_bound = _reconcile_session_bound_panes(db_path, state_path)
 
     live_pane_ids = list_all_live_pane_ids()
     if live_pane_ids is None:
@@ -1424,6 +1456,8 @@ def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
         for task in machine.list_tasks(include_archived=False):
             if not task.herdr_pane_id or task.backend == "tmux":
                 continue  # tmux panes are not Herdr panes; _reconcile_dead_tmux_panes owns them
+            if (task.project, task.task_id) in session_bound:
+                continue  # judged per (session, pane) above; a bare pane ID proves nothing
             if task.state == "running" and task.herdr_pane_id not in live_agent_panes:
                 dead_pane = task.herdr_pane_id
                 record_diagnostic(
@@ -1453,6 +1487,58 @@ def _reconcile_dead_managed_panes(db_path: Path, state_path: Path) -> None:
                 )
 
 
+def _runtime_observation_for(probe: dict[str, Any], observation: Any) -> str:
+    """`live`, `unknown` or `closed` for one captured (session, pane) binding.
+
+    Closed needs proof: the session answered (`sessions_ok`) and listed no agent at exactly
+    (session, pane). A failed or timed-out session, a failed discovery, or a session Herdr did
+    not list at all proves nothing: the pane is `unknown`, never closed.
+    """
+    session, pane = str(probe["herdr_session"]), str(probe["pane_id"])
+    if observation.discovery_failed or session not in observation.sessions_ok:
+        return "unknown"
+    return "live" if (session, pane) in observation.live_pane_keys else "closed"
+
+
+def _reconcile_session_bound_panes(db_path: Path, state_path: Path) -> set[tuple[str, str]]:
+    """Judge running tasks bound session-qualified (CP03) per (session, pane); returns their keys.
+
+    Each task's (attempt_id, binding_version, herdr_session, pane_id) is captured BEFORE Herdr is
+    probed, and every result is applied only through `observe_runtime` with that fence: a task
+    rebound (or recut) while Herdr was being asked is refused as stale and left untouched.
+    """
+    with _open_machine(db_path, state_path) as machine:
+        probes = machine.list_runtime_probes()
+    if not probes:
+        return set()
+    observation = observe_herdr_sessions()
+    handled: set[tuple[str, str]] = set()
+    changed = False
+    with _open_machine(db_path, state_path) as machine:
+        for probe in probes:
+            key = (str(probe["project"]), str(probe["task_id"]))
+            handled.add(key)
+            health = _runtime_observation_for(probe, observation)
+            session, pane = str(probe["herdr_session"]), str(probe["pane_id"])
+            result = machine.observe_runtime(
+                key[0], key[1],
+                expected_attempt_id=int(probe["attempt_id"]),
+                expected_binding_version=int(probe["binding_version"]),
+                herdr_session=session, pane_id=pane, observed_health=health,
+                close_reason=f"no live agent in Herdr pane {pane} of session {session} (exited or closed)",
+                publish=False,
+            )
+            changed = changed or (result.applied and result.changed)
+            if result.applied and result.changed and health == "closed":
+                record_diagnostic(
+                    "dead_pane_reconcile", f"no live agent in Herdr pane {session}/{pane}",
+                    command="reconcile", project=key[0], task_id=key[1],
+                )
+        if changed:
+            machine.publish_state()
+    return handled
+
+
 def _format_goal_line(goal: dict[str, Any]) -> str:
     gid = goal.get("goal_id", "")
     merged = int(goal.get("merged", 0))
@@ -1472,6 +1558,12 @@ def _format_goal_line(goal: dict[str, Any]) -> str:
     owner = goal.get("owner_planner")
     if owner:
         parts.append(f"owner={owner}")
+    execution = goal.get("execution")
+    if isinstance(execution, dict) and execution.get("control") == "stopped":
+        parts.append(
+            f"STOPPED (live {int(execution.get('already_live', 0))}, "
+            f"uncertain {int(execution.get('uncertain', 0))}, review {int(execution.get('open_review', 0))})"
+        )
     return f"  {gid}: " + " · ".join(parts)
 
 
@@ -2445,6 +2537,27 @@ def _launch_claimed_inplace(
     return handle, (started[0] if started else None)
 
 
+def _current_herdr_session() -> str | None:
+    """The Herdr session this process runs in (HERDR_SESSION, injected by the pool launcher)."""
+    return (os.environ.get("HERDR_SESSION") or "").strip() or None
+
+
+def _raise_if_goal_stopped(machine: Any, task: Any) -> None:
+    """CP04 pre-launch refusal: the task's linked goal is stopped (zero processes start)."""
+    problem = goal_stop_problem(machine.connection, task.project, task.task_id)
+    if problem is not None:
+        raise GovernanceError(*problem)
+
+
+def _goal_stop_fence(machine: Any) -> Callable[[Any], None]:
+    """A `before_commit` fence: refuse (roll back) a running transition when the goal is stopped."""
+
+    def fence(current: Any) -> None:
+        _raise_if_goal_stopped(machine, current)
+
+    return fence
+
+
 def _record_worker_outcome(arguments: argparse.Namespace, launch_id: str, outcome: str, reason: str) -> None:
     """Record a nested worker launch's outcome once (separately from the claim itself)."""
     try:
@@ -2693,6 +2806,12 @@ def _run(arguments: argparse.Namespace) -> int:
             return 0
 
         cfg = run_cfg
+        if not (getattr(arguments, "pool", False) or arguments.backend == "pool") and not (
+            (getattr(arguments, "launch_id", None) or "").strip()
+        ):
+            # CP04: a stopped goal launches nothing. Pool launches refuse through their claim
+            # (an audited `refused` claim); a nested claimed run is fenced by its claim.
+            _raise_if_goal_stopped(machine, task)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
         launch_snapshot = _ensure_launch_ref_snapshot(task, worktree_path)
@@ -2766,6 +2885,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 role="worker", executor=plan.executor, policy_version=LAUNCH_POLICY_VERSION,
                 issued_task_state=task.state, actor="cli:run:pool",
             )
+            # CP04: a stopped (or re-versioned) goal refuses the still-pending claim, audited,
+            # before anything is typed into a pane.
+            refuse_launch_claim_if_goal_fenced(machine.connection, pool_claim.launch_id, actor="cli:run:pool")
 
             def _build_pool_cmd(_pane_id: str) -> list[str]:
                 cmd = [
@@ -2936,6 +3058,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 source="run:inplace",
                 reason=f"launched on {plan.executor} (inplace)",
                 herdr_pane_id=current_pane or "",
+                herdr_session=_current_herdr_session() if current_pane else None,
                 herdr_agent=plan.herdr_kind if current_pane else None,
                 herdr_state="working" if current_pane else None,
                 backend="inplace",
@@ -2954,11 +3077,13 @@ def _run(arguments: argparse.Namespace) -> int:
                 source="run:inplace",
                 reason=f"launched on {plan.executor} (inplace)",
                 herdr_pane_id=current_pane or "",
+                herdr_session=_current_herdr_session() if current_pane else None,
                 herdr_agent=plan.herdr_kind if current_pane else None,
                 herdr_state="working" if current_pane else None,
                 backend="inplace",
                 executor=plan.executor,
                 model=author_model_record,
+                before_commit=_goal_stop_fence(machine),
             )
             project_name, task_name = task.project, task.task_id
         elif blocking_foreground_container:
@@ -2973,6 +3098,8 @@ def _run(arguments: argparse.Namespace) -> int:
                 backend="container",
                 executor=plan.executor,
                 model=author_model_record,
+                # CP04: checked under the running transition's write lock, before any container.
+                before_commit=_goal_stop_fence(machine),
             )
             project_name, task_name = task.project, task.task_id
         else:
@@ -2984,6 +3111,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 source=f"run:{handle.backend}",
                 reason=f"launched on {plan.executor} ({handle.backend})",
                 herdr_pane_id=handle.pane_id,
+                herdr_session=getattr(handle, "session", None) if handle.pane_id else None,
                 herdr_agent=plan.herdr_kind if handle.pane_id else None,
                 herdr_state="working" if handle.pane_id else None,
                 backend=handle.backend,
@@ -6330,6 +6458,9 @@ def _unhold(arguments: argparse.Namespace) -> int:
             arguments.to_state,
             source="unhold:cli",
             reason=arguments.reason.strip(),
+            # CP04: releasing straight to running is a launch; a stopped goal refuses it
+            # atomically under the transition's own write lock.
+            before_commit=_goal_stop_fence(machine) if arguments.to_state == "running" else None,
         )
     if arguments.json:
         print(json.dumps(released.to_dict(), ensure_ascii=False))
@@ -6625,6 +6756,7 @@ def _autofix(arguments: argparse.Namespace) -> int:
             return exit_code
 
         def _launch_repair(current: Any, prompt_text: str, wt: Path) -> int:
+            _raise_if_goal_stopped(machine, current)  # CP04: a stopped goal launches no repair
             prompt_sidecar = wt.parent / f"{current.task_id}.prompt.md"
             orig_prompt = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
             auto_restricted = bool(re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", orig_prompt))
@@ -7141,6 +7273,26 @@ def _goal(arguments: argparse.Namespace) -> int:
             else:
                 suffix = " (merged)" if link.get("merged_at") else ""
                 print(f"Linked {task.project}/{task.task_id} -> goal {link['goal_id']}{suffix}")
+            return 0
+
+        if action in ("stop", "resume"):
+            change = machine.stop_goal if action == "stop" else machine.resume_goal
+            result = change(
+                arguments.goal_id,
+                actor=(arguments.actor or "").strip() or "cli",
+                reason=arguments.reason,
+            )
+            if arguments.json:
+                print(json.dumps(result, ensure_ascii=False))
+            elif not result["changed"]:
+                print(f"Goal {result['goal_id']} is already {result['state']} "
+                      f"(control version {result['control_version']}); nothing changed")
+            elif action == "stop":
+                print(f"Stopped goal {result['goal_id']} (control version {result['control_version']}); "
+                      "no new launches until 'pitloop goal resume'. Live workers keep running.")
+            else:
+                print(f"Resumed goal {result['goal_id']} (control version {result['control_version']}); "
+                      "no task was launched.")
             return 0
 
         if action == "list":
@@ -7752,6 +7904,14 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     "stderr": f"hook_set_changed: {spec.task_id} worktree {drift[0]} differs from the base",
                     "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
                     "hook_set_changed": f"{spec.task_id}:{drift[0]}",
+                }
+            stopped = goal_stop_problem(machine.connection, row.project, row.task_id)
+            if stopped is not None:
+                # CP04: a stopped goal launches no loop worker (the loop's own stop is separate).
+                return {
+                    "exit_code": 1, "stdout": "", "stderr": f"{stopped[0]}: {stopped[1]}",
+                    "tree_hash": None, "executor": executor, "cost_usd": 0.0, "cost_status": "zero_fixture",
+                    "goal_stopped": True,
                 }
             row = _set_state(row, "running", "loop:worker", f"worker round {round_num}")
             prompt_path = worktree.parent / f"{spec.task_id}.prompt.md"

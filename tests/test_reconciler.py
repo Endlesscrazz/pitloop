@@ -364,3 +364,53 @@ class AtomicStateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionQualifiedMatchingTests(unittest.TestCase):
+    """CP03-2: pane IDs repeat across Herdr sessions; (session, pane) is the identity."""
+
+    WT_A = "/work/repo-alpha/.claude/worktrees/task-a"
+    WT_B = "/work/repo-alpha/.claude/worktrees/task-b"
+
+    def records(self):
+        return [
+            task_record(task_id="task-a", worktree=self.WT_A, latest_dispatch_event="start",
+                        herdr_session="alpha", binding_version=1, runtime_health="live",
+                        herdr_binding_pane="w1:p3"),
+            task_record(task_id="task-b", worktree=self.WT_B, latest_dispatch_event="start",
+                        herdr_session="beta", binding_version=4, runtime_health="live",
+                        herdr_binding_pane="w1:p3"),
+        ]
+
+    def agents(self):
+        return [
+            live_agent(pane_id="w1:p3", cwd=self.WT_A, session="alpha"),
+            live_agent(pane_id="w1:p3", cwd=self.WT_B, session="beta"),
+        ]
+
+    def test_cp03_2_identical_pane_in_two_sessions_reconciles_both(self):
+        result = snapshot(self.records(), self.agents())
+        tasks = {task.task_id: task for task in result.tasks}
+        self.assertEqual(set(tasks), {"task-a", "task-b"})
+        self.assertEqual({t.state for t in tasks.values()}, {"running"})
+        self.assertEqual((tasks["task-a"].herdr_session, tasks["task-a"].herdr_pane_id), ("alpha", "w1:p3"))
+        self.assertEqual((tasks["task-b"].herdr_session, tasks["task-b"].herdr_pane_id), ("beta", "w1:p3"))
+        self.assertEqual(tasks["task-b"].binding_version, 4)
+        self.assertEqual(result.counts["running"], 2)
+
+    def test_cp03_2_output_is_identical_whatever_the_agent_order(self):
+        forward = snapshot(self.records(), self.agents()).to_dict()
+        backward = snapshot(self.records(), list(reversed(self.agents()))).to_dict()
+        self.assertEqual(forward, backward)
+        self.assertEqual(json.dumps(forward, sort_keys=True), json.dumps(backward, sort_keys=True))
+
+    def test_bound_record_never_takes_another_sessions_pane(self):
+        # task-a is bound to alpha/w1:p3, but only beta/w1:p3 is live (cwd elsewhere): no match.
+        records = [self.records()[0]]
+        result = snapshot(records, [live_agent(pane_id="w1:p3", cwd="/elsewhere", session="beta")])
+        self.assertIsNone(result.tasks[0].herdr_pane_id)
+
+    def test_unbound_snapshot_keys_are_unchanged(self):
+        task = snapshot([task_record()], [live_agent(session="alpha")]).tasks[0].to_dict()
+        for name in ("herdr_session", "binding_version", "runtime_health"):
+            self.assertNotIn(name, task)

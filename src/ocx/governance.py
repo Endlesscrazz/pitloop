@@ -39,7 +39,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -412,6 +412,76 @@ def decide_scoped_round_limit(
     return ScopedRoundDecision(approved, requested, effective, authorization)
 
 
+# --------------------------------------------------------------------------- goal execution control (CP04)
+
+
+@dataclass(frozen=True)
+class GoalControl:
+    """The live execution control of the goal a task is linked to."""
+
+    goal_id: str
+    state: str  # "running" (also for a never-stopped goal) or "stopped"
+    control_version: int  # 0 for a never-stopped goal
+
+
+def goal_control_for_task(conn: sqlite3.Connection, project: str, task_id: str) -> GoalControl | None:
+    """The live control of the goal linked to (project, task_id), or None when unlinked.
+
+    Read on `conn` (inside the caller's write lock when it holds one). Legacy databases without
+    `task_goals` read as unlinked; without `goal_execution_controls` as never stopped.
+    """
+    try:
+        link = conn.execute(
+            "SELECT goal_id FROM task_goals WHERE project = ? AND task_id = ?", (_text(project), _text(task_id)),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if link is None or link[0] is None:
+        return None
+    goal_id = str(link[0])
+    try:
+        row = conn.execute(
+            "SELECT state, control_version FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is None:
+        return GoalControl(goal_id=goal_id, state="running", control_version=0)
+    return GoalControl(goal_id=goal_id, state=_text(row[0]) or "running", control_version=int(row[1] or 0))
+
+
+def goal_stop_problem(conn: sqlite3.Connection, project: str, task_id: str) -> tuple[str, str] | None:
+    """("goal_stopped", detail) when the task's linked goal is stopped, else None."""
+    control = goal_control_for_task(conn, project, task_id)
+    if control is not None and control.state == "stopped":
+        return ("goal_stopped",
+                f"goal {control.goal_id} is stopped (control version {control.control_version}); "
+                "run 'pitloop goal resume' first")
+    return None
+
+
+def _goal_fence_problem(conn: sqlite3.Connection, claim: "LaunchClaim") -> tuple[str, str] | None:
+    """The live goal stop/version fence for one claim (read under the caller's write lock).
+
+    A linked goal that is stopped refuses (`goal_stopped`). A linked goal whose live control
+    version differs from the version stamped on the claim refuses
+    (`goal_control_version_mismatch`) -- including a claim stamped `None` because the task was
+    linked after issuance, and a pre-stop claim presented after stop -> resume. An unlinked
+    task has no live fence here (an explicit caller version is checked separately).
+    """
+    control = goal_control_for_task(conn, claim.project, claim.task_id)
+    if control is None:
+        return None
+    if control.state == "stopped":
+        return ("goal_stopped",
+                f"goal {control.goal_id} is stopped (control version {control.control_version})")
+    if claim.goal_control_version != control.control_version:
+        return ("goal_control_version_mismatch",
+                f"claim stamped goal control version {claim.goal_control_version}, "
+                f"goal {control.goal_id} is at {control.control_version}")
+    return None
+
+
 # --------------------------------------------------------------------------- launch claims
 
 
@@ -548,7 +618,9 @@ def issue_launch_claim(
     """Insert one `pending` claim plus its `issued` event in one BEGIN IMMEDIATE transaction.
 
     A duplicate `launch_id` is refused (`duplicate_launch_id`) without touching the existing
-    row or its history.
+    row or its history. Without an explicit `goal_control_version` the claim is stamped, inside
+    the same write transaction, with the live control version of the goal the task is linked
+    to (`None` when unlinked), so a stop/resume after issuance invalidates it.
     """
     now = _resolve_now(now_utc)
     role_text = _text(role)
@@ -579,9 +651,14 @@ def issue_launch_claim(
         outcome=None, outcome_reason=None, outcome_at=None, goal_control_version=goal_control_version,
         created_at=_iso(now), issued_task_state=_text(issued_task_state) or None,
     )
-    row = claim.to_dict()
+    stamp_live = goal_control_version is None
     try:
         with _immediate(conn):
+            if stamp_live:
+                control = goal_control_for_task(conn, claim.project, claim.task_id)
+                if control is not None:
+                    claim = replace(claim, goal_control_version=control.control_version)
+            row = claim.to_dict()
             conn.execute(
                 f"INSERT INTO launch_claims ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
                 tuple(row.values()),
@@ -708,9 +785,25 @@ def _claim_problem(
     )
     if problem is not None:
         return problem
+    return _control_fence_problem(
+        conn, claim, current_goal_control_version=current_goal_control_version, stop_check=stop_check,
+    )
+
+
+def _control_fence_problem(
+    conn: sqlite3.Connection, claim: LaunchClaim, *, current_goal_control_version: int | None,
+    stop_check: Callable[[LaunchClaim], str | None] | None,
+) -> tuple[str, str] | None:
+    """The stop/version fence shared by claim and consume: the live goal control first, then
+    any explicit caller version and stop check."""
+    problem = _goal_fence_problem(conn, claim)
+    if problem is not None:
+        return problem
     if claim.goal_control_version is not None and current_goal_control_version != claim.goal_control_version:
-        return ("goal_control_version_changed",
-                f"claim fenced at control version {claim.goal_control_version}, current {current_goal_control_version}")
+        # Only an explicit caller version applies here; an unlinked task has no live version.
+        if current_goal_control_version is not None or goal_control_for_task(conn, claim.project, claim.task_id) is None:
+            return ("goal_control_version_changed",
+                    f"claim fenced at control version {claim.goal_control_version}, current {current_goal_control_version}")
     if stop_check is not None:
         try:
             stop_reason = stop_check(claim)
@@ -855,9 +948,15 @@ def consume_launch_claim(
     contract_fingerprint_fn: Callable[[], str | None] | None = None,
     required_task_states: Collection[str] | None = None,
     expected_task_fields: Mapping[str, Any] | None = None,
+    current_goal_control_version: int | None = None,
+    stop_check: Callable[[LaunchClaim], str | None] | None = None,
     now_utc: Clock = None,
 ) -> LaunchClaim:
     """Spend a `claimed` claim's single launch right exactly once, or refuse fail-closed.
+
+    The live goal stop/version fence (and an explicit `current_goal_control_version` /
+    `stop_check`) is re-checked here too, so a claim taken before a goal stop is never spent
+    after it -- not even after a later resume.
 
     Inside BEGIN IMMEDIATE: the claim is still `claimed` with no outcome, it was never consumed
     before (no `consumed` event), its `expires_at` parses and is still in the future (a malformed,
@@ -906,6 +1005,10 @@ def consume_launch_claim(
                 problem = _live_task_row_problem(
                     conn, claim, contract_fingerprint_fn=contract_fingerprint_fn,
                     required_live_states=required_task_states, expected_task_fields=expected_task_fields,
+                )
+            if problem is None:
+                problem = _control_fence_problem(
+                    conn, claim, current_goal_control_version=current_goal_control_version, stop_check=stop_check,
                 )
             if problem is None and authority_check is not None:
                 problem = _authority_problem(authority_check, now)
@@ -1115,20 +1218,59 @@ def issue_and_claim_launch(
     policy_version: str = LAUNCH_POLICY_VERSION,
     authority_check: Callable[[datetime], Any] | None = None,
     required_live_states: Collection[str] | None = None,
+    goal_control_version: int | None = None,
+    current_goal_control_version: int | None = None,
+    stop_check: Callable[[LaunchClaim], str | None] | None = None,
     now_utc: Clock = None,
 ) -> LaunchClaim:
-    """Issue and immediately claim one launch (owner thread, before any process starts)."""
+    """Issue and immediately claim one launch (owner thread, before any process starts).
+
+    The claim is stamped with the live goal control version at issuance (unless
+    `goal_control_version` is given) and the stop/version fence is re-checked inside the
+    claim's own BEGIN IMMEDIATE transaction.
+    """
     claim = issue_launch_claim(
         conn, project=project, task_id=task_id, attempt_id=attempt_id, contract_fingerprint=contract_fingerprint,
         role=role, executor=executor, policy_version=policy_version, fallback_from=fallback_from,
-        issued_task_state=issued_task_state, actor=claimed_by, now_utc=now_utc,
+        issued_task_state=issued_task_state, goal_control_version=goal_control_version,
+        actor=claimed_by, now_utc=now_utc,
     )
     return claim_authorized_launch(
         conn, launch_id=claim.launch_id, role=role, executor=executor, claimed_by=claimed_by,
         policy_version=policy_version, project=project, task_id=task_id, attempt_id=attempt_id,
         live_contract_fingerprint=live_contract_fingerprint, contract_fingerprint_fn=contract_fingerprint_fn,
+        current_goal_control_version=current_goal_control_version, stop_check=stop_check,
         authority_check=authority_check, required_live_states=required_live_states, now_utc=now_utc,
     )
+
+
+def refuse_launch_claim_if_goal_fenced(
+    conn: sqlite3.Connection, launch_id: str, *, actor: str | None = None, now_utc: Clock = None,
+) -> LaunchClaim:
+    """Pre-handoff fence for a still-pending claim (the pool parent, before it types anything).
+
+    Inside BEGIN IMMEDIATE: when the live goal fence refuses, a `pending` claim becomes
+    `refused` with a `refused` event, that audit record is committed, and GovernanceError is
+    raised (zero processes). Otherwise the claim is returned unchanged.
+    """
+    key = _text(launch_id)
+    refusal: GovernanceError | None = None
+    with _immediate(conn):
+        now = _resolve_now(now_utc)
+        claim = _read_claim(conn, key)
+        if claim is None:
+            raise GovernanceError("unknown_launch_id", f"no launch claim {key!r}")
+        problem = _goal_fence_problem(conn, claim) if claim.claim_status == "pending" else None
+        if problem is not None:
+            refusal = GovernanceError(*problem)
+            conn.execute(
+                "UPDATE launch_claims SET claim_status = 'refused' WHERE launch_id = ? AND claim_status = 'pending'",
+                (key,),
+            )
+            _append_event(conn, key, "refused", actor=_text(actor) or None, reason=f"{problem[0]}: {problem[1]}"[:500], now=now)
+    if refusal is not None:
+        raise refusal
+    return claim
 
 
 def scoped_round_authority_check(

@@ -345,3 +345,152 @@ class StateMachineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionQualifiedBindingTests(unittest.TestCase):
+    """CP03-3 / CP03-4: bindings are (session, pane)-qualified and version-fenced."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.machine = TaskStateMachine(root / "ocx.db", root / "state.json")
+        self.addCleanup(self.machine.close)
+        for task_id in ("t1", "t2", "t3"):
+            self.machine.create_task(build_contract(
+                task_id=task_id, project="p", repo_root="p", goal="g", allowed_paths=["src/"],
+            ), now_iso="2026-12-15T10:00:00Z")
+
+    def bind(self, task_id, session, pane, state="running", **kwargs):
+        return self.machine.transition_task(
+            "p", task_id, state, source="run:herdr", herdr_pane_id=pane, herdr_session=session, **kwargs,
+        )
+
+    def binding(self, task_id):
+        return self.machine.get_runtime_binding("p", task_id)
+
+    def event_count(self, task_id):
+        return len(self.machine.get_events("p", task_id))
+
+    def test_cp03_3_same_pane_id_in_two_sessions_coexists(self):
+        self.bind("t1", "alpha", "w1:p3")
+        self.bind("t2", "beta", "w1:p3")
+        self.assertEqual(self.machine.get_task("p", "t1").herdr_pane_id, "w1:p3")
+        self.assertEqual(self.machine.get_task("p", "t2").herdr_pane_id, "w1:p3")
+        self.assertEqual((self.binding("t1")["herdr_session"], self.binding("t1")["status"]), ("alpha", "active"))
+        self.assertEqual((self.binding("t2")["herdr_session"], self.binding("t2")["status"]), ("beta", "active"))
+
+    def test_cp03_3_same_session_rebind_supersedes_the_old_owner(self):
+        self.bind("t1", "alpha", "w1:p3")
+        self.bind("t3", "alpha", "w1:p3")
+        self.assertIsNone(self.machine.get_task("p", "t1").herdr_pane_id)
+        self.assertIsNone(self.binding("t1"))
+        old = self.machine.get_runtime_binding("p", "t1", include_inactive=True)
+        self.assertEqual(old["status"], "superseded")
+        self.assertEqual(self.binding("t3")["herdr_session"], "alpha")
+
+    def test_legacy_empty_session_is_a_wildcard(self):
+        self.bind("t1", "alpha", "w1:p3")
+        self.machine.transition_task("p", "t2", "running", source="run:herdr", herdr_pane_id="w1:p3")
+        self.assertIsNone(self.machine.get_task("p", "t1").herdr_pane_id)
+        self.assertEqual(self.machine.get_task("p", "t2").herdr_pane_id, "w1:p3")
+
+    def test_binding_version_strictly_increases_and_is_never_reused(self):
+        self.bind("t1", "work", "w1:p3")
+        self.assertEqual(self.binding("t1")["binding_version"], 1)
+        self.machine.transition_task("p", "t1", "failed", source="exit:herdr", herdr_pane_id="", herdr_state="closed")
+        closed = self.machine.get_runtime_binding("p", "t1", include_inactive=True)
+        self.assertEqual((closed["status"], closed["runtime_health"]), ("closed", "closed"))
+        self.bind("t1", "work", "w1:p3")  # the very same (session, pane) again
+        self.assertEqual(self.binding("t1")["binding_version"], 2)
+        self.bind("t1", "other", "w1:p3")  # same pane, new session
+        self.assertEqual(self.binding("t1")["binding_version"], 3)
+        versions = [row[0] for row in self.machine.connection.execute(
+            "SELECT binding_version FROM task_runtime_bindings WHERE task_id = 't1' ORDER BY binding_version")]
+        self.assertEqual(versions, [1, 2, 3])
+
+    def test_cp03_4_late_observation_of_an_old_binding_version_is_refused(self):
+        self.bind("t1", "work", "w1:p3")
+        self.machine.transition_task("p", "t1", "failed", source="exit:herdr", herdr_pane_id="", herdr_state="closed")
+        self.bind("t1", "work", "w1:p3")
+        before_task = self.machine.get_task("p", "t1")
+        before_events = self.event_count("t1")
+        before_rows = self.machine.connection.execute("SELECT * FROM task_runtime_bindings").fetchall()
+        result = self.machine.observe_runtime(
+            "p", "t1", expected_attempt_id=1, expected_binding_version=1, herdr_session="work",
+            pane_id="w1:p3", observed_health="closed",
+        )
+        self.assertEqual((result.applied, result.reason), (False, "stale_binding_version"))
+        self.assertEqual(self.machine.get_task("p", "t1"), before_task)
+        self.assertEqual(self.event_count("t1"), before_events)
+        self.assertEqual(
+            [tuple(r) for r in self.machine.connection.execute("SELECT * FROM task_runtime_bindings").fetchall()],
+            [tuple(r) for r in before_rows],
+        )
+
+    def test_observation_with_wrong_session_is_a_binding_mismatch(self):
+        self.bind("t1", "alpha", "w1:p3")
+        result = self.machine.observe_runtime(
+            "p", "t1", expected_attempt_id=1, expected_binding_version=1, herdr_session="beta",
+            pane_id="w1:p3", observed_health="closed",
+        )
+        self.assertEqual((result.applied, result.reason), (False, "binding_mismatch"))
+        self.assertEqual(self.machine.get_task("p", "t1").state, "running")
+
+    def test_cp03_4_recut_rejects_an_attempt_one_observation(self):
+        self.bind("t1", "work", "w1:p3")
+        self.machine.transition_task("p", "t1", "archived", source="cancel", herdr_pane_id="", herdr_state="closed")
+        recut = self.machine.create_task(build_contract(
+            task_id="t1", project="p", repo_root="p", goal="g", allowed_paths=["src/"],
+        ))
+        self.assertEqual(recut.attempt_id, 2)
+        self.bind("t1", "work", "w1:p3")
+        self.assertEqual((self.binding("t1")["attempt_id"], self.binding("t1")["binding_version"]), (2, 1))
+        result = self.machine.observe_runtime(
+            "p", "t1", expected_attempt_id=1, expected_binding_version=1, herdr_session="work",
+            pane_id="w1:p3", observed_health="closed",
+        )
+        self.assertEqual((result.applied, result.reason), (False, "stale_attempt"))
+        self.assertEqual(self.machine.get_task("p", "t1").state, "running")
+        # Audit history survives the recut.
+        self.assertEqual(self.machine.connection.execute(
+            "SELECT COUNT(*) FROM task_runtime_bindings WHERE task_id = 't1' AND attempt_id = 1").fetchone()[0], 1)
+
+    def test_unknown_health_is_written_only_on_change_and_never_fails_the_task(self):
+        self.bind("t1", "alpha", "w1:p7")
+        events = self.event_count("t1")
+        for _ in range(2):
+            result = self.machine.observe_runtime(
+                "p", "t1", expected_attempt_id=1, expected_binding_version=1, herdr_session="alpha",
+                pane_id="w1:p7", observed_health="unknown",
+            )
+        self.assertEqual((result.applied, result.changed), (True, False))
+        task = self.machine.get_task("p", "t1")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p7"))
+        self.assertEqual(self.binding("t1")["runtime_health"], "unknown")
+        self.assertEqual(self.event_count("t1"), events)
+
+    def test_closed_observation_fails_the_task_and_closes_the_binding_atomically(self):
+        self.bind("t1", "gamma", "w2:p9")
+        result = self.machine.observe_runtime(
+            "p", "t1", expected_attempt_id=1, expected_binding_version=1, herdr_session="gamma",
+            pane_id="w2:p9", observed_health="closed",
+        )
+        self.assertTrue(result.applied)
+        task = self.machine.get_task("p", "t1")
+        self.assertEqual((task.state, task.herdr_pane_id, task.herdr_state), ("failed", None, "closed"))
+        closed = self.machine.get_runtime_binding("p", "t1", include_inactive=True)
+        self.assertEqual((closed["status"], closed["runtime_health"]), ("closed", "closed"))
+        self.assertEqual(self.machine.get_events("p", "t1")[-1].source, "reconcile:herdr")
+
+    def test_snapshot_carries_binding_fields_only_for_session_bound_tasks(self):
+        self.bind("t1", "alpha", "w1:p3")
+        self.machine.transition_task("p", "t2", "running", source="run:herdr", herdr_pane_id="w9:p9")
+        tasks = {t["task_id"]: t for t in self.machine.build_snapshot().to_dict()["tasks"]}
+        self.assertEqual(
+            {k: tasks["t1"][k] for k in ("herdr_session", "binding_version", "runtime_health")},
+            {"herdr_session": "alpha", "binding_version": 1, "runtime_health": "live"},
+        )
+        for name in ("herdr_session", "binding_version", "runtime_health"):
+            self.assertNotIn(name, tasks["t2"])
+            self.assertNotIn(name, tasks["t3"])
