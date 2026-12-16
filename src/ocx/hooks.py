@@ -351,6 +351,38 @@ def can_push_planner_delivery(
         return refuse("push_gate_error")
 
 
+def _push_route(endpoint: str, pane: str) -> tuple[str, str] | None:
+    """Return (transport, server socket) when `endpoint` names exactly one server, else None.
+
+    Only an absolute socket path is an explicit address: `tmux:<path>` for a tmux pane (`%N`),
+    `herdr:<path>` for a Herdr pane. Any other endpoint (a label such as `herdr:server-a`) cannot
+    be addressed, and the push must not fall back to the ambient server.
+    """
+    transport, _, socket = (endpoint or "").partition(":")
+    if not socket.startswith("/") or socket != socket.strip():
+        return None
+    if transport == "tmux" and _is_tmux_pane(pane):
+        return transport, socket
+    if transport == "herdr" and pane and not _is_tmux_pane(pane):
+        return transport, socket
+    return None
+
+
+def _send_herdr_prompt_at(
+    socket: str, pane: str, message: str, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Prompt a Herdr pane on the server at `socket`, never on the inherited one.
+
+    Herdr selects its server from `HERDR_SOCKET_PATH`, and `--session` (or `HERDR_SESSION`)
+    overrides that socket, so both are left out (verified live 2026-12-16 against herdr CLI).
+    """
+    env = {name: value for name, value in os.environ.items() if name != "HERDR_SESSION"}
+    env["HERDR_SOCKET_PATH"] = socket
+    result = (runner or subprocess.run)(
+        ["herdr", "agent", "prompt", pane, message], capture_output=True, text=True, timeout=5, env=env)
+    return getattr(result, "returncode", 1) == 0
+
+
 def push_planner_delivery(
     delivery: Mapping[str, Any], message: str, *, recipient_endpoint: str, recipient_session: str,
     recipient_pane: str, recipient_generation: int, input_state: Mapping[str, Any] | None,
@@ -358,19 +390,28 @@ def push_planner_delivery(
 ) -> dict[str, Any]:
     """Push `message` only when `can_push_planner_delivery` allows it; never raises.
 
-    The pane is addressed by `recipient_pane` within `recipient_session` (the same pane ID can
-    exist on two servers). Returns the gate decision plus `sent`.
+    The send is addressed through the validated `recipient_endpoint` (the same pane ID can exist
+    on two servers). When the endpoint is not an explicit server address (`_push_route`), nothing
+    runs and the item stays pull-only with reason `endpoint_routing_unsupported`. Returns the gate
+    decision plus `sent`.
     """
     decision = can_push_planner_delivery(
         delivery, recipient_endpoint=recipient_endpoint, recipient_session=recipient_session,
         recipient_pane=recipient_pane, recipient_generation=recipient_generation, input_state=input_state)
     if not decision["push"]:
         return decision | {"sent": False}
+    route = _push_route(recipient_endpoint, recipient_pane)
+    if route is None:
+        return {"push": False, "mode": "pull_only", "reason": "endpoint_routing_unsupported", "sent": False}
+    transport, socket = route
     try:
-        sent = bool(_send_planner_prompt(recipient_pane, recipient_session, message, runner=runner))
+        if transport == "tmux":
+            sent = _tmux_send_prompt(recipient_pane, message, runner=runner, socket=socket)
+        else:
+            sent = _send_herdr_prompt_at(socket, recipient_pane, message, runner=runner)
     except Exception:
         sent = False
-    return decision | {"sent": sent} if sent else {"push": False, "mode": "pull_only",
+    return decision | {"sent": True} if sent else {"push": False, "mode": "pull_only",
                                                    "reason": "push_send_failed", "sent": False}
 
 

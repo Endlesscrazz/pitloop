@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from ocx.delegate_jobs import DelegationJobs, DeliveryRefused, PlannerInbox
 from ocx.hooks import can_push_planner_delivery, push_planner_delivery
@@ -24,6 +25,9 @@ DISABLED = OcxConfig()
 SERVER_A = {"project": "demo", "recipient_endpoint": "herdr:server-a", "recipient_session": "main",
             "recipient_pane": "w1:p2H", "recipient_generation": 1}
 SERVER_B = {**SERVER_A, "recipient_endpoint": "herdr:server-b"}
+# Two Herdr servers addressed by socket path, sharing one session name and one pane ID.
+SOCKET_A = {**SERVER_A, "recipient_endpoint": "herdr:/tmp/herdr-a.sock"}
+SOCKET_B = {**SERVER_A, "recipient_endpoint": "herdr:/tmp/herdr-b.sock"}
 IDENTITY = {"task_id": "task-1", "attempt_id": 1, "contract_fingerprint": "fp-1"}
 
 # A minimal pre-16-C push queue: no endpoint, no lease column, one row without a session.
@@ -179,7 +183,7 @@ class CrashRecoveryTests(ReconcileTestCase):
             expired: ("expired", "deadline_expired"), exhausted: ("failed", "attempts_exhausted"),
             never: ("expired", "deadline_expired")})
         self.assertEqual([(a["outcome"], a["reconciled_at"]) for a in self.attempts(expired)], [("expired", T0 + 20)])
-        self.assertEqual(self.attempts(exhausted)[0]["outcome"], "failed")
+        self.assertEqual(self.attempts(exhausted)[0]["outcome"], "lease_expired")  # P4a contract
         self.assertEqual(self.inbox.status()["outstanding"], 0)
 
     def test_events_stay_unique_over_repeated_releases(self):
@@ -190,7 +194,7 @@ class CrashRecoveryTests(ReconcileTestCase):
             self.assertEqual(self.inbox.reconcile()["counts"]["released"], 1)
         kinds = [row["kind"] for row in self.query(
             "SELECT kind FROM planner_delivery_events WHERE delivery_id=? ORDER BY lifecycle_id", (delivery_id,))]
-        self.assertEqual(kinds, ["queued", "lease_released"])
+        self.assertEqual(kinds, ["queued"])  # each release is recorded in its own attempt row
         self.assertEqual([a["reason"] for a in self.attempts(delivery_id)], ["died_before_receipt"] * 3)
 
     def test_interrupted_legacy_migration_keeps_ids_events_and_unresolved_rows(self):
@@ -225,6 +229,88 @@ class CrashRecoveryTests(ReconcileTestCase):
         self.assertIsNone(inbox.claim(**SERVER_A))
         self.assertRefused("binding_unresolved", inbox.confirm_receipt, 9, claim_token="old", request_id="r9",
                            **SERVER_A)
+
+    def test_pull_after_receipt_and_lease_expiry_never_replays(self):
+        # Blocker 1 (CP07): claim() runs the same recovery as reconcile(); no reconcile() first.
+        received = self.put("received", ttl_sec=600)
+        _, fence = self.claimed(lease_ttl=30)
+        self.inbox.confirm_receipt(received, **fence)
+        acked = self.put("acked", ttl_sec=600)
+        _, acked_fence = self.claimed(lease_ttl=30)
+        self.inbox.confirm_receipt(acked, **acked_fence)
+        self.inbox.ack(acked, **acked_fence)
+        self.now += 30
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+        for delivery_id in (received, acked):
+            self.assertEqual(self.stored_status(delivery_id), "ambiguous")
+            self.assertEqual([(a["outcome"], a["reason"], a["reconciled_at"]) for a in self.attempts(delivery_id)],
+                             [("ambiguous", "died_after_receipt", T0 + 30)])
+        self.assertIsNone(self.open().claim(**SERVER_A))
+        self.assertRefused("stale_claim", self.inbox.submit_action, received, action_payload={"x": 1}, **fence)
+        self.assertEqual(self.query("SELECT action_at FROM planner_delivery_actions WHERE action_at IS NOT NULL"), [])
+        self.assertEqual(self.inbox.reconcile()["changes"], [])
+
+    def test_pull_settles_a_lapsed_resend_as_acted_when_the_action_exists(self):
+        first = self.put("e1", logical_request_key="approve", ttl_sec=600)
+        _, fence = self.claimed(lease_ttl=30)
+        self.inbox.confirm_receipt(first, **fence)
+        self.inbox.submit_action(first, action_payload={"go": 1}, **fence)
+        resent = self.put("e2", logical_request_key="approve", ttl_sec=600)
+        _, again = self.claimed(lease_ttl=30)
+        self.inbox.confirm_receipt(resent, **again)
+        self.now += 30
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+        self.assertEqual(self.stored_status(resent), "acted")
+        self.assertEqual(self.attempts(resent)[0]["outcome"], "acted")
+        self.assertEqual(len(self.query("SELECT * FROM planner_delivery_actions")), 1)
+
+    def test_deadline_after_receipt_or_ack_expires_and_keeps_the_evidence(self):
+        # Blocker 4 (CP07): the deadline is settled before receipt or acknowledgement evidence.
+        received = self.put("received", ttl_sec=50)
+        _, fence = self.claimed()
+        self.now += 1
+        self.inbox.confirm_receipt(received, **fence)
+        acked = self.put("acked", ttl_sec=49)
+        _, acked_fence = self.claimed()
+        self.inbox.confirm_receipt(acked, **acked_fence)
+        self.now += 1
+        self.inbox.ack(acked, **acked_fence)
+        acted = self.put("acted", ttl_sec=48)
+        _, acted_fence = self.claimed()
+        self.inbox.confirm_receipt(acted, **acted_fence)
+        self.inbox.submit_action(acted, action_payload={"go": 1}, **acted_fence)
+        self.now = T0 + 50
+        report = self.inbox.reconcile()
+        self.assertEqual({change["delivery_id"]: (change["to"], change["reason"]) for change in report["changes"]}, {
+            received: ("expired", "deadline_expired"), acked: ("expired", "deadline_expired"),
+            acted: ("acted", "action_recorded")})
+        self.assertEqual((report["counts"]["expired"], report["counts"]["closed"]), (2, 1))
+        for delivery_id, confirmed_at in ((received, T0 + 1), (acked, T0 + 1)):
+            self.assertEqual(self.stored_status(delivery_id), "expired")
+            self.assertEqual([(a["outcome"], a["receipt_confirmed_at"]) for a in self.attempts(delivery_id)],
+                             [("expired", confirmed_at)])
+        self.assertEqual(self.query("SELECT ack_at FROM planner_delivery_actions WHERE delivery_id=?", (acked,)),
+                         [{"ack_at": T0 + 2}])
+        self.assertEqual(self.stored_status(acted), "acted")
+        items = {item["delivery_id"]: item for item in self.inbox.status()["items"]}
+        self.assertEqual({key: (item["status"], item["outstanding"]) for key, item in items.items()},
+                         {received: ("expired", False), acked: ("expired", False), acted: ("acted", False)})
+
+    def test_a_second_sweep_reports_no_transitions(self):
+        # Note 1: a settled row without an active claim is never counted again.
+        for event, steps in (("released", 0), ("received", 1), ("acked", 2), ("acted", 3)):
+            delivery_id = self.put(event, ttl_sec=600)
+            _, fence = self.claimed(lease_ttl=10)
+            calls = (self.inbox.confirm_receipt, self.inbox.ack,
+                     lambda d, **f: self.inbox.submit_action(d, action_payload={"go": 1}, **f))
+            for step in calls[:steps]:
+                step(delivery_id, **fence)
+        self.put("waiting", ttl_sec=20)
+        self.now += 20
+        first = self.inbox.reconcile()
+        self.assertEqual(sum(first["counts"].values()), 5)
+        second = self.inbox.reconcile()
+        self.assertEqual((second["changes"], sum(second["counts"].values())), ([], 0))
 
 
 class DrainTests(ReconcileTestCase):
@@ -394,29 +480,73 @@ class PushGateTests(ReconcileTestCase):
         self.assertEqual(can_push_planner_delivery(None, **self.LIVE, input_state={"draft": ""})["reason"],
                          "delivery_unknown")
 
-    def test_refused_push_never_runs_a_command(self):
-        delivery, calls = self.delivery(), []
+    def recorder(self, stdout=""):
+        calls = []
 
         class Done:
             returncode = 0
 
-        def runner(command, **_):
-            calls.append(command)
-            return Done()
+        def runner(command, **options):
+            calls.append((command, (options.get("env") or {}).get("HERDR_SOCKET_PATH"),
+                          "HERDR_SESSION" in (options.get("env") or {})))
+            done = Done()
+            done.stdout = stdout
+            return done
 
-        refused = push_planner_delivery(delivery, "hello", **self.LIVE, input_state={"draft": "typing"},
-                                        runner=runner)
+        return calls, runner
+
+    def push(self, recipient, runner, input_state=None, **changes):
+        delivery = {**self.inbox.status(delivery_id=self.put(recipient=recipient))["items"][0], **changes}
+        live = {key: recipient[key] for key in recipient if key != "project"}
+        return push_planner_delivery(delivery, "hello", **live, runner=runner,
+                                     input_state={"draft": ""} if input_state is None else input_state)
+
+    def test_refused_push_never_runs_a_command(self):
+        calls, runner = self.recorder()
+        refused = self.push(SOCKET_A, runner, input_state={"draft": "typing"})
         self.assertEqual((refused["sent"], refused["mode"], calls), (False, "pull_only", []))
-        sent = push_planner_delivery(delivery, "hello", **self.LIVE, input_state={"draft": ""}, runner=runner)
+        sent = self.push(SOCKET_A, runner)
         self.assertEqual((sent["sent"], sent["mode"]), (True, "push"))
-        self.assertEqual(calls, [["herdr", "--session", "main", "agent", "prompt", "w1:p2H", "hello"]])
+        self.assertEqual(calls, [(["herdr", "agent", "prompt", "w1:p2H", "hello"], "/tmp/herdr-a.sock", False)])
 
         class Failed:
             returncode = 1
 
-        failed = push_planner_delivery(delivery, "hello", **self.LIVE, input_state={"draft": ""},
-                                       runner=lambda *_, **__: Failed())
+        failed = self.push(SOCKET_A, lambda *_, **__: Failed())
         self.assertEqual((failed["sent"], failed["reason"]), (False, "push_send_failed"))
+
+    def test_push_routes_each_endpoint_to_its_own_server(self):
+        # Blocker 3: two servers share session "main" and pane "w1:p2H"; each send names its socket.
+        calls, runner = self.recorder()
+        with mock.patch.dict("os.environ", {"HERDR_SOCKET_PATH": "/tmp/ambient.sock", "HERDR_SESSION": "main"}):
+            for recipient in (SOCKET_A, SOCKET_B):
+                self.assertEqual(self.push(recipient, runner)["sent"], True)
+        self.assertEqual([(socket, ambient_session) for _, socket, ambient_session in calls],
+                         [("/tmp/herdr-a.sock", False), ("/tmp/herdr-b.sock", False)])
+        self.assertTrue(all("--session" not in command for command, _, _ in calls))
+
+    def test_push_refuses_an_endpoint_it_cannot_address(self):
+        # Blocker 3: no explicit server address means pull-only, never the ambient server.
+        calls, runner = self.recorder()
+        cases = [SERVER_A, SERVER_B,
+                 {**SERVER_A, "recipient_endpoint": "herdr:relative.sock"},
+                 {**SERVER_A, "recipient_endpoint": "tmux:/tmp/tmux-a"},  # a Herdr pane on a tmux endpoint
+                 {**SERVER_A, "recipient_endpoint": "/tmp/herdr-a.sock"},  # no transport named
+                 {**SERVER_A, "recipient_endpoint": "herdr:/tmp/herdr-a.sock", "recipient_pane": "%3"}]
+        for number, recipient in enumerate(cases):
+            with self.subTest(endpoint=recipient["recipient_endpoint"], pane=recipient["recipient_pane"]):
+                delivery = self.inbox.status(delivery_id=self.put(f"e{number}", recipient=recipient))["items"][0]
+                live = {key: recipient[key] for key in recipient if key != "project"}
+                decision = push_planner_delivery(delivery, "hello", **live, input_state={"draft": ""}, runner=runner)
+                self.assertEqual(decision, {"push": False, "mode": "pull_only",
+                                            "reason": "endpoint_routing_unsupported", "sent": False})
+        self.assertEqual(calls, [])
+
+    def test_push_to_a_tmux_pane_targets_the_endpoint_socket(self):
+        recipient = {**SERVER_A, "recipient_endpoint": "tmux:/tmp/tmux-a", "recipient_pane": "%3"}
+        calls, runner = self.recorder(stdout="%3\t0\tclaude\n")
+        self.assertEqual(self.push(recipient, runner)["sent"], True)
+        self.assertEqual([command[:3] for command, _, _ in calls], [["tmux", "-S", "/tmp/tmux-a"]] * 3)
 
 
 class JobRecoveryTests(ReconcileTestCase):
@@ -473,14 +603,50 @@ class JobRecoveryTests(ReconcileTestCase):
         self.assertEqual(jobs.reconcile_jobs(pid_alive=lambda pid: False)["counts"],
                          {"recovered": 0, "released": 0, "alive": 0, "unverified": 0})
 
-    def test_execution_deadline_bounds_an_unverifiable_worker(self):
+    def test_execution_deadline_ends_an_unverifiable_worker_but_keeps_its_slot(self):
+        # CP06: a deadline ends the job; only proof that the worker stopped frees the slot.
         jobs = self.jobs()
         job = self.start(jobs, "slow", execution_ttl=60)
         self.assertEqual(jobs.reconcile_jobs()["unverified"], [job["job_id"]])
         self.now += 60
         report = jobs.reconcile_jobs()
         self.assertEqual(report["recovered"], [{"job_id": job["job_id"], "reason": "execution_deadline_expired"}])
+        self.assertEqual(report["unverified"], [job["job_id"]])
         self.assertEqual(jobs.get_status(job["job_id"])["terminal_state"], "timed_out")
+        self.assertEqual(self.held(), {job["job_id"]})
+        self.assertEqual(jobs.reconcile_jobs()["counts"], {"recovered": 0, "released": 0, "alive": 0, "unverified": 1})
+        late = jobs.record_result(job["job_id"], **self.OWNER, claim_token=job["claim_token"], state="succeeded")
+        self.assertEqual((late["accepted"], late["reason"]), (False, "job_not_running"))
+        self.assertEqual(self.held(), set())  # the late exit proves that the worker stopped
+
+    def test_deadline_keeps_the_slot_of_a_live_worker_until_it_dies(self):
+        # Blocker 2 (CP06): a passed execution deadline never releases the slot of a live worker.
+        jobs = self.jobs(background_global_slots=1, background_owner_slots=1)
+        jobs.submit_job(**self.OWNER, project="demo", task_id="busy", request_key="busy", payload={},
+                        reserved_cost=3.0)
+        job = jobs.claim_job(worker_pid=77, execution_ttl=10)
+        waiting = jobs.submit_job(**self.OWNER, project="demo", task_id="next", request_key="next", payload={})
+        self.now += 10
+        probed = []
+
+        def alive(pid):
+            probed.append(pid)
+            return True
+
+        report = jobs.reconcile_jobs(pid_alive=alive)
+        self.assertEqual(probed, [77])
+        self.assertEqual((report["recovered"], report["alive"]),
+                         ([{"job_id": job["job_id"], "reason": "execution_deadline_expired"}], [job["job_id"]]))
+        self.assertEqual(self.query("SELECT slot_held, reserved_cost FROM delegation_jobs WHERE job_id=?",
+                                    (job["job_id"],)), [{"slot_held": 1, "reserved_cost": 3.0}])
+        self.assertEqual(jobs.get_status(job["job_id"])["state"], "failed")
+        self.assertIsNone(jobs.claim_job())
+        self.assertEqual(jobs.get_status(waiting["job_id"])["reason"], "global_capacity")
+        report = jobs.reconcile_jobs(pid_alive=lambda pid: False)
+        self.assertEqual(report["released"], [{"job_id": job["job_id"], "reason": "worker_dead"}])
+        self.assertEqual(self.held(), set())
+        self.assertEqual(jobs.get_status(job["job_id"])["spent_cost"], 3.0)
+        self.assertEqual(jobs.claim_job()["job_id"], waiting["job_id"])
 
 
 class ReconcilerIntegrationTests(ReconcileTestCase):
