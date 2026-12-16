@@ -1032,6 +1032,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--tasks", required=True, help="Comma-separated ordered task IDs to merge")
             command.add_argument("--reset", action="store_true", help="Reset existing wave branch back to --base before merging")
             command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--timeout", type=_positive_interval, default=None, help="Per-check timeout in seconds (default: max(180, projects.<name>.verify_timeout_sec))")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "harness-sync":
             command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated target harnesses")
@@ -7457,6 +7458,13 @@ def _admission_refused(command: str, task: Any, decision: Any) -> None:
     )
 
 
+def _resolve_queue_check_timeout_sec(cfg: Any, tasks: Sequence[Any], *, timeout_override: float | None = None) -> float:
+    """Per-check timeout for integration checks: the override, else max(180, each task's verify_timeout_sec)."""
+    if timeout_override is not None:
+        return float(timeout_override)
+    return max([180.0, *(float(build_gate_execution_plan(cfg, task).verify_timeout_sec) for task in tasks)])
+
+
 def _queue(arguments: argparse.Namespace) -> int:
     # The target is checked before any lookup, git, or filesystem change.
     validate_wave_branch(arguments.wave_branch)
@@ -7468,6 +7476,7 @@ def _queue(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
         entries: list[tuple[str, str, str | None]] = []
         queued_projects: list[tuple[str, str]] = []
+        queued_task_rows: list[Any] = []
         admitted_identity: dict[str, tuple[int, str]] = {}
         proj_name = arguments.project
         for tid in task_ids:
@@ -7499,6 +7508,7 @@ def _queue(arguments: argparse.Namespace) -> int:
             )
             proj_name = t.project
             queued_projects.append((t.task_id, t.project))
+            queued_task_rows.append(t)
             entries.append((t.task_id, cand_sha, t.acceptance_cmd))
 
         project_by_task = dict(queued_projects)
@@ -7538,6 +7548,9 @@ def _queue(arguments: argparse.Namespace) -> int:
                 _admission_refused("queue:recheck", fresh, decision)
             return decision
 
+        queue_check_limit = _resolve_queue_check_timeout_sec(
+            cfg, queued_task_rows, timeout_override=getattr(arguments, "timeout", None),
+        )
         try:
             report = run_wave_merge_queue(
                 resolved_repo,
@@ -7548,6 +7561,7 @@ def _queue(arguments: argparse.Namespace) -> int:
                 conn=machine.connection,
                 project=proj_name,
                 admission_fn=_recheck,
+                check_runner=lambda cmd, wt: _run_guarded_check(cmd, wt, timeout_sec=queue_check_limit),
             )
         except MergeQueueError:
             # Earlier candidates stay merged on the wave branch when a later one rolls back.
@@ -8976,6 +8990,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     if name != wave_ref and refs_before.get(name) != refs_now.get(name)
                 ]
 
+            merge_check_limit = _resolve_queue_check_timeout_sec(cfg, [row])
+
             def _ref_guarded_check_runner(cmd: str, wt: Path) -> subprocess.CompletedProcess[str]:
                 """Run one integration check, then fail it if it moved HEAD or any non-wave local ref.
 
@@ -8986,7 +9002,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 """
                 problems: list[str] = []
                 try:
-                    check = _run_guarded_check(cmd, wt)
+                    check = _run_guarded_check(cmd, wt, timeout_sec=merge_check_limit)
                 finally:
                     # Also on a timeout or any other exception: the queue's rollback must rewind
                     # the wave branch, so HEAD goes back to it before the exception propagates.
