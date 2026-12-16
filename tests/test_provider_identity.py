@@ -854,7 +854,7 @@ class McpLessonDeliveryTests(_McpCase):
             first, _ = self.dispatch(repo, launch=True)
             with self.server._machine() as machine:
                 machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-            remove_worktree(repo, Path(first["task"]["worktree"]), branch="ocx/task-one",
+            remove_worktree(repo, Path(first["task"]["worktree"]), branch="pitloop/task-one",
                             base_ref="HEAD", force=True, delete_branch=True)
             second, is_error = self.dispatch(repo, launch=True)
         self.assertFalse(is_error, second)

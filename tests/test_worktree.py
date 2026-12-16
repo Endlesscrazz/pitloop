@@ -75,7 +75,7 @@ class WorktreeTests(unittest.TestCase):
     def test_create_default_worktree(self):
         worktree, branch, base_sha = create_worktree(self.root, "task-001")
         self.assertEqual(worktree, default_worktree_path(self.root, "task-001"))
-        self.assertEqual(branch, "ocx/task-001")
+        self.assertEqual(branch, "pitloop/task-001")
         self.assertEqual(base_sha, resolve_ref_sha(self.root))
         self.assertTrue((worktree / ".git").is_file())
         self.assertFalse(is_worktree_dirty(worktree))
@@ -98,9 +98,9 @@ class WorktreeTests(unittest.TestCase):
         target.mkdir(parents=True)
         with self.assertRaisesRegex(WorktreeError, "path already exists"):
             create_worktree(self.root, "task-001")
-        self.assertNotEqual(self.git("show-ref", "--verify", "refs/heads/ocx/task-001",
+        self.assertNotEqual(self.git("show-ref", "--verify", "refs/heads/pitloop/task-001",
                                      check=False).returncode, 0)
-        self.git("branch", "ocx/task-002")
+        self.git("branch", "pitloop/task-002")
         with self.assertRaisesRegex(WorktreeError, "Branch already exists"):
             create_worktree(self.root, "task-002")
         self.assertFalse(default_worktree_path(self.root, "task-002").exists())

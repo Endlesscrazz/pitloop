@@ -164,7 +164,7 @@ class Phase2CliEndToEndTests(unittest.TestCase):
             self.assertIn("not merged", err.lower())
 
             # 7. Merge branch into main and clean succeeds, archiving task out of state.json
-            _git(repo, "merge", "--ff-only", "ocx/task-001")
+            _git(repo, "merge", "--ff-only", "pitloop/task-001")
             code, out, err = self._run_cli([
                 "--db", str(db_path),
                 "--state-out", str(state_path),

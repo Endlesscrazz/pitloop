@@ -718,7 +718,7 @@ class ProjectVerifyConfigTests(_RepoWithOriginCase):
         # A human waiver lives in its own section; it never fabricates a critic review.
         self.assertNotIn("review", receipt)
         self.assertTrue(receipt["waiver"]["accepted_on_named_checks"])
-        _git(self.repo, "merge", "--no-ff", "ocx/pkt-r", "-m", "merge")
+        _git(self.repo, "merge", "--no-ff", "pitloop/pkt-r", "-m", "merge")
         code, _, err = self.run_cli("clean", "pkt-r", "--into", "main", "--json")
         self.assertEqual(code, 0, err)
         self.assertFalse(worktree.exists())

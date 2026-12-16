@@ -70,7 +70,7 @@ def build_contract(
                 f"executor must be 'claude', 'codex', 'agy', 'gemini', or a registered harness (got {executor!r})"
             ) from exc
     if branch is None:
-        branch = f"ocx/{task_id}"
+        branch = f"pitloop/{task_id}"
     _nonempty(branch, "branch")
     if isinstance(worktree, Path):
         worktree = str(worktree)

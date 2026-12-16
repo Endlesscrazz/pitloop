@@ -1473,7 +1473,7 @@ class LoopWorkerRefGuardTests(_LOOP.ExecuteHarness):
                 )
                 self.assertEqual(result["exit_code"], 0, result["stderr"])
                 self.assertTrue(callbacks["verify_fn"](spec)["passed"])
-                candidate = self.git("rev-parse", "ocx/t1")
+                candidate = self.git("rev-parse", "pitloop/t1")
                 merged, detail = callbacks["merge_fn"](spec, envelope.wave_branch)
                 wave_tip = self.git("rev-parse", envelope.wave_branch)
                 checks_files = sorted((self.repo / ".claude" / "worktrees").glob("_queue-*.checks.json"))

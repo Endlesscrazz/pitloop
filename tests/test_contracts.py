@@ -36,7 +36,7 @@ class ContractTests(unittest.TestCase):
                     validate_task_id(task_id)
 
     def test_defaults_and_path_normalization(self):
-        self.assertEqual(self.contract.branch, "ocx/task-001")
+        self.assertEqual(self.contract.branch, "pitloop/task-001")
         self.assertEqual(self.contract.allowed_paths, ("src/", "tests/"))
         self.assertEqual(self.contract.tier, 2)
         self.assertEqual(self.contract.executor, "claude")
@@ -111,7 +111,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(contract.goal, "Do the team's task # now")
         self.assertEqual(contract.acceptance_cmd, "python3 -c 'print(1)'")
         self.assertEqual(contract.allowed_paths, ())
-        self.assertEqual(contract.branch, "ocx/task-001")
+        self.assertEqual(contract.branch, "pitloop/task-001")
 
     def test_malformed_and_invalid_contracts(self):
         for content in (
@@ -135,7 +135,7 @@ class ContractTests(unittest.TestCase):
         for text in ("Task ID: task-001", "Project: repo-alpha", "Add a small feature",
                      "Base Ref: main", "Base SHA: abc123", "Allowed Paths", "`src/`",
                      "Acceptance Command", self.contract.acceptance_cmd, "Risk Tier: 2",
-                     "Hand-back", "Commit", "ocx/task-001", "acceptance checks"):
+                     "Hand-back", "Commit", "pitloop/task-001", "acceptance checks"):
             with self.subTest(text=text):
                 self.assertIn(text, prompt)
 
