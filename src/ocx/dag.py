@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -419,6 +420,9 @@ def _run_guarded_check(cmd: str, cwd: Path, timeout_sec: float = 180.0) -> subpr
     return run_process_group_bounded(cmd, cwd=cwd, shell=True, timeout_sec=timeout_sec)
 
 
+_DEFAULT_CHECK_RUNNER = _run_guarded_check
+
+
 _FORBIDDEN_WAVE_SUFFIX_CHARS = frozenset(" ~^:?*[\\")
 
 
@@ -474,6 +478,7 @@ def run_wave_merge_queue(
     conn: Any | None = None,
     project: str | None = None,
     admission_fn: Any | None = None,
+    check_timeout_sec: float = 180.0,
 ) -> WaveMergeReport:
     """Merge candidates one by one into a wave/* branch, rolling back any that fail checks.
 
@@ -484,6 +489,15 @@ def run_wave_merge_queue(
     """
     # Everything below up to the first mkdir is read-only: refuse before any mutation.
     validate_wave_branch(wave_branch)
+    if (
+        isinstance(check_timeout_sec, bool)
+        or not isinstance(check_timeout_sec, (int, float))
+        or not math.isfinite(check_timeout_sec)
+        or check_timeout_sec <= 0
+    ):
+        raise MergeQueueError(
+            f"Refused check_timeout_sec={check_timeout_sec!r}: must be a finite number greater than zero"
+        )
     if task_candidates and admission_fn is None:
         raise MergeQueueError(
             "Refused merge queue without admission authority: every candidate must pass the "
@@ -595,7 +609,11 @@ def run_wave_merge_queue(
         try:
             _git(queue_wt, "merge", "--no-ff", "-m", f"Merge {task_id} ({cand_sha[:12]})", cand_sha)
             for owner_id, check_cmd in candidate_checks:
-                check = check_runner(check_cmd, queue_wt)
+                if check_runner is _DEFAULT_CHECK_RUNNER:
+                    # Resolve through the module global so the timeout reaches the guarded runner.
+                    check = _run_guarded_check(check_cmd, queue_wt, timeout_sec=float(check_timeout_sec))
+                else:
+                    check = check_runner(check_cmd, queue_wt)
                 if check.returncode != 0:
                     excerpt = ((check.stdout or "") + "\n" + (check.stderr or "")).strip()[-600:]
                     raise MergeQueueError(

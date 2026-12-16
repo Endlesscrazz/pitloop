@@ -1032,6 +1032,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--tasks", required=True, help="Comma-separated ordered task IDs to merge")
             command.add_argument("--reset", action="store_true", help="Reset existing wave branch back to --base before merging")
             command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--timeout", type=_positive_interval, default=180.0, help="Per-check timeout in seconds (default: 180)")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "harness-sync":
             command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated target harnesses")
@@ -7548,6 +7549,7 @@ def _queue(arguments: argparse.Namespace) -> int:
                 conn=machine.connection,
                 project=proj_name,
                 admission_fn=_recheck,
+                check_timeout_sec=float(getattr(arguments, "timeout", 180.0)),
             )
         except MergeQueueError:
             # Earlier candidates stay merged on the wave branch when a later one rolls back.
