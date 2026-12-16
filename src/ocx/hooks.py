@@ -993,14 +993,19 @@ def process_hook_stdin(
                 effective_to_state = action.to_state
                 effective_reason: str | None = action.reason
                 already_at_state = False
-                if action.reason == "executor session ended" and action.to_state == "ready_to_merge":
+                if (
+                    action.reason in ("executor session ended", "executor turn finished")
+                    and action.to_state == "ready_to_merge"
+                ):
+                    # Stop and SessionEnd share this guard: neither may promote a failed or
+                    # review-blocked task. Only the critic or Stage 1 moves those forward.
                     current = machine.get_task(action.project, action.task_id)
                     if current is not None:
                         if current.state == "failed":
                             effective_to_state = "failed"
                             effective_reason = current.reason
                         elif current.state == "needs_you" and (
-                            (current.review_rounds or 0) >= 3
+                            (current.review_rounds or 0) > 0
                             or (current.reason or "").strip().lower() not in _TRANSIENT_PROMPT_REASONS
                         ):
                             effective_to_state = "needs_you"
