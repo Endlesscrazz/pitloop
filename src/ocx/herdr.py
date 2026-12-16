@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path, PurePath
@@ -14,27 +15,49 @@ from .schema import HerdrAgent
 Runner = Callable[..., Any]
 
 
-def parse_herdr_agents(raw_json: str) -> list[HerdrAgent]:
-    """Return valid agents from the Herdr v0.9.3 response."""
+def parse_herdr_agents(raw_json: str, *, session: str = "") -> list[HerdrAgent]:
+    """Return valid agents from the Herdr v0.9.3 response.
+
+    `session` (when the caller knows which Herdr session answered) is stamped on every agent.
+    """
+    parsed = _parse_herdr_agents_strict(raw_json, session=session)
+    return parsed if parsed is not None else []
+
+
+def _parse_herdr_agents_strict(
+    raw_json: str, *, session: str = "", incomplete: list[Any] | None = None,
+) -> list[HerdrAgent] | None:
+    """Like parse_herdr_agents, but None when the response is not a valid agent list.
+
+    Items that are dropped because their metadata is incomplete are appended to `incomplete`
+    (when given) as their pane ID (a non-empty string) or None (no usable pane ID), so a
+    strict observer never mistakes an incompletely reported working pane for a closed one.
+    """
     try:
         payload = json.loads(raw_json)
     except (ValueError, TypeError):
-        return []
+        return None
     if not isinstance(payload, dict):
-        return []
+        return None
     result = payload.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("agents"), list):
-        return []
+        return None
+    session_name = session if isinstance(session, str) else ""
 
     agents = []
     for item in result["agents"]:
         if not isinstance(item, dict):
+            if incomplete is not None:
+                incomplete.append(None)
             continue
         cwd = item.get("foreground_cwd")
         if not isinstance(cwd, str) or not cwd.strip():
             cwd = item.get("cwd")
         required = (item.get("pane_id"), item.get("agent"), item.get("agent_status"), cwd)
         if not all(isinstance(value, str) and value.strip() for value in required):
+            if incomplete is not None:
+                pane = item.get("pane_id")
+                incomplete.append(pane.strip() if isinstance(pane, str) and pane.strip() else None)
             continue
         agents.append(
             HerdrAgent(
@@ -46,6 +69,7 @@ def parse_herdr_agents(raw_json: str) -> list[HerdrAgent]:
                 tab_id=_text(item.get("tab_id")),
                 focused=item.get("focused") is True,
                 title=_text(item.get("terminal_title_stripped")),
+                session=session_name,
             )
         )
     return agents
@@ -55,6 +79,15 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+
+
+def _parse_running_sessions(stdout: Any) -> list[str]:
+    sessions = []
+    for line in _text(stdout).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "name" and parts[1] == "running":
+            sessions.append(parts[0])
+    return sessions
 
 
 def list_running_sessions(
@@ -72,12 +105,110 @@ def list_running_sessions(
             return []
     except (OSError, subprocess.SubprocessError):
         return []
-    sessions = []
-    for line in _text(result.stdout).splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] != "name" and parts[1] == "running":
-            sessions.append(parts[0])
-    return sessions
+    return _parse_running_sessions(result.stdout)
+
+
+_AGENT_STATUS_PRIORITY = {"blocked": 0, "working": 1, "done": 2, "idle": 3}
+
+
+def agent_sort_key(agent: HerdrAgent) -> tuple[int, str, str]:
+    """Deterministic agent order: (status priority, session, pane_id)."""
+    return (_AGENT_STATUS_PRIORITY.get(agent.agent_status, 4), agent.session, agent.pane_id)
+
+
+@dataclass(frozen=True)
+class HerdrObservation:
+    """One session-qualified probe of Herdr (CP03).
+
+    `discovery_failed` means `herdr session list` itself failed, timed out or listed no running
+    session: nothing about any pane can be proven, so callers mutate nothing. Otherwise every
+    listed session is either in `sessions_ok` (its agent list answered) or in `sessions_failed`
+    (error or timeout; panes there are unknown, never closed). `live_pane_keys` holds
+    `(session, pane_id)` for every agent of every healthy session, including agent items whose
+    other metadata is incomplete (a working pane is never misread as closed). A healthy session
+    whose list contains an item without a usable pane ID proves nothing about any of its panes:
+    it is moved to `sessions_failed` (uncertain), never treated as proof of closure.
+    """
+
+    sessions_ok: frozenset[str] = frozenset()
+    sessions_failed: dict[str, str] = field(default_factory=dict)
+    discovery_failed: bool = False
+    discovery_error: str | None = None
+    live_pane_keys: frozenset[tuple[str, str]] = frozenset()
+    agents: tuple[HerdrAgent, ...] = ()
+
+    def session_health(self, session: str) -> str:
+        """`ok` (proven), `failed` (probe error/timeout) or `unknown` (no proof either way)."""
+        if self.discovery_failed:
+            return "unknown"
+        if session in self.sessions_ok:
+            return "ok"
+        if session in self.sessions_failed:
+            return "failed"
+        return "unknown"
+
+
+def _probe_failure(error: BaseException) -> str:
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "timeout"
+    return f"{type(error).__name__}: {error}"
+
+
+def observe_herdr_sessions(
+    timeout_sec: float = 1.5, runner: Runner = subprocess.run
+) -> HerdrObservation:
+    """Probe every running Herdr session separately; never merges a failed session into `ok`."""
+    try:
+        listed = runner(
+            ["herdr", "session", "list"], capture_output=True, text=True, timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return HerdrObservation(discovery_failed=True, discovery_error=_probe_failure(error))
+    if listed.returncode != 0:
+        detail = (_text(listed.stderr).strip() or _text(listed.stdout).strip() or f"exit {listed.returncode}")
+        return HerdrObservation(discovery_failed=True, discovery_error=detail[:300])
+    sessions = sorted(set(_parse_running_sessions(listed.stdout)))
+    if not sessions:
+        return HerdrObservation(discovery_failed=True, discovery_error="no running Herdr session")
+    ok: set[str] = set()
+    failed: dict[str, str] = {}
+    agents: list[HerdrAgent] = []
+    retained: set[tuple[str, str]] = set()
+    for session_name in sessions:
+        try:
+            result = runner(
+                ["herdr", "--session", session_name, "agent", "list"],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            failed[session_name] = _probe_failure(error)
+            continue
+        if result.returncode != 0:
+            failed[session_name] = (
+                _text(result.stderr).strip() or _text(result.stdout).strip() or f"exit {result.returncode}"
+            )[:300]
+            continue
+        incomplete: list[Any] = []
+        parsed = _parse_herdr_agents_strict(_text(result.stdout), session=session_name, incomplete=incomplete)
+        if parsed is None:
+            failed[session_name] = "invalid agent list response"
+            continue
+        if any(pane is None for pane in incomplete):
+            failed[session_name] = "incomplete agent metadata without a pane ID"
+            continue
+        retained.update((session_name, pane) for pane in incomplete)
+        ok.add(session_name)
+        agents.extend(parsed)
+    unique: dict[tuple[str, str], HerdrAgent] = {}
+    for agent in sorted(agents, key=agent_sort_key):
+        unique.setdefault((agent.session, agent.pane_id), agent)
+    ordered = tuple(sorted(unique.values(), key=agent_sort_key))
+    return HerdrObservation(
+        sessions_ok=frozenset(ok),
+        sessions_failed=failed,
+        live_pane_keys=frozenset({(agent.session, agent.pane_id) for agent in ordered} | retained),
+        agents=ordered,
+    )
 
 
 def list_herdr_agents(
@@ -110,7 +241,7 @@ def list_herdr_agents(
                 )
                 if res.returncode != 0:
                     continue
-                for agent in parse_herdr_agents(res.stdout):
+                for agent in parse_herdr_agents(res.stdout, session=session_name):
                     key = (session_name, agent.pane_id)
                     if key not in seen:
                         seen.add(key)
@@ -131,16 +262,27 @@ def list_herdr_agents(
         return []
 
 
+def _session_prefix(session: str | None) -> list[str]:
+    clean = session.strip() if isinstance(session, str) else ""
+    return ["herdr", "--session", clean] if clean else ["herdr"]
+
+
 def focus_pane(
-    pane_id: str, timeout_sec: float = 1.5, runner: Runner = subprocess.run
+    pane_id: str, timeout_sec: float = 1.5, runner: Runner = subprocess.run,
+    *, session: str | None = None,
 ) -> tuple[bool, str]:
-    """Focus a pane with the agent command, then the legacy pane command."""
+    """Focus a pane with the agent command, then the legacy pane command.
+
+    With a known `session` the commands target exactly that Herdr session (no first-match guess).
+    """
     if not isinstance(pane_id, str) or not pane_id.strip():
         return False, "No Herdr pane ID was provided."
+    prefix = _session_prefix(session)
+    known_session = len(prefix) > 1
     failures = []
     for command in (
-        ["herdr", "agent", "focus", pane_id],
-        ["herdr", "pane", "focus", pane_id],
+        [*prefix, "agent", "focus", pane_id],
+        [*prefix, "pane", "focus", pane_id],
     ):
         try:
             result = runner(
@@ -160,7 +302,7 @@ def focus_pane(
             or f"exit code {result.returncode}"
         )
         failures.append(reason)
-    if runner is subprocess.run:
+    if runner is subprocess.run and not known_session:
         sess = resolve_session_for_pane(pane_id, timeout_sec=timeout_sec, runner=runner)
         if sess:
             for sub in (["herdr", "--session", sess, "agent", "focus", pane_id], ["herdr", "--session", sess, "pane", "focus", pane_id]):
@@ -202,13 +344,19 @@ def send_agent_prompt(
     wait: bool = False,
     timeout_sec: float = 30.0,
     runner: Runner = subprocess.run,
+    session: str | None = None,
 ) -> tuple[bool, str]:
-    """Send a prompt/message directly into a live Claude or Codex Herdr pane."""
+    """Send a prompt/message directly into a live Claude or Codex Herdr pane.
+
+    With a known `session` the prompt targets exactly that Herdr session (no first-match guess).
+    """
     if not isinstance(pane_id, str) or not pane_id.strip():
         return False, "No Herdr pane ID was provided."
     if not isinstance(message, str) or not message.strip():
         return False, "Message text cannot be empty."
-    command = ["herdr", "agent", "prompt", pane_id.strip(), message]
+    prefix = _session_prefix(session)
+    known_session = len(prefix) > 1
+    command = [*prefix, "agent", "prompt", pane_id.strip(), message]
     if wait:
         timeout_ms = max(1000, int(timeout_sec * 1000))
         command.extend(["--wait", "--timeout", str(timeout_ms)])
@@ -232,7 +380,7 @@ def send_agent_prompt(
         or _text(result.stdout).strip()
         or f"exit code {result.returncode}"
     )
-    if runner is subprocess.run:
+    if runner is subprocess.run and not known_session:
         sess = resolve_session_for_pane(pane_id, runner=runner)
         if sess:
             retry_cmd = ["herdr", "--session", sess, *command[1:]]
@@ -249,15 +397,21 @@ def read_agent_output(
     source: str = "recent",
     timeout_sec: float = 3.0,
     runner: Runner = subprocess.run,
+    session: str | None = None,
 ) -> tuple[bool, str]:
-    """Read recent terminal output from a live Claude or Codex Herdr pane."""
+    """Read recent terminal output from a live Claude or Codex Herdr pane.
+
+    With a known `session` the read targets exactly that Herdr session (no first-match guess).
+    """
     if not isinstance(pane_id, str) or not pane_id.strip():
         return False, "No Herdr pane ID was provided."
     safe_lines = str(max(1, min(500, int(lines))))
     safe_source = source if source in ("visible", "recent", "recent-unwrapped", "detection") else "recent"
+    prefix = _session_prefix(session)
+    known_session = len(prefix) > 1
     for command in (
-        ["herdr", "agent", "read", pane_id.strip(), "--source", safe_source, "--lines", safe_lines],
-        ["herdr", "pane", "read", pane_id.strip(), "--lines", safe_lines],
+        [*prefix, "agent", "read", pane_id.strip(), "--source", safe_source, "--lines", safe_lines],
+        [*prefix, "pane", "read", pane_id.strip(), "--lines", safe_lines],
     ):
         try:
             result = runner(
@@ -279,7 +433,7 @@ def read_agent_output(
         or _text(result.stdout).strip()
         or f"exit code {result.returncode}"
     )
-    if runner is subprocess.run:
+    if runner is subprocess.run and not known_session:
         sess = resolve_session_for_pane(pane_id, timeout_sec=timeout_sec, runner=runner)
         if sess:
             for sub in (

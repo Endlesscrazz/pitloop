@@ -330,6 +330,8 @@ class HerdrBackend(RuntimeBackend):
             backend=self.name,
             pane_id=pane_id,
             message=f"Started task {task_id} in pane {pane_id} with {launch_method}.",
+            # Only an explicitly targeted session is known; never guessed from first-match.
+            session=prefix[2] if len(prefix) == 3 else None,
         )
 
 _TMUX_PANE_ID = re.compile(r"^%[0-9]+$")
@@ -1088,6 +1090,10 @@ class ExecutorPoolBackend(RuntimeBackend):
             )
             if str(plan_env.get(name) or "").strip()
         )
+        # The nested in-place run binds its pane to exactly this Herdr session (CP03): pane IDs
+        # repeat across sessions, so it must never guess the session by first match.
+        session_assignment = f"HERDR_SESSION={shlex.quote(sess)}" if sess.strip() else ""
+        env_prefix = " ".join(part for part in (session_assignment, env_prefix) if part)
         if env_prefix:
             shell_line = f"{env_prefix} {shell_line}"
 
@@ -1126,6 +1132,7 @@ class ExecutorPoolBackend(RuntimeBackend):
             backend=self.name,
             pane_id=pane_id,
             message=f"Started {task_id} in {tab_label} ({pane_id}).",
+            session=sess or None,
         )
 
 

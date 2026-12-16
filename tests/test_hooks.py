@@ -1518,3 +1518,62 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionQualifiedHookTests(unittest.TestCase):
+    """CP03-3: a hook carries its Herdr session; another session's identical pane ID is ignored."""
+
+    def setUp(self):
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "ocx.db"
+        self.state_path = Path(directory.name) / "state.json"
+        self.machine = TaskStateMachine(self.db_path, self.state_path)
+        self.addCleanup(self.machine.close)
+        for task_id in ("task-001", "task-002"):
+            self.machine.create_task(build_contract(
+                task_id=task_id, project="repo-alpha", repo_root="repo-alpha", goal="g",
+            ))
+        self.machine.transition_task("repo-alpha", "task-001", "running", source="run:herdr",
+                                     herdr_pane_id="w1:p3", herdr_session="alpha", herdr_state="working")
+        self.machine.transition_task("repo-alpha", "task-002", "running", source="run:herdr",
+                                     herdr_pane_id="w1:p3", herdr_session="beta", herdr_state="working")
+
+    def hook(self, task_id, session, event='{"hook_event_name":"Stop"}'):
+        env = {**EXECUTOR_ENV, "OCX_TASK_ID": task_id, "HERDR_PANE_ID": "w1:p3"}
+        if session is not None:
+            env["HERDR_SESSION"] = session
+        return process_hook_stdin(event, env=env, db_path=self.db_path, state_path=self.state_path,
+                                  is_pane_working_fn=lambda *_a: False, grace_sec=0)
+
+    def task(self, task_id):
+        return self.machine.get_task("repo-alpha", task_id)
+
+    def test_classify_records_origin_session_only_for_herdr_panes(self):
+        action = classify_claude_hook({"hook_event_name": "Stop"}, {**EXECUTOR_ENV, "HERDR_SESSION": "beta"})
+        self.assertEqual(action.origin_session, "beta")
+        tmux_env = {k: v for k, v in EXECUTOR_ENV.items() if k != "HERDR_PANE_ID"}
+        self.assertIsNone(classify_claude_hook(
+            {"hook_event_name": "Stop"}, {**tmux_env, "HERDR_SESSION": "beta"}).origin_session)
+        self.assertIsNone(classify_claude_hook({"hook_event_name": "Stop"}, EXECUTOR_ENV).origin_session)
+
+    def test_cp03_3_hook_from_another_session_is_skipped(self):
+        events = len(self.machine.get_events("repo-alpha", "task-001"))
+        self.hook("task-001", "beta", '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        task = self.task("task-001")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p3"))
+        self.assertEqual(len(self.machine.get_events("repo-alpha", "task-001")), events)
+        # The beta task keeps its own pane too.
+        self.assertEqual(self.task("task-002").herdr_pane_id, "w1:p3")
+
+    def test_hook_from_the_bound_session_applies(self):
+        self.hook("task-001", "alpha", '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        self.assertEqual(self.task("task-001").state, "failed")
+        self.assertEqual(self.task("task-002").state, "running")
+
+    def test_sessionless_hook_keeps_legacy_behavior(self):
+        self.hook("task-001", None, '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        self.assertEqual(self.task("task-001").state, "failed")

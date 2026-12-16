@@ -55,6 +55,7 @@ from .governance import (
     acquire_review_admission_lock,
     approved_base_round_cap,
     decide_scoped_round_limit,
+    goal_stop_problem,
     reconcile_pool_handoff,
     release_review_admission_lock,
     scoped_round_authority_check,
@@ -763,6 +764,8 @@ class PitloopMcpServer:
             "tasks": rows("tasks"),
             "task_routing": rows("task_routing"),
             "task_goals": rows("task_goals"),
+            # CP03: a failed launch=True dispatch must leave zero active bindings behind.
+            "task_runtime_bindings": rows("task_runtime_bindings"),
             "max_event": conn.execute(
                 "SELECT COALESCE(MAX(event_id), 0) FROM task_events WHERE project = ? AND task_id = ?", key,
             ).fetchone()[0],
@@ -811,12 +814,12 @@ class PitloopMcpServer:
                             owned_events,
                         )
                     reset_task_lessons(conn, project=project, task_id=task_id)
-                    for table in ("tasks", "task_routing", "task_goals"):
+                    for table in ("tasks", "task_routing", "task_goals", "task_runtime_bindings"):
                         try:
                             conn.execute(f"DELETE FROM {table} WHERE project = ? AND task_id = ?", key)
                         except sqlite3.OperationalError:
                             continue
-                        for row in snap[table]:
+                        for row in snap.get(table, []):
                             _insert_row(conn, table, row)
                     for table, (key_col, ids) in snap["active"].items():
                         if ids:
@@ -1116,7 +1119,13 @@ class PitloopMcpServer:
             from . import cli as ocx_cli
             payload["port_lease"] = ocx_cli._port_lease_payload(port_lease, port_lease_report)
         if a.get("launch", False):
-            launch = self._launch(project, task_id, executor, model)
+            # CP04 fast pre-check: a task linked to a stopped goal spawns no child run (the child
+            # `run` is fenced again by its own launch claim). launch=False cuts stay allowed.
+            stopped = self._goal_stop_problem(project, task_id)
+            launch = (
+                {"ok": False, "error": f"[{stopped[0]}] {stopped[1]}", "goal_stopped": True}
+                if stopped is not None else self._launch(project, task_id, executor, model)
+            )
             payload["launch"] = launch
             payload["launched"] = bool(launch.get("ok"))
             dispatch_ok = payload["launched"]
@@ -1239,6 +1248,14 @@ class PitloopMcpServer:
                 lesson_lines.append((len(lines), lesson.get("lesson_id")))
                 lines.append(f"- Lesson [{lesson.get('kind') or 'lesson'}]: {summary}")
         return middleware.render_auto_context(prompt_path, lines, lesson_lines)
+
+    def _goal_stop_problem(self, project: str, task_id: str) -> tuple[str, str] | None:
+        """The CP04 stop refusal for this task's linked goal, or None (fail closed on read errors)."""
+        try:
+            with self._machine() as machine:
+                return goal_stop_problem(machine.connection, project, task_id)
+        except (sqlite3.Error, GovernanceError) as exc:
+            return ("goal_control_unreadable", f"{type(exc).__name__}: {exc}")
 
     def _launch(self, project: str, task_id: str, executor: str, model: str | None) -> dict[str, Any]:
         """Launch through the existing 'run --pool' path (backends.py / herdr.py)."""
@@ -1588,6 +1605,14 @@ class PitloopMcpServer:
         self._revalidate_review_authority(
             machine, task, ctx, ocx_cli, primary_claim, attempt_id=captured_attempt, guard=guard,
         )
+        # CP04: spend the primary reviewer claim on this (owning) thread immediately before the
+        # critic is submitted; a goal stop committed after the claim starts zero critic processes.
+        try:
+            ocx_cli._fence_primary_reviewer_claim(machine, primary_claim, actor="mcp:gate")
+        except RoundCapError as refused:
+            self._refuse_before_launch(
+                machine, task, ctx, ocx_cli, primary_claim, refused, attempt_id=captured_attempt, guard=guard,
+            )
 
         # Workers touch no sqlite connection; all persistence happens below on this thread.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -2177,6 +2202,8 @@ class PitloopMcpServer:
         ctx["task"] = task
         ctx["guard"] = guard
         try:
+            # CP04: the primary reviewer claim is spent immediately before the critic starts.
+            ocx_cli._fence_primary_reviewer_claim(machine, primary_claim, actor="mcp:gate")
             # Serial: the critic runs on this (owning) thread, so it reads the live grant itself
             # right before launching; never the preparation snapshot.
             critic = self._review_call(
