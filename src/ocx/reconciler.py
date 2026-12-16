@@ -186,20 +186,57 @@ def _managed_runtime_is_durable(record: dict[str, Any]) -> bool:
     True when it carries a durable session-qualified binding (any status) or an outage
     (`runtime_health` unknown); an unbound managed task keeps the live-agent reconciliation.
     """
+    if "runtime_durable" in record:  # managed_sync_records: from the public snapshot fields only
+        return bool(record["runtime_durable"])
     return bool(
         record.get("herdr_session") or record.get("herdr_binding_status")
         or record.get("binding_version") is not None or record.get("runtime_health") is not None
     )
 
 
+# Lifecycle states a live `blocked` agent may turn into `needs_you` (legacy `failed_before_blocked`
+# precedence: failed, ready_to_merge, held, verifying, reviewing and archived are never overridden).
+BLOCKED_OVERRIDABLE_LIFECYCLE = frozenset({"queued", "running"})
+
+
+def _blocked_may_override(snapshot: TaskSnapshot, record: dict[str, Any]) -> bool:
+    lifecycle = record.get("lifecycle_state")
+    if lifecycle is not None:
+        return str(lifecycle) in BLOCKED_OVERRIDABLE_LIFECYCLE
+    return snapshot.state == "running"
+
+
+def _binding_match_rule(record: dict[str, Any]) -> tuple[str, tuple[str, str] | None]:
+    """How a record's durable binding constrains live-agent matching (CP03).
+
+    ("legacy", None): no binding -- worktree/identity matching. ("inactive", None): a closed,
+    superseded or otherwise non-owning binding -- matches and reserves no agent at all.
+    ("qualified", (session, pane)): exactly that agent. ("pane", ("", pane)): an active
+    sessionless (legacy) binding -- exactly an agent with that pane ID, never a worktree match.
+    """
+    session = str(record.get("herdr_session") or "")
+    pane = str(record.get("herdr_binding_pane") or "")
+    status = record.get("herdr_binding_status")
+    if status is None:
+        return ("qualified", (session, pane)) if session and pane else ("legacy", None)
+    if (str(status) != "active" or str(record.get("runtime_health") or "") == "closed"
+            or record.get("binding_owned") is False):
+        return ("inactive", None)
+    if not pane:
+        return ("legacy", None)
+    return ("qualified", (session, pane)) if session else ("pane", ("", pane))
+
+
 def _overlay_live_agent(snapshot: TaskSnapshot, record: dict[str, Any], live_agent: HerdrAgent) -> TaskSnapshot:
     """An unbound managed task's snapshot with its matched live agent's evidence (legacy rules).
 
     The pane, agent, agent status and session come from the agent; a `blocked` agent asks for
-    attention (`needs_you`, as the legacy reconciliation did). Every other lifecycle state
-    stays the managed one.
+    attention (`needs_you`, as the legacy reconciliation did) only for a queued or running
+    task: a failed, ready_to_merge, held, verifying or reviewing task keeps its state and summary.
     """
-    state = "needs_you" if live_agent.agent_status == "blocked" else snapshot.state
+    state = snapshot.state
+    if live_agent.agent_status == "blocked" and _blocked_may_override(snapshot, record):
+        state = "needs_you"
     return replace(
         snapshot, state=state, herdr_pane_id=live_agent.pane_id, herdr_agent=live_agent.agent,
         herdr_state=live_agent.agent_status, herdr_session=live_agent.session or None,
@@ -233,9 +270,12 @@ def reconcile_state(
 
     Binding rules: only an `active` session-qualified binding reserves its exact
     (session, pane), and a record with an active qualified binding matches nothing else (never
-    another session's agent by worktree or identity). An inactive qualified binding
-    (`closed`/`superseded`, or runtime health `closed`) matches no agent at all -- not its
-    former (session, pane), not by worktree, not by identity -- and reserves nothing.
+    another session's agent by worktree or identity). An active sessionless (legacy) binding
+    matches only an agent with exactly its pane ID. An inactive binding (`closed`/`superseded`,
+    sessionless or not, or runtime health `closed`) matches no agent at all -- not its former
+    (session, pane), not by worktree, not by identity -- and reserves nothing. Managed records
+    carry the raw binding for matching (`herdr_binding_status` etc.) and `runtime_durable` (the
+    public snapshot fields) separately, so stripped public fields never erase ownership.
     """
     if now_epoch is None:
         parsed_now = _timestamp(now_iso)
@@ -259,19 +299,32 @@ def reconcile_state(
     by_key = {_pane_key(agent): agent for agent in agents if agent.session}
     qualified: set[int] = set()
     inactive: set[int] = set()
+    pane_only: list[tuple[int, str]] = []
     for record_index, record in enumerate(records):
-        bound = (str(record.get("herdr_session") or ""), str(record.get("herdr_binding_pane") or ""))
-        if not all(bound):
+        rule, bound = _binding_match_rule(record)
+        if rule == "legacy":
             continue
-        if (str(record.get("herdr_binding_status") or "active") != "active"
-                or str(record.get("runtime_health") or "") == "closed"):
+        if rule == "inactive" or bound is None:
             inactive.add(record_index)  # closed/superseded: matches and reserves no agent at all
             continue
         qualified.add(record_index)
+        if rule == "pane":
+            pane_only.append((record_index, bound[1]))
+            continue
         agent = by_key.get(bound)
         if agent is not None and bound not in assigned_panes:
             matches[record_index] = agent
             assigned_panes.add(bound)
+    # An active sessionless (legacy) binding owns exactly its pane ID: never a worktree fallback.
+    for record_index, pane in pane_only:
+        candidates = [agent for agent in agents
+                      if agent.pane_id == pane and _pane_key(agent) not in assigned_panes]
+        exact = [agent for agent in candidates if not agent.session]
+        # The legacy sessionless agent, else the one agent with that pane ID (never a guess).
+        chosen = exact[0] if exact else (candidates[0] if len(candidates) == 1 else None)
+        if chosen is not None:
+            matches[record_index] = chosen
+            assigned_panes.add(_pane_key(chosen))
     # Reserve every exact path match before matching identities. This prevents
     # a less-specific record from claiming a pane assigned to another task.
     for exact_only in (True, False):

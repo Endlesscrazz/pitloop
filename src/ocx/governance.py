@@ -1193,6 +1193,123 @@ def _live_task_problem(claim: LaunchClaim, task: Any, live_fp: str | None) -> tu
     return None
 
 
+def _settle_claim_row(
+    conn: sqlite3.Connection, current: LaunchClaim, label: str, reason: str | None, *,
+    actor: str | None, now: datetime,
+) -> LaunchClaim:
+    """Write one unresolved claim's outcome and its `outcome` audit event (caller's transaction)."""
+    new_status = "confirmed" if current.claim_status == "confirmed" else "failed"
+    conn.execute(
+        "UPDATE launch_claims SET claim_status = ?, outcome = ?, outcome_reason = ?, outcome_at = ? "
+        "WHERE launch_id = ? AND outcome IS NULL",
+        (new_status, label, _text(reason)[:500] or None, _iso(now), current.launch_id),
+    )
+    _append_event(conn, current.launch_id, "outcome", actor=_text(actor) or None,
+                  reason=f"{label}: {_text(reason)}"[:500], now=now)
+    updated = _read_claim(conn, current.launch_id)
+    assert updated is not None
+    return updated
+
+
+def settle_launch_claim_in_transaction(
+    conn: sqlite3.Connection, launch_id: str, outcome: str, reason: str | None = None, *,
+    actor: str | None = None, now_utc: datetime | str | None = None,
+) -> LaunchClaim | None:
+    """`record_launch_outcome` inside the caller's open BEGIN IMMEDIATE transaction.
+
+    The caller commits or rolls back, so the outcome and the caller's own state change (a task
+    failure, a binding closure) are one atomic write. An unknown, already-settled or
+    never-claimed claim is left untouched (returns None). Storage errors propagate.
+    """
+    if not conn.in_transaction:
+        raise GovernanceError("claim_storage_failed", "settling in a transaction needs the caller's open transaction")
+    label = _text(outcome)
+    if not label:
+        raise GovernanceError("invalid_argument", "outcome is required")
+    current = _read_claim(conn, _text(launch_id))
+    if current is None or current.outcome is not None or current.claim_status not in ("claimed", "confirmed"):
+        return None
+    return _settle_claim_row(conn, current, label, reason, actor=actor, now=_resolve_now(now_utc))
+
+
+def settle_closed_binding_claims(
+    conn: sqlite3.Connection, *, project: str, task_id: str, attempt_id: int, binding_launch_id: str | None,
+    allow_unique_fallback: bool, reason: str, actor: str | None = None, now_utc: datetime | str | None = None,
+) -> list[str]:
+    """Settle (`closed`) the confirmed worker claim whose pane a closed binding proved gone (CP03/CP04).
+
+    Runs inside the caller's open BEGIN IMMEDIATE transaction -- the same one that closes the
+    binding -- so the closure and the claim outcome commit together. The claim is the binding's
+    own `binding_launch_id`; a legacy binding without one (`allow_unique_fallback`, the caller
+    also failing the running task) settles the attempt's confirmed unresolved worker claim only
+    when it is unique. A `claimed` (never confirmed) claim is never settled here: its outcome
+    stays genuinely unknown (uncertain, conflicting). Returns the settled launch ids.
+    """
+    if not conn.in_transaction:
+        raise GovernanceError("claim_storage_failed", "settling in a transaction needs the caller's open transaction")
+    try:
+        if binding_launch_id:
+            rows = _row_dicts(conn.execute(
+                "SELECT * FROM launch_claims WHERE launch_id = ? AND project = ? AND task_id = ? AND attempt_id = ? "
+                "AND role = 'worker' AND claim_status = 'confirmed' AND outcome IS NULL",
+                (_text(binding_launch_id), project, task_id, int(attempt_id)),
+            ))
+        elif allow_unique_fallback:
+            rows = _row_dicts(conn.execute(
+                "SELECT * FROM launch_claims WHERE project = ? AND task_id = ? AND attempt_id = ? "
+                "AND role = 'worker' AND claim_status = 'confirmed' AND outcome IS NULL",
+                (project, task_id, int(attempt_id)),
+            ))
+            if len(rows) != 1:
+                return []  # ambiguous (or none): never guess which worker the pane belonged to
+        else:
+            return []
+    except sqlite3.Error as error:
+        if _is_missing_table(error, "launch_claims"):
+            return []
+        raise
+    now = _resolve_now(now_utc)
+    settled: list[str] = []
+    for row in rows:
+        _settle_claim_row(conn, _claim_from_row(row), "closed", reason, actor=actor, now=now)
+        settled.append(str(row["launch_id"]))
+    return settled
+
+
+def worker_replacement_problem(
+    conn: sqlite3.Connection, *, project: str, task_id: str, attempt_id: int, launch_id: str,
+) -> str | None:
+    """Whether another worker launch now owns this attempt (read under the caller's write lock).
+
+    A replacement is any OTHER unresolved worker claim (`claimed`/`confirmed`, no outcome) of
+    the attempt, or an active runtime binding that belongs to another launch. A failing
+    launch's recovery must then never fail the task or touch the replacement's binding.
+    """
+    other = conn.execute(
+        "SELECT launch_id FROM launch_claims WHERE project = ? AND task_id = ? AND attempt_id = ? "
+        "AND role = 'worker' AND launch_id <> ? AND outcome IS NULL AND claim_status IN ('claimed', 'confirmed') "
+        "ORDER BY created_at, rowid LIMIT 1",
+        (project, task_id, int(attempt_id), _text(launch_id)),
+    ).fetchone()
+    if other is not None:
+        return f"worker launch {other[0]} now owns {project}/{task_id} attempt {attempt_id}"
+    try:
+        bound = conn.execute(
+            "SELECT launch_id, herdr_session, pane_id, binding_version FROM task_runtime_bindings "
+            "WHERE project = ? AND task_id = ? AND attempt_id = ? AND status = 'active' "
+            "AND launch_id IS NOT NULL AND launch_id <> ? LIMIT 1",
+            (project, task_id, int(attempt_id), _text(launch_id)),
+        ).fetchone()
+    except sqlite3.Error as error:
+        if _is_missing_table(error, "task_runtime_bindings") or "no such column" in str(error).lower():
+            return None
+        raise
+    if bound is not None:
+        return (f"binding {bound[1] or ''}/{bound[2]} v{bound[3]} of launch {bound[0]} now owns "
+                f"{project}/{task_id} attempt {attempt_id}")
+    return None
+
+
 def record_launch_outcome(
     conn: sqlite3.Connection, launch_id: str, outcome: str, reason: str | None = None, *,
     actor: str | None = None, now_utc: datetime | str | None = None,
@@ -1214,15 +1331,7 @@ def record_launch_outcome(
             raise GovernanceError("launch_outcome_recorded", f"{key} already recorded outcome {current.outcome!r}")
         if current.claim_status not in ("claimed", "confirmed"):
             raise GovernanceError("launch_not_claimed", f"{key} is {current.claim_status}; no launch outcome to record")
-        new_status = "confirmed" if current.claim_status == "confirmed" else "failed"
-        conn.execute(
-            "UPDATE launch_claims SET claim_status = ?, outcome = ?, outcome_reason = ?, outcome_at = ? "
-            "WHERE launch_id = ? AND outcome IS NULL",
-            (new_status, label, _text(reason)[:500] or None, _iso(now), key),
-        )
-        _append_event(conn, key, "outcome", actor=_text(actor) or None, reason=f"{label}: {_text(reason)}"[:500], now=now)
-        updated = _read_claim(conn, key)
-    assert updated is not None
+        updated = _settle_claim_row(conn, current, label, reason, actor=actor, now=now)
     return updated
 
 

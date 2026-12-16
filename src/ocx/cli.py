@@ -155,6 +155,8 @@ from .governance import (
     release_review_admission_lock,
     retire_pending_launch_claim,
     scoped_round_authority_check,
+    settle_launch_claim_in_transaction,
+    worker_replacement_problem,
 )
 from .delegate_runner import DelegationRunError, run_delegation
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
@@ -264,6 +266,7 @@ from .state_machine import (
     list_goals_from_connection,
     mark_task_goal_merged,
     set_task_planner_owner,
+    snapshot_target_problem,
     task_runtime_address,
 )
 from .worktree import (
@@ -1846,6 +1849,14 @@ def _jump(arguments: argparse.Namespace) -> int:
         return 1
     # The snapshot carries the bound session with the pane (CP03); a legacy task has none.
     session = str(matches[0].get("herdr_session") or "").strip() or None
+    # SQLite ownership is checked before focusing: a stale snapshot never focuses a pane that
+    # was transferred to another task (CP03).
+    pane_id, session, refusal = _verified_snapshot_target(
+        arguments, str(matches[0].get("project") or ""), arguments.task_id, session, str(pane_id),
+    )
+    if refusal or not pane_id:
+        print(refusal or f"Task '{arguments.task_id}' has no live Herdr pane. Run 'ocx sync'.", file=sys.stderr)
+        return 1
     success, message = focus_pane(pane_id, **_session_kwargs(session))
     print(message, file=sys.stdout if success else sys.stderr)
     return 0 if success else 1
@@ -2685,6 +2696,71 @@ def _confirm_direct_claim(
     return bool(moved)
 
 
+class _ReplacementOwnsTask(Exception):
+    """A failing launch's recovery found another worker owning the attempt (skip the failure)."""
+
+
+def _recover_failed_launch(
+    arguments: argparse.Namespace, claim: Any, running: dict[str, Any] | None, outcome: str, failure: str, *,
+    actor: str, source: str, launch_task_id: str,
+) -> bool:
+    """Settle a failed launch's claim and fail the task it moved to running, atomically (CP04).
+
+    With `running` (this launch moved the task to running) ONE `transition_task(..., "failed",
+    before_commit=...)` BEGIN IMMEDIATE write re-reads the task, requires the claim's attempt
+    (`expected_attempt_id`) and `running` (`expected_from_states`), and -- inside the fence --
+    refuses when another unresolved worker claim of the attempt or an active binding of
+    another launch exists (a replacement owns the task). Only then are the claim's outcome and
+    the `failed` transition committed together. When a replacement owns the task (or the
+    task left running/its attempt), the task and the replacement's binding are left untouched
+    and ONLY this claim's outcome is recorded. Returns whether the task was failed. Never raises.
+    """
+    failed = False
+    if claim is not None and running is not None:
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as owner:
+                attempt = running.get("expected_attempt_id")
+
+                def fence_and_settle(current: Any) -> None:
+                    problem = worker_replacement_problem(
+                        owner.connection, project=current.project, task_id=current.task_id,
+                        attempt_id=int(current.attempt_id or 1), launch_id=claim.launch_id,
+                    )
+                    if problem is not None:
+                        raise _ReplacementOwnsTask(problem)
+                    if settle_launch_claim_in_transaction(
+                        owner.connection, claim.launch_id, outcome, failure[:500], actor=actor,
+                    ) is None:
+                        raise _ReplacementOwnsTask(f"launch claim {claim.launch_id} was already settled")
+
+                owner.transition_task(
+                    running["project"], running["task_id"], "failed", source=source,
+                    reason=f"launch failed: {failure}"[:500], expected_from_states=("running",),
+                    expected_attempt_id=attempt, before_commit=fence_and_settle,
+                )
+                failed = True
+        except (_ReplacementOwnsTask, StaleAttemptError, InvalidTransitionError):
+            pass  # the task is no longer this launch's to fail: settle only the claim below
+        except Exception as recover_error:
+            print(f"warning: {launch_task_id} not moved out of running: {recover_error}", file=sys.stderr)
+    elif running is not None:
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as owner:
+                owner.transition_task(
+                    running["project"], running["task_id"], "failed", source=source,
+                    reason=f"launch failed: {failure}"[:500], expected_from_states=("running",),
+                    expected_attempt_id=running.get("expected_attempt_id"),
+                )
+                failed = True
+        except StaleAttemptError:
+            pass
+        except Exception as recover_error:
+            print(f"warning: {launch_task_id} not moved out of running: {recover_error}", file=sys.stderr)
+    if not failed:
+        _settle_direct_claim(arguments, claim, outcome, failure, actor=actor)
+    return failed
+
+
 def _settle_direct_claim(
     arguments: argparse.Namespace, claim: Any, outcome: str, reason: str, *, actor: str,
 ) -> None:
@@ -3054,24 +3130,14 @@ def _run(arguments: argparse.Namespace) -> int:
                     launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
                     on_launch()  # no launch hook: confirmed when launch() returns
             except BaseException as launch_error:
-                _settle_direct_claim(arguments, claim, "error", f"{type(launch_error).__name__}: {launch_error}",
-                                     actor=claim_actor)
-                if moved_running and running is not None:
-                    # This launch moved the task to running: never leave it there after a failure.
-                    try:
-                        with _open_machine(arguments.db, arguments.state_out) as owner:
-                            owner.transition_task(
-                                running["project"], running["task_id"], "failed",
-                                source=f"exit:{getattr(launch_backend, 'name', 'backend')}",
-                                reason=f"launch failed: {type(launch_error).__name__}: {launch_error}"[:500],
-                                expected_from_states=("running",),
-                                expected_attempt_id=running.get("expected_attempt_id"),
-                            )
-                    except StaleAttemptError:
-                        pass
-                    except Exception as recover_error:
-                        print(f"warning: {launch_task_id} not moved out of running: {recover_error}",
-                              file=sys.stderr)
+                failure = f"{type(launch_error).__name__}: {launch_error}"
+                # The claim stays unresolved until recovery: its outcome and the conditional
+                # running -> failed change commit together, fenced against a replacement worker.
+                _recover_failed_launch(
+                    arguments, claim, running if moved_running else None, "error", failure,
+                    actor=claim_actor, source=f"exit:{getattr(launch_backend, 'name', 'backend')}",
+                    launch_task_id=launch_task_id,
+                )
                 raise
             if claim is not None:
                 exit_code = getattr(launched, "exit_code", None)
@@ -3365,6 +3431,9 @@ def _run(arguments: argparse.Namespace) -> int:
                 executor=plan.executor,
                 model=author_model_record,
                 rebind=True,
+                # A detached worker's pane binding names its launch claim (CP03/CP04): when
+                # `observe_runtime` proves the pane closed, that claim is settled atomically.
+                launch_id=getattr(direct_claim, "launch_id", None) if handle.pane_id else None,
             )
             if effective_wait and handle.exit_code is not None:
                 final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
@@ -6618,15 +6687,28 @@ def _resolve_task_runtime_address(
     The session is resolved together with the pane (CP03): pane IDs repeat across Herdr
     sessions, so a task-directed command must target exactly the bound session. It is None only
     for a legacy (sessionless) binding, which keeps the bare pane-ID fallback.
+
+    SQLite ownership decides: an active pane from the one joined read is returned directly; a
+    managed task that LOST its pane (no pane, closed/superseded binding) gets no pane -- never
+    the stale `state.json` one. Only a genuinely unbound (or unmanaged) task falls back to the
+    snapshot, and only after one SQLite check that no other task owns that (session, pane).
     """
+    managed: tuple[str, str] | None = None
     if arguments.db.exists():
         with _open_machine(arguments.db, arguments.state_out) as machine:
             try:
                 task = machine.find_task(arguments.task_id, project=arguments.project)
                 # Pane, session and version from ONE joined read: never a torn (old pane, None).
                 address = task_runtime_address(machine.connection, task.project, task.task_id)
-                if address is not None and address.pane_id:
-                    return address.pane_id, address.herdr_session, None
+                if address is not None:
+                    if address.pane_id:
+                        return address.pane_id, address.herdr_session, None
+                    if address.ownership_lost:
+                        return None, None, (
+                            f"Task '{arguments.task_id}' lost its Herdr pane (binding "
+                            f"{address.binding_status}); refusing the stale snapshot pane."
+                        )
+                    managed = (address.project, address.task_id)
             except TaskNotFoundError:
                 pass
             except ValueError as error:
@@ -6640,13 +6722,64 @@ def _resolve_task_runtime_address(
             item for item in _tasks(state)
             if item.get("task_id") == arguments.task_id
             and (arguments.project is None or item.get("project") == arguments.project)
+            and (managed is None or item.get("project") == managed[0])
         ]
         if len(matches) > 1:
             return None, None, f"Task '{arguments.task_id}' matches multiple projects; pass --project."
         if len(matches) == 1 and matches[0].get("herdr_pane_id"):
+            pane = str(matches[0]["herdr_pane_id"])
             session = str(matches[0].get("herdr_session") or "").strip() or None
-            return str(matches[0]["herdr_pane_id"]), session, None
+            problem = _snapshot_target_refusal(
+                arguments, str(matches[0].get("project") or ""), arguments.task_id, session, pane,
+            )
+            if problem:
+                return None, None, f"Task '{arguments.task_id}' snapshot pane refused: {problem}"
+            return pane, session, None
     return None, None, f"Task '{arguments.task_id}' has no live Herdr pane."
+
+
+def _snapshot_target_refusal(
+    arguments: argparse.Namespace, project: str, task_id: str, session: str | None, pane: str,
+) -> str | None:
+    """Why a `state.json` pane must not be targeted (SQLite ownership, one statement); None if it may.
+
+    No database: nothing to contradict the snapshot. A storage error refuses (fail closed).
+    """
+    if not arguments.db.exists():
+        return None
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            return snapshot_target_problem(machine.connection, project, task_id, session, pane)
+    except sqlite3.Error as error:
+        return f"runtime ownership unreadable: {error}"
+
+
+def _verified_snapshot_target(
+    arguments: argparse.Namespace, project: str, task_id: str, session: str | None, pane: str,
+) -> tuple[str | None, str | None, str | None]:
+    """(pane, session, error) for a snapshot-sourced target (`jump`), checked against SQLite (CP03).
+
+    SQLite's active ownership wins over the snapshot; a task that lost its pane, or a pane that
+    another task now owns, is refused. Without a database the snapshot target stands.
+    """
+    if not arguments.db.exists():
+        return pane, session, None
+    try:
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            address = task_runtime_address(machine.connection, project, task_id)
+            if address is not None and address.pane_id:
+                return address.pane_id, address.herdr_session, None
+            if address is not None and address.ownership_lost:
+                return None, None, (
+                    f"Task '{task_id}' lost its Herdr pane (binding {address.binding_status}); "
+                    "refusing the stale snapshot pane."
+                )
+            problem = snapshot_target_problem(machine.connection, project, task_id, session, pane)
+    except (RuntimeAddressError, sqlite3.Error) as error:
+        return None, None, f"Task '{task_id}' runtime binding unreadable: {error}"
+    if problem:
+        return None, None, f"Task '{task_id}' snapshot pane refused: {problem}"
+    return pane, session, None
 
 
 def _resolve_task_pane(arguments: argparse.Namespace) -> tuple[str | None, str | None]:

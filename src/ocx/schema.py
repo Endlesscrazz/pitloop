@@ -1444,7 +1444,8 @@ CREATE INDEX IF NOT EXISTS idx_launch_claim_events_launch ON launch_claim_events
 # CP03 (16-B) runtime bindings: one audit row per (task attempt, binding version). Additive sidecar;
 # the tasks table is unchanged. binding_version strictly increases per (project, task_id, attempt_id)
 # and is never reused, even when the same (herdr_session, pane_id) is bound again. An empty
-# herdr_session is a legacy (sessionless) binding and acts as a wildcard.
+# herdr_session is a legacy (sessionless) binding and acts as a wildcard. launch_id (nullable) names
+# the worker launch claim whose process owns the pane, so a proven closure settles that claim.
 RUNTIME_BINDINGS_DDL = """
 CREATE TABLE IF NOT EXISTS task_runtime_bindings (
     project TEXT NOT NULL,
@@ -1459,6 +1460,7 @@ CREATE TABLE IF NOT EXISTS task_runtime_bindings (
     bound_at TEXT NOT NULL,
     last_observed_at TEXT,
     source TEXT,
+    launch_id TEXT,
     PRIMARY KEY (project, task_id, attempt_id, binding_version)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_trb_active_task ON task_runtime_bindings(project, task_id, attempt_id) WHERE status = 'active';
@@ -1515,6 +1517,17 @@ def ensure_governance_schema(connection: sqlite3.Connection) -> None:
     for statement in GOVERNANCE_DDL.split(";"):
         if statement.strip():
             connection.execute(statement)
+
+
+def ensure_runtime_bindings_schema(connection: sqlite3.Connection) -> None:
+    """Add the nullable `launch_id` column to a `task_runtime_bindings` table created before it.
+
+    Idempotent and additive (one ALTER TABLE ... ADD COLUMN on an existing sidecar only); a
+    database without the table is left alone (the DDL creates it with the column).
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runtime_bindings)")}
+    if columns and "launch_id" not in columns:
+        connection.execute("ALTER TABLE task_runtime_bindings ADD COLUMN launch_id TEXT")
 
 
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:

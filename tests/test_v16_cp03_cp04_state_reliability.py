@@ -145,6 +145,7 @@ class SchemaAndMigrationTests(MachineTestCase):
             (9, "bound_at", "TEXT", 1, None, 0),
             (10, "last_observed_at", "TEXT", 0, None, 0),
             (11, "source", "TEXT", 0, None, 0),
+            (12, "launch_id", "TEXT", 0, None, 0),
         ])
         self.assertEqual(self.info("goal_execution_controls"), [
             (0, "goal_id", "TEXT", 0, None, 1),
@@ -195,6 +196,34 @@ class SchemaAndMigrationTests(MachineTestCase):
                     self.assertEqual(reopened.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
                 self.assertEqual(reopened.get_task("p", "t1").state, "queued")
                 self.assertNotIn("execution", reopened.list_goals()[0].to_dict())
+
+    def test_existing_bindings_table_without_launch_id_gains_the_column_idempotently(self):
+        self.cut("t1")
+        self.bind("t1", "alpha", "w1:p3")
+        with self.machine.connection:  # a 16-B database created before the launch_id column
+            conn = self.machine.connection
+            conn.execute("ALTER TABLE task_runtime_bindings RENAME TO trb_old")
+            conn.execute("DROP INDEX IF EXISTS idx_trb_active_task")
+            conn.execute("DROP INDEX IF EXISTS idx_trb_active_pane")
+            conn.executescript(
+                "CREATE TABLE task_runtime_bindings (project TEXT NOT NULL, task_id TEXT NOT NULL, "
+                "attempt_id INTEGER NOT NULL, binding_version INTEGER NOT NULL, herdr_session TEXT NOT NULL DEFAULT '', "
+                "pane_id TEXT NOT NULL, agent TEXT, status TEXT NOT NULL, runtime_health TEXT NOT NULL DEFAULT 'live', "
+                "bound_at TEXT NOT NULL, last_observed_at TEXT, source TEXT, "
+                "PRIMARY KEY (project, task_id, attempt_id, binding_version));"
+                "INSERT INTO task_runtime_bindings SELECT project, task_id, attempt_id, binding_version, herdr_session, "
+                "pane_id, agent, status, runtime_health, bound_at, last_observed_at, source FROM trb_old;"
+                "DROP TABLE trb_old;"
+            )
+        self.machine.close()
+        for _ in range(2):  # migrate, then reopen idempotently
+            with TaskStateMachine(self.db, self.state) as reopened:
+                names = [row[1] for row in reopened.connection.execute("PRAGMA table_info(task_runtime_bindings)")]
+                self.assertEqual(names[-1], "launch_id")
+                self.assertEqual(names.count("launch_id"), 1)
+                row = reopened.get_runtime_binding("p", "t1")
+                self.assertEqual((row["herdr_session"], row["pane_id"], row["binding_version"], row["launch_id"]),
+                                 ("alpha", "w1:p3", 1, None))
 
     def test_legacy_and_read_only_databases_without_sidecars_do_not_crash(self):
         self.cut("t1")
@@ -2012,29 +2041,39 @@ class R3B05ConsistentRuntimeReadTests(CliLaunchTestCase):
                                  (panes[first_rebind], "beta"))
 
     def test_managed_task_snapshots_never_pair_a_new_pane_with_the_old_session(self):
-        real_list = TaskStateMachine.list_tasks
-        fired: list = []
+        from ocx import state_machine as state_machine_module
 
-        def rebind_then_list(machine, *args, **kwargs):
-            if not fired:
-                fired.append(self.rebind())
-            return real_list(machine, *args, **kwargs)
+        real_rows = state_machine_module.task_runtime_rows
+        rebound: list = []
+
+        def rebind_then_joined_read(connection, *args, **kwargs):
+            # Controlled interleaving: a second connection commits a rebind immediately before
+            # each joined read, after the caller already decided to read.
+            rebound.append(self.rebind())
+            return real_rows(connection, *args, **kwargs)
 
         with TaskStateMachine(self.db, self.state) as machine, \
-                mock.patch.object(TaskStateMachine, "list_tasks", rebind_then_list):
+                mock.patch.object(state_machine_module, "task_runtime_rows", rebind_then_joined_read):
             snapshot = machine.managed_task_snapshots(now_iso=NOW)[("sample", "a")]
+            snapshot_rebind = rebound[-1]
             records = {r["task_id"]: r for r in machine.managed_sync_records(now_iso=NOW)}
+            record_rebind = rebound[-1]
             published = {t.task_id: t for t in machine.publish_state(now_iso=NOW).tasks}["a"]
-        pair = (snapshot.herdr_pane_id, snapshot.herdr_session, snapshot.binding_version)
-        self.assertIn(pair, {("w1:p3", "alpha", 1), ("w1:p4", "beta", 2)})
-        published_pair = (published.herdr_pane_id, published.herdr_session, published.binding_version)
-        self.assertIn(published_pair, {("w1:p3", "alpha", 1), ("w1:p4", "beta", 2)})
-        with mock.patch("ocx.cli.focus_pane", return_value=(True, "focused")) as focus:
-            self.assertEqual(self.cli("jump", "a")[0], 0)  # jump targets the published (consistent) pair
-        self.assertEqual((focus.call_args.args[0], focus.call_args.kwargs.get("session")), published_pair[:2])
+            published_rebind = rebound[-1]
+        self.assertTrue(rebound)  # the competing rebind really fired before every joined read
+        self.assertEqual(len(rebound), 3)
+        # Each read pairs the pane the competing rebind committed with that rebind's own session/version.
+        self.assertEqual((snapshot.herdr_pane_id, snapshot.herdr_session, snapshot.binding_version),
+                         (snapshot_rebind, "beta", 2))
         record = records["a"]
         self.assertEqual((record["managed_snapshot"].herdr_pane_id, record["herdr_binding_pane"],
-                          record["herdr_session"]), (record["herdr_binding_pane"],) * 2 + (record["herdr_session"],))
+                          record["herdr_session"], record["binding_version"]),
+                         (record_rebind, record_rebind, "beta", 3))
+        published_pair = (published.herdr_pane_id, published.herdr_session, published.binding_version)
+        self.assertEqual(published_pair, (published_rebind, "beta", 4))
+        with mock.patch("ocx.cli.focus_pane", return_value=(True, "focused")) as focus:
+            self.assertEqual(self.cli("jump", "a")[0], 0)  # jump targets the consistent (pane, session)
+        self.assertEqual((focus.call_args.args[0], focus.call_args.kwargs.get("session")), published_pair[:2])
 
     def test_unreadable_binding_table_fails_closed(self):
         locked = sqlite3.OperationalError("database is locked")
@@ -2180,6 +2219,471 @@ class R3B07UnboundManagedLiveAgentTests(MachineTestCase):
             synced = cli._sync(arguments, emit=False)
         self.assert_blocked_agent_surfaces({t["task_id"]: t for t in synced["tasks"]}["u"])
 
+
+
+# =========================================================================== delta R4 (Codex review 197)
+
+
+class _FakeDetachedHerdr:
+    """A direct Herdr backend: the worker starts detached in alpha/w1:p3 (no exit code)."""
+
+    name = "herdr"
+    launches: list = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def is_available(self):
+        return True
+
+    def launch(self, plan, *, task_id, wait=False, on_launch=None):
+        _FakeDetachedHerdr.launches.append(task_id)
+        if on_launch is not None:
+            on_launch(None)
+        return BackendHandle(backend="herdr", pane_id="w1:p3", session="alpha")
+
+
+class R4B01DetachedWorkerClosureTests(CliLaunchTestCase):
+    """B1: a proven pane closure settles the detached worker's confirmed claim atomically."""
+
+    def setUp(self):
+        super().setUp()
+        _FakeDetachedHerdr.launches = []
+        patcher = mock.patch("ocx.cli.HerdrBackend", _FakeDetachedHerdr)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_herdr(self):
+        return self.cli("run", "a", "--backend", "herdr", "--executor", "claude", "--config-path", str(self.config))
+
+    def close_pane(self):
+        with TaskStateMachine(self.db, self.state) as machine:
+            binding = machine.get_runtime_binding("sample", "a")
+            return machine.observe_runtime(
+                "sample", "a", expected_attempt_id=1, expected_binding_version=int(binding["binding_version"]),
+                herdr_session="alpha", pane_id="w1:p3", observed_health="closed")
+
+    def test_closure_settles_the_claim_and_stop_resume_allows_a_fresh_worker(self):
+        code, _out, err = self.run_herdr()
+        self.assertEqual(code, 0, err)
+        [first] = self.claims()
+        self.assertEqual((first.claim_status, first.outcome), ("confirmed", None))
+        self.assertEqual(self.task("a").herdr_pane_id, "w1:p3")
+        self.assertTrue(self.close_pane().applied)
+        # (a) the confirmed claim is settled by the closure itself.
+        settled = [c for c in self.claims() if c.launch_id == first.launch_id][0]
+        self.assertEqual((settled.claim_status, settled.outcome), ("confirmed", "closed"))
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(list_launch_claim_events(conn, first.launch_id)[-1]["event_kind"], "outcome")
+        self.assertEqual(self.task("a").state, "failed")
+        # (b) the stopped-goal view never counts the dead worker as uncertain.
+        stopped = self.json_cli("goal", "stop", "g1")
+        with TaskStateMachine(self.db, self.state) as machine:
+            execution = machine.list_goals()[0].execution
+        self.assertEqual((execution["already_live"], execution["uncertain"]), (1, 0), stopped)  # b live in w2:p2
+        # (c) after stop -> resume, a fresh worker launch succeeds.
+        self.json_cli("goal", "resume", "g1")
+        code, _out, err = self.run_herdr()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("worker_already_live", err)
+        self.assertEqual(_FakeDetachedHerdr.launches, ["a", "a"])
+        self.assertEqual(self.task("a").state, "running")
+
+
+class R4B01ClaimSettlementTests(MachineTestCase):
+    """B1 (machine level): atomic settlement, legacy fallback, and unknown outcomes kept uncertain."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine.create_goal("g1", "Goal", now_iso=NOW)
+        self.conn = self.machine.connection
+
+    def linked(self, task_id):
+        self.cut(task_id)
+        self.machine.link_task_to_goal("g1", "p", task_id, now_iso=NOW)
+
+    def direct(self, task_id):
+        from ocx.governance import authorize_direct_launch
+
+        return authorize_direct_launch(self.conn, project="p", task_id=task_id, attempt_id=1,
+                                       contract_fingerprint="fp", role="worker", executor="claude",
+                                       claimed_by="t", issued_task_state=self.machine.get_task("p", task_id).state)
+
+    def confirmed_bound(self, task_id, pane):
+        from ocx.governance import confirm_launch_claim
+
+        claim = self.direct(task_id)
+        confirm_launch_claim(self.conn, claim.launch_id, actor="t")
+        self.bind(task_id, "alpha", pane)  # legacy/test setup: no launch_id on the binding
+        return claim
+
+    def close(self, task_id, pane):
+        return self.machine.observe_runtime("p", task_id, expected_attempt_id=1, expected_binding_version=1,
+                                            herdr_session="alpha", pane_id=pane, observed_health="closed")
+
+    def execution(self):
+        self.machine.stop_goal("g1")
+        view = self.machine.list_goals()[0].execution
+        self.machine.resume_goal("g1")
+        return (view["already_live"], view["uncertain"])
+
+    def assertWorkerRefused(self, task_id):
+        with self.assertRaises(GovernanceError) as raised:
+            self.direct(task_id)
+        self.assertEqual(raised.exception.code, "worker_already_live", raised.exception)
+
+    def test_legacy_binding_closure_settles_the_unique_confirmed_claim_and_allows_a_retry(self):
+        self.linked("a")
+        claim = self.confirmed_bound("a", "w1:p3")
+        self.assertEqual(self.execution(), (1, 0))
+        self.assertTrue(self.close("a", "w1:p3").applied)
+        settled = get_launch_claim(self.conn, claim.launch_id)
+        self.assertEqual((settled.claim_status, settled.outcome), ("confirmed", "closed"))
+        self.assertEqual(self.machine.get_task("p", "a").state, "failed")
+        self.assertEqual(self.execution(), (0, 0))
+        self.assertEqual(self.direct("a").claim_status, "claimed")  # a fresh worker is admitted
+
+    def test_settlement_and_closure_commit_together_or_not_at_all(self):
+        self.linked("a")
+        claim = self.confirmed_bound("a", "w1:p3")
+        with mock.patch("ocx.governance._settle_claim_row", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.close("a", "w1:p3")
+        self.assertEqual(self.machine.get_runtime_binding("p", "a")["status"], "active")
+        self.assertEqual(self.machine.get_task("p", "a").state, "running")
+        self.assertIsNone(get_launch_claim(self.conn, claim.launch_id).outcome)
+
+    def test_unknown_outcomes_stay_uncertain_and_keep_blocking(self):
+        from ocx.governance import confirm_launch_claim
+
+        self.linked("crashed")  # claimed, never confirmed or bound (crash after claim)
+        crashed = self.direct("crashed")
+        self.linked("unverified")  # confirmed, no verified closure (no binding at all)
+        unverified = self.direct("unverified")
+        confirm_launch_claim(self.conn, unverified.launch_id, actor="t")
+        self.assertEqual(self.execution(), (0, 2))
+        for task_id in ("crashed", "unverified"):
+            self.assertWorkerRefused(task_id)
+        self.assertEqual((get_launch_claim(self.conn, crashed.launch_id).claim_status,
+                          get_launch_claim(self.conn, crashed.launch_id).outcome), ("claimed", None))
+        self.assertIsNone(get_launch_claim(self.conn, unverified.launch_id).outcome)
+
+    def test_ambiguous_legacy_claims_are_never_guessed(self):
+        self.linked("a")
+        first = self.confirmed_bound("a", "w1:p3")
+        extra = issue_launch_claim(self.conn, project="p", task_id="a", attempt_id=1, contract_fingerprint="fp",
+                                   role="worker", executor="claude")
+        with self.conn:  # a second unresolved confirmed worker claim (forced; never via the fences)
+            self.conn.execute("UPDATE launch_claims SET claim_status = 'confirmed' WHERE launch_id = ?",
+                              (extra.launch_id,))
+        self.assertTrue(self.close("a", "w1:p3").applied)
+        self.assertIsNone(get_launch_claim(self.conn, first.launch_id).outcome)
+        self.assertIsNone(get_launch_claim(self.conn, extra.launch_id).outcome)
+        self.assertWorkerRefused("a")
+
+
+class _FailingBlockingSubprocess:
+    """A blocking subprocess backend: the process starts (on_launch), then the wait fails."""
+
+    name = "subprocess"
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def is_available(self):
+        return True
+
+    def launch(self, plan, *, task_id, wait=False, on_launch=None):
+        if on_launch is not None:
+            on_launch(5151)
+        raise RuntimeError("wait failed")
+
+
+class R4B02BlockingRecoveryFenceTests(CliLaunchTestCase):
+    """B2: a failing blocking launch settles its claim and fails its task in ONE fenced write."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("ocx.cli.SubprocessBackend", _FailingBlockingSubprocess)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.real_transition = TaskStateMachine.transition_task
+        self.seen: dict = {}
+
+    def run_blocking(self, before_recovery):
+        test = self
+
+        def transition(machine, project, task_id, to_state, **kwargs):
+            if to_state == "failed" and str(kwargs.get("source", "")).startswith("exit:") and "fired" not in test.seen:
+                test.seen["fired"] = True
+                before_recovery()
+            return test.real_transition(machine, project, task_id, to_state, **kwargs)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(TaskStateMachine, "transition_task", transition), \
+                redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(RuntimeError):
+            cli.main(["--db", str(self.db), "--state-out", str(self.state), "run", "a", "--backend", "subprocess",
+                      "--executor", "claude", "--wait", "--config-path", str(self.config)])
+        err = stderr.getvalue()
+        self.assertTrue(self.seen.get("fired"), err)
+        return 1, err
+
+    def old_claim(self):
+        return [c for c in self.claims() if c.claimed_by == "cli:run:subprocess"][0]
+
+    def test_interleaved_governed_herdr_replacement_never_starts_while_recovery_is_pending(self):
+        from ocx.governance import authorize_direct_launch, confirm_launch_claim
+
+        def replacement():
+            # Codex's interleaving: a confirmed Herdr replacement launch between the failure and recovery.
+            with _other(self.db, self.state) as other:
+                try:
+                    claim = authorize_direct_launch(
+                        other.connection, project="sample", task_id="a", attempt_id=1, contract_fingerprint="fp",
+                        role="worker", executor="claude", claimed_by="replacement", issued_task_state="running")
+                except GovernanceError as error:
+                    self.seen["replacement"] = error.code
+                    return
+                confirm_launch_claim(other.connection, claim.launch_id, actor="replacement")
+                other.transition_task("sample", "a", "running", source="run:herdr", herdr_pane_id="w1:p5",
+                                      herdr_session="alpha", herdr_state="working", rebind=True, publish=False)
+                self.seen["replacement"] = claim.launch_id
+
+        code, err = self.run_blocking(replacement)
+        self.assertEqual(code, 1)
+        replaced = self.seen["replacement"]
+        a = self.task("a")
+        if replaced != "worker_already_live":
+            # Whatever happened, the old recovery must never fail the replacement or its binding.
+            self.assertEqual((a.state, a.herdr_pane_id), ("running", "w1:p5"), err)
+        # The old claim is still unresolved while recovery runs: the replacement is refused.
+        self.assertEqual(replaced, "worker_already_live")
+        self.assertEqual((a.state, self.old_claim().outcome), ("failed", "error"))
+
+    def test_forced_replacement_owner_is_never_failed_and_only_the_old_claim_settles(self):
+        def forced_replacement():
+            with _other(self.db, self.state) as other:
+                rogue = issue_launch_claim(other.connection, project="sample", task_id="a", attempt_id=1,
+                                           contract_fingerprint="fp", role="worker", executor="claude")
+                with other.connection:
+                    other.connection.execute("UPDATE launch_claims SET claim_status = 'confirmed', claimed_by = "
+                                             "'replacement' WHERE launch_id = ?", (rogue.launch_id,))
+                other.transition_task("sample", "a", "running", source="run:herdr", herdr_pane_id="w1:p5",
+                                      herdr_session="alpha", herdr_state="working", rebind=True, publish=False)
+                self.seen["binding"] = other.get_runtime_binding("sample", "a")
+
+        code, err = self.run_blocking(forced_replacement)
+        self.assertEqual(code, 1)
+        a = self.task("a")
+        self.assertEqual((a.state, a.herdr_pane_id), ("running", "w1:p5"), err)
+        with TaskStateMachine(self.db, self.state) as machine:
+            binding = machine.get_runtime_binding("sample", "a")
+        self.assertEqual(binding, self.seen["binding"])  # the replacement's binding is untouched
+        self.assertEqual(binding["status"], "active")
+        self.assertEqual(self.old_claim().outcome, "error")
+        replacement = [c for c in self.claims() if c.claimed_by == "replacement"][0]
+        self.assertEqual((replacement.claim_status, replacement.outcome), ("confirmed", None))
+
+    def test_normal_recovery_settles_the_claim_and_fails_the_task_in_one_transaction(self):
+        def observe():
+            with _other(self.db, self.state) as other:
+                self.seen["before"] = (other.get_task("sample", "a").state,
+                                       get_launch_claim(other.connection, self.old_claim().launch_id).outcome)
+
+        code, _err = self.run_blocking(observe)
+        self.assertEqual(code, 1)
+        # Immediately before the recovery write, neither the claim outcome nor the failure is committed...
+        self.assertEqual(self.seen["before"], ("running", None))
+        # ...and afterwards both are, with the claim settled inside the task's failure transaction.
+        self.assertEqual((self.task("a").state, self.old_claim().outcome), ("failed", "error"))
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(list_launch_claim_events(conn, self.old_claim().launch_id)[-1]["event_kind"], "outcome")
+
+
+class R4B03RetainedPaneReopenTests(MachineTestCase):
+    """B3: reopening an archived task onto its retained pane starts a new binding version."""
+
+    def test_reopen_with_session_only_renews_the_retained_pane_binding(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        self.assertEqual(self.machine.get_runtime_binding("p", "t")["binding_version"], 1)
+        self.machine.transition_task("p", "t", "archived", source="test", reason="archived early")
+        self.assertEqual(self.machine.get_task("p", "t").herdr_pane_id, "w1:p3")  # the pane is retained
+        self.machine.reopen_task("p", "t", to_state="running", herdr_session="alpha")
+        binding = self.machine.get_runtime_binding("p", "t")
+        self.assertEqual((binding["herdr_session"], binding["pane_id"], binding["binding_version"]),
+                         ("alpha", "w1:p3", 2))
+        stale = self.machine.observe_runtime("p", "t", expected_attempt_id=1, expected_binding_version=1,
+                                             herdr_session="alpha", pane_id="w1:p3", observed_health="closed")
+        self.assertEqual((stale.applied, stale.reason), (False, "stale_binding_version"))
+        self.assertEqual(self.machine.get_task("p", "t").state, "running")
+
+    def test_reopen_without_session_also_renews_the_retained_pane_binding(self):
+        self.cut("t")
+        self.bind("t", "alpha", "w1:p3")
+        self.machine.transition_task("p", "t", "archived", source="test", reason="archived early")
+        self.machine.reopen_task("p", "t", to_state="running")
+        binding = self.machine.get_runtime_binding("p", "t")
+        self.assertEqual((binding["herdr_session"], binding["binding_version"]), ("alpha", 2))
+
+
+class R4B04StaleSnapshotTargetTests(CliLaunchTestCase):
+    """B4: a stale state.json never targets a pane SQLite has reassigned."""
+
+    def setUp(self):
+        super().setUp()
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.transition_task("sample", "a", "running", source="run:herdr", herdr_pane_id="w1:p3",
+                                    herdr_session="alpha", herdr_state="working")
+        self.assertEqual({t["task_id"]: t.get("herdr_pane_id") for t in json.loads(self.state.read_text())["tasks"]},
+                         {"a": "w1:p3", "b": "w2:p2"})
+
+    def transfer(self):
+        # Task b takes alpha/w1:p3 from a; state.json is NOT republished (still shows a on w1:p3).
+        with _other(self.db, self.state) as other:
+            other.transition_task("sample", "b", "running", source="run:herdr", herdr_pane_id="w1:p3",
+                                  herdr_session="alpha", rebind=True, publish=False)
+
+    def test_transfer_between_find_task_and_the_joined_read_targets_no_pane(self):
+        real_find = TaskStateMachine.find_task
+        fired: list = []
+
+        def find_then_transfer(machine, *args, **kwargs):
+            task = real_find(machine, *args, **kwargs)
+            if not fired:
+                fired.append(True)
+                self.transfer()
+            return task
+
+        with mock.patch.object(TaskStateMachine, "find_task", find_then_transfer):
+            pane, session, error = cli._resolve_task_runtime_address(
+                argparse.Namespace(db=self.db, state_out=self.state, task_id="a", project="sample"))
+        self.assertTrue(fired)
+        self.assertEqual((pane, session), (None, None))
+        self.assertIn("lost its Herdr pane", error)
+        for argv, target in ((("tell", "a", "hello", "--project", "sample"), "send_agent_prompt"),
+                             (("logs", "a", "--project", "sample"), "read_agent_output"),
+                             (("jump", "a"), "focus_pane")):
+            with self.subTest(command=argv[0]), mock.patch(f"ocx.cli.{target}", return_value=(True, "ok\n")) as called:
+                code, _out, err = self.cli(*argv)
+                self.assertEqual(code, 1, err)
+                called.assert_not_called()  # never b's pane
+
+    def test_unbound_task_never_targets_a_snapshot_pane_another_task_owns(self):
+        with TaskStateMachine(self.db, self.state) as machine:
+            machine.create_task(build_contract(
+                task_id="u", project="sample", repo_root=self.repo, worktree=self.repo / "u", goal="g",
+                base_ref="main", tier=2, allowed_paths=("module.py",), acceptance_cmd="true", executor="claude"))
+            machine.publish_state()
+        state = json.loads(self.state.read_text())
+        [stale] = [t for t in state["tasks"] if t["task_id"] == "u"]
+        stale.update(herdr_pane_id="w2:p2", herdr_session="work")
+        self.state.write_text(json.dumps(state))  # a stale overlay naming b's pane for u
+        pane, session, error = cli._resolve_task_runtime_address(
+            argparse.Namespace(db=self.db, state_out=self.state, task_id="u", project="sample"))
+        self.assertEqual((pane, session), (None, None))
+        self.assertIn("now belongs to sample/b", error)
+        stale.update(herdr_pane_id="w7:p7")  # a pane no task owns: the live overlay stands
+        self.state.write_text(json.dumps(state))
+        pane, session, error = cli._resolve_task_runtime_address(
+            argparse.Namespace(db=self.db, state_out=self.state, task_id="u", project="sample"))
+        self.assertEqual((pane, session, error), ("w7:p7", "work", None))
+
+
+class R4B05SyncOwnershipTests(MachineTestCase):
+    """B5: sync matching uses raw binding ownership, never the stripped public snapshot fields."""
+
+    SHARED = "/work/p/.claude/worktrees/owner"
+    LEGACY = "/work/p/.claude/worktrees/leg"
+
+    def sync(self, agents):
+        logs = self.root / "logs"
+        logs.mkdir(exist_ok=True)
+        arguments = argparse.Namespace(db=self.db, logs_dir=logs, state_out=self.root / "sync.json", json=False)
+        with mock.patch("ocx.cli.list_herdr_agents", return_value=list(agents)), \
+                mock.patch("ocx.cli.sync_token_logs", return_value=None):
+            synced = cli._sync(arguments, emit=False)
+        return {(t["project"], t["task_id"]): t for t in synced["tasks"]}
+
+    def reconcile(self, agents):
+        snapshot = reconcile_state([], agents, now_iso=NOW, path_exists=lambda _path: True,
+                                   managed_records=self.machine.managed_sync_records(now_iso=NOW))
+        return {(t.project, t.task_id): t.to_dict() for t in snapshot.tasks}
+
+    def test_superseded_task_never_acquires_a_live_only_agent_through_its_former_worktree(self):
+        self.machine.create_task(_contract("a", worktree=self.SHARED), now_iso=NOW)
+        self.bind("a", "alpha", "w1:p3")
+        self.cut("other")
+        self.bind("other", "alpha", "w1:p3")  # takes the pane: a's binding is superseded
+        self.assertEqual(self.machine.get_runtime_binding("p", "a", include_inactive=True)["status"], "superseded")
+        blocked = _agent("w2:p9", self.SHARED, "beta", status="blocked")
+        for tasks in (self.reconcile([blocked]), self.sync([blocked])):
+            a = tasks[("p", "a")]
+            self.assertEqual((a.get("herdr_pane_id"), a.get("herdr_agent"), a["state"]), (None, None, "running"))
+            owner = tasks[("p", "owner")]  # the live-only owner is never suppressed
+            self.assertEqual((owner["herdr_pane_id"], owner["state"]), ("w2:p9", "needs_you"))
+
+    def test_sessionless_active_binding_matches_only_its_exact_pane(self):
+        self.machine.create_task(_contract("leg", worktree=self.LEGACY), now_iso=NOW)
+        self.machine.transition_task("p", "leg", "running", source="run:herdr", herdr_pane_id="w2:p3",
+                                     herdr_state="working")
+        binding = self.machine.get_runtime_binding("p", "leg")
+        self.assertEqual((binding["herdr_session"], binding["pane_id"], binding["status"]), ("", "w2:p3", "active"))
+        unrelated = HerdrAgent(pane_id="w9:p5", agent="codex", agent_status="blocked", cwd=self.LEGACY, session="")
+        for tasks in (self.reconcile([unrelated]), self.sync([unrelated])):
+            leg = tasks[("p", "leg")]
+            self.assertEqual((leg["herdr_pane_id"], leg["state"]), ("w2:p3", "running"))
+            self.assertNotEqual(leg.get("herdr_agent"), "codex")
+        exact = HerdrAgent(pane_id="w2:p3", agent="claude", agent_status="working", cwd=self.LEGACY, session="")
+        leg = self.reconcile([unrelated, exact])[("p", "leg")]
+        self.assertEqual((leg["herdr_pane_id"], leg["herdr_agent"]), ("w2:p3", "claude"))
+
+
+class R4B06FailedBeforeBlockedTests(MachineTestCase):
+    """B6: a blocked agent never overrides a failed managed task (legacy `failed_before_blocked`)."""
+
+    WORKTREE = "/work/p/.claude/worktrees/f"
+
+    def setUp(self):
+        super().setUp()
+        self.machine.create_task(_contract("f", worktree=self.WORKTREE), now_iso=NOW)
+        self.machine.transition_task("p", "f", "running", source="run:subprocess")
+        self.machine.transition_task("p", "f", "failed", source="exit:subprocess", reason="worker exited with code 7")
+        self.agent = HerdrAgent(pane_id="w3:p1", agent="claude", agent_status="blocked", cwd=self.WORKTREE,
+                                session="work")
+        self.published = {t.task_id: t for t in self.machine.publish_state(now_iso=NOW).tasks}["f"]
+        self.assertEqual(self.published.state, "failed")
+
+    def assert_failure_kept(self, task):
+        self.assertEqual((task["state"], task["summary"]), ("failed", self.published.summary))
+
+    def test_reconcile_state_keeps_the_failure_and_its_summary(self):
+        snapshot = reconcile_state([], [self.agent], now_iso=NOW, path_exists=lambda _path: True,
+                                   managed_records=self.machine.managed_sync_records(now_iso=NOW))
+        self.assert_failure_kept({t.task_id: t.to_dict() for t in snapshot.tasks}["f"])
+        self.assertEqual((snapshot.counts["failed"], snapshot.counts["needs_you"]), (1, 0))
+        legacy = reconcile_state([_record("f", self.WORKTREE, latest_dispatch_event="exit",
+                                          latest_dispatch_exit_code=7)],
+                                 [self.agent], now_iso=NOW, path_exists=lambda _path: True)
+        self.assertEqual(legacy.tasks[0].state, "failed")  # the legacy precedence the overlay matches
+
+    def test_sync_keeps_the_failure_and_its_summary(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        arguments = argparse.Namespace(db=self.db, logs_dir=logs, state_out=self.root / "sync.json", json=False)
+        with mock.patch("ocx.cli.list_herdr_agents", return_value=[self.agent]), \
+                mock.patch("ocx.cli.sync_token_logs", return_value=None):
+            synced = cli._sync(arguments, emit=False)
+        self.assert_failure_kept({t["task_id"]: t for t in synced["tasks"]}["f"])
+
+    def test_running_task_still_surfaces_the_blocked_agent(self):
+        self.machine.create_task(_contract("r", worktree="/work/p/.claude/worktrees/r"), now_iso=NOW)
+        self.machine.transition_task("p", "r", "running", source="run:subprocess")
+        agent = HerdrAgent(pane_id="w3:p2", agent="claude", agent_status="blocked",
+                           cwd="/work/p/.claude/worktrees/r", session="work")
+        snapshot = reconcile_state([], [agent], now_iso=NOW, path_exists=lambda _path: True,
+                                   managed_records=self.machine.managed_sync_records(now_iso=NOW))
+        self.assertEqual({t.task_id: t.state for t in snapshot.tasks}["r"], "needs_you")
 
 if __name__ == "__main__":
     unittest.main()
