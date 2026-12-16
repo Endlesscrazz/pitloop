@@ -1754,6 +1754,22 @@ def acquire_review_admission_lock(
     return owner
 
 
+def is_review_admission_lock_held(conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> bool:
+    """True iff `owner` still holds the admission row for (project, task).
+
+    An amendment revokes the row; a revoked holder must fail closed rather than adopt the
+    amended contract. Any read failure is treated as "not held" (fail closed).
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM mcp_review_locks WHERE project = ? AND task_id = ? AND owner = ?",
+            (project, task_id, owner),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def _delete_review_lock_row(conn: sqlite3.Connection, project: str, task_id: str, owner: str) -> None:
     with conn:
         conn.execute(
