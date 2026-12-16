@@ -147,12 +147,17 @@ def _profiles_from_raw(raw: Mapping[str, Any], home: Path) -> tuple[str | None, 
     return default_name, profiles
 
 
-def load_workspace_profiles(path: Path | None = None) -> tuple[str | None, dict[str, WorkspaceProfile]]:
-    """Return (default_profile, profiles_by_name); (None, {}) when the registry file is absent."""
+def load_workspace_profiles(
+    path: Path | None = None, *, home_dir: Path | None = None,
+) -> tuple[str | None, dict[str, WorkspaceProfile]]:
+    """Return (default_profile, profiles_by_name); (None, {}) when the registry file is absent.
+
+    home_dir anchors the default per-profile paths (default: the current user's home).
+    """
     source = default_profiles_registry_path() if path is None else Path(path)
     if not source.is_file():
         return None, {}
-    return _profiles_from_raw(_read_registry_raw(source), Path.home())
+    return _profiles_from_raw(_read_registry_raw(source), Path.home() if home_dir is None else Path(home_dir))
 
 
 def _resolved(value: Path | str) -> Path:
@@ -386,6 +391,48 @@ def _add_locked(
         "created_files": created,
         "backup_path": str(backup) if backup is not None else None,
         "undo_command": f"pitloop profile remove {name}",
+    }
+
+
+def register_migrated_profile(
+    name: str,
+    *,
+    paths: Mapping[str, Path | str],
+    profiles_path: Path,
+    match_paths: list[str] | tuple[str, ...] = (),
+    make_default: bool | None = None,
+) -> dict[str, Any]:
+    """Atomically register a profile whose files a migration already placed (the reader switch).
+
+    Every path key is written explicitly. An existing name is refused, and other profiles' entries
+    are carried over unchanged. make_default=None makes the profile the default only when the
+    registry has no default yet, so readers that used the legacy fallback move to it.
+    """
+    _validate_name(name)
+    missing = [key for key in _PATH_KEYS if key not in paths]
+    if missing:
+        raise ValueError(f"register_migrated_profile needs every path key; missing {missing[0]}")
+    target = Path(profiles_path)
+    with _registry_lock(target):
+        raw = _read_registry_raw(target)
+        tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
+        if name in tables:
+            raise ValueError(f"Workspace profile {name!r} already exists; a migration never replaces it")
+        tables[name] = {"match_paths": [str(item) for item in match_paths], **{key: str(paths[key]) for key in _PATH_KEYS}}
+        default_name = raw.get("default_profile")
+        became_default = bool(make_default) or (make_default is None and not default_name)
+        if became_default:
+            default_name = name
+        new_raw: dict[str, Any] = {"profiles": tables}
+        if default_name:
+            new_raw["default_profile"] = default_name
+        _profiles_from_raw(new_raw, Path.home())  # validate before the write
+        backup = _write_registry(target, new_raw)
+    return {
+        "profile": name,
+        "profiles_path": str(target),
+        "is_default": became_default,
+        "backup_path": str(backup) if backup is not None else None,
     }
 
 

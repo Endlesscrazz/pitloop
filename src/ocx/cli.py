@@ -1176,6 +1176,20 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             p_remove.add_argument("name", help="Profile name")
             p_remove.add_argument("--purge", action="store_true", help="Also delete the profile's config, data, and cache files")
             p_remove.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_migrate = profile_sub.add_parser(
+                "migrate",
+                help="Preview (default, read-only) or apply a single-profile migration of the legacy OCX store into a Pitloop profile",
+            )
+            p_migrate.add_argument("--profile", dest="migrate_source", default=None, metavar="NAME",
+                                   help="Source store: 'ocx' (legacy OCX store, the default) or a registered profile name")
+            p_migrate.add_argument("--target-profile", dest="target_profile", default=None, metavar="NAME",
+                                   help="Destination Pitloop profile (default: 'default'); must not exist yet")
+            migrate_mode = p_migrate.add_mutually_exclusive_group()
+            migrate_mode.add_argument("--preview", action="store_true", help="Report the plan without writing anything (default)")
+            migrate_mode.add_argument("--apply", action="store_true", help="Back up, stage, verify parity, and switch one profile")
+            p_migrate.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Home directory to migrate (default: current user)")
+            p_migrate.add_argument("--json", action="store_true", help="Print JSON only on stdout")
         elif name == "loop":
             loop_sub = command.add_subparsers(dest="loop_action", required=True)
 
@@ -8028,8 +8042,40 @@ def _profile_install_summary(result: dict[str, Any]) -> None:
         print(f"  [template_only] {rel} · source template; not compiled into runtime config")
 
 
+def _profile_migrate(arguments: argparse.Namespace) -> int:
+    from .profile_migration import preview_profile_migration, render_preview_text, upgrade_profile
+
+    source = arguments.migrate_source or getattr(arguments, "workspace_profile", None)
+    if arguments.apply:
+        result = upgrade_profile(
+            target_profile=arguments.target_profile or "default", source=source, home_dir=arguments.home_dir,
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"Profile migrate [apply] · status={result['status']} · target={result['target_profile']}")
+            for item in result.get("blockers", []):
+                print(f"  [blocker ] {item['kind']}: {item['detail']}")
+            for name in result.get("mismatches", []):
+                print(f"  [mismatch] {name}")
+            if result["status"] == "completed":
+                print(f"  [db      ] {result['profile']['db_path']}")
+                print(f"  [manifest] {result['manifest_path']}")
+                print(f"  [fenced  ] legacy store rejects writes · sentinel {result['sentinel']}")
+            for item in result.get("unmanaged_items", []):
+                print(f"  [left    ] {item['kind']}: {item['path']} (your decision)")
+        return 0 if result["status"] == "completed" else 1
+    report = preview_profile_migration(
+        home_dir=arguments.home_dir, source=source, target_profile=arguments.target_profile,
+    )
+    print(json.dumps(report, ensure_ascii=False) if arguments.json else render_preview_text(report))
+    return 0
+
+
 def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
+    if action == "migrate":
+        return _profile_migrate(arguments)
     if action in ("add", "list", "which", "remove"):
         return _workspace_profile_action(arguments)
     if action == "presets":
@@ -10016,7 +10062,7 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     active_wp = None
     try:
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
-            "add", "list", "which", "remove", "presets",
+            "add", "list", "which", "remove", "presets", "migrate",
         )
         if arguments.command != "mcp" and not manages_registry:
             if arguments.command == "cut" and getattr(arguments, "repo", None):
