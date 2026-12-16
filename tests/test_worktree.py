@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from ocx.worktree import (
-    WorktreeError, check_remote_branch_deletable, create_worktree, default_worktree_path,
-    delete_remote_branch, is_branch_merged, is_worktree_dirty, list_worktrees,
+    WorktreeError, check_remote_branch_deletable, check_worktree_removable, create_worktree, default_worktree_path,
+    delete_remote_branch, is_branch_merged, is_branch_tree_merged, is_worktree_dirty, list_worktrees,
     remove_worktree, resolve_ref_sha, resolve_repo_root,
 )
 
@@ -213,6 +213,75 @@ class WorktreeTests(unittest.TestCase):
         summary = remove_worktree(self.root, worktree)
         self.assertEqual(summary, {"removed_worktree": True, "deleted_branch": False, "branch": None})
         self.assertEqual(resolve_ref_sha(self.root, branch), resolve_ref_sha(self.root))
+
+    def _recut_fixture(self):
+        """v1 and a tree-equal v2 re-cut; v2 merges into main (fast-forward), then main moves further ahead."""
+        wt1, branch1, _ = create_worktree(self.root, "task-v1")
+        wt2, branch2, _ = create_worktree(self.root, "task-v2")
+        for worktree, message in ((wt1, "v1 attempt"), (wt2, "v2 re-cut")):
+            (worktree / "feature.txt").write_text("feature\n", encoding="utf-8")
+            self.git("add", "feature.txt", cwd=worktree)
+            self.git("commit", "-m", message, cwd=worktree)
+        self.assertNotEqual(resolve_ref_sha(self.root, branch1), resolve_ref_sha(self.root, branch2))
+        self.git("merge", "--ff-only", branch2)
+        return wt1, branch1, wt2, branch2
+
+    def _advance_main(self):
+        (self.root / "later.txt").write_text("later\n", encoding="utf-8")
+        self.git("add", "later.txt")
+        self.git("commit", "-m", "later work on main")
+
+    def test_tree_equal_recut_is_tree_merged_even_after_base_moves_on(self):
+        _wt1, branch1, _wt2, _branch2 = self._recut_fixture()
+        self.assertFalse(is_branch_merged(self.root, branch1, "main"))
+        self.assertTrue(is_branch_tree_merged(self.root, branch1, "main"))  # base tip tree equals branch tree
+        self._advance_main()
+        self.assertFalse(is_branch_merged(self.root, branch1, "main"))
+        self.assertTrue(is_branch_tree_merged(self.root, branch1, "main"))  # superseded commit is mid-range
+
+    def test_check_and_remove_accept_tree_equal_recut_without_force(self):
+        wt1, branch1, _wt2, _branch2 = self._recut_fixture()
+        self._advance_main()
+        checked = check_worktree_removable(self.root, wt1, branch=branch1, base_ref="main")
+        self.assertTrue(checked["merged"])
+        self.assertTrue(checked["merged_via_tree_match"])
+        summary = remove_worktree(self.root, wt1, branch=branch1, base_ref="main")
+        self.assertTrue(summary["removed_worktree"])
+        self.assertTrue(summary["deleted_branch"])
+        self.assertFalse(wt1.exists())
+        self.assertNotEqual(self.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch1}", check=False).returncode, 0)
+
+    def test_strict_base_ref_still_accepts_tree_equal_recut(self):
+        wt1, branch1, _wt2, _branch2 = self._recut_fixture()
+        self._advance_main()
+        summary = remove_worktree(self.root, wt1, branch=branch1, base_ref="main", strict_base_ref=True)
+        self.assertTrue(summary["deleted_branch"])
+
+    def test_different_tree_is_refused_without_force(self):
+        _wt1, _branch1, _wt2, _branch2 = self._recut_fixture()
+        wt3, branch3, _ = create_worktree(self.root, "task-v3")
+        (wt3 / "feature.txt").write_text("different\n", encoding="utf-8")
+        self.git("add", "feature.txt", cwd=wt3)
+        self.git("commit", "-m", "different content", cwd=wt3)
+        self._advance_main()
+        self.assertFalse(is_branch_tree_merged(self.root, branch3, "main"))
+        with self.assertRaises(WorktreeError) as caught:
+            remove_worktree(self.root, wt3, branch=branch3, base_ref="main")
+        self.assertIn("not merged", str(caught.exception))
+        self.assertTrue(wt3.exists())
+        self.assertEqual(self.git("rev-parse", "--verify", f"refs/heads/{branch3}").returncode, 0)
+
+    def test_unrelated_history_with_identical_tree_fails_closed(self):
+        self._recut_fixture()
+        main_tree = self.git("rev-parse", "main^{tree}").stdout.strip()
+        orphan = self.git("commit-tree", main_tree, "-m", "unrelated root").stdout.strip()
+        self.git("branch", "ocx/unrelated", orphan)
+        self.assertEqual(self.git("rev-parse", "ocx/unrelated^{tree}").stdout.strip(), main_tree)
+        self.assertFalse(is_branch_merged(self.root, "ocx/unrelated", "main"))
+        self.assertFalse(is_branch_tree_merged(self.root, "ocx/unrelated", "main"))
+        with self.assertRaises(WorktreeError):
+            remove_worktree(self.root, self.root.parent / "absent-worktree", branch="ocx/unrelated", base_ref="main")
+        self.assertEqual(self.git("rev-parse", "--verify", "refs/heads/ocx/unrelated").returncode, 0)
 
 
 class RemoteBranchDeleteTests(unittest.TestCase):
