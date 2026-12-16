@@ -36,6 +36,10 @@ DEFAULT_MAX_DIFF_CHARS = 400_000
 AUTO_COMPACT_THRESHOLD_CHARS = 120_000
 _MAX_REVIEW_RULES_CHARS = 20_000
 _VALID_FINDING_ACTIONS = frozenset({"fix", "ask", "no_action"})
+# Headless agy cannot prompt for shell-command confirmation: it auto-denies the
+# command and aborts the turn with an empty response. Denying commands via settings
+# returns a normal tool error to the model so it can finish a read-only review.
+_AGY_READONLY_SETTINGS = '{"permissions":{"deny":["command(*)"]}}'
 
 
 def default_max_rounds_for_tier(tier: int) -> int:
@@ -685,11 +689,14 @@ def build_critic_command(
         base = ["gemini", "--output-format", "json", "--approval-mode", "plan", *model_args]
         return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer == "agy":
+        # agy's -p/--print/--prompt takes a string value, so never pass a bare -p.
+        # Piped stdin works without it; otherwise bind the prompt with --prompt=.
         base = [
-            "agy", "-p", "--output-format", "json", "--mode", "plan",
+            "agy", "--output-format", "json", "--mode", "plan",
             *model_args, "--effort", "high",
+            "--settings", _AGY_READONLY_SETTINGS,
         ]
-        return base if use_stdin else [*base, prompt]
+        return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer in registry:
         spec = registry[reviewer]
         if not spec.critic_argv_template:

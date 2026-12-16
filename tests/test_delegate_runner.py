@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -93,12 +94,31 @@ class BuildDelegateCommandTests(unittest.TestCase):
         self.assertEqual(argv, ["gemini", "--approval-mode", "plan", "-m", plan.model, "--prompt=Extract exports"])
 
     def test_agy_argv(self) -> None:
-        plan = resolve_delegation("research", harness="agy")
+        plan = replace(resolve_delegation("research", harness="agy"), model="flash")
         argv = build_delegate_command(plan, "Trace module graph")
         self.assertEqual(
             argv,
-            ["agy", "-p", "--mode", "plan", "--model", plan.model, "--effort", plan.effort, "--", "Trace module graph"],
+            ["agy", "--mode", "plan", "--model", "flash", "--effort", plan.effort,
+             "--settings", '{"permissions":{"deny":["command(*)"]}}', "--prompt=Trace module graph"],
         )
+        self.assertNotIn("-p", argv)
+
+    def test_agy_argv_omits_model_for_auto(self) -> None:
+        plan = replace(resolve_delegation("research", harness="agy"), model="auto")
+        argv = build_delegate_command(plan, "Trace module graph")
+        self.assertEqual(
+            argv, ["agy", "--mode", "plan", "--effort", plan.effort,
+                   "--settings", '{"permissions":{"deny":["command(*)"]}}', "--prompt=Trace module graph"],
+        )
+
+    def test_agy_argv_prompt_starting_with_dashes_stays_bound_to_prompt_flag(self) -> None:
+        plan = replace(resolve_delegation("research", harness="agy"), model="flash")
+        argv = build_delegate_command(plan, "--output-format json")
+        self.assertEqual(argv[-1], "--prompt=--output-format json")
+        self.assertIn(["--settings", '{"permissions":{"deny":["command(*)"]}}'],
+                      [argv[i:i+2] for i in range(len(argv) - 1)])
+        self.assertNotIn("--output-format json", argv)
+        self.assertNotIn("-p", argv)
 
     def test_unsupported_harness_fails_closed(self) -> None:
         fake_plan = DelegationPlan(
