@@ -33,6 +33,9 @@ _FINAL_DELIVERY_REASONS = {
     "acted": "action_recorded", "ambiguous": "outcome_unverified", "expired": "deadline_expired",
     "failed": "attempts_exhausted", "unresolved": "binding_unresolved",
 }
+# Lifecycle event kinds that prove the recipient held the message, including the kinds that the
+# legacy push queue wrote. `legacy_record:*` kinds are self-reported and are not receipt evidence.
+_RECEIPT_EVENT_KINDS = ("receipt_confirmed", "acknowledgement", "acknowledged", "proposed_action", "useful_action")
 
 
 class DeliveryRefused(ValueError):
@@ -785,7 +788,8 @@ class PlannerInbox(_Store):
                 (self.profile, project, project, delivery_id, delivery_id),
             ):
                 action = self._action(cursor, *self._logical(row))
-                status, reason = self._derive(row, now, action is not None and action["action_at"] is not None)
+                status, reason = self._derive(row, now, action is not None and action["action_at"] is not None,
+                                              self._receipted(cursor, row))
                 final = status in _FINAL_DELIVERY_REASONS
                 items.append(self._public(row) | {
                     "status": status, "reason": reason, "outstanding": not final,
@@ -850,7 +854,8 @@ class PlannerInbox(_Store):
             self._close_claim(cursor, row, current, None, "lease_closed_after_outcome", now)
             return current, _FINAL_DELIVERY_REASONS[current], "closed"
         action = self._action(cursor, *self._logical(row))
-        status, reason = self._derive(row, now, action is not None and action["action_at"] is not None)
+        status, reason = self._derive(row, now, action is not None and action["action_at"] is not None,
+                                      self._receipted(cursor, row))
         if status == current and row["claim_token"] is None:
             return None
         if current != "pending":
@@ -914,17 +919,36 @@ class PlannerInbox(_Store):
     def _lease_live(row, now) -> bool:
         return row["lease_expires_at"] is not None and row["lease_expires_at"] > now
 
+    @staticmethod
+    def _receipted(cursor, row) -> bool:
+        """Return True when any durable record shows a confirmed receipt for this delivery.
+
+        The current status alone is not enough: a row inherited from an older version can be
+        `claimed` or `pending` again after an earlier attempt confirmed receipt. Sources: any claim
+        attempt with `receipt_confirmed_at`, the queue `delivered_at`, and a kept receipt event.
+        """
+        if row["delivered_at"] is not None:
+            return True
+        return cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM planner_delivery_claim_attempts WHERE delivery_id=? "
+            "AND receipt_confirmed_at IS NOT NULL) OR EXISTS (SELECT 1 FROM planner_delivery_events "
+            f"WHERE delivery_id=? AND kind IN ({', '.join('?' for _ in _RECEIPT_EVENT_KINDS)}))",
+            (row["delivery_id"], row["delivery_id"], *_RECEIPT_EVENT_KINDS),
+        ).fetchone()[0] == 1
+
     @classmethod
-    def _derive(cls, row, now, acted: bool) -> tuple[str, str]:
+    def _derive(cls, row, now, acted: bool, receipted: bool = False) -> tuple[str, str]:
         """Return the true (status, reason) of a row at `now`, from the stored facts.
 
-        `acted` means an action is stored for the row's `logical_request_key`. A lease never
-        outlives the deadline. Rules, in order (CP07):
+        `acted` means an action is stored for the row's `logical_request_key`. `receipted` means
+        some durable record (see `_receipted`) shows an earlier confirmed receipt, whatever the
+        current status is. A lease never outlives the deadline. Rules, in order (CP07):
         - a final status stays; a live lease belongs to its claimant;
         - a lapsed claim with a stored action: `acted`, and the action is never repeated;
         - a passed deadline: `expired`, also after a receipt or an acknowledgement (that
           evidence stays in the attempt and action rows);
-        - a lapsed claim after a confirmed receipt: `ambiguous`, never re-claimed, because the
+        - a lapsed claim after a confirmed receipt (in this or any earlier attempt), or a pending
+          item with an earlier confirmed receipt: `ambiguous`, never re-claimed, because the
           recipient may have acted without a record and a replay could repeat the effect;
         - a lapsed claim before receipt: `pending` again (`lease_expired`) while attempts
           remain, else `failed`;
@@ -939,13 +963,14 @@ class PlannerInbox(_Store):
             return status, "leased"
         expired = row["expires_at"] <= now
         exhausted = row["attempts"] >= row["max_attempts"]
-        if status == "pending" and not (expired or exhausted):
+        receipted = receipted or status in ("receipt_confirmed", "acked")
+        if status == "pending" and not (expired or exhausted or receipted):
             return "pending", "lease_expired" if row["attempts"] else "awaiting_claim"
         if acted:
             return "acted", "logical_action_recorded"
         if expired:
             return "expired", _FINAL_DELIVERY_REASONS["expired"]
-        if status in ("receipt_confirmed", "acked"):
+        if receipted:
             return "ambiguous", "died_after_receipt"
         if exhausted:
             return "failed", _FINAL_DELIVERY_REASONS["failed"]

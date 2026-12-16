@@ -313,6 +313,140 @@ class CrashRecoveryTests(ReconcileTestCase):
         self.assertEqual((second["changes"], sum(second["counts"].values())), ([], 0))
 
 
+
+class InheritedReceiptHistoryTests(ReconcileTestCase):
+    """R2 blocker: a pre-upgrade re-claim after an earlier confirmed receipt is never replayed."""
+
+    # Each source alone must count as receipt evidence; `None` is the control without evidence.
+    SOURCES = ("attempt", "delivered_at", "event:receipt_confirmed", "event:acknowledgement")
+
+    def inherit(self, event, *, max_attempts, source="attempt", status="claimed"):
+        """Build the state an older version left: attempt 1 confirmed receipt, then lapsed, and
+        attempt 2 re-claimed the item (or it went back to `pending`) without a receipt."""
+        delivery_id = self.put(event, ttl_sec=600, max_attempts=max_attempts)
+        _, first = self.claimed(lease_ttl=30)
+        self.inbox.confirm_receipt(delivery_id, **first)
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "UPDATE planner_delivery_claim_attempts SET outcome='lease_expired', reconciled_at=?, "
+                "reason='died_before_receipt' WHERE delivery_id=?", (T0 + 30, delivery_id))
+            claimed = status == "claimed"
+            connection.execute(
+                "UPDATE planner_delivery_queue SET status=?, attempts=2, claim_token=?, claimed_at=?, "
+                "lease_expires_at=? WHERE delivery_id=?",
+                (status, f"t2-{event}" if claimed else None, T0 + 31, T0 + 61 if claimed else None, delivery_id))
+            if claimed:
+                connection.execute(
+                    "INSERT INTO planner_delivery_claim_attempts (delivery_id, claim_token, recipient_endpoint, "
+                    "recipient_session, recipient_pane, recipient_generation, claimed_at, lease_expires_at, "
+                    "outcome) VALUES (?,?,?,?,?,?,?,?,'claimed')",
+                    (delivery_id, f"t2-{event}", SERVER_A["recipient_endpoint"], SERVER_A["recipient_session"],
+                     SERVER_A["recipient_pane"], SERVER_A["recipient_generation"], T0 + 31, T0 + 61))
+            # Keep only the one evidence source under test.
+            if source != "attempt":
+                connection.execute("UPDATE planner_delivery_claim_attempts SET receipt_confirmed_at=NULL "
+                                   "WHERE delivery_id=?", (delivery_id,))
+            if source != "delivered_at":
+                connection.execute("UPDATE planner_delivery_queue SET delivered_at=NULL WHERE delivery_id=?",
+                                   (delivery_id,))
+            kind = source.split(":", 1)[1] if source and source.startswith("event:") else None
+            if kind is None:
+                connection.execute("DELETE FROM planner_delivery_events WHERE delivery_id=? "
+                                   "AND kind='receipt_confirmed'", (delivery_id,))
+            else:
+                connection.execute("UPDATE planner_delivery_events SET kind=? WHERE delivery_id=? "
+                                   "AND kind='receipt_confirmed'", (kind, delivery_id))
+            connection.commit()
+        return delivery_id
+
+    def item(self, delivery_id):
+        item = self.inbox.status(delivery_id=delivery_id)["items"][0]
+        return item["status"], item["reason"], item["needs_reconciliation"]
+
+    def assertAmbiguous(self, delivery_id, *, attempts=2):
+        self.assertEqual(self.stored_status(delivery_id), "ambiguous")
+        self.assertEqual(self.item(delivery_id), ("ambiguous", "outcome_unverified", True))
+        rows = self.attempts(delivery_id)
+        self.assertEqual(len(rows), attempts)  # never re-claimed
+        self.assertEqual(self.query("SELECT attempts FROM planner_delivery_queue WHERE delivery_id=?",
+                                    (delivery_id,)), [{"attempts": 2}])
+        if attempts == 2:
+            self.assertEqual((rows[1]["outcome"], rows[1]["reason"]), ("ambiguous", "died_after_receipt"))
+
+    def test_case_a_exhausted_reclaim_is_ambiguous_on_reconcile(self):
+        ids = {source: self.inherit(f"a-{source}", max_attempts=2, source=source) for source in self.SOURCES}
+        self.now = T0 + 61
+        report = self.inbox.reconcile()
+        self.assertEqual((report["counts"]["ambiguous"], report["counts"]["failed"]), (len(ids), 0))
+        for source, delivery_id in ids.items():
+            with self.subTest(source=source):
+                self.assertAmbiguous(delivery_id)
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+        self.assertEqual(self.inbox.reconcile()["changes"], [])
+
+    def test_case_a_exhausted_reclaim_is_ambiguous_on_status_and_claim(self):
+        ids = {source: self.inherit(f"a-{source}", max_attempts=2, source=source) for source in self.SOURCES}
+        self.now = T0 + 61
+        for source, delivery_id in ids.items():
+            with self.subTest(source=source, step="status before any write"):
+                self.assertEqual(self.item(delivery_id), ("ambiguous", "died_after_receipt", True))
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+        for source, delivery_id in ids.items():
+            with self.subTest(source=source):
+                self.assertAmbiguous(delivery_id)
+
+    def test_case_b_reclaim_with_attempts_left_is_never_released(self):
+        for path in ("reconcile", "claim"):
+            with self.subTest(path=path):
+                ids = {source: self.inherit(f"b-{path}-{source}", max_attempts=3, source=source)
+                       for source in self.SOURCES}
+                self.now = T0 + 61
+                if path == "reconcile":
+                    report = self.inbox.reconcile()
+                    self.assertEqual((report["counts"]["ambiguous"], report["counts"]["released"]), (len(ids), 0))
+                self.assertIsNone(self.inbox.claim(**SERVER_A))
+                self.assertIsNone(self.open().claim(**SERVER_A))
+                for source, delivery_id in ids.items():
+                    with self.subTest(path=path, source=source):
+                        self.assertAmbiguous(delivery_id)
+                self.now = T0
+
+    def test_case_b_pending_after_an_earlier_receipt_is_never_reclaimed(self):
+        ids = {source: self.inherit(f"p-{source}", max_attempts=3, source=source, status="pending")
+               for source in self.SOURCES}
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+        for source, delivery_id in ids.items():
+            with self.subTest(source=source):
+                self.assertAmbiguous(delivery_id, attempts=1)
+        self.assertEqual(self.inbox.reconcile()["changes"], [])
+
+    def test_without_receipt_evidence_the_lapsed_reclaim_still_releases_or_fails(self):
+        released = self.inherit("none-3", max_attempts=3, source=None)
+        failed = self.inherit("none-2", max_attempts=2, source=None)
+        self.now = T0 + 61
+        report = self.inbox.reconcile()
+        self.assertEqual({change["delivery_id"]: change["to"] for change in report["changes"]},
+                         {released: "pending", failed: "failed"})
+
+    def test_case_c_deadline_and_recorded_action_still_win(self):
+        expired = self.inherit("c-expired", max_attempts=2)
+        acted = self.inherit("c-acted", max_attempts=3)
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("UPDATE planner_delivery_queue SET expires_at=? WHERE delivery_id=?",
+                               (T0 + 61, expired))
+            connection.execute(
+                "INSERT INTO planner_delivery_actions (delivery_id, profile, project, logical_request_key, action_at, "
+                "action_payload_json, credit_source) VALUES (?, '', 'demo', 'req-c-acted', ?, '{}', 'ungraded')",
+                (acted, T0 + 40))
+            connection.commit()
+        self.now = T0 + 61
+        report = self.inbox.reconcile()
+        self.assertEqual({change["delivery_id"]: (change["to"], change["reason"]) for change in report["changes"]}, {
+            expired: ("expired", "deadline_expired"), acted: ("acted", "logical_action_recorded")})
+        self.assertEqual((self.stored_status(expired), self.stored_status(acted)), ("expired", "acted"))
+        self.assertEqual(self.attempts(expired)[0]["receipt_confirmed_at"], T0)  # evidence is kept
+        self.assertIsNone(self.inbox.claim(**SERVER_A))
+
 class DrainTests(ReconcileTestCase):
     def test_disabled_intake_drains_accepted_work(self):
         in_flight = self.put("a", ttl_sec=600)
