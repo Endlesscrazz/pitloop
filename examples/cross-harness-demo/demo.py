@@ -45,7 +45,11 @@ def stub_critic(command, **kwargs):
 
 def review(task, **kwargs):
     # Exercise the real provider policy before letting any verdict count.
-    negative = dict(kwargs, reviewer="claude", model="sonnet",
+    # Drop the pre-resolved target: the owner pins the opposite-vendor reviewer there, which
+    # would bypass resolving the injected same-vendor claude/sonnet pair this check must refuse.
+    negative = {key: value for key, value in kwargs.items()
+                if key not in ("critic_target", "critic_target_error")}
+    negative.update(reviewer="claude", model="sonnet",
                     custom_harnesses={"aider": {"bundled": True}})
     refused = critic.run_critic_review(
         replace(task, executor="aider", model="sonnet"), runner=stub_critic, **negative)

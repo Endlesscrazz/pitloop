@@ -1399,6 +1399,12 @@ def _close_tmux_task_if_unchanged(
             changes.update(state="failed", reason=fail_reason, completed_at=timestamp)
         updated = replace(current, **changes)
         machine._store_task(updated)
+        # Releasing the pane must also close its runtime binding (and settle the worker claim it
+        # owned); otherwise the ended worker still reads as live and blocks any relaunch
+        # (`worker_already_live`).
+        machine._sync_binding(
+            current, updated, herdr_session=None, agent=None, source="reconcile:tmux", timestamp=timestamp,
+        )
         machine._record_event(updated, current.state, "reconcile:tmux")
     machine.publish_state(now_iso=timestamp)
     return True

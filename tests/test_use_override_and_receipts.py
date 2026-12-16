@@ -840,12 +840,12 @@ class PlannerReturnTests(HermeticCase):
         self.assertEqual(handle.pane_id, "w2:p1")
         command = runner.call_args_list[0][0][0]
         self.assertEqual(command[:6], ["herdr", "--session", "pool-session", "pane", "run", "w2:p1"])
-        self.assertTrue(command[6].startswith("OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' ocx2 run"))
+        self.assertTrue(command[6].startswith("HERDR_SESSION=pool-session OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' ocx2 run"))
         plain = SimpleNamespace(executor="claude", model="m", herdr_kind="claude", env={})
         runner.reset_mock()
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             backend.launch(plain, task_id="task-1")
-        self.assertTrue(runner.call_args_list[0][0][0][6].startswith("ocx2 run"))
+        self.assertTrue(runner.call_args_list[0][0][0][6].startswith("HERDR_SESSION=pool-session ocx2 run"))
 
     def test_stop_hook_prompts_planner_pane(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))

@@ -2224,6 +2224,15 @@ class TaskStateMachine:
                 diff["changed_terms"] = list(changed)
                 if current.state != updated.state:
                     diff["reopened_from"] = current.state
+                # The review in flight was admitted under the old contract and fails closed on
+                # publish (StaleContractError). Free its single-flight row so a review of the new
+                # contract is admissible; the old holder's release is owner-guarded, so it can
+                # never delete the new review's row. A contract-neutral amend keeps the lock.
+                if _table_exists(self.connection, "mcp_review_locks"):
+                    self.connection.execute(
+                        "DELETE FROM mcp_review_locks WHERE project = ? AND task_id = ?",
+                        (project, task_id),
+                    )
             self._store_task(updated)
             self.connection.execute(
                 "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
