@@ -428,6 +428,36 @@ def reconcile_state(
     )
 
 
+def reconcile_background_state(
+    db: Any, *, profile: str | None = None, config: Any = None, now_fn: Callable[[], float] = time.time,
+    boot_identity: str | None = None, pid_alive: Callable[[int], bool] | None = None,
+    project: str | None = None,
+) -> dict[str, Any]:
+    """Run 16-C crash recovery for background jobs and the planner inbox; return the counts.
+
+    Separate from `reconcile_state`, so the state.json snapshot and its contracts stay as they are.
+    It never deletes a row: a live lease, a running job with a live worker, and every outstanding
+    delivery stay in place. It also runs while background intake is disabled, so in-flight work
+    drains. `db`, `profile`, `config` and `now_fn` are passed to both stores.
+    """
+    from .delegate_jobs import DelegationJobs, PlannerInbox
+
+    options = {"profile": profile, "config": config, "now_fn": now_fn}
+    jobs = DelegationJobs(db, **options).reconcile_jobs(boot_identity=boot_identity, pid_alive=pid_alive)
+    inbox_store = PlannerInbox(db, **options)
+    inbox = inbox_store.reconcile(project=project)
+    status = inbox_store.status(project=project)
+    return {
+        "jobs": jobs["counts"],
+        "inbox": inbox["counts"] | {
+            "unresolved": len(inbox["unresolved"]), "outstanding": status["outstanding"],
+            "needs_reconciliation": sum(item["needs_reconciliation"] for item in status["items"]),
+        },
+        "job_details": {name: jobs[name] for name in ("recovered", "released", "alive", "unverified")},
+        "inbox_changes": inbox["changes"],
+    }
+
+
 def write_state_atomic(snapshot: StateSnapshot, state_path: Path) -> None:
     """Replace state.json only after a complete sibling file reaches disk."""
     state_path = Path(state_path)

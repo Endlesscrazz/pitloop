@@ -11,6 +11,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -52,6 +53,19 @@ def job_handle_profile(job_id: str) -> str | None:
     if match is None:
         raise ValueError("invalid_job_handle")
     return "" if match[1] == "-" else match[1]
+
+
+def _pid_alive(pid: int) -> bool:
+    """True unless the PID certainly does not exist; a permission error means it exists."""
+    if type(pid) is not int or pid < 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _json(value: Any) -> str:
@@ -230,13 +244,15 @@ class DelegationJobs(_Store):
             return self._view(cursor, self._job(cursor, row["job_id"]), config, now) | {"created": True}
 
     def claim_job(self, *, job_id: str | None = None, worker_pid: int | None = None,
-                  execution_ttl: float = 3600) -> dict[str, Any] | None:
+                  execution_ttl: float = 3600, boot_identity: str | None = None) -> dict[str, Any] | None:
         """Start the oldest ready job (or only `job_id`) and return it with its claim token, or None.
 
         The slot, owner and dependency checks share one write transaction with the claim, so
         concurrent workers can never exceed a slot limit. Disabled intake starts no new job.
         """
         _number(execution_ttl, "execution_ttl", positive=True)
+        if boot_identity is not None:
+            _text(boot_identity, "boot_identity")
         config = self.config
         if not config.background_delegation_enabled:
             return None
@@ -260,8 +276,8 @@ class DelegationJobs(_Store):
                     deadline = min(deadline, row["expires_at"])
                 cursor.execute(
                     "UPDATE delegation_jobs SET state='running', slot_held=1, claim_token=?, worker_pid=?, "
-                    "started_at=?, execution_deadline=? WHERE job_id=?",
-                    (token, worker_pid, now, deadline, row["job_id"]),
+                    "boot_identity=?, started_at=?, execution_deadline=? WHERE job_id=?",
+                    (token, worker_pid, boot_identity, now, deadline, row["job_id"]),
                 )
                 self._event(cursor, row, "started", now, {"execution_deadline": deadline})
                 claimed = self._job(cursor, row["job_id"])
@@ -345,6 +361,59 @@ class DelegationJobs(_Store):
                         {"state": state, "reason": refusal})
             return {"job_id": job_id, "accepted": refusal is None, "reason": refusal,
                     "state": self._job(cursor, job_id)["state"]}
+
+    def reconcile_jobs(self, *, boot_identity: str | None = None,
+                       pid_alive: Callable[[int], bool] | None = None) -> dict[str, Any]:
+        """Recover jobs whose worker crashed or was orphaned, after a restart or on a sweep.
+
+        A slot is released only when the worker is proven dead: its boot identity differs from
+        `boot_identity` (the host restarted), its PID no longer exists, or its execution deadline
+        passed (the hard bound `_expire` already applies). A worker with no PID and no boot
+        evidence stays `unverified` and keeps its slot. A crashed running job ends as `failed`
+        with terminal state `crashed`; it is never re-queued, so a finished action is never
+        replayed. A terminal state or an accepted result is never changed. Runs while intake is
+        disabled too, so accepted work drains.
+        """
+        if boot_identity is not None:
+            _text(boot_identity, "boot_identity")
+        alive = _pid_alive if pid_alive is None else pid_alive
+        report: dict[str, list] = {"recovered": [], "released": [], "alive": [], "unverified": []}
+        with self._write() as cursor:
+            now = self.now_fn()
+            timed_out = cursor.execute(
+                "SELECT job_id, state FROM delegation_jobs WHERE profile=? AND slot_held=1 AND execution_deadline<=?",
+                (self.profile, now)).fetchall()
+            self._expire(cursor, now)
+            for row in timed_out:
+                report["recovered" if row["state"] == "running" else "released"].append(
+                    {"job_id": row["job_id"], "reason": "execution_deadline_expired"})
+            for row in cursor.execute(
+                "SELECT * FROM delegation_jobs WHERE profile=? AND slot_held=1 ORDER BY started_at, rowid",
+                (self.profile,),
+            ).fetchall():
+                reason = self._death_reason(row, boot_identity, alive)
+                if reason is None:
+                    report["unverified" if row["worker_pid"] is None else "alive"].append(row["job_id"])
+                    continue
+                cursor.execute("UPDATE delegation_jobs SET recovery_reason=? WHERE job_id=?", (reason, row["job_id"]))
+                if row["state"] == "running":
+                    self._finish(cursor, row, "failed", now, error=reason, terminal_state="crashed")
+                    report["recovered"].append({"job_id": row["job_id"], "reason": reason})
+                else:  # Already terminal (a cancel while running): keep the outcome, free the slot.
+                    self._release(cursor, row, None)
+                    self._event(cursor, row, "slot_released", now, {"reason": reason})
+                    report["released"].append({"job_id": row["job_id"], "reason": reason})
+        counts = {name: len(items) for name, items in report.items()}
+        return {"reconciled_at": now, "counts": counts, **report}
+
+    @staticmethod
+    def _death_reason(row, boot_identity, alive) -> str | None:
+        """Return why the worker is certainly dead, or None when it may still run."""
+        if boot_identity is not None and row["boot_identity"] is not None and row["boot_identity"] != boot_identity:
+            return "boot_identity_changed"
+        if row["worker_pid"] is not None and not alive(row["worker_pid"]):
+            return "worker_dead"
+        return None
 
     @staticmethod
     def _owner(owner_session, owner_generation, attempt_id, contract_fingerprint, input_revision):
@@ -712,6 +781,7 @@ class PlannerInbox(_Store):
                 action = self._action(cursor, *self._logical(row))
                 items.append(self._public(row) | {
                     "status": status, "reason": reason, "outstanding": not final,
+                    "needs_reconciliation": bool(row["binding_unresolved"]) or status in ("ambiguous", "unresolved"),
                     "age_sec": max(0.0, now - row["created_at"]),
                     "claim_attempts": [dict(attempt) for attempt in cursor.execute(
                         "SELECT attempt_seq, claimed_at, lease_expires_at, receipt_confirmed_at, outcome, "
@@ -725,6 +795,85 @@ class PlannerInbox(_Store):
             "oldest_outstanding_age_sec": max(
                 (item["age_sec"] for item in items if item["outstanding"]), default=None),
         }
+
+    def reconcile(self, *, project: str | None = None) -> dict[str, Any]:
+        """Settle every lapsed lease and passed deadline after a crash or restart. Awards no credit.
+
+        Runs with intake disabled too, so accepted work always drains. A live lease is never
+        touched. A lapsed claim is judged from its own attempt row and the logical action:
+        - the logical action is already stored: `acted`, and the action is never repeated;
+        - the claim died after receipt: `ambiguous`, kept for explicit reconciliation, because
+          the recipient may have acted without a record (a replay could repeat the effect);
+        - the claim died before receipt: back to `pending` while attempts and time remain.
+        A passed deadline or exhausted attempts settle as `_settle` derives them. A row with an
+        unresolved binding is reported and never changed. Every attempt keeps its history.
+        """
+        if project is not None:
+            _text(project, "project")
+        counts = dict.fromkeys(("released", "acted", "ambiguous", "acked", "expired", "failed", "closed"), 0)
+        changes: list[dict[str, Any]] = []
+        unresolved: list[int] = []
+        with self._write() as cursor:
+            now = self.now_fn()
+            for row in self._rows(cursor, "q.profile=? AND (? IS NULL OR q.project=?)",
+                                  (self.profile, project, project)):
+                if row["binding_unresolved"]:
+                    unresolved.append(row["delivery_id"])
+                    continue
+                if row["lease_expires_at"] is not None and row["lease_expires_at"] > now:
+                    continue  # A live lease belongs to its claimant.
+                outcome = self._recover(cursor, row, now)
+                if outcome is None:
+                    continue
+                status, reason, bucket = outcome
+                counts[bucket] += 1
+                changes.append({"delivery_id": row["delivery_id"], "from": row["status"], "to": status,
+                                "reason": reason})
+        return {"reconciled_at": now, "counts": counts, "changes": changes, "unresolved": unresolved}
+
+    def _recover(self, cursor, row, now) -> tuple[str, str, str] | None:
+        """Persist the recovery of one row without a live lease: (status, reason, count bucket) or None."""
+        status, reason, final = self._settle(row, now)
+        current = row["status"]
+        if current in _FINAL_DELIVERY_REASONS:
+            if row["claim_token"] is None:
+                return None
+            # A final row still holds its lapsed lease: close the attempt, keep the outcome.
+            self._close_claim(cursor, row, current, None, "lease_closed_after_outcome", now)
+            return current, reason, "closed"
+        if current == "pending":
+            if not final:
+                return None
+            self._close_claim(cursor, row, status, status, reason, now)
+            return status, reason, status
+        # A lapsed claim: claimed, receipt_confirmed or acked.
+        action = self._action(cursor, *self._logical(row))
+        if action is not None and action["action_at"] is not None:
+            status, reason = "acted", "logical_action_recorded"
+        elif current in ("receipt_confirmed", "acked") and not final:
+            status, reason = "ambiguous", "died_after_receipt"
+        elif not final:
+            status, reason = "pending", "died_before_receipt"
+        age = max(row["age_counter"], int((now - row["created_at"]) // self.aging_sec))
+        cursor.execute("UPDATE planner_delivery_queue SET age_counter=? WHERE delivery_id=?",
+                       (age, row["delivery_id"]))
+        self._close_claim(cursor, row, status, "lease_expired" if status == "pending" else status, reason, now)
+        return status, reason, "released" if status == "pending" else status
+
+    def _close_claim(self, cursor, row, status, outcome, reason, now):
+        """Clear the lease, stamp the claim attempt once, and log a final outcome once."""
+        cursor.execute(
+            "UPDATE planner_delivery_queue SET status=?, claim_token=NULL, lease_expires_at=NULL WHERE delivery_id=?",
+            (status, row["delivery_id"]))
+        if row["claim_token"] is not None:
+            cursor.execute(
+                "UPDATE planner_delivery_claim_attempts SET reconciled_at=?, reason=?, "
+                "outcome=COALESCE(?, outcome) WHERE delivery_id=? AND claim_token=? AND reconciled_at IS NULL",
+                (now, reason, outcome, row["delivery_id"], row["claim_token"]))
+        if status == "pending":
+            self._event(cursor, row, "lease_released", now, {"reason": reason})
+        elif status != row["status"]:
+            self._event(cursor, row, status, now, {"reason": reason, "source": "reconcile"})
 
     @staticmethod
     def _binding(endpoint, session, pane, generation) -> dict[str, Any]:
