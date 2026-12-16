@@ -409,3 +409,135 @@ class PoolPaneSplitTests(unittest.TestCase):
         self.assertIsNone(split_executor_pool_pane(slots, runner=self._runner([], "no pane here")))
         bad = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
         self.assertIsNone(split_executor_pool_pane(slots, runner=bad))
+
+
+# ----------------------------------------------------------------------------- CP03 (16-B)
+
+
+def _session_runner(sessions, *, list_rc=0, list_error=None):
+    """A fake `herdr` runner: `sessions` maps name -> agent items, an int rc, or an exception."""
+    calls = []
+
+    def runner(cmd, **_kwargs):
+        calls.append(list(cmd))
+        if cmd[1:3] == ["session", "list"]:
+            if list_error is not None:
+                raise list_error
+            lines = ["name status"] + [f"{name} running" for name in sessions]
+            return subprocess.CompletedProcess(cmd, list_rc, stdout="\n".join(lines), stderr="boom" if list_rc else "")
+        session = cmd[2]
+        outcome = sessions[session]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if isinstance(outcome, int):
+            return subprocess.CompletedProcess(cmd, outcome, stdout="", stderr=f"{session} down")
+        return subprocess.CompletedProcess(cmd, 0, stdout=response(outcome), stderr="")
+
+    runner.calls = calls
+    return runner
+
+
+class ObserveHerdrSessionsTests(unittest.TestCase):
+    def test_cp03_1_same_pane_id_in_two_sessions_is_two_agents(self):
+        from ocx.herdr import observe_herdr_sessions
+
+        runner = _session_runner({
+            "beta": [agent_item(pane_id="w1:p3", cwd="/work/b")],
+            "alpha": [agent_item(pane_id="w1:p3", cwd="/work/a")],
+        })
+        observation = observe_herdr_sessions(runner=runner)
+        self.assertFalse(observation.discovery_failed)
+        self.assertEqual(observation.sessions_ok, {"alpha", "beta"})
+        self.assertEqual(observation.sessions_failed, {})
+        self.assertEqual(
+            [(agent.session, agent.pane_id) for agent in observation.agents],
+            [("alpha", "w1:p3"), ("beta", "w1:p3")],
+        )
+        self.assertEqual(observation.live_pane_keys, {("alpha", "w1:p3"), ("beta", "w1:p3")})
+        # Every session is asked exactly by name; nothing is merged or guessed.
+        self.assertIn(["herdr", "--session", "alpha", "agent", "list"], runner.calls)
+        self.assertIn(["herdr", "--session", "beta", "agent", "list"], runner.calls)
+
+    def test_order_is_priority_then_session_then_pane(self):
+        from ocx.herdr import observe_herdr_sessions
+
+        runner = _session_runner({
+            "gamma": [agent_item(pane_id="w1:p1", agent_status="idle")],
+            "alpha": [agent_item(pane_id="w2:p9", agent_status="working"),
+                      agent_item(pane_id="w1:p2", agent_status="working")],
+            "beta": [agent_item(pane_id="w1:p1", agent_status="blocked")],
+        })
+        observation = observe_herdr_sessions(runner=runner)
+        self.assertEqual(
+            [(a.agent_status, a.session, a.pane_id) for a in observation.agents],
+            [("blocked", "beta", "w1:p1"), ("working", "alpha", "w1:p2"),
+             ("working", "alpha", "w2:p9"), ("idle", "gamma", "w1:p1")],
+        )
+
+    def test_partial_outage_marks_only_the_failed_session(self):
+        from ocx.herdr import observe_herdr_sessions
+
+        for failure in (1, subprocess.TimeoutExpired("herdr", 1.5), OSError("socket gone")):
+            with self.subTest(failure=type(failure).__name__):
+                observation = observe_herdr_sessions(runner=_session_runner({
+                    "alpha": failure,
+                    "beta": [agent_item(pane_id="w1:p1")],
+                    "gamma": [],
+                }))
+                self.assertFalse(observation.discovery_failed)
+                self.assertEqual(observation.sessions_ok, {"beta", "gamma"})
+                self.assertEqual(set(observation.sessions_failed), {"alpha"})
+                self.assertEqual(observation.session_health("alpha"), "failed")
+                self.assertEqual(observation.session_health("gamma"), "ok")
+                self.assertEqual(observation.live_pane_keys, {("beta", "w1:p1")})
+        timed_out = observe_herdr_sessions(runner=_session_runner({
+            "alpha": subprocess.TimeoutExpired("herdr", 1.5), "beta": [],
+        }))
+        self.assertEqual(timed_out.sessions_failed, {"alpha": "timeout"})
+
+    def test_invalid_agent_list_is_a_failed_session_not_an_empty_one(self):
+        from ocx.herdr import observe_herdr_sessions
+
+        def runner(cmd, **_kwargs):
+            if cmd[1:3] == ["session", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="name status\nalpha running", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="not json", stderr="")
+
+        observation = observe_herdr_sessions(runner=runner)
+        self.assertEqual(observation.sessions_ok, frozenset())
+        self.assertIn("alpha", observation.sessions_failed)
+
+    def test_session_list_failure_is_discovery_failure(self):
+        from ocx.herdr import observe_herdr_sessions
+
+        for kwargs in ({"list_rc": 1}, {"list_error": subprocess.TimeoutExpired("herdr", 1.5)},
+                       {"list_error": FileNotFoundError("herdr")}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                runner = _session_runner({"alpha": [agent_item()]}, **kwargs)
+                observation = observe_herdr_sessions(runner=runner)
+                self.assertTrue(observation.discovery_failed)
+                self.assertTrue(observation.discovery_error)
+                self.assertEqual((observation.sessions_ok, observation.agents), (frozenset(), ()))
+                self.assertEqual(observation.session_health("alpha"), "unknown")
+                self.assertEqual(len(runner.calls), 1)  # no per-session probe after a failed discovery
+        empty = observe_herdr_sessions(runner=_session_runner({}))
+        self.assertTrue(empty.discovery_failed)
+
+    def test_parse_stamps_session_and_legacy_list_keeps_signature(self):
+        agents = parse_herdr_agents(response([agent_item()]), session="alpha")
+        self.assertEqual(agents[0].session, "alpha")
+        self.assertEqual(parse_herdr_agents(response([agent_item()]))[0].session, "")
+
+    def test_known_session_targets_exactly_that_session(self):
+        ok = subprocess.CompletedProcess([], 0, stdout="hello", stderr="")
+        for call, expected in (
+            (lambda r: focus_pane("w1:p3", runner=r, session="beta"),
+             ["herdr", "--session", "beta", "agent", "focus", "w1:p3"]),
+            (lambda r: send_agent_prompt("w1:p3", "hi", runner=r, session="beta"),
+             ["herdr", "--session", "beta", "agent", "prompt", "w1:p3", "hi"]),
+            (lambda r: read_agent_output("w1:p3", runner=r, session="beta"),
+             ["herdr", "--session", "beta", "agent", "read", "w1:p3", "--source", "recent", "--lines", "40"]),
+        ):
+            runner = Mock(return_value=ok)
+            self.assertTrue(call(runner)[0])
+            self.assertEqual(runner.call_args_list[0].args[0], expected)

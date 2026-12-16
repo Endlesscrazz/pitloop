@@ -193,6 +193,96 @@ class CleanIntoAndDryRunParityTests(unittest.TestCase):
             self.assertEqual([s["task_id"] for s in data["skipped"]], ["pkt-unmerged"])
 
 
+class CleanTreeEqualRecutTests(unittest.TestCase):
+    """A superseded v1 branch whose tree equals a merged -v2 re-cut cleans without --force."""
+
+    def setUp(self) -> None:
+        patcher = patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _setup(self, root: Path, *, v1_content: str = "X = 1\n"):
+        repo = _make_repo(root)
+        common = ["--db", str(root / "ocx.db"), "--state-out", str(root / "state.json")]
+        branches = {}
+        worktrees = {}
+        for tid, content in (("pkt-v1", v1_content), ("pkt-v2", "X = 1\n")):
+            code, out, err = self._run_cli(
+                [*common, "cut", tid, "--repo", str(repo), "--base", "main", "--goal", tid, "--json"])
+            self.assertEqual(code, 0, err)
+            task = json.loads(out)["task"]
+            worktrees[tid], branches[tid] = Path(task["worktree"]), task["branch"]
+            (worktrees[tid] / "feature.py").write_text(content, encoding="utf-8")
+            _git(worktrees[tid], "add", "feature.py")
+            _git(worktrees[tid], "commit", "-m", f"work {tid}")
+        _git(repo, "merge", "--ff-only", branches["pkt-v2"])
+        (repo / "later.txt").write_text("later\n", encoding="utf-8")
+        _git(repo, "add", "later.txt")
+        _git(repo, "commit", "-m", "later work on main")
+        return repo, common, branches, worktrees
+
+    def _branch_exists(self, repo: Path, branch: str) -> bool:
+        return subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+            capture_output=True, text=True,
+        ).returncode == 0
+
+    def test_clean_task_accepts_tree_equal_recut_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, common, branches, worktrees = self._setup(Path(tmp))
+            code, out, err = self._run_cli([*common, "clean", "pkt-v1", "--dry-run", "--json"])
+            self.assertEqual(code, 0, err)
+            preview = json.loads(out)
+            self.assertTrue(preview["merged"])
+            self.assertTrue(preview["merged_via_tree_match"])
+            self.assertTrue(worktrees["pkt-v1"].is_dir())
+            code, out, err = self._run_cli([*common, "clean", "pkt-v1", "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["task"]["state"], "archived")
+            self.assertTrue(payload["removal"]["deleted_branch"])
+            self.assertFalse(worktrees["pkt-v1"].exists())
+            self.assertFalse(self._branch_exists(repo, branches["pkt-v1"]))
+
+    def test_clean_task_with_into_ref_accepts_tree_equal_recut(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, common, branches, _worktrees = self._setup(Path(tmp))
+            code, _out, err = self._run_cli([*common, "clean", "pkt-v1", "--into", "main", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertFalse(self._branch_exists(repo, branches["pkt-v1"]))
+
+    def test_clean_merged_cleans_tree_equal_recut(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, common, branches, _worktrees = self._setup(Path(tmp))
+            code, out, err = self._run_cli([*common, "clean", "--merged", "--dry-run", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("pkt-v1", [c["task_id"] for c in json.loads(out)["cleaned"]])
+            code, out, err = self._run_cli([*common, "clean", "--merged", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("pkt-v1", [c["task_id"] for c in json.loads(out)["cleaned"]])
+            self.assertFalse(self._branch_exists(repo, branches["pkt-v1"]))
+
+    def test_clean_refuses_branch_with_different_tree_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, common, branches, worktrees = self._setup(Path(tmp), v1_content="X = 999\n")
+            code, _out, err = self._run_cli([*common, "clean", "pkt-v1", "--json"])
+            self.assertEqual(code, 1)
+            self.assertIn("not merged", err)
+            self.assertTrue(worktrees["pkt-v1"].is_dir())
+            self.assertTrue(self._branch_exists(repo, branches["pkt-v1"]))
+            code, out, err = self._run_cli([*common, "clean", "--merged", "--json"])
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual([s["task_id"] for s in data["skipped"] if s["task_id"] == "pkt-v1"], ["pkt-v1"])
+            self.assertTrue(self._branch_exists(repo, branches["pkt-v1"]))
+
+
 class PoolPaneMappingTests(unittest.TestCase):
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
         out = io.StringIO()

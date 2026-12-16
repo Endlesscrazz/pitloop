@@ -330,6 +330,8 @@ class HerdrBackend(RuntimeBackend):
             backend=self.name,
             pane_id=pane_id,
             message=f"Started task {task_id} in pane {pane_id} with {launch_method}.",
+            # Only an explicitly targeted session is known; never guessed from first-match.
+            session=prefix[2] if len(prefix) == 3 else None,
         )
 
 _TMUX_PANE_ID = re.compile(r"^%[0-9]+$")
@@ -677,6 +679,29 @@ class SubprocessBackend(RuntimeBackend):
         )
 
 
+def _stop_and_reap(process: Any, *, grace_sec: float = 5.0) -> None:
+    """Terminate a started child (kill it after `grace_sec`) and wait for it, so none is left."""
+    try:
+        process.terminate()
+    except (OSError, AttributeError):
+        pass
+    try:
+        process.wait(timeout=grace_sec)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except (OSError, AttributeError):
+        return
+    try:
+        process.kill()
+    except (OSError, AttributeError):
+        pass
+    try:
+        process.wait()
+    except (OSError, AttributeError):
+        pass
+
+
 class InPlaceBackend(RuntimeBackend):
     """Run the harness interactively inside the current terminal/Ghostty window (zero new windows)."""
 
@@ -712,7 +737,13 @@ class InPlaceBackend(RuntimeBackend):
                 process = self._popen(plan.argv, cwd=plan.cwd, env=plan.env)
             except OSError as error:
                 raise BackendError(f"In-place launch failed: {error}") from error
-            on_launch(getattr(process, "pid", None))
+            try:
+                on_launch(getattr(process, "pid", None))
+            except BaseException:
+                # The launch was not confirmed (stale attempt, refused claim, storage error):
+                # never leave an unsupervised worker running. Stop and reap it, then re-raise.
+                _stop_and_reap(process)
+                raise
             try:
                 code = process.wait()
             except KeyboardInterrupt:
@@ -1059,6 +1090,10 @@ class ExecutorPoolBackend(RuntimeBackend):
             )
             if str(plan_env.get(name) or "").strip()
         )
+        # The nested in-place run binds its pane to exactly this Herdr session (CP03): pane IDs
+        # repeat across sessions, so it must never guess the session by first match.
+        session_assignment = f"HERDR_SESSION={shlex.quote(sess)}" if sess.strip() else ""
+        env_prefix = " ".join(part for part in (session_assignment, env_prefix) if part)
         if env_prefix:
             shell_line = f"{env_prefix} {shell_line}"
 
@@ -1097,6 +1132,7 @@ class ExecutorPoolBackend(RuntimeBackend):
             backend=self.name,
             pane_id=pane_id,
             message=f"Started {task_id} in {tab_label} ({pane_id}).",
+            session=sess or None,
         )
 
 

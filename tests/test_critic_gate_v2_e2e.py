@@ -14,6 +14,7 @@ from ocx import cli
 from ocx.contracts import build_contract
 from ocx.critic import run_critic_review
 from ocx.state_machine import TaskStateMachine
+from tests._isolation import IsolatedTestCase
 
 
 def blocker(path="module.py"):
@@ -21,7 +22,7 @@ def blocker(path="module.py"):
             "title": "Missing check", "detail": "Handle the missing input.", "suggested_fix": "Add the check."}
 
 
-class CriticGateV2E2ETests(unittest.TestCase):
+class CriticGateV2E2ETests(IsolatedTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

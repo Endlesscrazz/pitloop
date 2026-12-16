@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ocx.hooks import (
+    _TRANSIENT_PROMPT_REASONS,
     HookAction,
     classify_claude_hook,
     process_codex_notify,
@@ -431,11 +432,19 @@ class SessionEndLifecycleTests(unittest.TestCase):
             "executor session ended", "session closed", "", None, "  WAITING FOR PERMISSION  ",
         ):
             with self.subTest(reason=reason):
-                self.transition("needs_you", reason=reason, review_rounds=2,
+                self.transition("needs_you", reason=reason, review_rounds=0,
                                 herdr_pane_id="w1:p5", herdr_state="blocked")
                 current = self.end_session()
                 self.assertEqual(current.state, "ready_to_merge")
                 self.assertEqual(current.reason, "executor session ended")
+
+    def test_session_end_preserves_needs_you_after_any_review_round(self):
+        for reason in ("waiting for permission", "executor idle", "R1 changes requested (3 blockers)"):
+            with self.subTest(reason=reason):
+                self.transition("needs_you", reason=reason, review_rounds=1,
+                                herdr_pane_id="w1:p5", herdr_state="blocked")
+                current = self.end_session()
+                self.assertEqual((current.state, current.reason), ("needs_you", reason))
 
     def test_restarted_task_publishes_running_and_review_approval(self):
         self.end_session()
@@ -786,7 +795,7 @@ class EmptyTurnGuardTests(unittest.TestCase):
 
 
 class FixUpStopTests(unittest.TestCase):
-    """A Stop after a failed or needs_you round still reaches ready_to_merge and pings the planner."""
+    """A Stop never promotes a failed or review-blocked task; only Stage 1 and the critic do."""
 
     ENV = EmptyTurnGuardTests.ENV
     git = EmptyTurnGuardTests.git
@@ -810,41 +819,29 @@ class FixUpStopTests(unittest.TestCase):
         self.git("add", "fix.txt")
         self.git("commit", "-q", "-m", "fix")
 
-    def test_failed_with_new_commit_becomes_ready_and_notifies(self):
-        self.put_in_state("failed")
-        self.commit_fix()
-        runner = self.finish("stop")
-        current = self.task()
-        self.assertEqual(current.state, "ready_to_merge")
-        self.assertEqual(current.reason, "executor turn finished")
-        runner.assert_called_once()
-        self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
+    def test_failed_stays_failed_on_stop_without_notifying(self):
+        for change in ("none", "commit", "dirty"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.put_in_state("failed")
+                if change == "commit":
+                    self.commit_fix()
+                elif change == "dirty":
+                    (self.repo / "seed.txt").write_text("edited\n")
+                runner = self.finish("stop")
+                current = self.task()
+                self.assertEqual(current.state, "failed")
+                self.assertEqual(current.reason, "Stage 1 failed: acceptance")
+                runner.assert_not_called()
 
-    def test_needs_you_with_new_commit_becomes_ready_and_notifies(self):
+    def test_non_transient_needs_you_stays_on_stop_even_with_new_commit(self):
         self.put_in_state("needs_you")
         self.commit_fix()
         runner = self.finish("stop")
         current = self.task()
-        self.assertEqual(current.state, "ready_to_merge")
-        self.assertEqual(current.reason, "executor turn finished")
-        runner.assert_called_once()
-        self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
-
-    def test_failed_with_uncommitted_change_becomes_ready(self):
-        self.put_in_state("failed")
-        (self.repo / "seed.txt").write_text("edited\n")
-        runner = self.finish("stop")
-        self.assertEqual(self.task().state, "ready_to_merge")
-        runner.assert_called_once()
-
-    def test_failed_with_zero_commits_clean_tree_redirects_to_needs_you(self):
-        self.put_in_state("failed")
-        runner = self.finish("stop")
-        current = self.task()
         self.assertEqual(current.state, "needs_you")
-        self.assertIn("0 commits", current.reason)
-        runner.assert_called_once()
-        self.assertIn("-> needs_you", runner.call_args[0][0][6])
+        self.assertEqual(current.reason, "Stage 1 failed: acceptance")
+        runner.assert_not_called()
 
     def test_held_and_archived_are_not_transitioned(self):
         for state in ("held", "archived"):
@@ -855,6 +852,88 @@ class FixUpStopTests(unittest.TestCase):
                 runner = self.finish("stop")
                 self.assertEqual(self.task().state, state)
                 runner.assert_not_called()
+
+
+class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
+    """Stop and SessionEnd must not promote needs_you/failed to ready_to_merge (v16 hook fix)."""
+
+    STOP = '{"hook_event_name":"Stop"}'
+    SESSION_END = '{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}'
+
+    def setUp(self):
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "ocx.db"
+        self.state_path = Path(directory.name) / "state.json"
+        self.machine = TaskStateMachine(self.db_path, self.state_path)
+        self.addCleanup(self.machine.close)
+        self.machine.create_task(build_contract(
+            task_id="task-001", project="repo-alpha", repo_root="repo-alpha",
+            goal="Hooks must not promote review-blocked tasks",
+        ))
+        self.runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+
+    def put(self, state, *, reason, rounds=0):
+        self.machine.transition_task("repo-alpha", "task-001", "running", source="test",
+                                     herdr_pane_id="w1:p5", herdr_state="working")
+        return self.machine.transition_task(
+            "repo-alpha", "task-001", state, source="test", reason=reason, review_rounds=rounds,
+            herdr_pane_id="w1:p5", herdr_state="blocked" if state == "needs_you" else "done",
+        )
+
+    def fire(self, payload):
+        process_hook_stdin(
+            payload, env=EXECUTOR_ENV, db_path=self.db_path, state_path=self.state_path,
+            notify_runner=self.runner,
+        )
+        return self.machine.get_task("repo-alpha", "task-001")
+
+    def both(self):
+        return (("Stop", self.STOP), ("SessionEnd", self.SESSION_END))
+
+    def test_review_blocked_needs_you_is_preserved(self):
+        for state_reason, rounds in (
+            ("R2 hit round cap (7 blockers)", 2),
+            ("R1 changes requested (3 blockers)", 1),
+            ("ambiguity: needs owner ruling", 0),
+        ):
+            for name, payload in self.both():
+                with self.subTest(reason=state_reason, hook=name):
+                    self.put("needs_you", reason=state_reason, rounds=rounds)
+                    current = self.fire(payload)
+                    self.assertEqual(current.state, "needs_you")
+                    self.assertEqual(current.reason, state_reason)
+                    self.assertEqual(current.review_rounds, rounds)
+                    self.runner.assert_not_called()
+
+    def test_failed_is_preserved(self):
+        for name, payload in self.both():
+            with self.subTest(hook=name):
+                self.put("failed", reason="Stage 1 failed: acceptance")
+                current = self.fire(payload)
+                self.assertEqual(current.state, "failed")
+                self.assertEqual(current.reason, "Stage 1 failed: acceptance")
+                self.runner.assert_not_called()
+
+    def test_transient_prompt_still_recovers_on_stop(self):
+        for reason in sorted(_TRANSIENT_PROMPT_REASONS - {""}):
+            with self.subTest(reason=reason):
+                self.put("needs_you", reason=reason, rounds=0)
+                current = self.fire(self.STOP)
+                self.assertEqual(current.state, "ready_to_merge")
+                self.assertEqual(current.reason, "executor turn finished")
+
+    def test_review_approved_ready_to_merge_reason_is_preserved(self):
+        for name, payload in self.both():
+            with self.subTest(hook=name):
+                self.put("ready_to_merge", reason="R4 approved by critic", rounds=4)
+                current = self.fire(payload)
+                self.assertEqual(current.state, "ready_to_merge")
+                self.assertEqual(current.reason, "R4 approved by critic")
+                self.runner.assert_not_called()
 
 
 class PendingPingFlusherTests(unittest.TestCase):
@@ -1518,3 +1597,62 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionQualifiedHookTests(unittest.TestCase):
+    """CP03-3: a hook carries its Herdr session; another session's identical pane ID is ignored."""
+
+    def setUp(self):
+        from ocx.contracts import build_contract
+        from ocx.state_machine import TaskStateMachine
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "ocx.db"
+        self.state_path = Path(directory.name) / "state.json"
+        self.machine = TaskStateMachine(self.db_path, self.state_path)
+        self.addCleanup(self.machine.close)
+        for task_id in ("task-001", "task-002"):
+            self.machine.create_task(build_contract(
+                task_id=task_id, project="repo-alpha", repo_root="repo-alpha", goal="g",
+            ))
+        self.machine.transition_task("repo-alpha", "task-001", "running", source="run:herdr",
+                                     herdr_pane_id="w1:p3", herdr_session="alpha", herdr_state="working")
+        self.machine.transition_task("repo-alpha", "task-002", "running", source="run:herdr",
+                                     herdr_pane_id="w1:p3", herdr_session="beta", herdr_state="working")
+
+    def hook(self, task_id, session, event='{"hook_event_name":"Stop"}'):
+        env = {**EXECUTOR_ENV, "OCX_TASK_ID": task_id, "HERDR_PANE_ID": "w1:p3"}
+        if session is not None:
+            env["HERDR_SESSION"] = session
+        return process_hook_stdin(event, env=env, db_path=self.db_path, state_path=self.state_path,
+                                  is_pane_working_fn=lambda *_a: False, grace_sec=0)
+
+    def task(self, task_id):
+        return self.machine.get_task("repo-alpha", task_id)
+
+    def test_classify_records_origin_session_only_for_herdr_panes(self):
+        action = classify_claude_hook({"hook_event_name": "Stop"}, {**EXECUTOR_ENV, "HERDR_SESSION": "beta"})
+        self.assertEqual(action.origin_session, "beta")
+        tmux_env = {k: v for k, v in EXECUTOR_ENV.items() if k != "HERDR_PANE_ID"}
+        self.assertIsNone(classify_claude_hook(
+            {"hook_event_name": "Stop"}, {**tmux_env, "HERDR_SESSION": "beta"}).origin_session)
+        self.assertIsNone(classify_claude_hook({"hook_event_name": "Stop"}, EXECUTOR_ENV).origin_session)
+
+    def test_cp03_3_hook_from_another_session_is_skipped(self):
+        events = len(self.machine.get_events("repo-alpha", "task-001"))
+        self.hook("task-001", "beta", '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        task = self.task("task-001")
+        self.assertEqual((task.state, task.herdr_pane_id), ("running", "w1:p3"))
+        self.assertEqual(len(self.machine.get_events("repo-alpha", "task-001")), events)
+        # The beta task keeps its own pane too.
+        self.assertEqual(self.task("task-002").herdr_pane_id, "w1:p3")
+
+    def test_hook_from_the_bound_session_applies(self):
+        self.hook("task-001", "alpha", '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        self.assertEqual(self.task("task-001").state, "failed")
+        self.assertEqual(self.task("task-002").state, "running")
+
+    def test_sessionless_hook_keeps_legacy_behavior(self):
+        self.hook("task-001", None, '{"hook_event_name":"SessionEnd","reason":"crash"}')
+        self.assertEqual(self.task("task-001").state, "failed")

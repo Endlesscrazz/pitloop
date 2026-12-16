@@ -220,6 +220,8 @@ class BrowserRouteTests(unittest.TestCase):
         plans = []
 
         class RecordingPool(fixtures.FakePool):
+            """Records the parent plan; the pane then runs the nested in-place --launch-id run."""
+
             def launch(self, plan, **kwargs):
                 plans.append(plan)
                 return super().launch(plan, **kwargs)
@@ -241,6 +243,11 @@ class BrowserRouteTests(unittest.TestCase):
             self.assertEqual(code, 0, out + err)
             plan = plans[-1]
             record = middleware.read_delivery_record(path)
+            # Deferred pool confirmation: the nested run confirmed the claimed launch and wrote
+            # the record; its worker received exactly the parent's prompt.
+            self.assertEqual(record["dispatched"]["launcher"], "cli:run:inplace")
+            self.assertEqual(fixtures.PaneWorkerProcess.started[-1], list(plan.argv))
+            self.assertEqual(_pool_claim(fixture.db, task_id), ("confirmed", "exited"))
             self.assertEqual(record["dispatched"]["prompt_sha256"],
                              hashlib.sha256(plan.prompt_text.encode("utf-8")).hexdigest())
             self.assertEqual(record["rendered"]["prompt_sha256"], rendered_hash)
@@ -283,6 +290,9 @@ class BrowserRouteTests(unittest.TestCase):
                 self.assertIn("## Specification (on disk)", plan.prompt_text)
                 self.assertNotEqual(plan.prompt_text, path.read_text(encoding="utf-8"))
                 record = middleware.read_delivery_record(path)
+                self.assertEqual(record["dispatched"]["launcher"], "cli:run:inplace")
+                self.assertEqual(fixtures.PaneWorkerProcess.started[-1], list(plan.argv))
+                self.assertEqual(_pool_claim(fixture.db, task_id), ("confirmed", "exited"))
                 self.assertEqual(record["dispatched"]["matches_rendered"], not mutate_spec)
                 self.assertEqual(record["dispatched"]["prompt_sha256"], middleware.prompt_sha256(path))
                 self.assertEqual(record["rendered"]["prompt_sha256"], rendered_hash)
@@ -365,8 +375,26 @@ class BrowserRouteTests(unittest.TestCase):
         self.assertNotIn(plan.prompt_text, plan.argv)
         self.assertIn("--prompt-file=" + str(path), plan.argv)
         record = middleware.read_delivery_record(path)
+        self.assertEqual(record["dispatched"]["launcher"], "cli:run:inplace")
+        self.assertEqual(fixtures.PaneWorkerProcess.started[-1], list(plan.argv))
+        self.assertEqual(_pool_claim(fixture.db, "file-prompt"), ("confirmed", "exited"))
         self.assertEqual(record["dispatched"]["prompt_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertTrue(record["dispatched"]["matches_rendered"])
+
+
+def _pool_claim(db: Path, task_id: str) -> tuple[str, str | None]:
+    """(claim_status, outcome) of the task's one worker launch claim from the pool handoff."""
+    import sqlite3
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            "SELECT claim_status, outcome FROM launch_claims WHERE task_id = ? AND role = 'worker'", (task_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1, rows
+    return rows[0]
 
 
 def _synthetic_stop_worker(command: list[str]) -> dict:

@@ -13,9 +13,10 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
-from .herdr import extract_worktree_identity
+from .herdr import agent_sort_key, extract_worktree_identity
 from .schema import GoalSummary, HerdrAgent, STATE_VERSION, StateSnapshot, TaskSnapshot, TaskState
 
 _LOCK_STATE = threading.local()
@@ -92,7 +93,11 @@ def state_snapshot_lock(
 
 
 STATE_PRIORITY = {"needs_you": 0, "failed": 1, "ready_to_merge": 2, "running": 3}
-_AGENT_PRIORITY = {"blocked": 0, "working": 1, "done": 2, "idle": 3}
+
+
+def _pane_key(agent: HerdrAgent) -> tuple[str, str]:
+    """(session, pane_id): pane IDs repeat across Herdr sessions. "" is a legacy sessionless agent."""
+    return (agent.session or "", agent.pane_id)
 
 
 def _normalized_path(value: str) -> str:
@@ -175,6 +180,70 @@ def _summary(
     return summary if len(summary) < 60 else summary[:58] + "…"
 
 
+def _managed_runtime_is_durable(record: dict[str, Any]) -> bool:
+    """A managed record whose snapshot is authoritative over live Herdr evidence (CP03).
+
+    True when it carries a durable session-qualified binding (any status) or an outage
+    (`runtime_health` unknown); an unbound managed task keeps the live-agent reconciliation.
+    """
+    if "runtime_durable" in record:  # managed_sync_records: from the public snapshot fields only
+        return bool(record["runtime_durable"])
+    return bool(
+        record.get("herdr_session") or record.get("herdr_binding_status")
+        or record.get("binding_version") is not None or record.get("runtime_health") is not None
+    )
+
+
+# Lifecycle states a live `blocked` agent may turn into `needs_you` (legacy `failed_before_blocked`
+# precedence: failed, ready_to_merge, held, verifying, reviewing and archived are never overridden).
+BLOCKED_OVERRIDABLE_LIFECYCLE = frozenset({"queued", "running"})
+
+
+def _blocked_may_override(snapshot: TaskSnapshot, record: dict[str, Any]) -> bool:
+    lifecycle = record.get("lifecycle_state")
+    if lifecycle is not None:
+        return str(lifecycle) in BLOCKED_OVERRIDABLE_LIFECYCLE
+    return snapshot.state == "running"
+
+
+def _binding_match_rule(record: dict[str, Any]) -> tuple[str, tuple[str, str] | None]:
+    """How a record's durable binding constrains live-agent matching (CP03).
+
+    ("legacy", None): no binding -- worktree/identity matching. ("inactive", None): a closed,
+    superseded or otherwise non-owning binding -- matches and reserves no agent at all.
+    ("qualified", (session, pane)): exactly that agent. ("pane", ("", pane)): an active
+    sessionless (legacy) binding -- exactly an agent with that pane ID, never a worktree match.
+    """
+    session = str(record.get("herdr_session") or "")
+    pane = str(record.get("herdr_binding_pane") or "")
+    status = record.get("herdr_binding_status")
+    if status is None:
+        return ("qualified", (session, pane)) if session and pane else ("legacy", None)
+    if (str(status) != "active" or str(record.get("runtime_health") or "") == "closed"
+            or record.get("binding_owned") is False):
+        return ("inactive", None)
+    if not pane:
+        return ("legacy", None)
+    return ("qualified", (session, pane)) if session else ("pane", ("", pane))
+
+
+def _overlay_live_agent(snapshot: TaskSnapshot, record: dict[str, Any], live_agent: HerdrAgent) -> TaskSnapshot:
+    """An unbound managed task's snapshot with its matched live agent's evidence (legacy rules).
+
+    The pane, agent, agent status and session come from the agent; a `blocked` agent asks for
+    attention (`needs_you`, as the legacy reconciliation did) only for a queued or running
+    task: a failed, ready_to_merge, held, verifying or reviewing task keeps its state and summary.
+    """
+    state = snapshot.state
+    if live_agent.agent_status == "blocked" and _blocked_may_override(snapshot, record):
+        state = "needs_you"
+    return replace(
+        snapshot, state=state, herdr_pane_id=live_agent.pane_id, herdr_agent=live_agent.agent,
+        herdr_state=live_agent.agent_status, herdr_session=live_agent.session or None,
+        summary=_summary(state, record, live_agent) if state != snapshot.state else snapshot.summary,
+    )
+
+
 def reconcile_state(
     task_records: list[dict[str, Any]],
     herdr_agents: list[HerdrAgent],
@@ -184,8 +253,30 @@ def reconcile_state(
     path_exists: Callable[[str], bool] = os.path.exists,
     goals: list[GoalSummary] | None = None,
     planner_waits: list[dict[str, Any]] | None = None,
+    managed_records: list[dict[str, Any]] | None = None,
 ) -> StateSnapshot:
-    """Merge ledger evidence and live panes without retaining archived tasks."""
+    """Merge ledger evidence and live panes without retaining archived tasks.
+
+    `managed_records` (CP03) are the managed SQLite tasks, independent of any telemetry
+    ledger: one record per managed task (archived included), carrying its durable binding
+    (`herdr_session`, `herdr_binding_pane`, `herdr_binding_status`) and `managed_snapshot`,
+    the exact TaskSnapshot `publish_state` emits for it (None when it emits none). A managed
+    task replaces any ledger record of the same identity. A managed task with a durable binding
+    or an outage is emitted verbatim, so `sync` and `publish_state` agree on its lifecycle
+    state and binding fields during a Herdr outage; an unbound managed task keeps the legacy
+    live-agent reconciliation (its matched agent's pane, session, agent and a `blocked` ->
+    `needs_you` request surface). Managed records still take part in pane matching, so their
+    agents are never re-attributed.
+
+    Binding rules: only an `active` session-qualified binding reserves its exact
+    (session, pane), and a record with an active qualified binding matches nothing else (never
+    another session's agent by worktree or identity). An active sessionless (legacy) binding
+    matches only an agent with exactly its pane ID. An inactive binding (`closed`/`superseded`,
+    sessionless or not, or runtime health `closed`) matches no agent at all -- not its former
+    (session, pane), not by worktree, not by identity -- and reserves nothing. Managed records
+    carry the raw binding for matching (`herdr_binding_status` etc.) and `runtime_durable` (the
+    public snapshot fields) separately, so stripped public fields never erase ownership.
+    """
     if now_epoch is None:
         parsed_now = _timestamp(now_iso)
         now_epoch = parsed_now if math.isfinite(parsed_now) else datetime.now(timezone.utc).timestamp()
@@ -194,22 +285,54 @@ def reconcile_state(
             timespec="seconds"
         ).replace("+00:00", "Z")
 
-    agents = sorted(
-        herdr_agents,
-        key=lambda agent: (_AGENT_PRIORITY.get(agent.agent_status, 4), agent.pane_id),
-    )
-    records = list(task_records)
+    # (priority, session, pane_id): identical output whatever order Herdr listed the agents in.
+    agents = sorted(herdr_agents, key=agent_sort_key)
+    managed = list(managed_records or [])
+    managed_ids = {(record["project"], record["task_id"]) for record in managed}
+    records = [record for record in task_records
+               if (record.get("project"), record.get("task_id")) not in managed_ids] + managed
     identities = {(record["project"], record["task_id"]) for record in records}
-    assigned_panes = set()
+    assigned_panes: set[tuple[str, str]] = set()
     matches: dict[int, HerdrAgent] = {}
+    # A record bound session-qualified (CP03) owns exactly its (session, pane): reserve those
+    # first, so an identical pane ID in another session can never satisfy or steal it.
+    by_key = {_pane_key(agent): agent for agent in agents if agent.session}
+    qualified: set[int] = set()
+    inactive: set[int] = set()
+    pane_only: list[tuple[int, str]] = []
+    for record_index, record in enumerate(records):
+        rule, bound = _binding_match_rule(record)
+        if rule == "legacy":
+            continue
+        if rule == "inactive" or bound is None:
+            inactive.add(record_index)  # closed/superseded: matches and reserves no agent at all
+            continue
+        qualified.add(record_index)
+        if rule == "pane":
+            pane_only.append((record_index, bound[1]))
+            continue
+        agent = by_key.get(bound)
+        if agent is not None and bound not in assigned_panes:
+            matches[record_index] = agent
+            assigned_panes.add(bound)
+    # An active sessionless (legacy) binding owns exactly its pane ID: never a worktree fallback.
+    for record_index, pane in pane_only:
+        candidates = [agent for agent in agents
+                      if agent.pane_id == pane and _pane_key(agent) not in assigned_panes]
+        exact = [agent for agent in candidates if not agent.session]
+        # The legacy sessionless agent, else the one agent with that pane ID (never a guess).
+        chosen = exact[0] if exact else (candidates[0] if len(candidates) == 1 else None)
+        if chosen is not None:
+            matches[record_index] = chosen
+            assigned_panes.add(_pane_key(chosen))
     # Reserve every exact path match before matching identities. This prevents
     # a less-specific record from claiming a pane assigned to another task.
     for exact_only in (True, False):
         for record_index, record in enumerate(records):
-            if record_index in matches:
+            if record_index in matches or record_index in qualified or record_index in inactive:
                 continue
             for agent in agents:
-                if agent.pane_id in assigned_panes:
+                if _pane_key(agent) in assigned_panes:
                     continue
                 exact_match = bool(record.get("worktree")) and (
                     _normalized_path(agent.cwd) == _normalized_path(record["worktree"])
@@ -220,12 +343,12 @@ def reconcile_state(
                 candidate_matches = exact_match if exact_only else identity_match
                 if candidate_matches:
                     matches[record_index] = agent
-                    assigned_panes.add(agent.pane_id)
+                    assigned_panes.add(_pane_key(agent))
                     break
 
     for agent in agents:
         identity = extract_worktree_identity(agent.cwd)
-        if agent.pane_id in assigned_panes or identity is None or identity in identities:
+        if _pane_key(agent) in assigned_panes or identity is None or identity in identities:
             continue
         project, task_id = identity
         records.append({
@@ -239,10 +362,18 @@ def reconcile_state(
         })
         matches[len(records) - 1] = agent
         identities.add(identity)
-        assigned_panes.add(agent.pane_id)
+        assigned_panes.add(_pane_key(agent))
 
     tasks = []
     for record_index, record in enumerate(records):
+        if "managed_snapshot" in record:
+            managed_snapshot = record["managed_snapshot"]
+            live_agent = matches.get(record_index)
+            if managed_snapshot is not None and live_agent is not None and not _managed_runtime_is_durable(record):
+                managed_snapshot = _overlay_live_agent(managed_snapshot, record, live_agent)
+            if managed_snapshot is not None:
+                tasks.append(managed_snapshot)
+            continue
         live_agent = matches.get(record_index)
         worktree = record.get("worktree") or None
         worktree_exists = bool(worktree) and path_exists(worktree)
@@ -275,6 +406,11 @@ def reconcile_state(
             last_event_at=record.get("last_event_at") or now_iso,
             elapsed_sec=elapsed_sec,
             summary=_summary(state, record, live_agent),
+            # Binding fields come only from the durable binding (never from a live agent), so
+            # `sync` and `publish_state` emit the same keys and unbound tasks stay byte-identical.
+            herdr_session=record.get("herdr_session") or None,
+            binding_version=record.get("binding_version"),
+            runtime_health=record.get("runtime_health"),
         ))
     tasks.sort(key=lambda task: (
         STATE_PRIORITY[task.state], -_timestamp(task.last_event_at), task.project, task.task_id

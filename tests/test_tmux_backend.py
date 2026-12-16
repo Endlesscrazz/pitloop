@@ -263,6 +263,15 @@ class FakeTmuxCliTests(unittest.TestCase):
         )
         return self.db_row()[2]
 
+    def end_worker(self):
+        """End the running tmux worker for real: its pane exits, then the normal reconcile sees it."""
+        pane, _, socket = self.db_row()[2].partition("@")
+        self.remove_pane(socket, pane)
+        self.run_cli("status", "--json", extra_env=self.tmux_env(socket, pane="%1"))
+
+    def active_bindings(self):
+        return self.db_value("SELECT COUNT(*) FROM task_runtime_bindings WHERE status = 'active'")
+
     def worker_hook_env(self, pane="%10", socket=None, **changes):
         base = {
             "OCX_ROLE": "executor", "OCX_PROJECT": self.project(), "OCX_TASK_ID": "tmux-task",
@@ -417,6 +426,29 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("forced failure", done.stderr + done.stdout)
 
+    def test_relaunch_is_refused_while_the_worker_lives_and_accepted_once_it_ended(self):
+        self.launch_task()
+        first = self.db_row()[2]
+        self.assertEqual(self.active_bindings(), 1)
+        # The first worker's pane is still alive: a second launch must be refused.
+        refused = self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--json",
+            extra_env=self.tmux_env(pane="%1"), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("worker_already_live", refused.stderr + refused.stdout)
+        self.assertEqual(self.db_row()[2], first)
+        self.assertEqual(self.active_bindings(), 1)
+        # The worker ends (no raw SQL): the reconcile fails the task and closes its binding.
+        self.end_worker()
+        self.assertEqual(self.db_row()[0], "failed")
+        self.assertEqual(self.active_bindings(), 0)
+        again = self.run_cli(
+            "run", "tmux-task", "--backend", "tmux", "--json", extra_env=self.tmux_env(pane="%1"))
+        second = json.loads(again.stdout)["pane_id"]
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.db_row()[:3], ("running", "tmux", second))
+        self.assertEqual(self.active_bindings(), 1)
+
     # ---- worker identity -------------------------------------------------------------
     HERDR_CLIENT_ENV = {
         "HERDR_PANE_ID": "w1:p2", "HERDR_SESSION": "side", "HERDR_ENV": "1",
@@ -429,8 +461,8 @@ class FakeTmuxCliTests(unittest.TestCase):
             with self.subTest(restricted=restricted):
                 out = Path(task["worktree"]) / ".fake-claude-out.json"
                 out.unlink(missing_ok=True)
-                self.db_update("UPDATE tasks SET state = 'queued', backend = NULL, herdr_pane_id = NULL "
-                               "WHERE task_id = 'tmux-task'")
+                if restricted:
+                    self.end_worker()  # a real relaunch: the first worker's pane is gone
                 env = self.tmux_env(
                     pane="%1", OCX_PLANNER_PANE="%1", OCX_PLANNER_SESSION=self.sock_a,
                     FAKE_TMUX_RUN_COMMAND="1", **self.HERDR_CLIENT_ENV,
@@ -566,7 +598,7 @@ class FakeTmuxCliTests(unittest.TestCase):
 
     def test_executor_restating_the_planner_pane_keeps_the_saved_server(self):
         self.launch_task()  # saves ("%1", socket A) from the planner
-        self.db_update("UPDATE tasks SET state = 'queued', backend = NULL, herdr_pane_id = NULL")
+        self.end_worker()  # a real relaunch: the first worker's pane is gone
         self.run_cli(
             "run", "tmux-task", "--backend", "tmux", "--json",
             extra_env=self.tmux_env(self.sock_b, pane="%9", OCX_PLANNER_PANE="%1", OCX_ROLE="executor"))

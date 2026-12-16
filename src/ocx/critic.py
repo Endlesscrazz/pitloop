@@ -36,6 +36,10 @@ DEFAULT_MAX_DIFF_CHARS = 400_000
 AUTO_COMPACT_THRESHOLD_CHARS = 120_000
 _MAX_REVIEW_RULES_CHARS = 20_000
 _VALID_FINDING_ACTIONS = frozenset({"fix", "ask", "no_action"})
+# Headless agy cannot prompt for shell-command confirmation: it auto-denies the
+# command and aborts the turn with an empty response. Denying commands via settings
+# returns a normal tool error to the model so it can finish a read-only review.
+_AGY_READONLY_SETTINGS = '{"permissions":{"deny":["command(*)"]}}'
 
 
 def default_max_rounds_for_tier(tier: int) -> int:
@@ -277,6 +281,23 @@ def next_effective_round(
             default=0,
         ) + 1
     return max(0, int(fallback_rounds)) + 1
+
+
+def next_governed_round(
+    prior_reviews: Sequence[Mapping[str, Any]], *, completed_rounds: int = 0,
+) -> int:
+    """The next review round for CLI `review` and MCP `pitloop_gate` (shared rule).
+
+    `completed_rounds` (the task's persisted `review_rounds`) is a floor: a material contract
+    amendment supersedes earlier review rows but keeps the attempt and its spent rounds, so an
+    `error` row written after the amendment never resets the count to round 1. An `error`
+    verdict never advances the count either, so the same round can be retried.
+    """
+    highest = max(
+        (int(row.get("round_num", 0) or 0) for row in prior_reviews if row.get("verdict") != "error"),
+        default=0,
+    )
+    return max(highest, max(0, int(completed_rounds or 0))) + 1
 
 
 def extract_prior_blockers(
@@ -668,11 +689,14 @@ def build_critic_command(
         base = ["gemini", "--output-format", "json", "--approval-mode", "plan", *model_args]
         return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer == "agy":
+        # agy's -p/--print/--prompt takes a string value, so never pass a bare -p.
+        # Piped stdin works without it; otherwise bind the prompt with --prompt=.
         base = [
-            "agy", "-p", "--output-format", "json", "--mode", "plan",
+            "agy", "--output-format", "json", "--mode", "plan",
             *model_args, "--effort", "high",
+            "--settings", _AGY_READONLY_SETTINGS,
         ]
-        return base if use_stdin else [*base, prompt]
+        return base if use_stdin else [*base, f"--prompt={prompt}"]
     if reviewer in registry:
         spec = registry[reviewer]
         if not spec.critic_argv_template:
@@ -867,6 +891,11 @@ class MeteredCriticReport(CriticReport):
     fallback_reason: str | None = None
     enforce_opposite_vendor: bool | None = None
     require_coverage: bool | None = None
+    # Execution metadata (not serialized): whether this review's own critic process actually
+    # started, and, when none did, how the launch ended ("refused" before any process, or
+    # "failed" to start). Owners confirm a launch claim only when process_started is True.
+    process_started: bool | None = None
+    launch_outcome: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """The base report plus its requested/executed identity (cost metering stays out)."""
@@ -987,18 +1016,585 @@ def _combine_attempt_costs(attempts: Sequence[tuple[Any, str]]) -> tuple[Any, st
     return total, status
 
 
+SCOPED_AUTHORITY_FREE_TEXT_REFUSAL = (
+    "free-text explanation cannot extend a review limit under scoped authority; "
+    "pass --review-auth-id <AUTH_ID> for a recorded human review_round_extension decision"
+)
+
+
+class ScopedAuthorityError(RoundCapError):
+    """A scoped review-round refusal (CP02) with its stable governance code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+class CriticFallbackRequested(Exception):
+    """The primary critic model was rejected and a fallback is needed (defer_fallback=True).
+
+    Raised instead of launching a second process inline. The owner of the task database
+    decides, claims the secondary launch durably, and then calls run_critic_fallback_review.
+    Deliberately not a CriticError, so the critic's own error handling never swallows it.
+    """
+
+    def __init__(self, request: "CriticFallbackRequest") -> None:
+        self.request = request
+        super().__init__(
+            f"requested critic model {request.requested_model!r} unavailable on {request.chosen_reviewer}; "
+            "fallback deferred to the owner"
+        )
+
+
+@dataclass(frozen=True)
+class CriticFallbackRequest:
+    """Everything the primary attempt saw, so the fallback-only path never re-resolves a model."""
+
+    task: ManagedTask
+    chosen_reviewer: str
+    requested_model: str
+    requested_provider: str
+    requested_src: str
+    primary_attempts: tuple[tuple[str | None, str | None], ...]
+    primary_stdout: str
+    primary_stderr: str
+    primary_returncode: int
+    prompt: str
+    expected_files: tuple[str, ...]
+    compacted_non_code: tuple[str, ...]
+    effective_diff_chars: int
+    author_harness: str
+    author_model: str
+    author_provider: str
+    author_src: str
+    author_family: str
+    worktree: Path
+    use_stdin: bool
+    send_stdin: bool
+    run_kwargs: Mapping[str, Any]
+    runner: Any
+    created_at: str
+    review_kwargs: Mapping[str, Any]
+    attempt_id: int | None = None
+    contract_fingerprint: str | None = None
+    review_auth_id: str | None = None
+    # Scoped (CP02) requests only: what the public fallback path needs to re-decide the round
+    # limit against the live grant row (the caller's round/cap request, the approved base cap,
+    # the configured tier cap and the grant id). None for a legacy (unscoped) review.
+    scoped_authority: Mapping[str, Any] | None = None
+    # The primary attempt's own metering, measured once when it ended: its cost and cost status
+    # (priced as the model it requested, `primary_priced_model`) and its execution duration.
+    # The resumed or declined round counts these exactly once and never re-prices the rejected
+    # primary; owner wait time between the two processes is never counted.
+    primary_cost_usd: Any = None
+    primary_cost_status: str = "unknown"
+    primary_duration_sec: float = 0.0
+    primary_priced_model: str | None = None
+
+    @property
+    def fallback_reason(self) -> str:
+        return f"requested model {self.requested_model!r} unavailable; fell back to the harness default"
+
+
+def _scoped_round_decision(
+    task: ManagedTask, kwargs: Mapping[str, Any], *, attempt_id: int, review_auth_id: str | None,
+    configured_tier_cap: int | None, authority_connection: Any, review_authorization: Any,
+    authority_now_utc: Any, approved_base_cap: int | None = None,
+) -> Any:
+    """Decide the governed round limit before any critic process starts; raise on refusal."""
+    from .governance import GovernanceError, approved_base_round_cap, decide_scoped_round_limit
+
+    round_num = kwargs.get("round_num")
+    try:
+        approved = (
+            approved_base_cap if approved_base_cap is not None
+            else approved_base_round_cap(default_max_rounds_for_tier(task.tier), configured_tier_cap)
+        )
+    except GovernanceError as error:
+        raise ScopedAuthorityError(error.code, f"scoped authorization refused [{error.code}]: {error.detail}") from error
+    requested = kwargs.get("max_rounds")
+    override_text = str(kwargs.get("override_reason") or "").strip()
+    try:
+        return decide_scoped_round_limit(
+            project=task.project, task_id=task.task_id, attempt_id=attempt_id, requested_round=round_num,
+            approved_base_cap=approved, requested_max_rounds=requested, auth_id=review_auth_id,
+            conn=authority_connection, authorization=review_authorization, now_utc=authority_now_utc,
+        )
+    except GovernanceError as error:
+        message = (
+            f"Round {round_num} (requested cap {requested}) exceeds the approved base round cap ({approved}); "
+            f"scoped authorization refused [{error.code}]: {error.detail or error.code}"
+        )
+        if error.code == "missing_round_authorization" and (override_text or not review_auth_id):
+            message += "; " + SCOPED_AUTHORITY_FREE_TEXT_REFUSAL
+        raise ScopedAuthorityError(error.code, message) from error
+
+
+def normalize_reviewer_choice(reviewer: Any) -> str | None:
+    """A blank or literal "auto" reviewer means automatic selection (None); others pass as given."""
+    if reviewer is None:
+        return None
+    text = str(reviewer).strip()
+    if not text or text.lower() == "auto":
+        return None
+    return text
+
+
+def resolve_primary_critic_target(
+    task: ManagedTask, *, reviewer: str | None, model: str | None,
+    custom_harnesses: Mapping[str, Any] | None, enforce_opposite_vendor: bool,
+    available_fn: Callable[[str], bool] | None = None, runner: Any = None,
+) -> tuple[tuple[str, str] | None, str | None]:
+    """Resolve the canonical primary (reviewer, model) once, exactly as the critic would.
+
+    Same inputs as the critic's own selection (author model, opposite-vendor strictness and the
+    availability check the critic would use for this runner). Returns (target, None), or
+    (None, refusal) when the opposite-vendor policy admits no automatic reviewer (the critic
+    then refuses without any process). Other errors raise, as the critic would.
+    """
+    reviewer = normalize_reviewer_choice(reviewer)  # "auto" is automatic routing, never a harness name
+    eff_avail = available_fn if available_fn is not None else (is_executable_available if runner is None else None)
+    task_model = (getattr(task, "model", None) or "").strip() or None
+    try:
+        target = resolve_critic_target(
+            task.executor, reviewer=reviewer, model=model, custom_harnesses=custom_harnesses,
+            available_fn=eff_avail, author_model=task_model, strict=enforce_opposite_vendor,
+        )
+    except ValueError as error:
+        if not enforce_opposite_vendor or reviewer is not None:
+            raise
+        return None, str(error)
+    return target, None
+
+
+def launch_claim_settlement(report: Any) -> tuple[bool, str]:
+    """(confirm, outcome) for the launch claim of the critic process behind `report`.
+
+    A claim is confirmed only when that process actually started; otherwise its outcome is
+    "refused" (stopped before any process) or "failed" (the process could not start).
+    """
+    started = getattr(report, "process_started", None) is True
+    if started:
+        return True, str(getattr(report, "verdict", None) or "unknown")
+    return False, str(getattr(report, "launch_outcome", None) or "refused")
+
+
 def run_critic_review(
     task: ManagedTask, *args: Any, attempt_id: int | None = None,
-    contract_fingerprint: str | None = None, **kwargs: Any,
+    contract_fingerprint: str | None = None,
+    review_auth_id: str | None = None, require_scoped_authority: bool = False,
+    authority_connection: Any = None, authority_now_utc: Any = None,
+    review_authorization: Any = None, configured_tier_cap: int | None = None,
+    approved_base_cap: int | None = None,
+    **kwargs: Any,
 ) -> CriticReport:
-    """Run one review bound to the attempt and contract captured before it starts.
+    """Run one review bound to the attempt and contract captured before it starts (public API).
 
     A review that returns after the task's contract or attempt changed keeps its old
     identity, so admission can refuse it. All other arguments go to the critic as-is.
+
+    CP02 scoped enforcement (a supplied `review_auth_id` -- even a blank one --,
+    `require_scoped_authority`, `review_authorization` or `approved_base_cap`): the approved
+    base cap is always derived here as `min(tier default, configured_tier_cap)` (a configured 0
+    stays 0), fixed before the caller's `max_rounds`; a caller `approved_base_cap` that differs
+    from it is refused, never trusted. The persisted grant is always read live on
+    `authority_connection`, which is required: without it the review fails closed, and an
+    in-memory `review_authorization` snapshot is never used in place of the live row. A round
+    or a requested cap above the base runs only with a valid grant; free text never extends
+    it, and an explicit `attempt_id` must equal the task's own attempt. All checks happen
+    before any critic process starts, and an inline model-not-found fallback re-reads the
+    live grant before its second process. Without scoped enforcement the legacy behaviour is
+    unchanged.
+
+    `critic_target=(reviewer, model)` is the canonical primary target the owner resolved once
+    (resolve_primary_critic_target) and bound its launch claim to; it is executed verbatim.
+
+    With `defer_fallback=True` a rejected primary model raises CriticFallbackRequested
+    instead of launching a second process; see run_critic_fallback_review.
     """
-    bound_attempt = int(attempt_id if attempt_id is not None else (getattr(task, "attempt_id", 1) or 1))
-    report = _run_critic_review_unbound(task, *args, **kwargs)
-    return replace(report, attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint)
+    if "scoped_round_limit" in kwargs or "_fallback_resume" in kwargs or "_fallback_authority_check" in kwargs:
+        raise TypeError("scoped_round_limit / _fallback_resume / _fallback_authority_check are internal to the critic")
+    scoped = bool(
+        review_auth_id is not None or require_scoped_authority or review_authorization is not None
+        or approved_base_cap is not None
+    )
+    if scoped:
+        from .governance import GovernanceError, approved_base_round_cap
+
+        if authority_connection is None:
+            raise ScopedAuthorityError(
+                "missing_round_authorization",
+                "scoped authorization refused [missing_round_authorization]: the authorization cannot be "
+                "checked without the task database (a live authority_connection is required)",
+            )
+        try:
+            derived_cap = approved_base_round_cap(default_max_rounds_for_tier(task.tier), configured_tier_cap)
+        except GovernanceError as error:
+            raise ScopedAuthorityError(
+                error.code, f"scoped authorization refused [{error.code}]: {error.detail}",
+            ) from error
+        if approved_base_cap is not None and (
+            isinstance(approved_base_cap, bool) or not isinstance(approved_base_cap, int)
+            or approved_base_cap != derived_cap
+        ):
+            raise ScopedAuthorityError(
+                "approved_base_cap_mismatch",
+                f"scoped authorization refused [approved_base_cap_mismatch]: caller approved_base_cap "
+                f"{approved_base_cap!r} differs from the approved base cap {derived_cap} derived from tier "
+                f"{task.tier} and configured cap {configured_tier_cap!r}",
+            )
+        approved_base_cap = derived_cap
+        review_authorization = None  # never an unverified snapshot: the live row is read
+    return _run_critic_review_validated(
+        task, *args, attempt_id=attempt_id, contract_fingerprint=contract_fingerprint,
+        review_auth_id=review_auth_id, require_scoped_authority=require_scoped_authority,
+        authority_connection=authority_connection, authority_now_utc=authority_now_utc,
+        review_authorization=review_authorization, configured_tier_cap=configured_tier_cap,
+        approved_base_cap=approved_base_cap, **kwargs,
+    )
+
+
+def _run_critic_review_validated(
+    task: ManagedTask, *args: Any, attempt_id: int | None = None,
+    contract_fingerprint: str | None = None,
+    review_auth_id: str | None = None, require_scoped_authority: bool = False,
+    authority_connection: Any = None, authority_now_utc: Any = None,
+    review_authorization: Any = None, configured_tier_cap: int | None = None,
+    approved_base_cap: int | None = None,
+    **kwargs: Any,
+) -> CriticReport:
+    """Internal post-validation worker path; never a public entry point.
+
+    Used only by the owner of the task database after it validated the grant live (MCP's
+    worker thread, which may not touch the owner's sqlite connection), and by the public
+    run_critic_review after its own checks. It may run on an owner-supplied
+    `approved_base_cap` and, without `authority_connection`, on the owner's validated
+    `review_authorization` snapshot; the owner re-checks the live grant inside each launch
+    claim. A scoped inline fallback (defer_fallback=False) re-reads the live grant before the
+    second process and fails closed when no live database check can run.
+    """
+    if "scoped_round_limit" in kwargs or "_fallback_resume" in kwargs or "_fallback_authority_check" in kwargs:
+        raise TypeError("scoped_round_limit / _fallback_resume / _fallback_authority_check are internal to the critic")
+    auth_key = str(review_auth_id).strip() if review_auth_id is not None and str(review_auth_id).strip() else None
+    # Supplying review_auth_id selects scoped mode even when it is blank: a blank id fails
+    # closed (missing_round_authorization) and never falls back to the legacy free-text path.
+    scoped = bool(
+        review_auth_id is not None or require_scoped_authority or review_authorization is not None
+        or approved_base_cap is not None
+    )
+    task_attempt = int(getattr(task, "attempt_id", 1) or 1)
+    if scoped:
+        # Scoped authority is always judged against the task's own attempt, never the caller's.
+        if attempt_id is not None and (isinstance(attempt_id, bool) or int(attempt_id) != task_attempt):
+            raise ScopedAuthorityError(
+                "authorization_scope_mismatch",
+                f"explicit attempt_id {attempt_id} does not match the task's attempt {task_attempt}; "
+                "scoped authorization refused [authorization_scope_mismatch]",
+            )
+        bound_attempt = task_attempt
+        round_num = kwargs.get("round_num")
+        if type(round_num) is not int or round_num < 1:
+            raise ValueError("round_num must be a positive integer")
+        requested_kwargs = dict(kwargs)  # the caller's own round and cap request, before governing
+        decision = _scoped_round_decision(
+            task, requested_kwargs, attempt_id=bound_attempt, review_auth_id=auth_key,
+            configured_tier_cap=configured_tier_cap, authority_connection=authority_connection,
+            review_authorization=review_authorization, authority_now_utc=authority_now_utc,
+            approved_base_cap=approved_base_cap,
+        )
+        # The governed limit replaces the legacy tier clamp (it may be 0-based plus a grant).
+        kwargs["max_rounds"] = decision.round_limit
+        kwargs["allow_explicit_up_to_hard_cap"] = False
+        kwargs["scoped_round_limit"] = decision.round_limit
+        recorded_auth = decision.auth_id
+        scoped_authority: dict[str, Any] | None = {
+            "round_num": requested_kwargs.get("round_num"),
+            "max_rounds": requested_kwargs.get("max_rounds"),
+            "override_reason": requested_kwargs.get("override_reason"),
+            "approved_base_cap": decision.approved_base_cap,
+            "configured_tier_cap": configured_tier_cap,
+            "review_auth_id": auth_key,
+            "attempt_id": bound_attempt,
+        }
+        if not kwargs.get("defer_fallback", False):
+            kwargs["_fallback_authority_check"] = _live_fallback_authority_check(
+                task, requested_kwargs, attempt_id=bound_attempt, review_auth_id=auth_key,
+                configured_tier_cap=configured_tier_cap, authority_connection=authority_connection,
+                authority_now_utc=authority_now_utc, approved_base_cap=decision.approved_base_cap,
+            )
+    else:
+        bound_attempt = int(attempt_id if attempt_id is not None else task_attempt)
+        recorded_auth = None
+        scoped_authority = None
+    try:
+        report = _run_critic_review_unbound(task, *args, **kwargs)
+    except CriticFallbackRequested as deferred:
+        deferred.request = replace(
+            deferred.request, attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint,
+            review_auth_id=recorded_auth, scoped_authority=scoped_authority,
+        )
+        raise
+    return replace(
+        report, attempt_id=bound_attempt, contract_fingerprint=contract_fingerprint, review_auth_id=recorded_auth,
+    )
+
+
+def _live_fallback_authority_check(
+    task: ManagedTask, kwargs: Mapping[str, Any], *, attempt_id: int, review_auth_id: str | None,
+    configured_tier_cap: int | None, authority_connection: Any, authority_now_utc: Any, approved_base_cap: int,
+) -> Callable[[], str | None]:
+    """A live re-check of the scoped grant right before an inline fallback's second process.
+
+    Returns None when the fallback may launch, else the refusal. Reads the persisted grant on
+    `authority_connection` with a fresh clock reading; no connection means no live check can
+    run, so the fallback is refused (fail closed).
+    """
+    snapshot = dict(kwargs)
+
+    def check() -> str | None:
+        if authority_connection is None:
+            return ("scoped authorization refused [missing_round_authorization]: no live task database "
+                    "check can run before the fallback launch")
+        try:
+            _scoped_round_decision(
+                task, snapshot, attempt_id=attempt_id, review_auth_id=review_auth_id,
+                configured_tier_cap=configured_tier_cap, authority_connection=authority_connection,
+                review_authorization=None, authority_now_utc=authority_now_utc,
+                approved_base_cap=approved_base_cap,
+            )
+        except ScopedAuthorityError as error:
+            return str(error)
+        except Exception as error:  # cannot prove the grant: fail closed
+            return f"scoped authorization re-check failed: {type(error).__name__}: {error}"
+        return None
+
+    return check
+
+
+def _request_is_scoped(request: CriticFallbackRequest) -> bool:
+    return bool(
+        request.scoped_authority is not None or request.review_auth_id
+        or request.review_kwargs.get("scoped_round_limit") is not None
+    )
+
+
+# The contract terms of a captured task row re-compared against the live row at consume time.
+_FALLBACK_CONTRACT_TERMS = (
+    "repo_root", "branch", "base_ref", "base_sha", "worktree", "goal", "acceptance_cmd", "allowed_paths", "tier",
+)
+
+
+def _fallback_task_fields(task: Any) -> dict[str, Any]:
+    """The contract terms the deferred request captured (only those the task object carries)."""
+    return {name: getattr(task, name) for name in _FALLBACK_CONTRACT_TERMS if hasattr(task, name)}
+
+
+def _check_fallback_authority(
+    request: CriticFallbackRequest, *, authority_connection: Any, authority_now_utc: Any, secondary_claim: Any,
+    live_contract_fingerprint_fn: Callable[[], str | None] | None = None,
+) -> None:
+    """Fail closed unless this deferred fallback may launch now; spend its claim exactly once.
+
+    A scoped request re-decides its round limit against the persisted grant row on
+    `authority_connection` with a fresh clock reading (a revoked or expired grant refuses;
+    without a connection, a round that needs a grant cannot be proven and is refused), and it
+    needs a `secondary_claim`: the live, owner-issued `claimed` fallback claim for exactly this
+    request. The claim is consumed (single-use) in one BEGIN IMMEDIATE write that re-checks the
+    grant with the post-lock clock, so a replay of the same request and claim refuses. A legacy
+    (unscoped) request without a claim keeps its old behaviour; with one, the claim is still
+    checked and consumed. The consume transaction also re-reads the live task row: it must
+    still be the claim's attempt, still `reviewing`, still carry the contract terms the request
+    captured and, with `live_contract_fingerprint_fn`, the claim's contract fingerprint -- a
+    planner hold, recut or amendment after the secondary claim refuses with zero launches.
+    Raises ScopedAuthorityError; nothing is launched on refusal.
+    """
+    scoped = _request_is_scoped(request)
+    snapshot = request.scoped_authority
+    if scoped and snapshot is None:
+        raise ScopedAuthorityError(
+            "missing_round_authorization",
+            "scoped authorization refused [missing_round_authorization]: the deferred fallback request "
+            "carries no scoped decision to re-check",
+        )
+
+    def decide(conn: Any, now: Any) -> None:
+        assert snapshot is not None
+        _scoped_round_decision(
+            request.task,
+            {"round_num": snapshot.get("round_num"), "max_rounds": snapshot.get("max_rounds"),
+             "override_reason": snapshot.get("override_reason")},
+            attempt_id=int(snapshot.get("attempt_id") or request.attempt_id or 1),
+            review_auth_id=snapshot.get("review_auth_id"),
+            configured_tier_cap=snapshot.get("configured_tier_cap"),
+            authority_connection=conn, review_authorization=None,
+            authority_now_utc=now, approved_base_cap=snapshot.get("approved_base_cap"),
+        )
+
+    if scoped:
+        decide(authority_connection, authority_now_utc)  # early refusal with the grant's own code
+    if secondary_claim is None:
+        if scoped:
+            raise ScopedAuthorityError(
+                "fallback_claim_missing",
+                "a scoped deferred fallback needs the owner's fresh single-use secondary launch claim",
+            )
+        return
+    if authority_connection is None:
+        raise ScopedAuthorityError(
+            "fallback_claim_invalid", "the secondary launch claim cannot be checked without the task database",
+        )
+    from .governance import GovernanceError, consume_launch_claim
+
+    expected: dict[str, Any] = {
+        "role": "reviewer", "executor": request.chosen_reviewer, "fallback_from": request.requested_model,
+        "project": request.task.project, "task_id": request.task.task_id,
+    }
+    if request.attempt_id is not None:
+        expected["attempt_id"] = int(request.attempt_id)
+    if request.contract_fingerprint:
+        expected["contract_fingerprint"] = request.contract_fingerprint
+
+    def live_grant(now: Any) -> None:
+        # Inside the consume transaction, with the one post-lock clock reading that also judged
+        # the claim's own expiry (the injected `authority_now_utc`, sampled after the lock).
+        try:
+            decide(authority_connection, now)
+        except ScopedAuthorityError as error:
+            raise GovernanceError(error.code, str(error)) from error
+
+    try:
+        consume_launch_claim(
+            authority_connection, getattr(secondary_claim, "launch_id", ""), expected=expected,
+            actor="critic:fallback", authority_check=live_grant if scoped else None,
+            contract_fingerprint_fn=live_contract_fingerprint_fn, required_task_states=("reviewing",),
+            expected_task_fields=_fallback_task_fields(request.task), now_utc=authority_now_utc,
+        )
+    except GovernanceError as error:
+        code = {
+            "launch_claim_expired": "fallback_claim_expired",
+            "launch_already_consumed": "fallback_claim_consumed",
+            "unknown_launch_id": "fallback_claim_invalid",
+            "launch_not_claimed": "fallback_claim_invalid",
+            "launch_target_changed": "fallback_claim_invalid",
+            "task_missing": "fallback_task_changed",
+            "attempt_changed": "fallback_task_changed",
+            "task_not_launchable": "fallback_task_changed",
+            "task_state_changed": "fallback_task_changed",
+            "contract_changed": "fallback_task_changed",
+        }.get(error.code, error.code)
+        raise ScopedAuthorityError(
+            code,
+            f"the secondary launch claim is not a live, unspent owner-issued fallback claim for this request "
+            f"[{error.code}]: {error.detail or error.code}",
+        ) from error
+
+
+def run_critic_fallback_review(
+    request: CriticFallbackRequest, *, runner: Callable[..., Any] | None = None,
+    authority_connection: Any = None, authority_now_utc: Any = None, secondary_claim: Any = None,
+    live_contract_fingerprint_fn: Callable[[], str | None] | None = None,
+) -> CriticReport:
+    """The explicit fallback-only path: exactly one secondary process, never a third.
+
+    Pins the reviewer the primary attempt used and skips resolve_critic_target, so no model
+    is re-selected; the command is built with model=None, so the rejected `--model` is never
+    sent. Under the opposite-vendor rule the harness-default provider is checked before the
+    launch and the executed provider after it. Both attempts are merged into one report for
+    the same round (combined cost, `model_fallback` note, `fallback_reason`).
+
+    Public boundary (CP02): a scoped request is re-validated against the live grant row on
+    `authority_connection` before any secondary process; a revoked or expired grant, or a
+    grant that cannot be checked (no connection), raises ScopedAuthorityError with zero
+    launches. A scoped request also needs `secondary_claim` (the owner's fresh `claimed`
+    fallback claim); it is consumed once, so replaying the same request and claim refuses.
+    Consumption re-reads the live task row (attempt, `reviewing`, contract terms and, with
+    `live_contract_fingerprint_fn`, the fingerprint under the owner's config): a hold, recut
+    or amendment after the secondary claim raises ScopedAuthorityError with zero launches.
+    `authority_now_utc` (an injected clock; None is the live UTC clock) is sampled once after
+    the consume transaction's write lock and judges both the claim's expiry and the live grant:
+    an expired (or malformed-expiry) claim raises `fallback_claim_expired` with zero launches.
+    """
+    _check_fallback_authority(
+        request, authority_connection=authority_connection, authority_now_utc=authority_now_utc,
+        secondary_claim=secondary_claim, live_contract_fingerprint_fn=live_contract_fingerprint_fn,
+    )
+    return _run_critic_fallback_review(request, runner=runner)
+
+
+def _run_critic_fallback_review(
+    request: CriticFallbackRequest, *, runner: Callable[..., Any] | None = None,
+) -> CriticReport:
+    """Unchecked resume of a deferred fallback; callers validate authority first (internal)."""
+    kwargs = dict(request.review_kwargs)
+    if runner is not None:
+        kwargs["runner"] = runner
+    kwargs["allow_model_fallback"] = False
+    kwargs["defer_fallback"] = False
+    # scoped_round_limit (if any) stays: it was decided before the primary attempt started.
+    report = _run_critic_review_unbound(request.task, **kwargs, _fallback_resume=request)
+    return replace(
+        report, attempt_id=request.attempt_id, contract_fingerprint=request.contract_fingerprint,
+        review_auth_id=request.review_auth_id,
+    )
+
+
+def _harness_default_independence_problem(
+    chosen_reviewer: str, custom: Mapping[str, Any] | None, *, author_provider: str, author_family: str,
+) -> str | None:
+    """Why the fallback command (built with no --model) is not provably independent, or None.
+
+    The fallback runs whatever model the harness is configured with. A concrete discovered
+    model is classified by name; an undiscovered one stays "auto" -- never None, which would
+    stand in the registry's default model (e.g. aider's "sonnet") that the command does not
+    send -- so only pinned provider metadata can prove it. An unpinned multi-provider harness
+    therefore fails closed before any secondary launch.
+    """
+    registry = build_registry(custom)
+    default_model = resolve_executed_model_id(chosen_reviewer, None)
+    default_provider, source = resolve_model_provider(
+        chosen_reviewer, default_model, custom=custom, role="critic", expand_aliases=False,
+    )
+    problem = provider_independence_problem(
+        author_provider, default_provider, author_family=author_family,
+        reviewer_family=registry[chosen_reviewer].family if chosen_reviewer in registry else "",
+    )
+    if problem is None:
+        return None
+    return f"harness-default reviewer {default_model!r} [{default_provider} via {source}] is not independent: {problem}"
+
+
+def fallback_independence_problem(request: CriticFallbackRequest) -> str | None:
+    """Why the harness-default fallback reviewer is not provably independent, or None.
+
+    Only meaningful under the opposite-vendor rule; checked before any fallback launch (and the
+    executed provider is checked again after it). Same rule as the strict inline fallback.
+    """
+    if not bool(request.review_kwargs.get("enforce_opposite_vendor", False)):
+        return None
+    return _harness_default_independence_problem(
+        request.chosen_reviewer, request.review_kwargs.get("custom_harnesses"),
+        author_provider=request.author_provider, author_family=request.author_family,
+    )
+
+
+def decline_critic_fallback(request: CriticFallbackRequest, reason: str) -> CriticReport:
+    """The owner refused the fallback: one error report for the round, zero further processes.
+
+    The primary attempt (and its cost) stays on the report; the rejected model is never
+    claimed as executed.
+    """
+    kwargs = dict(request.review_kwargs)
+    kwargs["allow_model_fallback"] = False
+    kwargs["defer_fallback"] = False
+    # scoped_round_limit (if any) stays: it was decided before the primary attempt started.
+    report = _run_critic_review_unbound(
+        request.task, **kwargs, _fallback_resume=request,
+        _fallback_decline=str(reason or "fallback declined by the owner"),
+    )
+    return replace(
+        report, attempt_id=request.attempt_id, contract_fingerprint=request.contract_fingerprint,
+        review_auth_id=request.review_auth_id,
+    )
 
 
 def _run_critic_review_unbound(
@@ -1027,8 +1623,19 @@ def _run_critic_review_unbound(
     codex_config_path: Path | None = None,
     allow_model_fallback: bool = True,
     fallback_cost_guard: Callable[[Any, str], str | None] | None = None,
+    scoped_round_limit: int | None = None,
+    defer_fallback: bool = False,
+    critic_target: tuple[str, str | None] | None = None,
+    critic_target_error: str | None = None,
+    _fallback_resume: CriticFallbackRequest | None = None,
+    _fallback_decline: str | None = None,
+    _fallback_authority_check: Callable[[], str | None] | None = None,
 ) -> CriticReport:
     """Run one review; command and response failures never approve a candidate.
+
+    `defer_fallback=True`: a rejected primary model raises CriticFallbackRequested instead of
+    launching a second process here (the owner claims it first). `_fallback_resume` is the
+    fallback-only path (run_critic_fallback_review): it never re-resolves the reviewer.
 
     Every critic process is metered on its own. Before a model-not-found fallback launches
     a second process, the first one's cost goes to `fallback_cost_guard` (a non-None
@@ -1036,14 +1643,25 @@ def _run_critic_review_unbound(
 
     `mcp_allowlist` disables every other configured MCP server on a Codex critic.
     """
+    # Every parameter as passed (captured before any local is bound), for the fallback-only path.
+    _fallback_review_kwargs = {
+        name: value for name, value in locals().items()
+        if name not in ("task", "_fallback_resume", "_fallback_decline", "_fallback_authority_check")
+    }
     if not diff_text.strip():
         raise CriticError("Empty diff: nothing to review")
     if type(round_num) is not int or round_num < 1:
         raise ValueError("round_num must be a positive integer")
-    round_limit = _round_limit(
+    reviewer = normalize_reviewer_choice(reviewer)  # same canonical selection as the owner's resolver
+    if scoped_round_limit is not None:
+        # Scoped enforcement decided the governed limit already; free text plays no part here.
+        if round_num > scoped_round_limit:
+            raise RoundCapError(
+                f"Round {round_num} exceeds the scoped governed round limit ({scoped_round_limit})."
+            )
+    elif round_num > (round_limit := _round_limit(
         max_rounds, tier=task.tier, allow_explicit_up_to_hard_cap=allow_explicit_up_to_hard_cap,
-    )
-    if round_num > round_limit and not (override_reason and override_reason.strip()):
+    )) and not (override_reason and override_reason.strip()):
         raise RoundCapError(
             f"Round {round_num} exceeds the automated round cap ({round_limit}). "
             'Use pitloop accept <task_id> --reason "<named checks>", git reset and redesign, or --override "<reason>".'
@@ -1051,9 +1669,16 @@ def _run_critic_review_unbound(
     registry = build_registry(custom_harnesses)
     eff_avail = available_fn if available_fn is not None else (is_executable_available if runner is None else None)
     task_model = (getattr(task, "model", None) or "").strip() or None
-    author_harness, author_model, author_provider, author_src, author_family = _author_identity(
-        task.executor, task_model, custom_harnesses,
-    )
+    resume = _fallback_resume
+    if resume is None:
+        author_harness, author_model, author_provider, author_src, author_family = _author_identity(
+            task.executor, task_model, custom_harnesses,
+        )
+    else:
+        author_harness, author_model, author_provider, author_src, author_family = (
+            resume.author_harness, resume.author_model, resume.author_provider, resume.author_src,
+            resume.author_family,
+        )
 
     def _identity(
         reviewer_name: str | None, requested: str | None, executed: str | None,
@@ -1079,95 +1704,119 @@ def _run_critic_review_unbound(
             created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
             override_reason=override_reason,
             review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
-            cost_usd=0.0, cost_status="zero_fixture", **ident,
+            cost_usd=0.0, cost_status="zero_fixture", process_started=False, launch_outcome="refused", **ident,
         )
 
-    if enforce_opposite_vendor and author_provider == "unknown":
-        # Fail closed: independence cannot be shown against an author of unknown provenance.
-        return _refused(
-            f"CriticError: opposite-vendor review refused: author model provider is unknown "
-            f"(author={task.executor} model={author_model!r}, evidence={author_src})",
-            str(reviewer or ""), model, _identity(reviewer, model, None, None, None),
-        )
-    try:
-        chosen_reviewer, chosen_model = resolve_critic_target(
-            task.executor,
-            reviewer=reviewer,
-            model=model,
-            custom_harnesses=custom_harnesses,
-            available_fn=eff_avail,
-            author_model=task_model,
-            strict=enforce_opposite_vendor,
-        )
-    except ValueError as error:
-        if not enforce_opposite_vendor or reviewer is not None:
-            raise
-        return _refused(
-            f"CriticError: {error}", "", model, _identity(None, model, None, None, None),
-        )
-    requested_provider, requested_src = resolve_model_provider(
-        chosen_reviewer, chosen_model, custom=custom_harnesses, role="critic",
-    )
-    # A requested model counts only if the critic command actually sends it; otherwise the
-    # CLI runs its own configured model and the request proves nothing.
-    model_sent = bool(
-        chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
-        and harness_sends_model(chosen_reviewer, role="critic", custom=custom_harnesses)
-    )
-    if enforce_opposite_vendor:
-        reviewer_family = registry[chosen_reviewer].family if chosen_reviewer in registry else ""
-        problem = provider_independence_problem(
-            author_provider, requested_provider, author_family=author_family, reviewer_family=reviewer_family,
-        )
-        if problem is not None:
+    if resume is None:
+        if enforce_opposite_vendor and author_provider == "unknown":
+            # Fail closed: independence cannot be shown against an author of unknown provenance.
             return _refused(
-                f"CriticError: same-vendor critic refused "
-                f"(author={task.executor} [{author_family}/{author_provider}], "
-                f"reviewer={chosen_reviewer} [{reviewer_family}/{requested_provider}]): {problem}",
-                chosen_reviewer, chosen_model,
+                f"CriticError: opposite-vendor review refused: author model provider is unknown "
+                f"(author={task.executor} model={author_model!r}, evidence={author_src})",
+                str(reviewer or ""), model, _identity(reviewer, model, None, None, None),
+            )
+        if critic_target_error is not None:
+            # The owner could not resolve any independent reviewer: nothing was claimed or launched.
+            return _refused(
+                f"CriticError: {critic_target_error}", "", model, _identity(None, model, None, None, None),
+            )
+        if critic_target is not None:
+            # The canonical target the owner resolved once and claimed; executed verbatim.
+            chosen_reviewer, chosen_model = critic_target
+            if chosen_reviewer not in registry:
+                raise ValueError(f"Unknown critic reviewer: {chosen_reviewer!r}")
+        else:
+            try:
+                chosen_reviewer, chosen_model = resolve_critic_target(
+                    task.executor,
+                    reviewer=reviewer,
+                    model=model,
+                    custom_harnesses=custom_harnesses,
+                    available_fn=eff_avail,
+                    author_model=task_model,
+                    strict=enforce_opposite_vendor,
+                )
+            except ValueError as error:
+                if not enforce_opposite_vendor or reviewer is not None:
+                    raise
+                return _refused(
+                    f"CriticError: {error}", "", model, _identity(None, model, None, None, None),
+                )
+        requested_provider, requested_src = resolve_model_provider(
+            chosen_reviewer, chosen_model, custom=custom_harnesses, role="critic",
+        )
+        # A requested model counts only if the critic command actually sends it; otherwise the
+        # CLI runs its own configured model and the request proves nothing.
+        model_sent = bool(
+            chosen_model and chosen_model.strip() and chosen_model.strip().lower() != "auto"
+            and harness_sends_model(chosen_reviewer, role="critic", custom=custom_harnesses)
+        )
+        if enforce_opposite_vendor:
+            reviewer_family = registry[chosen_reviewer].family if chosen_reviewer in registry else ""
+            problem = provider_independence_problem(
+                author_provider, requested_provider, author_family=author_family, reviewer_family=reviewer_family,
+            )
+            if problem is not None:
+                return _refused(
+                    f"CriticError: same-vendor critic refused "
+                    f"(author={task.executor} [{author_family}/{author_provider}], "
+                    f"reviewer={chosen_reviewer} [{reviewer_family}/{requested_provider}]): {problem}",
+                    chosen_reviewer, chosen_model,
+                    _identity(chosen_reviewer, chosen_model, None, requested_provider, requested_src),
+                )
+        worktree = Path(task.worktree or task.repo_root)
+        expected_files = tuple(changed_files) if changed_files else ()
+        if is_non_code_diff_compaction_enabled():
+            effective_diff, compacted_non_code = compact_non_code_diff(
+                diff_text, max_diff_chars=min(max_diff_chars, AUTO_COMPACT_THRESHOLD_CHARS),
+            )
+        else:
+            effective_diff, compacted_non_code = diff_text, []
+        review_rules = (
+            load_base_review_rules(worktree, base_sha, expected_files)
+            if (load_base_rules and worktree.is_dir())
+            else ""
+        )
+        prompt = build_critic_prompt(
+            task, base_sha=base_sha, head_sha=head_sha, diff_text=effective_diff,
+            verification_summary=verification_summary, max_diff_chars=max_diff_chars,
+            frame_text=frame_text, review_rules=review_rules,
+            round_num=round_num, changed_files=expected_files,
+            prior_blockers=prior_blockers, review_mode=review_mode,
+            prior_head_sha=prior_head_sha, excluded_count=len(excluded_paths),
+        )
+        use_stdin = runner is None
+        try:
+            command = build_critic_command(
+                chosen_reviewer, chosen_model, worktree, prompt,
+                use_stdin=use_stdin, custom_harnesses=custom_harnesses,
+                mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path,
+            )
+        except CriticError as error:
+            return _refused(
+                f"CriticError: {error}", chosen_reviewer, chosen_model,
                 _identity(chosen_reviewer, chosen_model, None, requested_provider, requested_src),
             )
-    worktree = Path(task.worktree or task.repo_root)
-    expected_files = tuple(changed_files) if changed_files else ()
-    if is_non_code_diff_compaction_enabled():
-        effective_diff, compacted_non_code = compact_non_code_diff(
-            diff_text, max_diff_chars=min(max_diff_chars, AUTO_COMPACT_THRESHOLD_CHARS),
+        template_has_prompt = (
+            chosen_reviewer in registry
+            and chosen_reviewer not in DEFAULT_CRITIC_MODELS
+            and any("{prompt}" in tok for tok in registry[chosen_reviewer].critic_argv_template)
         )
+        send_stdin = use_stdin and not template_has_prompt
     else:
-        effective_diff, compacted_non_code = diff_text, []
-    review_rules = (
-        load_base_review_rules(worktree, base_sha, expected_files)
-        if (load_base_rules and worktree.is_dir())
-        else ""
-    )
-    prompt = build_critic_prompt(
-        task, base_sha=base_sha, head_sha=head_sha, diff_text=effective_diff,
-        verification_summary=verification_summary, max_diff_chars=max_diff_chars,
-        frame_text=frame_text, review_rules=review_rules,
-        round_num=round_num, changed_files=expected_files,
-        prior_blockers=prior_blockers, review_mode=review_mode,
-        prior_head_sha=prior_head_sha, excluded_count=len(excluded_paths),
-    )
-    use_stdin = runner is None
-    try:
-        command = build_critic_command(
-            chosen_reviewer, chosen_model, worktree, prompt,
-            use_stdin=use_stdin, custom_harnesses=custom_harnesses,
-            mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path,
-        )
-    except CriticError as error:
-        return _refused(
-            f"CriticError: {error}", chosen_reviewer, chosen_model,
-            _identity(chosen_reviewer, chosen_model, None, requested_provider, requested_src),
-        )
-    template_has_prompt = (
-        chosen_reviewer in registry
-        and chosen_reviewer not in DEFAULT_CRITIC_MODELS
-        and any("{prompt}" in tok for tok in registry[chosen_reviewer].critic_argv_template)
-    )
-    send_stdin = use_stdin and not template_has_prompt
+        # Fallback-only path: pin exactly what the primary attempt used; nothing is re-selected.
+        chosen_reviewer, chosen_model = resume.chosen_reviewer, resume.requested_model
+        requested_provider, requested_src = resume.requested_provider, resume.requested_src
+        model_sent = True  # the primary sent this model and the CLI rejected it
+        worktree = resume.worktree
+        expected_files = tuple(resume.expected_files)
+        compacted_non_code = list(resume.compacted_non_code)
+        effective_diff = ""
+        prompt = resume.prompt
+        use_stdin = resume.use_stdin
+        send_stdin = resume.send_stdin
     environment = None
-    if chosen_reviewer != "claude":
+    if resume is None and chosen_reviewer != "claude":
         import os as _os
         environment = build_worker_env(TaskContract(
             project=task.project, task_id=task.task_id, repo_root=task.repo_root,
@@ -1181,6 +1830,8 @@ def _run_critic_review_unbound(
                     environment[auth_key] = _os.environ[auth_key]
     started = time.perf_counter()
     created_at = now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat()
+    if resume is not None:
+        created_at = resume.created_at  # one review round: the primary attempt's timestamp
     blockers: tuple[CriticFinding, ...] = ()
     notes: tuple[CriticFinding, ...] = ()
     reviewed_files: tuple[str, ...] = ()
@@ -1195,45 +1846,115 @@ def _run_critic_review_unbound(
     fell_back = False
     requested_model_rejected = False
     fallback_reason: str | None = None
+    # attempts index of the secondary (fallback) process; it started only if that entry exists.
+    secondary_index: int | None = None
+    # Processes this call starts are counted beyond the primary attempts a fallback resumes.
+    baseline_attempts = len(resume.primary_attempts) if resume is not None else 0
+    startup_failed = False
+    # Execution time of the secondary process this call started (resume path only); the
+    # resumed round adds it to the primary's own measured duration, never the owner's wait.
+    secondary_elapsed = 0.0
     try:
-        if len(effective_diff) > max_diff_chars:
+        if resume is None and len(effective_diff) > max_diff_chars:
             raise CriticError(
                 f"Candidate diff ({len(effective_diff)} chars) exceeds max_diff_chars "
                 f"({max_diff_chars}); refusing truncated review."
             )
         exec_runner = subprocess.run if runner is None else runner
-        run_kwargs: dict[str, Any] = {
-            "cwd": worktree,
-            "capture_output": True,
-            "text": True,
-            "timeout": timeout_sec,
-            "env": environment,
-        }
-        if send_stdin:
-            run_kwargs["input"] = prompt
-            run_kwargs["start_new_session"] = True
-        try:
-            result = exec_runner(command, **run_kwargs)
-        except subprocess.TimeoutExpired:
-            attempts.append((None, chosen_model))  # the model ran until the timeout
-            raise
-        cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
-        attempts.append((result.stdout or "", chosen_model))
+        if resume is None:
+            run_kwargs: dict[str, Any] = {
+                "cwd": worktree,
+                "capture_output": True,
+                "text": True,
+                "timeout": timeout_sec,
+                "env": environment,
+            }
+            if send_stdin:
+                run_kwargs["input"] = prompt
+                run_kwargs["start_new_session"] = True
+            try:
+                result = exec_runner(command, **run_kwargs)
+            except subprocess.TimeoutExpired:
+                attempts.append((None, chosen_model))  # the model ran until the timeout
+                raise
+            cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+            attempts.append((result.stdout or "", chosen_model))
+            primary_rejected = bool(
+                result.returncode != 0 and model_sent
+                and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")
+            )
+        else:
+            run_kwargs = dict(resume.run_kwargs)
+            attempts.extend(resume.primary_attempts)
+            result = subprocess.CompletedProcess(
+                [], resume.primary_returncode, resume.primary_stdout, resume.primary_stderr,
+            )
+            primary_rejected = True
         fallback = False
-        if (result.returncode != 0 and model_sent
-                and _is_model_not_found_error(f"{result.stderr or ''}\n{result.stdout or ''}")):
+        if primary_rejected:
             # The CLI rejected the requested model: it never ran, so it is never recorded as
             # the executed model, whether or not a fallback follows.
             requested_model_rejected = True
-            # Account for attempt 1 before any second process can spend.
-            if not allow_model_fallback:
-                fallback_refusal = "model fallback disabled for this review"
-            elif fallback_cost_guard is not None:
-                fallback_refusal = fallback_cost_guard(*_attempt_cost(result.stdout or "", chosen_model))
-            if fallback_refusal is not None:
+            if resume is None:
+                # Account for attempt 1 before any second process can spend.
+                if not allow_model_fallback:
+                    fallback_refusal = "model fallback disabled for this review"
+                elif fallback_cost_guard is not None:
+                    fallback_refusal = fallback_cost_guard(*_attempt_cost(result.stdout or "", chosen_model))
+                if fallback_refusal is not None:
+                    raise CriticError(
+                        f"Requested model {chosen_model!r} unavailable; fallback not launched: {fallback_refusal}"
+                    )
+                if defer_fallback:
+                    # No second process here: the owner claims the fallback launch durably first.
+                    # The primary's metering is measured now, once, and carried on the request.
+                    primary_cost_usd, primary_cost_status = _attempt_cost(result.stdout or "", chosen_model)
+                    raise CriticFallbackRequested(CriticFallbackRequest(
+                        task=task, chosen_reviewer=chosen_reviewer, requested_model=str(chosen_model),
+                        requested_provider=requested_provider, requested_src=requested_src,
+                        primary_attempts=tuple(attempts), primary_stdout=result.stdout or "",
+                        primary_stderr=result.stderr or "", primary_returncode=int(result.returncode),
+                        prompt=prompt, expected_files=tuple(expected_files),
+                        compacted_non_code=tuple(compacted_non_code), effective_diff_chars=len(effective_diff),
+                        author_harness=author_harness, author_model=author_model,
+                        author_provider=author_provider, author_src=author_src, author_family=author_family,
+                        worktree=worktree, use_stdin=use_stdin, send_stdin=send_stdin,
+                        run_kwargs=dict(run_kwargs), runner=runner, created_at=created_at,
+                        review_kwargs=dict(_fallback_review_kwargs),
+                        primary_cost_usd=primary_cost_usd, primary_cost_status=primary_cost_status,
+                        primary_duration_sec=time.perf_counter() - started, primary_priced_model=chosen_model,
+                    ))
+                if _fallback_authority_check is not None:
+                    # Scoped inline fallback: the live grant is re-read right before the second
+                    # process; a revoked or expired grant (or no live check) launches nothing.
+                    authority_refusal = _fallback_authority_check()
+                    if authority_refusal is not None:
+                        raise CriticError(
+                            f"Requested model {chosen_model!r} unavailable; fallback not launched: {authority_refusal}"
+                        )
+                if enforce_opposite_vendor:
+                    # Strict inline fallback: the same pre-launch independence proof as the
+                    # deferred path ("auto" stays "auto"); the executed provider is re-checked after.
+                    problem = _harness_default_independence_problem(
+                        chosen_reviewer, custom_harnesses, author_provider=author_provider,
+                        author_family=author_family,
+                    )
+                    if problem is not None:
+                        raise CriticError(
+                            f"Requested model {chosen_model!r} unavailable; fallback not launched: {problem}"
+                        )
+            elif _fallback_decline:
+                # The owner declined the fallback: no second process; the primary attempt stays.
                 raise CriticError(
-                    f"Requested model {chosen_model!r} unavailable; fallback not launched: {fallback_refusal}"
+                    f"Requested model {chosen_model!r} unavailable; fallback not launched: {_fallback_decline}"
                 )
+            elif enforce_opposite_vendor:
+                # Prove the harness-default reviewer is independent before the fallback starts.
+                problem = fallback_independence_problem(resume)
+                if problem is not None:
+                    raise CriticError(
+                        f"Requested model {chosen_model!r} unavailable; fallback not launched: {problem}"
+                    )
             command = build_critic_command(chosen_reviewer, None, worktree, prompt,
                                            use_stdin=use_stdin, custom_harnesses=custom_harnesses,
                                            mcp_allowlist=mcp_allowlist, codex_config_path=codex_config_path)
@@ -1243,11 +1964,15 @@ def _run_critic_review_unbound(
             model_for_record = "auto"
             cli_text = ""
             fallback_reason = f"requested model {chosen_model!r} unavailable; fell back to the harness default"
+            secondary_index = len(attempts)
+            secondary_clock = time.perf_counter()
             try:
                 result = exec_runner(command, **run_kwargs)
             except subprocess.TimeoutExpired:
                 attempts.append((None, None))
                 raise
+            finally:
+                secondary_elapsed = time.perf_counter() - secondary_clock
             cli_text = f"{result.stdout or ''}\n{result.stderr or ''}"
             attempts.append((result.stdout or "", None))
             fallback = result.returncode == 0
@@ -1307,11 +2032,18 @@ def _run_critic_review_unbound(
         blockers = ()
         notes = ()
         summary = f"{type(error).__name__}: {error}"
+        startup_failed = isinstance(error, (OSError, subprocess.SubprocessError)) and len(attempts) <= baseline_attempts
     launched = bool(attempts)
+    process_started = len(attempts) > baseline_attempts
+    secondary_started = secondary_index is not None and len(attempts) > secondary_index
     if requested_model_rejected and not fell_back:
         # Rejected and no fallback ran (disabled, or refused by the cost guard): no model
         # executed, and the unavailable requested model is never claimed.
         recorded_model, executed_provider, executed_src = None, "unknown", "requested_model_rejected"
+    elif fell_back and not secondary_started:
+        # The fallback process never started (e.g. FileNotFoundError): the primary was rejected,
+        # so no model executed. The primary attempts stay for cost accounting only.
+        recorded_model, executed_provider, executed_src = None, "unknown", "fallback_not_started"
     elif launched:
         recorded_model: str | None = resolve_executed_model_id(
             chosen_reviewer, model_for_record, cli_output=cli_text, observed_model=observed_model,
@@ -1327,7 +2059,9 @@ def _run_critic_review_unbound(
         # Nothing launched (e.g. an oversized diff): no model executed and none is claimed.
         recorded_model, executed_provider, executed_src = None, None, "not_launched"
     if fallback_reason is not None:
-        fallback_reason += f" (executed {recorded_model!r})"
+        fallback_reason += (
+            f" (executed {recorded_model!r})" if secondary_started else " (the fallback process did not start)"
+        )
     if enforce_opposite_vendor and verdict != "error" and executed_provider is not None:
         problem = provider_independence_problem(
             author_provider, executed_provider, author_family=author_family,
@@ -1342,22 +2076,39 @@ def _run_critic_review_unbound(
                 f"[{requested_provider}], executed {recorded_model!r} [{executed_provider}] via "
                 f"{executed_src}): {problem}; verdict not accepted"
             )
-    attempt_costs = [
-        # The last process is priced as the model that actually ran (recorded_model).
-        (None, "unknown") if stdout is None
-        else _attempt_cost(stdout, (recorded_model or "auto") if index == len(attempts) - 1 else model_name)
-        for index, (stdout, model_name) in enumerate(attempts)
-    ]
+    # The last process is priced as the model that actually ran (recorded_model) only when it
+    # did run as that model: a rejected primary with no started fallback (declined, refused,
+    # disabled, or a fallback that never started) is priced as the model it requested, never
+    # re-priced as "auto". A resumed or declined round counts the primary's carried metering
+    # exactly once (requested-model pricing), plus the secondary process it started, if any.
+    priced_last = secondary_started or not requested_model_rejected
+    attempt_costs: list[tuple[Any, str]] = (
+        [(resume.primary_cost_usd, resume.primary_cost_status)] if resume is not None else []
+    )
+    for index, (stdout, model_name) in enumerate(attempts):
+        if index < baseline_attempts:
+            continue  # the resumed primary: its carried metering is already counted above
+        attempt_costs.append((None, "unknown") if stdout is None else _attempt_cost(
+            stdout, (recorded_model or "auto") if (priced_last and index == len(attempts) - 1) else model_name,
+        ))
     cost_usd, cost_status = _combine_attempt_costs(attempt_costs)
+    # Execution time only: the primary's measured duration plus this call's secondary process
+    # (resume), or this call's own run; the owner's wait between them is never counted.
+    duration_sec = (
+        float(resume.primary_duration_sec or 0.0) + secondary_elapsed
+        if resume is not None else time.perf_counter() - started
+    )
     return MeteredCriticReport(
         project=task.project, task_id=task.task_id, round_num=round_num,
         reviewer=chosen_reviewer, model=recorded_model or model_for_record or "auto", base_sha=base_sha,
         head_sha=head_sha, verdict=verdict, blockers=blockers, notes=notes,
-        summary=summary, duration_sec=time.perf_counter() - started,
+        summary=summary, duration_sec=duration_sec,
         created_at=created_at, override_reason=override_reason,
         reviewed_files=reviewed_files,
         review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=downgraded_count,
         cost_usd=cost_usd, cost_status=cost_status,
+        process_started=process_started,
+        launch_outcome=None if process_started else ("failed" if startup_failed else "refused"),
         **_identity(
             chosen_reviewer, chosen_model, recorded_model, executed_provider, executed_src, fallback_reason,
         ),
@@ -1434,9 +2185,13 @@ def list_critic_reviews(
 
 def next_state_from_critic(
     report: CriticReport, *, max_rounds: int = MAX_AUTO_ROUNDS, tier: int = 2,
-    allow_explicit_up_to_hard_cap: bool = False,
+    allow_explicit_up_to_hard_cap: bool = False, scoped_round_limit: int | None = None,
 ) -> tuple[LifecycleState, str]:
-    """Route an approval, retry, or human decision without launching work."""
+    """Route an approval, retry, or human decision without launching work.
+
+    `scoped_round_limit` is a governed limit already validated under scoped authority (CP02,
+    possibly extended by a grant); it is used as-is and never re-clamped to the tier cap.
+    """
     if report.verdict == "approve":
         return (
             "ready_to_merge",
@@ -1446,8 +2201,12 @@ def next_state_from_critic(
         return "needs_you", f"R{report.round_num} critic error: {report.summary}"
     if report.verdict != "changes_requested":
         raise CriticError(f"Unknown critic verdict: {report.verdict!r}")
-    if report.round_num >= _round_limit(
-        max_rounds, tier=tier, allow_explicit_up_to_hard_cap=allow_explicit_up_to_hard_cap,
-    ):
+    if scoped_round_limit is not None:
+        if isinstance(scoped_round_limit, bool) or not isinstance(scoped_round_limit, int) or scoped_round_limit < 0:
+            raise ValueError("scoped_round_limit must be a non-negative integer")
+        round_limit = scoped_round_limit
+    else:
+        round_limit = _round_limit(max_rounds, tier=tier, allow_explicit_up_to_hard_cap=allow_explicit_up_to_hard_cap)
+    if report.round_num >= round_limit:
         return "needs_you", f"R{report.round_num} hit round cap ({len(report.blockers)} blockers)"
     return "running", f"R{report.round_num} requested changes ({len(report.blockers)} blockers)"

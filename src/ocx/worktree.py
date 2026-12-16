@@ -204,6 +204,35 @@ def is_branch_merged(repo_root: Path, branch: str, base_ref: str = "main") -> bo
     ).returncode == 0
 
 
+def is_branch_tree_merged(repo_root: Path, branch: str, base_ref: str = "main") -> bool:
+    """True when ``branch``'s tree equals a commit already on ``base_ref`` since their merge base.
+
+    Covers a superseded packet branch whose tree-equal re-cut merged cleanly. Fails closed (False) on
+    unrelated histories, a tree that matches no commit in ``<merge_base>..<base>``, or any git error.
+    """
+    try:
+        branch_sha = resolve_ref_sha(repo_root, branch)
+        try:
+            base_sha = resolve_ref_sha(repo_root, base_ref)
+        except WorktreeError:
+            base_sha = resolve_ref_sha(repo_root, "HEAD")
+        base_result = _git(repo_root, "merge-base", branch_sha, base_sha, allowed_codes=(0, 1))
+        merge_base = base_result.stdout.strip()
+        if base_result.returncode != 0 or not merge_base:
+            return False
+        if merge_base == branch_sha:
+            return True  # plain ancestor: already merged
+        branch_tree = _git(repo_root, "rev-parse", "--verify", f"{branch_sha}^{{tree}}").stdout.strip()
+        if not branch_tree:
+            return False
+        listing = _git(repo_root, "rev-list", "--format=%T", f"{merge_base}..{base_sha}").stdout
+        # `rev-list --format=%T` prints "commit <sha>" then the tree line for each commit.
+        trees = {line.strip() for line in listing.splitlines() if line.strip() and not line.startswith("commit ")}
+        return branch_tree in trees
+    except WorktreeError:
+        return False
+
+
 def _commit_ref_exists(repo_root: Path, ref: str) -> bool:
     """Check a fully qualified ref so a local branch named like a remote ref cannot shadow it."""
     return _git(
@@ -268,6 +297,9 @@ def check_worktree_removable(
     merged_via_remote = False
     if branch_exists and not merged and not strict_base_ref:
         merged_via_remote = merged = _merged_into_fetched_default(repo_root, branch, base_ref)
+    merged_via_tree_match = False
+    if branch_exists and not merged:
+        merged_via_tree_match = merged = is_branch_tree_merged(repo_root, branch, base_ref)
     if not force:
         if dirty:
             raise WorktreeError(command, "Worktree has uncommitted changes; use force to remove it")
@@ -281,6 +313,7 @@ def check_worktree_removable(
         "dirty": dirty,
         "merged": merged,
         "merged_via_remote": merged_via_remote,
+        "merged_via_tree_match": merged_via_tree_match,
         "merge_target": base_ref,
         "remove_arguments": remove_arguments,
         "command": command,
@@ -289,7 +322,7 @@ def check_worktree_removable(
 
 def _branch_delete_flag(
     repo_root: Path, branch: str, base_ref: str, *, force: bool, strict_base_ref: bool,
-    merged_via_remote: bool = False,
+    merged_via_remote: bool = False, merged_via_tree_match: bool = False,
 ) -> str:
     """Pick `git branch` delete mode: `-d` checks ancestry against HEAD, which is wrong for `--into <ref>`.
 
@@ -300,6 +333,8 @@ def _branch_delete_flag(
         return "-D"
     if merged_via_remote and not strict_base_ref and _merged_into_fetched_default(repo_root, branch, base_ref):
         return "-D"  # ancestry re-proved against the fetched origin default ref
+    if merged_via_tree_match and is_branch_tree_merged(repo_root, branch, base_ref):
+        return "-D"  # tree equality re-proved against base_ref (superseded re-cut)
     try:
         base_sha = resolve_ref_sha(repo_root, base_ref)
     except WorktreeError:
@@ -358,6 +393,7 @@ def remove_worktree(
         flag = _branch_delete_flag(
             repo_root, branch, base_ref, force=force, strict_base_ref=strict_base_ref,
             merged_via_remote=bool(checked.get("merged_via_remote")),
+            merged_via_tree_match=bool(checked.get("merged_via_tree_match")),
         )
         _git(repo_root, "branch", flag, branch)
         deleted_branch = True
@@ -768,10 +804,49 @@ def snapshot_non_packet_refs(repo_root: Path | str, packet_branch: str) -> dict[
     return refs
 
 
+SIBLING_PACKET_REF_PREFIXES = ("refs/heads/ocx/", "refs/heads/pitloop/", "refs/heads/session/")
+WAVE_REF_PREFIX = "refs/heads/wave/"
+
+
+def _is_ancestor_sha(repo_root: Path | str, ancestor: str, descendant: str) -> bool:
+    """True only when git proves ``ancestor`` is an ancestor of ``descendant``; any error is False."""
+    try:
+        return _git(
+            Path(repo_root), "merge-base", "--is-ancestor", ancestor, descendant,
+            allowed_codes=(0, 1), env=_git_location_free_env(),
+        ).returncode == 0
+    except WorktreeError:
+        return False
+
+
+def _ref_change_tolerated(
+    repo_root: Path | str, name: str, before: str | None, after: str | None,
+) -> bool:
+    """Fail-closed classification of one changed non-packet ref.
+
+    Tolerated: sibling packet refs (``ocx/*``, ``pitloop/*``, ``session/*``) added or moved, never deleted;
+    ``wave/*`` refs added or advanced along their own history, never deleted or rewritten.
+    Everything else (main, master, tags, other branches, other namespaces) is a violation.
+    """
+    if name.startswith(SIBLING_PACKET_REF_PREFIXES):
+        return after is not None
+    if name.startswith(WAVE_REF_PREFIX):
+        if after is None:
+            return False
+        if before is None:
+            return True
+        return _is_ancestor_sha(repo_root, before, after)
+    return False
+
+
 def check_non_packet_refs_unchanged(
     repo_root: Path | str, packet_branch: str, baseline_refs: Mapping[str, str],
 ) -> tuple[bool, list[str]]:
-    """Compare current non-packet local refs with a baseline; list every added, deleted or moved ref."""
+    """Compare current non-packet local refs with a baseline; list every disallowed ref change.
+
+    Concurrent sibling packet refs and ancestor-preserving wave advances are tolerated
+    (see ``_ref_change_tolerated``); all other additions, deletions and moves are violations.
+    """
     current = snapshot_non_packet_refs(repo_root, packet_branch)
     baseline = dict(baseline_refs)
     if current == baseline:
@@ -781,13 +856,15 @@ def check_non_packet_refs_unchanged(
         before, after = baseline.get(name), current.get(name)
         if before == after:
             continue
+        if _ref_change_tolerated(repo_root, name, before, after):
+            continue
         if before is None:
             violations.append(f"added {name}: (none) -> {after}")
         elif after is None:
             violations.append(f"deleted {name}: {before} -> (none)")
         else:
             violations.append(f"moved {name}: {before} -> {after}")
-    return False, violations
+    return not violations, violations
 
 
 def ref_snapshot_path(worktree_path: Path | str, task_id: str) -> Path:

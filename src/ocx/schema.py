@@ -148,6 +148,8 @@ class HerdrAgent:
     tab_id: str = ""
     focused: bool = False
     title: str = ""
+    # The Herdr session that reported this agent ("" when unknown: a legacy, sessionless read).
+    session: str = ""
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,8 @@ class BackendHandle:
     container_id: str | None = None
     exit_code: int | None = None
     message: str = ""
+    # The Herdr session that owns pane_id, when the backend knows it (never guessed).
+    session: str | None = None
 
 
 
@@ -358,6 +362,8 @@ class CriticReport:
     # Captured when the review started, so a review that outlives a contract change cannot count.
     attempt_id: int | None = None
     contract_fingerprint: str | None = None
+    # CP02: the scoped human authorization that let this round run past the cap.
+    review_auth_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -388,6 +394,8 @@ class CriticReport:
             payload["attempt_id"] = self.attempt_id
         if self.contract_fingerprint is not None:
             payload["contract_fingerprint"] = self.contract_fingerprint
+        if self.review_auth_id is not None:
+            payload["review_auth_id"] = self.review_auth_id
         return payload
 
 
@@ -407,9 +415,18 @@ class TaskSnapshot:
     last_event_at: str
     elapsed_sec: int | None
     summary: str
+    # CP03 runtime binding (session-qualified bindings only); omitted from to_dict when unset so
+    # snapshots of unbound and legacy sessionless tasks stay byte-identical.
+    herdr_session: str | None = None
+    binding_version: int | None = None
+    runtime_health: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        for name in ("herdr_session", "binding_version", "runtime_health"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
 
 
@@ -806,11 +823,15 @@ class GoalSummary:
     needs_you: int = 0
     failed: int = 0
     owner_planner: str | None = None
+    # CP04 durable execution control view; None (omitted) for a goal that is not stopped.
+    execution: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         if payload.get("owner_planner") is None:
             payload.pop("owner_planner", None)
+        if payload.get("execution") is None:
+            payload.pop("execution", None)
         return payload
 
 
@@ -1365,7 +1386,148 @@ CREATE TABLE IF NOT EXISTS rule_metrics (
     updated_at TEXT NOT NULL
 );
 """
-SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL
+# v1.6 control plane, package 16-A (Rev 4): CP02 scoped review-round authority and
+# single-use launch claims. Strictly additive sidecar tables: `tasks`, `goals` and
+# `task_goals` are never altered, and nothing here drops or rewrites an existing table
+# (older databases may still hold CP01 `control_decisions` / `governance_attestations`;
+# they are left exactly as they are).
+GOVERNANCE_DDL = """
+CREATE TABLE IF NOT EXISTS review_round_authorizations (
+    auth_id TEXT PRIMARY KEY,
+    decision_id TEXT,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    scope_kind TEXT NOT NULL,
+    extra_rounds INTEGER NOT NULL,
+    base_cap INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_round_authorizations_task ON review_round_authorizations(project, task_id, attempt_id);
+CREATE TABLE IF NOT EXISTS launch_claims (
+    launch_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    contract_fingerprint TEXT NOT NULL,
+    role TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    fallback_from TEXT,
+    expires_at TEXT NOT NULL,
+    claim_status TEXT NOT NULL,
+    claimed_at TEXT,
+    claimed_by TEXT,
+    confirmed_at TEXT,
+    outcome TEXT,
+    outcome_reason TEXT,
+    outcome_at TEXT,
+    goal_control_version INTEGER,
+    created_at TEXT NOT NULL,
+    issued_task_state TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_launch_claims_task ON launch_claims(project, task_id, attempt_id);
+CREATE TABLE IF NOT EXISTS launch_claim_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    launch_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    actor TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_launch_claim_events_launch ON launch_claim_events(launch_id, event_id);
+"""
+# CP03 (16-B) runtime bindings: one audit row per (task attempt, binding version). Additive sidecar;
+# the tasks table is unchanged. binding_version strictly increases per (project, task_id, attempt_id)
+# and is never reused, even when the same (herdr_session, pane_id) is bound again. An empty
+# herdr_session is a legacy (sessionless) binding and acts as a wildcard. launch_id (nullable) names
+# the worker launch claim whose process owns the pane, so a proven closure settles that claim.
+RUNTIME_BINDINGS_DDL = """
+CREATE TABLE IF NOT EXISTS task_runtime_bindings (
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    binding_version INTEGER NOT NULL,
+    herdr_session TEXT NOT NULL DEFAULT '',
+    pane_id TEXT NOT NULL,
+    agent TEXT,
+    status TEXT NOT NULL,
+    runtime_health TEXT NOT NULL DEFAULT 'live',
+    bound_at TEXT NOT NULL,
+    last_observed_at TEXT,
+    source TEXT,
+    launch_id TEXT,
+    PRIMARY KEY (project, task_id, attempt_id, binding_version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trb_active_task ON task_runtime_bindings(project, task_id, attempt_id) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trb_active_pane ON task_runtime_bindings(herdr_session, pane_id) WHERE status = 'active' AND herdr_session <> '';
+"""
+
+# CP04 (16-B) durable goal stop/resume controls. Additive sidecars; the goals table is unchanged.
+# No row in goal_execution_controls means the goal was never stopped (control_version 0).
+# control_version is globally unique: it is the goal_control_events.event_id of the change.
+GOAL_CONTROL_DDL = """
+CREATE TABLE IF NOT EXISTS goal_execution_controls (
+    goal_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    control_version INTEGER NOT NULL DEFAULT 0,
+    stopped_at TEXT,
+    stopped_by TEXT,
+    stopped_reason TEXT,
+    resumed_at TEXT,
+    resumed_by TEXT,
+    resumed_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_control_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT,
+    reason TEXT,
+    prev_version INTEGER NOT NULL,
+    new_version INTEGER NOT NULL,
+    snapshot_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_control_events_goal ON goal_control_events(goal_id, event_id);
+"""
+SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
+
+
+# Review admission lock shared by CLI `review` and MCP `pitloop_gate` (and MCP dispatch): one
+# row per (project, task). The table predates 16-A (MCP); 16-A only shares it with the CLI.
+REVIEW_ADMISSION_LOCK_DDL = (
+    "CREATE TABLE IF NOT EXISTS mcp_review_locks ("
+    "project TEXT NOT NULL, task_id TEXT NOT NULL, owner TEXT NOT NULL, "
+    "claimed_at REAL NOT NULL, PRIMARY KEY (project, task_id))"
+)
+
+
+def ensure_governance_schema(connection: sqlite3.Connection) -> None:
+    """Create the control-plane governance tables on a fresh or existing database; idempotent.
+
+    Only CREATE ... IF NOT EXISTS statements run, so this never drops, rewrites or alters any
+    existing table or row (legacy ledgers stay exactly as they were).
+    """
+    for statement in GOVERNANCE_DDL.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
+def ensure_runtime_bindings_schema(connection: sqlite3.Connection) -> None:
+    """Add the nullable `launch_id` column to a `task_runtime_bindings` table created before it.
+
+    Idempotent and additive (one ALTER TABLE ... ADD COLUMN on an existing sidecar only); a
+    database without the table is left alone (the DDL creates it with the column).
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runtime_bindings)")}
+    if columns and "launch_id" not in columns:
+        connection.execute("ALTER TABLE task_runtime_bindings ADD COLUMN launch_id TEXT")
 
 
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
