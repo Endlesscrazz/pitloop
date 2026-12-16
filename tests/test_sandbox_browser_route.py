@@ -724,7 +724,7 @@ def _live_case(harness: str, mode: str, root: Path, mcp_command: str, mcp_args: 
             )
             argv = list(build_headless_argv(plan))
             # The probe never invokes the host's notify hook.
-            at = argv.index('notify=["ocx2", "codex-notify"]')
+            at = argv.index('notify=["pitloop", "codex-notify"]')
             del argv[at - 1:at + 1]
         else:
             env.update({"CLAUDE_CONFIG_DIR": str(home), "ANTHROPIC_API_KEY": "local-stub-not-a-secret",

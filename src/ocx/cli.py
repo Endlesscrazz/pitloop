@@ -80,6 +80,7 @@ from .dag import (
 )
 from .backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, TmuxBackend,
+    resolve_pitloop_command,
     list_tmux_live_pane_ids, select_backend, split_tmux_address,
 )
 from .budgets import BudgetExceededError, enforce_task_budget, evaluate_task_budget, sync_budget_tokens
@@ -3167,7 +3168,8 @@ def _run(arguments: argparse.Namespace) -> int:
                 t.herdr_pane_id for t in machine.list_tasks(include_archived=False)
                 if t.herdr_pane_id and t.state in ("running", "verifying", "reviewing") and t.task_id != task.task_id
             }
-            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
+            # Refuse before any claim or pane side effect when `pitloop` cannot be resolved.
+            pitloop_cmd = resolve_pitloop_command()
             # One pending, single-use worker launch claim, bound to this attempt and contract.
             pool_claim = issue_launch_claim(
                 machine.connection, project=task.project, task_id=task.task_id,
@@ -3182,7 +3184,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
             def _build_pool_cmd(_pane_id: str) -> list[str]:
                 cmd = [
-                    ocx_bin,
+                    *pitloop_cmd,
                     "--db", str(arguments.db),
                     "--state-out", str(arguments.state_out),
                     "run", task.task_id,
@@ -3509,7 +3511,7 @@ def _run(arguments: argparse.Namespace) -> int:
         if not arguments.json:
             mode_tag = " · restricted" if effective_restricted else ""
             print(
-                f"▸ ocx2 · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}{_profile_suffix()}\n"
+                f"▸ pitloop · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}{_profile_suffix()}\n"
                 f"  cwd: {plan.cwd}",
                 flush=True,
             )
@@ -6255,7 +6257,7 @@ def _exec(arguments: argparse.Namespace) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        raise ValueError("Provide a command to run after '--' (e.g. ocx2 exec -- pytest -q).")
+        raise ValueError("Provide a command to run after '--' (e.g. pitloop exec -- pytest -q).")
     result = run_quiet_command(
         cmd,
         cwd=arguments.cwd,
@@ -9894,11 +9896,63 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
     return _list(arguments)
 
 
+LEGACY_ALIASES = ("ocx", "ocx2")
+ALIAS_USAGE_FILENAME = "alias-usage.json"
+
+
+def _invoked_legacy_alias(prog: str | None) -> str | None:
+    """Return 'ocx' or 'ocx2' when this process was started under a legacy name, else None."""
+    if prog == "pitloop":
+        return None
+    name = Path(sys.argv[0] or "").name
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name if name in LEGACY_ALIASES else None
+
+
+def _record_legacy_alias_use(alias: str, command: str | None, data_dir: Path) -> None:
+    """Warn on stderr and bump a local counter keyed by alias and subcommand only.
+
+    The counter stores no prompts, arguments, paths or other values. It never raises.
+    """
+    route = command or "(none)"
+    print(
+        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
+        file=sys.stderr,
+    )
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        target = data_dir / ALIAS_USAGE_FILENAME
+        lock = data_dir / (ALIAS_USAGE_FILENAME + ".lock")
+        with open(lock, "a+") as lock_handle:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                counts = dict(loaded.get("counts", {})) if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                counts = {}
+            key = f"{alias}:{route}"
+            counts[key] = int(counts.get(key, 0)) + 1
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text(json.dumps({"schema": 1, "counts": counts}, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, target)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     """Run one OCX/Pitloop command and return its process exit code."""
     arguments = _parser(prog=prog).parse_args(argv)
+    legacy_alias = _invoked_legacy_alias(prog)
     # Hooks must remain fail-open even if unrelated local configuration is broken.
     if arguments.command == "hook":
+        if legacy_alias:
+            _record_legacy_alias_use(legacy_alias, "hook", default_db_path().parent)
         return _hook(arguments)
     active_wp = None
     try:
@@ -9920,6 +9974,11 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
                     arguments.db = default_db_path()
                 if getattr(arguments, "state_out", None) is None:
                     arguments.state_out = default_state_path()
+            if legacy_alias:
+                _record_legacy_alias_use(
+                    legacy_alias, arguments.command,
+                    Path(arguments.db).parent if getattr(arguments, "db", None) is not None else default_db_path().parent,
+                )
             active_custom = None
             cfg_override = getattr(arguments, "config_path", None)
             if cfg_override is None and active_wp is not None:

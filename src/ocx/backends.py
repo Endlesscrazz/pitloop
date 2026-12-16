@@ -43,6 +43,48 @@ class BackendError(RuntimeError):
     """A runtime could not launch the worker."""
 
 
+class PitloopUnavailableError(BackendError):
+    """The `pitloop` executable cannot be found, so nothing may be dispatched."""
+
+
+MODULE_FALLBACK_ENV = "PITLOOP_ALLOW_MODULE_FALLBACK"
+
+
+def resolve_pitloop_command(
+    *,
+    allow_module_fallback: bool | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    executable: str | None = None,
+) -> list[str]:
+    """Return the argv prefix that runs Pitloop; never route through `ocx` or `ocx2`.
+
+    Order: `pitloop` on PATH, then a `pitloop` next to the running interpreter, then
+    `[python, -m, pitloop]` only when explicitly allowed (argument, or
+    PITLOOP_ALLOW_MODULE_FALLBACK=1). Raises PitloopUnavailableError otherwise, so callers
+    fail before any dispatch side effect.
+    """
+    import sys
+
+    found = which("pitloop")
+    if found:
+        return [str(found)]
+    python = executable if executable is not None else sys.executable
+    if python:
+        sibling = Path(python).parent / "pitloop"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return [str(sibling)]
+    if allow_module_fallback is None:
+        allow_module_fallback = (os.environ.get(MODULE_FALLBACK_ENV) or "").strip() == "1"
+    if allow_module_fallback and python:
+        return [python, "-m", "pitloop"]
+    raise PitloopUnavailableError(
+        "The 'pitloop' executable was not found on PATH or next to the Python interpreter, "
+        "so the worker was not launched. Install it (for example: uv tool install pitloop) "
+        f"or set {MODULE_FALLBACK_ENV}=1 to allow 'python -m pitloop'. "
+        "Pitloop never falls back to the legacy 'ocx' or 'ocx2' commands."
+    )
+
+
 class RuntimeBackend(ABC):
     """Execute a launch plan without choosing the coding harness."""
 
@@ -1014,6 +1056,9 @@ class ExecutorPoolBackend(RuntimeBackend):
         import shlex
         from .herdr import find_free_executor_pool_pane, inspect_executor_pool, split_executor_pool_pane
 
+        # Resolve Pitloop first: a missing executable must refuse before any pane is touched.
+        pitloop_cmd = resolve_pitloop_command() if self._ocx_argv_builder is None else None
+
         slot, total = find_free_executor_pool_pane(
             tab_substr=self.tab_substr,
             session_filter=self.session_filter,
@@ -1057,9 +1102,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         if self._ocx_argv_builder is not None:
             cmd_tokens = self._ocx_argv_builder(pane_id)
         else:
-            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
-            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor,
-                          "--model", plan.model, "--model-resolved"]
+            cmd_tokens = [*(pitloop_cmd or resolve_pitloop_command()), "run", task_id, "--backend", "inplace",
+                          "--executor", plan.executor, "--model", plan.model, "--model-resolved"]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
         plan_env = dict(getattr(plan, "env", None) or {})
         # The pane must write back to the same workspace profile's database.

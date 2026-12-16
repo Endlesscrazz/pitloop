@@ -107,11 +107,11 @@ def evaluate_pre_tool_use(
             continue
         line_count = count_file_lines(resolved)
         if line_count is not None and line_count > min_lines:
-            redirect = f'ocx2 bulk-read --question "<your question>" --paths {shlex.quote(str(resolved))}'
+            redirect = f'pitloop bulk-read --question "<your question>" --paths {shlex.quote(str(resolved))}'
             return ShuntDecision(
                 False, "block_redirect", tool_name, str(resolved), line_count,
                 f"Whole-file read has {line_count} lines (threshold {min_lines}). "
-                "Use ocx2 bulk-read for understanding, or pass offset/limit when editing a specific section.",
+                "Use pitloop bulk-read for understanding, or pass offset/limit when editing a specific section.",
                 redirect,
             )
     return allow("whole-file read is within the threshold or cannot be counted")
