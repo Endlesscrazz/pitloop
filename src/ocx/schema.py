@@ -748,6 +748,12 @@ class OcxConfig:
     rollover: RolloverSpec = field(default_factory=RolloverSpec)
     guardrails: GuardrailsSpec = field(default_factory=GuardrailsSpec)
     default_browser_mcp_server: str = ""
+    # CP05-CP07 (16-C) durable background delegation; off by default.
+    background_delegation_enabled: bool = False
+    profile_recommendation_mode: str = "off"
+    background_global_slots: int = 2
+    background_owner_slots: int = 1
+    background_budget_cap: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -767,6 +773,11 @@ class OcxConfig:
             "defaults": {
                 "executor": self.default_executor,
                 "tier": self.default_tier,
+                "background_delegation_enabled": self.background_delegation_enabled,
+                "profile_recommendation_mode": self.profile_recommendation_mode,
+                "background_global_slots": self.background_global_slots,
+                "background_owner_slots": self.background_owner_slots,
+                "background_budget_cap": self.background_budget_cap,
             },
             "container": self.container.to_dict(),
             "budgets": self.budgets.to_dict(),
@@ -1496,7 +1507,169 @@ CREATE TABLE IF NOT EXISTS goal_control_events (
 );
 CREATE INDEX IF NOT EXISTS idx_goal_control_events_goal ON goal_control_events(goal_id, event_id);
 """
-SQLITE_DDL += TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
+
+# CP05-CP07 (16-C) durable background delegation jobs. Times are epoch seconds (REAL).
+DELEGATION_JOBS_DDL = """
+CREATE TABLE IF NOT EXISTS delegation_jobs (
+    job_id TEXT PRIMARY KEY,
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    owner_session TEXT NOT NULL,
+    owner_generation INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    contract_fingerprint TEXT NOT NULL,
+    input_revision TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    budget_cap REAL,
+    reserved_cost REAL NOT NULL DEFAULT 0,
+    spent_cost REAL NOT NULL DEFAULT 0,
+    expires_at REAL,
+    state TEXT NOT NULL CHECK (state IN
+        ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'blocked', 'refused')),
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    result_json TEXT,
+    error TEXT,
+    worker_pid INTEGER,
+    slot_held INTEGER NOT NULL DEFAULT 0,
+    claim_token TEXT,
+    lease_path TEXT,
+    backend_pgid INTEGER,
+    backend_identity TEXT,
+    boot_identity TEXT,
+    terminal_state TEXT,
+    recovery_reason TEXT,
+    receipt_path TEXT,
+    execution_deadline REAL,
+    UNIQUE(profile, project, request_key)
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_jobs_state ON delegation_jobs(state, created_at);
+CREATE TABLE IF NOT EXISTS delegation_job_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL REFERENCES delegation_jobs(job_id),
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delegation_job_owners (
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    owner_session TEXT NOT NULL,
+    owner_generation INTEGER NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    contract_fingerprint TEXT NOT NULL,
+    input_revision TEXT NOT NULL,
+    PRIMARY KEY (profile, project, task_id)
+);
+CREATE TABLE IF NOT EXISTS delegation_job_results (
+    job_id TEXT NOT NULL,
+    claim_token TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result_json TEXT,
+    error TEXT,
+    accepted INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (job_id, claim_token)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_delegation_job_accepted_result
+    ON delegation_job_results(job_id) WHERE accepted=1;
+"""
+# CP06 (16-C) pull/lease planner inbox. SQLITE_DDL also runs on databases that still hold the
+# legacy queue, before ensure_planner_delivery_schema migrates it: never add an index here on a
+# planner_delivery_queue column that the legacy table lacks.
+PLANNER_DELIVERY_DDL = """
+CREATE TABLE IF NOT EXISTS planner_delivery_queue (
+    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    logical_request_key TEXT NOT NULL,
+    recipient_endpoint TEXT NOT NULL,
+    recipient_session TEXT NOT NULL,
+    recipient_pane TEXT NOT NULL,
+    recipient_generation INTEGER NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    attempt_id INTEGER NOT NULL DEFAULT 1,
+    contract_fingerprint TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'planner',
+    message TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK (priority IN ('decision', 'completion', 'routine')),
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    age_counter INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN
+        ('pending', 'claimed', 'receipt_confirmed', 'acked', 'acted',
+         'ambiguous', 'expired', 'failed', 'unresolved')),
+    claim_token TEXT,
+    claimed_at REAL,
+    lease_expires_at REAL,
+    delivered_at REAL,
+    binding_unresolved INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (profile, project, event_id, recipient_endpoint, recipient_session, recipient_pane, recipient_generation)
+);
+CREATE TABLE IF NOT EXISTS planner_delivery_events (
+    lifecycle_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id INTEGER NOT NULL REFERENCES planner_delivery_queue(delivery_id),
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    recipient_pane TEXT NOT NULL,
+    recipient_generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    evidence_json TEXT,
+    UNIQUE (delivery_id, kind)
+);
+CREATE TABLE IF NOT EXISTS planner_delivery_claim_attempts (
+    attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id INTEGER NOT NULL REFERENCES planner_delivery_queue(delivery_id),
+    claim_token TEXT NOT NULL,
+    recipient_endpoint TEXT NOT NULL,
+    recipient_session TEXT NOT NULL,
+    recipient_pane TEXT NOT NULL,
+    recipient_generation INTEGER NOT NULL,
+    claimed_at REAL NOT NULL,
+    lease_expires_at REAL NOT NULL,
+    receipt_confirmed_at REAL,
+    outcome TEXT,
+    reconciled_at REAL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_planner_delivery_claim_attempts_delivery
+    ON planner_delivery_claim_attempts(delivery_id, attempt_seq);
+CREATE TABLE IF NOT EXISTS planner_delivery_actions (
+    action_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id INTEGER NOT NULL REFERENCES planner_delivery_queue(delivery_id),
+    profile TEXT NOT NULL,
+    project TEXT NOT NULL,
+    logical_request_key TEXT NOT NULL,
+    ack_at REAL,
+    action_at REAL,
+    action_payload_json TEXT,
+    claim_token TEXT,
+    credit_awarded INTEGER NOT NULL DEFAULT 0,
+    credit_source TEXT NOT NULL DEFAULT 'none',
+    evaluator_verdict_json TEXT,
+    UNIQUE (profile, project, logical_request_key)
+);
+"""
+SQLITE_DDL += (
+    TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
+    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL
+)
 
 
 # Review admission lock shared by CLI `review` and MCP `pitloop_gate` (and MCP dispatch): one
@@ -1528,6 +1701,146 @@ def ensure_runtime_bindings_schema(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runtime_bindings)")}
     if columns and "launch_id" not in columns:
         connection.execute("ALTER TABLE task_runtime_bindings ADD COLUMN launch_id TEXT")
+
+
+def ensure_delegation_jobs_schema(connection: sqlite3.Connection) -> None:
+    """Create the background job tables and add late columns; never commits the caller transaction."""
+    for statement in DELEGATION_JOBS_DDL.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(delegation_jobs)")}
+    for name, definition in (
+        ("lease_path", "TEXT"), ("backend_pgid", "INTEGER"), ("backend_identity", "TEXT"),
+        ("boot_identity", "TEXT"), ("terminal_state", "TEXT"), ("recovery_reason", "TEXT"),
+        ("receipt_path", "TEXT"), ("execution_deadline", "REAL"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE delegation_jobs ADD COLUMN {name} {definition}")
+
+
+_DELIVERY_UNIQUE_KEY = (
+    "profile", "project", "event_id", "recipient_endpoint", "recipient_session",
+    "recipient_pane", "recipient_generation",
+)
+_LEGACY_DELIVERY_UNIQUE_KEY = ("profile", "event_id", "recipient_pane", "recipient_generation")
+_DELIVERY_STATUSES = frozenset({
+    "pending", "claimed", "receipt_confirmed", "acked", "acted", "ambiguous", "expired", "failed", "unresolved",
+})
+# Legacy push-queue outcomes. A transport send never proved receipt, so it becomes ambiguous.
+_LEGACY_DELIVERY_STATUS = {"unanswered": "expired", "fenced": "unresolved"}
+_DELIVERY_CHILD_TABLES = (
+    "planner_delivery_events", "planner_delivery_claim_attempts", "planner_delivery_actions",
+)
+
+
+def ensure_planner_delivery_schema(connection: sqlite3.Connection) -> None:
+    """Create the planner inbox tables, migrating a legacy queue in place; idempotent.
+
+    Everything runs in one savepoint: a failure leaves the database exactly as it was, and an
+    open caller transaction is never committed. A migration keeps every `delivery_id` and
+    lifecycle event. A legacy row without an endpoint or a session gets `binding_unresolved = 1`.
+    """
+    connection.execute("SAVEPOINT planner_delivery_schema")
+    try:
+        if _legacy_delivery_queue(connection):
+            _migrate_delivery_queue(connection)
+        for statement in PLANNER_DELIVERY_DDL.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+    except BaseException:
+        connection.execute("ROLLBACK TO planner_delivery_schema")
+        connection.execute("RELEASE planner_delivery_schema")
+        raise
+    connection.execute("RELEASE planner_delivery_schema")
+
+
+def _delivery_table_ddl(table: str) -> str:
+    prefix = f"CREATE TABLE IF NOT EXISTS {table} ("
+    return next(s for s in PLANNER_DELIVERY_DDL.split(";") if s.strip().startswith(prefix))
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+
+
+def _legacy_delivery_queue(connection: sqlite3.Connection) -> bool:
+    columns = set(_table_columns(connection, "planner_delivery_queue"))
+    if not columns:
+        return False
+    if not {"recipient_endpoint", "logical_request_key", "lease_expires_at", "task_id", "attempt_id",
+            "contract_fingerprint", "role", "binding_unresolved"} <= columns:
+        return True
+    unique_keys = [
+        tuple(info[2] for info in connection.execute(f"PRAGMA index_info({index[1]})").fetchall())
+        for index in connection.execute("PRAGMA index_list(planner_delivery_queue)").fetchall() if index[2]
+    ]
+    return _DELIVERY_UNIQUE_KEY not in unique_keys or _LEGACY_DELIVERY_UNIQUE_KEY in unique_keys
+
+
+def _rebuild_delivery_table(connection: sqlite3.Connection, table: str) -> tuple[str, list[str], list[tuple]]:
+    """Move `table` aside, create its current form, and return (old name, old columns, old rows)."""
+    old = f"{table}__legacy"
+    connection.execute(f"ALTER TABLE {table} RENAME TO {old}")
+    connection.execute(_delivery_table_ddl(table))
+    columns = _table_columns(connection, old)
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    rows = cursor.execute(f"SELECT {', '.join(columns)} FROM {old} ORDER BY rowid").fetchall()
+    return old, columns, rows
+
+
+def _retire_delivery_table(connection: sqlite3.Connection, table: str, old: str) -> None:
+    """Drop the old copy but keep its AUTOINCREMENT high-water mark, so no ID is ever reused."""
+    mark = connection.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (old,)).fetchone()
+    if mark is not None:
+        connection.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
+        connection.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, mark[0]))
+    connection.execute(f"DROP TABLE {old}")
+
+
+def _insert_delivery_row(connection: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
+    connection.execute(
+        f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values()),
+    )
+
+
+def _migrate_delivery_queue(connection: sqlite3.Connection) -> None:
+    queue = "planner_delivery_queue"
+    old_queue, columns, rows = _rebuild_delivery_table(connection, queue)
+    current = _table_columns(connection, queue)
+    for values in rows:
+        row = dict(zip(columns, values))
+        for name in ("recipient_endpoint", "recipient_session", "recipient_pane", "task_id", "contract_fingerprint"):
+            row[name] = row.get(name) or ""
+        row["logical_request_key"] = row.get("logical_request_key") or row["request_id"]
+        row["attempt_id"] = row.get("attempt_id") or 1
+        row["role"] = row.get("role") or "planner"
+        # Never guess a server: an incomplete historical address stays visible but unclaimable.
+        row["binding_unresolved"] = int(bool(row.get("binding_unresolved")) or not all(
+            row[name].strip() for name in ("recipient_endpoint", "recipient_session", "recipient_pane")))
+        if row.get("lease_expires_at") is None:
+            row["claim_token"] = None
+        if row["status"] not in _DELIVERY_STATUSES:
+            row["status"] = _LEGACY_DELIVERY_STATUS.get(row["status"], "ambiguous")
+        _insert_delivery_row(connection, queue, {name: row[name] for name in current if name in row})
+    # RENAME re-pointed every child foreign key at the old table, so rebuild the children too.
+    for child in _DELIVERY_CHILD_TABLES:
+        if not _table_columns(connection, child):
+            continue
+        old_child, child_columns, child_rows = _rebuild_delivery_table(connection, child)
+        kept = set(_table_columns(connection, child))
+        for values in child_rows:
+            _insert_delivery_row(
+                connection, child, {k: v for k, v in zip(child_columns, values) if k in kept})
+        _retire_delivery_table(connection, child, old_child)
+    _retire_delivery_table(connection, queue, old_queue)
+    # The old push queue kept status 'delivered' after a later acknowledgement or action event.
+    for kind, status in (("acknowledgement", "acked"), ("useful_action", "acted")):
+        if _table_columns(connection, "planner_delivery_events"):
+            connection.execute(
+                f"UPDATE {queue} SET status = ? WHERE status IN ('ambiguous', 'acked') AND delivery_id IN "
+                "(SELECT delivery_id FROM planner_delivery_events WHERE kind = ?)", (status, kind),
+            )
 
 
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
