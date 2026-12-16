@@ -118,6 +118,21 @@ def _integer(value: Any, label: str, minimum: int, maximum: int | None = None) -
         raise ValueError(f"{label} must be an integer {bounds}")
 
 
+def _background_budget_cap(value: Any) -> float | None:
+    if value is None:
+        return None
+    message = "defaults.background_budget_cap must be a finite non-negative number or null"
+    if type(value) not in (int, float):
+        raise ValueError(message)
+    try:
+        cap = float(value)
+    except OverflowError as error:
+        raise ValueError(message) from error
+    if not math.isfinite(cap) or cap < 0:
+        raise ValueError(message)
+    return cap
+
+
 def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = None) -> None:
     if not is_canonical_harness(value, custom=custom_harnesses):
         raise ValueError(
@@ -307,6 +322,13 @@ def _parse_config(payload: Any) -> OcxConfig:
     _integer(shunt["max_inline_prompt_bytes"], "shunt.max_inline_prompt_bytes", 0)
     _executor(defaults["executor"], "defaults.executor", merged["harnesses"])
     _integer(defaults["tier"], "defaults.tier", 1, 3)
+    if type(defaults["background_delegation_enabled"]) is not bool:
+        raise ValueError("defaults.background_delegation_enabled must be a boolean")
+    if defaults["profile_recommendation_mode"] not in ("off", "observe"):
+        raise ValueError("defaults.profile_recommendation_mode must be 'off' or 'observe'")
+    for slots_key in ("background_global_slots", "background_owner_slots"):
+        _integer(defaults[slots_key], f"defaults.{slots_key}", 1, 32)
+    background_cap = _background_budget_cap(defaults["background_budget_cap"])
     for pool_key in ("pool_session", "pool_tab"):
         if not isinstance(defaults[pool_key], str):
             raise ValueError(f"defaults.{pool_key} must be a string")
@@ -422,6 +444,11 @@ def _parse_config(payload: Any) -> OcxConfig:
         hooks=HooksSpec(**merged["hooks"]),
         mcp=McpSpec(**merged["mcp"]),
         rollover=rollover, guardrails=guardrails,
+        background_delegation_enabled=defaults["background_delegation_enabled"],
+        profile_recommendation_mode=defaults["profile_recommendation_mode"],
+        background_global_slots=defaults["background_global_slots"],
+        background_owner_slots=defaults["background_owner_slots"],
+        background_budget_cap=background_cap,
     )
 
 
