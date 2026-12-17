@@ -47,6 +47,12 @@ from ocx.schema import ManagedTask
 from ocx.state_machine import TaskStateMachine
 from ocx.worktree import remove_worktree
 from tests.test_loop_cli_e2e import GIT, WORKER_SCRIPT, ZERO
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 NOW = "2026-12-01T12:00:00+00:00"
 DIFF = "diff --git a/src/a.py b/src/a.py\n+A = 1\n"

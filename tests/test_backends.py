@@ -16,6 +16,12 @@ from ocx.backends import (
 )
 from ocx.adapters import ClaudeAdapter
 from ocx.schema import LaunchPlan, TaskContract
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 
 def launch_plan(**changes):

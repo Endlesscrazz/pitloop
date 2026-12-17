@@ -33,6 +33,12 @@ from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.state_machine import TaskStateMachine
 from ocx.tokens import sync_token_logs
 from tests._isolation import IsolatedTestCase
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 def _encode_varint(val: int) -> bytes:
   out = bytearray()
   v = int(val)

@@ -26,6 +26,12 @@ from ocx.hooks import (
 from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import SQLITE_DDL, CriticReport
 from ocx.state_machine import TaskStateMachine, set_task_planner_owner
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
