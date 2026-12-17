@@ -25,9 +25,10 @@ Upgrade (M05) moves ONE legacy store into ONE target profile and leaves every ot
    approvals, event order, pending requests, lesson revisions and a digest of every table must match
    between source, snapshot and staged copy (after the same re-keying). Any mismatch releases the
    source and deletes staging.
-6. Switch: files move into the profile paths, the source is retired (fence triggers, a sentinel
-   file, and no write permission, so SQLite also refuses new tables), and then the registry gains
-   the profile in one atomic replace. The source is retired first: no moment has two writable stores.
+6. Switch: files move into the profile paths, the source is retired (a marker table, fence triggers
+   and reserved table names in one commit, a sentinel file, and no write permission), and then the
+   registry gains the profile in one atomic replace. The source is retired first: no moment has two
+   writable stores.
 
 Copies never get wider permissions than their source, and new directories are private (0700).
 
@@ -46,6 +47,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
@@ -53,7 +55,14 @@ import tempfile
 from typing import Any
 import uuid
 
-from .schema import ensure_delegation_jobs_schema, ensure_planner_delivery_schema
+from .schema import (
+    RETIRED_STORE_TABLE,
+    RETIREMENT_FENCE_PREFIX,
+    REVIEW_ADMISSION_LOCK_DDL,
+    SQLITE_DDL,
+    ensure_delegation_jobs_schema,
+    ensure_planner_delivery_schema,
+)
 from .workspace_profiles import (
     PROFILE_NAME_RE,
     RETIRED_STORE_SENTINEL,
@@ -71,7 +80,7 @@ LOCK_NAME = ".migration.lock"  # one per target profile, in staging
 SOURCE_LOCK_NAME = ".ocx.db.migration.lock"  # one per source ledger, beside the canonical file
 DEFAULT_TARGET_PROFILE = "default"
 LEGACY_SOURCE_ID = "ocx"
-FENCE_PREFIX = "pitloop_migration_fence_"
+FENCE_PREFIX = RETIREMENT_FENCE_PREFIX
 FENCE_MESSAGE = "pitloop: store fenced by profile migration; use the migrated Pitloop profile"
 
 LIVE_WORKER_STATES = ("running", "verifying", "reviewing")
@@ -87,6 +96,11 @@ LEDGER_TABLES = (
     "tasks", "task_events", "launches", "dispatches", "reviews", "cuts", "lessons", "verifications",
     "critic_reviews", "launch_claims", "planner_delivery_queue", "goals",
 )
+# Every table that some client creates on demand, including the few outside the shared schema.
+CLIENT_TABLES = tuple(dict.fromkeys((
+    *re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL + REVIEW_ADMISSION_LOCK_DDL),
+    "ingest_errors", "port_leases", "loop_failover_checkpoints",
+)))
 METRIC_TABLES = ("token_turns", "measurement_events", "tool_telemetry", "rule_metrics", "shunt_events")
 
 # Legacy OCX files Pitloop owns, by directory role. Anything else found there is unmanaged.
@@ -437,6 +451,7 @@ def _inspect(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...]
         ):
             worktrees.append({"project": project, "task_id": task_id, "branch": branch, "worktree": worktree,
                               "exists": Path(worktree).exists(), "action": "kept in place; path recorded verbatim"})
+    fenced = bool(_fence_triggers(conn)) or RETIRED_STORE_TABLE in counts
     pending = 0
     if "planner_delivery_queue" in counts:
         pending = conn.execute("SELECT COUNT(*) FROM planner_delivery_queue WHERE status = 'pending'").fetchone()[0]
@@ -445,13 +460,14 @@ def _inspect(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...]
         "populated": any(counts.get(name, 0) > 0 for name in LEDGER_TABLES),
         "row_counts": counts,
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
-        "fenced": bool(_fence_triggers(conn)),
+        "fenced": fenced,
         "pending_deliveries": pending,
         "lesson_history": {"lessons": counts.get("lessons", 0), "task_lessons": counts.get("task_lessons", 0)},
         "goal_controls": counts.get("goal_execution_controls", 0),
         "metrics_rows": {name: counts[name] for name in METRIC_TABLES if name in counts},
         "worktrees": worktrees,
-        "blockers": _ledger_blockers(conn, now, own_profiles),
+        # A retired ledger is refused as a whole, and its schema can no longer be upgraded.
+        "blockers": [] if fenced else _ledger_blockers(conn, now, own_profiles),
     }
 
 
@@ -938,7 +954,7 @@ class _SourceHold:
     acquire() leaves WAL mode, then opens one write transaction that holds the fence triggers. The
     transaction stays open while other connections copy the ledger, so nobody can write. retire()
     makes the fence permanent. release() undoes exactly what this migration did: it only drops
-    triggers that carry its own migration_id and only removes a sentinel that it wrote.
+    the marker, views and triggers of its own migration_id and only removes a sentinel that it wrote.
     """
 
     def __init__(self, source_db: Path, sentinel: Path, migration_id: str) -> None:
@@ -977,8 +993,17 @@ class _SourceHold:
             if "locked" in str(error) or "busy" in str(error):
                 return in_use
             raise
-        if _fence_triggers(self.conn):
+        if _fence_triggers(self.conn) or _has(self.conn, RETIRED_STORE_TABLE):
             return {"kind": "retired_source", "detail": "the legacy store is already fenced or migrated"}
+        # Marker, reserved names and triggers commit together, so a client that waits for the write
+        # lock sees all of them. A view takes the name of each table that this ledger lacks: CREATE
+        # TABLE IF NOT EXISTS then does nothing, also for clients that never look at the marker.
+        self.conn.execute(f"CREATE TABLE {RETIRED_STORE_TABLE} (migration_id TEXT NOT NULL)")
+        self.conn.execute(f"INSERT INTO {RETIRED_STORE_TABLE} VALUES (?)", (self.migration_id,))
+        taken = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master")}
+        for table in CLIENT_TABLES:
+            if table not in taken:
+                self.conn.execute(f"CREATE VIEW {_quote(table)} AS SELECT migration_id FROM {RETIRED_STORE_TABLE}")
         for table in _tables(self.conn):
             for op in ("INSERT", "UPDATE", "DELETE"):
                 name = f"{FENCE_PREFIX}{self.migration_id}_{table}_{op.lower()}"
@@ -992,8 +1017,8 @@ class _SourceHold:
     def retire(self, sentinel: Mapping[str, Any]) -> None:
         """Make the source permanently read-only: sentinel, no write bits, then the fence commit.
 
-        Triggers cannot stop CREATE TABLE, and a v1 ledger lacks most tables. Without write bits
-        SQLite opens the file read-only and refuses that too.
+        Without write bits SQLite opens the file read-only. A connection that is already open keeps
+        its write access, so the commit also carries the marker and the reserved table names.
         """
         _atomic_json(self.sentinel, sentinel)
         self._wrote_sentinel = True
@@ -1005,8 +1030,16 @@ class _SourceHold:
         if self.conn.in_transaction:
             self.conn.execute("ROLLBACK")
         os.chmod(self.source_db, self.mode)
-        for name in _fence_triggers(self.conn, self.migration_id):
-            self.conn.execute(f"DROP TRIGGER IF EXISTS {_quote(name)}")
+        if self._owns_marker():
+            self.conn.execute("BEGIN IMMEDIATE")
+            for name in _fence_triggers(self.conn, self.migration_id):
+                self.conn.execute(f"DROP TRIGGER {_quote(name)}")
+            for (name,) in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view' AND instr(sql, ?)", (RETIRED_STORE_TABLE,),
+            ).fetchall():
+                self.conn.execute(f"DROP VIEW {_quote(name)}")
+            self.conn.execute(f"DROP TABLE {RETIRED_STORE_TABLE}")
+            self.conn.execute("COMMIT")
         if self._wrote_sentinel:
             self.sentinel.unlink(missing_ok=True)
             self._wrote_sentinel = False
@@ -1015,7 +1048,12 @@ class _SourceHold:
                 self.conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.OperationalError:
                 pass  # a client is already using the ledger again; every client sets WAL itself
-        return not _fence_triggers(self.conn, self.migration_id)
+        return not self._owns_marker()
+
+    def _owns_marker(self) -> bool:
+        return _has(self.conn, RETIRED_STORE_TABLE) and self.conn.execute(
+            f"SELECT 1 FROM {RETIRED_STORE_TABLE} WHERE migration_id = ?", (self.migration_id,),
+        ).fetchone() is not None
 
 
 @contextmanager
