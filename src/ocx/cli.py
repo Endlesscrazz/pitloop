@@ -1190,6 +1190,12 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             migrate_mode = p_migrate.add_mutually_exclusive_group()
             migrate_mode.add_argument("--preview", action="store_true", help="Report the plan without writing anything (default)")
             migrate_mode.add_argument("--apply", action="store_true", help="Back up, stage, verify parity, and switch one profile")
+            migrate_mode.add_argument("--resume", action="store_true",
+                                      help="Finish an interrupted migration from its sealed restore manifest (a completed one is a no-op)")
+            migrate_mode.add_argument("--rollback", action="store_true",
+                                      help="Undo a migration from its verified backup; refused when the profile holds newer work")
+            p_migrate.add_argument("--manifest", dest="migrate_manifest", type=lambda v: Path(v).expanduser(), default=None,
+                                   metavar="PATH", help="With --resume or --rollback: the restore manifest (default: found from the retired store)")
             p_migrate.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Home directory to migrate (default: current user)")
             p_migrate.add_argument("--json", action="store_true", help="Print JSON only on stdout")
         elif name == "loop":
@@ -8047,9 +8053,26 @@ def _profile_install_summary(result: dict[str, Any]) -> None:
 
 
 def _profile_migrate(arguments: argparse.Namespace) -> int:
-    from .profile_migration import preview_profile_migration, render_preview_text, upgrade_profile
+    from .profile_migration import (
+        preview_profile_migration,
+        render_preview_text,
+        render_recovery_text,
+        resume_profile_migration,
+        rollback_profile_migration,
+        upgrade_profile,
+    )
 
     source = arguments.migrate_source or getattr(arguments, "workspace_profile", None)
+    if arguments.resume or arguments.rollback:
+        recover = resume_profile_migration if arguments.resume else rollback_profile_migration
+        result = recover(
+            target_profile=arguments.target_profile, manifest_path=arguments.migrate_manifest,
+            home_dir=arguments.home_dir,
+        )
+        print(json.dumps(result, ensure_ascii=False) if arguments.json else render_recovery_text(result))
+        return 0 if result["status"] in ("completed", "rolled_back") else 1
+    if arguments.migrate_manifest is not None:
+        raise SystemExit("--manifest needs --resume or --rollback")
     if arguments.apply:
         result = upgrade_profile(
             target_profile=arguments.target_profile or "default", source=source, home_dir=arguments.home_dir,
