@@ -308,7 +308,7 @@ class ExecutorTrustE2ETests(unittest.TestCase):
                                     "executor": "codex", "tier": 2, "launch": False,
                                 })
                 self.assertFalse(self.worktree.exists())
-                self.assertEqual(self.git("branch", "--list", "ocx/trust-task"), "")
+                self.assertEqual(self.git("branch", "--list", "pitloop/trust-task"), "")
                 self.assertEqual(json.loads(self.claude.read_text()), original_claude)
                 self.assertEqual(self.codex.read_text().rstrip(), self.original_codex.rstrip())
 

@@ -848,7 +848,7 @@ class CP04McpDispatchTests(McpTestCase):
             machine.transition_task(project, "task-one", "failed", source="exit:herdr", herdr_pane_id="",
                                     herdr_state="closed")
             machine.transition_task(project, "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, Path(task["worktree"]), branch="ocx/task-one", base_ref="HEAD",
+        remove_worktree(repo, Path(task["worktree"]), branch="pitloop/task-one", base_ref="HEAD",
                         force=True, delete_branch=True)
         history = self.rows("SELECT * FROM task_runtime_bindings ORDER BY binding_version")
         self.assertEqual([(r[3], r[7]) for r in history], [(1, "superseded"), (2, "closed")])

@@ -92,7 +92,7 @@ def create_worktree(
     # Load (and validate) worktree.toml first so a bad config fails before any worktree exists.
     provision_config = load_worktree_config(repo_root) if provision else None
     base_sha = resolve_ref_sha(repo_root, base_ref)
-    branch = f"ocx/{task_id}" if branch is None else branch
+    branch = f"pitloop/{task_id}" if branch is None else branch
     _validate_branch(repo_root, branch)
     worktree_path = (
         default_worktree_path(repo_root, task_id)
@@ -377,11 +377,15 @@ def remove_worktree(
     sidecar_name = worktree_path.name
     if task_id is not None:
         sidecar_name = validate_task_id(task_id)
-    elif branch and branch.startswith("ocx/"):
-        try:
-            sidecar_name = validate_task_id(branch[4:])
-        except ValueError:
-            pass
+    elif branch:
+        # New branches are pitloop/<task_id>; legacy live branches stay ocx/<task_id>.
+        for prefix in ("pitloop/", "ocx/"):
+            if branch.startswith(prefix):
+                try:
+                    sidecar_name = validate_task_id(branch[len(prefix):])
+                except ValueError:
+                    pass
+                break
     for suffix in (".ocx.json", ".prompt.md", ".receipt.json", REF_SNAPSHOT_SUFFIX, REF_SNAPSHOT_SUFFIX + ".lock"):
         sidecar = worktree_path.parent / f"{sidecar_name}{suffix}"
         try:

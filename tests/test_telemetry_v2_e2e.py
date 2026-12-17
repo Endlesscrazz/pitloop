@@ -136,7 +136,7 @@ class TelemetryV2E2ETests(unittest.TestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def merge_and_clean(self, task_id, *, sweep=True):
-        self.git(self.repo, "merge", "--ff-only", f"ocx/{task_id}")
+        self.git(self.repo, "merge", "--ff-only", f"pitloop/{task_id}")
         return self.invoke("clean", "--merged") if sweep else self.invoke("clean", task_id)
 
     def test_complete_zero_click_pipeline(self):
@@ -232,7 +232,7 @@ class TelemetryV2E2ETests(unittest.TestCase):
         (worktree / "module.py").write_text("value = 1\n")
         self.commit(worktree, "input change")
         self.review("preview", blocker())
-        self.git(self.repo, "merge", "--ff-only", "ocx/preview")
+        self.git(self.repo, "merge", "--ff-only", "pitloop/preview")
         with patch("ocx.cli.attribute_task_merge") as attribute, \
              patch("ocx.cli.sync_token_logs") as sync, \
              patch("ocx.cli.auto_maintain_lessons") as maintain:

@@ -422,12 +422,12 @@ class DispatchToolTests(McpTestCase):
         task = payload["task"]
         worktree = Path(task["worktree"])
         self.assertTrue(worktree.is_dir())
-        self.assertEqual(task["branch"], "ocx/task-one")
+        self.assertEqual(task["branch"], "pitloop/task-one")
         self.assertEqual(task["state"], "queued")
         self.assertEqual(task["tier"], 2)
         self.assertEqual(task["allowed_paths"], ["src/"])
         self.assertFalse(payload["launched"])
-        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "ocx/task-one")
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "pitloop/task-one")
         prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
         self.assertIn("## Pitloop Context (auto)", prompt)
         self.assertIn("Add a helper module", prompt)
@@ -456,7 +456,7 @@ class DispatchToolTests(McpTestCase):
         self.assertFalse(is_error, payload)
         self.assertTrue(payload["dry_run"])
         self.assertFalse(Path(payload["worktree"]).exists())
-        self.assertNotIn("ocx/dry-one", git(repo, "branch", "--list", "ocx/*"))
+        self.assertNotIn("pitloop/dry-one", git(repo, "branch", "--list", "pitloop/*"))
 
     def test_dispatch_duplicate_task_is_error_and_leaves_first_intact(self) -> None:
         repo = self.make_repo()
@@ -482,7 +482,7 @@ class DispatchToolTests(McpTestCase):
         self.assertTrue(is_error)
         self.assertIn("publish failed", payload["error"])
         self.assertEqual(self.rows("SELECT * FROM tasks WHERE task_id = 'rb-one'"), [])
-        self.assertEqual(git(repo, "branch", "--list", "ocx/rb-one"), "")
+        self.assertEqual(git(repo, "branch", "--list", "pitloop/rb-one"), "")
 
     def test_dispatch_not_a_repo_is_tool_error(self) -> None:
         plain = self.tmp / "plain"
@@ -949,7 +949,7 @@ class DispatchBlockerTests(McpTestCase):
             machine.create_goal(goal_id="goal-1", title="Ship it", project="demo-repo")
             machine.link_task_to_goal("goal-1", "demo-repo", "task-one")
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, worktree, branch="ocx/task-one", base_ref="HEAD",
+        remove_worktree(repo, worktree, branch="pitloop/task-one", base_ref="HEAD",
                         force=True, delete_branch=True)
 
     def test_dry_run_with_auto_executor_never_creates_the_db(self) -> None:
@@ -986,7 +986,7 @@ class DispatchBlockerTests(McpTestCase):
         # Archive the task, free the id, then reuse it with a different explicit executor.
         with self.server._machine() as machine:
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, Path(first["task"]["worktree"]), branch="ocx/task-one",
+        remove_worktree(repo, Path(first["task"]["worktree"]), branch="pitloop/task-one",
                         base_ref="HEAD", force=True, delete_branch=True)
         second = self.dispatch_task(repo, executor="codex")
         routing = self.rows("SELECT task_id, domain, routing_reason FROM task_routing")
@@ -1013,7 +1013,7 @@ class DispatchBlockerTests(McpTestCase):
         self.assertTrue(is_error)
         self.assertIn("publish failed", payload["error"])
         self.assertEqual(self.db_state(), before)
-        self.assertEqual(git(repo, "branch", "--list", "ocx/task-one"), "")
+        self.assertEqual(git(repo, "branch", "--list", "pitloop/task-one"), "")
 
     def test_successful_reuse_supersedes_old_evidence(self) -> None:
         repo = self.make_repo()
@@ -1103,7 +1103,7 @@ class SelfLearningMcpTests(McpTestCase):
     def archive_dispatch(self, repo, task):
         with self.server._machine() as machine:
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, Path(task["task"]["worktree"]), branch="ocx/task-one",
+        remove_worktree(repo, Path(task["task"]["worktree"]), branch="pitloop/task-one",
                         base_ref="HEAD", force=True, delete_branch=True)
 
     def test_reused_dispatch_records_non_recurrence_once_per_attempt(self):

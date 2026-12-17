@@ -345,10 +345,10 @@ class BranchDriftTests(_GateCase):
         self.assertEqual(code, 1)
         self.assertIn("Pre-integration admission refused", err)
         self.assertIn("branch_drift", err)
-        self.assertNotEqual(_git(self.repo, "rev-parse", "ocx/t-late"), late_head)
+        self.assertNotEqual(_git(self.repo, "rev-parse", "pitloop/t-late"), late_head)
         self.assertFalse(_git_ok(self.repo, "merge-base", "--is-ancestor", late_head, "wave/w3"))
         self.assertTrue(_git_ok(
-            self.repo, "merge-base", "--is-ancestor", _git(self.repo, "rev-parse", "ocx/t-first"), "wave/w3",
+            self.repo, "merge-base", "--is-ancestor", _git(self.repo, "rev-parse", "pitloop/t-first"), "wave/w3",
         ))
 
 
@@ -1241,7 +1241,7 @@ class R2McpGateTests(_McpGateBase):
             machine.record_accepted_event("demo-repo", "task-one", reason="named checks pass", head_sha=head,
                                           contract_fingerprint="c" * 64)
             machine.transition_task("demo-repo", "task-one", "archived", source="test")
-        remove_worktree(self.repo, worktree, branch="ocx/task-one", base_ref="HEAD", force=True, delete_branch=True)
+        remove_worktree(self.repo, worktree, branch="pitloop/task-one", base_ref="HEAD", force=True, delete_branch=True)
         snapshot = self.rows("SELECT event_id, superseded FROM task_events WHERE source = 'accepted'")
         waivers = self.rows("SELECT waiver_id, superseded, pending FROM waivers")
         with patch.object(mcp_server.TaskStateMachine, "publish_state", side_effect=RuntimeError("publish failed")):
@@ -1370,7 +1370,7 @@ class R3BranchAndHeadTests(_GateCase):
         self.assertEqual(code, 1, err)
         self.assertFalse(payload["passed"])
         self.assertEqual(payload["admission"]["code"], "worktree_drift")
-        self.assertEqual(self.ref("ocx/t1"), head)  # the branch itself never moved
+        self.assertEqual(self.ref("pitloop/t1"), head)  # the branch itself never moved
         self.assertNotEqual(self.task("t1").state, "ready_to_merge")
 
     def test_worktree_head_never_replaces_branch_resolution(self) -> None:
@@ -1383,11 +1383,11 @@ class R3BranchAndHeadTests(_GateCase):
                                     worktree_head_sha="0" * 40)
             self.assertEqual(moved.code, "worktree_drift")
             main_sha = _git(self.repo, "rev-parse", "main")
-            _git(self.repo, "update-ref", "refs/heads/ocx/t1", main_sha)  # branch moves; HEAD claim unchanged
+            _git(self.repo, "update-ref", "refs/heads/pitloop/t1", main_sha)  # branch moves; HEAD claim unchanged
             pinned = admit_candidate(machine.connection, task, head, repo_root=self.repo, contract_fingerprint=fp,
                                      worktree_head_sha=head)
             self.assertEqual(pinned.code, "branch_drift")
-            _git(self.repo, "update-ref", "-d", "refs/heads/ocx/t1")
+            _git(self.repo, "update-ref", "-d", "refs/heads/pitloop/t1")
             missing = admit_candidate(machine.connection, task, head, repo_root=self.repo, contract_fingerprint=fp,
                                       worktree_head_sha=head)
             self.assertEqual(missing.code, "branch_unresolvable")

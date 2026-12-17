@@ -41,7 +41,7 @@ class StateMachineTests(unittest.TestCase):
     def test_create_persists_contract_and_initial_event(self):
         task = self.create()
         self.assertEqual(task.state, "queued")
-        self.assertEqual(task.branch, "ocx/task-001")
+        self.assertEqual(task.branch, "pitloop/task-001")
         self.assertEqual(task.allowed_paths, ("src/", "tests/"))
         self.assertEqual(task.model, "")
         self.assertEqual(self.machine.get_task("repo-alpha", "task-001"), task)

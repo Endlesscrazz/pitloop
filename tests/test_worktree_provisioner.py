@@ -165,7 +165,7 @@ class CreateWorktreeTests(ProvisionerTestCase):
     def test_absent_config_creates_no_extra_files(self):
         path, branch, base = create_worktree(self.root, "task-a")
         self.assertEqual(self.tree(path), {".gitignore", "README.md"})
-        self.assertEqual(branch, "ocx/task-a")
+        self.assertEqual(branch, "pitloop/task-a")
         self.assertEqual(len(base), 40)
 
     def test_env_links(self):
@@ -208,7 +208,7 @@ class CreateWorktreeTests(ProvisionerTestCase):
                 with self.assertRaises(ValueError):
                     create_worktree(self.root, "task-a")
                 self.assertFalse((self.root / ".claude" / "worktrees" / "task-a").exists())
-                self.assertEqual(self.git("branch", "--list", "ocx/task-a").stdout.strip(), "")
+                self.assertEqual(self.git("branch", "--list", "pitloop/task-a").stdout.strip(), "")
 
     def test_symlinked_parent_escape_rejected_without_side_effects(self):
         outside = self.root.parent / "outside"
@@ -867,7 +867,7 @@ class ResolvedPathSafetyTests(ProvisionerTestCase):
         with self.assertRaises(ValueError):
             create_worktree(self.root, "task-a")
         self.assertFalse((self.root / ".claude" / "worktrees" / "task-a").exists())
-        self.assertEqual(self.git("branch", "--list", "ocx/task-a").stdout.strip(), "")
+        self.assertEqual(self.git("branch", "--list", "pitloop/task-a").stdout.strip(), "")
 
 
 class PortFailClosedTests(ProvisionerTestCase):
@@ -966,7 +966,7 @@ class PortFailClosedTests(ProvisionerTestCase):
 class RollbackTests(ProvisionerTestCase):
     def assert_clean(self, task_id="task-a", worktrees=1):
         self.assertFalse((self.root / ".claude" / "worktrees" / task_id).exists())
-        self.assertEqual(self.git("branch", "--list", f"ocx/{task_id}").stdout.strip(), "")
+        self.assertEqual(self.git("branch", "--list", f"pitloop/{task_id}").stdout.strip(), "")
         listed = self.git("worktree", "list", "--porcelain").stdout
         self.assertEqual(listed.count("worktree "), worktrees)
         self.assertNotIn(task_id, listed)

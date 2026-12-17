@@ -207,7 +207,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {**_STR, "description": "Unique task id; becomes branch ocx/<task_id>."},
+                "task_id": {**_STR, "description": "Unique task id; becomes branch pitloop/<task_id>."},
                 "repo": {**_STR, "description": "Path to the git repository."},
                 "goal": {**_STR, "description": "What the executor must achieve."},
                 "allowed_paths": {**_STR_LIST, "description": "Paths the executor may change."},
@@ -935,7 +935,7 @@ class PitloopMcpServer:
                 "dry_run": True,
                 "task_id": task_id,
                 "project": project,
-                "branch": f"ocx/{task_id}",
+                "branch": f"pitloop/{task_id}",
                 "worktree": str(default_worktree_path(repo_root, task_id)),
                 "tier": tier,
                 "route": route_payload,
