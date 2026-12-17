@@ -25,10 +25,10 @@ Upgrade (M05) moves ONE legacy store into ONE target profile and leaves every ot
    approvals, event order, pending requests, lesson revisions and a digest of every table must match
    between source, snapshot and staged copy (after the same re-keying). Any mismatch releases the
    source and deletes staging.
-6. Switch: files move into the profile paths, the source is retired (a marker table, fence triggers
-   and reserved table names in one commit, a sentinel file, and no write permission), and then the
+6. Switch: files move into the profile paths, the source is retired (the shared retirement marker
+   and the fence triggers in one commit, a sentinel file, and no write permission), and then the
    registry gains the profile in one atomic replace. The source is retired first: no moment has two
-   writable stores.
+   writable stores. The destination never carries the marker or a fence trigger.
 
 Copies never get wider permissions than their source, and new directories are private (0700).
 
@@ -47,7 +47,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import stat
@@ -56,12 +55,12 @@ from typing import Any
 import uuid
 
 from .schema import (
-    RETIRED_STORE_TABLE,
-    RETIREMENT_FENCE_PREFIX,
-    REVIEW_ADMISSION_LOCK_DDL,
-    SQLITE_DDL,
+    LEDGER_RETIRED_TABLE,
+    clear_ledger_retired_marker,
     ensure_delegation_jobs_schema,
     ensure_planner_delivery_schema,
+    read_ledger_retired_marker,
+    write_ledger_retired_marker,
 )
 from .workspace_profiles import (
     PROFILE_NAME_RE,
@@ -80,7 +79,8 @@ LOCK_NAME = ".migration.lock"  # one per target profile, in staging
 SOURCE_LOCK_NAME = ".ocx.db.migration.lock"  # one per source ledger, beside the canonical file
 DEFAULT_TARGET_PROFILE = "default"
 LEGACY_SOURCE_ID = "ocx"
-FENCE_PREFIX = RETIREMENT_FENCE_PREFIX
+# ocx.schema reads any trigger with this prefix as a retired ledger, even without a marker row.
+FENCE_PREFIX = "pitloop_migration_fence_"
 FENCE_MESSAGE = "pitloop: store fenced by profile migration; use the migrated Pitloop profile"
 
 LIVE_WORKER_STATES = ("running", "verifying", "reviewing")
@@ -96,11 +96,6 @@ LEDGER_TABLES = (
     "tasks", "task_events", "launches", "dispatches", "reviews", "cuts", "lessons", "verifications",
     "critic_reviews", "launch_claims", "planner_delivery_queue", "goals",
 )
-# Every table that some client creates on demand, including the few outside the shared schema.
-CLIENT_TABLES = tuple(dict.fromkeys((
-    *re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL + REVIEW_ADMISSION_LOCK_DDL),
-    "ingest_errors", "port_leases", "loop_failover_checkpoints",
-)))
 METRIC_TABLES = ("token_turns", "measurement_events", "tool_telemetry", "rule_metrics", "shunt_events")
 
 # Legacy OCX files Pitloop owns, by directory role. Anything else found there is unmanaged.
@@ -290,6 +285,12 @@ def _fence_triggers(conn: sqlite3.Connection, migration_id: str | None = None) -
     return [name for name in names if name.startswith(prefix)]
 
 
+def _retirement_residue(conn: sqlite3.Connection) -> list[str]:
+    """Retirement objects in a database: the shared marker table and any fence trigger."""
+    found = [LEDGER_RETIRED_TABLE] if _has(conn, LEDGER_RETIRED_TABLE) else []
+    return found + _fence_triggers(conn)
+
+
 def _custom_location(layout: MigrationLayout, path: Path, *, database: bool = False) -> str | None:
     """Why path is not a plain file or directory of this home, or None. Never opens the path.
 
@@ -451,7 +452,8 @@ def _inspect(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...]
         ):
             worktrees.append({"project": project, "task_id": task_id, "branch": branch, "worktree": worktree,
                               "exists": Path(worktree).exists(), "action": "kept in place; path recorded verbatim"})
-    fenced = bool(_fence_triggers(conn)) or RETIRED_STORE_TABLE in counts
+    marker = read_ledger_retired_marker(conn)
+    fenced = marker is not None
     pending = 0
     if "planner_delivery_queue" in counts:
         pending = conn.execute("SELECT COUNT(*) FROM planner_delivery_queue WHERE status = 'pending'").fetchone()[0]
@@ -461,6 +463,7 @@ def _inspect(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...]
         "row_counts": counts,
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "fenced": fenced,
+        "retired_to_profile": marker["target_profile"] if marker else None,
         "pending_deliveries": pending,
         "lesson_history": {"lessons": counts.get("lessons", 0), "task_lessons": counts.get("task_lessons", 0)},
         "goal_controls": counts.get("goal_execution_controls", 0),
@@ -927,6 +930,8 @@ def _facet_values(conn: sqlite3.Connection, target: str | None = None) -> dict[s
         values[facet] = parts
     tables: dict[str, Any] = {}
     for name in _tables(conn):
+        if name == LEDGER_RETIRED_TABLE:  # retirement state, not ledger data
+            continue
         mapped = target if name in PROFILE_KEYED_TABLES else None
         try:
             rows = _rows(conn.execute(f"SELECT * FROM {_quote(name)} ORDER BY rowid"), mapped)
@@ -953,12 +958,16 @@ class _SourceHold:
 
     acquire() leaves WAL mode, then opens one write transaction that holds the fence triggers. The
     transaction stays open while other connections copy the ledger, so nobody can write. retire()
-    makes the fence permanent. release() undoes exactly what this migration did: it only drops
-    the marker, views and triggers of its own migration_id and only removes a sentinel that it wrote.
+    makes the fence permanent. release() undoes exactly what this migration did: it drops only the
+    triggers of its own migration_id, clears the shared marker only when this migration wrote it,
+    and removes the sentinel only when it wrote that too.
     """
 
-    def __init__(self, source_db: Path, sentinel: Path, migration_id: str) -> None:
+    def __init__(self, source_db: Path, sentinel: Path, migration_id: str, *,
+                 target_profile: str, retired_at: str) -> None:
         self.source_db = source_db
+        self.target_profile = target_profile
+        self.retired_at = retired_at
         self.sentinel = sentinel
         self.migration_id = migration_id
         self.mode = stat.S_IMODE(source_db.stat().st_mode)
@@ -993,18 +1002,18 @@ class _SourceHold:
             if "locked" in str(error) or "busy" in str(error):
                 return in_use
             raise
-        if _fence_triggers(self.conn) or _has(self.conn, RETIRED_STORE_TABLE):
-            return {"kind": "retired_source", "detail": "the legacy store is already fenced or migrated"}
-        # Marker, reserved names and triggers commit together, so a client that waits for the write
-        # lock sees all of them. A view takes the name of each table that this ledger lacks: CREATE
-        # TABLE IF NOT EXISTS then does nothing, also for clients that never look at the marker.
-        self.conn.execute(f"CREATE TABLE {RETIRED_STORE_TABLE} (migration_id TEXT NOT NULL)")
-        self.conn.execute(f"INSERT INTO {RETIRED_STORE_TABLE} VALUES (?)", (self.migration_id,))
-        taken = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master")}
-        for table in CLIENT_TABLES:
-            if table not in taken:
-                self.conn.execute(f"CREATE VIEW {_quote(table)} AS SELECT migration_id FROM {RETIRED_STORE_TABLE}")
-        for table in _tables(self.conn):
+        existing = read_ledger_retired_marker(self.conn)  # a marker row, or a fence trigger alone
+        if existing is not None:
+            return {"kind": "retired_source", "retired_to_profile": existing["target_profile"],
+                    "detail": "the legacy store is already fenced or migrated"}
+        # The shared marker and the triggers commit together, in this transaction. Every schema
+        # initializer reads the marker under the write lock, so a client that waits for that lock,
+        # even on a descriptor opened before the chmod, sees the retirement when it gets the lock.
+        write_ledger_retired_marker(
+            self.conn, migration_id=self.migration_id, target_profile=self.target_profile,
+            retired_at=self.retired_at,
+        )
+        for table in _tables(self.conn):  # the marker table too: no client may delete the marker
             for op in ("INSERT", "UPDATE", "DELETE"):
                 name = f"{FENCE_PREFIX}{self.migration_id}_{table}_{op.lower()}"
                 self.conn.execute(
@@ -1018,7 +1027,7 @@ class _SourceHold:
         """Make the source permanently read-only: sentinel, no write bits, then the fence commit.
 
         Without write bits SQLite opens the file read-only. A connection that is already open keeps
-        its write access, so the commit also carries the marker and the reserved table names.
+        its write access; the marker in the same commit stops its schema setup.
         """
         _atomic_json(self.sentinel, sentinel)
         self._wrote_sentinel = True
@@ -1030,15 +1039,12 @@ class _SourceHold:
         if self.conn.in_transaction:
             self.conn.execute("ROLLBACK")
         os.chmod(self.source_db, self.mode)
-        if self._owns_marker():
+        if self._owns_anything():
             self.conn.execute("BEGIN IMMEDIATE")
+            # Triggers first: the marker table is fenced too, so clearing it needs them gone.
             for name in _fence_triggers(self.conn, self.migration_id):
                 self.conn.execute(f"DROP TRIGGER {_quote(name)}")
-            for (name,) in self.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'view' AND instr(sql, ?)", (RETIRED_STORE_TABLE,),
-            ).fetchall():
-                self.conn.execute(f"DROP VIEW {_quote(name)}")
-            self.conn.execute(f"DROP TABLE {RETIRED_STORE_TABLE}")
+            clear_ledger_retired_marker(self.conn, migration_id=self.migration_id)
             self.conn.execute("COMMIT")
         if self._wrote_sentinel:
             self.sentinel.unlink(missing_ok=True)
@@ -1048,12 +1054,12 @@ class _SourceHold:
                 self.conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.OperationalError:
                 pass  # a client is already using the ledger again; every client sets WAL itself
-        return not self._owns_marker()
+        return not self._owns_anything()
 
-    def _owns_marker(self) -> bool:
-        return _has(self.conn, RETIRED_STORE_TABLE) and self.conn.execute(
-            f"SELECT 1 FROM {RETIRED_STORE_TABLE} WHERE migration_id = ?", (self.migration_id,),
-        ).fetchone() is not None
+    def _owns_anything(self) -> bool:
+        marker = read_ledger_retired_marker(self.conn)
+        return bool(_fence_triggers(self.conn, self.migration_id)) or (
+            marker is not None and marker["migration_id"] == self.migration_id)
 
 
 @contextmanager
@@ -1112,6 +1118,11 @@ def _sqlite_copy(source: sqlite3.Connection, destination: Path, *, rekey_to: str
         if rekey_to is not None:
             marks = ",".join("?" for _ in SOURCE_PROFILE_KEYS)
             target.execute("BEGIN IMMEDIATE")
+            # A destination never inherits retirement state. The snapshot is read before the fence
+            # commits, so there is nothing to drop in practice; parity reports any leftover.
+            for name in _fence_triggers(target):
+                target.execute(f"DROP TRIGGER {_quote(name)}")
+            target.execute(f"DROP TABLE IF EXISTS {LEDGER_RETIRED_TABLE}")
             for table in PROFILE_KEYED_TABLES:
                 if "profile" in _columns(target, table):
                     changed[table] = target.execute(
@@ -1263,7 +1274,8 @@ def _upgrade_locked(
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump({"target_profile": target_profile, "source": str(source_db), "pid": os.getpid(),
                        "migration_id": migration_id, "at": _iso(_now(clock))}, stream)
-        hold = _SourceHold(source_db, sentinel, migration_id)
+        hold = _SourceHold(source_db, sentinel, migration_id, target_profile=target_profile,
+                           retired_at=_iso(_now(clock)))
         problem = hold.acquire()
         if problem is not None:
             return {**_blocked(base, [problem]), **undo()}
@@ -1291,7 +1303,9 @@ def _upgrade_locked(
                 "phases": [],
                 "files": [],
                 "fence": {"db_path": str(source_db), "triggers": hold.triggers, "message": FENCE_MESSAGE,
-                          "trigger_prefix": f"{FENCE_PREFIX}{migration_id}_"},
+                          "trigger_prefix": f"{FENCE_PREFIX}{migration_id}_",
+                          "marker": {"table": LEDGER_RETIRED_TABLE, "migration_id": migration_id,
+                                     "target_profile": target_profile, "retired_at": hold.retired_at}},
                 "unmanaged_items": [item["path"] for item in report["unmanaged_items"]],
             }
             manifest_path = run_dir / MANIFEST_NAME
@@ -1365,7 +1379,10 @@ def _upgrade_locked(
                 expected_facets = _facet_values(snapshot, target_profile)
             with closing_ro(staged_db) as staged_conn:
                 staged_facets = _facet_values(staged_conn)
+                residue = _retirement_residue(staged_conn)
             mismatches = sorted({*mismatches, *_parity_mismatches(expected_facets, staged_facets)})
+            if residue:
+                mismatches.append("retirement_marker")
             mismatches += [f"file:{key}" for key, origin, staged, _ in staged_files
                            if _sha256_file(origin) != _sha256_file(staged)]
             if mismatches:

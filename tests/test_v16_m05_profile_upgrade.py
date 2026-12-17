@@ -33,10 +33,11 @@ from ocx.profile_migration import (
     upgrade_profile,
     verify_restore_manifest,
 )
-from ocx.schema import SQLITE_DDL, OcxConfig
+from ocx.schema import OcxConfig
 from ocx.state_machine import TaskStateMachine
 from ocx.store import OcxStore
 from ocx.workspace_profiles import activate_workspace_profile, load_workspace_profiles, resolve_workspace_profile
+from tests.test_v16_m05_ledger_retirement_guard import ENTRY_POINTS
 from tests.test_v16_m04_migration_preview import (
     LEGACY_BRANCH,
     SyntheticHomeCase,
@@ -207,6 +208,7 @@ class ParityAndIsolationTests(UpgradeCase):
         self.assertFalse(self.synthetic.registry.exists())
         self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
         self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"), [(0,)])
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
         self.assertEqual(tree_snapshot(self.synthetic.config) | {"data:" + k: v for k, v in tree_snapshot(self.synthetic.cache).items()}, before)
 
     @staticmethod
@@ -411,7 +413,8 @@ class SourceOwnershipTests(UpgradeCase):
         conn = sqlite3.connect(self.synthetic.ocx_db)
         conn.execute(f"CREATE TRIGGER {foreign} BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'x'); END")
         conn.close()
-        hold = profile_migration._SourceHold(self.synthetic.ocx_db, self.synthetic.ocx_data / SENTINEL_NAME, "mine")
+        hold = profile_migration._SourceHold(self.synthetic.ocx_db, self.synthetic.ocx_data / SENTINEL_NAME, "mine",
+                                             target_profile="work", retired_at="t")
         self.assertEqual(hold.acquire()["kind"], "retired_source")
         self.assertTrue(hold.release())
         hold.conn.close()
@@ -502,28 +505,161 @@ class ProfileRekeyTests(UpgradeCase):
         self.assertFalse((self.synthetic.data / "pitloop").exists())
 
 
-class RetiredSourceTests(UpgradeCase):
-    """Finding 4: a retired v1 ledger also refuses the schema that a later client would add."""
+RETIRED_TO_WORK = "use target profile 'work'"  # the shared guard names the destination
 
-    def test_v1_source_rejects_the_state_machine(self) -> None:
+
+def master(db: Path | sqlite3.Connection) -> list[tuple]:
+    """The whole schema of a ledger: every table, index, trigger and view."""
+    query = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+    return db.execute(query).fetchall() if isinstance(db, sqlite3.Connection) else read_ro(db, query)
+
+
+def marker_of(path: Path) -> dict | None:
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return schema.read_ledger_retired_marker(conn)
+    finally:
+        conn.close()
+
+
+class MarkerInHoldTests(UpgradeCase):
+    """R3 (a): the shared marker is written in the hold transaction and only its writer clears it."""
+
+    def hold(self, migration_id: str = "mine") -> profile_migration._SourceHold:
+        hold = profile_migration._SourceHold(
+            self.synthetic.ocx_db, self.synthetic.ocx_data / SENTINEL_NAME, migration_id,
+            target_profile="work", retired_at="2026-12-17T00:00:00Z")
+        self.addCleanup(hold.conn.close)
+        return hold
+
+    def test_marker_is_written_in_the_hold_transaction_and_release_clears_it(self) -> None:
+        self.synthetic.ocx_v1()
+        before = master(self.synthetic.ocx_db)
+        hold = self.hold()
+        self.assertIsNone(hold.acquire())
+        self.assertTrue(hold.conn.in_transaction)
+        self.assertEqual(schema.read_ledger_retired_marker(hold.conn),
+                         {"migration_id": "mine", "target_profile": "work", "retired_at": "2026-12-17T00:00:00Z"})
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))  # not committed yet: nobody else sees it
+        self.assertTrue(hold.release())
+        self.assertEqual(master(self.synthetic.ocx_db), before)
+
+    def test_release_after_retirement_clears_its_committed_marker(self) -> None:
+        self.synthetic.ocx_v1()
+        before, mode = master(self.synthetic.ocx_db), stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode)
+        hold = self.hold()
+        self.assertIsNone(hold.acquire())
+        hold.retire({"migrated_to_profile": "work"})
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["migration_id"], "mine")
+        self.assertTrue(hold.release())
+        self.assertEqual(master(self.synthetic.ocx_db), before)
+        self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), mode)
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+
+    def test_a_foreign_marker_is_never_cleared(self) -> None:
+        self.synthetic.ocx_v1()
+        conn = sqlite3.connect(self.synthetic.ocx_db, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        schema.write_ledger_retired_marker(conn, migration_id="theirs", target_profile="elsewhere", retired_at="t")
+        conn.execute("COMMIT")
+        conn.close()
+        before = master(self.synthetic.ocx_db)
+        hold = self.hold()
+        refusal = hold.acquire()
+        self.assertEqual((refusal["kind"], refusal["retired_to_profile"]), ("retired_source", "elsewhere"))
+        self.assertTrue(hold.release())  # nothing of its own to undo
+        self.assertEqual(master(self.synthetic.ocx_db), before)
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["migration_id"], "theirs")
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("retired_source", [b["kind"] for b in result["blockers"]])
+        self.assertEqual(master(self.synthetic.ocx_db), before)
+
+    def test_an_aborted_upgrade_leaves_no_marker(self) -> None:
+        self.synthetic.ocx_v1()
+        before = master(self.synthetic.ocx_db)
+
+        def drop_a_row(staged: Path) -> None:
+            conn = sqlite3.connect(staged)
+            conn.execute("DELETE FROM launches")
+            conn.commit()
+            conn.close()
+
+        result = self.upgrade("work", after_stage=drop_a_row)
+        self.assertEqual((result["status"], result["source_unfenced"]), ("aborted", True))
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        self.assertEqual(master(self.synthetic.ocx_db), before)
+
+
+class CleanDestinationTests(UpgradeCase):
+    """R3 (b): the promoted profile database carries no retirement state; the source does."""
+
+    def test_destination_and_backup_carry_no_marker_or_fence(self) -> None:
+        for build in (self.synthetic.ocx_v1, self.synthetic.ocx_v2):
+            with self.subTest(source=build.__name__):
+                shutil.rmtree(self.synthetic.home)
+                self.synthetic.home.mkdir()
+                build()
+                result = self.upgrade("work")
+                self.assertEqual(result["status"], "completed", result)
+                migration_id = json.loads(Path(result["manifest_path"]).read_text())["migration_id"]
+                self.assertEqual(marker_of(self.synthetic.ocx_db)["target_profile"], "work")
+                self.assertEqual(marker_of(self.synthetic.ocx_db)["migration_id"], migration_id)
+                for path in (Path(result["profile"]["db_path"]), Path(result["backup_dir"]) / "ocx.db"):
+                    self.assertIsNone(marker_of(path))
+                    names = [row[1] for row in master(path)]
+                    self.assertNotIn(schema.LEDGER_RETIRED_TABLE, names)
+                    self.assertFalse([name for name in names if name.startswith(FENCE_PREFIX)], names)
+                with TaskStateMachine(Path(result["profile"]["db_path"])) as machine:
+                    schema.assert_database_not_retired(machine.connection)
+
+    def test_retirement_state_in_staging_aborts_the_switch(self) -> None:
+        def add_marker(conn: sqlite3.Connection) -> None:
+            conn.execute("BEGIN IMMEDIATE")
+            schema.write_ledger_retired_marker(conn, migration_id="stray", target_profile="x", retired_at="t")
+            conn.execute("COMMIT")
+
+        def add_fence(conn: sqlite3.Connection) -> None:
+            conn.execute(f"CREATE TRIGGER {FENCE_PREFIX}stray BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'x'); END")
+
+        for name, residue in (("marker", add_marker), ("fence", add_fence)):
+            with self.subTest(residue=name):
+                shutil.rmtree(self.synthetic.home)
+                self.synthetic.home.mkdir()
+                self.synthetic.ocx_v2()
+
+                def stage(staged: Path) -> None:
+                    conn = sqlite3.connect(staged, isolation_level=None)
+                    residue(conn)
+                    conn.close()
+
+                result = self.upgrade("work", after_stage=stage)
+                self.assertEqual(result["status"], "aborted", result)
+                self.assertEqual(result["mismatches"], ["retirement_marker"])
+                self.assertIsNone(marker_of(self.synthetic.ocx_db))
+                self.assertFalse(self.synthetic.registry.exists())
+
+
+class RetiredSourceTests(UpgradeCase):
+    """R3 (c): handles opened before the cutover fail with the target-profile error and change nothing."""
+
+    def test_v1_source_rejects_new_clients(self) -> None:
         self.synthetic.ocx_v1()
         result = self.upgrade("work")
         self.assertEqual(result["status"], "completed", result)
         before = tree_snapshot(self.synthetic.ocx_data)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "is retired"):
-            TaskStateMachine(self.synthetic.ocx_db)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):  # a client without the check
-            OcxStore(self.synthetic.ocx_db)
+        for client in (TaskStateMachine, OcxStore):
+            with self.subTest(client=client.__name__), self.assertRaises(sqlite3.OperationalError) as caught:
+                client(self.synthetic.ocx_db)
+            self.assertIn(RETIRED_TO_WORK, str(caught.exception))
         self.assertEqual(tree_snapshot(self.synthetic.ocx_data), before)
-        self.assertEqual(self.tables(self.synthetic.ocx_db), ["launches", schema.RETIRED_STORE_TABLE])
+        self.assertEqual(self.tables(self.synthetic.ocx_db), ["launches", schema.LEDGER_RETIRED_TABLE])
         with TaskStateMachine(Path(result["profile"]["db_path"])) as machine:  # the new store takes the schema
             self.assertEqual(machine.connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
 
     @staticmethod
     def tables(db: Path | sqlite3.Connection) -> list[str]:
-        query = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        rows = db.execute(query).fetchall() if isinstance(db, sqlite3.Connection) else read_ro(db, query)
-        return [row[0] for row in rows]
+        return [row[1] for row in master(db) if row[0] == "table" and not row[1].startswith("sqlite_")]
 
     def open_before_migration(self) -> sqlite3.Connection:
         """A connection whose writable file descriptor is older than the retirement."""
@@ -533,9 +669,9 @@ class RetiredSourceTests(UpgradeCase):
         return conn
 
     def assert_unchanged(self, conn: sqlite3.Connection) -> None:
-        self.assertEqual(self.tables(conn), ["launches", schema.RETIRED_STORE_TABLE])
+        self.assertEqual(self.tables(conn), ["launches", schema.LEDGER_RETIRED_TABLE])
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM launches").fetchone()[0], 1)
-        self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {schema.RETIRED_STORE_TABLE}").fetchone()[0], 1)
+        self.assertEqual(schema.read_ledger_retired_marker(conn)["target_profile"], "work")
 
     def migrate_while_waiting(self, client) -> BaseException | None:
         """Start client(waiting) during the write hold, let retirement commit, and return its error.
@@ -578,17 +714,20 @@ class RetiredSourceTests(UpgradeCase):
 
         error = self.migrate_while_waiting(client)
         self.assertIsInstance(error, sqlite3.OperationalError)
-        self.assertIn("is retired", str(error))
-        # An inbox and a job store that were set up earlier resume on the same open connection.
+        self.assertIn(RETIRED_TO_WORK, str(error))
+        before = master(conn)
+        # Stores set up earlier resume on the same handle. The v1 ledger never got their tables,
+        # and the guard refused to create them, so every write fails and nothing appears.
         for store in (PlannerInbox, DelegationJobs):
             resumed = store(self.synthetic.root / "scratch.db", profile="", config=ENABLED)
             resumed._db = conn
-            with self.subTest(store=store.__name__), self.assertRaisesRegex(sqlite3.OperationalError, "is retired"):
+            with self.subTest(store=store.__name__), self.assertRaises(sqlite3.OperationalError):
                 if store is PlannerInbox:
                     enqueue(resumed)
                 else:
                     resumed.submit_job(project="demo", request_key="k", payload={"x": 1}, owner_session="s1")
             self.assertFalse(conn.in_transaction)
+        self.assertEqual(master(conn), before)
         self.assert_unchanged(conn)
 
     def test_waiting_state_machine_cannot_initialize_after_retirement(self) -> None:
@@ -608,42 +747,30 @@ class RetiredSourceTests(UpgradeCase):
 
         error = self.migrate_while_waiting(client)
         self.assertIsInstance(error, sqlite3.OperationalError)
-        self.assertIn("is retired", str(error))
+        self.assertIn(RETIRED_TO_WORK, str(error))
         self.assert_unchanged(conn)
 
-    def test_every_schema_initializer_refuses_an_already_open_connection(self) -> None:
+    def test_pre_opened_handles_fail_at_every_guarded_entry_point(self) -> None:
         self.synthetic.ocx_v1()
-        conn = self.open_before_migration()
-        self.assertEqual(self.upgrade("work")["status"], "completed")
-        with self.assertRaisesRegex(sqlite3.DatabaseError, "fenced"):  # not "readonly": it can still write
-            conn.execute("INSERT INTO launches VALUES ('h2', 't', 'demo', 'x')")
-        conn.rollback()
-        initializers = [value for name, value in vars(schema).items() if name.startswith("ensure_") and name.endswith("_schema")]
-        self.assertEqual(len(initializers), 6)
-        for initialize in initializers:
-            with self.subTest(initialize=initialize.__name__), self.assertRaisesRegex(sqlite3.OperationalError, "is retired"):
-                initialize(conn)
+        handles = {name: self.open_before_migration() for name in ENTRY_POINTS}  # opened, idle, before cutover
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        before = master(self.synthetic.ocx_db)
+        for name, call in ENTRY_POINTS.items():
+            with self.subTest(entry_point=name), self.assertRaises(sqlite3.OperationalError) as caught:
+                call(handles[name])
+            self.assertIn(RETIRED_TO_WORK, str(caught.exception))
+            self.assertEqual(master(self.synthetic.ocx_db), before, name)
+        conn = handles["governance"]
+        for statement in ("INSERT INTO launches VALUES ('h2', 't', 'demo', 'x')",
+                          f"DELETE FROM {schema.LEDGER_RETIRED_TABLE}"):
+            with self.subTest(statement=statement), self.assertRaisesRegex(sqlite3.DatabaseError, "fenced"):
+                conn.execute(statement)
+            conn.rollback()
+        self.assertEqual(master(self.synthetic.ocx_db), before)
         self.assert_unchanged(conn)
 
-    def test_open_client_without_the_check_cannot_add_tables_or_rows(self) -> None:
-        # Several modules run SQLITE_DDL directly, and an unlocked check can pass just before the commit.
-        self.synthetic.ocx_v1()
-        conn = self.open_before_migration()
-        self.assertEqual(self.upgrade("work")["status"], "completed")
-        with self.assertRaises(sqlite3.OperationalError):
-            conn.executescript(SQLITE_DDL)
-        with mock.patch.object(schema, "assert_database_not_retired"):
-            for initialize in (schema.ensure_delegation_jobs_schema, schema.ensure_planner_delivery_schema):
-                with self.assertRaises(sqlite3.OperationalError):
-                    initialize(conn)
-        with self.assertRaises(sqlite3.OperationalError):
-            insert_task(conn, "late", "feature/late")
-        with self.assertRaisesRegex(sqlite3.DatabaseError, "fenced"):
-            conn.execute("INSERT INTO launches VALUES ('h2', 't', 'demo', 'x')")
-        conn.rollback()
-        self.assert_unchanged(conn)
-
-    def test_failed_switch_removes_the_marker_and_reserved_names(self) -> None:
+    def test_failed_switch_removes_the_marker_and_fence(self) -> None:
         self.synthetic.ocx_v1()
         with mock.patch.object(profile_migration, "register_migrated_profile", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
