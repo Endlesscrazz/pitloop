@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 
 from ocx.config import load_config
@@ -149,6 +150,18 @@ server.stdin.close()
 server.wait(timeout=15)
 log("done")
 '''
+
+
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
 
 
 class StdioServer:

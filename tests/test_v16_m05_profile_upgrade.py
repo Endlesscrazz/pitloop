@@ -62,6 +62,18 @@ ENABLED = OcxConfig(background_delegation_enabled=True)
 RECIPIENT = {"recipient_endpoint": "herdr", "recipient_session": "s1", "recipient_pane": "p1", "recipient_generation": 1}
 
 
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+
 def enqueue(inbox: PlannerInbox) -> dict:
     return inbox.enqueue(project="demo", event_id="evt-1", request_id="req-1", message="please decide", **RECIPIENT)
 

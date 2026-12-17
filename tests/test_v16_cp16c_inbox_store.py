@@ -11,7 +11,9 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import os
 import unittest
+from unittest import mock
 
 from ocx import schema
 from ocx.config import load_config, save_config
@@ -55,6 +57,18 @@ CREATE TABLE planner_delivery_events (
     UNIQUE (delivery_id, kind)
 );
 """
+
+
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
 
 
 class StoreTestCase(unittest.TestCase):
