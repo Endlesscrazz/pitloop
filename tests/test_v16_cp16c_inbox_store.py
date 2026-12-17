@@ -497,15 +497,20 @@ class FencedWriteTests(InboxTestCase):
                          [{"n": 1}])
 
     def test_outcome_after_the_deadline_matches_the_evidence(self):
-        # CP07 deadline settlement: without an action, a passed deadline is `expired`; the evidence stays.
-        for event, steps, expected in (("a", 0, "expired"), ("b", 1, "expired"), ("c", 2, "expired")):
+        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins" (replaces review #212 blocker 4
+        # and the deadline clause of review #215 blocker 1). Without an action, a passed deadline is
+        # `expired` only without a receipt; a receipted or acknowledged item is `ambiguous`. Evidence stays.
+        for event, steps in (("a", 0), ("b", 1), ("c", 2)):
             self.put(event, ttl_sec=50)
             delivery_id, fence = self.claimed()
             for step in (self.inbox.confirm_receipt, self.inbox.ack)[:steps]:
                 step(delivery_id, **fence)
         self.now += 50
-        derived = [item["status"] for item in self.inbox.status()["items"]]
-        self.assertEqual(derived, ["expired", "expired", "expired"])
+        items = self.inbox.status()["items"]
+        derived = [item["status"] for item in items]
+        self.assertEqual(derived, ["expired", "ambiguous", "ambiguous"])
+        self.assertEqual([(item["reason"], item["needs_reconciliation"]) for item in items],
+                         [("deadline_expired", False), ("died_after_receipt", True), ("died_after_receipt", True)])
         self.assertIsNone(self.inbox.claim(**RECIPIENT))
         stored = self.query("SELECT status FROM planner_delivery_queue ORDER BY delivery_id")
         self.assertEqual([row["status"] for row in stored], derived)
@@ -513,9 +518,9 @@ class FencedWriteTests(InboxTestCase):
         attempts = self.query("SELECT outcome, receipt_confirmed_at FROM planner_delivery_claim_attempts "
                               "ORDER BY delivery_id")
         self.assertEqual([(a["outcome"], a["receipt_confirmed_at"]) for a in attempts],
-                         [("expired", None), ("expired", T0), ("expired", T0)])
-        self.assertEqual(self.query("SELECT ack_at, action_at FROM planner_delivery_actions"),
-                         [{"ack_at": T0, "action_at": None}])
+                         [("expired", None), ("ambiguous", T0), ("ambiguous", T0)])
+        self.assertEqual(self.query("SELECT ack_at, action_at, credit_awarded FROM planner_delivery_actions"),
+                         [{"ack_at": T0, "action_at": None, "credit_awarded": 0}])
 
 
 class CreditTests(InboxTestCase):
