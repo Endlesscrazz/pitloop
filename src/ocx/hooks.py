@@ -1535,20 +1535,64 @@ def process_hook_stdin(
                         preserve_held=True,
                         expected_attempt_id=action.attempt_id,
                     )
-                updated = machine.transition_task(
-                    action.project,
-                    action.task_id,
-                    effective_to_state,
-                    source=action.source,
-                    reason=effective_reason,
-                    herdr_pane_id=action.herdr_pane_id,
-                    herdr_state=action.herdr_state,
-                    origin_pane_id=action.origin_pane_id,
-                    **_origin_session_kwargs(action),
-                    preserve_held=True,
-                    expected_attempt_id=action.attempt_id,
+                # N1: a Stop on a task that stays failed/needs_you pings the planner once with the
+                # unchanged state. The ping is armed only by `before_commit`, which the state machine
+                # runs after every legality, stale-attempt, foreign-session, foreign-pane, closed-pane
+                # and held guard has passed; a skipped hook never reaches it and so never pings.
+                unchanged_candidate = (
+                    action.reason == "executor turn finished"
+                    and already_at_state
+                    and effective_to_state in ("failed", "needs_you")
+                    and (before is None or before.herdr_state != "closed")
+                    and not (effective_reason or "").strip().upper().startswith("HELD:")
                 )
-                if not already_at_state and _transition_applied(
+                transition_accepted = False
+
+                def _accept_unchanged_stop(_current: Any) -> None:
+                    nonlocal transition_accepted
+                    transition_accepted = True
+
+                try:
+                    updated = machine.transition_task(
+                        action.project,
+                        action.task_id,
+                        effective_to_state,
+                        source=action.source,
+                        reason=effective_reason,
+                        herdr_pane_id=action.herdr_pane_id,
+                        herdr_state=action.herdr_state,
+                        origin_pane_id=action.origin_pane_id,
+                        **_origin_session_kwargs(action),
+                        preserve_held=True,
+                        expected_attempt_id=action.attempt_id,
+                        **({"before_commit": _accept_unchanged_stop} if unchanged_candidate else {}),
+                    )
+                except Exception as error:
+                    # With `before_commit` the state machine raises (instead of returning the
+                    # untouched task) when it skips a hook. That stays a silent no-op as before.
+                    if (
+                        not unchanged_candidate
+                        or type(error).__name__ != "InvalidTransitionError"
+                    ):
+                        raise
+                    updated = None
+                if (
+                    unchanged_candidate
+                    and transition_accepted
+                    and updated is not None
+                    and updated.state == effective_to_state
+                ):
+                    # `elif` below: one hook turn can never produce two pings.
+                    notify_action = replace(
+                        action,
+                        to_state=effective_to_state,
+                        reason=(
+                            f"executor turn finished (state unchanged: {effective_reason})"
+                            if (effective_reason or "").strip()
+                            else "executor turn finished (state unchanged)"
+                        ),
+                    )
+                elif not already_at_state and _transition_applied(
                     before, updated, effective_to_state,
                     events_before=events_before,
                     events_after=_last_event_id(machine, action.project, action.task_id),
