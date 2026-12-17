@@ -1004,5 +1004,55 @@ class NoteCBlankAuthorizationExpiryTests(RecoveryCase):
         self.assertEqual(self.resume()["status"], "completed")
 
 
+class R1DirectRollbackPreviousDefaultTests(RecoveryCase):
+    """Codex #238 blocker 1: both rollback paths use the default a crashed switch recorded."""
+
+    def crash_after_registration(self) -> dict:
+        self.seed()
+        self.synthetic.add_profile("sibling", populated=True, default=True)
+        source = facets(self.synthetic.ocx_db)
+        self.crash("registered", make_default=True)
+        default_name, _ = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertEqual(default_name, TARGET)
+        manifest = self.manifest()[1]
+        self.assertEqual(manifest["phase"], "verified")
+        self.assertNotIn("switch", manifest)  # only the pre-write record exists
+        return source
+
+    def assert_sibling_default_again(self) -> None:
+        default_name, profiles = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertNotIn(TARGET, profiles)
+        self.assertEqual(default_name, "sibling")
+
+    def test_direct_rollback_after_registration_restores_the_earlier_default(self) -> None:
+        source = self.crash_after_registration()
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assert_sibling_default_again()
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+
+    def test_finished_rollback_after_registration_restores_the_earlier_default(self) -> None:
+        self.crash_after_registration()
+        self.crash("rollback_after_unfence")
+        self.assert_sibling_default_again()
+        destination = self.synthetic.profile_paths(TARGET)
+        real_lock = profile_migration.registry_lock
+
+        @contextlib.contextmanager
+        def racing_lock(path, **kwargs):
+            # Re-registered as the default after the pre-lock read: the finish must give sibling back.
+            if TARGET not in self.registered():
+                register_migrated_profile(TARGET, paths=destination, profiles_path=self.synthetic.registry,
+                                          make_default=True)
+            with real_lock(path, **kwargs):
+                yield
+
+        with mock.patch.object(profile_migration, "registry_lock", racing_lock):
+            result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertTrue(result["finished_interrupted_rollback"])
+        self.assert_sibling_default_again()
+
+
 if __name__ == "__main__":
     unittest.main()

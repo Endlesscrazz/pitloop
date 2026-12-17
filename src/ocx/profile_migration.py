@@ -2258,6 +2258,20 @@ def _source_findings(source_db: Path, backup_db: Path, now_iso: str) -> list[dic
             for item in _reconcile_findings(rec, strict=True, where="the legacy store", newer_kind="newer_events")]
 
 
+def _previous_default(manifest: Mapping[str, Any]) -> str | None:
+    """The default a switch may have replaced, for resume and both rollback paths.
+
+    The switched record wins once it exists (a resume that registers reads the registry afresh).
+    Before it, a run that crashed after its registry write left only the value it recorded in
+    switch_plan just before that write. A run older than that record gives None.
+    """
+    switch = manifest.get("switch")
+    if isinstance(switch, Mapping) and "previous_default" in switch:
+        return switch["previous_default"]
+    plan = manifest.get("switch_plan")
+    return plan.get("previous_default") if isinstance(plan, Mapping) else None
+
+
 def _unregister_locked(layout: MigrationLayout, name: str, previous_default: str | None) -> dict[str, Any]:
     """Remove one profile entry; every other entry stays byte-for-byte. Caller holds registry_lock."""
     raw = _read_registry_raw(layout.profiles_path)
@@ -2540,7 +2554,7 @@ def _resume_retired(
         manifest["switch"] = {"registry": {"profile": target, "profiles_path": str(layout.profiles_path),
                                            "is_default": state.get("default_profile") == target},
                               "sentinel": str(sentinel),
-                              "previous_default": (manifest.get("switch_plan") or {}).get("previous_default"),
+                              "previous_default": _previous_default(manifest),
                               "wal_mode": None}
     if manifest.get("phase") == "verified":
         _phase(manifest, "switched", clock)
@@ -2798,7 +2812,7 @@ def _rollback_retired(
                 _start_rollback(manifest, manifest_path, entry is not None, clock)
                 writes.append(str(manifest_path))
             if entry is not None:
-                previous = (manifest.get("switch") or {}).get("previous_default")
+                previous = _previous_default(manifest)
                 manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
                 writes.append(str(layout.profiles_path))
             moved = _archive_target(manifest, destination, aside)
@@ -2895,7 +2909,7 @@ def _finish_rollback(
                     return {**_blocked(base, [{"kind": "registry_mismatch", "profile": target,
                                                "detail": "the registered profile is not the one this migration placed"}]),
                             **refuse}
-                previous = (manifest.get("switch") or {}).get("previous_default")
+                previous = _previous_default(manifest)
                 manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
                 writes.append(str(layout.profiles_path))
             moved = _archive_target(manifest, destination, run["run_dir"] / ROLLED_BACK_DIR)
