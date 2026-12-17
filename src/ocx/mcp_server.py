@@ -1,6 +1,11 @@
 """Zero-dependency stdio MCP server exposing Pitloop's core workflows as native tools.
 
-Tools: pitloop_delegate, pitloop_dispatch, pitloop_gate, pitloop_status.
+Tools: pitloop_delegate, pitloop_dispatch, pitloop_gate, pitloop_status, pitloop_delegate_status,
+pitloop_delegate_cancel, pitloop_delegate_reconcile, pitloop_planner_delivery.
+
+`pitloop_delegate` with `background=true` and the `pitloop_delegate_*` tools go through the shared
+`DelegationJobs` service; `pitloop_planner_delivery` goes through the shared `PlannerInbox`
+service (both in `delegate_jobs.py`), the same services the `pitloop inbox` CLI uses.
 
 Transport: JSON-RPC 2.0 over stdio. Both newline-delimited JSON and
 "Content-Length" (LSP-style) framing are accepted. Each reply uses the
@@ -20,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from dataclasses import is_dataclass, replace
@@ -32,7 +38,7 @@ from .backends import annotate_reclaimable
 from .adapters import ensure_worktree_trusted, prune_worktree_trust
 from .admission import contract_fingerprint_for_task, resolve_contract_policy, resolve_review_policy
 from .budgets import enforce_task_budget
-from .config import load_config, resolve_project_defaults, resolve_project_review_spec
+from .config import default_config_path, load_config, resolve_project_defaults, resolve_project_review_spec
 from .gate_policy import build_gate_execution_plan
 from .contracts import build_contract, save_contract, write_prompt_file
 from .critic import (
@@ -70,7 +76,19 @@ _STALE_HANDOFF_CODES = frozenset({"missing_claim", "stale_claim", "task_missing"
 # critic.run_critic_review always requires a live database connection.
 run_critic_review = _run_critic_review_validated
 
-from .delegate_runner import SUPPORTED_DELEGATION_HARNESSES, format_delegate_banner, run_delegation
+from .delegate_jobs import (
+    DelegationJobs, DeliveryRefused, PlannerInbox, PRIORITIES, LEGACY_RECORD_KINDS, job_handle_profile,
+)
+from .delegate_runner import (
+    SUPPORTED_DELEGATION_HARNESSES,
+    background_job_payload,
+    format_delegate_banner,
+    launch_ready_jobs,
+    run_delegation,
+    spawn_background_worker,
+    submit_background_delegation,
+    worker_group_alive,
+)
 from .active_override import load_active_override, override_role_model
 from .harnesses import (
     enabled_harness_names, infer_harness_from_model, resolve_model_for_harness, use_custom_harnesses,
@@ -85,6 +103,7 @@ from .skill_match import match_skills
 from .hooks import notify_planner_review_verdict, planner_owner_from_env, resolve_review_planner
 from .state_machine import StaleAttemptError, StaleContractError, TaskStateMachine, set_task_planner_owner
 from .workspace_profiles import (
+    PROFILE_ENV,
     activate_workspace_profile,
     get_active_workspace_profile,
     resolve_workspace_profile,
@@ -193,6 +212,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "dry_run": {"type": "boolean", "default": False, "description": "Resolve the plan without running a worker."},
                 "record": {"type": "boolean", "default": True, "description": "Record a delegation_events row."},
                 "parent_harness": {**_STR, "description": "Harness of the calling agent (for example claude, codex, agy)."},
+                "background": {
+                    "type": "boolean", "default": False,
+                    "description": (
+                        "Run as a durable background job: return a job_id at once without waiting for the "
+                        "worker. Needs defaults.background_delegation_enabled. Poll pitloop_delegate_status."
+                    ),
+                },
+                "request_key": {**_STR, "description": "Background only: idempotency key; a retry returns the stored job."},
+                "owner_session": {**_STR, "description": "Background only: owning session (default: this MCP server)."},
+                "owner_generation": {"type": "integer", "minimum": 1, "description": "Background only: owner generation."},
+                "attempt_id": {"type": "integer", "minimum": 1, "description": "Background only: task attempt."},
+                "contract_fingerprint": {**_STR, "description": "Background only: task contract fingerprint."},
+                "input_revision": {**_STR, "description": "Background only: input revision (for example a commit)."},
+                "task_id": {**_STR, "description": "Background only: task the job belongs to."},
             },
             "required": ["task_class", "prompt"],
             "additionalProperties": False,
@@ -295,6 +328,91 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "pitloop_delegate_status",
+        "description": "Read one background delegation job (state, reason, result) without changing it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {**_STR, "description": "Job handle returned by pitloop_delegate background=true."}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_delegate_cancel",
+        "description": (
+            "Cancel a queued or running background delegation job. A running worker keeps its slot until "
+            "it is proven stopped; a repeated cancel returns the final state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {**_STR, "description": "Job handle to cancel."},
+                "reason": {**_STR, "description": "Recorded cancel reason (default: cancelled)."},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_delegate_reconcile",
+        "description": (
+            "Recover background jobs whose worker (and its whole process group) has ended or timed out, "
+            "then start workers for ready queued jobs that never got one. Never replays a job; runs while "
+            "intake is disabled so accepted work drains."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "profile": {**_STR, "description": "Workspace profile to reconcile (default: this call's profile; empty for none)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pitloop_planner_delivery",
+        "description": (
+            "Planner pull inbox. operation: enqueue (new intake; refused while background delegation is "
+            "disabled), claim (lease the next item for this exact endpoint/session/pane/generation; the only "
+            "call that returns a claim_token), confirm_receipt, ack, action (each fenced by the live lease), "
+            "record (legacy self-report; never awards credit), status (age and reason; no claim tokens) and "
+            "reconcile (settle lapsed leases; never replays). No operation awards credit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["enqueue", "claim", "confirm_receipt", "ack", "action", "record", "status", "reconcile"],
+                    "description": "Inbox operation.",
+                },
+                "project": {**_STR, "description": "Project of the request."},
+                "recipient_endpoint": {**_STR, "description": "Exact recipient server endpoint (for example herdr:<socket>)."},
+                "recipient_session": {**_STR, "description": "Exact recipient session."},
+                "recipient_pane": {**_STR, "description": "Exact recipient pane."},
+                "recipient_generation": {"type": "integer", "minimum": 1, "description": "Exact recipient generation."},
+                "delivery_id": {"type": "integer", "minimum": 1, "description": "Inbox item id."},
+                "claim_token": {**_STR, "description": "Lease token returned by claim."},
+                "request_id": {**_STR, "description": "Request id of the item."},
+                "task_id": {**_STR, "description": "Task id of the item (fence)."},
+                "attempt_id": {"type": "integer", "minimum": 1, "description": "Task attempt of the item (fence)."},
+                "contract_fingerprint": {**_STR, "description": "Contract fingerprint of the item (fence)."},
+                "event_id": {**_STR, "description": "enqueue: unique event id per recipient."},
+                "message": {**_STR, "description": "enqueue: message for the recipient."},
+                "logical_request_key": {**_STR, "description": "enqueue: stays the same across re-sends of one request."},
+                "role": {**_STR, "description": "enqueue: recipient role (default planner)."},
+                "priority": {"type": "string", "enum": list(PRIORITIES), "description": "enqueue: priority."},
+                "ttl_sec": {"type": "number", "description": "enqueue: seconds until the request deadline."},
+                "max_attempts": {"type": "integer", "minimum": 1, "description": "enqueue: claim attempts allowed."},
+                "lease_ttl": {"type": "number", "description": "claim: lease length in seconds (bounded by the deadline)."},
+                "action_payload": {"type": "object", "description": "action: the proposed answer (non-empty object)."},
+                "kind": {"type": "string", "enum": list(LEGACY_RECORD_KINDS), "description": "record: legacy kind."},
+                "evidence": {"type": "object", "description": "record: legacy evidence kept with provenance."},
+            },
+            "required": ["operation"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
 
@@ -328,6 +446,10 @@ def validate_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]
             problems.append(f"{name} must be a boolean")
         elif kind == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
             problems.append(f"{name} must be an integer")
+        elif kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            problems.append(f"{name} must be a number")
+        elif kind == "object" and not isinstance(value, dict):
+            problems.append(f"{name} must be an object")
         elif kind == "array" and (
             not isinstance(value, list) or not all(isinstance(i, str) for i in value)
         ):
@@ -446,6 +568,36 @@ def _tool_result(payload: dict[str, Any], *, is_error: bool) -> dict[str, Any]:
     }
 
 
+_BACKGROUND_ONLY_ARGS = (
+    "request_key", "owner_session", "owner_generation", "attempt_id", "contract_fingerprint", "input_revision",
+    "task_id",
+)
+_DELIVERY_BINDING = ("project", "recipient_endpoint", "recipient_session", "recipient_pane", "recipient_generation")
+_DELIVERY_FENCE = ("delivery_id", *_DELIVERY_BINDING, "claim_token", "request_id")
+_DELIVERY_IDENTITY = ("task_id", "attempt_id", "contract_fingerprint")
+# operation -> (required arguments, optional arguments); anything else is refused.
+_DELIVERY_ARGS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "enqueue": ((*_DELIVERY_BINDING, "event_id", "request_id", "message"),
+                (*_DELIVERY_IDENTITY, "logical_request_key", "role", "priority", "ttl_sec", "max_attempts")),
+    "claim": (_DELIVERY_BINDING, ("lease_ttl",)),
+    "confirm_receipt": (_DELIVERY_FENCE, _DELIVERY_IDENTITY),
+    "ack": (_DELIVERY_FENCE, _DELIVERY_IDENTITY),
+    "action": ((*_DELIVERY_FENCE, "action_payload"), _DELIVERY_IDENTITY),
+    "record": (("delivery_id", "kind"), ("evidence",)),
+    "status": ((), ("project", "delivery_id")),
+    "reconcile": ((), ("project",)),
+}
+
+
+def _redact_claim_tokens(value: Any) -> Any:
+    """Drop every claim_token key, at any depth: only a claim response may carry one."""
+    if isinstance(value, dict):
+        return {key: _redact_claim_tokens(item) for key, item in value.items() if key != "claim_token"}
+    if isinstance(value, list):
+        return [_redact_claim_tokens(item) for item in value]
+    return value
+
+
 def _insert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> None:
     columns = list(row)
     conn.execute(
@@ -469,6 +621,7 @@ class PitloopMcpServer:
         critic_available_fn: Callable[[str], bool] | None = None,
         skills_dir: Path | None = None,
         workspace_profile: str | None = None,
+        job_launcher: Callable[[str, str], Any] | None = None,
     ) -> None:
         # An explicit workspace profile (pitloop -P ... mcp) beats per-call directory matching.
         self.workspace_profile = (workspace_profile or "").strip() or None
@@ -481,11 +634,17 @@ class PitloopMcpServer:
         self.critic_runner = critic_runner
         self.critic_available_fn = critic_available_fn
         self.skills_dir = Path(skills_dir) if skills_dir is not None else None
+        # Starts the worker for a ready background job: (job_id, profile) -> worker PID.
+        self.job_launcher = job_launcher or self._spawn_job_worker
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "pitloop_delegate": self._tool_delegate,
             "pitloop_dispatch": self._tool_dispatch,
             "pitloop_gate": self._tool_gate,
             "pitloop_status": self._tool_status,
+            "pitloop_delegate_status": self._tool_delegate_status,
+            "pitloop_delegate_cancel": self._tool_delegate_cancel,
+            "pitloop_delegate_reconcile": self._tool_delegate_reconcile,
+            "pitloop_planner_delivery": self._tool_planner_delivery,
         }
 
     @property
@@ -574,9 +733,7 @@ class PitloopMcpServer:
             # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
             arguments = validate_arguments(
                 _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
-            profile = resolve_workspace_profile(
-                explicit=self.workspace_profile, target_path=self._profile_target(name, arguments),
-            )
+            profile = self._call_profile(name, arguments)
             with activate_workspace_profile(profile), contextlib.redirect_stdout(sys.stderr):
                 self._enforce_mcp_enabled(name, profile)
                 payload = handler(arguments)
@@ -614,6 +771,36 @@ class PitloopMcpServer:
                 write_message(stdout, reply, framing)
 
     # ---- helpers
+
+    def _call_profile(self, tool: str, arguments: dict[str, Any]) -> Any:
+        """Pick the profile before any config check or database choice.
+
+        A job follow-up uses the profile named in its job handle, not the server directory, so a job
+        submitted into another profile stays reachable. A pinned server (`-P` or PITLOOP_PROFILE)
+        never crosses into a different profile.
+        """
+        owner = self._owning_profile(tool, arguments)
+        if owner is None:
+            return resolve_workspace_profile(
+                explicit=self.workspace_profile, target_path=self._profile_target(tool, arguments),
+            )
+        pinned = self.workspace_profile or (os.environ.get(PROFILE_ENV) or "").strip() or None
+        if pinned is not None and owner != pinned:
+            raise ToolFailure(
+                f"{tool} refused: the job belongs to profile {owner or '(none)'!r}, "
+                f"but this server is pinned to profile {pinned!r}.",
+                {"refused": True, "reason": "profile_mismatch", "job_profile": owner, "server_profile": pinned},
+            )
+        return resolve_workspace_profile(explicit=owner) if owner else None
+
+    @staticmethod
+    def _owning_profile(tool: str, arguments: dict[str, Any]) -> str | None:
+        """The profile a job tool must use ("" for none), or None to resolve as usual."""
+        if tool in ("pitloop_delegate_status", "pitloop_delegate_cancel"):
+            return job_handle_profile(arguments["job_id"])  # None for a bare legacy ID
+        if tool == "pitloop_delegate_reconcile" and "profile" in arguments:
+            return arguments["profile"].strip()
+        return None
 
     @staticmethod
     def _profile_target(tool: str, arguments: dict[str, Any]) -> str:
@@ -679,6 +866,14 @@ class PitloopMcpServer:
             from .harnesses import resolve_harness_spec
             if resolve_harness_spec(harness)[0].family != resolve_harness_spec(inferred)[0].family:
                 harness = inferred
+        background_only = [name for name in _BACKGROUND_ONLY_ARGS if name in a]
+        if a.get("background", False):
+            if a.get("dry_run", False):
+                raise ValueError("background and dry_run cannot be combined")
+            return self._delegate_background(a, cfg, prompt=prompt, harness=harness, model=model, cwd=cwd,
+                                             files=len(paths) or None)
+        if background_only:
+            raise ValueError(f"{', '.join(background_only)} requires background=true")
         result = run_delegation(
             a["task_class"],
             prompt,
@@ -730,6 +925,113 @@ class PitloopMcpServer:
                     payload,
                 ) from exc
         return payload
+
+    # ---- background delegation jobs (DelegationJobs)
+
+    def _jobs(self, cfg: Any | None = None) -> DelegationJobs:
+        # An explicit config path pins the policy; otherwise the service rereads the live file per call.
+        if cfg is None and self.config_path is not None:
+            cfg = load_config(self.config_path)
+        return DelegationJobs(self.db_path, config=cfg)
+
+    def _spawn_job_worker(self, job_id: str, profile: str) -> int:
+        return spawn_background_worker(
+            db_path=self.db_path, profile=profile, job_id=job_id,
+            config_path=self.config_path if self.config_path is not None else default_config_path(),
+        )
+
+    def _delegate_background(self, a: dict[str, Any], cfg: Any, *, prompt: str, harness: str, model: str,
+                             cwd: Path | None, files: int | None) -> dict[str, Any]:
+        # Resolve the plan first (runs nothing), so a bad harness or model fails before intake.
+        plan = run_delegation(
+            a["task_class"], prompt, model=model or None, harness=harness, cwd=cwd, files=files,
+            allowed_families=cfg.allowed_subagent_families, custom_harnesses=cfg.harnesses, dry_run=True,
+        ).plan
+        job_payload = background_job_payload(
+            a["task_class"], prompt, harness=harness, model=model or None, cwd=cwd, files=files)
+        jobs = self._jobs(cfg)
+        try:
+            job = self._submit_background(jobs, a, job_payload, cwd)
+        except ValueError as exc:  # background_delegation_disabled, stale_binding, request_key_payload_mismatch, ...
+            raise ToolFailure(f"background delegation refused: {exc}", {"refused": True, "reason": str(exc)}) from exc
+        return _redact_claim_tokens({
+            "background": True, **job,
+            "task_class": plan.task_class, "harness": plan.harness, "model": plan.model,
+        })
+
+    def _submit_background(self, jobs: DelegationJobs, a: dict[str, Any], job_payload: dict[str, Any],
+                           cwd: Path | None) -> dict[str, Any]:
+        return submit_background_delegation(
+            jobs,
+            project=a.get("project") or (cwd or Path.cwd()).name,
+            request_key=a.get("request_key") or f"mcp-delegate:{uuid.uuid4().hex}",
+            payload=job_payload,
+            owner_session=a.get("owner_session") or f"mcp-server:{os.getpid()}",
+            owner_generation=a.get("owner_generation", 1),
+            task_id=a.get("task_id", ""),
+            attempt_id=a.get("attempt_id", 1),
+            contract_fingerprint=a.get("contract_fingerprint", ""),
+            input_revision=a.get("input_revision", ""),
+            launcher=lambda job_id: self.job_launcher(job_id, jobs.profile),
+        )
+
+    def _tool_delegate_status(self, a: dict[str, Any]) -> dict[str, Any]:
+        return _redact_claim_tokens(self._jobs().get_status(a["job_id"]))
+
+    def _tool_delegate_cancel(self, a: dict[str, Any]) -> dict[str, Any]:
+        return _redact_claim_tokens(self._jobs().cancel_job(a["job_id"], reason=a.get("reason", "cancelled")))
+
+    def _tool_delegate_reconcile(self, a: dict[str, Any]) -> dict[str, Any]:
+        jobs = self._jobs()
+        # Group liveness: a dead supervisor whose harness still runs keeps its slot.
+        report = jobs.reconcile_jobs(pid_alive=worker_group_alive)
+        launched, errors = launch_ready_jobs(jobs, lambda job_id: self.job_launcher(job_id, jobs.profile))
+        report["launched"] = launched
+        if errors:
+            report["launch_errors"] = errors
+        return _redact_claim_tokens(report)
+
+    # ---- tool: planner_delivery (PlannerInbox)
+
+    def _tool_planner_delivery(self, a: dict[str, Any]) -> dict[str, Any]:
+        operation = a["operation"]
+        required, optional = _DELIVERY_ARGS[operation]
+        problems = [f"missing required argument for {operation}: {name}" for name in required if name not in a]
+        problems += [f"argument not used by {operation}: {name}"
+                     for name in a if name != "operation" and name not in required and name not in optional]
+        if problems:
+            raise ValueError("; ".join(problems))
+        inbox = PlannerInbox(
+            self.db_path, config=load_config(self.config_path) if self.config_path is not None else None)
+        fields = {name: value for name, value in a.items() if name != "operation"}
+        try:
+            if operation == "enqueue":
+                # Never forwards allow_drain_internal: external intake obeys background_delegation_enabled.
+                return {"operation": operation, "item": _redact_claim_tokens(inbox.enqueue(**fields))}
+            if operation == "claim":
+                item = inbox.claim(**fields)  # the one response that carries the claimant's token
+                return {"operation": operation, "item": item}
+            if operation == "status":
+                return {"operation": operation, **_redact_claim_tokens(inbox.status(**fields))}
+            if operation == "reconcile":
+                return {"operation": operation, **_redact_claim_tokens(inbox.reconcile(**fields))}
+            if operation == "record":
+                return {"operation": operation, **_redact_claim_tokens(inbox.record(
+                    fields["delivery_id"], fields["kind"], evidence=fields.get("evidence")))}
+            delivery_id = fields.pop("delivery_id")
+            if operation == "confirm_receipt":
+                return {"operation": operation, "item": _redact_claim_tokens(inbox.confirm_receipt(delivery_id, **fields))}
+            if operation == "ack":
+                return {"operation": operation, "action": _redact_claim_tokens(inbox.ack(delivery_id, **fields))}
+            action_payload = fields.pop("action_payload")
+            return {"operation": operation, "action": _redact_claim_tokens(
+                inbox.submit_action(delivery_id, action_payload=action_payload, **fields))}
+        except DeliveryRefused as refused:
+            raise ToolFailure(f"{operation} refused: {refused.reason}",
+                              {"operation": operation, "refused": True, "reason": refused.reason}) from refused
+        except ValueError as exc:
+            raise ToolFailure(f"{operation} refused: {exc}",
+                              {"operation": operation, "refused": True, "reason": str(exc)}) from exc
 
     # ---- tool: dispatch
 
