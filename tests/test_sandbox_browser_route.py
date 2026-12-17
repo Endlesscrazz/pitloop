@@ -23,6 +23,12 @@ from ocx.sandbox_browser import (
     detect_sandbox_browser_crash, effective_executor_mcp_allowlist, render_sandbox_browser_note,
 )
 from ocx.schema import TaskContract
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 
 class BrowserRouteTests(unittest.TestCase):

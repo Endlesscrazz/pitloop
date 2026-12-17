@@ -51,6 +51,12 @@ from ocx.state_machine import (
 )
 from tests.test_backends import _fake_herdr
 from tests.test_mcp_server import McpTestCase
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 os.environ.setdefault("OCX_DISABLE_PLANNER_NOTIFY", "1")
 
