@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from .adapters import build_headless_argv
+from .adapters import _GLOBAL_SETTINGS, build_headless_argv
 from .config import SETTINGS, SettingConflictError, canonical_setting_value, check_settings, resolve_setting, setting_disabled, worker_setting_env
 from .schema import BackendHandle, LaunchPlan
 from .workspace_profiles import worker_profile_env
@@ -43,11 +43,7 @@ _HERDR_PROMPT_EQ_PREFIXES = (
 _SETTING_ENV_NAMES = frozenset(f"PITLOOP_{suffix}" for suffix in SETTINGS) | {"PITLOOP_SETTINGS_MIRRORED"}
 
 # Every global setting in config.SETTINGS (the task-owned ones are written by the launch itself).
-_POOL_FORWARDED_SETTINGS = (
-    "DISABLE_PLANNER_NOTIFY", "DB_PATH", "STATE_PATH", "LOGS_DIR", "LOG_DIR", "CONFIG_PATH", "MODELS_PATH",
-    "DIAGNOSTICS_PATH", "ACTIVE_OVERRIDE_PATH", "DISABLE_AUTO_SYNC", "DISABLE_HERDR_LABEL_LOOKUP",
-    "DISABLE_VERIFY_SLOT", "SHUNT_MIN_LINES", "ACTOR",
-)
+_POOL_FORWARDED_SETTINGS = ("DISABLE_PLANNER_NOTIFY", *_GLOBAL_SETTINGS)
 
 
 def _pool_forwarded_settings(plan_env: Mapping[str, str]) -> dict[str, str]:
@@ -63,11 +59,16 @@ def _pool_forwarded_settings(plan_env: Mapping[str, str]) -> dict[str, str]:
                 setting_disabled(suffix, source, warn=False) for source in (plan_env, os.environ)
             ) else None
         else:
-            value = resolve_setting(suffix, plan_env, warn=False) or resolve_setting(suffix, os.environ, warn=False)
-        if not value:
+            # "is None", not "or": an explicit empty path_list in the plan is a value and beats the process.
+            value = resolve_setting(suffix, plan_env, warn=False)
+            if value is None:
+                value = resolve_setting(suffix, os.environ, warn=False)
+        if value is None or (not value and SETTINGS[suffix] != "path_list"):
             continue
         if SETTINGS[suffix] == "path":
             value = absolute_path(value)
+        elif SETTINGS[suffix] == "path_list":
+            value = ":".join(absolute_path(part) for part in value.split(":") if part.strip())
         value = canonical_setting_value(suffix, value)  # toggles as "1"/"0" for legacy readers
         forwarded[f"PITLOOP_{suffix}"] = forwarded[f"OCX_{suffix}"] = value
     marker = worker_setting_env(forwarded).get("PITLOOP_SETTINGS_MIRRORED")
@@ -1243,7 +1244,7 @@ class ExecutorPoolBackend(RuntimeBackend):
                 "PITLOOP_HARNESS_DIR", "OCX_MODELS_PATH",
                 *sorted(name for name in forwarded if name != "OCX_MODELS_PATH"),
             )
-            if str(plan_env.get(name) or "").strip()
+            if name in forwarded or str(plan_env.get(name) or "").strip()  # a forwarded "" is the empty list
         )
         # The nested in-place run binds its pane to exactly this Herdr session (CP03): pane IDs
         # repeat across sessions, so it must never guess the session by first match.

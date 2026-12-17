@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 import tomllib
+from typing import Any
 
 from .config import SETTINGS, canonical_setting_value, check_settings, resolve_setting, setting_disabled
 from .schema import ExecutorKind, LaunchPlan, TaskContract
@@ -178,7 +179,7 @@ def build_worker_env(
         if (suffix == "DB_PATH" and db_path is not None) or (suffix == "STATE_PATH" and state_path is not None):
             continue
         value = resolve_setting(suffix, source, warn=False)
-        if value:
+        if value is not None:  # a path_list "" (the empty list) is a value
             inherited_globals[suffix] = canonical_setting_value(suffix, value)  # toggles as "1"/"0"
     rebound = {"PITLOOP_" + suffix for suffix in _TASK_OWNED_SETTINGS}
     if db_path is not None:
@@ -283,8 +284,25 @@ class HarnessAdapter(ABC):
         """Like sends_model, for the template a (possibly --restricted) launch selects."""
         return self.sends_model
 
-    @abstractmethod
     def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        base_env: Mapping[str, str] | None = None,
+        **options: Any,
+    ) -> LaunchPlan:
+        """Return the command, environment, and working directory.
+
+        Template method: settings are checked ONCE here, before any adapter work (some adapters
+        run git in a subprocess when restricted). A conflicting PITLOOP_*/OCX_* pair raises
+        SettingConflictError with no subprocess started. Adapters implement _build_launch_plan.
+        """
+        check_settings(os.environ if base_env is None else base_env)
+        return self._build_launch_plan(contract, prompt_text=prompt_text, base_env=base_env, **options)
+
+    @abstractmethod
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -298,7 +316,7 @@ class HarnessAdapter(ABC):
         attempt_id: int = 1,
         browser_mcp_server: str = "",
     ) -> LaunchPlan:
-        """Return the command, environment, and working directory."""
+        """Adapter-specific launch plan (called by build_launch_plan after the settings check)."""
         raise NotImplementedError
 
 
@@ -314,7 +332,7 @@ class ClaudeAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -372,7 +390,7 @@ class CodexAdapter(HarnessAdapter):
     kind: ExecutorKind = "codex"
     default_model = DEFAULT_CODEX_MODEL
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -451,7 +469,7 @@ class AgyAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -510,7 +528,7 @@ class GeminiAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -577,7 +595,7 @@ class CustomHarnessAdapter(HarnessAdapter):
         # A --restricted launch selects restricted_argv_template, which may omit {model}.
         return template_sends_model(self._spec, restricted=restricted)
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,

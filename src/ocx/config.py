@@ -47,7 +47,12 @@ def default_config_path() -> Path:
 # Legacy names covered: OCX_CONFIG_PATH OCX_MODELS_PATH OCX_DB_PATH OCX_STATE_PATH OCX_LOGS_DIR OCX_DIAGNOSTICS_PATH
 # OCX_ACTIVE_OVERRIDE_PATH OCX_LOG_DIR OCX_PLANNER_PANE OCX_PLANNER_SESSION OCX_ACTOR OCX_PROJECT OCX_TASK_ID
 # OCX_ROLE OCX_TIER OCX_ATTEMPT_ID OCX_DISABLE_PLANNER_NOTIFY OCX_DISABLE_AUTO_SYNC OCX_DISABLE_HERDR_LABEL_LOOKUP
-# OCX_DISABLE_VERIFY_SLOT OCX_SHUNT_MIN_LINES (the migration inventory tracks these names; keep the list).
+# OCX_DISABLE_VERIFY_SLOT OCX_SHUNT_MIN_LINES OCX_CLAUDE_PROJECTS_DIR OCX_CODEX_SESSIONS_DIR OCX_CODEX_SESSIONS_DIRS
+# OCX_GEMINI_DIRS OCX_POOL_TAB OCX_ROLLOVER_STATE_DIR OCX_PORT_OFFSET (the migration inventory tracks these names; keep the list).
+# Every OCX_* environment setting read anywhere in src/ is registered here. Other OCX-looking tokens in src/ are
+# not environment settings: the "OCX_PLANNER_*" prefix glob in docstrings, profile_migration._OCX_OWNED (a dict),
+# profile_migration._PITLOOP_COMMAND (a regex) and cli._PRIMARY_PITLOOP_COMMANDS (a frozenset).
+# "path_list" is a colon-separated list; an explicitly set empty value means the empty list, never "unset".
 _NEW_PREFIX = "PITLOOP_"
 _LEGACY_PREFIX = "OCX_"
 _MIRROR_MARKER = "PITLOOP_SETTINGS_MIRRORED"
@@ -58,8 +63,9 @@ _NOTIFY_DISABLE = "DISABLE_PLANNER_NOTIFY"
 SETTINGS: dict[str, str] = {
     **{name: "path" for name in (
         "CONFIG_PATH", "MODELS_PATH", "DB_PATH", "STATE_PATH", "LOGS_DIR", "DIAGNOSTICS_PATH",
-        "ACTIVE_OVERRIDE_PATH", "LOG_DIR",
+        "ACTIVE_OVERRIDE_PATH", "LOG_DIR", "CLAUDE_PROJECTS_DIR", "CODEX_SESSIONS_DIR", "ROLLOVER_STATE_DIR",
     )},
+    **{name: "path_list" for name in ("CODEX_SESSIONS_DIRS", "GEMINI_DIRS")},
     **{name: "identity" for name in (
         "PLANNER_PANE", "PLANNER_SESSION", "ACTOR", "PROJECT", "TASK_ID", "ROLE", "TIER", "ATTEMPT_ID",
     )},
@@ -67,7 +73,7 @@ SETTINGS: dict[str, str] = {
     **{name: "toggle" for name in (
         "DISABLE_AUTO_SYNC", "DISABLE_HERDR_LABEL_LOOKUP", "DISABLE_VERIFY_SLOT",
     )},
-    "SHUNT_MIN_LINES": "policy",
+    **{name: "policy" for name in ("SHUNT_MIN_LINES", "POOL_TAB", "PORT_OFFSET")},
 }
 _warned_legacy: set[str] = set()
 
@@ -93,10 +99,19 @@ def _clean(source: Any, name: str) -> str:
     return str(source.get(name) or "").strip()
 
 
+def _present(source: Any, suffix: str, name: str) -> bool:
+    """True when `name` is set. A path_list counts as set even when empty (the empty list)."""
+    if SETTINGS[suffix] == "path_list":
+        return source.get(name) is not None
+    return bool(_clean(source, name))
+
+
 def _comparable(suffix: str, value: str) -> str:
     kind = SETTINGS[suffix]
     if kind == "path":
         return os.path.normpath(os.path.expanduser(value))
+    if kind == "path_list":  # per-path normalisation; empty parts are not paths
+        return ":".join(os.path.normpath(os.path.expanduser(part)) for part in value.split(":") if part.strip())
     if kind == "toggle":
         lowered = value.lower()
         return "1" if lowered in _TRUTHY else "0" if lowered in _FALSY else lowered
@@ -133,8 +148,8 @@ def _warn_legacy(suffix: str) -> None:
 
 def _warn_if_caller_supplied(suffix: str, source: Any) -> None:
     """Warn once when OCX_<suffix> was supplied by the caller (not filled in by Pitloop itself)."""
-    if _clean(source, _LEGACY_PREFIX + suffix) and not (
-        _clean(source, _NEW_PREFIX + suffix) and suffix in _mirrored_suffixes(source)
+    if _present(source, suffix, _LEGACY_PREFIX + suffix) and not (
+        _present(source, suffix, _NEW_PREFIX + suffix) and suffix in _mirrored_suffixes(source)
     ):
         _warn_legacy(suffix)
 
@@ -168,10 +183,14 @@ def resolve_setting(suffix: str, env: Mapping[str, str] | None = None, *, warn: 
     source = os.environ if env is None else env
     new = _clean(source, _NEW_PREFIX + suffix)
     old = _clean(source, _LEGACY_PREFIX + suffix)
+    new_set = _present(source, suffix, _NEW_PREFIX + suffix)
+    old_set = _present(source, suffix, _LEGACY_PREFIX + suffix)
     if SETTINGS[suffix] == "notify_disable":
         result = "1" if setting_disabled(suffix, source, warn=False) else (new or old or None)
-    elif new and old and _comparable(suffix, new) != _comparable(suffix, old):
+    elif new_set and old_set and _comparable(suffix, new) != _comparable(suffix, old):
         raise SettingConflictError(suffix)  # the mirror marker silences warnings only, never a conflict
+    elif SETTINGS[suffix] == "path_list":
+        result = new if new_set else old if old_set else None  # "" is the empty list, not unset
     else:
         result = new or old or None
     if warn:
@@ -233,8 +252,8 @@ def apply_setting_compat(env: MutableMapping[str, str] | None = None) -> dict[st
                 put(names[1], canonical)
                 if not legacy_now:
                     mirrored.add(suffix)
-        elif _clean(target, names[0]) and not _clean(target, names[1]):
-            put(names[1], _clean(target, names[0]))
+        elif _present(target, suffix, names[0]) and not _present(target, suffix, names[1]):
+            put(names[1], _clean(target, names[0]))  # a path_list "" is mirrored as ""
             mirrored.add(suffix)
     if mirrored:
         put(_MIRROR_MARKER, ",".join(sorted(mirrored)))
@@ -269,11 +288,11 @@ def worker_setting_env(env: Mapping[str, str]) -> dict[str, str]:
             rewrite = (suffix == _NOTIFY_DISABLE and current != value) or (
                 prefix == _LEGACY_PREFIX and _is_canonical_toggle(suffix, current) and current != value
             )
-            if (not current) or rewrite:
+            if (not _present(result, suffix, prefix + suffix)) or rewrite:
                 result[prefix + suffix] = value
                 if prefix == _LEGACY_PREFIX:
                     mirrored.add(suffix)
-        if _clean(result, _LEGACY_PREFIX + suffix):
+        if _present(result, suffix, _LEGACY_PREFIX + suffix):
             mirrored.add(suffix)
     if mirrored:
         result[_MIRROR_MARKER] = ",".join(sorted(mirrored))

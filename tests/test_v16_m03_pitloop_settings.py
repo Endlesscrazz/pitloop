@@ -768,7 +768,8 @@ class LegacyNativeParityTests(IsolatedCase):
             if suffix in ("PLANNER_PANE", "PLANNER_SESSION", "ROLE", "PROJECT", "TASK_ID", "TIER", "ATTEMPT_ID"):
                 continue
             values[suffix] = (
-                str(self.root / suffix.lower()) if kind == "path" else "1" if kind in ("toggle", "notify_disable")
+                str(self.root / suffix.lower()) if kind == "path" else f"{self.root}/a:{self.root}/b" if kind == "path_list"
+                else "1" if kind in ("toggle", "notify_disable")
                 else "7" if kind == "policy" else "alice")
         return values
 
@@ -919,6 +920,382 @@ class ConflictWritesNothingTests(IsolatedCase):
         self.assertEqual(code, 0)
         self.assertEqual(sorted(self.root.rglob("*")), before)
         self.assertIn("OCX_PLANNER_PANE", err)
+
+
+NEW_SETTINGS = {  # R2: every other OCX_* reader in src/ (kind, sample value)
+    "CLAUDE_PROJECTS_DIR": ("path", "/zz/claude-projects"),
+    "CODEX_SESSIONS_DIR": ("path", "/zz/codex-sessions"),
+    "CODEX_SESSIONS_DIRS": ("path_list", "/zz/codex-a:/zz/codex-b"),
+    "GEMINI_DIRS": ("path_list", "/zz/gemini-a:/zz/gemini-b"),
+    "POOL_TAB": ("policy", "zz-pool-tab"),
+    "ROLLOVER_STATE_DIR": ("path", "/zz/rollover"),
+    "PORT_OFFSET": ("policy", "37"),
+}
+OTHER_VALUE = {"path": "/zz/other", "path_list": "/zz/other-a:/zz/other-b", "policy": "99"}
+LIST_SETTINGS = ("CODEX_SESSIONS_DIRS", "GEMINI_DIRS")
+
+
+class NewSettingsRegistrationTests(IsolatedCase):
+    """R2 Blocker 1: the seven remaining OCX_* readers in src/ are registered, by name."""
+
+    def test_each_name_is_registered_with_its_kind(self) -> None:
+        for suffix, (kind, _) in NEW_SETTINGS.items():
+            with self.subTest(suffix=suffix):
+                self.assertEqual(config.SETTINGS.get(suffix), kind)
+
+    def test_the_legacy_names_comment_block_lists_each_name(self) -> None:
+        source = (Path(config.__file__)).read_text(encoding="utf-8")
+        for suffix in NEW_SETTINGS:
+            with self.subTest(suffix=suffix):
+                self.assertIn("OCX_" + suffix, source)
+
+    def test_five_states_for_each_new_name(self) -> None:
+        for suffix, (kind, value) in NEW_SETTINGS.items():
+            other = OTHER_VALUE[kind]
+            with self.subTest(suffix=suffix):
+                config.reset_legacy_setting_warnings()
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, {"PITLOOP_" + suffix: value}), (value, ""))
+                got, err = self.stderr_of(config.resolve_setting, suffix, {"OCX_" + suffix: value})
+                self.assertEqual(got, value)
+                self.assertEqual(err.count("OCX_" + suffix), 1)
+                self.assertNotIn(value, err)
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, {"PITLOOP_" + suffix: value, "OCX_" + suffix: value})[0], value)
+                self.assertIsNone(config.resolve_setting(suffix, {}))
+                with self.assertRaises(config.SettingConflictError) as caught:
+                    config.resolve_setting(suffix, {"PITLOOP_" + suffix: value, "OCX_" + suffix: other})
+                self.assertNotIn(value, str(caught.exception))
+                self.assertNotIn(other, str(caught.exception))
+                self.assertIn("OCX_" + suffix, str(caught.exception))
+
+    def test_every_new_name_reaches_both_launch_paths_under_both_names(self) -> None:
+        contract = TaskContract(project="proj", task_id="child", repo_root="/r", goal="g", tier=2)
+        for family in ("PITLOOP_", "OCX_"):
+            source = {"HOME": "/h", **{family + s: v for s, (_, v) in NEW_SETTINGS.items()}}
+            worker = config.worker_setting_env(build_worker_env(contract, base_env=source))
+            for suffix, (_, value) in NEW_SETTINGS.items():
+                with self.subTest(family=family, suffix=suffix):
+                    self.assertEqual((worker["PITLOOP_" + suffix], worker["OCX_" + suffix]), (value, value))
+
+
+class PathListTests(IsolatedCase):
+    """R2 Blocker 1: an explicit empty list is a SET value, never unset, through every layer."""
+
+    def test_resolve_keeps_an_explicit_empty_list(self) -> None:
+        for suffix in LIST_SETTINGS:
+            with self.subTest(suffix=suffix):
+                config.reset_legacy_setting_warnings()
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, {"PITLOOP_" + suffix: ""}), ("", ""))
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, {"PITLOOP_" + suffix: "  "})[0], "")
+                got, err = self.stderr_of(config.resolve_setting, suffix, {"OCX_" + suffix: ""})
+                self.assertEqual(got, "")
+                self.assertEqual(err.count("OCX_" + suffix), 1)
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, {"PITLOOP_" + suffix: "", "OCX_" + suffix: ""})[0], "")
+                self.assertIsNone(config.resolve_setting(suffix, {}))
+
+    def test_empty_versus_value_conflicts_and_equal_lists_normalise_per_path(self) -> None:
+        for suffix in LIST_SETTINGS:
+            with self.subTest(suffix=suffix):
+                for env in ({"PITLOOP_" + suffix: "", "OCX_" + suffix: "/a"}, {"PITLOOP_" + suffix: "/a", "OCX_" + suffix: ""},
+                            {"PITLOOP_" + suffix: "/a:/b", "OCX_" + suffix: "/b:/a"}):
+                    with self.assertRaises(config.SettingConflictError):
+                        config.resolve_setting(suffix, env)
+                    with self.assertRaises(config.SettingConflictError):
+                        config.check_settings(env)
+                same = {"PITLOOP_" + suffix: "/a/../a:/b", "OCX_" + suffix: "/a:/b"}
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, same)[0], "/a/../a:/b")
+                self.stderr_of(config.check_settings, same)
+
+    def test_apply_setting_compat_mirrors_the_empty_list(self) -> None:
+        for suffix in LIST_SETTINGS:
+            with self.subTest(suffix=suffix):
+                env = {"PITLOOP_" + suffix: ""}
+                undo = config.apply_setting_compat(env)
+                self.assertEqual(env["OCX_" + suffix], "")
+                self.assertIn(suffix, env["PITLOOP_SETTINGS_MIRRORED"])
+                self.assertEqual(self.stderr_of(config.resolve_setting, suffix, env), ("", ""))
+                config.restore_setting_compat(undo, env)
+                self.assertEqual(env, {"PITLOOP_" + suffix: ""})
+
+    def test_worker_setting_env_mirrors_the_empty_list_under_both_names(self) -> None:
+        for suffix in LIST_SETTINGS:
+            for source in ({"PITLOOP_" + suffix: ""}, {"OCX_" + suffix: ""}):
+                with self.subTest(suffix=suffix, source=source):
+                    worker = self.stderr_of(config.worker_setting_env, source)[0]
+                    self.assertEqual((worker["PITLOOP_" + suffix], worker["OCX_" + suffix]), ("", ""))
+                    self.assertIn(suffix, worker["PITLOOP_SETTINGS_MIRRORED"])
+                    self.assertEqual(self.stderr_of(config.resolve_setting, suffix, worker), ("", ""))
+                    self.assertEqual(self.stderr_of(config.worker_setting_env, worker)[0], worker)
+
+    def test_build_worker_env_preserves_the_empty_list(self) -> None:
+        contract = TaskContract(project="proj", task_id="child", repo_root="/r", goal="g", tier=2)
+        for family in ("PITLOOP_", "OCX_"):
+            source = {"HOME": "/h", family + "GEMINI_DIRS": "", family + "CODEX_SESSIONS_DIRS": ""}
+            env = self.stderr_of(build_worker_env, contract, base_env=source)[0]
+            for suffix in LIST_SETTINGS:
+                with self.subTest(family=family, suffix=suffix):
+                    self.assertEqual((env["PITLOOP_" + suffix], env["OCX_" + suffix]), ("", ""))
+                    self.assertEqual(self.stderr_of(config.resolve_setting, suffix, env), ("", ""))
+            scrubbed = self.stderr_of(build_worker_env, contract, base_env=source, scrub=True)[0]
+            self.assertNotIn("PITLOOP_GEMINI_DIRS", scrubbed)  # the scrub allowlist is unchanged
+
+    def test_a_nonempty_list_survives_the_launch_too(self) -> None:
+        contract = TaskContract(project="proj", task_id="child", repo_root="/r", goal="g", tier=2)
+        env = build_worker_env(contract, base_env={"HOME": "/h", "PITLOOP_GEMINI_DIRS": "/a:/b"})
+        self.assertEqual((env["PITLOOP_GEMINI_DIRS"], env["OCX_GEMINI_DIRS"]), ("/a:/b", "/a:/b"))
+
+    def pool_tokens(self, plan_env, process_env=None) -> list[str]:
+        os.environ.update(process_env or {})
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        backend = ExecutorPoolBackend(tab_substr="executor", runner=runner,
+                                      ocx_argv_builder=lambda pane: ["pitloop", "run", "task-1"])
+        plan = SimpleNamespace(executor="claude", model="m", herdr_kind="claude", env=dict(plan_env))
+        slot = {"session": "pool-session", "pane_id": "w2:p1", "tab_label": "6-executor-sessions"}
+        with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
+            self.stderr_of(backend.launch, plan, task_id="task-1")
+        return shlex.split(runner.call_args_list[0][0][0][6])
+
+    def test_the_pool_shell_receives_the_empty_list_under_both_names(self) -> None:
+        for suffix in LIST_SETTINGS:
+            for plan_env, process_env in (({"PITLOOP_" + suffix: "", "OCX_" + suffix: ""}, None),
+                                          ({}, {"PITLOOP_" + suffix: ""}), ({}, {"OCX_" + suffix: ""})):
+                with self.subTest(suffix=suffix, plan=plan_env, process=process_env), mock.patch.dict(os.environ):
+                    tokens = self.pool_tokens(plan_env, process_env)
+                    self.assertIn("PITLOOP_" + suffix + "=", tokens)
+                    self.assertIn("OCX_" + suffix + "=", tokens)
+
+    def test_an_empty_plan_list_beats_a_nonempty_process_list(self) -> None:
+        with mock.patch.dict(os.environ):
+            tokens = self.pool_tokens({"PITLOOP_GEMINI_DIRS": "", "OCX_GEMINI_DIRS": ""}, {"PITLOOP_GEMINI_DIRS": "/proc/a"})
+        self.assertIn("PITLOOP_GEMINI_DIRS=", tokens)
+        self.assertIn("OCX_GEMINI_DIRS=", tokens)
+        self.assertNotIn("PITLOOP_GEMINI_DIRS=/proc/a", tokens)
+
+    def test_a_nonempty_pool_list_is_made_absolute_per_part(self) -> None:
+        with mock.patch.dict(os.environ):
+            tokens = self.pool_tokens({}, {"PITLOOP_GEMINI_DIRS": "rel/a:/abs/b"})
+        self.assertIn("OCX_GEMINI_DIRS=" + os.path.abspath("rel/a") + ":/abs/b", tokens)
+
+    def test_the_tmux_shell_keeps_the_empty_list(self) -> None:
+        from ocx.backends import build_tmux_shell_command
+        plan = SimpleNamespace(argv=("harness",), cwd="/w", env={"PITLOOP_GEMINI_DIRS": "", "OCX_GEMINI_DIRS": ""})
+        for restricted in (False, True):
+            with self.subTest(restricted=restricted):
+                outer = shlex.split(build_tmux_shell_command(plan, restricted=restricted))  # sh -c <line>
+                tokens = shlex.split(outer[2])
+                self.assertIn("PITLOOP_GEMINI_DIRS=", tokens)
+                self.assertIn("OCX_GEMINI_DIRS=", tokens)
+
+    def test_the_herdr_flags_keep_the_empty_list(self) -> None:
+        from ocx.backends import HerdrBackend
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "{}", ""))
+        plan = SimpleNamespace(argv=("harness",), cwd="/w", herdr_args=(), herdr_kind="claude", executor="claude", model="m",
+                               env={"PITLOOP_GEMINI_DIRS": "", "OCX_GEMINI_DIRS": ""})
+        backend = HerdrBackend(runner=runner)
+        with contextlib.suppress(Exception):
+            backend.launch(plan, task_id="t")
+        flags = [part for call in runner.call_args_list for part in call[0][0]]
+        self.assertIn("PITLOOP_GEMINI_DIRS=", flags)
+        self.assertIn("OCX_GEMINI_DIRS=", flags)
+
+
+class TokenAndBudgetConsumerTests(IsolatedCase):
+    """R2 Blocker 1: the real consumers read through the one resolver."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ["HOME"] = str(self.root)
+        (self.root / ".codex" / "sessions").mkdir(parents=True)
+        (self.root / ".gemini" / "tmp").mkdir(parents=True)
+
+    def test_claude_projects_dir(self) -> None:
+        from ocx import tokens
+        self.assertEqual(tokens.default_claude_projects_dir(), self.root / ".claude" / "projects")
+        with mock.patch.dict(os.environ, {"PITLOOP_CLAUDE_PROJECTS_DIR": str(self.root / "n")}):
+            self.assertEqual(tokens.default_claude_projects_dir(), self.root / "n")
+        with mock.patch.dict(os.environ, {"OCX_CLAUDE_PROJECTS_DIR": str(self.root / "o")}):
+            self.assertEqual(self.stderr_of(tokens.default_claude_projects_dir), (self.root / "o", "pitloop: warning: OCX_CLAUDE_PROJECTS_DIR is deprecated; use PITLOOP_CLAUDE_PROJECTS_DIR\n"))
+        same = {"PITLOOP_CLAUDE_PROJECTS_DIR": str(self.root / "s"), "OCX_CLAUDE_PROJECTS_DIR": str(self.root / "s")}
+        with mock.patch.dict(os.environ, same):
+            self.assertEqual(self.stderr_of(tokens.default_claude_projects_dir)[0], self.root / "s")
+        clash = {"PITLOOP_CLAUDE_PROJECTS_DIR": str(self.root / "a"), "OCX_CLAUDE_PROJECTS_DIR": str(self.root / "b")}
+        with mock.patch.dict(os.environ, clash), self.assertRaises(config.SettingConflictError):
+            tokens.default_claude_projects_dir()
+
+    def list_cases(self, suffix: str, func) -> None:
+        default = func()  # unset: the existing standard roots
+        self.assertTrue(default)
+        for env, expected in (({"PITLOOP_" + suffix: "/a:/b"}, [Path("/a"), Path("/b")]),
+                              ({"OCX_" + suffix: "/a::/b"}, [Path("/a"), Path("/b")]),
+                              ({"PITLOOP_" + suffix: "/a/../a:/b", "OCX_" + suffix: "/a:/b"}, [Path("/a/../a"), Path("/b")]),
+                              ({"PITLOOP_" + suffix: ""}, []), ({"OCX_" + suffix: ""}, []),
+                              ({"PITLOOP_" + suffix: "", "OCX_" + suffix: ""}, [])):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                config.reset_legacy_setting_warnings()
+                self.assertEqual(self.stderr_of(func)[0], expected)
+        for env in ({"PITLOOP_" + suffix: "", "OCX_" + suffix: "/a"}, {"PITLOOP_" + suffix: "/a", "OCX_" + suffix: "/b"}):
+            with self.subTest(conflict=env), mock.patch.dict(os.environ, env), self.assertRaises(config.SettingConflictError):
+                func()
+
+    def test_codex_sessions_dirs(self) -> None:
+        from ocx import tokens
+        self.list_cases("CODEX_SESSIONS_DIRS", tokens.default_codex_sessions_dirs)
+
+    def test_gemini_dirs(self) -> None:
+        from ocx import tokens
+        self.list_cases("GEMINI_DIRS", tokens.default_gemini_dirs)
+
+    def sync_kwargs(self, env: dict[str, str]) -> dict:
+        from ocx import budgets
+        with mock.patch.dict(os.environ, env), mock.patch("ocx.tokens.sync_token_logs") as sync:
+            self.stderr_of(budgets.sync_budget_tokens, mock.Mock())
+        return sync.call_args.kwargs if sync.call_args else {}
+
+    def test_budget_sync_reads_all_three_directories_through_the_resolver(self) -> None:
+        native = self.sync_kwargs({"PITLOOP_CLAUDE_PROJECTS_DIR": "/c", "PITLOOP_CODEX_SESSIONS_DIR": "/x", "PITLOOP_GEMINI_DIRS": "/g1:/g2"})
+        self.assertEqual((native["claude_projects_dir"], native["codex_sessions_dirs"], native["gemini_dirs"]),
+                         (Path("/c"), [Path("/x")], [Path("/g1"), Path("/g2")]))
+        legacy = self.sync_kwargs({"OCX_CLAUDE_PROJECTS_DIR": "/c", "OCX_CODEX_SESSIONS_DIR": "/x", "OCX_GEMINI_DIRS": "/g1:/g2"})
+        self.assertEqual(legacy, native)
+        equal = self.sync_kwargs({"PITLOOP_CODEX_SESSIONS_DIR": "/x/../x", "OCX_CODEX_SESSIONS_DIR": "/x", "PITLOOP_GEMINI_DIRS": "/g", "OCX_GEMINI_DIRS": "/g"})
+        self.assertEqual(equal["codex_sessions_dirs"], [Path("/x/../x")])
+
+    def test_budget_sync_keeps_an_explicit_empty_gemini_list(self) -> None:
+        for env in ({"PITLOOP_GEMINI_DIRS": ""}, {"OCX_GEMINI_DIRS": ""}, {"PITLOOP_GEMINI_DIRS": "", "OCX_GEMINI_DIRS": ""}):
+            with self.subTest(env=env):
+                kwargs = self.sync_kwargs(env)
+                self.assertEqual(kwargs["gemini_dirs"], [])
+
+    def test_budget_sync_refuses_conflicts(self) -> None:
+        from ocx import budgets
+        for suffix, a, b in (("CLAUDE_PROJECTS_DIR", "/a", "/b"), ("CODEX_SESSIONS_DIR", "/a", "/b"), ("GEMINI_DIRS", "", "/b")):
+            with self.subTest(suffix=suffix), mock.patch.dict(os.environ, {"PITLOOP_" + suffix: a, "OCX_" + suffix: b}), \
+                    mock.patch("ocx.tokens.sync_token_logs") as sync:
+                with self.assertRaises(config.SettingConflictError):
+                    budgets.sync_budget_tokens(mock.Mock())
+                sync.assert_not_called()
+
+    def test_the_consumers_have_no_private_environment_reading(self) -> None:
+        for module in ("tokens", "budgets"):
+            text = (Path(config.__file__).parent / (module + ".py")).read_text(encoding="utf-8")
+            for suffix in NEW_SETTINGS:
+                with self.subTest(module=module, suffix=suffix):
+                    self.assertNotIn('environ.get("OCX_' + suffix + '")', text)
+                    self.assertNotIn('environ.get("PITLOOP_' + suffix + '")', text)
+
+
+class DelegateEnvTests(IsolatedCase):
+    """R2 Blocker 2: a delegate worker keeps no parent task identity under either name."""
+
+    CONTRACT = TaskContract(project="proj", task_id="parent-task", repo_root="/r", goal="g", tier=3)
+    TASK_OWNED = ("TASK_ID", "PROJECT", "TIER", "ATTEMPT_ID", "PLANNER_PANE", "PLANNER_SESSION")
+
+    def parent_worker_env(self) -> dict[str, str]:
+        base = {"HOME": str(self.root), "PITLOOP_PLANNER_PANE": PLANNER_PANE, "PITLOOP_PLANNER_SESSION": "side", "HERDR_PANE_ID": "w1:p7",
+                "HERDR_SESSION": "side", "PITLOOP_DB_PATH": str(self.root / "ocx.db"), "OCX_DISABLE_AUTO_SYNC": "true",
+                "OCX_GEMINI_DIRS": "", "CLAUDE_PROJECT_DIR": "/parent"}
+        plan = ClaudeAdapter().build_launch_plan(self.CONTRACT, prompt_text="", base_env=base, attempt_id=4)
+        return config.worker_setting_env(plan.env)
+
+    def test_the_parent_worker_env_carries_the_task_markers_under_both_names(self) -> None:
+        parent = self.parent_worker_env()  # positive control
+        for suffix in self.TASK_OWNED:
+            self.assertEqual(parent["PITLOOP_" + suffix] if suffix != "TASK_ID" else parent["OCX_TASK_ID"], parent["OCX_" + suffix])
+
+    def test_no_parent_task_marker_survives_under_either_name(self) -> None:
+        from ocx.delegate_runner import build_delegate_env
+        worker = self.stderr_of(build_delegate_env, self.parent_worker_env())[0]
+        for suffix in self.TASK_OWNED:
+            for prefix in ("PITLOOP_", "OCX_"):
+                self.assertNotIn(prefix + suffix, worker, prefix + suffix)
+        for name in ("HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_PROJECT_DIR"):
+            self.assertNotIn(name, worker)
+        self.assertEqual((worker["PITLOOP_ROLE"], worker["OCX_ROLE"]), ("delegate", "delegate"))
+        self.assertEqual(worker["PITLOOP_WORKER_PURPOSE"], "delegate")
+        self.assertEqual(self.stderr_of(config.check_settings, worker)[1], "", "no conflict and no stray warning")
+
+    def test_global_settings_are_kept_consistently_and_the_empty_list_stays_empty(self) -> None:
+        from ocx.delegate_runner import build_delegate_env
+        worker = self.stderr_of(build_delegate_env, self.parent_worker_env())[0]
+        self.assertEqual((worker["PITLOOP_DB_PATH"], worker["OCX_DB_PATH"]), (str(self.root / "ocx.db"),) * 2)
+        self.assertEqual((worker["PITLOOP_DISABLE_AUTO_SYNC"], worker["OCX_DISABLE_AUTO_SYNC"]), ("1", "1"))
+        self.assertEqual((worker["PITLOOP_GEMINI_DIRS"], worker["OCX_GEMINI_DIRS"]), ("", ""))
+
+    def test_a_legacy_only_parent_is_handled_and_a_conflicting_parent_refuses(self) -> None:
+        from ocx.delegate_runner import build_delegate_env
+        worker = self.stderr_of(build_delegate_env, {"OCX_ROLE": "executor", "OCX_TASK_ID": "t", "OCX_DB_PATH": SECRET_A})[0]
+        self.assertEqual((worker["PITLOOP_ROLE"], worker["OCX_ROLE"], worker["PITLOOP_DB_PATH"]), ("delegate", "delegate", SECRET_A))
+        self.assertNotIn("OCX_TASK_ID", worker)
+        with self.assertRaises(config.SettingConflictError):
+            build_delegate_env({"PITLOOP_DB_PATH": SECRET_A, "OCX_DB_PATH": SECRET_B})
+
+    def test_a_non_hook_command_and_an_installed_hook_run_cleanly_under_the_delegate_env(self) -> None:
+        from ocx.delegate_runner import build_delegate_env
+        delegate = self.stderr_of(build_delegate_env, self.parent_worker_env())[0]
+        delegate.update({"PITLOOP_STATE_PATH": str(self.root / "s.json"), "PITLOOP_CONFIG_PATH": str(self.root / "c.json"),
+                         "PITLOOP_MODELS_PATH": str(self.root / "m.toml"), "PITLOOP_DB_PATH": str(self.root / "ocx.db")})
+        delegate.pop("OCX_DB_PATH", None); delegate.pop("OCX_STATE_PATH", None)
+        delegate.pop("OCX_CONFIG_PATH", None); delegate.pop("OCX_MODELS_PATH", None)
+        delegate.pop("PITLOOP_SETTINGS_MIRRORED", None)
+        observed: dict[str, str | None] = {}
+        with mock.patch.dict(os.environ, delegate, clear=True):
+            code, out, err = self.run_cli(["status", "--json"])
+            self.assertEqual(code, 0, err)
+            json.loads(out)
+            self.assertNotIn("refusing", err)
+            with mock.patch("sys.stdin", io.StringIO("{}")):
+                hook_code, _, hook_err = self.run_cli(["hook-event"])
+            self.assertEqual(hook_code, 0)
+            self.assertNotIn("refusing", hook_err)
+            observed["role"] = os.environ.get("PITLOOP_ROLE")
+        self.assertEqual(observed["role"], "delegate")
+
+
+class SingleAdapterCheckTests(IsolatedCase):
+    """R2 Blocker 3: HarnessAdapter.build_launch_plan checks settings once, before any subprocess."""
+
+    CONTRACT = TaskContract(project="proj", task_id="child", repo_root="/r", goal="g", tier=2, worktree=None)
+
+    def adapters(self):
+        from ocx.adapters import AgyAdapter, CodexAdapter, CustomHarnessAdapter, GeminiAdapter
+        from ocx.harnesses import HarnessSpec
+        spec = HarnessSpec(name="acme", family="custom", executable="acme-cli", default_model="acme-1", herdr_kind="acme",
+                           argv_template=("run", "{prompt}"), restricted_argv_template=("run", "--safe", "{prompt}"))
+        return [ClaudeAdapter(), CodexAdapter(), AgyAdapter(), GeminiAdapter(), CustomHarnessAdapter(spec)]
+
+    def test_every_built_in_adapter_refuses_with_zero_subprocess_calls(self) -> None:
+        conflict = {"PITLOOP_DB_PATH": SECRET_A, "OCX_DB_PATH": SECRET_B}
+        for adapter in self.adapters():
+            for restricted in (True, False):
+                with self.subTest(adapter=type(adapter).__name__, restricted=restricted), \
+                        mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen, \
+                        mock.patch("subprocess.check_output") as check_output, mock.patch("subprocess.call") as call:
+                    with self.assertRaises(config.SettingConflictError) as caught:
+                        adapter.build_launch_plan(self.CONTRACT, prompt_text="p", base_env=conflict, restricted=restricted)
+                    for fake in (run, popen, check_output, call):
+                        fake.assert_not_called()
+                    self.assertNotIn(SECRET_A, str(caught.exception))
+
+    def test_a_conflict_in_the_process_environment_refuses_when_no_base_env_is_given(self) -> None:
+        os.environ.update({"PITLOOP_STATE_PATH": SECRET_A, "OCX_STATE_PATH": SECRET_B})
+        for adapter in self.adapters():
+            with self.subTest(adapter=type(adapter).__name__), mock.patch("subprocess.run") as run:
+                with self.assertRaises(config.SettingConflictError):
+                    adapter.build_launch_plan(self.CONTRACT, prompt_text="p", restricted=True)
+                run.assert_not_called()
+
+    def test_the_check_lives_once_in_the_base_class(self) -> None:
+        from ocx import adapters as adapters_module
+        text = Path(adapters_module.__file__).read_text(encoding="utf-8")
+        self.assertEqual(text.count("check_settings("), 2, "one in HarnessAdapter.build_launch_plan, one kept in build_worker_env")
+        for adapter in self.adapters():
+            self.assertNotIn("build_launch_plan", type(adapter).__dict__, type(adapter).__name__)
+            self.assertIn("_build_launch_plan", type(adapter).__dict__, type(adapter).__name__)
+
+    def test_a_clean_environment_still_builds_a_plan_for_each_adapter(self) -> None:
+        for adapter in self.adapters():
+            with self.subTest(adapter=type(adapter).__name__):
+                plan = adapter.build_launch_plan(self.CONTRACT, prompt_text="p", base_env={"HOME": "/h"})
+                self.assertTrue(plan.argv)
 
 
 if __name__ == "__main__":
