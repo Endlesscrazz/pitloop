@@ -28,6 +28,8 @@ ENABLED = OcxConfig(background_delegation_enabled=True)
 JOURNAL_MODES = ("delete", "wal")
 # Initializers that read paths call (opens, lists, admission): on a current ledger they have
 # nothing to create and must not wait for another writer's lock.
+# Stores whose own BEGIN IMMEDIATE (delegate_jobs.py) runs before any schema code.
+STORE_OWN_BEGIN = ("PlannerInbox", "DelegationJobs")
 LOCK_FREE_WHEN_CURRENT = (
     "governance", "admission", "TaskStateMachine._ensure_schema", "TaskStateMachine()", "OcxStore()",
     "loop._ensure_tables", "loop._ensure_failover_table", "loop._ensure_loop_run_columns",
@@ -314,6 +316,73 @@ class RetiredLedgerTests(LedgerTestCase):
                 else:
                     PlannerInbox(connection, profile="", config=ENABLED)
                     self.assertGreater(len(self.master(path)), len(before))
+
+    def read_only_handles(self, path):
+        """Fresh handles that cannot take the write lock, each opened after the retirement."""
+        def mode_ro():
+            return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+
+        def query_only():
+            connection = sqlite3.connect(path)
+            connection.execute("PRAGMA query_only = ON")
+            return connection
+
+        def chmod_0444():
+            os.chmod(path, 0o444)
+            self.addCleanup(os.chmod, path, 0o644)
+            return sqlite3.connect(path)  # SQLite falls back to a read-only open
+
+        return {"mode=ro": mode_ro, "query_only": query_only, "chmod 0444": chmod_0444}
+
+    def test_a_read_only_handle_still_names_the_target_profile(self):
+        # query_only makes BEGIN IMMEDIATE itself fail, before the check under the lock; on
+        # mode=ro and read-only files BEGIN IMMEDIATE succeeds and the first DDL fails.
+        for name, call in ENTRY_POINTS.items():
+            for kind in self.read_only_handles(Path("unused")):
+                with self.subTest(entry_point=name, handle=kind):
+                    path = self.ledger()
+                    self.retire(path)
+                    before = self.master(path)
+                    connection = self.read_only_handles(path)[kind]()
+                    self.addCleanup(connection.close)
+                    if kind == "query_only" and name in STORE_OWN_BEGIN:
+                        # Known gap: _Store opens its own BEGIN IMMEDIATE in delegate_jobs.py,
+                        # before any schema code. It still fails closed and creates nothing.
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                            call(connection)
+                    else:
+                        self.assertRetired(call, connection)
+                    self.assertEqual(self.master(path), before)
+
+    def test_a_read_only_handle_on_a_normal_ledger_keeps_the_sqlite_error(self):
+        path = self.ledger()
+        before = self.master(path)
+        for kind, open_handle in self.read_only_handles(path).items():
+            with self.subTest(handle=kind):
+                connection = open_handle()
+                self.addCleanup(connection.close)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "readonly") as caught:
+                    schema.ensure_governance_schema(connection)
+                self.assertNotIn("retired", str(caught.exception))
+        self.assertEqual(self.master(path), before)
+
+    def test_the_lock_failure_is_kept_as_the_cause(self):
+        path = self.ledger()
+        self.retire(path)
+        connection = self.open(path)
+        connection.execute("PRAGMA query_only = ON")
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            schema.ensure_governance_schema(connection)
+        self.assertIn("'work'", str(caught.exception))
+        self.assertIn("readonly", str(caught.exception.__cause__))
+
+    def test_a_busy_lock_on_a_normal_ledger_keeps_the_sqlite_error(self):
+        path = self.ledger()
+        holder = self.open(path)
+        holder.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            schema.ensure_governance_schema(self.open(path, timeout=0))
+        holder.rollback()
 
     def test_fresh_opens_are_refused(self):
         path = self.ledger()

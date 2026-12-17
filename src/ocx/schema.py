@@ -1775,9 +1775,13 @@ def assert_database_not_retired(connection: sqlite3.Connection) -> None:
     """Raise `sqlite3.OperationalError` naming the target profile when the ledger is retired."""
     marker = read_ledger_retired_marker(connection)
     if marker is not None:
-        raise sqlite3.OperationalError(
-            f"pitloop: legacy ledger is retired by migration {marker['migration_id'] or '(unknown)'}; "
-            f"use target profile '{marker['target_profile']}'")
+        raise _retirement_error(marker)
+
+
+def _retirement_error(marker: dict[str, str]) -> sqlite3.OperationalError:
+    return sqlite3.OperationalError(
+        f"pitloop: legacy ledger is retired by migration {marker['migration_id'] or '(unknown)'}; "
+        f"use target profile '{marker['target_profile']}'")
 
 
 @contextmanager
@@ -1790,7 +1794,19 @@ def ddl_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connecti
     makes SQLite itself refuse the DDL (SQLITE_BUSY), so a stale check cannot create anything.
     """
     nested = connection.in_transaction
-    connection.execute("SAVEPOINT pitloop_ddl_guard" if nested else "BEGIN IMMEDIATE")
+    try:
+        connection.execute("SAVEPOINT pitloop_ddl_guard" if nested else "BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        # No write lock: a read-only file (chmod after migration), mode=ro, query_only, or
+        # busy. A retired ledger still names its target profile; anything else keeps the
+        # original SQLite error.
+        try:
+            marker = read_ledger_retired_marker(connection)
+        except sqlite3.Error:
+            marker = None
+        if marker is not None:
+            raise _retirement_error(marker) from error
+        raise
     try:
         assert_database_not_retired(connection)
         yield connection
