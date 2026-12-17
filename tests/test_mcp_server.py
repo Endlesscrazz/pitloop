@@ -2044,8 +2044,8 @@ class ProfilePolicyTests(McpTestCase):
 
 
 
-class BackgroundDelegateAndInboxToolTests(McpTestCase):
-    """16-C P4c: background jobs through DelegationJobs and the inbox through PlannerInbox."""
+class BackgroundServerCase(McpTestCase):
+    """A server with an enabled config file and a recording job launcher."""
 
     INBOX = {"project": "demo", "recipient_endpoint": "herdr:server-a", "recipient_session": "main",
              "recipient_pane": "w1:p2", "recipient_generation": 1}
@@ -2068,6 +2068,10 @@ class BackgroundDelegateAndInboxToolTests(McpTestCase):
     def inbox(self, operation: str, **arguments: object) -> tuple[dict, bool]:
         return self.call("pitloop_planner_delivery", {"operation": operation, **arguments})
 
+
+class BackgroundDelegateAndInboxToolTests(BackgroundServerCase):
+    """16-C P4c: background jobs through DelegationJobs and the inbox through PlannerInbox."""
+
     def test_schemas_for_background_and_inbox_tools(self) -> None:
         tools = {t["name"]: t["inputSchema"] for t in self.server.handle_message(rpc("tools/list"))["result"]["tools"]}
         delegate = tools["pitloop_delegate"]["properties"]
@@ -2077,7 +2081,7 @@ class BackgroundDelegateAndInboxToolTests(McpTestCase):
         self.assertEqual(delegate["owner_generation"]["type"], "integer")
         self.assertEqual(tools["pitloop_delegate_status"]["required"], ["job_id"])
         self.assertEqual(tools["pitloop_delegate_cancel"]["required"], ["job_id"])
-        self.assertEqual(tools["pitloop_delegate_reconcile"]["properties"], {})
+        self.assertEqual(tools["pitloop_delegate_reconcile"]["properties"]["profile"]["type"], "string")
         inbox = tools["pitloop_planner_delivery"]
         self.assertEqual(inbox["required"], ["operation"])
         self.assertEqual(inbox["properties"]["operation"]["enum"],
@@ -2117,7 +2121,8 @@ class BackgroundDelegateAndInboxToolTests(McpTestCase):
             "request_key": "req-1", "owner_session": "planner-1", "paths": ["notes.md"],
         })
         self.assertEqual((again["job_id"], again["created"]), (payload["job_id"], False))
-        self.assertEqual(len(self.launched), 1)
+        # Still queued and unclaimed, so the retry starts a worker again; claim_job keeps execution single.
+        self.assertEqual(self.launched, [(payload["job_id"], "")] * 2)
 
         prompts: list[str] = []
 
@@ -2134,6 +2139,11 @@ class BackgroundDelegateAndInboxToolTests(McpTestCase):
         self.assertFalse(is_error, status)
         self.assertEqual((status["state"], status["result"]["summary"]), ("succeeded", "background summary"))
         self.assertFalse(status["slot_held"])
+        finished, _ = self.call("pitloop_delegate", {
+            "task_class": "research", "prompt": "Read the notes", "background": True, "project": "demo",
+            "request_key": "req-1", "owner_session": "planner-1", "paths": ["notes.md"],
+        })
+        self.assertEqual((finished["state"], finished["worker_launched"], len(self.launched)), ("succeeded", False, 2))
 
     def test_disabled_intake_refuses_background_work_but_keeps_status_cancel_and_reconcile(self) -> None:
         payload, _ = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x", "background": True,
@@ -2200,6 +2210,123 @@ class BackgroundDelegateAndInboxToolTests(McpTestCase):
         self.assertEqual(refused["reason"], "background_delegation_disabled")
         status, is_error = self.inbox("status")
         self.assertEqual((is_error, status["items"]), (False, []))
+
+
+
+class BackgroundLaunchRecoveryTests(BackgroundServerCase):
+    """R1 blocker 2: a queued, unclaimed job is relaunched on retry and on reconcile."""
+
+    def test_failed_launch_is_retried_by_an_idempotent_resubmit(self) -> None:
+        attempts: list[str] = []
+
+        def flaky(job_id: str, profile: str) -> int:
+            attempts.append(job_id)
+            if len(attempts) == 1:
+                raise OSError("spawn failed")
+            return 4242
+        self.server.job_launcher = flaky
+        request = {"task_class": "research", "prompt": "x", "background": True, "project": "demo",
+                   "request_key": "retry-me"}
+        first, is_error = self.call("pitloop_delegate", request)
+        self.assertFalse(is_error, first)
+        self.assertEqual((first["state"], first["created"], first["worker_launched"]), ("queued", True, False))
+        self.assertIn("spawn failed", first["worker_launch_error"])
+        again, is_error = self.call("pitloop_delegate", request)
+        self.assertFalse(is_error, again)
+        self.assertEqual((again["job_id"], again["created"], again["worker_launched"]),
+                         (first["job_id"], False, True))
+        self.assertEqual(attempts, [first["job_id"], first["job_id"]])
+
+    def test_reconcile_launches_a_job_left_queued_by_a_crash_before_launch(self) -> None:
+        from ocx.delegate_jobs import DelegationJobs
+        from ocx.schema import OcxConfig
+
+        jobs = DelegationJobs(self.db, profile="", config=OcxConfig(background_delegation_enabled=True))
+        # A crash between the durable submit and the launch: the job exists, no worker was started.
+        orphan = jobs.submit_job(project="demo", request_key="orphan", payload={"task_class": "research"},
+                                 owner_session="planner-1")
+        running = jobs.submit_job(project="demo", request_key="running", payload={"task_class": "research"},
+                                  owner_session="planner-2")
+        jobs.claim_job(job_id=running["job_id"], worker_pid=os.getpid())
+        report, is_error = self.call("pitloop_delegate_reconcile", {})
+        self.assertFalse(is_error, report)
+        self.assertEqual(self.launched, [(orphan["job_id"], "")])
+        self.assertEqual(report["launched"], [orphan["job_id"]])
+        self.assertEqual(jobs.get_status(orphan["job_id"])["state"], "queued")  # only a worker's claim starts it
+        self.set_intake(False)
+        report, _ = self.call("pitloop_delegate_reconcile", {})
+        self.assertEqual((report["launched"], len(self.launched)), ([], 1))  # disabled intake starts nothing new
+
+
+class CrossProfileJobTests(McpTestCase):
+    """R1 blocker 1: job follow-ups select the profile that owns the job handle."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tree_a = self.tmp / "trees" / "alpha"
+        self.tree_b = self.tmp / "trees" / "beta"
+        for tree in (self.tree_a, self.tree_b):
+            tree.mkdir(parents=True)
+        registry = self.tmp / "profiles.toml"
+        registry.write_text(f'[profiles.alpha]\nmatch_paths = ["{self.tree_a}"]\n'
+                            f'[profiles.beta]\nmatch_paths = ["{self.tree_b}"]\n', encoding="utf-8")
+        os.environ["PITLOOP_PROFILES_PATH"] = str(registry)
+        Path(os.environ["OCX_CONFIG_PATH"]).write_text(
+            json.dumps({"defaults": {"background_delegation_enabled": True}}), encoding="utf-8")
+        self.launched: list[tuple[str, str]] = []
+
+    def unpinned(self, **options) -> PitloopMcpServer:
+        return PitloopMcpServer(skills_dir=self.tmp / "no-global-skills",
+                                job_launcher=lambda job_id, profile: self.launched.append((job_id, profile)) or 1,
+                                **options)
+
+    def submit(self, server: PitloopMcpServer, tree: Path, key: str) -> dict:
+        payload, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x",
+                                                           "background": True, "cwd": str(tree),
+                                                           "request_key": key}, server)
+        self.assertFalse(is_error, payload)
+        return payload
+
+    def test_status_cancel_and_reconcile_follow_the_job_profile(self) -> None:
+        server = self.unpinned()
+        job = self.submit(server, self.tree_b, "beta-job")
+        self.assertTrue(job["job_id"].startswith("job:beta:"))
+        self.assertEqual(self.launched, [(job["job_id"], "beta")])
+        beta_db = Path(os.environ["HOME"]) / ".local" / "share" / "pitloop" / "profiles" / "beta" / "pitloop.db"
+        self.assertTrue(beta_db.is_file())
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": job["job_id"]}, server)
+        self.assertFalse(is_error, status)  # the server cwd matches no profile; the handle names beta
+        self.assertEqual((status["profile"], status["state"]), ("beta", "queued"))
+        report, is_error = self.call("pitloop_delegate_reconcile", {"profile": "beta"}, server)
+        self.assertFalse(is_error, report)
+        self.assertEqual(report["launched"], [job["job_id"]])
+        cancelled, is_error = self.call("pitloop_delegate_cancel", {"job_id": job["job_id"]}, server)
+        self.assertFalse(is_error, cancelled)
+        self.assertEqual((cancelled["profile"], cancelled["state"]), ("beta", "cancelled"))
+
+    def test_a_pinned_server_never_crosses_into_another_profile(self) -> None:
+        beta_job = self.submit(self.unpinned(), self.tree_b, "beta-job")
+        loose_job = self.submit(self.unpinned(), self.tmp, "no-profile-job")
+        self.assertTrue(loose_job["job_id"].startswith("job:-:"))
+        pinned = self.unpinned(workspace_profile="alpha")
+        for name, arguments in (("pitloop_delegate_status", {"job_id": beta_job["job_id"]}),
+                                ("pitloop_delegate_cancel", {"job_id": beta_job["job_id"]}),
+                                ("pitloop_delegate_status", {"job_id": loose_job["job_id"]}),
+                                ("pitloop_delegate_reconcile", {"profile": "beta"})):
+            payload, is_error = self.call(name, arguments, pinned)
+            self.assertTrue(is_error, (name, payload))
+            self.assertIn("pinned to profile 'alpha'", payload["error"])
+        status, _ = self.call("pitloop_delegate_status", {"job_id": beta_job["job_id"]}, self.unpinned())
+        self.assertEqual(status["state"], "queued")  # the refused cancel changed nothing
+        alpha_job = self.submit(pinned, self.tree_b, "alpha-job")  # pinned: the cwd cannot pick beta
+        self.assertTrue(alpha_job["job_id"].startswith("job:alpha:"))
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": alpha_job["job_id"]}, pinned)
+        self.assertEqual((is_error, status["profile"]), (False, "alpha"))
+
+    def test_an_invalid_job_handle_is_a_tool_error(self) -> None:
+        payload, is_error = self.call("pitloop_delegate_status", {"job_id": "job:bad handle"}, self.unpinned())
+        self.assertTrue(is_error)
+        self.assertIn("invalid_job_handle", payload["error"])
 
 
 if __name__ == "__main__":

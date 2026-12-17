@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import random
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -710,6 +711,69 @@ class RecoveryAndCliTests(PlannerInboxProofCase):
         mcp_status, _ = server.inbox("status", delivery_id=sent["delivery_id"])
         self.assertEqual(mcp_status["items"][0]["action"], status["items"][0]["action"])
         self.assertEqual(self.evaluator.grade(sent["request_id"])["credited"], True)
+
+
+
+class SupervisorDeathTests(PlannerInboxProofCase):
+    """R1 blocker 3: a killed supervisor never frees capacity while its harness child still runs."""
+
+    def test_capacity_stays_held_until_the_orphaned_harness_ends(self) -> None:
+        server = self.server()
+        submitted, is_error = server.call("pitloop_delegate", {
+            "task_class": "research", "prompt": "hold", "background": True, "project": PROJECT,
+            "cwd": str(self.root), "request_key": "job-a", "owner_session": "coordinator"})
+        self.assertFalse(is_error, submitted)
+        started = self.root / "barrier" / "started"
+        self.wait_for(started.exists, 20, "the harness to start")
+        harness = int(started.read_text(encoding="utf-8"))
+        self.addCleanup(self.stop_harness, harness)
+        supervisor = self.job_a()["worker_pid"]
+        self.assertNotEqual(harness, supervisor)
+        self.assertEqual(os.getpgid(harness), supervisor, "the harness runs in the supervisor's process group")
+
+        os.kill(supervisor, signal.SIGKILL)  # the supervisor this test's server started
+        self.wait_for(lambda: not self.pid_exists(supervisor), 20, "the supervisor to be gone")
+        self.assertTrue(self.pid_exists(harness), "the orphaned harness still runs")
+        report, is_error = server.call("pitloop_delegate_reconcile", {})
+        self.assertFalse(is_error, report)
+        self.assertIn(submitted["job_id"], report["alive"])
+        held = self.job_a()
+        self.assertEqual((held["state"], held["slot_held"]), ("running", True))
+        queued, _ = server.call("pitloop_delegate", {
+            "task_class": "research", "prompt": "next", "background": True, "project": PROJECT,
+            "cwd": str(self.root), "request_key": "job-b", "owner_session": "coordinator"})
+        self.assertEqual((queued["state"], queued["reason"]), ("queued", "owner_capacity"))
+
+        self.release_a()
+        self.wait_for(lambda: not self.pid_exists(harness), 20, "the harness to end")
+        report, _ = server.call("pitloop_delegate_reconcile", {})
+        self.assertEqual(report["recovered"], [{"job_id": submitted["job_id"], "reason": "worker_dead"}])
+        self.assertEqual(report["launched"], [queued["job_id"]])
+        crashed = self.job_a()
+        self.assertEqual((crashed["state"], crashed["terminal_state"], crashed["slot_held"]),
+                         ("failed", "crashed", False))
+        final = self.wait_for(lambda: (lambda s: s if s["state"] not in ("queued", "running") else None)(
+            server.call("pitloop_delegate_status", {"job_id": queued["job_id"]})[0]), 30, "job B to finish")
+        self.assertEqual(final["state"], "succeeded")
+
+    @staticmethod
+    def pid_exists(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def stop_harness(self, pid: int) -> None:
+        """Release, then stop only the harness this test started if it is still running."""
+        self.release_a()
+        deadline = time.time() + 10
+        while self.pid_exists(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        if self.pid_exists(pid):
+            os.kill(pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":

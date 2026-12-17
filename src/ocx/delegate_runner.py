@@ -506,7 +506,9 @@ def submit_background_delegation(
         contract_fingerprint=contract_fingerprint, input_revision=input_revision,
     )
     job["worker_launched"] = False
-    if job.get("created") and job.get("state") == "queued" and job.get("reason") is None and launcher is not None:
+    # Also on a repeat (`created=False`): a job left queued by a failed launch or a crash gets a
+    # worker now. A spare worker is harmless: only `claim_job` starts a job, atomically, once.
+    if job.get("state") == "queued" and job.get("reason") is None and launcher is not None:
         try:
             launcher(job["job_id"])
             job["worker_launched"] = True
@@ -514,6 +516,60 @@ def submit_background_delegation(
             # The job stays queued and durable; the next worker or a reconcile can still run it.
             job["worker_launch_error"] = f"{type(exc).__name__}: {exc}"
     return job
+
+
+def ready_job_ids(jobs: Any) -> list[str]:
+    """Return the queued jobs of the profile that a worker could claim now, oldest first."""
+    with jobs._read() as cursor:  # read-only snapshot through the shared store
+        queued = [row["job_id"] for row in cursor.execute(
+            "SELECT job_id FROM delegation_jobs WHERE profile=? AND state='queued' ORDER BY created_at, rowid",
+            (jobs.profile,),
+        ).fetchall()]
+    return [job_id for job_id in queued if jobs.get_status(job_id)["reason"] is None]
+
+
+def launch_ready_jobs(jobs: Any, launcher: Callable[[str], Any]) -> tuple[list[str], list[dict[str, str]]]:
+    """Start one worker per ready queued job; return (launched job IDs, launch errors).
+
+    Recovers jobs that were stored but never got a worker (a failed launch, or a crash between the
+    durable submit and the launch). Execution ownership stays with `claim_job`: a worker that
+    loses the race finds nothing ready and exits. Disabled intake leaves every job queued.
+    """
+    launched: list[str] = []
+    errors: list[dict[str, str]] = []
+    for job_id in ready_job_ids(jobs):
+        try:
+            launcher(job_id)
+            launched.append(job_id)
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append({"job_id": job_id, "error": f"{type(exc).__name__}: {exc}"})
+    return launched, errors
+
+
+def worker_group_alive(pid: int) -> bool:
+    """True while a background worker or any process left in its process group may still run.
+
+    `spawn_background_worker` starts each worker in its own session, so the worker PID recorded at
+    claim time is also the process-group ID of the harness it runs. A killed supervisor therefore
+    proves nothing: its slot is held until the whole group, harness included, has ended. A PID that
+    leads no group (an in-process worker) falls back to the plain PID check.
+    """
+    if type(pid) is not int or pid < 1:
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        pass  # no such group: check the PID itself
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _run_claimed_job(jobs: Any, claimed: Mapping[str, Any], *, config: Any, runner: Callable[..., Any] | None,

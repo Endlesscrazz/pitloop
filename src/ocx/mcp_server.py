@@ -76,14 +76,18 @@ _STALE_HANDOFF_CODES = frozenset({"missing_claim", "stale_claim", "task_missing"
 # critic.run_critic_review always requires a live database connection.
 run_critic_review = _run_critic_review_validated
 
-from .delegate_jobs import DelegationJobs, DeliveryRefused, PlannerInbox, PRIORITIES, LEGACY_RECORD_KINDS
+from .delegate_jobs import (
+    DelegationJobs, DeliveryRefused, PlannerInbox, PRIORITIES, LEGACY_RECORD_KINDS, job_handle_profile,
+)
 from .delegate_runner import (
     SUPPORTED_DELEGATION_HARNESSES,
     background_job_payload,
     format_delegate_banner,
+    launch_ready_jobs,
     run_delegation,
     spawn_background_worker,
     submit_background_delegation,
+    worker_group_alive,
 )
 from .active_override import load_active_override, override_role_model
 from .harnesses import (
@@ -99,6 +103,7 @@ from .skill_match import match_skills
 from .hooks import notify_planner_review_verdict, planner_owner_from_env, resolve_review_planner
 from .state_machine import StaleAttemptError, StaleContractError, TaskStateMachine, set_task_planner_owner
 from .workspace_profiles import (
+    PROFILE_ENV,
     activate_workspace_profile,
     get_active_workspace_profile,
     resolve_workspace_profile,
@@ -352,10 +357,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "pitloop_delegate_reconcile",
         "description": (
-            "Recover background jobs whose worker crashed or timed out. Never replays a job; runs while "
+            "Recover background jobs whose worker (and its whole process group) has ended or timed out, "
+            "then start workers for ready queued jobs that never got one. Never replays a job; runs while "
             "intake is disabled so accepted work drains."
         ),
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "profile": {**_STR, "description": "Workspace profile to reconcile (default: this call's profile; empty for none)."},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "pitloop_planner_delivery",
@@ -721,9 +733,7 @@ class PitloopMcpServer:
             # Only an omitted "arguments" defaults to {}; an explicit null or non-object is rejected.
             arguments = validate_arguments(
                 _TOOL_SCHEMAS[name], params["arguments"] if "arguments" in params else {})
-            profile = resolve_workspace_profile(
-                explicit=self.workspace_profile, target_path=self._profile_target(name, arguments),
-            )
+            profile = self._call_profile(name, arguments)
             with activate_workspace_profile(profile), contextlib.redirect_stdout(sys.stderr):
                 self._enforce_mcp_enabled(name, profile)
                 payload = handler(arguments)
@@ -761,6 +771,36 @@ class PitloopMcpServer:
                 write_message(stdout, reply, framing)
 
     # ---- helpers
+
+    def _call_profile(self, tool: str, arguments: dict[str, Any]) -> Any:
+        """Pick the profile before any config check or database choice.
+
+        A job follow-up uses the profile named in its job handle, not the server directory, so a job
+        submitted into another profile stays reachable. A pinned server (`-P` or PITLOOP_PROFILE)
+        never crosses into a different profile.
+        """
+        owner = self._owning_profile(tool, arguments)
+        if owner is None:
+            return resolve_workspace_profile(
+                explicit=self.workspace_profile, target_path=self._profile_target(tool, arguments),
+            )
+        pinned = self.workspace_profile or (os.environ.get(PROFILE_ENV) or "").strip() or None
+        if pinned is not None and owner != pinned:
+            raise ToolFailure(
+                f"{tool} refused: the job belongs to profile {owner or '(none)'!r}, "
+                f"but this server is pinned to profile {pinned!r}.",
+                {"refused": True, "reason": "profile_mismatch", "job_profile": owner, "server_profile": pinned},
+            )
+        return resolve_workspace_profile(explicit=owner) if owner else None
+
+    @staticmethod
+    def _owning_profile(tool: str, arguments: dict[str, Any]) -> str | None:
+        """The profile a job tool must use ("" for none), or None to resolve as usual."""
+        if tool in ("pitloop_delegate_status", "pitloop_delegate_cancel"):
+            return job_handle_profile(arguments["job_id"])  # None for a bare legacy ID
+        if tool == "pitloop_delegate_reconcile" and "profile" in arguments:
+            return arguments["profile"].strip()
+        return None
 
     @staticmethod
     def _profile_target(tool: str, arguments: dict[str, Any]) -> str:
@@ -942,7 +982,14 @@ class PitloopMcpServer:
         return _redact_claim_tokens(self._jobs().cancel_job(a["job_id"], reason=a.get("reason", "cancelled")))
 
     def _tool_delegate_reconcile(self, a: dict[str, Any]) -> dict[str, Any]:
-        return _redact_claim_tokens(self._jobs().reconcile_jobs())
+        jobs = self._jobs()
+        # Group liveness: a dead supervisor whose harness still runs keeps its slot.
+        report = jobs.reconcile_jobs(pid_alive=worker_group_alive)
+        launched, errors = launch_ready_jobs(jobs, lambda job_id: self.job_launcher(job_id, jobs.profile))
+        report["launched"] = launched
+        if errors:
+            report["launch_errors"] = errors
+        return _redact_claim_tokens(report)
 
     # ---- tool: planner_delivery (PlannerInbox)
 
