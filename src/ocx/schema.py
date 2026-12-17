@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
+import functools
 import os
 import sqlite3
 
@@ -872,11 +874,12 @@ class StateSnapshot:
         return payload
 
 
-SQLITE_DDL = """
+LEDGER_PRAGMAS = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
-
+"""
+SQLITE_DDL = LEDGER_PRAGMAS + """
 CREATE TABLE IF NOT EXISTS watermarks (
     log_name TEXT PRIMARY KEY,
     inode INTEGER NOT NULL,
@@ -1670,6 +1673,8 @@ SQLITE_DDL += (
     TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
     + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL
 )
+# The same script without the PRAGMAs, which SQLite refuses inside a transaction.
+LEDGER_TABLES_DDL = SQLITE_DDL.removeprefix(LEDGER_PRAGMAS)
 
 
 # Review admission lock shared by CLI `review` and MCP `pitloop_gate` (and MCP dispatch): one
@@ -1681,15 +1686,221 @@ REVIEW_ADMISSION_LOCK_DDL = (
 )
 
 
+# Ledger retirement (v1.6 M05). A profile migration writes this one-row marker into the legacy
+# ledger in its cutover transaction. Every schema initializer reads it under the write lock: a
+# connection opened before the cutover keeps a writable descriptor, so chmod cannot stop it.
+LEDGER_RETIRED_TABLE = "pitloop_ledger_retired"
+LEDGER_RETIRED_DDL = """
+CREATE TABLE IF NOT EXISTS pitloop_ledger_retired (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    migration_id TEXT NOT NULL,
+    target_profile TEXT NOT NULL,
+    retired_at TEXT NOT NULL
+)
+"""
+
+
+def _plain_rows(connection: sqlite3.Connection, sql: str, parameters: tuple[Any, ...] = ()) -> list[tuple]:
+    """All rows as tuples, whatever the caller's row_factory; leaves no open read statement."""
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    return cursor.execute(sql, parameters).fetchall()
+
+
+def _ledger_retired_table_exists(connection: sqlite3.Connection) -> bool:
+    return bool(_plain_rows(
+        connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (LEDGER_RETIRED_TABLE,),
+    ))
+
+
+def write_ledger_retired_marker(
+    connection: sqlite3.Connection, *, migration_id: str, target_profile: str, retired_at: str,
+) -> None:
+    """Mark this ledger as retired, inside the caller's open write transaction; never commits.
+
+    Repeating the same migration and target keeps the first marker. A marker from any other
+    migration or target raises `sqlite3.IntegrityError`.
+    """
+    connection.execute(LEDGER_RETIRED_DDL)
+    existing = _plain_rows(
+        connection, f"SELECT migration_id, target_profile FROM {LEDGER_RETIRED_TABLE} WHERE id = 1")
+    if existing:
+        if existing[0] != (migration_id, target_profile):
+            raise sqlite3.IntegrityError(
+                f"pitloop: ledger is already retired by migration {existing[0][0]!r} "
+                f"to target profile {existing[0][1]!r}")
+        return
+    connection.execute(
+        f"INSERT INTO {LEDGER_RETIRED_TABLE} (id, migration_id, target_profile, retired_at) VALUES (1, ?, ?, ?)",
+        (migration_id, target_profile, retired_at),
+    )
+
+
+def clear_ledger_retired_marker(connection: sqlite3.Connection, *, migration_id: str) -> bool:
+    """Remove this migration's own marker, inside the caller's open write transaction; never commits.
+
+    Returns False, and changes nothing, when there is no marker or another migration wrote it.
+    """
+    if not _ledger_retired_table_exists(connection):
+        return False
+    if _plain_rows(connection, f"SELECT migration_id FROM {LEDGER_RETIRED_TABLE} WHERE id = 1") != [(migration_id,)]:
+        return False
+    connection.execute(f"DELETE FROM {LEDGER_RETIRED_TABLE} WHERE id = 1")
+    connection.execute(f"DROP TABLE {LEDGER_RETIRED_TABLE}")
+    return True
+
+
+def read_ledger_retired_marker(connection: sqlite3.Connection) -> dict[str, str] | None:
+    """The retirement marker, or None for a ledger in normal use.
+
+    Migration fence triggers without a marker row also count as retired (fail closed).
+    """
+    if _ledger_retired_table_exists(connection):
+        rows = _plain_rows(
+            connection,
+            f"SELECT migration_id, target_profile, retired_at FROM {LEDGER_RETIRED_TABLE} WHERE id = 1")
+        if rows:
+            return dict(zip(("migration_id", "target_profile", "retired_at"), rows[0]))
+    if _plain_rows(
+        connection,
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+        "AND name LIKE 'pitloop\\_migration\\_fence\\_%' ESCAPE '\\' LIMIT 1",
+    ):
+        return {"migration_id": "", "target_profile": "migrated", "retired_at": ""}
+    return None
+
+
+def assert_database_not_retired(connection: sqlite3.Connection) -> None:
+    """Raise `sqlite3.OperationalError` naming the target profile when the ledger is retired."""
+    marker = read_ledger_retired_marker(connection)
+    if marker is not None:
+        raise _retirement_error(marker)
+
+
+def _retirement_error(marker: dict[str, str]) -> sqlite3.OperationalError:
+    return sqlite3.OperationalError(
+        f"pitloop: legacy ledger is retired by migration {marker['migration_id'] or '(unknown)'}; "
+        f"use target profile '{marker['target_profile']}'")
+
+
+@contextmanager
+def ddl_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run ledger DDL in one write transaction that refuses a retired ledger.
+
+    An idle connection takes the write lock first (BEGIN IMMEDIATE), so no retirement can commit
+    between the check and the DDL. Inside a caller's transaction this is a savepoint, and the
+    caller is never committed. There a retirement that commits after the caller's read snapshot
+    makes SQLite itself refuse the DDL (SQLITE_BUSY), so a stale check cannot create anything.
+    """
+    nested = connection.in_transaction
+    try:
+        connection.execute("SAVEPOINT pitloop_ddl_guard" if nested else "BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        # No write lock: a read-only file (chmod after migration), mode=ro, query_only, or
+        # busy. A retired ledger still names its target profile; anything else keeps the
+        # original SQLite error.
+        try:
+            marker = read_ledger_retired_marker(connection)
+        except sqlite3.Error:
+            marker = None
+        if marker is not None:
+            raise _retirement_error(marker) from error
+        raise
+    try:
+        assert_database_not_retired(connection)
+        yield connection
+        connection.execute("RELEASE SAVEPOINT pitloop_ddl_guard" if nested else "COMMIT")
+    except BaseException:
+        if connection.in_transaction:  # SQLite may already have rolled everything back
+            if nested:
+                connection.execute("ROLLBACK TO SAVEPOINT pitloop_ddl_guard")
+                connection.execute("RELEASE SAVEPOINT pitloop_ddl_guard")
+            else:
+                connection.execute("ROLLBACK")
+        raise
+
+
+def execute_ddl_script(connection: sqlite3.Connection, script: str) -> None:
+    """Run a multi-statement script inside the caller's open transaction.
+
+    `Connection.executescript` commits first and would run outside the guard, so never use it here.
+    """
+    statement = ""
+    for part in script.split(";"):
+        statement += part + ";"
+        # Incomplete: the ";" is inside a trigger body, a string or a comment.
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    # The last part has no ";" of its own: run an unterminated final statement, if there is one.
+    remainder = statement.removesuffix(";")
+    if remainder.strip():
+        connection.execute(remainder)
+
+
+@functools.lru_cache(maxsize=None)
+def _expected_schema(script: str) -> tuple[tuple[tuple[str, frozenset[str]], ...], frozenset[str]]:
+    """(table columns, other object names) that `script` creates, built on a private memory database."""
+    with closing(sqlite3.connect(":memory:")) as scratch:
+        execute_ddl_script(scratch, script)
+        tables, others = _live_schema(scratch)
+    return tuple(tables.items()), frozenset(others)
+
+
+def _live_schema(connection: sqlite3.Connection) -> tuple[dict[str, frozenset[str]], set[str]]:
+    """({table: columns}, other schema object names) of a database, read in one statement."""
+    tables: dict[str, set[str]] = {}
+    others: set[str] = set()
+    for kind, name, column in _plain_rows(
+        connection,
+        "SELECT m.type, m.name, p.name FROM sqlite_master AS m "
+        "LEFT JOIN pragma_table_info(m.name) AS p ON m.type = 'table' "
+        "WHERE m.type IN ('table', 'index', 'trigger', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+    ):
+        if kind == "table":
+            tables.setdefault(name, set()).add(column)
+        else:
+            others.add(name)
+    return {name: frozenset(columns) for name, columns in tables.items()}, others
+
+
+def schema_is_current(connection: sqlite3.Connection, script: str) -> bool:
+    """True when every table, column, index and trigger that `script` creates already exists.
+
+    A lock-free read. An initializer with nothing to create checks retirement without taking
+    the write lock, so opening a current ledger never waits for another writer.
+    """
+    expected_tables, expected_others = _expected_schema(script)
+    tables, others = _live_schema(connection)
+    return expected_others <= others and all(columns <= tables.get(name, frozenset())
+                                             for name, columns in expected_tables)
+
+
+def apply_ledger_pragmas(connection: sqlite3.Connection) -> None:
+    """Apply the PRAGMAs of `SQLITE_DDL`, after its guarded tables have committed.
+
+    Last on purpose: `journal_mode` rewrites the file header, so a retired ledger must be
+    refused before it. Does nothing inside a transaction, where SQLite refuses them.
+    """
+    if connection.in_transaction:
+        return
+    for statement in LEDGER_PRAGMAS.split(";"):
+        if statement.strip():
+            connection.execute(statement).fetchall()
+
+
 def ensure_governance_schema(connection: sqlite3.Connection) -> None:
     """Create the control-plane governance tables on a fresh or existing database; idempotent.
 
     Only CREATE ... IF NOT EXISTS statements run, so this never drops, rewrites or alters any
-    existing table or row (legacy ledgers stay exactly as they were).
+    existing table or row (legacy ledgers stay exactly as they were). A retired ledger raises.
     """
-    for statement in GOVERNANCE_DDL.split(";"):
-        if statement.strip():
-            connection.execute(statement)
+    if schema_is_current(connection, GOVERNANCE_DDL):
+        assert_database_not_retired(connection)
+        return
+    with ddl_transaction(connection):
+        execute_ddl_script(connection, GOVERNANCE_DDL)
 
 
 def ensure_runtime_bindings_schema(connection: sqlite3.Connection) -> None:
@@ -1698,24 +1909,24 @@ def ensure_runtime_bindings_schema(connection: sqlite3.Connection) -> None:
     Idempotent and additive (one ALTER TABLE ... ADD COLUMN on an existing sidecar only); a
     database without the table is left alone (the DDL creates it with the column).
     """
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runtime_bindings)")}
-    if columns and "launch_id" not in columns:
-        connection.execute("ALTER TABLE task_runtime_bindings ADD COLUMN launch_id TEXT")
+    with ddl_transaction(connection):
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runtime_bindings)")}
+        if columns and "launch_id" not in columns:
+            connection.execute("ALTER TABLE task_runtime_bindings ADD COLUMN launch_id TEXT")
 
 
 def ensure_delegation_jobs_schema(connection: sqlite3.Connection) -> None:
     """Create the background job tables and add late columns; never commits the caller transaction."""
-    for statement in DELEGATION_JOBS_DDL.split(";"):
-        if statement.strip():
-            connection.execute(statement)
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(delegation_jobs)")}
-    for name, definition in (
-        ("lease_path", "TEXT"), ("backend_pgid", "INTEGER"), ("backend_identity", "TEXT"),
-        ("boot_identity", "TEXT"), ("terminal_state", "TEXT"), ("recovery_reason", "TEXT"),
-        ("receipt_path", "TEXT"), ("execution_deadline", "REAL"),
-    ):
-        if name not in columns:
-            connection.execute(f"ALTER TABLE delegation_jobs ADD COLUMN {name} {definition}")
+    with ddl_transaction(connection):
+        execute_ddl_script(connection, DELEGATION_JOBS_DDL)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(delegation_jobs)")}
+        for name, definition in (
+            ("lease_path", "TEXT"), ("backend_pgid", "INTEGER"), ("backend_identity", "TEXT"),
+            ("boot_identity", "TEXT"), ("terminal_state", "TEXT"), ("recovery_reason", "TEXT"),
+            ("receipt_path", "TEXT"), ("execution_deadline", "REAL"),
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE delegation_jobs ADD COLUMN {name} {definition}")
 
 
 _DELIVERY_UNIQUE_KEY = (
@@ -1736,22 +1947,14 @@ _DELIVERY_CHILD_TABLES = (
 def ensure_planner_delivery_schema(connection: sqlite3.Connection) -> None:
     """Create the planner inbox tables, migrating a legacy queue in place; idempotent.
 
-    Everything runs in one savepoint: a failure leaves the database exactly as it was, and an
+    Everything runs in one `ddl_transaction`: a failure leaves the database exactly as it was, and an
     open caller transaction is never committed. A migration keeps every `delivery_id` and
     lifecycle event. A legacy row without an endpoint or a session gets `binding_unresolved = 1`.
     """
-    connection.execute("SAVEPOINT planner_delivery_schema")
-    try:
+    with ddl_transaction(connection):
         if _legacy_delivery_queue(connection):
             _migrate_delivery_queue(connection)
-        for statement in PLANNER_DELIVERY_DDL.split(";"):
-            if statement.strip():
-                connection.execute(statement)
-    except BaseException:
-        connection.execute("ROLLBACK TO planner_delivery_schema")
-        connection.execute("RELEASE planner_delivery_schema")
-        raise
-    connection.execute("RELEASE planner_delivery_schema")
+        execute_ddl_script(connection, PLANNER_DELIVERY_DDL)
 
 
 def _delivery_table_ddl(table: str) -> str:
@@ -1846,8 +2049,6 @@ def _migrate_delivery_queue(connection: sqlite3.Connection) -> None:
 def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
     """Add telemetry objects without committing the caller transaction."""
     review_ddl = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS critic_reviews", 1)[1].split(";", 1)[0]
-    connection.execute("CREATE TABLE IF NOT EXISTS critic_reviews" + review_ddl)
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_reviews)")}
     additions = {
         "diff_chars": "INTEGER DEFAULT 0",
         "product_files": "INTEGER DEFAULT 0",
@@ -1855,16 +2056,17 @@ def ensure_telemetry_v2_schema(connection: sqlite3.Connection) -> None:
         "review_mode": "TEXT DEFAULT 'full'",
         "downgraded_count": "INTEGER DEFAULT 0",
     }
-    for name, definition in additions.items():
-        if name not in columns:
-            connection.execute(f"ALTER TABLE critic_reviews ADD COLUMN {name} {definition}")
-    for statement in TELEMETRY_V2_DDL.split(";"):
-        if statement.strip():
-            connection.execute(statement)
-    fold_columns = {row[1] for row in connection.execute("PRAGMA table_info(fold_evidence)")}
-    if "report_novelty" not in fold_columns:
-        connection.execute("ALTER TABLE fold_evidence ADD COLUMN report_novelty TEXT NOT NULL DEFAULT 'unknown'")
-    ensure_admission_schema(connection)
+    with ddl_transaction(connection):
+        connection.execute("CREATE TABLE IF NOT EXISTS critic_reviews" + review_ddl)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_reviews)")}
+        for name, definition in additions.items():
+            if name not in columns:
+                connection.execute(f"ALTER TABLE critic_reviews ADD COLUMN {name} {definition}")
+        execute_ddl_script(connection, TELEMETRY_V2_DDL)
+        fold_columns = {row[1] for row in connection.execute("PRAGMA table_info(fold_evidence)")}
+        if "report_novelty" not in fold_columns:
+            connection.execute("ALTER TABLE fold_evidence ADD COLUMN report_novelty TEXT NOT NULL DEFAULT 'unknown'")
+        ensure_admission_schema(connection)
 
 
 # Additive columns that bind evidence to one task attempt and one strict contract.
@@ -1894,28 +2096,41 @@ _ADMISSION_COLUMNS: dict[str, dict[str, str]] = {
     "task_events": {"superseded": "INTEGER NOT NULL DEFAULT 0"},
 }
 _WAIVERS_DDL = SQLITE_DDL.split("CREATE TABLE IF NOT EXISTS waivers", 1)[1].split(";", 1)[0]
+_ADMISSION_WAIVERS_DDL = (
+    "CREATE TABLE IF NOT EXISTS waivers" + _WAIVERS_DDL + ";\n"
+    "CREATE INDEX IF NOT EXISTS idx_waivers_task ON waivers(project, task_id, waiver_id);"
+)
+
+
+def admission_schema_is_current(connection: sqlite3.Connection) -> bool:
+    """True when `ensure_admission_schema` has nothing to add (a lock-free read)."""
+    tables, _ = _live_schema(connection)
+    return schema_is_current(connection, _ADMISSION_WAIVERS_DDL) and all(
+        set(wanted) <= tables[table] for table, wanted in _ADMISSION_COLUMNS.items() if table in tables)
 
 
 def ensure_admission_schema(connection: sqlite3.Connection) -> None:
     """Add admission columns and the waivers table to an existing database; idempotent.
 
-    Runs inside the caller's transaction and never commits. A table that does not exist
-    yet is skipped (its CREATE TABLE already carries the columns).
+    Runs inside the caller's transaction, when one is open, and never commits it. A table that
+    does not exist yet is skipped (its CREATE TABLE already carries the columns). A retired
+    ledger raises.
     """
-    connection.execute("CREATE TABLE IF NOT EXISTS waivers" + _WAIVERS_DDL)
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_waivers_task ON waivers(project, task_id, waiver_id)"
-    )
-    for table, wanted in _ADMISSION_COLUMNS.items():
-        present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-        if not present:
-            continue
-        for name, definition in wanted.items():
-            if name in present:
+    if admission_schema_is_current(connection):
+        assert_database_not_retired(connection)
+        return
+    with ddl_transaction(connection):
+        execute_ddl_script(connection, _ADMISSION_WAIVERS_DDL)
+        for table, wanted in _ADMISSION_COLUMNS.items():
+            present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            if not present:
                 continue
-            try:
-                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-            except sqlite3.OperationalError:
-                # Another writer may have added it first.
-                if name not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
-                    raise
+            for name, definition in wanted.items():
+                if name in present:
+                    continue
+                try:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError:
+                    # Another writer may have added it first.
+                    if name not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                        raise

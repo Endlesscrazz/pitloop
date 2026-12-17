@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
 from ocx.herdr import extract_worktree_identity
-from ocx.schema import TokenSummary, ensure_telemetry_v2_schema
+from ocx.schema import TokenSummary, ddl_transaction, ensure_telemetry_v2_schema
 
 def estimate_weighted_cost_usd(
     model: str | None, *, input_tokens: int = 0, cache_create_tokens: int = 0,
@@ -159,18 +159,33 @@ def _ensure_codex_session_totals(connection: sqlite3.Connection) -> None:
 
 
 def _ensure_session_totals(connection: sqlite3.Connection, table: str) -> None:
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "turn_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts TEXT NOT NULL, "
-        "cwd TEXT, model TEXT NOT NULL, "
-        + ", ".join(f"{column} INTEGER NOT NULL" for column in _TOKEN_COLUMNS) + ")"
-    )
-    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-    for column in _TOKEN_COLUMNS:
-        if f"sup_{column}" not in columns:
-            connection.execute(
-                f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
-            )
+    with ddl_transaction(connection):
+        connection.execute(
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "turn_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts TEXT NOT NULL, "
+            "cwd TEXT, model TEXT NOT NULL, "
+            + ", ".join(f"{column} INTEGER NOT NULL" for column in _TOKEN_COLUMNS) + ")"
+        )
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for column in _TOKEN_COLUMNS:
+            if f"sup_{column}" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
+                )
+
+
+def _ensure_token_file_contexts(connection: sqlite3.Connection) -> None:
+    """A private metadata ledger links arbitrary imported filenames to their session IDs.
+
+    It includes files that have not emitted usage yet. Keeping it beside the watermark
+    prevents replaying headers after a restart.
+    """
+    with ddl_transaction(connection):
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS token_file_contexts ("
+            "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
+            "model TEXT NOT NULL)"
+        )
 
 
 def _seed_codex_session_totals(
@@ -1299,14 +1314,7 @@ def sync_token_logs(
         ensure_telemetry_v2_schema(connection)
         _ensure_agy_stream_totals(connection)
         _ensure_codex_session_totals(connection)
-        # A private metadata ledger links arbitrary imported filenames to their
-        # session IDs, including files that have not emitted usage yet. Keeping
-        # it beside the watermark prevents replaying headers after a restart.
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS token_file_contexts ("
-            "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
-            "model TEXT NOT NULL)"
-        )
+        _ensure_token_file_contexts(connection)
         for harness, root in [("claude", claude_root), *(
             ("codex", directory) for directory in codex_roots
         )]:
