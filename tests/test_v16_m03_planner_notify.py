@@ -549,6 +549,206 @@ class RecipientMismatchTests(PlannerNotifyCase):
         self.assertTrue(notify_planner_message("hi", env, runner=tmux))
 
 
+class ExpectedRecipientRetryTests(PlannerNotifyCase):
+    """A queued ping keeps its `expected_recipient` and the retry checks it against the live pane."""
+
+    CASES = {
+        "terminal_id": ("intended-terminal", {"terminal_id": "different-terminal"}, {"terminal_id": "intended-terminal"}, {}),
+        "agent": ("claude", {"agent": "codex"}, {"agent": "claude"}, {"agent": None}),
+        "generation": (4, {"generation": 9}, {"generation": 4}, {}),
+    }
+
+    def queue_unverified(self, field: str) -> dict:
+        wanted, _, _, initial = self.CASES[field]
+        herdr = FakeHerdr(**initial)
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(notify_planner_message(
+                "hi", self.env, runner=herdr, expected_recipient={field: wanted}, queue_path=self.queue))
+        self.assertEqual(herdr.prompts, [])
+        self.assertEqual(self.diagnostic_kinds(), ["planner_recipient_unverified"])
+        (entry,) = self.entries()
+        self.diagnostics.unlink()  # the next stage must add nothing
+        return entry
+
+    def test_unverifiable_recipient_is_queued_with_its_expected_fields(self) -> None:
+        for field, (wanted, _, _, _) in self.CASES.items():
+            with self.subTest(field=field):
+                self.queue.unlink(missing_ok=True)
+                entry = self.queue_unverified(field)
+                self.assertEqual(entry["expected_recipient"], {field: str(wanted)})
+
+    def test_later_flush_to_a_mismatching_recipient_refuses_and_drops(self) -> None:
+        for field, (_, mismatch, _, _) in self.CASES.items():
+            with self.subTest(field=field):
+                self.queue.unlink(missing_ok=True)
+                self.queue_unverified(field)
+                herdr, errors = FakeHerdr(**mismatch), io.StringIO()
+                with redirect_stderr(errors):
+                    self.assertEqual(flush_pending_planner_pings(
+                        PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 0)
+                self.assertEqual(herdr.prompts, [])
+                self.assertEqual(self.entries(), [], "dropped, not re-queued")
+                self.assertIn(f"recipient_{field}_mismatch", errors.getvalue())
+                self.assertFalse(self.diagnostics.exists())
+                self.spawn.assert_not_called()
+
+    def test_later_flush_to_the_matching_recipient_delivers(self) -> None:
+        for field, (_, _, match, _) in self.CASES.items():
+            with self.subTest(field=field):
+                self.queue.unlink(missing_ok=True)
+                self.queue_unverified(field)
+                herdr = FakeHerdr(**match)
+                self.assertEqual(flush_pending_planner_pings(
+                    PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 1)
+                self.assertEqual(len(herdr.prompts), 1)
+                self.assertEqual(self.entries(), [])
+                self.assertFalse(self.diagnostics.exists())
+
+    def test_one_report_is_judged_per_entry(self) -> None:
+        for terminal in ("t-1", "t-2"):
+            self.assertTrue(enqueue_pending_planner_ping(
+                PANE, SESSION, f"for {terminal}", queue_path=self.queue, env={},
+                expected_recipient={"terminal_id": terminal, "junk": "x", "agent": "  "}))
+        self.assertEqual([e["expected_recipient"] for e in self.entries()],
+                         [{"terminal_id": "t-1"}, {"terminal_id": "t-2"}])
+        herdr = FakeHerdr(terminal_id="t-1")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(flush_pending_planner_pings(
+                PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 1)
+        self.assertEqual([p[-1] for p in herdr.prompts], ["for t-1"])
+        self.assertEqual(len(herdr.gets), 1, "one pane get per (pane, session) per flush")
+        self.assertEqual(self.entries(), [], "the other entry named another terminal: dropped")
+
+    def test_a_send_failure_requeues_with_the_expected_fields(self) -> None:
+        self.assertTrue(enqueue_pending_planner_ping(
+            PANE, SESSION, "retry", queue_path=self.queue, env={}, expected_recipient={"agent": "claude"}))
+        herdr = FakeHerdr()
+        failing = lambda command, **kw: (  # noqa: E731
+            subprocess.CompletedProcess(command, 1, "", "") if "prompt" in command else herdr(command, **kw))
+        self.assertEqual(flush_pending_planner_pings(
+            PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=failing), 0)
+        self.assertEqual([e["expected_recipient"] for e in self.entries()], [{"agent": "claude"}])
+
+    def test_legacy_entries_without_expected_recipient_still_work(self) -> None:
+        self.queue.parent.mkdir()
+        self.queue.write_text(json.dumps([
+            {"pane_id": PANE, "session": SESSION, "message": "legacy", "created_at": __import__("time").time()}]))
+        herdr = FakeHerdr()
+        self.assertEqual(flush_pending_planner_pings(
+            PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 1)
+        self.assertEqual([p[-1] for p in herdr.prompts], ["legacy"])
+
+
+class BusyPaneOrderingTests(PlannerNotifyCase):
+    """Verification comes BEFORE busy deferral; the same `pane get` report answers both (default idle path)."""
+
+    BUSY_MISMATCHES = {
+        "other session": {"session": "other-session"},
+        "other pane": {"pane_id": "w1:p9"},
+        "shell": {"agent": "zsh"},
+        "worker role": {"role": "executor"},
+    }
+
+    def busy(self, **report) -> FakeHerdr:
+        return FakeHerdr(agent_status="working", **report)
+
+    def test_busy_mismatched_pane_on_a_verdict_is_refused_without_queue_or_flusher(self) -> None:
+        for name, report in self.BUSY_MISMATCHES.items():
+            with self.subTest(report=name):
+                herdr, errors = self.busy(**report), io.StringIO()
+                with redirect_stderr(errors):
+                    self.assertFalse(self.verdict(self.env, herdr, current_pane=PANE, spawn_flusher=True))
+                self.assertIn("refused", errors.getvalue())
+                self.assertEqual((herdr.prompts, len(herdr.gets)), ([], 1))
+                self.spawn.assert_not_called()
+                self.assertEqual(self.queue_files(), [])
+                self.assertFalse(self.diagnostics.exists())
+
+    def test_busy_pane_with_an_active_worker_binding_is_refused(self) -> None:
+        db = self.root / "tasks.db"
+        with closing(sqlite3.connect(db)) as connection:
+            connection.execute(
+                "CREATE TABLE task_runtime_bindings (project TEXT, task_id TEXT, attempt_id INTEGER, "
+                "binding_version INTEGER, herdr_session TEXT, pane_id TEXT, status TEXT)")
+            connection.execute("INSERT INTO task_runtime_bindings VALUES ('p','t',1,1,?,?, 'active')",
+                               (SESSION, PANE))
+            connection.commit()
+        env = {**self.env, "PITLOOP_DB_PATH": str(db)}
+        herdr = self.busy()
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(self.verdict(env, herdr, current_pane=PANE, spawn_flusher=True))
+        self.spawn.assert_not_called()
+        self.assertEqual((herdr.prompts, self.queue_files()), ([], []))
+        self.assertFalse(self.diagnostics.exists())
+
+    def test_busy_mismatched_pane_is_dropped_by_a_default_flush(self) -> None:
+        for name, report in self.BUSY_MISMATCHES.items():
+            with self.subTest(report=name):
+                self.queue.unlink(missing_ok=True)
+                self.seed("stale")
+                herdr = self.busy(**report)
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(flush_pending_planner_pings(
+                        PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 0)
+                self.assertEqual((herdr.prompts, len(herdr.gets)), ([], 1))
+                self.assertEqual(self.entries(), [], "dropped, not kept for a retry")
+                self.assertFalse(self.diagnostics.exists())
+                self.spawn.assert_not_called()
+
+    def test_failed_probe_during_a_default_flush_records_and_keeps_the_ping(self) -> None:
+        self.seed("retry later")
+        herdr, errors = FakeFailing(), io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(flush_pending_planner_pings(
+                PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 0)
+        self.assertIn("unverified", errors.getvalue())
+        self.assertEqual(self.diagnostic_kinds(), ["planner_recipient_unverified"])
+        self.assertEqual([e["message"] for e in self.entries()], ["retry later"])
+        self.assertEqual((herdr.prompts, len(herdr.gets)), ([], 1))
+        later = FakeHerdr()
+        self.assertEqual(flush_pending_planner_pings(
+            PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=later), 1)
+
+    def test_failed_probe_on_a_verdict_records_and_keeps_bounded_retry(self) -> None:
+        herdr, errors = FakeFailing(), io.StringIO()
+        with redirect_stderr(errors):
+            self.assertFalse(self.verdict(
+                self.env, herdr, current_pane=PANE, spawn_flusher=True,
+                expected_recipient={"agent": "claude"}))
+        self.assertEqual(self.diagnostic_kinds(), ["planner_recipient_unverified"])
+        self.assertEqual([e["expected_recipient"] for e in self.entries()], [{"agent": "claude"}])
+        self.assertEqual((herdr.prompts, len(herdr.gets)), ([], 1))
+        self.spawn.assert_called_once_with(PANE, SESSION, self.queue, self.env)
+
+    def test_busy_verified_pane_defers_with_one_pane_get(self) -> None:
+        expected = {"agent": "claude", "pane_id": PANE}
+        herdr = self.busy()
+        self.assertFalse(self.verdict(
+            self.env, herdr, current_pane=PANE, spawn_flusher=True, expected_recipient=expected))
+        self.assertEqual((herdr.prompts, len(herdr.gets), len(herdr.calls)), ([], 1, 1))
+        self.assertEqual([e["expected_recipient"] for e in self.entries()], [expected])
+        self.spawn.assert_called_once_with(PANE, SESSION, self.queue, self.env)
+        self.assertFalse(self.diagnostics.exists())
+        idle = FakeHerdr()  # the retry delivers once the pane is idle
+        no_ledger = {**self.env, "PITLOOP_DB_PATH": str(self.root / "absent.db")}  # never the real profile DB
+        self.assertEqual(flush_pending_planner_pings(
+            PANE, session=SESSION, queue_path=self.queue, env=no_ledger, runner=idle), 1)
+        self.assertEqual(self.entries(), [])
+
+    def test_busy_verified_pane_stays_queued_through_a_default_flush(self) -> None:
+        self.seed("wait")
+        herdr = self.busy()
+        self.assertEqual(flush_pending_planner_pings(
+            PANE, session=SESSION, queue_path=self.queue, env=self.env, runner=herdr), 0)
+        self.assertEqual((herdr.prompts, len(herdr.gets)), ([], 1))
+        self.assertEqual([e["message"] for e in self.entries()], ["wait"])
+
+    def test_idle_verified_same_pane_verdict_sends_after_one_pane_get(self) -> None:
+        herdr = FakeHerdr()
+        self.assertTrue(self.verdict(self.env, herdr, current_pane=PANE))
+        self.assertEqual((len(herdr.prompts), len(herdr.gets)), (1, 1))
+
+
 class ProducerShapedReportTests(PlannerNotifyCase):
     """The exact `herdr pane get` answer the real producer returns (verified live).
 

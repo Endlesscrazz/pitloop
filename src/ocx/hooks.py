@@ -391,11 +391,27 @@ def _active_worker_binding(
         return False
 
 
-def _verify_herdr_recipient(
-    pane: str, session: str, env: Mapping[str, str], *, runner: Callable[..., Any] | None,
-    expected: Mapping[str, Any] | None = None,
-) -> tuple[str, str]:
-    """Return ("ok" | "refused" | "unverified", reason) from `herdr [--session s] pane get <pane>`."""
+def _sanitize_expected(expected: Mapping[str, Any] | None) -> dict[str, str]:
+    """Keep only the known recipient fields that carry a non-empty value, as strings."""
+    if not isinstance(expected, Mapping):
+        return {}
+    return {
+        name: str(expected[name]).strip() for name in _EXPECTED_RECIPIENT_FIELDS
+        if expected.get(name) is not None and not isinstance(expected[name], (Mapping, list))
+        and str(expected[name]).strip()
+    }
+
+
+@dataclass(frozen=True)
+class _Probe:
+    """One `herdr pane get` answer: the pane report, or why there is none."""
+
+    report: Mapping[str, Any] | None
+    reason: str = ""
+
+
+def _probe_herdr_pane(pane: str, session: str, runner: Callable[..., Any] | None) -> _Probe:
+    """Run `herdr [--session s] pane get <pane>` once; never raises."""
     command = ["herdr"]
     if session:
         command.extend(["--session", session])
@@ -403,17 +419,26 @@ def _verify_herdr_recipient(
     try:
         result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
         if getattr(result, "returncode", 1) != 0:
-            return "unverified", "herdr_pane_get_failed"
+            return _Probe(None, "herdr_pane_get_failed")
         stdout = getattr(result, "stdout", "")
         if isinstance(stdout, bytes):
             stdout = stdout.decode("utf-8", errors="replace")
         if not isinstance(stdout, str) or not stdout.strip():
-            return "unverified", "herdr_pane_get_empty"
+            return _Probe(None, "herdr_pane_get_empty")
         report = _find_pane_report(json.loads(stdout))
     except Exception:
-        return "unverified", "herdr_pane_get_unreadable"
+        return _Probe(None, "herdr_pane_get_unreadable")
+    return _Probe(report, "") if report is not None else _Probe(None, "herdr_pane_report_invalid")
+
+
+def _judge_recipient(
+    probe: _Probe, pane: str, session: str, env: Mapping[str, str], *, runner_injected: bool,
+    expected: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Return ("ok" | "refused" | "unverified", reason) for one probe and one expected recipient."""
+    report = probe.report
     if report is None:
-        return "unverified", "herdr_pane_report_invalid"
+        return "unverified", probe.reason or "herdr_pane_report_invalid"
 
     def text(*keys: str) -> str:
         for key in keys:
@@ -433,18 +458,19 @@ def _verify_herdr_recipient(
     if agent and not _is_planner_recipient(agent):
         return "refused", "recipient_not_planner_agent"
     missing = False
+    wanted_all = _sanitize_expected(expected)
     for name in _EXPECTED_RECIPIENT_FIELDS:
-        want = (expected or {}).get(name)
-        if want is None or not str(want).strip():
+        want = wanted_all.get(name)
+        if want is None:
             continue
         have = live_session if name == "session" else text(name)
         if not have:
             missing = missing or name != "session"  # an omitted optional session is never a mismatch
             continue
-        same = have.lower() == str(want).strip().lower() if name == "agent" else have == str(want).strip()
+        same = have.lower() == want.lower() if name == "agent" else have == want
         if not same:
             return "refused", f"recipient_{name}_mismatch"
-    if _active_worker_binding(pane, session, env, runner_injected=runner is not None):
+    if _active_worker_binding(pane, session, env, runner_injected=runner_injected):
         return "refused", "recipient_active_worker_binding"
     if not agent:
         return "unverified", "recipient_agent_unknown"
@@ -469,27 +495,55 @@ def _report_recipient_problem(status: str, reason: str, pane: str, env: Mapping[
         pass
 
 
+class _RecipientChecker:
+    """Live recipient checks for one call or one flush.
+
+    The live report is fetched ONCE per (pane, session). Each entry is judged against that report
+    with its own `expected_recipient`, and the same report answers the idle question, so a busy
+    pane is still verified (and a failed probe still recorded) before anything is deferred.
+    """
+
+    def __init__(self, env: Mapping[str, str], runner: Callable[..., Any] | None) -> None:
+        self.env, self.runner = env, runner
+        self._probes: dict[tuple[str, str], _Probe] = {}
+        self._reported: set[tuple[str, str, str, str]] = set()
+
+    def probe(self, pane: str, session: str) -> _Probe:
+        key = (pane, session)
+        if key not in self._probes:
+            self._probes[key] = _probe_herdr_pane(pane, session, self.runner)
+        return self._probes[key]
+
+    def check(
+        self, pane: str, session: str, expected: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        status, reason = _judge_recipient(
+            self.probe(pane, session), pane, session, self.env,
+            runner_injected=self.runner is not None, expected=expected)
+        if status != "ok" and (pane, session, status, reason) not in self._reported:
+            self._reported.add((pane, session, status, reason))
+            _report_recipient_problem(status, reason, pane, self.env)
+        return status, reason
+
+    def idle(self, pane: str, session: str) -> bool:
+        """Idle or done, read from the report already fetched (no second `pane get`)."""
+        report = self.probe(pane, session).report
+        status = _find_agent_status(report) if report is not None else None
+        return (status or "").strip().lower() in _IDLE_AGENT_STATUSES
+
+
 def _send_verified(
     pane: str, session: str, message: str, *, env: Mapping[str, str],
     runner: Callable[..., Any] | None = None, expected_recipient: Mapping[str, Any] | None = None,
-    cache: dict[tuple[str, str], tuple[str, str]] | None = None,
+    checker: _RecipientChecker | None = None,
 ) -> str:
     """Verify the live recipient, then type `message`. Returns sent | failed | refused | unverified.
 
     A Herdr pane is checked live on every public call. A tmux pane keeps its own foreground-command
-    check (`_tmux_may_receive`). `cache` shares one verdict per (pane, session) across a flush.
+    check (`_tmux_may_receive`).
     """
     if not _is_tmux_pane(pane):
-        key = (pane, session)
-        if cache is not None and key in cache and expected_recipient is None:
-            status, reason = cache[key]
-        else:
-            status, reason = _verify_herdr_recipient(
-                pane, session, env, runner=runner, expected=expected_recipient)
-            if status != "ok":
-                _report_recipient_problem(status, reason, pane, env)
-            if cache is not None:
-                cache[key] = (status, reason)
+        status, _ = (checker or _RecipientChecker(env, runner)).check(pane, session, expected_recipient)
         if status != "ok":
             return status
     return "sent" if _send_planner_prompt(pane, session, message, runner=runner) else "failed"
@@ -499,6 +553,7 @@ def _queue_for_retry(
     pane: str, session: str, message: str, *, env: Mapping[str, str],
     runner: Callable[..., Any] | None, queue_path: Path | None, project: str = "",
     task_id: str = "", expected_state: str = "", spawn_flusher: bool | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
 ) -> bool:
     """Keep a ping for bounded retry. With an injected runner, only an explicit queue is written."""
     target = queue_path
@@ -508,7 +563,7 @@ def _queue_for_retry(
         return False
     enqueued = enqueue_pending_planner_ping(
         pane, session, message, queue_path=target, project=project, task_id=task_id,
-        expected_state=expected_state, env=env,
+        expected_state=expected_state, env=env, expected_recipient=expected_recipient,
     )
     if enqueued and ((runner is None) if spawn_flusher is None else bool(spawn_flusher)):
         _spawn_pending_ping_flusher(pane, session, target, env)
@@ -682,7 +737,8 @@ def notify_planner_message(
         if status == "unverified":
             _queue_for_retry(
                 planner_pane, session, message, env=env, runner=runner, queue_path=queue_path,
-                project=project, task_id=task_id, expected_state=expected_state)
+                project=project, task_id=task_id, expected_state=expected_state,
+                expected_recipient=expected_recipient)
         return status == "sent"
     except Exception:
         return False
@@ -842,6 +898,7 @@ def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, 
             continue
         if isinstance(created, (int, float)) and (now_epoch - float(created)) > _PENDING_PING_TTL_SEC:
             continue
+        expected = _sanitize_expected(item.get("expected_recipient"))
         fresh.append({
             "pane_id": pane,
             "session": str(item.get("session") or "").strip(),
@@ -849,6 +906,7 @@ def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, 
             "created_at": float(created) if isinstance(created, (int, float)) else now_epoch,
             **{key: str(item[key]).strip() for key in ("project", "task_id", "expected_state")
                if item.get(key)},
+            **({"expected_recipient": expected} if expected else {}),
         })
     return fresh
 
@@ -882,8 +940,12 @@ def enqueue_pending_planner_ping(
     task_id: str = "",
     expected_state: str = "",
     env: Mapping[str, str] | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
 ) -> bool:
     """Persist one planner ping to deliver when the pane next reports idle or done.
+
+    `expected_recipient` (agent, session, terminal_id, generation, pane_id) is stored with the
+    ping and checked again against the live pane at delivery time.
 
     When planner notification is disabled (either name) it writes no file and no lock, and
     returns False.
@@ -896,15 +958,20 @@ def enqueue_pending_planner_ping(
     if not pane or not msg:
         return False
     now = time.time() if now_epoch is None else float(now_epoch)
+    expected = _sanitize_expected(expected_recipient)
     try:
         with _pending_queue_lock(queue_path):
             entries = _read_pending_entries(queue_path, now)
-            if not any(e["pane_id"] == pane and e["session"] == sess and e["message"] == msg for e in entries):
+            if not any(
+                e["pane_id"] == pane and e["session"] == sess and e["message"] == msg
+                and e.get("expected_recipient", {}) == expected for e in entries
+            ):
                 entries.append({
                     "pane_id": pane, "session": sess, "message": msg, "created_at": now,
                     **{key: value for key, value in (
                         ("project", project), ("task_id", task_id), ("expected_state", expected_state),
                     ) if value},
+                    **({"expected_recipient": expected} if expected else {}),
                 })
             _write_pending_entries(queue_path, entries)
         return True
@@ -973,9 +1040,13 @@ def flush_pending_planner_pings(
     """Deliver queued pings for idle/done planner panes atomically (at-most-once); never raises.
 
     Conflicting settings or a disabled planner notification (either name, also with a runner) end
-    the call before any read, write, send or process. Each Herdr recipient is verified live once
-    per (pane, session): a proven mismatch drops the ping (not re-queued, nothing recorded); an
-    unverifiable one is recorded and queued again.
+    the call before any read, write, send or process. The live `pane get` report is fetched once
+    per (pane, session) and each entry is judged against it with its own stored
+    `expected_recipient`, BEFORE the idle check (the same report answers both):
+
+    * proven mismatch: the ping is dropped (not re-queued, nothing recorded), even for a busy pane;
+    * unverifiable: a diagnostic is recorded and the ping stays queued for bounded retry;
+    * verified: an idle or done pane (or `assume_idle`) gets the ping, a busy one keeps it queued.
     """
     try:
         environment = os.environ if env is None else env
@@ -987,12 +1058,9 @@ def flush_pending_planner_pings(
         now = time.time() if now_epoch is None else float(now_epoch)
         target_pane = (pane_id or "").strip()
         target_session = (session or "").strip()
-        idle_fn = is_pane_idle_fn or (
-            lambda pid, sess: _pane_is_idle(pid, sess, runner=runner)
-        )
+        checker = _RecipientChecker(environment, runner)
         executor_env = _is_executor_env(environment)
         idle_cache: dict[tuple[str, str], bool] = {}
-        verify_cache: dict[tuple[str, str], tuple[str, str]] = {}
         to_deliver: list[dict[str, Any]] = []
         with _pending_queue_lock(target_queue):
             entries = _read_pending_entries(target_queue, now)
@@ -1012,13 +1080,25 @@ def flush_pending_planner_pings(
                 if target_session and e_sess != target_session:
                     remaining.append(entry)
                     continue
+                if not _is_tmux_pane(e_pane):
+                    status, _ = checker.check(e_pane, e_sess, entry.get("expected_recipient"))
+                    if status == "refused":
+                        continue  # a stale ping for another recipient: dropped, never re-queued
+                    if status != "ok":
+                        remaining.append(entry)  # unverified: kept for the next bounded retry
+                        continue
                 if assume_idle:
                     is_idle = True
                 else:
                     key = (e_pane, e_sess)
                     if key not in idle_cache:
                         try:
-                            idle_cache[key] = bool(idle_fn(e_pane, e_sess))
+                            if is_pane_idle_fn is not None:
+                                idle_cache[key] = bool(is_pane_idle_fn(e_pane, e_sess))
+                            elif _is_tmux_pane(e_pane):
+                                idle_cache[key] = _pane_is_idle(e_pane, e_sess, runner=runner)
+                            else:
+                                idle_cache[key] = checker.idle(e_pane, e_sess)  # same report, no 2nd call
                         except Exception:
                             idle_cache[key] = False
                     is_idle = idle_cache[key]
@@ -1034,12 +1114,10 @@ def flush_pending_planner_pings(
             if _pending_ping_is_stale(entry, environment):
                 continue
             try:
-                outcome = _send_verified(
-                    entry["pane_id"], entry["session"], entry["message"], env=environment,
-                    runner=runner, cache=verify_cache)
-                if outcome == "sent":
+                # Already verified above (a tmux pane keeps its own foreground-command check).
+                if _send_planner_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
                     delivered += 1
-                elif outcome != "refused":  # a refused ping is stale: dropped, never re-queued
+                else:
                     failed.append(entry)
             except Exception:
                 failed.append(entry)
@@ -1050,6 +1128,7 @@ def flush_pending_planner_pings(
                     queue_path=target_queue, now_epoch=entry.get("created_at", now),
                     project=entry.get("project", ""), task_id=entry.get("task_id", ""),
                     expected_state=entry.get("expected_state", ""), env=environment,
+                    expected_recipient=entry.get("expected_recipient"),
                 )
         return delivered
     except Exception:
@@ -1145,6 +1224,7 @@ def notify_planner_review_verdict(
     is_pane_idle_fn: Callable[[str, str], bool] | None = None,
     queue_path: Path | None = None,
     spawn_flusher: bool | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
 ) -> bool:
     """Send the review verdict to the owning planner pane; never raises.
 
@@ -1152,6 +1232,9 @@ def notify_planner_review_verdict(
     own pane and Herdr reports the pane is still working (for example while a background
     shell is open), the ping is queued rather than dropped and delivered as soon as the
     pane next reports idle or done (via the Stop hook or a bounded 15s one-shot flusher).
+    The Herdr recipient is verified from one live `pane get` BEFORE any busy deferral: a proven
+    mismatch queues and spawns nothing; an unverifiable recipient is recorded and kept for retry;
+    only a verified busy pane is deferred (with `expected_recipient` stored for the retry).
     Returns True when delivered immediately, False when queued or suppressed.
     """
     try:
@@ -1169,25 +1252,42 @@ def notify_planner_review_verdict(
             f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
             f"(blockers={blockers} notes={notes}) -> {to_state}"
         )
+        def keep_for_retry() -> None:
+            _queue_for_retry(
+                pane, session, message, env=environment, runner=runner, queue_path=queue_path,
+                project=project, task_id=task_id, expected_state=to_state, spawn_flusher=spawn_flusher,
+                expected_recipient=expected_recipient)
+
+        checker = _RecipientChecker(environment, runner)
+        verified = False
         if pane == (current_pane or "").strip() and (own_pane or not _is_tmux_pane(pane)):
-            idle_fn = is_pane_idle_fn or (
-                lambda pane_id, session_name: _pane_is_idle(pane_id, session_name)
-            )
+            if not _is_tmux_pane(pane):
+                recipient, _ = checker.check(pane, session, expected_recipient)
+                if recipient == "refused":
+                    return False  # busy or not: a proven mismatch queues and spawns nothing
+                if recipient != "ok":
+                    keep_for_retry()
+                    return False
+                verified = True
             try:
-                idle = bool(idle_fn(pane, session))
+                if is_pane_idle_fn is not None:
+                    idle = bool(is_pane_idle_fn(pane, session))
+                elif _is_tmux_pane(pane):
+                    idle = _pane_is_idle(pane, session)
+                else:
+                    idle = checker.idle(pane, session)  # the report fetched for the check above
             except Exception:
                 idle = False
             if not idle:
-                _queue_for_retry(
-                    pane, session, message, env=environment, runner=runner, queue_path=queue_path,
-                    project=project, task_id=task_id, expected_state=to_state,
-                    spawn_flusher=spawn_flusher)
+                keep_for_retry()
                 return False
-        status = _send_verified(pane, session, message, env=environment, runner=runner)
+        if verified:
+            return _send_planner_prompt(pane, session, message, runner=runner)
+        status = _send_verified(
+            pane, session, message, env=environment, runner=runner,
+            expected_recipient=expected_recipient, checker=checker)
         if status == "unverified":
-            _queue_for_retry(
-                pane, session, message, env=environment, runner=runner, queue_path=queue_path,
-                project=project, task_id=task_id, expected_state=to_state, spawn_flusher=spawn_flusher)
+            keep_for_retry()
         return status == "sent"
     except Exception:
         return False

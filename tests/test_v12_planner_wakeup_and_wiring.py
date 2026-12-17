@@ -336,16 +336,17 @@ class VerdictWakeupTests(unittest.TestCase):
 
     def test_default_idle_probe_uses_herdr_pane_get(self) -> None:
         for status, expected in (("idle", True), ("done", True), ("working", False), ("blocked", False)):
-            probe = self.Runner(status=status)  # answers 'pane get'; the prompt goes to its own runner
-            prompt_runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-            with patch("ocx.hooks.subprocess.run", probe):
-                sent = notify_planner_review_verdict(
-                    **self.KWARGS, current_pane="p-9", runner=verified(prompt_runner))
+            # One live `pane get` answers both the recipient check and the idle check (no second call).
+            probe = self.Runner(status=status)
+            with patch("ocx.hooks.subprocess.run", Mock(side_effect=AssertionError("global run"))):
+                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=probe)
             self.assertEqual(sent, expected, status)
-            self.assertEqual(probe.calls, [["herdr", "--session", "sess", "pane", "get", "p-9"]])
-            self.assertEqual(prompt_runner.call_count, 1 if expected else 0)
+            self.assertEqual(
+                [call for call in probe.calls if call[-3:-1] == ["pane", "get"]],
+                [["herdr", "--session", "sess", "pane", "get", "p-9"]])
+            self.assertEqual(len(probe.prompts()), 1 if expected else 0)
             if expected:
-                self.assertEqual(prompt_runner.call_args[0][0][3:6], ["agent", "prompt", "p-9"])
+                self.assertEqual(probe.prompts()[0][3:6], ["agent", "prompt", "p-9"])
 
     def test_default_idle_probe_is_false_on_error_or_garbage(self) -> None:
         self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_returncode=1)))
