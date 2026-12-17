@@ -550,9 +550,13 @@ def build_tmux_shell_command(
     if restricted:
         clear = "env -i"
     else:
-        # Also drop any planner address the tmux server inherited; plan.env re-applies the resolved one.
+        # Also drop any planner address the tmux server inherited, under both names; plan.env
+        # re-applies the resolved one.
         clear = "env " + " ".join(
-            f"-u {name}" for name in (*_HERDR_WORKER_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION"))
+            f"-u {name}" for name in (
+                *_HERDR_WORKER_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION",
+                "PITLOOP_PLANNER_PANE", "PITLOOP_PLANNER_SESSION",
+            ))
     inner = f"cd {shlex.quote(plan.cwd)} && exec {clear} {' '.join([*assignments, *argv])}"
     return f"sh -c {shlex.quote(inner)}"
 

@@ -1394,5 +1394,45 @@ class VerifierPortOffsetTests(IsolatedCase):
         self.assertEqual(seen, {"PITLOOP_PORT_OFFSET": None, "OCX_PORT_OFFSET": None})
 
 
+class TmuxPlannerClearShellTests(IsolatedCase):
+    """R4: the unrestricted tmux shell drops EVERY inherited planner address, under both names."""
+
+    NAMES = ("PITLOOP_PLANNER_PANE", "PITLOOP_PLANNER_SESSION", "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION")
+    STALE = {"PITLOOP_PLANNER_PANE": "w1:pSTALE", "PITLOOP_PLANNER_SESSION": "stale-sess",
+             "OCX_PLANNER_PANE": "w1:pSTALE", "OCX_PLANNER_SESSION": "stale-sess"}
+
+    def worker_sees(self, plan_env: dict[str, str]) -> dict[str, str | None]:
+        """Run the generated shell command for real; return the four planner variables the worker sees."""
+        import sys
+        from ocx.backends import build_tmux_shell_command
+        probe = "import json, os; print(json.dumps({n: os.environ.get(n) for n in %r}))" % (self.NAMES,)
+        plan = SimpleNamespace(argv=(sys.executable, "-c", probe), cwd=str(self.root), env=dict(plan_env))
+        command = build_tmux_shell_command(plan, restricted=False)
+        done = subprocess.run(command, shell=True, cwd=self.root, capture_output=True, text=True, timeout=60,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root), **self.STALE})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def test_stale_planner_addresses_never_reach_a_worker_without_a_planner(self) -> None:
+        seen = self.worker_sees({"PITLOOP_ROLE": "executor", "OCX_ROLE": "executor"})
+        self.assertEqual(seen, {name: None for name in self.NAMES})
+
+    def test_the_plan_address_wins_under_both_names(self) -> None:
+        seen = self.worker_sees({"PITLOOP_PLANNER_PANE": "w2:pPLAN", "PITLOOP_PLANNER_SESSION": "plan-sess",
+                                 "OCX_PLANNER_PANE": "w2:pPLAN", "OCX_PLANNER_SESSION": "plan-sess"})
+        self.assertEqual(seen, {"PITLOOP_PLANNER_PANE": "w2:pPLAN", "PITLOOP_PLANNER_SESSION": "plan-sess",
+                                "OCX_PLANNER_PANE": "w2:pPLAN", "OCX_PLANNER_SESSION": "plan-sess"})
+
+    def test_a_pitloop_only_plan_address_wins_and_leaves_no_stale_legacy_name(self) -> None:
+        seen = self.worker_sees({"PITLOOP_PLANNER_PANE": "w2:pPLAN", "PITLOOP_PLANNER_SESSION": "plan-sess"})
+        self.assertEqual(seen, {"PITLOOP_PLANNER_PANE": "w2:pPLAN", "PITLOOP_PLANNER_SESSION": "plan-sess",
+                                "OCX_PLANNER_PANE": None, "OCX_PLANNER_SESSION": None})
+
+    def test_a_legacy_only_plan_address_wins_and_leaves_no_stale_native_name(self) -> None:
+        seen = self.worker_sees({"OCX_PLANNER_PANE": "w2:pPLAN", "OCX_PLANNER_SESSION": "plan-sess"})
+        self.assertEqual(seen, {"PITLOOP_PLANNER_PANE": None, "PITLOOP_PLANNER_SESSION": None,
+                                "OCX_PLANNER_PANE": "w2:pPLAN", "OCX_PLANNER_SESSION": "plan-sess"})
+
+
 if __name__ == "__main__":
     unittest.main()
