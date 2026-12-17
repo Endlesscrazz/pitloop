@@ -942,14 +942,16 @@ class PlannerInbox(_Store):
 
         `acted` means an action is stored for the row's `logical_request_key`. `receipted` means
         some durable record (see `_receipted`) shows an earlier confirmed receipt, whatever the
-        current status is. A lease never outlives the deadline. Rules, in order (CP07):
+        current status is. A lease never outlives the deadline. Rules, in order (CP07, amended by
+        the owner ruling "receipt evidence wins", Shreyas 2026-12-17T19:37Z, which replaces Codex
+        review #212 blocker 4 and the deadline clause of review #215 blocker 1):
         - a final status stays; a live lease belongs to its claimant;
         - a lapsed claim with a stored action: `acted`, and the action is never repeated;
-        - a passed deadline: `expired`, also after a receipt or an acknowledgement (that
-          evidence stays in the attempt and action rows);
         - a lapsed claim after a confirmed receipt (in this or any earlier attempt), or a pending
-          item with an earlier confirmed receipt: `ambiguous`, never re-claimed, because the
-          recipient may have acted without a record and a replay could repeat the effect;
+          item with an earlier confirmed receipt: `ambiguous` (`died_after_receipt`), before
+          and after the deadline alike, never re-claimed, because the recipient may have acted
+          without a record and a replay could repeat the effect; the evidence stays;
+        - a passed deadline without a confirmed receipt: `expired`;
         - a lapsed claim before receipt: `pending` again (`lease_expired`) while attempts
           remain, else `failed`;
         - a pending item settles only at its deadline or when its attempts are used up.
@@ -968,10 +970,10 @@ class PlannerInbox(_Store):
             return "pending", "lease_expired" if row["attempts"] else "awaiting_claim"
         if acted:
             return "acted", "logical_action_recorded"
-        if expired:
-            return "expired", _FINAL_DELIVERY_REASONS["expired"]
         if receipted:
             return "ambiguous", "died_after_receipt"
+        if expired:
+            return "expired", _FINAL_DELIVERY_REASONS["expired"]
         if exhausted:
             return "failed", _FINAL_DELIVERY_REASONS["failed"]
         return "pending", "lease_expired"

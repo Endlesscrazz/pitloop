@@ -265,7 +265,11 @@ class CrashRecoveryTests(ReconcileTestCase):
         self.assertEqual(len(self.query("SELECT * FROM planner_delivery_actions")), 1)
 
     def test_deadline_after_receipt_or_ack_expires_and_keeps_the_evidence(self):
-        # Blocker 4 (CP07): the deadline is settled before receipt or acknowledgement evidence.
+        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It replaces review #212
+        # blocker 4: at the deadline a receipted or acknowledged claim without an action settles
+        # `ambiguous`; only an unreceipted claim expires; a recorded action stays `acted`.
+        unreceipted = self.put("unreceipted", ttl_sec=50)
+        self.claimed()
         received = self.put("received", ttl_sec=50)
         _, fence = self.claimed()
         self.now += 1
@@ -282,19 +286,28 @@ class CrashRecoveryTests(ReconcileTestCase):
         self.now = T0 + 50
         report = self.inbox.reconcile()
         self.assertEqual({change["delivery_id"]: (change["to"], change["reason"]) for change in report["changes"]}, {
-            received: ("expired", "deadline_expired"), acked: ("expired", "deadline_expired"),
-            acted: ("acted", "action_recorded")})
-        self.assertEqual((report["counts"]["expired"], report["counts"]["closed"]), (2, 1))
+            unreceipted: ("expired", "deadline_expired"), received: ("ambiguous", "died_after_receipt"),
+            acked: ("ambiguous", "died_after_receipt"), acted: ("acted", "action_recorded")})
+        self.assertEqual((report["counts"]["expired"], report["counts"]["ambiguous"], report["counts"]["closed"]),
+                         (1, 2, 1))
+        self.assertEqual(self.stored_status(unreceipted), "expired")
+        self.assertEqual([(a["outcome"], a["receipt_confirmed_at"]) for a in self.attempts(unreceipted)],
+                         [("expired", None)])
         for delivery_id, confirmed_at in ((received, T0 + 1), (acked, T0 + 1)):
-            self.assertEqual(self.stored_status(delivery_id), "expired")
-            self.assertEqual([(a["outcome"], a["receipt_confirmed_at"]) for a in self.attempts(delivery_id)],
-                             [("expired", confirmed_at)])
+            self.assertEqual(self.stored_status(delivery_id), "ambiguous")
+            self.assertEqual([(a["outcome"], a["reason"], a["receipt_confirmed_at"])
+                              for a in self.attempts(delivery_id)],
+                             [("ambiguous", "died_after_receipt", confirmed_at)])
         self.assertEqual(self.query("SELECT ack_at FROM planner_delivery_actions WHERE delivery_id=?", (acked,)),
                          [{"ack_at": T0 + 2}])
         self.assertEqual(self.stored_status(acted), "acted")
         items = {item["delivery_id"]: item for item in self.inbox.status()["items"]}
-        self.assertEqual({key: (item["status"], item["outstanding"]) for key, item in items.items()},
-                         {received: ("expired", False), acked: ("expired", False), acted: ("acted", False)})
+        self.assertEqual({key: (item["status"], item["outstanding"], item["needs_reconciliation"])
+                          for key, item in items.items()},
+                         {unreceipted: ("expired", False, False), received: ("ambiguous", False, True),
+                          acked: ("ambiguous", False, True), acted: ("acted", False, False)})
+        self.assertEqual(self.query("SELECT credit_awarded FROM planner_delivery_actions WHERE delivery_id IN (?,?)",
+                                    (received, acked)), [{"credit_awarded": 0}])
 
     def test_a_second_sweep_reports_no_transitions(self):
         # Note 1: a settled row without an active claim is never counted again.
@@ -429,11 +442,15 @@ class InheritedReceiptHistoryTests(ReconcileTestCase):
                          {released: "pending", failed: "failed"})
 
     def test_case_c_deadline_and_recorded_action_still_win(self):
-        expired = self.inherit("c-expired", max_attempts=2)
+        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It replaces the deadline
+        # clause of review #215 blocker 1: an inherited receipted row at its deadline is `ambiguous`;
+        # only a row without receipt evidence expires; a recorded action still wins.
+        receipted = self.inherit("c-receipted", max_attempts=2)
+        expired = self.inherit("c-expired", max_attempts=2, source=None)
         acted = self.inherit("c-acted", max_attempts=3)
         with closing(sqlite3.connect(self.db)) as connection:
-            connection.execute("UPDATE planner_delivery_queue SET expires_at=? WHERE delivery_id=?",
-                               (T0 + 61, expired))
+            connection.execute("UPDATE planner_delivery_queue SET expires_at=? WHERE delivery_id IN (?,?)",
+                               (T0 + 61, receipted, expired))
             connection.execute(
                 "INSERT INTO planner_delivery_actions (delivery_id, profile, project, logical_request_key, action_at, "
                 "action_payload_json, credit_source) VALUES (?, '', 'demo', 'req-c-acted', ?, '{}', 'ungraded')",
@@ -442,10 +459,80 @@ class InheritedReceiptHistoryTests(ReconcileTestCase):
         self.now = T0 + 61
         report = self.inbox.reconcile()
         self.assertEqual({change["delivery_id"]: (change["to"], change["reason"]) for change in report["changes"]}, {
-            expired: ("expired", "deadline_expired"), acted: ("acted", "logical_action_recorded")})
-        self.assertEqual((self.stored_status(expired), self.stored_status(acted)), ("expired", "acted"))
-        self.assertEqual(self.attempts(expired)[0]["receipt_confirmed_at"], T0)  # evidence is kept
+            receipted: ("ambiguous", "died_after_receipt"), expired: ("expired", "deadline_expired"),
+            acted: ("acted", "logical_action_recorded")})
+        self.assertEqual((self.stored_status(receipted), self.stored_status(expired), self.stored_status(acted)),
+                         ("ambiguous", "expired", "acted"))
+        self.assertAmbiguous(receipted)
+        self.assertEqual(self.attempts(receipted)[0]["receipt_confirmed_at"], T0)  # evidence is kept
+        self.assertEqual(self.item(expired), ("expired", "deadline_expired", False))
         self.assertIsNone(self.inbox.claim(**SERVER_A))
+
+    # F2 owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It deliberately replaces
+    # Codex review #212 blocker 4 and the deadline clause of review #215 blocker 1: a receipted
+    # lapsed claim without a recorded action settles `ambiguous` the same way before and after
+    # `expires_at`; only an unreceipted item settles `expired` at the deadline.
+    RECEIPTED = ("received", "acked", "inherited")
+
+    def receipt_history(self):
+        """Lapsed claims at T0 + 61, deadline T0 + 600: receipt only, receipt + ack, an inherited
+        earlier-attempt receipt, a control without receipt, and a recorded action."""
+        ids = {"inherited": self.inherit("f2-inherited", max_attempts=3)}
+        calls = (self.inbox.confirm_receipt, self.inbox.ack,
+                 lambda d, **f: self.inbox.submit_action(d, action_payload={"go": 1}, **f))
+        for event, steps in (("received", 1), ("acked", 2), ("unreceipted", 0), ("acted", 3)):
+            ids[event] = self.put(f"f2-{event}", ttl_sec=600)
+            _, fence = self.claimed(lease_ttl=30)
+            for step in calls[:steps]:
+                step(ids[event], **fence)
+        return ids
+
+    @staticmethod
+    def credit(item):
+        return 0 if item["action"] is None else item["action"]["credit_awarded"]
+
+    def assertReceiptEvidenceWins(self, ids, *, deadline_passed):
+        view = lambda: {item["delivery_id"]: item for item in self.inbox.status()["items"]}
+        before = view()  # status() derives without any write
+        changes = {c["delivery_id"]: (c["to"], c["reason"]) for c in self.inbox.reconcile()["changes"]}
+        after = view()
+        for name in self.RECEIPTED:
+            delivery_id = ids[name]
+            with self.subTest(name=name, deadline_passed=deadline_passed):
+                item = before[delivery_id]
+                self.assertEqual((item["status"], item["reason"], item["needs_reconciliation"], item["outstanding"],
+                                  self.credit(item)), ("ambiguous", "died_after_receipt", True, False, 0))
+                self.assertEqual(changes[delivery_id], ("ambiguous", "died_after_receipt"))
+                item = after[delivery_id]
+                self.assertEqual((item["status"], item["needs_reconciliation"], item["outstanding"],
+                                  self.credit(item)), ("ambiguous", True, False, 0))
+                self.assertEqual(self.stored_status(delivery_id), "ambiguous")
+                self.assertTrue(any(a["receipt_confirmed_at"] is not None for a in self.attempts(delivery_id)))
+        self.assertEqual(self.query("SELECT ack_at FROM planner_delivery_actions WHERE delivery_id=?",
+                                    (ids["acked"],)), [{"ack_at": T0}])
+        unreceipted = ids["unreceipted"]
+        if deadline_passed:
+            expected = (("expired", "deadline_expired", False, False, 0), ("expired", "deadline_expired"))
+        else:
+            expected = (("pending", "lease_expired", False, True, 0), ("pending", "died_before_receipt"))
+        item = before[unreceipted]
+        self.assertEqual(((item["status"], item["reason"], item["needs_reconciliation"], item["outstanding"],
+                           self.credit(item)), changes[unreceipted]), expected)
+        self.assertEqual(after[unreceipted]["status"], expected[1][0])
+        self.assertEqual((self.stored_status(ids["acted"]), after[ids["acted"]]["status"],
+                          self.credit(after[ids["acted"]])), ("acted", "acted", 0))
+        self.assertIsNone(self.inbox.claim(**SERVER_A) if deadline_passed else None)
+
+    def test_f2_receipted_lapsed_claim_before_the_deadline_is_ambiguous(self):
+        ids = self.receipt_history()
+        self.now = T0 + 100  # first poll after the lease lapsed, before `expires_at`
+        self.assertReceiptEvidenceWins(ids, deadline_passed=False)
+
+    def test_f2_receipted_lapsed_claim_after_the_deadline_is_still_ambiguous(self):
+        ids = self.receipt_history()
+        self.now = T0 + 600  # first poll at `expires_at`
+        self.assertReceiptEvidenceWins(ids, deadline_passed=True)
+
 
 class DrainTests(ReconcileTestCase):
     def test_disabled_intake_drains_accepted_work(self):
