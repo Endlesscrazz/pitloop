@@ -220,6 +220,7 @@ from .workspace_profiles import (
     load_workspace_profiles,
     remove_workspace_profile,
     resolve_workspace_profile,
+    retired_store_profile,
 )
 from .profile_models import default_models_path, load_model_overrides, render_default_models_toml
 from .profile_manager import (
@@ -1176,6 +1177,20 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             p_remove.add_argument("name", help="Profile name")
             p_remove.add_argument("--purge", action="store_true", help="Also delete the profile's config, data, and cache files")
             p_remove.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_migrate = profile_sub.add_parser(
+                "migrate",
+                help="Preview (default, read-only) or apply a single-profile migration of the legacy OCX store into a Pitloop profile",
+            )
+            p_migrate.add_argument("--profile", dest="migrate_source", default=None, metavar="NAME",
+                                   help="Source store: 'ocx' (legacy OCX store, the default) or a registered profile name")
+            p_migrate.add_argument("--target-profile", dest="target_profile", default=None, metavar="NAME",
+                                   help="Destination Pitloop profile (default: 'default'); must not exist yet")
+            migrate_mode = p_migrate.add_mutually_exclusive_group()
+            migrate_mode.add_argument("--preview", action="store_true", help="Report the plan without writing anything (default)")
+            migrate_mode.add_argument("--apply", action="store_true", help="Back up, stage, verify parity, and switch one profile")
+            p_migrate.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Home directory to migrate (default: current user)")
+            p_migrate.add_argument("--json", action="store_true", help="Print JSON only on stdout")
         elif name == "loop":
             loop_sub = command.add_subparsers(dest="loop_action", required=True)
 
@@ -8028,8 +8043,40 @@ def _profile_install_summary(result: dict[str, Any]) -> None:
         print(f"  [template_only] {rel} · source template; not compiled into runtime config")
 
 
+def _profile_migrate(arguments: argparse.Namespace) -> int:
+    from .profile_migration import preview_profile_migration, render_preview_text, upgrade_profile
+
+    source = arguments.migrate_source or getattr(arguments, "workspace_profile", None)
+    if arguments.apply:
+        result = upgrade_profile(
+            target_profile=arguments.target_profile or "default", source=source, home_dir=arguments.home_dir,
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"Profile migrate [apply] · status={result['status']} · target={result['target_profile']}")
+            for item in result.get("blockers", []):
+                print(f"  [blocker ] {item['kind']}: {item['detail']}")
+            for name in result.get("mismatches", []):
+                print(f"  [mismatch] {name}")
+            if result["status"] == "completed":
+                print(f"  [db      ] {result['profile']['db_path']}")
+                print(f"  [manifest] {result['manifest_path']}")
+                print(f"  [fenced  ] legacy store rejects writes · sentinel {result['sentinel']}")
+            for item in result.get("unmanaged_items", []):
+                print(f"  [left    ] {item['kind']}: {item['path']} (your decision)")
+        return 0 if result["status"] == "completed" else 1
+    report = preview_profile_migration(
+        home_dir=arguments.home_dir, source=source, target_profile=arguments.target_profile,
+    )
+    print(json.dumps(report, ensure_ascii=False) if arguments.json else render_preview_text(report))
+    return 0
+
+
 def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
+    if action == "migrate":
+        return _profile_migrate(arguments)
     if action in ("add", "list", "which", "remove"):
         return _workspace_profile_action(arguments)
     if action == "presets":
@@ -9915,6 +9962,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
 
 
 LEGACY_ALIASES = ("ocx", "ocx2")
+# Commands that still run when the selected ledger is retired: they inspect or repair the setup.
+_RETIRED_STORE_EXEMPT = frozenset({"profile", "config", "models", "harnesses", "doctor", "init"})
 ALIAS_USAGE_FILENAME = "alias-usage.json"
 
 
@@ -9928,16 +9977,20 @@ def _invoked_legacy_alias(prog: str | None) -> str | None:
     return name if name in LEGACY_ALIASES else None
 
 
+def _warn_legacy_alias(alias: str, route: str) -> None:
+    print(
+        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
+        file=sys.stderr,
+    )
+
+
 def _record_legacy_alias_use(alias: str, command: str | None, data_dir: Path) -> None:
     """Warn on stderr and bump a local counter keyed by alias and subcommand only.
 
     The counter stores no prompts, arguments, paths or other values. It never raises.
     """
     route = command or "(none)"
-    print(
-        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
-        file=sys.stderr,
-    )
+    _warn_legacy_alias(alias, route)
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         target = data_dir / ALIAS_USAGE_FILENAME
@@ -10014,9 +10067,11 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             _record_legacy_alias_use(legacy_alias, "hook", default_db_path().parent)
         return _hook(arguments)
     active_wp = None
+    # A migration run writes only what it reports, so it leaves no usage counter or diagnostic row.
+    migrates = arguments.command == "profile" and getattr(arguments, "profile_action", None) == "migrate"
     try:
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
-            "add", "list", "which", "remove", "presets",
+            "add", "list", "which", "remove", "presets", "migrate",
         )
         if arguments.command != "mcp" and not manages_registry:
             if arguments.command == "cut" and getattr(arguments, "repo", None):
@@ -10033,11 +10088,20 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
                     arguments.db = default_db_path()
                 if getattr(arguments, "state_out", None) is None:
                     arguments.state_out = default_state_path()
-            if legacy_alias:
+            if legacy_alias and migrates:
+                _warn_legacy_alias(legacy_alias, "profile migrate")
+            elif legacy_alias:
                 _record_legacy_alias_use(
                     legacy_alias, arguments.command,
                     Path(arguments.db).parent if getattr(arguments, "db", None) is not None else default_db_path().parent,
                 )
+            if arguments.command not in _RETIRED_STORE_EXEMPT and getattr(arguments, "db", None) is not None:
+                replacement = retired_store_profile(arguments.db)
+                if replacement is not None:
+                    raise ProfileError(
+                        f"{arguments.db} is retired: its work moved to profile {replacement!r}. "
+                        f"Use 'pitloop -P {replacement} {arguments.command}' instead."
+                    )
             active_custom = None
             cfg_override = getattr(arguments, "config_path", None)
             if cfg_override is None and active_wp is not None:
@@ -10074,7 +10138,7 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         EnvelopeValidationError,
         LoopBreakerTripped,
     ) as error:
-        if argv is None:
+        if argv is None and not migrates:
             # The with-block above has exited; re-enter it so the diagnostic lands in the profile's own log.
             with activate_workspace_profile(active_wp):
                 record_diagnostic(
