@@ -595,6 +595,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("hook", "Fail-open universal harness hook handler"),
         ("mcp", "Serve Pitloop tools over MCP stdio"),
         ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
+        ("inbox", "Pull, inspect, and reconcile the planner inbox (pull/lease delivery; same service as MCP)"),
     ):
         add_kwargs: dict[str, Any] = {"description": help_text}
         if not is_pitloop or name in _PRIMARY_PITLOOP_COMMANDS:
@@ -1204,6 +1205,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_stop.add_argument("run_id", help="Loop run ID to stop")
             l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
             l_stop.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "inbox":
+            _add_inbox_parsers(command)
         elif name == "quota":
             command.add_argument("--provider", default=None, help="CodexBar provider or executor alias (e.g. claude, codex)")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -9641,6 +9644,151 @@ def _hook(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _add_inbox_parsers(command: argparse.ArgumentParser) -> None:
+    """`pitloop inbox`: CLI recovery for the planner pull inbox, through the shared PlannerInbox."""
+    from .delegate_jobs import PRIORITIES
+
+    inbox_sub = command.add_subparsers(dest="inbox_action", required=True)
+
+    def recipient(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--project", required=True, help="Project of the request")
+        sub.add_argument("--endpoint", dest="recipient_endpoint", required=True, help="Exact recipient server endpoint")
+        sub.add_argument("--session", dest="recipient_session", required=True, help="Exact recipient session")
+        sub.add_argument("--pane", dest="recipient_pane", required=True, help="Exact recipient pane")
+        sub.add_argument("--generation", dest="recipient_generation", type=int, required=True,
+                         help="Exact recipient generation")
+
+    def identity(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--task-id", default="", help="Task id of the request")
+        sub.add_argument("--attempt-id", type=int, default=1, help="Task attempt of the request (default: 1)")
+        sub.add_argument("--contract-fingerprint", default="", help="Contract fingerprint of the request")
+
+    def fence(sub: argparse.ArgumentParser) -> None:
+        recipient(sub)
+        identity(sub)
+        sub.add_argument("--delivery-id", type=int, required=True, help="Inbox item id")
+        sub.add_argument("--claim-token", required=True, help="Lease token from 'inbox pull'")
+        sub.add_argument("--request-id", required=True, help="Request id of the item")
+
+    def finish(sub: argparse.ArgumentParser) -> None:
+        _add_paths(sub, inherited=True)
+        sub.add_argument("--json", action="store_true", help="Print JSON")
+
+    enqueue = inbox_sub.add_parser("enqueue", help="Queue one request for one exact recipient (refused while background delegation is disabled)")
+    recipient(enqueue)
+    identity(enqueue)
+    enqueue.add_argument("--event-id", required=True, help="Unique event id per recipient")
+    enqueue.add_argument("--request-id", required=True, help="Request id")
+    enqueue.add_argument("--message", required=True, help="Message for the recipient")
+    enqueue.add_argument("--logical-request-key", default=None, help="Key shared by re-sends of one request")
+    enqueue.add_argument("--priority", choices=PRIORITIES, default="routine", help="Delivery priority")
+    enqueue.add_argument("--ttl-sec", type=float, default=3600.0, help="Seconds until the request deadline")
+    enqueue.add_argument("--max-attempts", type=int, default=3, help="Claim attempts allowed")
+    finish(enqueue)
+
+    pull = inbox_sub.add_parser("pull", help="Claim (lease) the next item for this exact recipient; awards no credit")
+    recipient(pull)
+    pull.add_argument("--lease-ttl", type=float, default=300.0, help="Lease length in seconds (default: 300)")
+    pull.add_argument("--confirm-receipt", action="store_true", help="Also confirm receipt under the new lease")
+    finish(pull)
+
+    for action_name, action_help in (
+        ("confirm-receipt", "Confirm that the claimant holds the item (fenced by the live lease)"),
+        ("ack", "Record an acknowledgement after a confirmed receipt; awards no credit"),
+        ("action", "Record the proposed action once per logical request; awards no credit"),
+    ):
+        sub = inbox_sub.add_parser(action_name, help=action_help)
+        fence(sub)
+        if action_name == "action":
+            sub.add_argument("--payload", required=True, help="Proposed action as a JSON object")
+        finish(sub)
+
+    status = inbox_sub.add_parser("status", help="Show items with age and reason (never shows claim tokens)")
+    status.add_argument("--project", default=None, help="Filter to one project")
+    status.add_argument("--delivery-id", type=int, default=None, help="Show one item")
+    finish(status)
+
+    reconcile = inbox_sub.add_parser("reconcile", help="Settle lapsed leases and passed deadlines; never replays")
+    reconcile.add_argument("--project", default=None, help="Filter to one project")
+    finish(reconcile)
+
+
+def _inbox(arguments: argparse.Namespace) -> int:
+    """Run one `pitloop inbox` operation through the shared PlannerInbox service."""
+    from .delegate_jobs import DeliveryRefused, PlannerInbox
+
+    action = arguments.inbox_action
+    as_json = bool(getattr(arguments, "json", False))
+    recipient = {name: getattr(arguments, name) for name in (
+        "project", "recipient_endpoint", "recipient_session", "recipient_pane", "recipient_generation",
+    ) if hasattr(arguments, name)}
+    identity = {name: getattr(arguments, name) for name in ("task_id", "attempt_id", "contract_fingerprint")
+                if hasattr(arguments, name)}
+    try:
+        inbox = PlannerInbox(arguments.db)
+        if action == "enqueue":
+            # External intake: never allow_drain_internal, so a disabled config refuses new requests.
+            result: Any = inbox.enqueue(
+                **recipient, **identity, event_id=arguments.event_id, request_id=arguments.request_id,
+                message=arguments.message, logical_request_key=arguments.logical_request_key,
+                priority=arguments.priority, ttl_sec=arguments.ttl_sec, max_attempts=arguments.max_attempts,
+            )
+        elif action == "pull":
+            result = {"item": inbox.claim(**recipient, lease_ttl=arguments.lease_ttl)}
+            item = result["item"]
+            if item is not None and arguments.confirm_receipt:
+                fence = {"claim_token": item["claim_token"], "request_id": item["request_id"], "task_id": item["task_id"],
+                         "attempt_id": item["attempt_id"], "contract_fingerprint": item["contract_fingerprint"]}
+                result["receipt"] = inbox.confirm_receipt(item["delivery_id"], **recipient, **fence)
+        elif action in ("confirm-receipt", "ack", "action"):
+            fence = {**recipient, **identity, "claim_token": arguments.claim_token, "request_id": arguments.request_id}
+            if action == "confirm-receipt":
+                result = inbox.confirm_receipt(arguments.delivery_id, **fence)
+            elif action == "ack":
+                result = inbox.ack(arguments.delivery_id, **fence)
+            else:
+                try:
+                    payload = json.loads(arguments.payload)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"--payload must be a JSON object: {error}") from error
+                result = inbox.submit_action(arguments.delivery_id, action_payload=payload, **fence)
+        elif action == "status":
+            result = inbox.status(project=arguments.project, delivery_id=arguments.delivery_id)
+        else:
+            result = inbox.reconcile(project=arguments.project)
+    except (DeliveryRefused, ValueError) as refused:
+        reason = refused.reason if isinstance(refused, DeliveryRefused) else str(refused)
+        if as_json:
+            print(json.dumps({"ok": False, "operation": action, "refused": True, "reason": reason}, sort_keys=True))
+        else:
+            print(f"inbox {action} refused: {reason}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps({"ok": True, "operation": action, **(result if isinstance(result, dict) else {})},
+                         sort_keys=True, default=str))
+        return 0
+    if action == "pull":
+        item = result["item"]
+        if item is None:
+            print("inbox: nothing to pull")
+        else:
+            print(f"delivery {item['delivery_id']} ({item['priority']}) request {item['request_id']}; "
+                  f"lease until {item['lease_expires_at']}; claim token {item['claim_token']}")
+            print(item["message"])
+    elif action == "status":
+        print(f"inbox: {result['outstanding']} outstanding of {len(result['items'])}")
+        for item in result["items"]:
+            print(f"  {item['delivery_id']} {item['status']} ({item['reason']}) age {item['age_sec']:.0f}s "
+                  f"request {item['request_id']}{' needs reconciliation' if item['needs_reconciliation'] else ''}")
+    elif action == "reconcile":
+        print("inbox reconcile: " + ", ".join(f"{name}={count}" for name, count in result["counts"].items()))
+        for change in result["changes"]:
+            print(f"  {change['delivery_id']}: {change['from']} -> {change['to']} ({change['reason']})")
+    else:
+        print(f"inbox {action}: ok")
+    return 0
+
+
 def serve_stdio(
     *, db_path: Path | None = None, state_out: Path | None = None, workspace_profile: str | None = None,
 ) -> int:
@@ -9911,6 +10059,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _learn(arguments)
     if arguments.command == "rollover":
         return _rollover(arguments)
+    if arguments.command == "inbox":
+        return _inbox(arguments)
     return _list(arguments)
 
 
