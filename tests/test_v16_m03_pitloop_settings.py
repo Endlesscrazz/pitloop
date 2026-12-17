@@ -1298,5 +1298,101 @@ class SingleAdapterCheckTests(IsolatedCase):
                 self.assertTrue(plan.argv)
 
 
+class VerifierPortOffsetTests(IsolatedCase):
+    """R3: verifier.run_shell_check resolves PORT_OFFSET once; nested CLI calls never see a conflicting pair."""
+
+    COMPUTED = 123
+    SCRIPT = (
+        "import contextlib, io, os, sys\n"
+        "print('PORT_OFFSETS', os.environ.get('PITLOOP_PORT_OFFSET'), os.environ.get('OCX_PORT_OFFSET'),\n"
+        "      os.environ.get('PITLOOP_SETTINGS_MIRRORED') or '-')\n"
+        "from ocx.cli import main\n"
+        "code = 0\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        "    try:\n"
+        "        code = main(['--help'])\n"
+        "    except SystemExit as stop:\n"
+        "        code = stop.code or 0\n"
+        "sys.exit(code)\n"
+    )
+
+    def run_nested(self, **env: str):
+        from ocx import verifier
+        script = self.root / "nested.py"
+        script.write_text(self.SCRIPT, encoding="utf-8")
+        src_dir = str(Path(config.__file__).resolve().parents[1])
+        environment = {"HOME": str(self.root), "PYTHONPATH": src_dir, **env}
+        command = f"{shlex.quote(__import__('sys').executable)} {shlex.quote(str(script))}"
+        with mock.patch.dict(os.environ, environment):
+            return verifier.run_shell_check("nested", command, self.root, port_offset=self.COMPUTED, timeout_sec=60)
+
+    @staticmethod
+    def offsets(result) -> tuple[str, str, str]:
+        line = next(row for row in result.output_excerpt.splitlines() if row.startswith("PORT_OFFSETS"))
+        return tuple(line.split()[1:4])  # type: ignore[return-value]
+
+    def test_a_legacy_only_offset_is_kept_on_both_names_and_the_nested_cli_starts(self) -> None:
+        result = self.run_nested(OCX_PORT_OFFSET="900")
+        self.assertEqual(result.exit_code, 0, result.output_excerpt)
+        self.assertEqual(self.offsets(result)[:2], ("900", "900"))
+        self.assertNotIn("refusing", result.output_excerpt)
+        # The caller supplied the legacy name, so the nested CLI still warns about it (once, no value).
+        self.assertEqual(result.output_excerpt.count("OCX_PORT_OFFSET is deprecated"), 1)
+        self.assertNotIn("900; use", result.output_excerpt)
+
+    def test_a_pitloop_only_offset_is_kept_on_both_names_without_a_warning(self) -> None:
+        result = self.run_nested(PITLOOP_PORT_OFFSET="5500")
+        self.assertEqual(result.exit_code, 0, result.output_excerpt)
+        self.assertEqual(self.offsets(result)[:2], ("5500", "5500"))
+        self.assertNotIn("deprecated", result.output_excerpt)
+        self.assertIn("PORT_OFFSET", self.offsets(result)[2])
+
+    def test_neither_name_set_uses_the_computed_offset_without_a_warning(self) -> None:
+        result = self.run_nested()
+        self.assertEqual(result.exit_code, 0, result.output_excerpt)
+        self.assertEqual(self.offsets(result)[:2], (str(self.COMPUTED), str(self.COMPUTED)))
+        self.assertNotIn("deprecated", result.output_excerpt)
+        self.assertIn("PORT_OFFSET", self.offsets(result)[2])
+
+    def test_equal_caller_names_are_kept_and_the_caller_marker_is_not_widened(self) -> None:
+        result = self.run_nested(PITLOOP_PORT_OFFSET="7000", OCX_PORT_OFFSET="7000")
+        self.assertEqual(result.exit_code, 0, result.output_excerpt)
+        self.assertEqual(self.offsets(result)[:2], ("7000", "7000"))
+        self.assertEqual(self.offsets(result)[2], "-", "the caller supplied both names: no suppression marker is added")
+        self.assertEqual(result.output_excerpt.count("OCX_PORT_OFFSET is deprecated"), 1)
+
+    def test_an_existing_marker_is_extended_not_replaced(self) -> None:
+        result = self.run_nested(PITLOOP_SETTINGS_MIRRORED="DB_PATH", PITLOOP_DB_PATH="/x/y.db", OCX_DB_PATH="/x/y.db")
+        self.assertEqual(result.exit_code, 0, result.output_excerpt)
+        self.assertEqual(self.offsets(result)[2], "DB_PATH,PORT_OFFSET")
+
+    def test_conflicting_caller_names_raise_before_anything_starts(self) -> None:
+        from ocx import verifier
+        runner = mock.Mock()
+        with mock.patch.dict(os.environ, {"PITLOOP_PORT_OFFSET": "5500", "OCX_PORT_OFFSET": "900"}), \
+                mock.patch("subprocess.Popen") as popen:
+            with self.assertRaises(config.SettingConflictError) as caught:
+                verifier.run_shell_check("c", "true", self.root, port_offset=self.COMPUTED, runner=subprocess.run)
+        popen.assert_not_called()
+        runner.assert_not_called()
+        self.assertIn("PITLOOP_PORT_OFFSET", str(caught.exception))
+        self.assertNotIn("5500", str(caught.exception))
+        self.assertNotIn("900", str(caught.exception))
+
+    def test_no_offset_leaves_the_environment_untouched(self) -> None:
+        from ocx import verifier
+        seen: dict[str, str | None] = {}
+
+        def fake_popen(argv, **kwargs):
+            seen.update({name: kwargs["env"].get(name) for name in ("PITLOOP_PORT_OFFSET", "OCX_PORT_OFFSET")})
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            return process
+
+        with mock.patch("subprocess.Popen", side_effect=fake_popen):
+            verifier.run_shell_check("n", "true", self.root)
+        self.assertEqual(seen, {"PITLOOP_PORT_OFFSET": None, "OCX_PORT_OFFSET": None})
+
+
 if __name__ == "__main__":
     unittest.main()
