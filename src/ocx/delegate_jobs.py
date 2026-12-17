@@ -16,10 +16,10 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
-from .config import load_config
+from .config import load_config, setting_disabled
 from .schema import OcxConfig, ensure_delegation_jobs_schema, ensure_planner_delivery_schema
 from .workspace_profiles import get_active_workspace_profile
 
@@ -580,13 +580,19 @@ class PlannerInbox(_Store):
                 logical_request_key: str | None = None, task_id: str = "", attempt_id: int = 1,
                 contract_fingerprint: str = "", role: str = "planner", priority: str = "routine",
                 ttl_sec: float = 3600, max_attempts: int = 3,
-                allow_drain_internal: bool = False) -> dict[str, Any]:
+                allow_drain_internal: bool = False, env: Mapping[str, str] | None = None) -> dict[str, Any]:
         """Store one request for one exact recipient; a repeated identical request is a no-op.
+
+        Raises `DeliveryRefused("planner_notify_disabled")` before any database access when either
+        PITLOOP_DISABLE_PLANNER_NOTIFY or OCX_DISABLE_PLANNER_NOTIFY is on (`env`, default
+        `os.environ`). Nothing is queued, so a caller can never report a queued item.
 
         `logical_request_key` (default: `request_id`) stays the same across re-sends of one request.
         `allow_drain_internal` is only for internal code that completes an already accepted job
         while intake is disabled; never expose it to an external caller.
         """
+        if setting_disabled("DISABLE_PLANNER_NOTIFY", env):
+            raise DeliveryRefused("planner_notify_disabled")
         binding = self._binding(recipient_endpoint, recipient_session, recipient_pane, recipient_generation)
         if priority not in PRIORITIES:
             raise ValueError("invalid delivery priority")

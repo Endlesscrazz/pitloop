@@ -32,6 +32,7 @@ from ocx.critic import resolve_executed_model_id, run_critic_review
 from ocx.schema import CriticReport, OcxConfig
 from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.hooks import HookAction, notify_planner_pane, process_codex_notify, process_hook_stdin
+from tests._isolation import verified_runner
 from tests.test_critic import managed_task, response_payload
 from tests.test_mcp_server import McpTestCase
 from tests.test_phase3_cli import _git, _make_repo
@@ -876,7 +877,8 @@ class PlannerReturnTests(HermeticCase):
 
     def test_stop_hook_prompts_planner_pane(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+        action = process_hook_stdin(
+            self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
         self.assertEqual(action.to_state, "ready_to_merge")
         runner.assert_called_once()
         command = runner.call_args[0][0]
@@ -887,7 +889,7 @@ class PlannerReturnTests(HermeticCase):
     def test_no_session_flag_without_planner_session(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         env = {k: v for k, v in self.ENV.items() if k != "OCX_PLANNER_SESSION"}
-        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=runner)
+        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
         self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
 
     def test_never_self_pings(self) -> None:
@@ -909,16 +911,19 @@ class PlannerReturnTests(HermeticCase):
         for runner in (mock.Mock(side_effect=OSError("no herdr")),
                        mock.Mock(side_effect=subprocess.TimeoutExpired("herdr", 5)),
                        mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "bad pane"))):
-            action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+            action = process_hook_stdin(
+                self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
             self.assertEqual(action.to_state, "ready_to_merge")
         self.assertFalse(notify_planner_pane(
-            HookAction("p", "t", "ready_to_merge", "s", "r", None, None), self.ENV, runner=runner))
+            HookAction("p", "t", "ready_to_merge", "s", "r", None, None), self.ENV,
+            runner=verified_runner(runner)))
 
     def test_only_terminal_states_notify(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         for state, expected in (("running", False), ("reviewing", False), ("needs_you", True), ("failed", True)):
             runner.reset_mock()
-            sent = notify_planner_pane(HookAction("p", "t", state, "s", "why", None, None), self.ENV, runner=runner)
+            sent = notify_planner_pane(
+                HookAction("p", "t", state, "s", "why", None, None), self.ENV, runner=verified_runner(runner))
             self.assertEqual(sent, expected, state)
             self.assertEqual(runner.called, expected, state)
 
@@ -932,7 +937,7 @@ class PlannerReturnTests(HermeticCase):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         action = process_codex_notify(
             json.dumps({"type": "agent-turn-complete"}), env=self.ENV,
-            apply_action=mock.Mock(), notify_runner=runner,
+            apply_action=mock.Mock(), notify_runner=verified_runner(runner),
         )
         self.assertEqual(action.to_state, "ready_to_merge")
         self.assertEqual(runner.call_args[0][0][5], "w1:p2H")

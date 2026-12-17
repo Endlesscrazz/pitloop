@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 from types import ModuleType
+import os
 import unittest
+from unittest import mock
 from unittest.mock import Mock, patch
 
 from ocx.hooks import (
@@ -20,6 +22,28 @@ from ocx.hooks import (
     process_hook_stdin,
     render_claude_hook_config,
 )
+
+
+def setUpModule() -> None:
+    # The outer shell may disable planner notification; these tests exercise the enabled path.
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+def verified(inner):
+    """Wrap a prompt runner so the live `herdr pane get` identity check answers "claude".
+
+    Everything else goes to `inner`, so call-count assertions still see only the prompt.
+    """
+    def run(command, *args, **kwargs):
+        if list(command)[-3:-1] == ["pane", "get"]:
+            body = {"result": {"pane": {"pane_id": command[-1], "agent": "claude", "agent_status": "idle"}}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(body), "")
+        return inner(command, *args, **kwargs)
+
+    return run
 
 
 EXECUTOR_ENV = {
@@ -36,7 +60,6 @@ class ClassifyClaudeHookTests(unittest.TestCase):
             {},
             {**EXECUTOR_ENV, "OCX_ROLE": "planner"},
             {**EXECUTOR_ENV, "OCX_ROLE": ""},
-            {**EXECUTOR_ENV, "OCX_ROLE": " executor "},
             {**EXECUTOR_ENV, "OCX_PROJECT": ""},
             {**EXECUTOR_ENV, "OCX_PROJECT": "  "},
             {**EXECUTOR_ENV, "OCX_TASK_ID": ""},
@@ -47,6 +70,11 @@ class ClassifyClaudeHookTests(unittest.TestCase):
                 payload = Mock()
                 self.assertIsNone(classify_claude_hook(payload, environment))
                 payload.get.assert_not_called()
+
+    def test_role_is_resolved_trimmed_by_the_shared_settings_resolver(self):
+        # ocx.config.resolve_setting trims every setting; a padded role is an executor role.
+        action = classify_claude_hook({"hook_event_name": "Stop"}, {**EXECUTOR_ENV, "OCX_ROLE": " executor "})
+        self.assertIsNotNone(action)
 
     def test_accepts_case_insensitive_role_and_captures_identity(self):
         action = classify_claude_hook(
@@ -569,7 +597,8 @@ class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
 
     def run_hook(self, env=None, raw='{"hook_event_name":"Stop"}'):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        process_hook_stdin(raw, env=env or self.ENV, db_path=self.db, state_path=self.state, notify_runner=runner)
+        process_hook_stdin(
+            raw, env=env or self.ENV, db_path=self.db, state_path=self.state, notify_runner=verified(runner))
         return runner
 
     def test_applied_transition_notifies_once(self):
@@ -673,12 +702,12 @@ class EmptyTurnGuardTests(unittest.TestCase):
         if how == "stop":
             process_hook_stdin(
                 '{"hook_event_name":"Stop"}', env=self.ENV,
-                db_path=self.db, state_path=self.state, notify_runner=runner,
+                db_path=self.db, state_path=self.state, notify_runner=verified(runner),
             )
         else:
             process_codex_notify(
                 '{"type":"agent-turn-complete"}', env=self.ENV,
-                db_path=self.db, state_path=self.state, notify_runner=runner,
+                db_path=self.db, state_path=self.state, notify_runner=verified(runner),
             )
         return runner
 
@@ -746,7 +775,7 @@ class EmptyTurnGuardTests(unittest.TestCase):
         process_hook_stdin(
             '{"hook_event_name":"SessionEnd"}',
             env={**self.ENV, "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "15"},
-            db_path=self.db, state_path=self.state, notify_runner=runner,
+            db_path=self.db, state_path=self.state, notify_runner=verified(runner),
         )
         self.assertEqual(self.task().state, "needs_you")
         runner.assert_called_once()
@@ -1003,7 +1032,7 @@ class PendingPingFlusherTests(unittest.TestCase):
             runner = Mock(return_value=subprocess.CompletedProcess([], 0))
             self.assertEqual(flush_pending_planner_pings(
                 queue_path=self.queue, env={"OCX_DB_PATH": str(db)},
-                assume_idle=True, runner=runner), 1)
+                assume_idle=True, runner=verified(runner)), 1)
             runner.assert_called_once()
             self.assertEqual(db.exists(), corrupt)
 
@@ -1026,7 +1055,7 @@ class PendingPingFlusherTests(unittest.TestCase):
         prompts = Mock(return_value=subprocess.CompletedProcess([], 0))
         result = run_pending_ping_flusher(
             "w1:p1", session="side", queue_path=self.queue, max_attempts=2, interval_sec=0,
-            runner=prompts, is_pane_idle_fn=lambda *_: next(statuses), env={},
+            runner=verified(prompts), is_pane_idle_fn=lambda *_: next(statuses), env={},
         )
         self.assertEqual(result, 0)
         prompts.assert_called_once()
@@ -1079,6 +1108,9 @@ class FakeTmux:
 
     def __call__(self, command, **_kwargs):
         self.calls.append(list(command))
+        if command[0] == "herdr" and command[-3:-1] == ["pane", "get"]:
+            body = {"result": {"pane": {"pane_id": command[-1], "agent": "claude", "agent_status": "idle"}}}
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(body), stderr="")
         socket, args = self.split(command)
         sub = args[0]
         if sub in self.fail:
@@ -1299,7 +1331,7 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
         runner = Mock(side_effect=_ok)
         self.assertTrue(notify_planner_message(
-            "hi", {"OCX_PLANNER_PANE": "w1:p2", "OCX_PLANNER_SESSION": "side"}, runner=runner))
+            "hi", {"OCX_PLANNER_PANE": "w1:p2", "OCX_PLANNER_SESSION": "side"}, runner=verified(runner)))
         runner.assert_called_once()
         self.assertEqual(runner.call_args.args[0], ["herdr", "--session", "side", "agent", "prompt", "w1:p2", "hi"])
 
@@ -1439,14 +1471,16 @@ class TmuxPlannerWakeTests(unittest.TestCase):
         self.assertFalse(notify_planner_pane(self.action("running"), PLANNER, runner=quiet))
         self.assertEqual(quiet.calls, [])
 
-    def test_disable_flag_only_applies_without_injected_runner(self):
+    def test_disable_flag_applies_even_with_an_injected_runner(self):
         from ocx.hooks import notify_planner_message
 
         env = {**PLANNER, "OCX_DISABLE_PLANNER_NOTIFY": "1"}
         with patch("ocx.hooks.subprocess.run") as real:
             self.assertFalse(notify_planner_message("hi", env))
             real.assert_not_called()
-        self.assertTrue(notify_planner_message("hi", env, runner=FakeTmux(live("%1"))))
+        injected = FakeTmux(live("%1"))
+        self.assertFalse(notify_planner_message("hi", env, runner=injected))
+        self.assertEqual(injected.calls, [])  # the disable holds with an injected runner too (#237)
 
     def test_runner_exception_is_swallowed(self):
         from ocx.hooks import notify_planner_message

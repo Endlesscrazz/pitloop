@@ -45,6 +45,44 @@ ISOLATED_PATH_VARS = (
 QUEUE_FILENAME = hooks._PENDING_PING_FILENAME
 
 
+def pane_get_body(pane: str, status: str = "idle", agent: str = "claude") -> dict[str, Any]:
+    """The `herdr pane get <pane>` answer exactly as the real producer shapes it (verified live).
+
+    There is no `session` and no `role` field; `terminal_id` and `agent_session` identify the agent.
+    """
+    return {
+        "id": "cli:pane:get",
+        "result": {
+            "pane": {
+                "agent": agent,
+                "agent_session": {"agent": agent, "kind": "id", "source": f"herdr:{agent}", "value": "sess-1"},
+                "agent_status": status,
+                "cwd": "/tmp",
+                "label": "planner",
+                "pane_id": pane,
+                "tab_id": "w1:t1",
+                "terminal_id": "term_1",
+                "workspace_id": "w1",
+            },
+            "type": "pane_info",
+        },
+    }
+
+
+def verified_runner(inner: Any, status: str = "idle") -> Any:
+    """Wrap a prompt runner so the live `pane get` identity check gets a producer-shaped answer.
+
+    Everything else goes to `inner`, so the call-count and argument assertions still see only the prompt.
+    """
+    def run(command: Any, *args: Any, **keywords: Any) -> Any:
+        argv = [os.fsdecode(part) for part in command]
+        if argv[-3:-1] == ["pane", "get"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(pane_get_body(argv[-1], status)), "")
+        return inner(command, *args, **keywords)
+
+    return run
+
+
 class OutboundTransportViolation(Exception):
     """An unexpected herdr/tmux call, flusher spawn or queue write (also recorded for teardown)."""
 
@@ -129,8 +167,7 @@ class NotifyTransport:
             words = words[2:]
         if len(words) == 3 and words[:2] == ["pane", "get"] and words[2] in self.recipients:
             pane = words[2]
-            body = {"result": {"pane": {"pane_id": pane, "agent_status": self.recipients[pane]}}}
-            return self._answer(argv, 0, json.dumps(body))
+            return self._answer(argv, 0, json.dumps(pane_get_body(pane, self.recipients[pane])))
         if len(words) == 4 and words[:2] == ["agent", "prompt"] and words[2] in self.recipients:
             self.deliveries.append({"transport": "herdr", "pane": words[2], "message": words[3]})
             return self._answer(argv)

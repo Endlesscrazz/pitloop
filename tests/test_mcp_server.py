@@ -38,6 +38,18 @@ GIT_ENV = {
 }
 
 
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+
 def git(cwd: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,

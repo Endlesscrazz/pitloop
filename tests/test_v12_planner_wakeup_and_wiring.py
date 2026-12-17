@@ -32,6 +32,27 @@ from tests._pitloop_shim import install_pitloop_shim_for_module
 def setUpModule() -> None:
     # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
     install_pitloop_shim_for_module()
+    # The outer shell may disable planner notification; these tests exercise the enabled path.
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+
+def verified(inner):
+    """Wrap a prompt runner so the live `herdr pane get` identity check answers "claude".
+
+    Everything else goes to `inner`, so call-count assertions still see only the prompt.
+    """
+    def run(command, *args, **kwargs):
+        if list(command)[-3:-1] == ["pane", "get"]:
+            body = {"result": {"pane": {"pane_id": command[-1], "agent": "claude", "agent_status": "idle"}}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(body), "")
+        return inner(command, *args, **kwargs)
+
+    return run
+
 
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -218,7 +239,8 @@ class StopHookFallbackTests(unittest.TestCase):
     def stop(self, env: dict[str, str]) -> Mock:
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         process_hook_stdin(
-            '{"hook_event_name":"Stop"}', env=env, db_path=self.db, state_path=self.state, notify_runner=runner)
+            '{"hook_event_name":"Stop"}', env=env, db_path=self.db, state_path=self.state,
+            notify_runner=verified(runner))
         return runner
 
     def test_persisted_owner_is_used_when_env_address_is_absent(self) -> None:
@@ -245,7 +267,7 @@ class StopHookFallbackTests(unittest.TestCase):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         action = HookAction("p", "t", "ready_to_merge", "s", "done", None, None)
         self.assertTrue(notify_planner_pane(
-            action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("w1:p2H", "")))
+            action, {"HERDR_PANE_ID": "w1:p5"}, runner=verified(runner), fallback_owner=("w1:p2H", "")))
         self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
         self.assertFalse(notify_planner_pane(action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("", "")))
 
@@ -255,6 +277,16 @@ class VerdictWakeupTests(unittest.TestCase):
         project="proj", task_id="t1", round_num=2, verdict="approve", blockers=0, notes=3,
         to_state="ready_to_merge", planner_pane="p-9", planner_session="sess",
     )
+
+    def setUp(self) -> None:
+        # A queued ping for an unknown task counts as stale when a profile database exists, so the
+        # lookup is pointed at a database that does not exist (hermetic: never the real profile DB).
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.absent_db = str(Path(directory.name) / "absent.db")
+        patcher = patch.dict(os.environ, {"OCX_DB_PATH": self.absent_db})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     class Runner:
         """Records herdr calls; answers 'pane get' with a configurable agent status."""
@@ -268,7 +300,8 @@ class VerdictWakeupTests(unittest.TestCase):
             if "pane" in command and "get" in command:
                 out = self.get_stdout
                 if out is None:
-                    out = json.dumps({"result": {"pane": {"pane_id": "p-9", "agent_status": self.status}}})
+                    out = json.dumps({"result": {"pane": {
+                        "pane_id": command[-1], "agent": "claude", "agent_status": self.status}}})
                 return subprocess.CompletedProcess(command, self.get_returncode, out, "")
             return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -303,15 +336,17 @@ class VerdictWakeupTests(unittest.TestCase):
 
     def test_default_idle_probe_uses_herdr_pane_get(self) -> None:
         for status, expected in (("idle", True), ("done", True), ("working", False), ("blocked", False)):
-            probe = self.Runner(status=status)  # answers 'pane get'; the prompt goes to its own runner
-            prompt_runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-            with patch("ocx.hooks.subprocess.run", probe):
-                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=prompt_runner)
+            # One live `pane get` answers both the recipient check and the idle check (no second call).
+            probe = self.Runner(status=status)
+            with patch("ocx.hooks.subprocess.run", Mock(side_effect=AssertionError("global run"))):
+                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=probe)
             self.assertEqual(sent, expected, status)
-            self.assertEqual(probe.calls, [["herdr", "--session", "sess", "pane", "get", "p-9"]])
-            self.assertEqual(prompt_runner.call_count, 1 if expected else 0)
+            self.assertEqual(
+                [call for call in probe.calls if call[-3:-1] == ["pane", "get"]],
+                [["herdr", "--session", "sess", "pane", "get", "p-9"]])
+            self.assertEqual(len(probe.prompts()), 1 if expected else 0)
             if expected:
-                self.assertEqual(prompt_runner.call_args[0][0][3:6], ["agent", "prompt", "p-9"])
+                self.assertEqual(probe.prompts()[0][3:6], ["agent", "prompt", "p-9"])
 
     def test_default_idle_probe_is_false_on_error_or_garbage(self) -> None:
         self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_returncode=1)))
@@ -382,6 +417,7 @@ class VerdictWakeupTests(unittest.TestCase):
                 "HERDR_PANE_ID": "p-9",
                 "HERDR_SESSION": "sess",
                 "OCX_STATE_PATH": str(state),
+                "OCX_DB_PATH": self.absent_db,
             }
             runner = self.Runner()
             self.assertFalse(notify_planner_review_verdict(
@@ -392,6 +428,9 @@ class VerdictWakeupTests(unittest.TestCase):
             delivered_cmds: list[list[str]] = []
 
             def fake_run(cmd, **kwargs):
+                if cmd and cmd[0] == "herdr" and cmd[-3:-1] == ["pane", "get"]:
+                    body = {"result": {"pane": {"pane_id": cmd[-1], "agent": "claude"}}}
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
                 if cmd and cmd[0] == "herdr":
                     delivered_cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -601,7 +640,7 @@ class CliReviewWakeupTests(GitCliBase):
     def test_real_notify_sends_exactly_one_prompt_to_other_pane(self) -> None:
         self.set_owner("w1:p2H", "side")
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        with patch("ocx.hooks.subprocess.run", herdr_only(sent)), \
+        with patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
                 patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
             code, _, error = self.review(self.APPROVE)
         self.assertEqual(code, 0, error)
@@ -720,7 +759,7 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         # Stop hook inside the executor pane (no OCX_PLANNER_PANE in its env).
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         process_hook_stdin(
-            '{"hook_event_name":"Stop"}', db_path=self.db, state_path=self.state, notify_runner=sent,
+            '{"hook_event_name":"Stop"}', db_path=self.db, state_path=self.state, notify_runner=verified(sent),
             env={"OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
                  "HERDR_PANE_ID": self.EXECUTOR, "OCX_DISABLE_AUTO_SYNC": "1"},
         )

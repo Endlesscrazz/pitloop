@@ -45,7 +45,7 @@ args = sys.argv[1:]
 if "prompt" in args:
     with Path({str(self.prompts)!r}).open("a") as stream:
         stream.write(json.dumps(args) + "\\n")
-print(json.dumps({{"agent_status": "idle"}}))
+print(json.dumps({{"id": "cli:pane:get", "result": {{"pane": {{"agent": "claude", "agent_session": {{"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "sess-1"}}, "agent_status": "idle", "cwd": "/tmp", "label": "planner", "pane_id": args[-1], "tab_id": "w1:t1", "terminal_id": "term_1", "workspace_id": "w1"}}, "type": "pane_info"}}}}))
 ''')
         herdr.chmod(0o755)
         launcher = self.bin / "pitloop"

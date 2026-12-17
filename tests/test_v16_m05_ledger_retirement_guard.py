@@ -36,6 +36,18 @@ LOCK_FREE_WHEN_CURRENT = (
 )
 
 
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+
 def _construct(factory):
     """Run a constructor that opens its own connection, but hand it the pre-opened one."""
     def call(connection):
