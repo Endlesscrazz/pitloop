@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import tempfile
 import tomllib
+from typing import Any
 
+from .config import SETTINGS, canonical_setting_value, check_settings, resolve_setting, setting_disabled
 from .schema import ExecutorKind, LaunchPlan, TaskContract
 from .sandbox_browser import (
     attach_sandbox_browser_note, codex_browser_mcp_configured, effective_executor_mcp_allowlist,
@@ -114,9 +116,9 @@ NON_SECRET_CLI_ENV_DEFAULTS = {
 
 def _inherited_planner(source: Mapping[str, str]) -> tuple[str, str]:
     """Return (pane, session): an inherited planner address wins over the local pane."""
-    existing = (source.get("OCX_PLANNER_PANE") or "").strip()
+    existing = (resolve_setting("PLANNER_PANE", source, warn=False) or "").strip()
     if existing:
-        return existing, (source.get("OCX_PLANNER_SESSION") or "").strip()
+        return existing, (resolve_setting("PLANNER_SESSION", source, warn=False) or "").strip()
     return (source.get("HERDR_PANE_ID") or "").strip(), (source.get("HERDR_SESSION") or "").strip()
 
 
@@ -128,6 +130,16 @@ def _restricted_planner_kwargs(restricted: bool, base_env: Mapping[str, str] | N
     if not pane:
         return {}
     return {"planner_pane_id": pane, "planner_session": session}
+
+
+# Settings that belong to one task or planner address. A worker never inherits them under either
+# name: the launch writes its own values (so a parent PITLOOP_TASK_ID cannot meet a child OCX_TASK_ID).
+_TASK_OWNED_SETTINGS = ("ROLE", "PROJECT", "TASK_ID", "TIER", "ATTEMPT_ID", "PLANNER_PANE", "PLANNER_SESSION")
+# Every other setting is global: it describes the machine or the policy, not one task. The notify
+# disable has its own safety-wins rule in build_worker_env.
+_GLOBAL_SETTINGS = tuple(
+    suffix for suffix in SETTINGS if suffix not in _TASK_OWNED_SETTINGS and suffix != "DISABLE_PLANNER_NOTIFY"
+)
 
 
 def _attempt_marker(value: object) -> str:
@@ -157,6 +169,23 @@ def build_worker_env(
     the active attempt (default "1" for legacy contracts); an inherited value never leaks.
     """
     source = os.environ if base_env is None else base_env
+    # One pure check first, before any filtering: a conflicting pair stops the launch here.
+    check_settings(source)
+    notify_disabled = setting_disabled("DISABLE_PLANNER_NOTIFY", source, warn=False)
+    # Resolve the global settings under either name now, because filtering drops every legacy OCX_*
+    # name. A db/state path the caller passes explicitly replaces its own inherited value.
+    inherited_globals: dict[str, str] = {}
+    for suffix in _GLOBAL_SETTINGS:
+        if (suffix == "DB_PATH" and db_path is not None) or (suffix == "STATE_PATH" and state_path is not None):
+            continue
+        value = resolve_setting(suffix, source, warn=False)
+        if value is not None:  # a path_list "" (the empty list) is a value
+            inherited_globals[suffix] = canonical_setting_value(suffix, value)  # toggles as "1"/"0"
+    rebound = {"PITLOOP_" + suffix for suffix in _TASK_OWNED_SETTINGS}
+    if db_path is not None:
+        rebound.add("PITLOOP_DB_PATH")
+    if state_path is not None:
+        rebound.add("PITLOOP_STATE_PATH")
     if scrub:
         worker_env = {
             name: value
@@ -174,8 +203,24 @@ def build_worker_env(
     else:
         worker_env = {
             name: value for name, value in source.items()
-            if not name.startswith("OCX_")
+            if not name.startswith("OCX_") and name not in rebound
         }
+    if not scrub:
+        # One resolved value under both names, so a legacy-only and a native-only launch give the
+        # worker the same configuration. A scrubbed launch keeps its allowlist and carries none.
+        for suffix, value in inherited_globals.items():
+            worker_env["PITLOOP_" + suffix] = value
+            if suffix not in ("DB_PATH", "STATE_PATH"):
+                # tests/test_adapters.py pins that no inherited OCX_DB_PATH / OCX_STATE_PATH rides along;
+                # those two reach the worker under the PITLOOP_ name, and the child's main() mirrors
+                # the legacy name from it.
+                worker_env["OCX_" + suffix] = value
+        worker_env.pop("PITLOOP_SETTINGS_MIRRORED", None)
+        if inherited_globals:
+            worker_env["PITLOOP_SETTINGS_MIRRORED"] = ",".join(sorted(inherited_globals))
+    if notify_disabled:
+        # Suppression survives the launch (even a scrubbed one) under both names.
+        worker_env["OCX_DISABLE_PLANNER_NOTIFY"] = worker_env["PITLOOP_DISABLE_PLANNER_NOTIFY"] = "1"
     worker_env.update({
         "OCX_ROLE": "executor",
         "OCX_PROJECT": contract.project,
@@ -239,8 +284,25 @@ class HarnessAdapter(ABC):
         """Like sends_model, for the template a (possibly --restricted) launch selects."""
         return self.sends_model
 
-    @abstractmethod
     def build_launch_plan(
+        self,
+        contract: TaskContract,
+        *,
+        prompt_text: str,
+        base_env: Mapping[str, str] | None = None,
+        **options: Any,
+    ) -> LaunchPlan:
+        """Return the command, environment, and working directory.
+
+        Template method: settings are checked ONCE here, before any adapter work (some adapters
+        run git in a subprocess when restricted). A conflicting PITLOOP_*/OCX_* pair raises
+        SettingConflictError with no subprocess started. Adapters implement _build_launch_plan.
+        """
+        check_settings(os.environ if base_env is None else base_env)
+        return self._build_launch_plan(contract, prompt_text=prompt_text, base_env=base_env, **options)
+
+    @abstractmethod
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -254,7 +316,7 @@ class HarnessAdapter(ABC):
         attempt_id: int = 1,
         browser_mcp_server: str = "",
     ) -> LaunchPlan:
-        """Return the command, environment, and working directory."""
+        """Adapter-specific launch plan (called by build_launch_plan after the settings check)."""
         raise NotImplementedError
 
 
@@ -270,7 +332,7 @@ class ClaudeAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -328,7 +390,7 @@ class CodexAdapter(HarnessAdapter):
     kind: ExecutorKind = "codex"
     default_model = DEFAULT_CODEX_MODEL
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -407,7 +469,7 @@ class AgyAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -466,7 +528,7 @@ class GeminiAdapter(HarnessAdapter):
     def default_model(self) -> str:
         return self._default_model
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,
@@ -533,7 +595,7 @@ class CustomHarnessAdapter(HarnessAdapter):
         # A --restricted launch selects restricted_argv_template, which may omit {model}.
         return template_sends_model(self._spec, restricted=restricted)
 
-    def build_launch_plan(
+    def _build_launch_plan(
         self,
         contract: TaskContract,
         *,

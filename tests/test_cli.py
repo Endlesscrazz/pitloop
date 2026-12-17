@@ -389,16 +389,19 @@ class InsightsCliTests(unittest.TestCase):
         home.mkdir()
         environment = patch.dict(os.environ, {
             "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
-            "OCX_DB_PATH": str(self.root / "tasks.db"),
-            "OCX_STATE_PATH": str(self.root / "state.json"),
-            "OCX_CLAUDE_PROJECTS_DIR": str(self.root / "claude"),
-            "OCX_CODEX_SESSIONS_DIRS": str(self.root / "codex"),
-            "OCX_GEMINI_DIRS": "", "OCX_DISABLE_AUTO_SYNC": "0",
+            "PITLOOP_DB_PATH": str(self.root / "tasks.db"),  # the Pitloop names: no legacy-name warning on stderr
+            "PITLOOP_STATE_PATH": str(self.root / "state.json"),
+            "PITLOOP_CLAUDE_PROJECTS_DIR": str(self.root / "claude"),  # the Pitloop names: no legacy warning on stderr
+            "PITLOOP_CODEX_SESSIONS_DIRS": str(self.root / "codex"),
+            "PITLOOP_GEMINI_DIRS": "", "PITLOOP_DISABLE_AUTO_SYNC": "0",
             "PITLOOP_PROFILES_PATH": str(self.root / "profiles.toml"),
             "PITLOOP_PROFILE": "",
         })
         environment.start()
         self.addCleanup(environment.stop)
+        for legacy in ("OCX_DB_PATH", "OCX_STATE_PATH", "OCX_DISABLE_AUTO_SYNC", "OCX_CLAUDE_PROJECTS_DIR",
+                       "OCX_CODEX_SESSIONS_DIRS", "OCX_GEMINI_DIRS"):  # never meet an ambient legacy name
+            os.environ.pop(legacy, None)
 
     def invoke(self, *arguments):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -438,7 +441,7 @@ class InsightsCliTests(unittest.TestCase):
             sync.reset_mock()
             self.assertEqual(self.invoke("--no-sync", "--json")[0], 0)
             sync.assert_not_called()
-            with patch.dict(os.environ, {"OCX_DISABLE_AUTO_SYNC": "1"}):
+            with patch.dict(os.environ, {"PITLOOP_DISABLE_AUTO_SYNC": "1"}):
                 self.assertEqual(self.invoke("--json")[0], 0)
             sync.assert_not_called()
         (self.root / "claude").rmdir()

@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from ocx.config import resolve_setting
 from ocx.schema import BudgetSpec, BudgetStatus
 from ocx.state_machine import TaskStateMachine
 
@@ -152,13 +153,14 @@ def sync_budget_tokens(
     gemini_dirs: Any | None = None,
     max_age_days: int = 2,
 ) -> None:
-    import os
     import sys
     from .tokens import sync_token_logs
 
-    env_claude = os.environ.get("OCX_CLAUDE_PROJECTS_DIR")
-    env_codex = os.environ.get("OCX_CODEX_SESSIONS_DIR")
-    env_gemini = os.environ.get("OCX_GEMINI_DIRS")
+    # One resolver (PITLOOP_* preferred, OCX_* accepted, a conflicting pair refused). Resolve all
+    # three before any sync starts. GEMINI_DIRS "" is an explicit empty list and stays one.
+    env_claude = resolve_setting("CLAUDE_PROJECTS_DIR")
+    env_codex = resolve_setting("CODEX_SESSIONS_DIR")
+    env_gemini = resolve_setting("GEMINI_DIRS")
     c_dir = claude_projects_dir if claude_projects_dir is not None else (Path(env_claude) if env_claude else None)
     x_dir = codex_sessions_dir if codex_sessions_dir is not None else (Path(env_codex) if env_codex else None)
     g_dir = gemini_dirs if gemini_dirs is not None else (

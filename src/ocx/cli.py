@@ -93,6 +93,8 @@ from .otel import (
     render_ascii_waterfall,
 )
 from .config import (
+    SettingConflictError, apply_setting_compat, resolve_setting, restore_setting_compat, setting_disabled,
+    worker_setting_env,
     default_config_path, load_config, resolve_project_config, resolve_project_defaults, resolve_project_receipts_dir,
     resolve_project_port_config, resolve_project_review_spec, save_default_config,
 )
@@ -364,9 +366,9 @@ def _persist_planner_owner(
         pass
     try:
         pane, session = planner_owner_from_env()  # OCX_PLANNER_* first, then HERDR_*
-        if not (os.environ.get("OCX_PLANNER_PANE") or "").strip():
+        if not (resolve_setting("PLANNER_PANE") or "").strip():
             in_executor = (
-                (os.environ.get("OCX_ROLE") or "").strip() == "executor"
+                (resolve_setting("ROLE") or "").strip() == "executor"
                 or (backend or "") == "inplace"
                 or (pane and pane == executor_pane)
             )
@@ -2347,7 +2349,7 @@ def _update(arguments: argparse.Namespace) -> int:
 
     actor = (
         getattr(arguments, "actor", None)
-        or os.environ.get("OCX_ACTOR")
+        or resolve_setting("ACTOR")
         or os.environ.get("HERDR_PANE_ID")
         or "cli"
     ).strip()
@@ -3045,19 +3047,25 @@ def _run(arguments: argparse.Namespace) -> int:
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
         # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
-        explicit_pane = (os.environ.get("OCX_PLANNER_PANE") or "").strip()
+        explicit_pane = (resolve_setting("PLANNER_PANE") or "").strip()
         if saved_owner[0] and not explicit_pane:
-            plan.env["OCX_PLANNER_PANE"] = saved_owner[0]
-            if saved_owner[1]:
-                plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
-            else:
-                plan.env.pop("OCX_PLANNER_SESSION", None)
+            for prefix in ("OCX_", "PITLOOP_"):  # one value under both names, never two
+                plan.env[prefix + "PLANNER_PANE"] = saved_owner[0]
+                if saved_owner[1]:
+                    plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+                else:
+                    plan.env.pop(prefix + "PLANNER_SESSION", None)
         elif (
             explicit_pane.startswith("%") and saved_owner[0] == explicit_pane and saved_owner[1]
-            and not (os.environ.get("OCX_PLANNER_SESSION") or "").strip()
+            and not (resolve_setting("PLANNER_SESSION") or "").strip()
         ):
             # An explicit tmux pane without a server: the planner's own socket completes it.
-            plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
+            for prefix in ("OCX_", "PITLOOP_"):
+                plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+
+        # The worker gets every setting under both names with one value (never a conflicting pair);
+        # a conflict was already refused at startup, before any claim or launch.
+        plan.env.update(worker_setting_env(plan.env))
 
         if run_override_note and not arguments.json:
             print(f"override active: {run_override_note}")
@@ -3187,7 +3195,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
-            raw_cfg = getattr(arguments, "config_path", None) or (os.environ.get("OCX_CONFIG_PATH") or "").strip() or None
+            raw_cfg = getattr(arguments, "config_path", None) or (resolve_setting("CONFIG_PATH") or "").strip() or None
             effective_config_path = Path(os.path.abspath(os.path.expanduser(str(raw_cfg)))) if raw_cfg is not None else None
             reserved_panes = {
                 t.herdr_pane_id for t in machine.list_tasks(include_archived=False)
@@ -6123,7 +6131,7 @@ def _passive_telemetry(connection: sqlite3.Connection, command: str, operation: 
 
 
 def _auto_sync_tokens(connection: sqlite3.Connection) -> None:
-    if os.environ.get("OCX_DISABLE_AUTO_SYNC") == "1":
+    if setting_disabled("DISABLE_AUTO_SYNC"):
         return
     roots = [default_claude_projects_dir(), *default_codex_sessions_dirs(), *default_gemini_dirs()]
     if any(root.is_dir() for root in roots):
@@ -6261,8 +6269,8 @@ def _bulk_read(arguments: argparse.Namespace) -> int:
             summary_tokens=result["summary_tokens"],
             tokens_saved=result["tokens_saved"],
             duration_ms=result["duration_ms"],
-            project=arguments.project or os.environ.get("OCX_PROJECT"),
-            task_id=arguments.task_id or os.environ.get("OCX_TASK_ID"),
+            project=arguments.project or resolve_setting("PROJECT"),
+            task_id=arguments.task_id or resolve_setting("TASK_ID"),
         )
         machine.connection.commit()
         machine.publish_state()
@@ -6336,7 +6344,7 @@ def _lock(arguments: argparse.Namespace) -> int:
 def _shunt_guard(arguments: argparse.Namespace) -> int:
     cfg = load_config(arguments.config_path)
     min_lines = arguments.min_lines if arguments.min_lines is not None else int(
-        os.environ.get("OCX_SHUNT_MIN_LINES", cfg.shunt_min_lines)
+        resolve_setting("SHUNT_MIN_LINES") or cfg.shunt_min_lines
     )
     raw = sys.stdin.read()
     try:
@@ -6357,8 +6365,8 @@ def _shunt_guard(arguments: argparse.Namespace) -> int:
             tool_name=decision.tool_name,
             file_path=decision.file_path,
             line_count=decision.line_count,
-            project=os.environ.get("OCX_PROJECT"),
-            task_id=os.environ.get("OCX_TASK_ID"),
+            project=resolve_setting("PROJECT"),
+            task_id=resolve_setting("TASK_ID"),
         )
         machine.connection.commit()
     if arguments.json:
@@ -10222,9 +10230,47 @@ def _record_legacy_alias_parser_exit(alias: str, parser: argparse.ArgumentParser
     _record_legacy_alias_use(alias, route, data_dir)
 
 
+_HOOK_COMMANDS = frozenset({"hook", "hook-event", "codex-notify"})
+_GLOBAL_VALUE_OPTIONS = frozenset({"--logs-dir", "--db", "--state-out", "-P", "--workspace-profile", "--profile"})
+
+
+def _invoked_hook_command(argv: list[str]) -> bool:
+    """True when the first subcommand in argv is an installed hook command.
+
+    Global options may come first; the ones that take a value consume the next token, so a value
+    that happens to be spelled like a hook command is not mistaken for the subcommand.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return index + 1 < len(argv) and argv[index + 1] in _HOOK_COMMANDS
+        if token.startswith("-"):
+            index += 2 if token in _GLOBAL_VALUE_OPTIONS else 1
+            continue
+        return token in _HOOK_COMMANDS
+    return False
+
+
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     """Run one OCX/Pitloop command and return its process exit code."""
     legacy_alias = _invoked_legacy_alias(prog)
+    try:
+        # Refuse a conflicting PITLOOP_*/OCX_* pair before the parser reads a default path or
+        # anything opens a store; PITLOOP_*-only settings are mirrored for legacy-only readers.
+        undo = apply_setting_compat()
+    except SettingConflictError as conflict:
+        print(f"pitloop: {conflict}", file=sys.stderr)
+        # Stderr only, no file written. A hook must never block the agent: it refuses to act and
+        # exits cleanly; every other command exits 2.
+        return 0 if _invoked_hook_command(list(sys.argv[1:] if argv is None else argv)) else 2
+    try:
+        return _main_after_compat(argv, prog, legacy_alias)
+    finally:
+        restore_setting_compat(undo)  # the mirror lives for this command only
+
+
+def _main_after_compat(argv: list[str] | None, prog: str | None, legacy_alias: Any) -> int:
     parser = _parser(prog=prog)
     try:
         arguments = parser.parse_args(argv)

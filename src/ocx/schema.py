@@ -56,8 +56,15 @@ DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "ocx"
 DEFAULT_LOGS_DIR = Path.home() / ".claude" / "logs"
 
 
+def _setting(suffix: str) -> str | None:
+    """Unified PITLOOP_<suffix> / OCX_<suffix> lookup (refuses a conflicting pair)."""
+    from ocx.config import resolve_setting
+
+    return resolve_setting(suffix)
+
+
 def default_db_path() -> Path:
-    env_val = os.environ.get("OCX_DB_PATH")
+    env_val = _setting("DB_PATH")
     if env_val:
         return Path(env_val).expanduser()
     profile = get_active_workspace_profile()
@@ -65,7 +72,7 @@ def default_db_path() -> Path:
 
 
 def default_state_path() -> Path:
-    env_val = os.environ.get("OCX_STATE_PATH")
+    env_val = _setting("STATE_PATH")
     if env_val:
         return Path(env_val).expanduser()
     profile = get_active_workspace_profile()
@@ -73,7 +80,7 @@ def default_state_path() -> Path:
 
 
 def default_logs_dir() -> Path:
-    env_val = os.environ.get("OCX_LOGS_DIR")
+    env_val = _setting("LOGS_DIR")
     return Path(env_val).expanduser() if env_val else DEFAULT_LOGS_DIR
 
 
@@ -1275,7 +1282,7 @@ CREATE INDEX IF NOT EXISTS idx_task_lessons_lesson ON task_lessons(lesson_id, at
 
 
 def default_diagnostics_path() -> Path:
-    env_val = os.environ.get("OCX_DIAGNOSTICS_PATH")
+    env_val = _setting("DIAGNOSTICS_PATH")
     if env_val:
         return Path(env_val).expanduser()
     profile = get_active_workspace_profile()
@@ -1297,9 +1304,12 @@ def record_diagnostic(
     import json
 
     import sys
-    if diagnostics_path is None and not os.environ.get("OCX_DIAGNOSTICS_PATH") and "unittest" in sys.modules:
-        return
-    target = diagnostics_path if diagnostics_path is not None else default_diagnostics_path()
+    try:
+        if diagnostics_path is None and not _setting("DIAGNOSTICS_PATH") and "unittest" in sys.modules:
+            return
+        target = diagnostics_path if diagnostics_path is not None else default_diagnostics_path()
+    except ValueError:
+        return  # conflicting PITLOOP_/OCX_ diagnostics paths: write nowhere
     row: dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "kind": kind,

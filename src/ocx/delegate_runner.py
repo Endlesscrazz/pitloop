@@ -245,12 +245,24 @@ def build_delegate_env(base_env: Mapping[str, str] | None = None, *, cwd: Path |
     """Build a fresh worker environment without parent task or session identity."""
     from .workspace_profiles import worker_profile_env
 
+    from .adapters import _TASK_OWNED_SETTINGS
+    from .config import SETTINGS, worker_setting_env
+
     source = os.environ if base_env is None else base_env
-    worker = {key: value for key, value in source.items() if not key.startswith("OCX_")
-              and key not in ("HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_PROJECT_DIR")}
+    # One value per setting under both names (a conflicting pair raises here, before any launch).
+    resolved = worker_setting_env(source)
+    task_owned = {prefix + suffix for suffix in _TASK_OWNED_SETTINGS for prefix in ("PITLOOP_", "OCX_")}
+    # Dropped: the parent's task identity under either name, the mirror marker (rebuilt below),
+    # every unregistered OCX_* name, and the parent's pane and session identity.
+    worker = {
+        key: value for key, value in resolved.items()
+        if key not in task_owned and key != "PITLOOP_SETTINGS_MIRRORED"
+        and not (key.startswith("OCX_") and key[len("OCX_"):] not in SETTINGS)
+        and key not in ("HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_PROJECT_DIR")
+    }
     worker.update(worker_profile_env(source))
-    worker.update(OCX_ROLE="delegate", PITLOOP_WORKER_PURPOSE="delegate")
-    return worker
+    worker.update(PITLOOP_ROLE="delegate", OCX_ROLE="delegate", PITLOOP_WORKER_PURPOSE="delegate")
+    return worker_setting_env(worker)  # lists the names filled in for legacy readers in the mirror marker
 
 
 def run_delegation(

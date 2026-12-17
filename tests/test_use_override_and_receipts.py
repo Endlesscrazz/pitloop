@@ -26,6 +26,7 @@ from ocx.active_override import (
 )
 from ocx.adapters import ClaudeAdapter, build_worker_env
 from ocx.backends import ExecutorPoolBackend
+from ocx.config import SETTINGS
 from ocx.contracts import TaskContract
 from ocx.critic import resolve_executed_model_id, run_critic_review
 from ocx.schema import CriticReport, OcxConfig
@@ -135,6 +136,29 @@ class ActiveOverrideTests(HermeticCase):
         self.assertEqual(code, 0)
         self.assertIsNone(json.loads(out)["active_override"])
         self.assertIsNone(load_active_override())
+
+    def test_pitloop_override_path_name_is_honored_and_conflict_refuses(self) -> None:
+        new_path = self.root / "pitloop-override.json"
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OCX_ACTIVE_OVERRIDE_PATH")
+            os.environ["PITLOOP_ACTIVE_OVERRIDE_PATH"] = str(new_path)
+            code, _, err = self.run_cli(["use", "codex"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue(new_path.is_file())
+            self.assertFalse(self.override_path.exists())
+        # Equal values under both names are accepted (the legacy name only warns).
+        with mock.patch.dict(os.environ, {"PITLOOP_ACTIVE_OVERRIDE_PATH": str(self.override_path)}):
+            code, _, err = self.run_cli(["use", "agy"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue(self.override_path.is_file())
+        # Different values refuse before anything is written.
+        self.override_path.unlink()
+        with mock.patch.dict(os.environ, {"PITLOOP_ACTIVE_OVERRIDE_PATH": str(new_path)}):
+            code, out, err = self.run_cli(["use", "codex", "--reset"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("PITLOOP_ACTIVE_OVERRIDE_PATH", err)
+        self.assertIn("OCX_ACTIVE_OVERRIDE_PATH", err)
+        self.assertFalse(self.override_path.exists())
 
     def test_cli_use_rejects_bad_target(self) -> None:
         code, _, err = self.run_cli(["use", "mystery-model", "--override-path", str(self.override_path)])
@@ -833,7 +857,10 @@ class PlannerReturnTests(HermeticCase):
         shared = mock.patch.dict(os.environ)
         shared.start()
         self.addCleanup(shared.stop)
-        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR"):
+        # The pool launch also forwards resolved global settings (suppression, storage paths,
+        # policy), so none of them may be set here either.
+        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR", *(
+                prefix + suffix for suffix in SETTINGS for prefix in ("OCX_", "PITLOOP_"))):
             os.environ.pop(name, None)
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             handle = backend.launch(plan, task_id="task-1")

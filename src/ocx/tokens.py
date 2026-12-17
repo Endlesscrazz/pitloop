@@ -13,6 +13,7 @@ import zlib
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
+from ocx.config import resolve_setting
 from ocx.herdr import extract_worktree_identity
 from ocx.schema import TokenSummary, ddl_transaction, ensure_telemetry_v2_schema
 
@@ -541,13 +542,13 @@ def _reconcile_agy_session(
 
 def default_claude_projects_dir() -> Path:
     """Return the configured Claude projects directory."""
-    configured = os.environ.get("OCX_CLAUDE_PROJECTS_DIR")
+    configured = resolve_setting("CLAUDE_PROJECTS_DIR")
     return Path(configured).expanduser() if configured else Path.home() / ".claude" / "projects"
 
 
 def default_codex_sessions_dirs() -> list[Path]:
     """Return configured session roots, or the existing standard roots."""
-    configured = os.environ.get("OCX_CODEX_SESSIONS_DIRS")
+    configured = resolve_setting("CODEX_SESSIONS_DIRS")  # "" is an explicit empty list, None is unset
     if configured is not None:
         return [Path(part).expanduser() for part in configured.split(":") if part]
     return [
@@ -560,7 +561,7 @@ def default_codex_sessions_dirs() -> list[Path]:
 
 def default_gemini_dirs() -> list[Path]:
     """Return configured Antigravity / Gemini session directories."""
-    configured = os.environ.get("OCX_GEMINI_DIRS")
+    configured = resolve_setting("GEMINI_DIRS")  # "" is an explicit empty list, None is unset
     if configured is not None:
         return [Path(part).expanduser() for part in configured.split(":") if part]
     return [
