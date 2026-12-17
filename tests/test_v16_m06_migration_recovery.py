@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -33,8 +34,9 @@ from ocx.profile_migration import (
     rollback_profile_migration,
     verify_restore_manifest,
 )
+from ocx.admission import supersede_task_evidence
 from ocx.state_machine import TaskStateMachine
-from ocx.workspace_profiles import load_workspace_profiles
+from ocx.workspace_profiles import load_workspace_profiles, retired_store_profile
 from tests.test_v16_m04_migration_preview import NOW, SyntheticHome, insert_delivery, insert_task, tree_snapshot
 from tests.test_v16_m05_profile_upgrade import UpgradeCase, marker_of, read_ro, ticking_clock
 
@@ -71,8 +73,21 @@ elif point == "pointer_switch":  # after hold.retire(), before the registry writ
     pm.register_migrated_profile_locked = die
 elif point == "post_switch_verification":  # registered; the manifest says switched, not completed
     die_at("completed")
-elif point == "rollback":  # registry switched back and target moved aside; source still fenced
-    pm._unfence_source = die
+elif point.startswith("rollback"):
+    if point == "rollback":  # registry switched back and target fenced; source still fenced
+        pm._unfence_source = die
+    elif point == "rollback_after_unfence":  # source unfenced and committed; sentinel still there
+        real_unfence = pm._unfence_source
+        def unfence(*args, **kwargs):
+            real_unfence(*args, **kwargs)
+            die()
+        pm._unfence_source = unfence
+    elif point == "rollback_after_sentinel":  # sentinel removed; manifest still says rollback_started
+        real_remove = pm._remove_source_sentinel
+        def remove(*args, **kwargs):
+            real_remove(*args, **kwargs)
+            die()
+        pm._remove_source_sentinel = remove
     pm.rollback_profile_migration(target_profile="work", home_dir=Path(sys.argv[1]))
     os._exit(3)
 pm.upgrade_profile(target_profile="work", home_dir=Path(sys.argv[1]), after_stage=after_stage)
@@ -147,6 +162,11 @@ class RecoveryCase(UpgradeCase):
     def rollback(self, **kwargs) -> dict:
         return rollback_profile_migration(target_profile=TARGET, home_dir=self.synthetic.home,
                                           clock=ticking_clock(), **kwargs)
+
+    def migrate(self, target: str = TARGET) -> dict:
+        result = self.upgrade(target)
+        self.assertEqual(result["status"], "completed", result)
+        return result
 
     @property
     def target_db(self) -> Path:
@@ -373,11 +393,6 @@ class LateEventReconciliationTests(RecoveryCase):
 
 
 class RollbackTests(RecoveryCase):
-    def migrate(self) -> dict:
-        result = self.upgrade(TARGET)
-        self.assertEqual(result["status"], "completed", result)
-        return result
-
     def test_rollback_rehearsal_restores_the_source_and_leaves_siblings_alone(self) -> None:
         self.seed()
         os.chmod(self.synthetic.ocx_db, 0o640)
@@ -409,9 +424,11 @@ class RollbackTests(RecoveryCase):
         self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
         self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), 0o640)
         self.assertEqual(authorizations(self.synthetic.ocx_db), self.source_auths)  # nothing revived
-        # Target files left the profile paths for the run directory; nothing was deleted.
+        # Target files left the profile paths for the run directory; nothing was deleted. The
+        # ledger stays at its path, fenced and read-only, so a cached path can never start a new one.
         for key, value in self.synthetic.profile_paths(TARGET).items():
-            self.assertFalse(value.exists(), key)
+            self.assertEqual(value.exists(), key == "db_path", key)
+        self.assertEqual(marker_of(self.target_db)["target_profile"], "ocx")
         self.assertTrue((path.parent / ROLLED_BACK_DIR / "pitloop.db").is_file())
         self.assertEqual(manifest["phase"], "rolled_back")
         self.assertEqual(verify_restore_manifest(path), [])
@@ -428,7 +445,10 @@ class RollbackTests(RecoveryCase):
         conn.close()
         with TaskStateMachine(self.synthetic.ocx_db):  # the old store works again
             pass
-        self.assertEqual(self.upgrade(TARGET)["status"], "completed")  # and can migrate again
+        same = self.upgrade(TARGET)  # the fenced ledger keeps its name taken
+        self.assertEqual(same["status"], "blocked")
+        self.assertIn("rolled_back_target", [item["kind"] for item in same["blockers"]])
+        self.migrate("work2")  # and the store can migrate again under a new name
 
     def test_rollback_of_an_interrupted_switch(self) -> None:
         self.seed()
@@ -600,6 +620,200 @@ class RecoveryCliTests(RecoveryCase):
         code, out = self.run_cli("--rollback", "--target-profile", TARGET, "--manifest", str(elsewhere), "--json")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["blockers"][0]["kind"], "manifest_outside_staging")
+
+
+class R2RollbackFenceTests(RecoveryCase):
+    """R2 blocker 1: after a rollback the former target ledger is retired, never silently writable."""
+
+    def test_open_wal_connection_cannot_write_after_rollback(self) -> None:
+        self.seed()
+        source = facets(self.synthetic.ocx_db)
+        self.migrate()
+        client = sqlite3.connect(self.target_db, isolation_level=None)
+        self.addCleanup(client.close)
+        self.assertEqual(client.execute("PRAGMA journal_mode = WAL").fetchone()[0], "wal")
+        client.execute("SELECT COUNT(*) FROM tasks").fetchall()  # open and used, idle at the rollback
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        with self.assertRaises(sqlite3.DatabaseError):
+            client.execute("INSERT INTO task_events (project, task_id, from_state, to_state, source, created_at) "
+                           "VALUES ('demo', 'fixture-task', 'a', 'b', 'cli', ?)", (NOW,))
+        with self.assertRaises(sqlite3.DatabaseError):
+            client.execute("UPDATE tasks SET state = 'merged'")
+        self.assertEqual(facets(self.synthetic.ocx_db), source)  # the restored source is unaffected
+
+    def test_cached_target_path_cannot_create_a_new_ledger_after_rollback(self) -> None:
+        self.seed()
+        source = facets(self.synthetic.ocx_db)
+        self.migrate()
+        cached = Path(str(self.target_db))  # resolved before the rollback
+        self.assertEqual(self.rollback()["status"], "rolled_back")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "retired"):
+            TaskStateMachine(cached)
+        conn = sqlite3.connect(cached)
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                conn.execute("INSERT INTO task_events (project, task_id, from_state, to_state, source, created_at) "
+                             "VALUES ('demo', 'fixture-task', 'a', 'b', 'cli', ?)", (NOW,))
+        finally:
+            conn.close()
+        self.assertEqual(retired_store_profile(cached), "ocx")
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+
+
+class R2DestinationIsolationTests(RecoveryCase):
+    """R2 blocker 2: recovery never follows a link out of the profile layout."""
+
+    def assert_both_refuse(self, kind: str, external: Path) -> None:
+        outside = tree_snapshot(external)
+        registry = self.synthetic.registry.read_bytes() if self.synthetic.registry.is_file() else None
+        for result in (self.resume(), self.rollback()):
+            self.assertEqual(result["status"], "blocked", result)
+            self.assertIn(kind, [item["kind"] for item in result["blockers"]])
+        self.assertEqual(tree_snapshot(external), outside, "an external file was opened, changed or moved")
+        self.assertEqual(self.synthetic.registry.read_bytes() if self.synthetic.registry.is_file() else None, registry)
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["target_profile"], TARGET)
+
+    def test_symlinked_destination_directory_is_refused(self) -> None:
+        self.seed()
+        self.crash("pointer_switch")
+        data_dir = self.target_db.parent
+        external = self.synthetic.root / "external"
+        shutil.move(str(data_dir), str(external))
+        data_dir.symlink_to(external, target_is_directory=True)
+        self.assert_both_refuse("custom_path", external)
+
+    def test_hard_linked_ledger_and_symlinked_sidecar_are_refused(self) -> None:
+        self.seed()
+        self.crash("pointer_switch")
+        external = self.synthetic.root / "external"
+        external.mkdir()
+        os.link(self.target_db, external / "second-name.db")
+        self.assert_both_refuse("custom_path", external)
+        (external / "second-name.db").unlink()
+        wal = Path(f"{self.target_db}-wal")
+        (external / "foreign-wal").write_bytes(b"")
+        wal.symlink_to(external / "foreign-wal")
+        self.assert_both_refuse("custom_path", external)
+        wal.unlink()
+        self.assertEqual(self.resume()["status"], "completed")
+
+    def test_resealed_manifest_cannot_point_outside_the_layout(self) -> None:
+        self.seed()
+        self.crash("pointer_switch")
+        path, manifest = self.manifest()
+        external = self.synthetic.root / "external"
+        external.mkdir()
+        manifest["destination"]["db_path"] = str(external / "pitloop.db")
+        profile_migration._write_manifest(path, manifest)
+        self.assertEqual(verify_restore_manifest(path), [])
+        self.assert_both_refuse("manifest_layout", external)
+        self.assertFalse((external / "pitloop.db").exists())
+
+
+class R2InterruptedRollbackTests(RecoveryCase):
+    """R2 blocker 3: a rollback cut short after the source was given back finishes cleanly."""
+
+    def test_rollback_interrupted_after_unfence_finishes_without_overwriting(self) -> None:
+        self.seed()
+        self.migrate()
+        self.crash("rollback_after_unfence")
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        self.assertTrue((self.synthetic.ocx_data / SENTINEL_NAME).is_file())
+        self.assertEqual(self.manifest()[1]["phase"], "rollback_started")
+        self.assertEqual([b["kind"] for b in self.resume()["blockers"]], ["rollback_in_progress"])
+        write(self.synthetic.ocx_db, "INSERT INTO task_events (project, task_id, from_state, to_state, source, "
+                                     "created_at) VALUES ('demo', 'fixture-task', 'x', 'y', 'cli', ?)", (NOW,))
+        live = facets(self.synthetic.ocx_db)
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+        self.assertIsNone(retired_store_profile(self.synthetic.ocx_db))
+        self.assertEqual(facets(self.synthetic.ocx_db), live)  # newer source work kept
+        self.assertEqual(self.manifest()[1]["phase"], "rolled_back")
+        self.assertNotIn(TARGET, self.registered())
+        with TaskStateMachine(self.synthetic.ocx_db):
+            pass
+        self.assertTrue(self.rollback()["noop"])
+
+    def test_rollback_interrupted_after_sentinel_removal_finishes(self) -> None:
+        self.seed()
+        self.migrate()
+        self.crash("rollback_after_sentinel")
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+        self.assertEqual(self.manifest()[1]["phase"], "rollback_started")
+        live = facets(self.synthetic.ocx_db)
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertEqual(facets(self.synthetic.ocx_db), live)
+        self.assertEqual(self.manifest()[1]["phase"], "rolled_back")
+        before = tree_snapshot(self.synthetic.root)
+        self.assertTrue(self.rollback()["noop"])
+        self.assertEqual(tree_snapshot(self.synthetic.root), before)
+
+
+class R2PostSwitchReconciliationTests(RecoveryCase):
+    """R2 blockers 4-6: registered (post-switch) recovery."""
+
+    NEW_EVENT = ("INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+                 "VALUES ('demo', 'fixture-task', 'ready_to_merge', 'merged', 'cli', 'late', '2026-12-02T00:00:00Z')")
+
+    def test_two_copies_of_one_new_late_event_are_a_duplicate(self) -> None:
+        self.seed()
+        self.crash("post_switch_verification")
+        write(self.target_db, self.NEW_EVENT)
+        write(self.target_db, self.NEW_EVENT)
+        result = self.resume()
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertIn("duplicate_late_event", [item["kind"] for item in result["blockers"]])
+        self.assertEqual(self.manifest()[1]["phase"], "switched")
+        write(self.target_db, "DELETE FROM task_events WHERE event_id = (SELECT MAX(event_id) FROM task_events)")
+        self.assertEqual(self.resume()["status"], "completed")
+
+    def test_migrated_delivery_turned_ambiguous_blocks_completion(self) -> None:
+        self.seed()
+        self.crash("post_switch_verification")
+        write(self.target_db, "UPDATE planner_delivery_queue SET status = 'ambiguous' WHERE event_id = 'evt-pending'")
+        result = self.resume()
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertIn("unconfirmed_delivery", [item["kind"] for item in result["blockers"]])
+        self.assertEqual(self.manifest()[1]["phase"], "switched")
+        write(self.target_db, "UPDATE planner_delivery_queue SET status = 'acted' WHERE event_id = 'evt-pending'")
+        self.assertEqual(self.resume()["status"], "completed")
+
+    def test_contract_change_supersession_is_allowed(self) -> None:
+        self.seed()
+        self.crash("post_switch_verification")
+        with TaskStateMachine(self.target_db) as machine:
+            with machine.connection:
+                machine.connection.execute("BEGIN IMMEDIATE")
+                supersede_task_evidence(machine.connection, "demo", "legacy-task")
+        self.assertEqual(read_ro(self.target_db, "SELECT DISTINCT superseded FROM verifications"), [(1,)])
+        result = self.resume()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["reconciliation"]["changed_rows"].get("verifications"), 1)
+
+    def test_reactivated_or_rewritten_evidence_is_refused(self) -> None:
+        self.seed()
+        write(self.synthetic.ocx_db, "UPDATE verifications SET superseded = 1")  # already superseded at migration
+        self.crash("post_switch_verification")
+        cases = (
+            ("false_verification_credit", "UPDATE verifications SET superseded = 0",
+             "UPDATE verifications SET superseded = 1"),
+            ("false_verification_credit",
+             "UPDATE critic_reviews SET superseded = 1, verdict = 'approve_with_notes' WHERE round_num = 1",
+             "UPDATE critic_reviews SET superseded = 0, verdict = 'approve' WHERE round_num = 1"),
+            ("revived_authorization", "UPDATE waivers SET superseded = 1, reason = 'widened'",
+             "UPDATE waivers SET superseded = 0, reason = 'accepted on named checks'"),
+        )
+        for kind, damage, repair in cases:
+            with self.subTest(damage=damage):
+                write(self.target_db, damage)
+                result = self.resume()
+                self.assertEqual(result["status"], "blocked", result)
+                self.assertIn(kind, [item["kind"] for item in result["blockers"]])
+                write(self.target_db, repair)
+        self.assertEqual(self.resume()["status"], "completed")
 
 
 if __name__ == "__main__":

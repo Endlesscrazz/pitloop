@@ -828,7 +828,14 @@ def _plan(layout: MigrationLayout, found: dict[str, Any], source: dict[str, Any]
     owned: list[dict[str, Any]] = []
     if source is None or source["kind"] != "ocx":
         return {"destination": destination, "conflicts": conflicts, "owned_changes": owned}
-    if existing_target is not None:
+    rolled_back = layout.profile_dirs(target)["data"] / SENTINEL_NAME
+    rolled_payload = _read_json(rolled_back) if _custom_location(layout, rolled_back) is None         and rolled_back.is_file() else None
+    if isinstance(rolled_payload, dict) and rolled_payload.get("rolled_back"):
+        conflicts.append({"kind": "rolled_back_target", "blocks_apply": True, "profile": target,
+                          "path": str(rolled_back),
+                          "detail": f"profile {target!r} was rolled back; its fenced ledger stays at its path. "
+                                    "Choose another --target-profile, or archive that directory by hand first"})
+    elif existing_target is not None:
         if existing_target.get("populated") and source.get("populated"):
             conflicts.append({
                 "kind": "two_populated_ledgers", "blocks_apply": True,
@@ -1175,14 +1182,7 @@ class _SourceHold:
             self.conn, migration_id=self.migration_id, target_profile=self.target_profile,
             retired_at=self.retired_at,
         )
-        for table in _tables(self.conn):  # the marker table too: no client may delete the marker
-            for op in ("INSERT", "UPDATE", "DELETE"):
-                name = f"{FENCE_PREFIX}{self.migration_id}_{table}_{op.lower()}"
-                self.conn.execute(
-                    f"CREATE TRIGGER {_quote(name)} BEFORE {op} ON {_quote(table)} "
-                    f"BEGIN SELECT RAISE(ABORT, '{FENCE_MESSAGE}'); END"
-                )
-                self.triggers += 1
+        self.triggers += _create_fence(self.conn, self.migration_id)
         return None
 
     def retire(self, sentinel: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1238,6 +1238,20 @@ class _SourceHold:
         marker = read_ledger_retired_marker(self.conn)
         return bool(_fence_triggers(self.conn, self.migration_id)) or (
             marker is not None and marker["migration_id"] == self.migration_id)
+
+
+def _create_fence(conn: sqlite3.Connection, migration_id: str) -> int:
+    """Write-blocking triggers on every table, in the caller's write transaction. Returns how many."""
+    count = 0
+    for table in _tables(conn):  # the marker table too: no client may delete the marker
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            name = f"{FENCE_PREFIX}{migration_id}_{table}_{op.lower()}"
+            conn.execute(
+                f"CREATE TRIGGER {_quote(name)} BEFORE {op} ON {_quote(table)} "
+                f"BEGIN SELECT RAISE(ABORT, '{FENCE_MESSAGE}'); END"
+            )
+            count += 1
+    return count
 
 
 def _busy(error: sqlite3.OperationalError) -> bool:
@@ -1743,12 +1757,36 @@ _HISTORY_TABLES = frozenset({
     "task_events", "launch_claim_events", "goal_control_events", "planner_delivery_events",
     "delegation_job_events", "verifications", "critic_reviews", "reviews", "critic_findings",
 })
+_UNRESOLVED_DELIVERY_KINDS = ("unconfirmed_delivery", "unresolved_delivery_binding")
 _CREDIT_TABLES = frozenset({"verifications", "critic_reviews", "reviews", "critic_findings"})
 # Authorization rows, the one change that narrows each, and the columns a replay may differ in.
 _AUTHORIZATIONS: dict[str, tuple[str, Any, str]] = {
     "review_round_authorizations": ("revoked_at", None, "auth_id"),  # NULL -> a time revokes
     "waivers": ("superseded", 0, "waiver_id"),  # 0 -> 1 supersedes
 }
+
+
+# Changes that only take authority away: superseding evidence, revoking or shortening a grant.
+_NARROWING: dict[str, Callable[[Any, Any], bool]] = {
+    "superseded": lambda old, new: old in (0, None) and new == 1,
+    "revoked_at": lambda old, new: old is None and new is not None,
+    "expires_at": lambda old, new: new is not None and (old is None or str(new) < str(old)),
+}
+_NARROWING_NOTES = frozenset({"superseded_at", "superseded_reason", "revoked_reason"})  # may only be filled in
+
+
+def _narrowing_only(columns: list[str], old: tuple, new: tuple) -> bool:
+    """True when a row changed only by narrowing transitions (and their notes), nothing else."""
+    diff = [(column, left, right) for column, left, right in zip(columns, old, new) if left != right]
+    if not any(column in _NARROWING for column, _, _ in diff):
+        return False
+    for column, left, right in diff:
+        if column in _NARROWING:
+            if not _NARROWING[column](left, right):
+                return False
+        elif column not in _NARROWING_NOTES or left is not None:
+            return False
+    return True
 
 
 def _cell(value: Any) -> Any:
@@ -1813,8 +1851,8 @@ def _reconcile(
     change or a replay would make usable again.
     """
     report: dict[str, Any] = {
-        "late_rows": {}, "changed_rows": {}, "lost_rows": {}, "missing_columns": {}, "duplicates": {},
-        "rewritten_history": {}, "revived_authorizations": [],
+        "late_rows": {}, "changed_rows": {}, "narrowed_rows": {}, "lost_rows": {}, "missing_columns": {},
+        "duplicates": {}, "late_duplicates": {}, "rewritten_history": {}, "revived_authorizations": [],
         "schema_changed": _schema_digest(baseline) != _schema_digest(current),
     }
     for table in _tables(baseline):
@@ -1856,18 +1894,25 @@ def _reconcile(
         duplicates = sum(1 for row in late if content(row) in seen)
         if duplicates:
             report["duplicates"][table] = duplicates
-        if changed and table in _HISTORY_TABLES:
-            report["rewritten_history"][table] = len(changed)
+        if table not in METRIC_TABLES:  # a replay can also repeat a row that is itself late
+            repeats = sum(count - 1 for count in Counter(content(row) for row in late).values() if count > 1)
+            if repeats:
+                report["late_duplicates"][table] = repeats
+        narrowed = [pair for pair in changed if _narrowing_only(columns, *pair)]
+        rewrites = [pair for pair in changed if not _narrowing_only(columns, *pair)]
+        if narrowed:
+            report["narrowed_rows"][table] = len(narrowed)
+        if rewrites and table in _HISTORY_TABLES:
+            report["rewritten_history"][table] = len(rewrites)
         if table in _AUTHORIZATIONS:
             narrowing, open_value, ident = _AUTHORIZATIONS[table]
             at = columns.index(narrowing) if narrowing in columns else -1
             expiry = columns.index("expires_at") if "expires_at" in columns else -1
             ident_at = columns.index(ident) if ident in columns else -1
-            for old, new in changed:
+            for old, new in rewrites:  # anything but narrowing could widen a grant again
                 diff = {column for column, left, right in zip(columns, old, new) if left != right}
-                if at < 0 or diff != {narrowing} or old[at] != open_value or new[at] == open_value:
-                    report["revived_authorizations"].append(
-                        {"table": table, "id": old[ident_at] if ident_at >= 0 else None, "changed": sorted(diff)})
+                report["revived_authorizations"].append(
+                    {"table": table, "id": old[ident_at] if ident_at >= 0 else None, "changed": sorted(diff)})
 
             def closed(row: tuple) -> bool:
                 return (at >= 0 and row[at] != open_value) or (
@@ -1889,6 +1934,9 @@ def _reconcile_findings(rec: Mapping[str, Any], *, strict: bool, where: str, new
     if rec["duplicates"]:
         found.append({"kind": "duplicate_events", "tables": rec["duplicates"],
                       "detail": f"{where}: newer rows repeat migrated rows (a replay)"})
+    if rec["late_duplicates"]:
+        found.append({"kind": "duplicate_late_event", "tables": rec["late_duplicates"],
+                      "detail": f"{where}: one newer row appears more than once under different ids (a replay)"})
     if rec["revived_authorizations"]:
         found.append({"kind": "revived_authorization", "rows": rec["revived_authorizations"],
                       "detail": f"{where}: a revoked, superseded or expired authorization would be usable again"})
@@ -1908,7 +1956,8 @@ def _reconcile_findings(rec: Mapping[str, Any], *, strict: bool, where: str, new
 
 
 def _summary(rec: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: rec[key] for key in ("late_rows", "changed_rows", "lost_rows", "duplicates", "schema_changed")}
+    return {key: rec[key] for key in ("late_rows", "changed_rows", "narrowed_rows", "lost_rows", "duplicates",
+                                      "late_duplicates", "schema_changed")}
 
 
 @contextmanager
@@ -1966,6 +2015,54 @@ def _recovery_target(layout: MigrationLayout, target_profile: str | None) -> str
     return target
 
 
+def _layout_problems(
+    layout: MigrationLayout, target: str, run_dir: Path | None, manifest: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Why recovery must not touch this run's destination: a path outside the profile layout, or a link.
+
+    Checked before any destination file is opened or moved. The manifest is sealed, but a seal is
+    only a digest, so its paths are bound to the layout too: the destination must be exactly the
+    profile's default paths, and the backup and staging files must sit inside this run directory.
+    Every destination file, every ledger sidecar and the rollback archive directory must be a plain
+    path of this home (no symlink anywhere along it); the ledger and its sidecars have one link.
+    """
+    problems: list[dict[str, Any]] = []
+    expected = layout.profile_paths(target)
+    if manifest is not None and run_dir is not None:
+        wrong: list[str] = []
+        if manifest.get("destination") != {key: str(value) for key, value in expected.items()}:
+            wrong.append("destination")
+        if (manifest.get("source") or {}).get("db_path") not in (None, str(layout.ocx_dirs()["data"] / "ocx.db")):
+            wrong.append("source.db_path")
+        for item in manifest.get("files", []):
+            key = "db_path" if item.get("role") == "database" else f"{item.get('role')}_path"
+            backup = Path(str(item.get("backup_path", "")))
+            if str(expected.get(key)) != item.get("destination_path") or not backup.is_relative_to(run_dir / "backup")                     or _custom_location(layout, backup, database=key == "db_path") is not None:
+                wrong.append(f"files.{item.get('role')}")
+        staged = manifest.get("staged") or {}
+        for path in [staged.get("db_path"), *(staged.get("files") or {}).values()]:
+            if path is not None and not Path(path).is_relative_to(run_dir / "staged"):
+                wrong.append("staged")
+        if wrong:
+            problems.append({"kind": "manifest_layout", "fields": sorted(set(wrong)),
+                             "detail": "the restore manifest names paths outside this profile's layout; "
+                                       "nothing was opened or moved"})
+    checked: list[tuple[Path, bool]] = []
+    for key, path in expected.items():
+        checked.append((path, key == "db_path"))
+        if key == "db_path":
+            checked += [(Path(f"{path}{suffix}"), True) for suffix in ("-wal", "-shm", "-journal")]
+            checked.append((path.with_name(SENTINEL_NAME), False))
+    if run_dir is not None:
+        checked.append((run_dir / ROLLED_BACK_DIR, False))
+    for path, database in checked:
+        reason = _custom_location(layout, path, database=database)
+        if reason is not None:
+            problems.append({"kind": "custom_path", "path": str(path),
+                             "detail": f"{path} {reason}; recovery does not open or move it"})
+    return problems
+
+
 def _recovery_state(layout: MigrationLayout, target: str, manifest_path: Path | str | None) -> dict[str, Any]:
     """Where a migration of the legacy store into target stopped. Reads only; never opens the live files for write."""
     dirs = layout.ocx_dirs()
@@ -2017,6 +2114,25 @@ def _recovery_state(layout: MigrationLayout, target: str, manifest_path: Path | 
         state["retired"] = False
         state["candidates"] = [run for run in runs if run["manifest"] is None
                                or run["manifest"].get("phase") in PRE_SWITCH_PHASES]
+        # A rollback that stopped after the source was given back: the marker is gone already.
+        rolling = [run for run in runs if run["manifest"] is not None
+                   and run["manifest"].get("phase") == "rollback_started"]
+        if rolling:
+            run = rolling[-1]
+            problems = _manifest_problems(run["manifest_path"])
+            if problems:
+                blockers.append({"kind": "corrupt_restore_point", "manifest_path": str(run["manifest_path"]),
+                                 "problems": problems,
+                                 "detail": "the restore manifest or its backup does not match its seal; nothing was changed"})
+                return state
+            blockers += _layout_problems(layout, target, run["run_dir"], run["manifest"])
+            state["rollback_run"] = run
+            state["migration_id"] = run["manifest"].get("migration_id")
+        else:
+            blockers += _layout_problems(layout, target, None, None)
+            for run in state["candidates"]:
+                if run["manifest"] is not None:
+                    blockers += _layout_problems(layout, target, run["run_dir"], run["manifest"])
         return state
     state["retired"] = True
     if marker["target_profile"] != target or not marker.get("migration_id"):
@@ -2039,6 +2155,9 @@ def _recovery_state(layout: MigrationLayout, target: str, manifest_path: Path | 
         blockers.append({"kind": "corrupt_restore_point", "manifest_path": str(run["manifest_path"]),
                          "problems": problems,
                          "detail": "the restore manifest or its backup does not match its seal; nothing was changed"})
+        return state
+    blockers += _layout_problems(layout, target, run["run_dir"], run["manifest"])
+    if blockers:
         return state
     state["run"] = run
     manifest = run["manifest"]
@@ -2261,6 +2380,10 @@ def _resume_restart(
     clock: Callable[[], datetime] | None, registry_timeout_sec: float,
 ) -> dict[str, Any]:
     """The source was never retired: drop the stale run, then run a fresh verified upgrade."""
+    if state.get("rollback_run") is not None:
+        return _blocked(base, [{"kind": "rollback_in_progress",
+                                "manifest_path": str(state["rollback_run"]["manifest_path"]),
+                                "detail": "a rollback of this migration started; finish it with --rollback"}])
     make_default = next((run["manifest"].get("switch_plan", {}).get("make_default")
                          for run in reversed(state["candidates"]) if run["manifest"]), None)
     # Late events first, before anything is discarded: unresolved work the live source gained after
@@ -2315,9 +2438,12 @@ def _resume_retired(
     with closing_ro(backup_db) as baseline, _read_txn(target_db) as current:
         rec = _reconcile(baseline, current, rekey_to=target, now_iso=now_iso)
         facets = {name: _digest(value) for name, value in _facet_values(current).items()}
-        unresolved = [] if registered else _ledger_blockers(current, _now(clock).timestamp(), (target,))
+        unresolved = _ledger_blockers(current, _now(clock).timestamp(), (target,))
+    if registered:  # live work is normal now; an unconfirmed delivery outcome is not
+        unresolved = [item for item in unresolved if item["kind"] in _UNRESOLVED_DELIVERY_KINDS]
     if registered:  # readers use it already: newer work is real, only unsafe differences refuse
         findings += _reconcile_findings(rec, strict=False, where="the migrated profile", newer_kind="newer_events")
+        findings += [dict(item, late=True) for item in unresolved]
     else:  # the dispatch pause: nothing may differ from the copy that passed parity
         findings += _reconcile_findings(rec, strict=True, where="the unregistered migrated profile",
                                         newer_kind="unexpected_target_writes")
@@ -2432,6 +2558,8 @@ def rollback_profile_migration(
         done = _rolled_back(state)
         if done is not None:
             return {**base, **done}
+        if state.get("rollback_run") is not None:
+            return _finish_rollback(layout, state, base, target, clock, registry_timeout_sec)
         if not state["retired"]:
             # Never retired: the source is still the live store and may be newer than any backup.
             problem, record = _discard_interrupted(layout, state, target, _iso(_now(clock)))
@@ -2480,6 +2608,53 @@ def _newer_target_state(
     return findings
 
 
+def _rollback_fence_id(migration_id: str) -> str:
+    return f"rollback-{migration_id}"
+
+
+def _target_fenced(target_db: Path, fence_id: str) -> bool:
+    """True when the target ledger already carries this rollback's committed retirement. Reads a copy."""
+    with _snapshot_connection(target_db) as snap:
+        marker = read_ledger_retired_marker(snap)
+    return marker is not None and marker.get("migration_id") == fence_id
+
+
+def _fence_target_locked(
+    conn: sqlite3.Connection, target_db: Path, fence_id: str, payload: Mapping[str, Any], retired_at: str,
+) -> None:
+    """Retire the target ledger for good, inside conn's open BEGIN IMMEDIATE; commits.
+
+    The same mechanism as the source retirement (M05): the shared marker and write-blocking
+    triggers commit together, a sentinel sits beside the ledger, and the ledger and its -wal lose
+    their write bits. A connection that was already open hits the triggers on its next write; a
+    client that kept the old path finds a retired ledger there, never an empty path to create one.
+    """
+    write_ledger_retired_marker(conn, migration_id=fence_id, target_profile=LEGACY_SOURCE_ID, retired_at=retired_at)
+    _create_fence(conn, fence_id)
+    _atomic_json(target_db.with_name(SENTINEL_NAME), payload)
+    conn.execute("COMMIT")
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+    except sqlite3.Error:
+        pass  # best effort: the marker is already committed
+    _strip_write_bits(target_db)
+
+
+def _strip_write_bits(db_path: Path) -> None:
+    for path in (db_path, Path(f"{db_path}-wal")):
+        if path.is_file() and not path.is_symlink():
+            os.chmod(path, stat.S_IMODE(path.stat().st_mode) & ~WRITE_BITS)
+
+
+def _remove_source_sentinel(sentinel: Path, migration_id: str) -> bool:
+    """Remove the legacy store's sentinel when this migration wrote it. True when it was removed."""
+    payload = _read_json(sentinel) if sentinel.is_file() and not sentinel.is_symlink() else None
+    if isinstance(payload, dict) and payload.get("migration_id") == migration_id:
+        sentinel.unlink()
+        return True
+    return False
+
+
 def _rollback_retired(
     layout: MigrationLayout, state: Mapping[str, Any], base: Mapping[str, Any], target: str,
     clock: Callable[[], datetime] | None, registry_timeout_sec: float,
@@ -2492,6 +2667,7 @@ def _rollback_retired(
     backup_db = _backup_db(manifest)
     destination = {key: Path(value) for key, value in manifest["destination"].items()}
     target_db = destination["db_path"]
+    fence_id = _rollback_fence_id(migration_id)
     started = manifest.get("phase") == "rollback_started"
     now_iso = _iso(_now(clock))
     refuse = {"migration_id": migration_id, "manifest_path": str(manifest_path), "restored_source": False}
@@ -2501,8 +2677,10 @@ def _rollback_retired(
     with _snapshot_connection(source_db) as snap:
         if _schema_digest(snap) != manifest["database"]["schema_sha256"]:
             findings.append({"kind": "source_diverged", "detail": "the legacy schema differs from its backup"})
+    fenced = target_db.is_file() and _target_fenced(target_db, fence_id)
     if target_db.is_file():
-        with _read_txn(target_db) as current:
+        # A ledger this rollback already fenced is read-only: read a copy of it.
+        with (_snapshot_connection(target_db) if fenced else _read_txn(target_db)) as current:
             findings += _newer_target_state(manifest, backup_db, target, current, now_iso)
     elif not started:
         findings.append({"kind": "target_missing", "path": str(target_db),
@@ -2511,9 +2689,9 @@ def _rollback_retired(
     if findings:
         return {**_blocked(base, findings), **refuse}
 
-    # 2. Switch readers back, with the target ledger write-locked so no newer event can slip in.
+    # 2. Under the registry lock: retire the target ledger in place (its newer-event check and its
+    #    fence in one write transaction), then switch readers back and move the other files aside.
     aside = run["run_dir"] / ROLLED_BACK_DIR
-    moved: list[str] = []
     writes: list[str] = []
     try:
         with registry_lock(layout.profiles_path, timeout_sec=registry_timeout_sec):
@@ -2523,11 +2701,9 @@ def _rollback_retired(
                 return {**_blocked(base, [{"kind": "registry_mismatch", "profile": target,
                                            "detail": "the registered profile is not the one this migration placed"}]),
                         **refuse}
-            conn: sqlite3.Connection | None = None
-            if target_db.is_file():
+            if target_db.is_file() and not fenced:
                 conn = sqlite3.connect(target_db, isolation_level=None, timeout=2)
-            try:
-                if conn is not None:
+                try:
                     try:
                         conn.execute("BEGIN IMMEDIATE")
                     except sqlite3.OperationalError as error:
@@ -2539,22 +2715,31 @@ def _rollback_retired(
                     late = _newer_target_state(manifest, backup_db, target, conn, now_iso)
                     if late:
                         return {**_blocked(base, late), **refuse}
-                if not started:
-                    manifest["rollback"] = {"started_at": _iso(_now(clock)), "unregistered": entry is not None}
-                    _phase(manifest, "rollback_started", clock)
-                    _write_manifest(manifest_path, manifest)
-                    writes.append(str(manifest_path))
-                if entry is not None:
-                    previous = (manifest.get("switch") or {}).get("previous_default")
-                    manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
-                    writes.append(str(layout.profiles_path))
-                moved = _move_aside(manifest, destination, aside)
-                writes += moved
-            finally:
-                if conn is not None:
+                    if not started:
+                        _start_rollback(manifest, manifest_path, entry is not None, clock)
+                        started = True
+                        writes.append(str(manifest_path))
+                    _fence_target_locked(conn, target_db, fence_id, {
+                        "migrated_to_profile": LEGACY_SOURCE_ID, "source_db_name": target_db.name,
+                        "rolled_back": True, "migration_id": fence_id,
+                        "rolled_back_migration": migration_id, "profile": target, "restored_db": str(source_db),
+                        "manifest": str(manifest_path), "archive": str(aside), "at": now_iso,
+                        "fence": "rolled back: this ledger is read-only and every table rejects INSERT, UPDATE "
+                                 "and DELETE; its work lives in the restored legacy store"}, now_iso)
+                    writes += [str(target_db), str(target_db.with_name(SENTINEL_NAME))]
+                finally:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     conn.close()
+            if not started:
+                _start_rollback(manifest, manifest_path, entry is not None, clock)
+                writes.append(str(manifest_path))
+            if entry is not None:
+                previous = (manifest.get("switch") or {}).get("previous_default")
+                manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
+                writes.append(str(layout.profiles_path))
+            moved = _archive_target(manifest, destination, aside)
+            writes += moved
     except RegistryBusy:
         return {**_blocked(base, [{"kind": "registry_busy", "path": str(layout.profiles_path),
                                    "detail": f"the profile registry stayed locked for {registry_timeout_sec:g}s; "
@@ -2579,34 +2764,104 @@ def _rollback_retired(
         return {**base, "status": "failed", "migration_id": migration_id, "manifest_path": str(manifest_path),
                 "residue": residue, "problems": problems, "writes": writes,
                 "detail": "the restored legacy store does not match its backup; nothing more was changed"}
+    return _close_rollback(layout, state, base, target, run, manifest, manifest_path, migration_id, writes,
+                           moved, clock, source_parity="match")
+
+
+def _start_rollback(manifest: dict[str, Any], manifest_path: Path, registered: bool,
+                    clock: Callable[[], datetime] | None) -> None:
+    manifest["rollback"] = {"started_at": _iso(_now(clock)), "unregistered": registered}
+    _phase(manifest, "rollback_started", clock)
+    _write_manifest(manifest_path, manifest)
+
+
+def _close_rollback(
+    layout: MigrationLayout, state: Mapping[str, Any], base: Mapping[str, Any], target: str,
+    run: Mapping[str, Any], manifest: dict[str, Any], manifest_path: Path, migration_id: str,
+    writes: list[str], moved: list[str], clock: Callable[[], datetime] | None, *, source_parity: str,
+) -> dict[str, Any]:
+    """The idempotent tail of a rollback: sentinel, empty directories, stale lock, rolled_back record."""
     sentinel: Path = state["sentinel"]
-    payload = _read_json(sentinel) if sentinel.is_file() else None
-    if isinstance(payload, dict) and payload.get("migration_id") == migration_id:
-        sentinel.unlink()
+    if _remove_source_sentinel(sentinel, migration_id):
         writes.append(str(sentinel))
     _remove_empty_dirs(list(layout.profile_dirs(target).values()))
-    lock_path, _ = _stale_lock(layout, target, source_db)
+    lock_path, _ = _stale_lock(layout, target, state["source_db"])
     if lock_path is not None:
         lock_path.unlink(missing_ok=True)
     manifest.setdefault("rollback", {}).update({"moved_aside": moved, "completed_at": _iso(_now(clock)),
-                                                "source_parity": "match"})
+                                                "source_parity": source_parity,
+                                                "target_fence": _rollback_fence_id(migration_id)})
     _recovery_entry(manifest, "rollback", clock, moved_aside=len(moved))
     _phase(manifest, "rolled_back", clock)
     _write_manifest(manifest_path, manifest)
+    writes.append(str(manifest_path))
     return {**base, "status": "rolled_back", "noop": False, "restored_source": True, "migration_id": migration_id,
-            "manifest_path": str(manifest_path), "source_db": str(source_db), "moved_aside": moved,
-            "writes": writes}
+            "manifest_path": str(manifest_path), "source_db": str(state["source_db"]), "moved_aside": moved,
+            "archive": str(run["run_dir"] / ROLLED_BACK_DIR), "source_parity": source_parity, "writes": writes}
 
 
-def _move_aside(manifest: Mapping[str, Any], destination: Mapping[str, Path], aside: Path) -> list[str]:
-    """Move this migration's target files into the run directory. Idempotent; never deletes."""
-    owned = [destination["db_path"], *(Path(f"{destination['db_path']}{s}") for s in ("-wal", "-shm", "-journal"))]
-    owned += [Path(item["destination_path"]) for item in manifest.get("files", []) if item.get("role") != "database"]
+def _finish_rollback(
+    layout: MigrationLayout, state: Mapping[str, Any], base: Mapping[str, Any], target: str,
+    clock: Callable[[], datetime] | None, registry_timeout_sec: float,
+) -> dict[str, Any]:
+    """A rollback that stopped after the source was given back: finish only the cleanup.
+
+    The source is the live store again and may already hold newer work, so it is never compared
+    with, or restored from, the backup here. The target must already be fenced (that happens before
+    the source is released); the registry entry, the sentinel and the record are finished.
+    """
+    run = state["rollback_run"]
+    manifest_path: Path = run["manifest_path"]
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    migration_id = str(manifest["migration_id"])
+    destination = {key: Path(value) for key, value in manifest["destination"].items()}
+    target_db = destination["db_path"]
+    refuse = {"migration_id": migration_id, "manifest_path": str(manifest_path), "restored_source": False}
+    if target_db.is_file() and not _target_fenced(target_db, _rollback_fence_id(migration_id)):
+        return {**_blocked(base, [{"kind": "target_not_fenced", "path": str(target_db),
+                                   "detail": "the rollback released the source but the migrated ledger is not "
+                                             "fenced; decide by hand, nothing was changed"}]), **refuse}
+    writes: list[str] = []
+    try:
+        with registry_lock(layout.profiles_path, timeout_sec=registry_timeout_sec):
+            entry = state.get("registry_entry")
+            if entry is not None:
+                if any(str(entry.get(key)) != str(value) for key, value in destination.items()):
+                    return {**_blocked(base, [{"kind": "registry_mismatch", "profile": target,
+                                               "detail": "the registered profile is not the one this migration placed"}]),
+                            **refuse}
+                previous = (manifest.get("switch") or {}).get("previous_default")
+                manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
+                writes.append(str(layout.profiles_path))
+            moved = _archive_target(manifest, destination, run["run_dir"] / ROLLED_BACK_DIR)
+            writes += moved
+    except RegistryBusy:
+        return {**_blocked(base, [{"kind": "registry_busy", "path": str(layout.profiles_path),
+                                   "detail": f"the profile registry stayed locked for {registry_timeout_sec:g}s; "
+                                             "nothing changed, try again"}]), **refuse}
+    result = _close_rollback(layout, state, base, target, run, manifest, manifest_path, migration_id, writes,
+                             moved, clock, source_parity="not compared: the source was live again before this run")
+    return {**result, "finished_interrupted_rollback": True}
+
+
+def _archive_target(manifest: Mapping[str, Any], destination: Mapping[str, Path], aside: Path) -> list[str]:
+    """Copy the fenced ledger into the archive and move this migration's other files there.
+
+    The ledger itself stays at its path, retired. Idempotent; never deletes.
+    """
     moved: list[str] = []
+    aside.mkdir(mode=0o700, exist_ok=True)
+    db_path = destination["db_path"]
+    archive = aside / db_path.name
+    if db_path.is_file() and not os.path.lexists(archive):
+        with _snapshot_connection(db_path) as snap:
+            _sqlite_copy(snap, archive)
+        os.chmod(archive, 0o400)
+        moved.append(str(archive))
+    owned = [Path(item["destination_path"]) for item in manifest.get("files", []) if item.get("role") != "database"]
     for path in owned:
         if not os.path.lexists(path):
             continue
-        aside.mkdir(mode=0o700, exist_ok=True)
         place = aside / path.name
         number = 0
         while os.path.lexists(place):
