@@ -13,7 +13,8 @@ Upgrade (M05) moves ONE legacy store into ONE target profile and leaves every ot
 2. Pause: an exclusive lock beside the canonical source ledger, so two migrations of one source
    can never overlap, whatever their targets. The gates run again under that lock. Then one write
    transaction on the source stays open for the whole copy: no client can write, and a crash makes
-   SQLite roll the uncommitted fence back.
+   SQLite roll the uncommitted fence back. The journal mode is left alone: idle connections may stay
+   open, an active writer makes the run refuse.
 3. Backup: SQLite's online backup API copies the source, committed WAL frames included, into an
    immutable snapshot; config and state files are copied beside it. A hashed restore manifest
    records every file, the schema, row counts, settings, hook registrations and the phase.
@@ -25,9 +26,11 @@ Upgrade (M05) moves ONE legacy store into ONE target profile and leaves every ot
    approvals, event order, pending requests, lesson revisions and a digest of every table must match
    between source, snapshot and staged copy (after the same re-keying). Any mismatch releases the
    source and deletes staging.
-6. Switch: files move into the profile paths, the source is retired (the shared retirement marker
-   and the fence triggers in one commit, a sentinel file, and no write permission), and then the
-   registry gains the profile in one atomic replace. The source is retired first: no moment has two
+6. Switch, under the shared registry lock (bounded wait): the target is checked again, files move
+   into the profile paths, the source is retired (the shared retirement marker and the fence
+   triggers in one commit, a sentinel file, and no write permission on the ledger and its -wal),
+   and then the registry gains the profile in one atomic replace. A crash between the retirement
+   and the registry write is reported as an interrupted switch, with its manifest and backup. The source is retired first: no moment has two
    writable stores. The destination never carries the marker or a fence trigger.
 
 Copies never get wider permissions than their source, and new directories are private (0700).
@@ -47,6 +50,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -66,8 +71,10 @@ from .workspace_profiles import (
     PROFILE_NAME_RE,
     RETIRED_STORE_SENTINEL,
     default_profiles_registry_path,
+    RegistryBusy,
     load_workspace_profiles,
-    register_migrated_profile,
+    register_migrated_profile_locked,
+    registry_lock,
 )
 
 WRITE_BITS = 0o222
@@ -76,6 +83,7 @@ MANIFEST_FORMAT = "pitloop-restore-manifest/1"
 MANIFEST_NAME = "restore-manifest.json"
 SENTINEL_NAME = RETIRED_STORE_SENTINEL
 LOCK_NAME = ".migration.lock"  # one per target profile, in staging
+REGISTRY_LOCK_TIMEOUT_SEC = 2.0  # bounded: the source write lock is held while we wait for it
 SOURCE_LOCK_NAME = ".ocx.db.migration.lock"  # one per source ledger, beside the canonical file
 DEFAULT_TARGET_PROFILE = "default"
 LEGACY_SOURCE_ID = "ocx"
@@ -358,9 +366,12 @@ def _blockers(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...
     """Unresolved work that makes a cutover unsafe. Read-only."""
     found: list[dict[str, Any]] = []
     marks = ",".join("?" for _ in LIVE_WORKER_STATES)
+    # A supported v2 ledger from before the admission columns has no tasks.attempt_id: every task
+    # there is attempt 1, which is what ensure_admission_schema fills in when it adds the column.
+    task_attempt = "attempt_id" if "attempt_id" in _columns(conn, "tasks") else "1"
     if _has(conn, "tasks"):
         for project, task_id, attempt, state in conn.execute(
-            f"SELECT project, task_id, attempt_id, state FROM tasks WHERE state IN ({marks}) ORDER BY project, task_id",
+            f"SELECT project, task_id, {task_attempt}, state FROM tasks WHERE state IN ({marks}) ORDER BY project, task_id",
             LIVE_WORKER_STATES,
         ):
             found.append({"kind": "live_worker", "project": project, "task_id": task_id, "attempt_id": attempt,
@@ -423,8 +434,9 @@ def _blockers(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...
     if _has(conn, "task_runtime_bindings"):
         task_state = "NULL"
         if _has(conn, "tasks"):
+            same_attempt = "t.attempt_id = b.attempt_id" if task_attempt == "attempt_id" else "b.attempt_id = 1"
             task_state = ("(SELECT t.state FROM tasks t WHERE t.project = b.project AND t.task_id = b.task_id "
-                          "AND t.attempt_id = b.attempt_id)")
+                          f"AND {same_attempt})")
         for project, task_id, attempt, pane, health, state in conn.execute(
             f"SELECT b.project, b.task_id, b.attempt_id, b.pane_id, b.runtime_health, {task_state} "
             "FROM task_runtime_bindings b WHERE b.status = 'active' ORDER BY b.project, b.task_id"
@@ -464,6 +476,7 @@ def _inspect(conn: sqlite3.Connection, now: float, own_profiles: tuple[str, ...]
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "fenced": fenced,
         "retired_to_profile": marker["target_profile"] if marker else None,
+        "retired_by_migration": marker["migration_id"] if marker else None,
         "pending_deliveries": pending,
         "lesson_history": {"lessons": counts.get("lessons", 0), "task_lessons": counts.get("task_lessons", 0)},
         "goal_controls": counts.get("goal_execution_controls", 0),
@@ -556,6 +569,94 @@ def _not_opened(path: Path, reason: str) -> dict[str, Any]:
     return {"path": str(path), "not_opened": reason, "populated": None, "blockers": []}
 
 
+# Where install_harness_hooks() registers Pitloop hooks, relative to the home being migrated.
+HARNESS_HOOK_FILES = (
+    ("claude", (".claude", "settings.json")),
+    ("codex", (".codex", "hooks.json")),
+    ("agy", (".gemini", "config", "hooks.json")),
+)
+_PITLOOP_COMMAND = re.compile(r"\b(?:pitloop|ocx2?)\b", re.IGNORECASE)
+
+
+def _hook_commands(node: Any, where: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
+    """Every (json key path, command) in a harness hook document, whatever its nesting."""
+    if isinstance(node, dict):
+        command = node.get("command")
+        if isinstance(command, str):
+            yield where, command
+        for key, value in node.items():
+            if key != "command":
+                yield from _hook_commands(value, (*where, str(key)))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _hook_commands(value, (*where, str(index)))
+
+
+def _hook_scripts(layout: MigrationLayout, command: str) -> list[Path]:
+    """Script files under the home being migrated that a hook command names. Never leaves that home."""
+    home = str(layout.home_dir)
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    found: list[Path] = []
+    for word in words:
+        word = word.replace("${HOME}", home).replace("$HOME", home)
+        if word.startswith("~/"):
+            word = home + word[1:]
+        if "/" not in word:
+            continue
+        path = Path(word)
+        if path.is_absolute() and path.is_relative_to(layout.home_dir) \
+                and _custom_location(layout, path) is None and path.is_file() and path not in found:
+            found.append(path)
+    return found
+
+
+def _harness_hooks(layout: MigrationLayout) -> list[dict[str, Any]]:
+    """Pitloop and OCX hook registrations in external harness configs, as unmanaged items.
+
+    Reads only the files of HARNESS_HOOK_FILES under layout.home_dir, and only when none of them is
+    reached through a link. A migration never writes them: they are reported for the user to keep,
+    re-point or remove, and the restore manifest records them.
+    """
+    items: list[dict[str, Any]] = []
+    action = "left in place; Pitloop never edits external harness configs during a migration"
+    for harness, parts in HARNESS_HOOK_FILES:
+        path = layout.home_dir.joinpath(*parts)
+        if not os.path.lexists(path):
+            continue
+        reason = _custom_location(layout, path)
+        if reason is not None:
+            items.append({"path": str(path), "category": "unmanaged", "kind": "hook_config", "harness": harness,
+                          "source": f"harness:{harness}", "not_opened": reason, "decision_required": True,
+                          "action": action})
+            continue
+        document = _read_json(path)
+        if document is None:
+            items.append({**_file_entry(path, "unmanaged"), "kind": "hook_config", "harness": harness,
+                          "source": f"harness:{harness}", "detail": "not valid JSON; not inspected",
+                          "decision_required": True, "action": action})
+            continue
+        config_sha = _sha256_file(path)
+        for where, command in _hook_commands(document):
+            scripts = _hook_scripts(layout, command)
+            names = " ".join([command, *(p.name for p in scripts)])
+            if not _PITLOOP_COMMAND.search(names):
+                continue
+            event = next((key for key in reversed(where) if not key.isdigit() and key != "hooks"), "")
+            items.append({"path": str(path), "category": "unmanaged", "kind": "hook", "harness": harness,
+                          "source": f"harness:{harness}", "event": event, "where": ".".join(where),
+                          "command": command, "sha256": config_sha, "decision_required": True, "action": action})
+            for script in scripts:
+                if any(item.get("path") == str(script) for item in items):
+                    continue
+                items.append({**_file_entry(script, "unmanaged"), "kind": "hook_script", "harness": harness,
+                              "source": f"harness:{harness}", "referenced_by": str(path),
+                              "decision_required": True, "action": action})
+    return items
+
+
 def _discover(layout: MigrationLayout, *, target: str, now: float) -> dict[str, Any]:
     conflicts: list[dict[str, Any]] = []
     unmanaged: list[dict[str, Any]] = []
@@ -576,6 +677,7 @@ def _discover(layout: MigrationLayout, *, target: str, now: float) -> dict[str, 
     present = bool(ocx_files or ocx_unmanaged or custom_ocx)
     sentinel = ocx_dirs["data"] / SENTINEL_NAME
     sentinel_found = not custom_ocx.keys() & {ocx_dirs["data"], sentinel} and sentinel.is_file()
+    sentinel_payload = _read_json(sentinel) if sentinel_found else None
     if present:
         generation = ocx_db["generation"] if ocx_db and "generation" in ocx_db else ("unknown" if ocx_db else "config-only" if ocx_files else "empty")
         sources.append({
@@ -584,12 +686,16 @@ def _discover(layout: MigrationLayout, *, target: str, now: float) -> dict[str, 
             "files": ocx_files, "database": ocx_db,
             "populated": bool(ocx_db and ocx_db.get("populated")),
             "retired": sentinel_found or bool(ocx_db and ocx_db.get("fenced")),
+            "sentinel": sentinel_payload if isinstance(sentinel_payload, dict) else ({} if sentinel_found else None),
             "migratable": True,
         })
         for path, reason in custom_ocx.items():
             conflicts.append({"kind": "custom_path", "source": LEGACY_SOURCE_ID, "path": str(path),
                               "blocks_apply": True,
                               "detail": f"{path} {reason}; it was not opened. Move the data back or decide by hand"})
+
+    # External harness hooks (Claude, Codex, Antigravity) under this home: reported, never touched.
+    unmanaged += _harness_hooks(layout)
 
     # Shared Pitloop files that a migration reads but never moves.
     shared_files = [
@@ -731,8 +837,9 @@ def _plan(layout: MigrationLayout, found: dict[str, Any], source: dict[str, Any]
         conflicts.append({"kind": "source_not_writable", "blocks_apply": True, "source": source["id"],
                           "detail": "the legacy ledger is read-only, so it cannot be fenced"})
     if source.get("retired"):
-        conflicts.append({"kind": "retired_source", "blocks_apply": True, "source": source["id"],
-                          "detail": "the legacy store is already fenced or migrated"})
+        conflicts.append(_interrupted_switch(layout, source, found["registered_profiles"]) or {
+            "kind": "retired_source", "blocks_apply": True, "source": source["id"],
+            "detail": "the legacy store is already fenced or migrated"})
     if not source.get("database"):
         conflicts.append({"kind": "no_source_ledger", "blocks_apply": True, "source": source["id"],
                           "detail": "the legacy store has no ocx.db; nothing to migrate (no empty ledger is created)"})
@@ -761,6 +868,41 @@ def _plan(layout: MigrationLayout, found: dict[str, Any], source: dict[str, Any]
                       "detail": "clears the write permission bits of the retired ledger"})
     owned.append({"action": "write_manifest", "path": str(stage / MANIFEST_NAME)})
     return {"destination": destination, "conflicts": conflicts, "owned_changes": owned}
+
+
+def _interrupted_switch(
+    layout: MigrationLayout, source: Mapping[str, Any], registered: list[str],
+) -> dict[str, Any] | None:
+    """A retired source whose target profile was never registered, or None. Reads only.
+
+    That is the state a crash leaves between the retirement commit and the registry write. P6a only
+    reports it and refuses another run (never overwrites, never un-retires); recovery is M06.
+    """
+    sentinel = source.get("sentinel") or {}
+    database = source.get("database") or {}
+    target = sentinel.get("migrated_to_profile") or database.get("retired_to_profile")
+    migration_id = sentinel.get("migration_id") or database.get("retired_by_migration")
+    if not target or target == "migrated" or target in registered:  # "migrated": a fence with no marker
+        return None
+    manifest = sentinel.get("manifest")
+    if not manifest and migration_id and PROFILE_NAME_RE.fullmatch(str(target)):
+        for candidate in sorted((layout.staging_root / str(target)).glob(f"*/{MANIFEST_NAME}")):
+            loaded = _read_json(candidate)
+            if isinstance(loaded, dict) and loaded.get("migration_id") == migration_id:
+                manifest = str(candidate)
+                break
+    backup = sentinel.get("backup_path")
+    if manifest and not backup:
+        loaded = _read_json(Path(manifest))
+        files = loaded.get("files", []) if isinstance(loaded, dict) else []
+        backup = next((f.get("backup_path") for f in files if f.get("role") == "database"), None)
+    return {
+        "kind": "interrupted_switch", "blocks_apply": True, "source": source["id"],
+        "target_profile": target, "migration_id": migration_id, "manifest_path": manifest, "backup_path": backup,
+        "detail": (f"the legacy store was retired for profile {target!r}, but the registry has no such profile: "
+                   f"the switch was interrupted. Manifest: {manifest or 'not found'}. "
+                   f"Backup: {backup or 'not found'}. Nothing was changed; recovery is manual (M06)."),
+    }
 
 
 def _models_origin(layout: MigrationLayout, dirs: Mapping[str, Path]) -> Path | None:
@@ -811,7 +953,7 @@ def _preview(layout: MigrationLayout, *, source: str | None, target: str, now: f
     elif selected.get("database"):
         blockers += [dict(item, source=selected["id"]) for item in selected["database"].get("blockers", [])]
     blockers += [
-        {"kind": item["kind"], "detail": item["detail"], "conflict": True}
+        {**{key: value for key, value in item.items() if key != "blocks_apply"}, "conflict": True}
         for item in conflicts if item.get("blocks_apply") and (selected is not None and selected["kind"] == "ocx")
         and (item.get("source") in (None, LEGACY_SOURCE_ID))
     ]
@@ -852,7 +994,8 @@ def render_preview_text(report: Mapping[str, Any]) -> str:
         ("owned changes (planned, not done)", "owned_changes",
          lambda c: f"{c['action']}: " + (f"{c['from']} -> {c['to']}" if "from" in c else c.get("path", ""))),
         ("conflicts", "conflicts", lambda c: f"{c['kind']}: {c['detail']}" + (" [blocks apply]" if c.get("blocks_apply") else "")),
-        ("unmanaged items (your decision; left in place)", "unmanaged_items", lambda c: f"{c['kind']}: {c['path']}"),
+        ("unmanaged items (your decision; left in place)", "unmanaged_items",
+         lambda c: f"{c['kind']}: {c['path']}" + (f" [{c['event']}] {c['command']}" if c.get("command") else "")),
         ("blockers", "blockers", lambda c: f"{c['kind']}: {c['detail']}"),
     ):
         items = report.get(key, [])
@@ -867,51 +1010,63 @@ def render_preview_text(report: Mapping[str, Any]) -> str:
 
 # ---------------------------------------------------------------- parity
 
-# Each facet is a list of (required tables, query). A query whose tables are absent is skipped on
-# both sides; a query that fails records the same error string on both sides.
-_FACETS: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
-    "task_ids": ((("tasks",), "SELECT project, task_id FROM tasks ORDER BY project, task_id"),),
+# Each facet is a list of (table, columns, order). A column that this ledger's schema lacks reads as
+# NULL on every side (older supported v2 ledgers predate the admission columns); "COUNT(*)" and "*"
+# pass through. An absent table is skipped on both sides; a query that fails records the same
+# error string on both sides. Order positions count the selected columns.
+_FACETS: dict[str, tuple[tuple[str, tuple[str, ...], str], ...]] = {
+    "task_ids": (("tasks", ("project", "task_id"), "ORDER BY 1, 2"),),
     "attempt_ids": (
-        (("tasks",), "SELECT project, task_id, attempt_id FROM tasks ORDER BY project, task_id"),
-        (("launch_claims",), "SELECT launch_id, project, task_id, attempt_id FROM launch_claims ORDER BY launch_id"),
+        ("tasks", ("project", "task_id", "attempt_id"), "ORDER BY 1, 2"),
+        ("launch_claims", ("launch_id", "project", "task_id", "attempt_id"), "ORDER BY 1"),
     ),
     "branch_refs": (
-        (("tasks",), "SELECT project, task_id, branch, base_ref, base_sha, worktree FROM tasks ORDER BY project, task_id"),
-        (("cuts",), "SELECT line_hash, ref, base_sha FROM cuts ORDER BY line_hash"),
+        ("tasks", ("project", "task_id", "branch", "base_ref", "base_sha", "worktree"), "ORDER BY 1, 2"),
+        ("cuts", ("line_hash", "ref", "base_sha"), "ORDER BY 1"),
     ),
     "commit_refs": (
-        (("verifications",), "SELECT verification_id, base_sha, head_sha FROM verifications ORDER BY verification_id"),
-        (("critic_reviews",), "SELECT review_id, base_sha, head_sha FROM critic_reviews ORDER BY review_id"),
-        (("waivers",), "SELECT waiver_id, head_sha FROM waivers ORDER BY waiver_id"),
+        ("verifications", ("verification_id", "base_sha", "head_sha"), "ORDER BY 1"),
+        ("critic_reviews", ("review_id", "base_sha", "head_sha"), "ORDER BY 1"),
+        ("waivers", ("waiver_id", "head_sha"), "ORDER BY 1"),
     ),
     "contract_fingerprints": (
-        (("verifications",), "SELECT verification_id, contract_fingerprint FROM verifications ORDER BY verification_id"),
-        (("critic_reviews",), "SELECT review_id, contract_fingerprint FROM critic_reviews ORDER BY review_id"),
-        (("launch_claims",), "SELECT launch_id, contract_fingerprint FROM launch_claims ORDER BY launch_id"),
+        ("verifications", ("verification_id", "contract_fingerprint"), "ORDER BY 1"),
+        ("critic_reviews", ("review_id", "contract_fingerprint"), "ORDER BY 1"),
+        ("launch_claims", ("launch_id", "contract_fingerprint"), "ORDER BY 1"),
     ),
     "review_counts": (
-        (("tasks",), "SELECT project, task_id, review_rounds FROM tasks ORDER BY project, task_id"),
-        (("critic_reviews",), "SELECT project, task_id, COUNT(*) FROM critic_reviews GROUP BY project, task_id ORDER BY project, task_id"),
-        (("reviews",), "SELECT COUNT(*) FROM reviews"),
+        ("tasks", ("project", "task_id", "review_rounds"), "ORDER BY 1, 2"),
+        ("critic_reviews", ("project", "task_id", "COUNT(*)"), "GROUP BY 1, 2 ORDER BY 1, 2"),
+        ("reviews", ("COUNT(*)",), ""),
     ),
     "approvals": (
-        (("waivers",), "SELECT * FROM waivers ORDER BY waiver_id"),
-        (("review_round_authorizations",), "SELECT * FROM review_round_authorizations ORDER BY auth_id"),
+        ("waivers", ("*",), "ORDER BY rowid"),
+        ("review_round_authorizations", ("*",), "ORDER BY rowid"),
     ),
     "event_order": (
-        (("task_events",), "SELECT event_id, project, task_id, from_state, to_state, source, created_at FROM task_events ORDER BY event_id"),
-        (("launch_claim_events",), "SELECT event_id, launch_id, event_kind FROM launch_claim_events ORDER BY event_id"),
-        (("goal_control_events",), "SELECT * FROM goal_control_events ORDER BY event_id"),
+        ("task_events", ("event_id", "project", "task_id", "from_state", "to_state", "source", "created_at"), "ORDER BY 1"),
+        ("launch_claim_events", ("event_id", "launch_id", "event_kind"), "ORDER BY 1"),
+        ("goal_control_events", ("*",), "ORDER BY event_id"),
     ),
     "pending_requests": (
-        (("planner_delivery_queue",), "SELECT * FROM planner_delivery_queue WHERE status = 'pending' ORDER BY delivery_id"),
-        (("decisions",), "SELECT * FROM decisions ORDER BY decision_id"),
+        ("planner_delivery_queue", ("*",), "WHERE status = 'pending' ORDER BY delivery_id"),
+        ("decisions", ("*",), "ORDER BY decision_id"),
     ),
     "lesson_revisions": (
-        (("lessons",), "SELECT lesson_id, fingerprint, revision, status, parent_lesson_id FROM lessons ORDER BY lesson_id"),
-        (("task_lessons",), "SELECT * FROM task_lessons ORDER BY project, task_id, attempt_id, lesson_id, lesson_revision"),
+        ("lessons", ("lesson_id", "fingerprint", "revision", "status", "parent_lesson_id"), "ORDER BY 1"),
+        ("task_lessons", ("*",), "ORDER BY rowid"),
     ),
 }
+_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def _facet_query(conn: sqlite3.Connection, table: str, columns: tuple[str, ...], order: str) -> str:
+    present = _columns(conn, table)
+    selected = [
+        column if not _IDENTIFIER.fullmatch(column) or column in present else f"NULL AS {column}"
+        for column in columns
+    ]
+    return f"SELECT {', '.join(selected)} FROM {_quote(table)} {order}".strip()
 
 
 def _facet_values(conn: sqlite3.Connection, target: str | None = None) -> dict[str, Any]:
@@ -919,12 +1074,13 @@ def _facet_values(conn: sqlite3.Connection, target: str | None = None) -> dict[s
     values: dict[str, Any] = {}
     for facet, queries in _FACETS.items():
         parts: list[Any] = []
-        for needed, query in queries:
-            if not all(_has(conn, table) for table in needed):
+        for table, columns, order in queries:
+            if not _has(conn, table):
                 parts.append(None)
                 continue
             try:
-                parts.append(_rows(conn.execute(query), target if needed[0] in PROFILE_KEYED_TABLES else None))
+                rows = conn.execute(_facet_query(conn, table, columns, order))
+                parts.append(_rows(rows, target if table in PROFILE_KEYED_TABLES else None))
             except sqlite3.DatabaseError as error:
                 parts.append(f"error: {error}")
         values[facet] = parts
@@ -956,51 +1112,42 @@ def _parity_mismatches(left: Mapping[str, Any], right: Mapping[str, Any]) -> lis
 class _SourceHold:
     """The write hold on one source ledger, and its permanent retirement.
 
-    acquire() leaves WAL mode, then opens one write transaction that holds the fence triggers. The
-    transaction stays open while other connections copy the ledger, so nobody can write. retire()
-    makes the fence permanent. release() undoes exactly what this migration did: it drops only the
-    triggers of its own migration_id, clears the shared marker only when this migration wrote it,
-    and removes the sentinel only when it wrote that too.
+    acquire() opens one write transaction (BEGIN IMMEDIATE) in whatever journal mode the ledger
+    uses, and puts the shared retirement marker and the fence triggers in it. The transaction stays
+    open, without a gap, from before the backup until retire() commits it, so nobody can write in
+    between. Idle connections are fine: in WAL mode they keep reading, and in rollback mode a
+    connection with no open read transaction holds no lock. An active writer makes acquire()
+    refuse, and a rollback-mode reader that still holds its shared lock makes retire() refuse.
+
+    release() undoes exactly what this migration did: it drops only the triggers of its own
+    migration_id, clears the shared marker only when this migration wrote it, restores the file
+    modes it changed, and removes the sentinel only when it wrote that too.
     """
 
     def __init__(self, source_db: Path, sentinel: Path, migration_id: str, *,
                  target_profile: str, retired_at: str) -> None:
         self.source_db = source_db
+        self.wal = Path(f"{source_db}-wal")
         self.target_profile = target_profile
         self.retired_at = retired_at
         self.sentinel = sentinel
         self.migration_id = migration_id
         self.mode = stat.S_IMODE(source_db.stat().st_mode)
+        self.wal_mode: int | None = None  # set when retire() stripped the -wal write bits
         self.triggers = 0
         self.journal_mode = ""
-        self._left_wal = False
         self._wrote_sentinel = False
         self.conn = sqlite3.connect(source_db, isolation_level=None, timeout=2)
 
-    def _journal(self) -> str:
-        return str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
-
     def acquire(self) -> dict[str, Any] | None:
         """Take the hold; return a blocker when the ledger is in use or already fenced."""
-        in_use = {"kind": "source_in_use", "detail": "another process has the legacy ledger open; stop it first"}
-        self.journal_mode = self._journal()
+        self.journal_mode = str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         try:
-            for _ in range(3):  # a client that opens the ledger in between can switch WAL on again
-                if self._journal() == "wal":
-                    # Fails while any other connection is open, which also proves that none is.
-                    self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-                    self._left_wal = True
-                    if str(self.conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0]).lower() != "delete":
-                        return in_use
-                self.conn.execute("BEGIN IMMEDIATE")
-                if self._journal() != "wal":
-                    break
-                self.conn.execute("ROLLBACK")
-            else:
-                return in_use
+            self.conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as error:
-            if "locked" in str(error) or "busy" in str(error):
-                return in_use
+            if _busy(error):
+                return {"kind": "source_in_use",
+                        "detail": "another connection is writing to the legacy ledger; let it finish first"}
             raise
         existing = read_ledger_retired_marker(self.conn)  # a marker row, or a fence trigger alone
         if existing is not None:
@@ -1023,22 +1170,43 @@ class _SourceHold:
                 self.triggers += 1
         return None
 
-    def retire(self, sentinel: Mapping[str, Any]) -> None:
-        """Make the source permanently read-only: sentinel, no write bits, then the fence commit.
+    def retire(self, sentinel: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Make the retirement permanent; return a blocker, with nothing committed, when it cannot.
 
-        Without write bits SQLite opens the file read-only. A connection that is already open keeps
-        its write access; the marker in the same commit stops its schema setup.
+        Order: the sentinel, then the COMMIT of marker and triggers, then a best-effort PASSIVE
+        checkpoint, then no write bits on the ledger and its -wal. The marker is durable at the
+        COMMIT, also while an idle reader pins an old snapshot so the checkpoint stays partial:
+        SQLite reads committed WAL frames on every later open, also after that reader is killed.
+        Without write bits a new connection opens read-only; one that is already open keeps its
+        write access, and the marker in the same commit stops its schema setup.
         """
         _atomic_json(self.sentinel, sentinel)
         self._wrote_sentinel = True
+        try:
+            self.conn.execute("COMMIT")
+        except sqlite3.OperationalError as error:
+            if _busy(error):  # rollback mode: a reader still holds its shared lock
+                return {"kind": "source_in_use",
+                        "detail": "a reader kept the legacy ledger locked, so the retirement could not commit; "
+                                  "nothing changed, try again when it is closed"}
+            raise
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        except sqlite3.Error:
+            pass  # best effort: the marker is already committed
         os.chmod(self.source_db, self.mode & ~WRITE_BITS)
-        self.conn.execute("COMMIT")
+        if self.wal.is_file():
+            self.wal_mode = stat.S_IMODE(self.wal.stat().st_mode)
+            os.chmod(self.wal, self.wal_mode & ~WRITE_BITS)
+        return None
 
     def release(self) -> bool:
-        """Give the source back as it was; True when none of this migration's triggers remain."""
+        """Give the source back as it was; True when none of this migration's state remains."""
         if self.conn.in_transaction:
             self.conn.execute("ROLLBACK")
         os.chmod(self.source_db, self.mode)
+        if self.wal_mode is not None and self.wal.is_file():
+            os.chmod(self.wal, self.wal_mode)
         if self._owns_anything():
             self.conn.execute("BEGIN IMMEDIATE")
             # Triggers first: the marker table is fenced too, so clearing it needs them gone.
@@ -1049,17 +1217,17 @@ class _SourceHold:
         if self._wrote_sentinel:
             self.sentinel.unlink(missing_ok=True)
             self._wrote_sentinel = False
-        if self._left_wal:
-            try:
-                self.conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.OperationalError:
-                pass  # a client is already using the ledger again; every client sets WAL itself
         return not self._owns_anything()
 
     def _owns_anything(self) -> bool:
         marker = read_ledger_retired_marker(self.conn)
         return bool(_fence_triggers(self.conn, self.migration_id)) or (
             marker is not None and marker["migration_id"] == self.migration_id)
+
+
+def _busy(error: sqlite3.OperationalError) -> bool:
+    text = str(error)
+    return "locked" in text or "busy" in text
 
 
 @contextmanager
@@ -1196,6 +1364,7 @@ def upgrade_profile(
     make_default: bool | None = None,
     clock: Callable[[], datetime] | None = None,
     after_stage: Callable[[Path], None] | None = None,
+    registry_timeout_sec: float = REGISTRY_LOCK_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """M05: back up, stage, verify, and switch ONE legacy store into ONE named profile.
 
@@ -1230,7 +1399,17 @@ def upgrade_profile(
         report, base = check()
         if report["blockers"]:
             return _blocked(base, report["blockers"])
-        return _upgrade_locked(layout, report, base, target_profile, make_default, clock, after_stage)
+        return _upgrade_locked(layout, report, base, target_profile, make_default, clock, after_stage,
+                               registry_timeout_sec)
+
+
+def _target_taken(layout: MigrationLayout, target: str, target_paths: Mapping[str, Path]) -> list[str]:
+    """Why the target is no longer free: its registry entry, or files at its paths. Reads only."""
+    taken = [str(path) for path in target_paths.values() if os.path.lexists(path)]
+    _, profiles = load_workspace_profiles(layout.profiles_path, home_dir=layout.home_dir)
+    if target in profiles:
+        taken.insert(0, f"{layout.profiles_path} [profiles.{target}]")
+    return taken
 
 
 def _blocked(base: Mapping[str, Any], blockers: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1240,6 +1419,7 @@ def _blocked(base: Mapping[str, Any], blockers: list[dict[str, Any]]) -> dict[st
 def _upgrade_locked(
     layout: MigrationLayout, report: Mapping[str, Any], base: Mapping[str, Any], target_profile: str,
     make_default: bool | None, clock: Callable[[], datetime] | None, after_stage: Callable[[Path], None] | None,
+    registry_timeout_sec: float,
 ) -> dict[str, Any]:
     """The writing half of upgrade_profile. The caller holds the source lock and passed the gates."""
     selected = next(item for item in report["sources"] if item["id"] == report["selected_source"])
@@ -1253,14 +1433,25 @@ def _upgrade_locked(
     sentinel = dirs["data"] / SENTINEL_NAME
     created: list[Path] = []
     placed: list[Path] = []
+    placed_dirs: list[Path] = []
     switched = False
     hold: _SourceHold | None = None
 
     def undo() -> dict[str, Any]:
-        """Undo everything before the switch: placed files, staging, then the hold on the source."""
+        """Undo everything before the switch: placed files, staging, then the hold on the source.
+
+        Removes only what this run placed (files, then the directories it created, when empty).
+        Idempotent, so a second call after a refusal changes nothing.
+        """
         for path in placed:
             path.unlink(missing_ok=True)
         placed.clear()
+        for directory in reversed(placed_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass  # not empty: someone else's file is there now, and it stays
+        placed_dirs.clear()
         if run_dir.exists():
             shutil.rmtree(run_dir)
         return {"source_unfenced": hold is None or hold.release(), "staging_removed": not run_dir.exists()}
@@ -1338,7 +1529,13 @@ def _upgrade_locked(
             }
             manifest["hook_registrations"] = {
                 "config_hooks": settings.get("hooks") if isinstance(settings, dict) else None,
-                "unmanaged_hooks": [item["path"] for item in report["unmanaged_items"] if item.get("kind") == "hook"],
+                "unmanaged_hooks": [item["path"] for item in report["unmanaged_items"]
+                                    if item.get("kind") == "hook" and not item.get("source", "").startswith("harness:")],
+                "harness_hooks": [
+                    {key: item[key] for key in ("harness", "kind", "path", "event", "where", "command", "sha256",
+                                                "referenced_by", "not_opened") if key in item}
+                    for item in report["unmanaged_items"] if item.get("source", "").startswith("harness:")
+                ],
             }
             staged_db = staged_dir / "pitloop.db"
             with closing_ro(backup_db) as snapshot:
@@ -1393,17 +1590,45 @@ def _upgrade_locked(
         _phase(manifest, "verified", clock)
         _write_manifest(manifest_path, manifest)
 
-        # Switch: place files (not yet visible), retire the source, then one atomic registry replace.
-        for key, staged, mode in [("db_path", staged_db, hold.mode), *((k, path, m) for k, _, path, m in staged_files)]:
-            _place_file(staged, target_paths[key], mode, created)
-            placed.append(target_paths[key])
-        hold.retire({"migrated_to_profile": target_profile, "source_db_name": source_db.name,
-                     "db_path": str(target_paths["db_path"]), "manifest": str(manifest_path),
-                     "migration_id": migration_id, "at": _iso(_now(clock)),
-                     "fence": "the ledger is read-only and every table rejects INSERT, UPDATE and DELETE"})
-        registered = register_migrated_profile(
-            target_profile, paths=target_paths, profiles_path=layout.profiles_path, make_default=make_default,
-        )
+        # Switch. Verified lock order:
+        #     _source_lock(source_db) -> SQLite BEGIN IMMEDIATE (the hold) -> registry_lock(profiles_path)
+        # Only ocx.workspace_profiles (add, remove, migration registration) takes the registry lock,
+        # and nothing that holds it opens a ledger for write, so this order cannot deadlock. The wait
+        # is bounded anyway, because the source write lock is held while we wait. Inside the lock
+        # there is nothing slow: the final re-check, placing the staged files, the retirement commit
+        # and the registry write. Backup, staging, hashing and parity are all done above.
+        try:
+            with registry_lock(layout.profiles_path, timeout_sec=registry_timeout_sec):
+                try:
+                    taken = _target_taken(layout, target_profile, target_paths)
+                    if taken:
+                        return {**_blocked(base, [{"kind": "target_exists", "profile": target_profile,
+                                                   "paths": taken,
+                                                   "detail": f"profile {target_profile!r} appeared during the "
+                                                             "migration; its files are left untouched"}]),
+                                **undo()}
+                    for key, staged, mode in [("db_path", staged_db, hold.mode),
+                                              *((k, path, m) for k, _, path, m in staged_files)]:
+                        _place_file(staged, target_paths[key], mode, placed_dirs)
+                        placed.append(target_paths[key])
+                    problem = hold.retire({
+                        "migrated_to_profile": target_profile, "source_db_name": source_db.name,
+                        "db_path": str(target_paths["db_path"]), "manifest": str(manifest_path),
+                        "backup_path": str(backup_db), "migration_id": migration_id, "at": _iso(_now(clock)),
+                        "fence": "the ledger is read-only and every table rejects INSERT, UPDATE and DELETE"})
+                    if problem is not None:
+                        return {**_blocked(base, [problem]), **undo()}
+                    registered = register_migrated_profile_locked(
+                        target_profile, paths=target_paths, profiles_path=layout.profiles_path,
+                        make_default=make_default,
+                    )
+                except BaseException:
+                    undo()  # still under the registry lock; removes only what this run placed
+                    raise
+        except RegistryBusy:
+            return {**_blocked(base, [{"kind": "registry_busy", "path": str(layout.profiles_path),
+                                       "detail": f"the profile registry stayed locked for {registry_timeout_sec:g}s; "
+                                                 "nothing changed, try again"}]), **undo()}
         switched = True
         manifest["switch"] = {"registry": registered, "sentinel": str(sentinel)}
         _phase(manifest, "switched", clock)

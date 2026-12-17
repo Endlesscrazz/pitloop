@@ -14,8 +14,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -36,7 +39,12 @@ from ocx.profile_migration import (
 from ocx.schema import OcxConfig
 from ocx.state_machine import TaskStateMachine
 from ocx.store import OcxStore
-from ocx.workspace_profiles import activate_workspace_profile, load_workspace_profiles, resolve_workspace_profile
+from ocx.workspace_profiles import (
+    activate_workspace_profile,
+    add_workspace_profile,
+    load_workspace_profiles,
+    resolve_workspace_profile,
+)
 from tests.test_v16_m05_ledger_retirement_guard import ENTRY_POINTS
 from tests.test_v16_m04_migration_preview import (
     LEGACY_BRANCH,
@@ -116,7 +124,10 @@ class WalAwareUpgradeTests(UpgradeCase):
                 insert_task(old_store, "late-write", "feature/late")
             old_store.close()
             self.assertIn(expected, str(caught.exception))
-            os.chmod(self.synthetic.ocx_db, 0o600)
+            for suffix in ("", "-wal", "-shm"):  # someone restores the write bits by hand
+                path = Path(f"{self.synthetic.ocx_db}{suffix}")
+                if path.exists():
+                    os.chmod(path, 0o600)
         new_store = sqlite3.connect(destination)
         insert_task(new_store, "after-switch", "feature/after")
         new_store.commit()
@@ -420,20 +431,10 @@ class SourceOwnershipTests(UpgradeCase):
         hold.conn.close()
         self.assertEqual(self._triggers(), [foreign])
 
-    def test_open_client_blocks_and_the_source_stays_usable(self) -> None:
-        self.synthetic.ocx_v2()
-        writer = self.synthetic.open_wal_writer()
-        self.addCleanup(writer.close)
-        result = self.upgrade("work")
-        self.assertEqual([b["kind"] for b in result["blockers"]], ["source_in_use"])
-        self.assertFalse((self.synthetic.data / "pitloop").exists())
-        insert_task(writer, "still-writable", "feature/still")
-        writer.commit()
-
     def test_failed_registry_switch_gives_the_source_back(self) -> None:
         self.synthetic.ocx_v2()
         os.chmod(self.synthetic.ocx_db, 0o640)
-        with mock.patch.object(profile_migration, "register_migrated_profile", side_effect=OSError("disk full")), \
+        with mock.patch.object(profile_migration, "register_migrated_profile_locked", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
             self.upgrade("work")
         self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), 0o640)
@@ -572,7 +573,9 @@ class MarkerInHoldTests(UpgradeCase):
         self.assertEqual(marker_of(self.synthetic.ocx_db)["migration_id"], "theirs")
         result = self.upgrade("work")
         self.assertEqual(result["status"], "blocked")
-        self.assertIn("retired_source", [b["kind"] for b in result["blockers"]])
+        # Retired for a profile that the registry lacks: reported as an interrupted switch, never touched.
+        found = [b for b in result["blockers"] if b["kind"] == "interrupted_switch"]
+        self.assertEqual([(b["target_profile"], b["manifest_path"]) for b in found], [("elsewhere", None)])
         self.assertEqual(master(self.synthetic.ocx_db), before)
 
     def test_an_aborted_upgrade_leaves_no_marker(self) -> None:
@@ -772,7 +775,7 @@ class RetiredSourceTests(UpgradeCase):
 
     def test_failed_switch_removes_the_marker_and_fence(self) -> None:
         self.synthetic.ocx_v1()
-        with mock.patch.object(profile_migration, "register_migrated_profile", side_effect=OSError("disk full")), \
+        with mock.patch.object(profile_migration, "register_migrated_profile_locked", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
             self.upgrade("work")
         self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"), [("launches",)])
@@ -829,6 +832,305 @@ class PermissionTests(UpgradeCase):
         self.assertEqual(stat.S_IMODE(self.synthetic.profile_paths("work")["config_path"].stat().st_mode), 0o640)
         saved = next(p for p in Path(result["backup_dir"]).rglob("config.json"))
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o440)
+
+
+class RegistryRaceTests(UpgradeCase):
+    """R4 B1: promotion runs under the shared registry lock, with a bounded wait and a clean refusal."""
+
+    def test_registry_lock_is_shared_and_its_wait_is_bounded(self) -> None:
+        from ocx.workspace_profiles import RegistryBusy, registry_lock
+
+        with registry_lock(self.synthetic.registry):
+            started = datetime.now()
+            with self.assertRaises(RegistryBusy):
+                with registry_lock(self.synthetic.registry, timeout_sec=0.2):
+                    pass
+            self.assertLess((datetime.now() - started).total_seconds(), 2)
+            adder = threading.Thread(target=add_workspace_profile, args=("other",),
+                                     kwargs={"profiles_path": self.synthetic.registry, "home_dir": self.synthetic.home})
+            adder.start()
+            adder.join(0.3)
+            self.assertTrue(adder.is_alive(), "add_workspace_profile did not wait for the registry lock")
+        adder.join(30)
+        self.assertIn("other", load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)[1])
+
+    def test_busy_registry_blocks_and_gives_the_source_back(self) -> None:
+        from ocx.workspace_profiles import registry_lock
+
+        self.synthetic.ocx_v2()
+        mode = stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode)
+        with registry_lock(self.synthetic.registry):
+            result = self.upgrade("work", registry_timeout_sec=0.2)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual([b["kind"] for b in result["blockers"]], ["registry_busy"])
+        self.assertTrue(result["source_unfenced"])
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        self.assertEqual(read_ro(self.synthetic.ocx_db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"), [(0,)])
+        self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), mode)
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+        for path in self.synthetic.profile_paths("work").values():
+            self.assertFalse(path.exists(), path)
+        self.assertFalse((self.synthetic.data / "pitloop" / "migrations" / "work").exists())
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        insert_task(conn, "still-writable", "feature/still")
+        conn.commit()
+        conn.close()
+
+    def test_target_added_before_the_switch_blocks_without_touching_its_files(self) -> None:
+        self.synthetic.ocx_v2()
+        created: dict[Path, bytes] = {}
+
+        def add_target(_: Path) -> None:
+            add_workspace_profile("work", profiles_path=self.synthetic.registry, home_dir=self.synthetic.home)
+            for path in self.synthetic.profile_paths("work").values():
+                if path.exists():
+                    created[path] = path.read_bytes()
+
+        result = self.upgrade("work", after_stage=add_target)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual([b["kind"] for b in result["blockers"]], ["target_exists"])
+        self.assertTrue(created)
+        self.assertEqual({path: path.read_bytes() for path in created}, created)
+        self.assertFalse(self.synthetic.profile_paths("work")["db_path"].exists())
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        self.assertEqual(sorted(load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)[1]), ["work"])
+
+    def test_add_workspace_profile_waits_for_the_promotion_and_then_refuses(self) -> None:
+        self.synthetic.ocx_v2()
+        real_place, outcome, threads = profile_migration._place_file, [], []
+
+        def add() -> None:
+            try:
+                add_workspace_profile("work", profiles_path=self.synthetic.registry, home_dir=self.synthetic.home)
+                outcome.append(None)
+            except ValueError as error:
+                outcome.append(error)
+
+        def place(*args, **kwargs):
+            if not threads:
+                threads.append(threading.Thread(target=add))
+                threads[0].start()
+                threads[0].join(0.3)
+                self.assertTrue(threads[0].is_alive(), "add_workspace_profile ran inside the promotion")
+            return real_place(*args, **kwargs)
+
+        with mock.patch.object(profile_migration, "_place_file", place):
+            result = self.upgrade("work")
+        threads[0].join(30)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertIn("already exists", str(outcome[0]))
+        profile = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)[1]["work"]
+        self.assertEqual(str(profile.db_path), result["profile"]["db_path"])
+
+    def test_a_crash_between_retire_and_registration_is_reported_and_refused(self) -> None:
+        self.synthetic.ocx_v2()
+        child = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from ocx import profile_migration\n"
+            "profile_migration.register_migrated_profile_locked = lambda *a, **k: os._exit(70)\n"
+            "profile_migration.upgrade_profile(target_profile='work', home_dir=Path(sys.argv[1]))\n"
+            "os._exit(3)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", child, str(self.synthetic.home)], capture_output=True, text=True,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.synthetic.home), "PYTHONDONTWRITEBYTECODE": "1",
+                 "PYTHONPATH": str(Path(profile_migration.__file__).resolve().parents[1])},
+        )
+        self.assertEqual(done.returncode, 70, done.stderr)
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["target_profile"], "work")  # retired, not registered
+        self.assertNotIn("work", load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)[1])
+        before = tree_snapshot(self.synthetic.root)
+        report = profile_migration.preview_profile_migration(home_dir=self.synthetic.home, target_profile="work")
+        again = self.upgrade("work")
+        self.assertEqual(again["status"], "blocked")
+        for blockers in (report["blockers"], again["blockers"]):
+            found = [b for b in blockers if b["kind"] == "interrupted_switch"]
+            self.assertEqual(len(found), 1, blockers)
+            self.assertEqual(found[0]["target_profile"], "work")
+            self.assertTrue(Path(found[0]["manifest_path"]).is_file())
+            self.assertTrue(Path(found[0]["backup_path"]).is_file())
+            self.assertIn(found[0]["manifest_path"], found[0]["detail"])
+            self.assertIn(found[0]["backup_path"], found[0]["detail"])
+        self.assertEqual([b["detail"] for b in report["blockers"] if b["kind"] == "interrupted_switch"],
+                         [b["detail"] for b in again["blockers"] if b["kind"] == "interrupted_switch"])
+        self.assertEqual(tree_snapshot(self.synthetic.root), before)  # never un-retired, never overwritten
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["target_profile"], "work")
+
+
+class OlderSchemaUpgradeTests(UpgradeCase):
+    """R4 B2: a supported pre-admission v2 ledger upgrades with full parity."""
+
+    def test_pre_admission_ledger_upgrades(self) -> None:
+        self.synthetic.ocx_v2_pre_admission()
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        destination = Path(result["profile"]["db_path"])
+        self.assertEqual(read_ro(destination, "SELECT branch FROM tasks WHERE task_id = 'legacy-task'"), [(LEGACY_BRANCH,)])
+        self.assertNotIn("attempt_id", [row[1] for row in read_ro(destination, "PRAGMA table_info(tasks)")])
+        # Every facet is really compared: none degrades to the same error string on both sides.
+        with contextlib.closing(sqlite3.connect(f"{destination.as_uri()}?mode=ro", uri=True)) as conn:
+            facets = profile_migration._facet_values(conn)
+        errors = [(name, part) for name, parts in facets.items() if isinstance(parts, list)
+                  for part in parts if isinstance(part, str)]
+        self.assertEqual(errors, [])
+        self.assertEqual(facets["attempt_ids"][0], [["demo", "fixture-task", None], ["demo", "legacy-task", None]])
+        with TaskStateMachine(destination) as machine:  # the new store adds the admission columns itself
+            columns = [row[1] for row in machine.connection.execute("PRAGMA table_info(tasks)")]
+        self.assertIn("attempt_id", columns)
+
+
+class IdleConnectionTests(UpgradeCase):
+    """R4 B3: idle connections no longer block; active writers and held read locks still do."""
+
+    def test_idle_wal_connection_migrates_and_is_fenced(self) -> None:
+        self.synthetic.ocx_v2()
+        idle = self.synthetic.open_wal_writer()  # wal_autocheckpoint=0, committed WAL-only rows, left open
+        self.addCleanup(idle.close)
+        self.assertGreater(Path(f"{self.synthetic.ocx_db}-wal").stat().st_size, 0)
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        backup = Path(result["backup_dir"]) / "ocx.db"
+        destination = Path(result["profile"]["db_path"])
+        for path in (backup, destination):
+            self.assertEqual(read_ro(path, "SELECT branch FROM tasks WHERE task_id = 'wal-only-task'"), [("feature/wal-only",)])
+        with contextlib.closing(sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)) as b, \
+                contextlib.closing(sqlite3.connect(f"{destination.as_uri()}?mode=ro", uri=True)) as d:
+            self.assertEqual(profile_migration._facet_values(b, "work")["table_digests"]["tasks"],
+                             profile_migration._facet_values(d)["table_digests"]["tasks"])
+        wal = Path(f"{self.synthetic.ocx_db}-wal")  # kept by the idle connection
+        self.assertTrue(wal.exists())
+        self.assertEqual(stat.S_IMODE(wal.stat().st_mode) & 0o222, 0)
+        self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode) & 0o222, 0)
+        before = tree_snapshot(self.synthetic.ocx_data)
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "fenced"):
+            insert_task(idle, "late", "feature/late")
+        idle.rollback()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "use target profile 'work'"):
+            schema.ensure_governance_schema(idle)
+        self.assertEqual(tree_snapshot(self.synthetic.ocx_data), before)
+
+    def test_an_active_writer_blocks_and_the_source_stays_usable(self) -> None:
+        self.synthetic.ocx_v2()
+        writer = sqlite3.connect(self.synthetic.ocx_db, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        result = self.upgrade("work")
+        self.assertEqual([b["kind"] for b in result["blockers"]], ["source_in_use"])
+        writer.execute("COMMIT")
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        insert_task(writer, "still-writable", "feature/still")
+
+    def test_the_hold_has_no_gap_during_the_backup(self) -> None:
+        self.synthetic.ocx_v2()
+        idle = self.synthetic.open_wal_writer()
+        self.addCleanup(idle.close)
+        real_copy, refused = profile_migration._sqlite_copy, []
+
+        def copy(source, destination, **options):
+            if not refused:
+                probe = sqlite3.connect(self.synthetic.ocx_db, timeout=0.1)
+                try:
+                    insert_task(probe, "mid-backup", "feature/mid")
+                    probe.commit()
+                    refused.append(False)
+                except sqlite3.OperationalError as error:
+                    refused.append("locked" in str(error))
+                finally:
+                    probe.close()
+            return real_copy(source, destination, **options)
+
+        with mock.patch.object(profile_migration, "_sqlite_copy", copy):
+            result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(refused, [True])
+        self.assertEqual(read_ro(Path(result["profile"]["db_path"]), "SELECT COUNT(*) FROM tasks WHERE task_id = 'mid-backup'"), [(0,)])
+
+    def test_rollback_mode_reader_holding_a_shared_lock_blocks_the_commit(self) -> None:
+        self.synthetic.ocx_v1()
+        mode = stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode)
+        reader = sqlite3.connect(self.synthetic.ocx_db, isolation_level=None)
+        self.addCleanup(reader.close)
+
+        def hold_shared(_: Path) -> None:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM launches").fetchall()
+
+        result = self.upgrade("work", after_stage=hold_shared)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual([b["kind"] for b in result["blockers"]], ["source_in_use"])
+        reader.execute("COMMIT")
+        self.assertTrue(result["source_unfenced"])
+        self.assertIsNone(marker_of(self.synthetic.ocx_db))
+        self.assertEqual(stat.S_IMODE(self.synthetic.ocx_db.stat().st_mode), mode)
+        self.assertFalse((self.synthetic.ocx_data / SENTINEL_NAME).exists())
+        for path in self.synthetic.profile_paths("work").values():
+            self.assertFalse(path.exists(), path)
+        self.assertFalse(self.synthetic.registry.exists())
+        reader.execute("INSERT INTO launches VALUES ('h2', 't', 'demo', 'x')")
+
+    def test_rollback_mode_idle_connection_migrates(self) -> None:
+        self.synthetic.ocx_v1()
+        idle = sqlite3.connect(self.synthetic.ocx_db)
+        self.addCleanup(idle.close)
+        idle.execute("SELECT COUNT(*) FROM launches").fetchall()  # used, but no open read transaction
+        self.assertEqual(self.upgrade("work")["status"], "completed")
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "fenced"):
+            idle.execute("INSERT INTO launches VALUES ('h2', 't', 'demo', 'x')")
+
+    def test_marker_survives_a_killed_idle_process_with_an_incomplete_checkpoint(self) -> None:
+        self.synthetic.ocx_v2()
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sqlite3, sys, time\n"
+             "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+             "c.execute('PRAGMA wal_autocheckpoint = 0')\n"
+             "c.execute(\"INSERT INTO launches (line_hash, ts, project, task_id, executor, model) VALUES ('w', 't', 'demo', 'x', 'e', 'm')\")\n"
+             "c.execute('BEGIN')\n"
+             "c.execute('SELECT COUNT(*) FROM tasks').fetchall()  # pins an old read snapshot\n"
+             "print('ready', flush=True)\n"
+             "time.sleep(600)\n",
+             str(self.synthetic.ocx_db)],
+            stdout=subprocess.PIPE, text=True,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.synthetic.home)},
+        )
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.assertEqual(child.stdout.readline().strip(), "ready")
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        child.send_signal(signal.SIGKILL)
+        child.wait(30)
+        child.stdout.close()
+        self.assertEqual(marker_of(self.synthetic.ocx_db)["target_profile"], "work")
+        fresh = sqlite3.connect(self.synthetic.ocx_db)
+        self.addCleanup(fresh.close)
+        self.assertEqual(schema.read_ledger_retired_marker(fresh)["target_profile"], "work")
+        with self.assertRaises(sqlite3.OperationalError):
+            insert_task(fresh, "late", "feature/late")
+        fresh.rollback()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "use target profile 'work'"):
+            schema.ensure_governance_schema(fresh)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "use target profile 'work'"):
+            TaskStateMachine(self.synthetic.ocx_db)
+        self.assertEqual(read_ro(Path(result["profile"]["db_path"]), "SELECT COUNT(*) FROM launches WHERE line_hash = 'w'"), [(1,)])
+
+
+class HarnessHookManifestTests(UpgradeCase):
+    """R4 B4: external harness hook registrations reach the manifest and stay untouched."""
+
+    def test_upgrade_records_harness_hooks_without_touching_them(self) -> None:
+        self.synthetic.ocx_v2()
+        files = self.synthetic.install_harness_hooks()
+        roots = [self.synthetic.home / name for name in (".claude", ".codex", ".gemini")]
+        before = {str(root): tree_snapshot(root) for root in roots}
+        result = self.upgrade("work")
+        self.assertEqual(result["status"], "completed", result)
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        recorded = manifest["hook_registrations"]["harness_hooks"]
+        self.assertEqual({item["harness"] for item in recorded}, {"claude", "codex", "agy"})
+        self.assertIn(str(files["script"]), [item["path"] for item in recorded if item["kind"] == "hook_script"])
+        self.assertEqual({str(root): tree_snapshot(root) for root in roots}, before)
+        self.assertNotIn(str(files["claude"]), json.dumps(result["writes"]))
 
 
 class UpgradeCliTests(UpgradeCase):

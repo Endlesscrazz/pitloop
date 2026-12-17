@@ -176,6 +176,55 @@ class SyntheticHome:
         conn.commit()
         return conn
 
+    def ocx_v2_pre_admission(self) -> None:
+        """A supported v2 ledger from before the admission columns (ensure_admission_schema adds them)."""
+        self.ocx_files()
+        conn = sqlite3.connect(self.ocx_db)
+        conn.executescript(SQLITE_DDL)
+        for table in ("waivers", "review_round_authorizations", "launch_claims", "launch_claim_events",
+                      "task_runtime_bindings"):
+            conn.execute(f"DROP TABLE {table}")
+        for table, column in (("tasks", "attempt_id"), ("verifications", "attempt_id"),
+                              ("verifications", "contract_fingerprint"), ("critic_reviews", "attempt_id"),
+                              ("critic_reviews", "contract_fingerprint")):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        for task_id, branch in (("legacy-task", LEGACY_BRANCH), ("fixture-task", FIXTURE_BRANCH)):
+            conn.execute(
+                "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, state, review_rounds, "
+                "created_at, updated_at) VALUES ('demo', ?, '/repo/demo', ?, 'main', 'g', 'archived', 1, ?, ?)",
+                (task_id, branch, NOW, NOW))
+        conn.execute("INSERT INTO task_events (project, task_id, from_state, to_state, source, created_at) "
+                     "VALUES ('demo', 'legacy-task', 'running', 'archived', 'cli', ?)", (NOW,))
+        conn.execute("INSERT INTO critic_reviews (project, task_id, round_num, reviewer, model, base_sha, head_sha, "
+                     "verdict, summary, created_at) VALUES ('demo', 'legacy-task', 1, 'codex', 'm', 'a', 'b', "
+                     "'approve', 'ok', ?)", (NOW,))
+        conn.commit()
+        conn.close()
+
+    def install_harness_hooks(self) -> dict[str, Path]:
+        """Hook files in the exact format of the real installer, written into this synthetic home only."""
+        from ocx.harness_hooks import install_harness_hooks
+
+        install_harness_hooks(home_dir=self.home, harnesses=["claude", "agy", "codex"], apply=True)
+        files = {"claude": self.home / ".claude" / "settings.json", "codex": self.home / ".codex" / "hooks.json",
+                 "agy": self.home / ".gemini" / "config" / "hooks.json"}
+        # A user hook that runs a Pitloop script, and an unrelated one that must not be reported.
+        script = self.home / ".claude" / "hooks" / "pitloop-shunt.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\npitloop shunt-guard\n", encoding="utf-8")
+        settings = json.loads(files["claude"].read_text(encoding="utf-8"))
+        outside = self.root / "outside-home" / "pitloop-outside.sh"  # exists, but outside this home
+        outside.parent.mkdir()
+        outside.write_text("#!/bin/sh\n", encoding="utf-8")
+        settings["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "$HOME/.claude/hooks/pitloop-shunt.sh"},
+            {"type": "command", "command": f"{outside} --check"},
+            {"type": "command", "command": "~/../outside-home/pitloop-outside.sh"},
+            {"type": "command", "command": "echo unrelated"},
+        ]}]
+        files["claude"].write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        return {**files, "script": script, "outside": outside}
+
     def leave_wal_frames(self) -> None:
         """Leave uncheckpointed committed rows on disk with no open connection, as after a crash."""
         writer = self.open_wal_writer()
@@ -308,6 +357,53 @@ class PreviewHomesTests(SyntheticHomeCase):
         self.assertFalse(report["destinations"][0]["becomes_default"])
         self.assertTrue(report["ready"], report["blockers"])
         self.assertEqual(report["conflicts"], [])
+
+
+class OlderSchemaAndHarnessHookTests(SyntheticHomeCase):
+    """R4 B2 and B4 in the read-only preview."""
+
+    def test_pre_admission_v2_ledger_is_readable_and_ready(self) -> None:
+        self.synthetic.ocx_v2_pre_admission()
+        report = self.assert_read_only()
+        source = next(s for s in report["sources"] if s["id"] == "ocx")
+        self.assertNotIn("error", source["database"])
+        self.assertEqual((source["generation"], source["populated"]), ("v2", True))
+        self.assertEqual(source["database"]["row_counts"]["tasks"], 2)
+        self.assertTrue(report["ready"], report["blockers"])
+
+    def test_pre_admission_live_worker_is_still_found(self) -> None:
+        self.synthetic.ocx_v2_pre_admission()
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        conn.execute("UPDATE tasks SET state = 'running' WHERE task_id = 'fixture-task'")
+        conn.commit()
+        conn.close()
+        report = self.assert_read_only()
+        self.assertEqual([(b["kind"], b["attempt_id"]) for b in report["blockers"]], [("live_worker", 1)])
+
+    def test_external_harness_hooks_are_reported_and_untouched(self) -> None:
+        self.synthetic.ocx_v2()
+        files = self.synthetic.install_harness_hooks()
+        report = self.assert_read_only()  # byte-for-byte: the harness files are only read
+        hooks = [item for item in report["unmanaged_items"] if item.get("source", "").startswith("harness:")]
+        by_harness: dict[str, list[dict]] = {}
+        for item in hooks:
+            by_harness.setdefault(item["harness"], []).append(item)
+        self.assertEqual(sorted(by_harness), ["agy", "claude", "codex"])
+        for harness, path in (("claude", files["claude"]), ("codex", files["codex"]), ("agy", files["agy"])):
+            registrations = [i for i in by_harness[harness] if i["kind"] == "hook"]
+            self.assertTrue(registrations, harness)
+            for item in registrations:
+                self.assertEqual(item["path"], str(path))
+                self.assertTrue(item["decision_required"])
+                self.assertRegex(item["command"], "pitloop")
+        events = {(i["harness"], i["event"]) for i in hooks if i["kind"] == "hook"}
+        self.assertTrue({("claude", "Stop"), ("codex", "SessionStart"), ("agy", "PreInvocation"),
+                         ("claude", "PreToolUse")} <= events, events)
+        self.assertNotIn("echo unrelated", json.dumps(hooks))
+        scripts = [i for i in hooks if i["kind"] == "hook_script"]
+        self.assertEqual([i["path"] for i in scripts], [str(files["script"])])  # never one outside the home
+        self.assertIn(f"{files['outside']} --check", [i.get("command") for i in hooks])
+        self.assertNotIn(str(files["claude"]), json.dumps(report["owned_changes"]))
 
 
 class PreviewNegativeControlTests(SyntheticHomeCase):
