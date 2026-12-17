@@ -27,6 +27,7 @@ from ocx.hooks import (
 )
 from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import OcxConfig
+from tests._isolation import pane_get_body
 
 PANE, SESSION = "w1:p2H", "side"
 BOTH = ("PITLOOP_DISABLE_PLANNER_NOTIFY", "OCX_DISABLE_PLANNER_NOTIFY")
@@ -546,6 +547,90 @@ class RecipientMismatchTests(PlannerNotifyCase):
         self.assertFalse(notify_planner_message("hi", env, runner=tmux))
         self.command = "claude"
         self.assertTrue(notify_planner_message("hi", env, runner=tmux))
+
+
+class ProducerShapedReportTests(PlannerNotifyCase):
+    """The exact `herdr pane get` answer the real producer returns (verified live).
+
+    The report names the agent (`claude`) and has NO `role` field and NO `session` field, so the
+    report alone cannot tell a planner from a worker that runs the same agent. The only proof of a
+    worker is an ACTIVE row for that pane in `task_runtime_bindings` of the ledger:
+
+    * active row for the pane: delivery is refused (nothing sent, queued, spawned or recorded);
+    * no active row (no row at all, a closed row, or a row for another pane): an untracked worker
+      and a planner look the same, so delivery proceeds. This is the boundary of what the live
+      check can prove; it is deliberate and covered by `test_without_an_active_row_delivery_proceeds`.
+    """
+
+    def real_report(self, pane: str = PANE) -> FakeHerdr:
+        herdr = FakeHerdr()
+        herdr.stdout = json.dumps(pane_get_body(pane))
+        pane_report = json.loads(herdr.stdout)["result"]["pane"]
+        self.assertEqual(pane_report["agent"], "claude")
+        self.assertNotIn("role", pane_report)
+        self.assertNotIn("session", pane_report)
+        return herdr
+
+    def ledger(self, *rows: tuple[str, str]) -> Path:
+        db = self.root / "ledger.db"
+        with closing(sqlite3.connect(db)) as connection:
+            connection.execute(
+                "CREATE TABLE task_runtime_bindings (project TEXT, task_id TEXT, attempt_id INTEGER, "
+                "binding_version INTEGER, herdr_session TEXT, pane_id TEXT, status TEXT)")
+            for index, (pane, status) in enumerate(rows, 1):
+                connection.execute(
+                    "INSERT INTO task_runtime_bindings VALUES ('demo', ?, 1, 1, ?, ?, ?)",
+                    (f"task-{index}", SESSION, pane, status))
+            connection.commit()
+        return db
+
+    def test_active_binding_for_the_pane_refuses_delivery(self) -> None:
+        db = self.ledger((PANE, "active"))
+        before = db.read_bytes()
+        env = {**self.env, "PITLOOP_DB_PATH": str(db)}
+        for label, call in (
+            ("message", lambda herdr: notify_planner_message("hi", env, runner=herdr, queue_path=self.queue)),
+            ("pane", lambda herdr: notify_planner_pane(self.action(), env, runner=herdr, queue_path=self.queue)),
+            ("verdict", lambda herdr: self.verdict(env, herdr)),
+        ):
+            with self.subTest(boundary=label):
+                herdr, errors = self.real_report(), io.StringIO()
+                with redirect_stderr(errors):
+                    self.assertFalse(call(herdr))
+                self.assertEqual(herdr.prompts, [])
+                self.assertEqual(len(herdr.gets), 1)
+                self.assertIn("recipient_active_worker_binding", errors.getvalue())
+                self.spawn.assert_not_called()
+                self.assertEqual(self.queue_files(), [])
+                self.assertFalse(self.diagnostics.exists())
+        self.assertEqual(db.read_bytes(), before, "the ledger was only read")
+
+    def test_queued_ping_for_a_tracked_worker_pane_is_dropped(self) -> None:
+        env = {**self.env, "PITLOOP_DB_PATH": str(self.ledger((PANE, "active")))}
+        self.seed("stale")
+        herdr = self.real_report()
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(flush_pending_planner_pings(
+                PANE, session=SESSION, queue_path=self.queue, env=env, runner=herdr, assume_idle=True), 0)
+        self.assertEqual((herdr.prompts, self.entries()), ([], []))
+        self.assertFalse(self.diagnostics.exists())
+
+    def test_without_an_active_row_delivery_proceeds(self) -> None:
+        for label, rows in (
+            ("empty ledger", ()), ("closed row", ((PANE, "closed"),)),
+            ("active row for another pane", (("w1:p9", "active"),)),
+        ):
+            with self.subTest(ledger=label):
+                env = {**self.env, "PITLOOP_DB_PATH": str(self.ledger(*rows))}
+                herdr = self.real_report()
+                self.assertTrue(notify_planner_message("hi", env, runner=herdr))
+                self.assertEqual(len(herdr.prompts), 1)
+                (self.root / "ledger.db").unlink()
+        herdr = self.real_report()  # no ledger file at all
+        self.assertTrue(notify_planner_message("hi", {**self.env, "PITLOOP_DB_PATH": str(self.root / "none.db")},
+                                               runner=herdr))
+        self.assertEqual(len(herdr.prompts), 1)
+        self.assertFalse(self.diagnostics.exists())
 
 
 class UnverifiedRecipientTests(PlannerNotifyCase):
