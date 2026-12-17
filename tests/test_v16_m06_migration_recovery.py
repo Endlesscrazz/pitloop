@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from ocx import cli, profile_migration
 from ocx.profile_migration import (
@@ -82,6 +83,8 @@ elif point.startswith("rollback"):
             real_unfence(*args, **kwargs)
             die()
         pm._unfence_source = unfence
+    elif point == "rollback_after_target_fence":  # target fence committed; no sentinel, manifest untouched
+        pm._strip_write_bits = die
     elif point == "rollback_after_sentinel":  # sentinel removed; manifest still says rollback_started
         real_remove = pm._remove_source_sentinel
         def remove(*args, **kwargs):
@@ -814,6 +817,106 @@ class R2PostSwitchReconciliationTests(RecoveryCase):
                 self.assertIn(kind, [item["kind"] for item in result["blockers"]])
                 write(self.target_db, repair)
         self.assertEqual(self.resume()["status"], "completed")
+
+
+class R3ExpiryNarrowingTests(RecoveryCase):
+    """R3 blocker 1: expiry narrowing follows admission.waiver_is_expired, not string order."""
+
+    def seed_waivers(self) -> None:
+        self.seed()
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        for waiver_id, expires in ((100, "2026-01-01T00:00:00Z"), (101, "2026-12-17T01:00:00Z")):
+            conn.execute(
+                "INSERT INTO waivers (waiver_id, project, task_id, attempt_id, head_sha, actor, reason, accepted_at, "
+                "expires_at) VALUES (?, 'demo', 'fixture-task', 1, 'c', 'planner', 'bounded', ?, ?)",
+                (waiver_id, NOW, expires))
+        conn.commit()
+        conn.close()
+        self.crash("post_switch_verification")
+
+    def assert_refused(self, sql: str, params: tuple, repair: str, repair_params: tuple) -> None:
+        write(self.target_db, sql, params)
+        result = self.resume()
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertIn("revived_authorization", [item["kind"] for item in result["blockers"]])
+        self.assertEqual(self.manifest()[1]["phase"], "switched")
+        write(self.target_db, repair, repair_params)
+
+    def test_clearing_an_expiry_is_never_narrowing(self) -> None:
+        self.seed_waivers()
+        restore = "UPDATE waivers SET expires_at = ? WHERE waiver_id = 100"
+        for cleared in ("", "   ", None, "not a time"):
+            with self.subTest(expires_at=cleared):
+                self.assert_refused("UPDATE waivers SET expires_at = ? WHERE waiver_id = 100", (cleared,),
+                                    restore, ("2026-01-01T00:00:00Z",))
+        self.assertEqual(self.resume()["status"], "completed")
+
+    def test_a_later_instant_with_an_earlier_looking_offset_is_refused(self) -> None:
+        self.seed_waivers()
+        later = "2026-12-17T00:30:00-05:00"  # 05:30Z: sorts before the baseline string, yet later
+        self.assertLess(later, "2026-12-17T01:00:00Z")
+        self.assert_refused("UPDATE waivers SET expires_at = ? WHERE waiver_id = 101", (later,),
+                            "UPDATE waivers SET expires_at = ? WHERE waiver_id = 101", ("2026-12-17T01:00:00Z",))
+        self.assertEqual(self.resume()["status"], "completed")
+
+    def test_a_genuinely_earlier_instant_is_narrowing(self) -> None:
+        self.seed_waivers()
+        earlier = "2026-12-16T19:00:00-05:00"  # 2026-12-17T00:00Z, an hour before the baseline
+        write(self.target_db, "UPDATE waivers SET expires_at = ? WHERE waiver_id = 101", (earlier,))
+        write(self.target_db, "UPDATE review_round_authorizations SET expires_at = '2098-12-31T19:00:00-05:00' "
+                              "WHERE auth_id = 'auth-active'")  # 2099-01-01T00:00Z: the same instant
+        result = self.resume()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["reconciliation"]["narrowed_rows"],
+                         {"waivers": 1, "review_round_authorizations": 1})
+
+
+class R3BusyTargetRollbackTests(RecoveryCase):
+    """R3 blocker 2: a reader that blocks the fence COMMIT leaves the target intact and usable."""
+
+    def test_active_reader_on_a_delete_journal_target_blocks_cleanly_then_rollback_succeeds(self) -> None:
+        self.seed()
+        source = facets(self.synthetic.ocx_db)
+        self.migrate()
+        self.assertEqual(read_ro(self.target_db, "PRAGMA journal_mode"), [("delete",)])
+        manifest_before = self.manifest()[0].read_bytes()
+        reader = sqlite3.connect(self.target_db, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN DEFERRED")
+        reader.execute("SELECT COUNT(*) FROM tasks").fetchall()  # holds a shared lock
+        with mock.patch.object(profile_migration, "TARGET_LOCK_TIMEOUT_SEC", 0.2):
+            result = self.rollback()
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual([item["kind"] for item in result["blockers"]], ["target_in_use"])
+        self.assertFalse(self.target_db.with_name(SENTINEL_NAME).exists())
+        self.assertEqual(self.manifest()[0].read_bytes(), manifest_before)  # still completed
+        self.assertEqual(self.manifest()[1]["phase"], "completed")
+        self.assertIsNone(marker_of(self.target_db))
+        self.assertEqual(self.triggers(self.target_db), [])
+        self.assertIn(TARGET, self.registered())
+        reader.execute("ROLLBACK")
+        write(self.target_db, "UPDATE tasks SET updated_at = updated_at")  # the target still takes writes
+        self.assertTrue(self.resume()["noop"])
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertEqual(marker_of(self.target_db)["target_profile"], "ocx")
+        self.assertTrue(self.target_db.with_name(SENTINEL_NAME).is_file())
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+
+    def test_crash_after_the_target_fence_commits_is_finished_by_rollback(self) -> None:
+        self.seed()
+        source = facets(self.synthetic.ocx_db)
+        self.migrate()
+        self.crash("rollback_after_target_fence")
+        self.assertEqual(marker_of(self.target_db)["target_profile"], "ocx")  # fenced, nothing else yet
+        self.assertEqual(self.manifest()[1]["phase"], "completed")
+        resumed = self.resume()
+        self.assertEqual([item["kind"] for item in resumed["blockers"]], ["rollback_in_progress"])
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertTrue(self.target_db.with_name(SENTINEL_NAME).is_file())
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+        self.assertNotIn(TARGET, self.registered())
 
 
 if __name__ == "__main__":

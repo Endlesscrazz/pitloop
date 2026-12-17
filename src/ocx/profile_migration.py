@@ -97,7 +97,8 @@ MANIFEST_FORMAT = "pitloop-restore-manifest/1"
 MANIFEST_NAME = "restore-manifest.json"
 SENTINEL_NAME = RETIRED_STORE_SENTINEL
 LOCK_NAME = ".migration.lock"  # one per target profile, in staging
-REGISTRY_LOCK_TIMEOUT_SEC = 2.0  # bounded: the source write lock is held while we wait for it
+REGISTRY_LOCK_TIMEOUT_SEC = 2.0
+TARGET_LOCK_TIMEOUT_SEC = 2.0  # bounded wait for the migrated ledger's write lock during a rollback  # bounded: the source write lock is held while we wait for it
 SOURCE_LOCK_NAME = ".ocx.db.migration.lock"  # one per source ledger, beside the canonical file
 DEFAULT_TARGET_PROFILE = "default"
 LEGACY_SOURCE_ID = "ocx"
@@ -1766,11 +1767,46 @@ _AUTHORIZATIONS: dict[str, tuple[str, Any, str]] = {
 }
 
 
+def _expiry(value: Any) -> tuple[str, datetime | None]:
+    """An expiry as admission.waiver_is_expired reads it: ("none", None) for no expiry (NULL or ""),
+    ("at", a UTC instant), or ("bad", None) for an unreadable value, which admission treats as
+    already expired. A naive time is UTC, "Z" and explicit offsets are honoured.
+    """
+    if value in (None, ""):
+        return "none", None
+    try:
+        moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return "bad", None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return "at", moment.astimezone(timezone.utc)
+
+
+def _expiry_narrows(old: Any, new: Any) -> bool:
+    """True when the new expiry ends authority no later than the old one, compared as instants.
+
+    Clearing an expiry, or an unreadable value on either side, is never narrowing: an unreadable
+    baseline already counts as expired, so any readable replacement would revive it.
+    """
+    (old_kind, old_at), (new_kind, new_at) = _expiry(old), _expiry(new)
+    if "bad" in (old_kind, new_kind):
+        return False
+    if old_kind == "none":
+        return True  # unbounded -> unbounded (NULL and "" alike) or -> a bound
+    return new_kind == "at" and new_at <= old_at
+
+
+def _expired(value: Any, now: datetime) -> bool:
+    kind, moment = _expiry(value)
+    return kind == "bad" or (kind == "at" and now >= moment)
+
+
 # Changes that only take authority away: superseding evidence, revoking or shortening a grant.
 _NARROWING: dict[str, Callable[[Any, Any], bool]] = {
     "superseded": lambda old, new: old in (0, None) and new == 1,
     "revoked_at": lambda old, new: old is None and new is not None,
-    "expires_at": lambda old, new: new is not None and (old is None or str(new) < str(old)),
+    "expires_at": _expiry_narrows,
 }
 _NARROWING_NOTES = frozenset({"superseded_at", "superseded_reason", "revoked_reason"})  # may only be filled in
 
@@ -1914,9 +1950,10 @@ def _reconcile(
                 report["revived_authorizations"].append(
                     {"table": table, "id": old[ident_at] if ident_at >= 0 else None, "changed": sorted(diff)})
 
+            now_at = _expiry(now_iso)[1] or datetime.now(timezone.utc)
+
             def closed(row: tuple) -> bool:
-                return (at >= 0 and row[at] != open_value) or (
-                    expiry >= 0 and row[expiry] is not None and str(row[expiry]) <= now_iso)
+                return (at >= 0 and row[at] != open_value) or (expiry >= 0 and _expired(row[expiry], now_at))
             spent = {content(row, (narrowing, ident)) for row in base.values() if closed(row)}
             for row in late:
                 if (at < 0 or row[at] == open_value) and content(row, (narrowing, ident)) in spent:
@@ -2167,7 +2204,10 @@ def _recovery_state(layout: MigrationLayout, target: str, manifest_path: Path | 
     if entry is not None and any(str(entry.get(key)) != str(value) for key, value in destination.items()):
         blockers.append({"kind": "registry_mismatch", "profile": target,
                          "detail": f"profile {target!r} is registered with other paths than this migration placed"})
-    state["completed"] = manifest.get("phase") == "completed" and entry is not None
+    db_path = Path(destination.get("db_path", ""))
+    # A rollback whose target fence committed before it could record anything else.
+    state["target_rollback_fenced"] = db_path.is_file() and _target_fenced(db_path, _rollback_fence_id(migration_id))
+    state["completed"] = manifest.get("phase") == "completed" and entry is not None         and not state["target_rollback_fenced"]
     return state
 
 
@@ -2414,7 +2454,7 @@ def _resume_retired(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     migration_id = state["migration_id"]
     now_iso = _iso(_now(clock))
-    if manifest.get("phase") in ROLLBACK_PHASES:
+    if manifest.get("phase") in ROLLBACK_PHASES or state.get("target_rollback_fenced"):
         return _blocked(base, [{"kind": "rollback_in_progress", "manifest_path": str(manifest_path),
                                 "detail": "a rollback of this migration started; finish it with --rollback"}])
     if manifest.get("phase") == "completed":  # completed, then the profile was removed from the registry
@@ -2619,9 +2659,7 @@ def _target_fenced(target_db: Path, fence_id: str) -> bool:
     return marker is not None and marker.get("migration_id") == fence_id
 
 
-def _fence_target_locked(
-    conn: sqlite3.Connection, target_db: Path, fence_id: str, payload: Mapping[str, Any], retired_at: str,
-) -> None:
+def _fence_target_locked(conn: sqlite3.Connection, fence_id: str, retired_at: str) -> None:
     """Retire the target ledger for good, inside conn's open BEGIN IMMEDIATE; commits.
 
     The same mechanism as the source retirement (M05): the shared marker and write-blocking
@@ -2631,13 +2669,11 @@ def _fence_target_locked(
     """
     write_ledger_retired_marker(conn, migration_id=fence_id, target_profile=LEGACY_SOURCE_ID, retired_at=retired_at)
     _create_fence(conn, fence_id)
-    _atomic_json(target_db.with_name(SENTINEL_NAME), payload)
-    conn.execute("COMMIT")
+    conn.execute("COMMIT")  # a reader still holding its shared lock (rollback journal) makes this busy
     try:
         conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
     except sqlite3.Error:
         pass  # best effort: the marker is already committed
-    _strip_write_bits(target_db)
 
 
 def _strip_write_bits(db_path: Path) -> None:
@@ -2702,35 +2738,42 @@ def _rollback_retired(
                                            "detail": "the registered profile is not the one this migration placed"}]),
                         **refuse}
             if target_db.is_file() and not fenced:
-                conn = sqlite3.connect(target_db, isolation_level=None, timeout=2)
+                # Nothing is written to disk before this commit: a reader or writer that keeps the
+                # lock (also one that only lets the COMMIT fail, as a rollback-journal reader does)
+                # leaves the target registered, unfenced and usable, and the manifest unchanged.
+                conn = sqlite3.connect(target_db, isolation_level=None, timeout=TARGET_LOCK_TIMEOUT_SEC)
                 try:
                     try:
                         conn.execute("BEGIN IMMEDIATE")
+                        late = _newer_target_state(manifest, backup_db, target, conn, now_iso)
+                        if late:
+                            return {**_blocked(base, late), **refuse}
+                        _fence_target_locked(conn, fence_id, now_iso)
                     except sqlite3.OperationalError as error:
-                        if _busy(error):
-                            return {**_blocked(base, [{"kind": "target_in_use",
-                                                       "detail": "a writer holds the migrated ledger; try again"}]),
-                                    **refuse}
-                        raise
-                    late = _newer_target_state(manifest, backup_db, target, conn, now_iso)
-                    if late:
-                        return {**_blocked(base, late), **refuse}
-                    if not started:
-                        _start_rollback(manifest, manifest_path, entry is not None, clock)
-                        started = True
-                        writes.append(str(manifest_path))
-                    _fence_target_locked(conn, target_db, fence_id, {
+                        if not _busy(error):
+                            raise
+                        return {**_blocked(base, [{"kind": "target_in_use",
+                                                   "detail": "another connection holds the migrated ledger; "
+                                                             "nothing changed, try again when it is closed"}]),
+                                **refuse}
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    conn.close()
+                fenced = True
+                writes.append(str(target_db))
+            if fenced:  # idempotent: also finishes a fence whose commit outlived a crash
+                _strip_write_bits(target_db)
+                sentinel_path = target_db.with_name(SENTINEL_NAME)
+                if not os.path.lexists(sentinel_path):
+                    _atomic_json(sentinel_path, {
                         "migrated_to_profile": LEGACY_SOURCE_ID, "source_db_name": target_db.name,
                         "rolled_back": True, "migration_id": fence_id,
                         "rolled_back_migration": migration_id, "profile": target, "restored_db": str(source_db),
                         "manifest": str(manifest_path), "archive": str(aside), "at": now_iso,
                         "fence": "rolled back: this ledger is read-only and every table rejects INSERT, UPDATE "
-                                 "and DELETE; its work lives in the restored legacy store"}, now_iso)
-                    writes += [str(target_db), str(target_db.with_name(SENTINEL_NAME))]
-                finally:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    conn.close()
+                                 "and DELETE; its work lives in the restored legacy store"})
+                    writes.append(str(sentinel_path))
             if not started:
                 _start_rollback(manifest, manifest_path, entry is not None, clock)
                 writes.append(str(manifest_path))
