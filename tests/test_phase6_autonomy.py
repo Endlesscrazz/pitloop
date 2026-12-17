@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ from ocx.autonomy import (
 from ocx.contracts import build_contract
 from ocx.critic import CriticFinding, CriticReport, run_critic_review, save_critic_review
 from ocx.dag import DagTaskNode, DagValidationError, MergeQueueError, build_wave_plan, run_wave_merge_queue
+from ocx import schema
 from ocx.schema import BudgetSpec, CheckResult, VerificationReport
 from ocx.state_machine import TaskStateMachine
 
@@ -750,6 +752,69 @@ class Phase6AutonomyTests(unittest.TestCase):
                 assert after_hook is not None
                 self.assertEqual(after_hook.state, "held")
                 self.assertEqual(after_hook.reason, "interleaved hold")
+
+class RetiredLedgerGuardTests(unittest.TestCase):
+    """v1.6 DDL guards: autonomy's table bootstrap must refuse a retired legacy ledger."""
+
+    MARKER = {"migration_id": "mig-1", "target_profile": "work", "retired_at": "2026-12-17T01:11:00Z"}
+
+    def _retired_wal_ledger(self, root: Path) -> tuple[Path, sqlite3.Connection]:
+        path = root / "legacy.db"
+        with contextlib.closing(sqlite3.connect(path)) as setup:
+            setup.execute("PRAGMA journal_mode=wal")
+            setup.execute("CREATE TABLE legacy_meta (k TEXT PRIMARY KEY, v TEXT)")
+            setup.commit()
+        idle = sqlite3.connect(path)  # opened before the retirement, zero statements run
+        self.addCleanup(idle.close)
+        with contextlib.closing(sqlite3.connect(path)) as retirer:
+            retirer.execute("BEGIN IMMEDIATE")
+            schema.write_ledger_retired_marker(retirer, **self.MARKER)
+            retirer.execute("COMMIT")
+        return path, idle
+
+    @staticmethod
+    def _master(path: Path) -> list[tuple[object, ...]]:
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            ).fetchall()
+
+    def test_autonomy_entry_points_fail_closed_on_a_retired_wal_ledger_without_writes(self) -> None:
+        entry_points = {
+            "record_autonomous_decision": lambda conn: record_autonomous_decision(
+                conn, actor="agent", summary="s", undo_cmd="git revert HEAD"),
+            "build_catchup_brief": lambda conn: build_catchup_brief(conn),
+        }
+        for name, call in entry_points.items():
+            with self.subTest(entry_point=name), tempfile.TemporaryDirectory() as tmp:
+                path, idle = self._retired_wal_ledger(Path(tmp))
+                before = self._master(path)
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    call(idle)
+                self.assertIn("retired", str(caught.exception))
+                self.assertIn("'work'", str(caught.exception))
+                self.assertFalse(idle.in_transaction)
+                self.assertEqual(self._master(path), before)
+                self.assertNotIn("decisions", [row[1] for row in before])
+
+    def test_autonomy_bootstrap_keeps_a_callers_open_transaction_uncommitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ocx.db"
+            conn = sqlite3.connect(path)
+            self.addCleanup(conn.close)
+            conn.execute("CREATE TABLE caller_scratch (x)")
+            conn.commit()
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO caller_scratch VALUES (1)")
+            build_catchup_brief(conn)
+            self.assertTrue(conn.in_transaction)
+            self.assertTrue(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'decisions'").fetchone())
+            conn.rollback()  # nothing was committed behind the caller's back
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM caller_scratch").fetchone(), (0,))
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'decisions'").fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

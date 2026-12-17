@@ -6,7 +6,10 @@ import html
 import sqlite3
 from typing import Any, Literal
 
-from .schema import SQLITE_DDL
+from .schema import (
+    LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
+    execute_ddl_script, schema_is_current,
+)
 
 DecisionTier = Literal["tier_a", "tier_b", "tier_c"]
 
@@ -82,7 +85,16 @@ class CatchupBrief:
 
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
-    conn.executescript(SQLITE_DDL)
+    """Create the ledger tables under the retirement guard; a retired ledger raises.
+
+    Never commits a caller's open transaction (the guard becomes a savepoint there).
+    """
+    if schema_is_current(conn, LEDGER_TABLES_DDL):
+        assert_database_not_retired(conn)
+    else:
+        with ddl_transaction(conn):
+            execute_ddl_script(conn, LEDGER_TABLES_DDL)
+    apply_ledger_pragmas(conn)
 
 
 def _row_to_decision(row: sqlite3.Row | tuple[Any, ...]) -> DecisionRecord:
