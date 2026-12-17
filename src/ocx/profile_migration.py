@@ -98,7 +98,7 @@ MANIFEST_NAME = "restore-manifest.json"
 SENTINEL_NAME = RETIRED_STORE_SENTINEL
 LOCK_NAME = ".migration.lock"  # one per target profile, in staging
 REGISTRY_LOCK_TIMEOUT_SEC = 2.0
-TARGET_LOCK_TIMEOUT_SEC = 2.0  # bounded wait for the migrated ledger's write lock during a rollback  # bounded: the source write lock is held while we wait for it
+TARGET_LOCK_TIMEOUT_SEC = 2.0  # bounded wait for the migrated ledger's write lock during a rollback
 SOURCE_LOCK_NAME = ".ocx.db.migration.lock"  # one per source ledger, beside the canonical file
 DEFAULT_TARGET_PROFILE = "default"
 LEGACY_SOURCE_ID = "ocx"
@@ -1661,6 +1661,11 @@ def _upgrade_locked(
                         "fence": "the ledger is read-only and every table rejects INSERT, UPDATE and DELETE"})
                     if problem is not None:
                         return {**_blocked(base, [problem]), **undo()}
+                    # Record the default this switch may replace before the registry write: a crash
+                    # between that write and the switched record leaves a resume nothing else to read
+                    # it from, and a later rollback needs it to give the earlier default back.
+                    manifest["switch_plan"]["previous_default"] = previous_default
+                    _write_manifest(manifest_path, manifest)
                     registered = register_migrated_profile_locked(
                         target_profile, paths=target_paths, profiles_path=layout.profiles_path,
                         make_default=make_default,
@@ -1767,13 +1772,22 @@ _AUTHORIZATIONS: dict[str, tuple[str, Any, str]] = {
 }
 
 
-def _expiry(value: Any) -> tuple[str, datetime | None]:
-    """An expiry as admission.waiver_is_expired reads it: ("none", None) for no expiry (NULL or ""),
-    ("at", a UTC instant), or ("bad", None) for an unreadable value, which admission treats as
-    already expired. A naive time is UTC, "Z" and explicit offsets are honoured.
+# Tables whose reader treats a NULL or blank expiry as already expired: governance.parse_utc returns
+# None for it and the authorization is refused. Waivers keep admission.waiver_is_expired's reading,
+# where NULL or "" means no expiry.
+_BLANK_EXPIRY_EXPIRED = frozenset({"review_round_authorizations"})
+
+
+def _expiry(value: Any, table: str | None = None) -> tuple[str, datetime | None]:
+    """An expiry as its table's reader reads it: ("none", None) for no expiry, ("at", a UTC instant),
+    or ("bad", None) for a value that counts as already expired.
+
+    Waivers (admission.waiver_is_expired): NULL or "" is no expiry; an unreadable value is expired.
+    Review-round authorizations (governance.parse_utc): NULL, blank and unreadable are all expired.
+    A naive time is UTC, "Z" and explicit offsets are honoured.
     """
     if value in (None, ""):
-        return "none", None
+        return ("bad", None) if table in _BLANK_EXPIRY_EXPIRED else ("none", None)
     try:
         moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
     except ValueError:
@@ -1783,13 +1797,14 @@ def _expiry(value: Any) -> tuple[str, datetime | None]:
     return "at", moment.astimezone(timezone.utc)
 
 
-def _expiry_narrows(old: Any, new: Any) -> bool:
+def _expiry_narrows(old: Any, new: Any, table: str | None = None) -> bool:
     """True when the new expiry ends authority no later than the old one, compared as instants.
 
-    Clearing an expiry, or an unreadable value on either side, is never narrowing: an unreadable
-    baseline already counts as expired, so any readable replacement would revive it.
+    Clearing an expiry, or an expired-on-read value ("bad") on either side, is never narrowing: such a
+    baseline already counts as expired, so any readable replacement would revive it. For a review
+    authorization that includes a blank baseline expiry.
     """
-    (old_kind, old_at), (new_kind, new_at) = _expiry(old), _expiry(new)
+    (old_kind, old_at), (new_kind, new_at) = _expiry(old, table), _expiry(new, table)
     if "bad" in (old_kind, new_kind):
         return False
     if old_kind == "none":
@@ -1797,28 +1812,29 @@ def _expiry_narrows(old: Any, new: Any) -> bool:
     return new_kind == "at" and new_at <= old_at
 
 
-def _expired(value: Any, now: datetime) -> bool:
-    kind, moment = _expiry(value)
+def _expired(value: Any, now: datetime, table: str | None = None) -> bool:
+    kind, moment = _expiry(value, table)
     return kind == "bad" or (kind == "at" and now >= moment)
 
 
 # Changes that only take authority away: superseding evidence, revoking or shortening a grant.
-_NARROWING: dict[str, Callable[[Any, Any], bool]] = {
-    "superseded": lambda old, new: old in (0, None) and new == 1,
-    "revoked_at": lambda old, new: old is None and new is not None,
+# Each check takes (old, new, table); only the expiry reading depends on the table.
+_NARROWING: dict[str, Callable[[Any, Any, str | None], bool]] = {
+    "superseded": lambda old, new, _table: old in (0, None) and new == 1,
+    "revoked_at": lambda old, new, _table: old is None and new is not None,
     "expires_at": _expiry_narrows,
 }
 _NARROWING_NOTES = frozenset({"superseded_at", "superseded_reason", "revoked_reason"})  # may only be filled in
 
 
-def _narrowing_only(columns: list[str], old: tuple, new: tuple) -> bool:
+def _narrowing_only(columns: list[str], old: tuple, new: tuple, table: str | None = None) -> bool:
     """True when a row changed only by narrowing transitions (and their notes), nothing else."""
     diff = [(column, left, right) for column, left, right in zip(columns, old, new) if left != right]
     if not any(column in _NARROWING for column, _, _ in diff):
         return False
     for column, left, right in diff:
         if column in _NARROWING:
-            if not _NARROWING[column](left, right):
+            if not _NARROWING[column](left, right, table):
                 return False
         elif column not in _NARROWING_NOTES or left is not None:
             return False
@@ -1934,8 +1950,8 @@ def _reconcile(
             repeats = sum(count - 1 for count in Counter(content(row) for row in late).values() if count > 1)
             if repeats:
                 report["late_duplicates"][table] = repeats
-        narrowed = [pair for pair in changed if _narrowing_only(columns, *pair)]
-        rewrites = [pair for pair in changed if not _narrowing_only(columns, *pair)]
+        narrowed = [pair for pair in changed if _narrowing_only(columns, *pair, table)]
+        rewrites = [pair for pair in changed if not _narrowing_only(columns, *pair, table)]
         if narrowed:
             report["narrowed_rows"][table] = len(narrowed)
         if rewrites and table in _HISTORY_TABLES:
@@ -1953,7 +1969,7 @@ def _reconcile(
             now_at = _expiry(now_iso)[1] or datetime.now(timezone.utc)
 
             def closed(row: tuple) -> bool:
-                return (at >= 0 and row[at] != open_value) or (expiry >= 0 and _expired(row[expiry], now_at))
+                return (at >= 0 and row[at] != open_value) or (expiry >= 0 and _expired(row[expiry], now_at, table))
             spent = {content(row, (narrowing, ident)) for row in base.values() if closed(row)}
             for row in late:
                 if (at < 0 or row[at] == open_value) and content(row, (narrowing, ident)) in spent:
@@ -2242,6 +2258,20 @@ def _source_findings(source_db: Path, backup_db: Path, now_iso: str) -> list[dic
             for item in _reconcile_findings(rec, strict=True, where="the legacy store", newer_kind="newer_events")]
 
 
+def _previous_default(manifest: Mapping[str, Any]) -> str | None:
+    """The default a switch may have replaced, for resume and both rollback paths.
+
+    The switched record wins once it exists (a resume that registers reads the registry afresh).
+    Before it, a run that crashed after its registry write left only the value it recorded in
+    switch_plan just before that write. A run older than that record gives None.
+    """
+    switch = manifest.get("switch")
+    if isinstance(switch, Mapping) and "previous_default" in switch:
+        return switch["previous_default"]
+    plan = manifest.get("switch_plan")
+    return plan.get("previous_default") if isinstance(plan, Mapping) else None
+
+
 def _unregister_locked(layout: MigrationLayout, name: str, previous_default: str | None) -> dict[str, Any]:
     """Remove one profile entry; every other entry stays byte-for-byte. Caller holds registry_lock."""
     raw = _read_registry_raw(layout.profiles_path)
@@ -2519,9 +2549,13 @@ def _resume_retired(
         manifest["switch"] = {"registry": registered_entry, "sentinel": str(sentinel),
                               "previous_default": previous_default, "wal_mode": None}
     elif manifest.get("phase") == "verified":  # registered, then stopped before the switched record
+        # The registry already holds the switch, so its default is no longer the earlier one: use the
+        # default the run recorded just before its registry write (None from a run that predates it).
         manifest["switch"] = {"registry": {"profile": target, "profiles_path": str(layout.profiles_path),
                                            "is_default": state.get("default_profile") == target},
-                              "sentinel": str(sentinel), "previous_default": None, "wal_mode": None}
+                              "sentinel": str(sentinel),
+                              "previous_default": _previous_default(manifest),
+                              "wal_mode": None}
     if manifest.get("phase") == "verified":
         _phase(manifest, "switched", clock)
     _recovery_entry(manifest, "resume", clock, interrupted_phase=interrupted, reconciliation=_summary(rec))
@@ -2778,7 +2812,7 @@ def _rollback_retired(
                 _start_rollback(manifest, manifest_path, entry is not None, clock)
                 writes.append(str(manifest_path))
             if entry is not None:
-                previous = (manifest.get("switch") or {}).get("previous_default")
+                previous = _previous_default(manifest)
                 manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
                 writes.append(str(layout.profiles_path))
             moved = _archive_target(manifest, destination, aside)
@@ -2867,13 +2901,15 @@ def _finish_rollback(
     writes: list[str] = []
     try:
         with registry_lock(layout.profiles_path, timeout_sec=registry_timeout_sec):
-            entry = state.get("registry_entry")
+            # Read the entry under the lock, as _rollback_retired does: the one read before it is stale.
+            _, profiles = load_workspace_profiles(layout.profiles_path, home_dir=layout.home_dir)
+            entry = profiles[target].to_dict() if target in profiles else None
             if entry is not None:
                 if any(str(entry.get(key)) != str(value) for key, value in destination.items()):
                     return {**_blocked(base, [{"kind": "registry_mismatch", "profile": target,
                                                "detail": "the registered profile is not the one this migration placed"}]),
                             **refuse}
-                previous = (manifest.get("switch") or {}).get("previous_default")
+                previous = _previous_default(manifest)
                 manifest.setdefault("rollback", {})["registry"] = _unregister_locked(layout, target, previous)
                 writes.append(str(layout.profiles_path))
             moved = _archive_target(manifest, destination, run["run_dir"] / ROLLED_BACK_DIR)

@@ -37,7 +37,7 @@ from ocx.profile_migration import (
 )
 from ocx.admission import supersede_task_evidence
 from ocx.state_machine import TaskStateMachine
-from ocx.workspace_profiles import load_workspace_profiles, retired_store_profile
+from ocx.workspace_profiles import load_workspace_profiles, register_migrated_profile, retired_store_profile
 from tests.test_v16_m04_migration_preview import NOW, SyntheticHome, insert_delivery, insert_task, tree_snapshot
 from tests.test_v16_m05_profile_upgrade import UpgradeCase, marker_of, read_ro, ticking_clock
 
@@ -74,6 +74,12 @@ elif point == "pointer_switch":  # after hold.retire(), before the registry writ
     pm.register_migrated_profile_locked = die
 elif point == "post_switch_verification":  # registered; the manifest says switched, not completed
     die_at("completed")
+elif point == "registered":  # the registry write is done; the manifest still says verified
+    real_register = pm.register_migrated_profile_locked
+    def register(*args, **kwargs):
+        real_register(*args, **kwargs)
+        die()
+    pm.register_migrated_profile_locked = register
 elif point.startswith("rollback"):
     if point == "rollback":  # registry switched back and target fenced; source still fenced
         pm._unfence_source = die
@@ -93,7 +99,8 @@ elif point.startswith("rollback"):
         pm._remove_source_sentinel = remove
     pm.rollback_profile_migration(target_profile="work", home_dir=Path(sys.argv[1]))
     os._exit(3)
-pm.upgrade_profile(target_profile="work", home_dir=Path(sys.argv[1]), after_stage=after_stage)
+pm.upgrade_profile(target_profile="work", home_dir=Path(sys.argv[1]), after_stage=after_stage,
+                   make_default=True if "--default" in sys.argv[3:] else None)
 os._exit(3)
 """
 EXPECTED_PHASE = {"backup": "backup", "staged": "staged", "pre_commit": "pointer_switch",
@@ -149,10 +156,11 @@ class RecoveryCase(UpgradeCase):
         conn.close()
         self.source_auths = authorizations(self.synthetic.ocx_db)
 
-    def crash(self, point: str, home: SyntheticHome | None = None) -> None:
+    def crash(self, point: str, home: SyntheticHome | None = None, *, make_default: bool = False) -> None:
         home = home or self.synthetic
         done = subprocess.run(
-            [sys.executable, "-c", CRASH_CHILD, str(home.home), point], capture_output=True, text=True,
+            [sys.executable, "-c", CRASH_CHILD, str(home.home), point, *(["--default"] if make_default else [])],
+            capture_output=True, text=True,
             env={"PATH": os.environ["PATH"], "HOME": str(home.home), "PYTHONDONTWRITEBYTECODE": "1",
                  "PYTHONPATH": SRC},
         )
@@ -917,6 +925,133 @@ class R3BusyTargetRollbackTests(RecoveryCase):
         self.assertTrue(self.target_db.with_name(SENTINEL_NAME).is_file())
         self.assertEqual(facets(self.synthetic.ocx_db), source)
         self.assertNotIn(TARGET, self.registered())
+
+
+class NoteAResumedSwitchKeepsPreviousDefaultTests(RecoveryCase):
+    """Audit note A: resuming a registered but unrecorded switch keeps the earlier default for a rollback."""
+
+    def test_rollback_after_resuming_a_registered_switch_restores_the_earlier_default(self) -> None:
+        self.seed()
+        self.synthetic.add_profile("sibling", populated=True, default=True)
+        source = facets(self.synthetic.ocx_db)
+        self.crash("registered", make_default=True)
+        default_name, profiles = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertEqual(default_name, TARGET)  # the crashed run made the new profile the default
+        self.assertIn("sibling", profiles)
+        self.assertEqual(self.manifest()[1]["phase"], "verified")
+        result = self.resume()
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["interrupted_phase"], "post_switch_verification")
+        self.assertEqual(self.manifest()[1]["switch"]["previous_default"], "sibling")
+        rolled = self.rollback()
+        self.assertEqual(rolled["status"], "rolled_back", rolled)
+        default_name, profiles = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertNotIn(TARGET, profiles)
+        self.assertEqual(default_name, "sibling")  # the earlier default comes back, not "no default"
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+
+
+class NoteBFinishRollbackRegistryTests(RecoveryCase):
+    """Audit note B: finishing a rollback acts on the registry entry read under registry_lock."""
+
+    def test_entry_registered_again_before_the_lock_is_still_removed(self) -> None:
+        self.seed()
+        self.migrate()
+        self.crash("rollback_after_unfence")
+        self.assertNotIn(TARGET, self.registered())  # the pre-lock read sees no entry
+        destination = self.synthetic.profile_paths(TARGET)
+        real_lock = profile_migration.registry_lock
+
+        @contextlib.contextmanager
+        def racing_lock(path, **kwargs):
+            # Another process registers the migrated profile again after the pre-lock read.
+            if TARGET not in self.registered():
+                register_migrated_profile(TARGET, paths=destination, profiles_path=self.synthetic.registry)
+            with real_lock(path, **kwargs):
+                yield
+
+        with mock.patch.object(profile_migration, "registry_lock", racing_lock):
+            result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertTrue(result["finished_interrupted_rollback"])
+        self.assertIn(str(self.synthetic.registry), result["writes"])
+        self.assertNotIn(TARGET, self.registered())  # no profile left pointing at the fenced ledger
+        self.assertEqual(self.manifest()[1]["phase"], "rolled_back")
+
+
+class NoteCBlankAuthorizationExpiryTests(RecoveryCase):
+    """Codex #236 note: a blank review-authorization expiry is expired (governance), not unbounded."""
+
+    def test_a_future_expiry_on_a_blank_authorization_expiry_is_a_revival(self) -> None:
+        self.seed()
+        conn = sqlite3.connect(self.synthetic.ocx_db)
+        insert_authorization(conn, "auth-blank", expires_at="")
+        insert_authorization(conn, "auth-space", expires_at="   ")
+        conn.commit()
+        conn.close()
+        self.crash("post_switch_verification")
+        for auth_id, blank in (("auth-blank", ""), ("auth-space", "   ")):
+            with self.subTest(auth_id=auth_id):
+                write(self.target_db, "UPDATE review_round_authorizations SET expires_at = '2099-06-01T00:00:00Z' "
+                                      "WHERE auth_id = ?", (auth_id,))
+                result = self.resume()
+                self.assertEqual(result["status"], "blocked", result)
+                revived = [item for item in result["blockers"] if item["kind"] == "revived_authorization"]
+                self.assertTrue(revived, result)
+                self.assertEqual(self.manifest()[1]["phase"], "switched")
+                write(self.target_db, "UPDATE review_round_authorizations SET expires_at = ? WHERE auth_id = ?",
+                      (blank, auth_id))
+        self.assertEqual(self.resume()["status"], "completed")
+
+
+class R1DirectRollbackPreviousDefaultTests(RecoveryCase):
+    """Codex #238 blocker 1: both rollback paths use the default a crashed switch recorded."""
+
+    def crash_after_registration(self) -> dict:
+        self.seed()
+        self.synthetic.add_profile("sibling", populated=True, default=True)
+        source = facets(self.synthetic.ocx_db)
+        self.crash("registered", make_default=True)
+        default_name, _ = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertEqual(default_name, TARGET)
+        manifest = self.manifest()[1]
+        self.assertEqual(manifest["phase"], "verified")
+        self.assertNotIn("switch", manifest)  # only the pre-write record exists
+        return source
+
+    def assert_sibling_default_again(self) -> None:
+        default_name, profiles = load_workspace_profiles(self.synthetic.registry, home_dir=self.synthetic.home)
+        self.assertNotIn(TARGET, profiles)
+        self.assertEqual(default_name, "sibling")
+
+    def test_direct_rollback_after_registration_restores_the_earlier_default(self) -> None:
+        source = self.crash_after_registration()
+        result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assert_sibling_default_again()
+        self.assertEqual(facets(self.synthetic.ocx_db), source)
+
+    def test_finished_rollback_after_registration_restores_the_earlier_default(self) -> None:
+        self.crash_after_registration()
+        self.crash("rollback_after_unfence")
+        self.assert_sibling_default_again()
+        destination = self.synthetic.profile_paths(TARGET)
+        real_lock = profile_migration.registry_lock
+
+        @contextlib.contextmanager
+        def racing_lock(path, **kwargs):
+            # Re-registered as the default after the pre-lock read: the finish must give sibling back.
+            if TARGET not in self.registered():
+                register_migrated_profile(TARGET, paths=destination, profiles_path=self.synthetic.registry,
+                                          make_default=True)
+            with real_lock(path, **kwargs):
+                yield
+
+        with mock.patch.object(profile_migration, "registry_lock", racing_lock):
+            result = self.rollback()
+        self.assertEqual(result["status"], "rolled_back", result)
+        self.assertTrue(result["finished_interrupted_rollback"])
+        self.assert_sibling_default_again()
 
 
 if __name__ == "__main__":
