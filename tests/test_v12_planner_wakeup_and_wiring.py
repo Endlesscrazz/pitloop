@@ -443,14 +443,15 @@ class GitCliBase(unittest.TestCase):
         self.plain_config = self.root / "plain.json"
         self.plain_config.write_text("{}")
         with TaskStateMachine(self.db, self.state) as machine:
-            machine.create_task(build_contract(
+            contract = build_contract(
                 task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
                 goal="Handle input", base_ref="main", base_sha=self.base, tier=2,
                 allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
-            ))
+            )
+            machine.create_task(contract)
             machine.transition_task("sample", "candidate", "running", source="test")
         # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
-        git(self.repo, "checkout", "-q", "-b", "ocx/candidate")
+        git(self.repo, "checkout", "-q", "-b", contract.branch)
 
     def commit_file(self, rel: str, text: str = "x\n") -> str:
         target = self.repo / rel
