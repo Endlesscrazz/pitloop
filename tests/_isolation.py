@@ -22,10 +22,12 @@ import os
 import shlex
 import subprocess
 import tempfile
+import sqlite3
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import unquote
 
 from ocx import config, hooks, schema
 
@@ -112,6 +114,42 @@ def verified_runner(inner: Any, status: str = "idle") -> Any:
         return inner(command, *args, **keywords)
 
     return run
+
+
+def ledger_target(database: Any) -> str | None:
+    """The real path a `sqlite3.connect` argument names; None for an in-memory or private temp database.
+
+    Handles plain paths and `file:` URIs (with `?mode=ro` and percent escapes).
+    """
+    text = os.fsdecode(database) if isinstance(database, (str, bytes, os.PathLike)) else str(database)
+    if text.startswith("file:"):
+        text = unquote(text[len("file:"):].split("?", 1)[0])
+        if text.startswith("//"):
+            text = text[2:]
+    if text in ("", ":memory:"):
+        return None
+    return os.path.realpath(text)
+
+
+class LedgerOpenSpy:
+    """Stand-in for `sqlite3.connect` that allows ONLY the named ledger files.
+
+    Any other file, even one inside the test's own temporary directory (for example a sentinel default
+    ledger), is recorded in `opened` and refused with `sqlite3.OperationalError`, so a test never
+    reads a ledger it should not touch and the open is still visible to the assertion.
+    """
+
+    def __init__(self, *allowed: Path, real_connect: Any = None) -> None:
+        self.allowed = {os.path.realpath(path) for path in allowed}
+        self.real_connect = real_connect or sqlite3.connect
+        self.opened: list[str] = []
+
+    def __call__(self, database: Any, *args: Any, **keywords: Any) -> Any:
+        target = ledger_target(database)
+        if target is not None and target not in self.allowed:
+            self.opened.append(target)
+            raise sqlite3.OperationalError(f"test refused to open a ledger it did not allow: {target}")
+        return self.real_connect(database, *args, **keywords)
 
 
 class OutboundTransportViolation(Exception):

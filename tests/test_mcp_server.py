@@ -26,7 +26,7 @@ from ocx.routing_policy import resolve_delegation
 from ocx.schema import CriticReport, default_db_path
 from ocx.state_machine import TaskStateMachine, set_task_planner_owner
 from ocx.worktree import default_worktree_path, remove_worktree
-from tests._isolation import IsolatedTestCase
+from tests._isolation import IsolatedTestCase, LedgerOpenSpy
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -640,17 +640,7 @@ class GateToolTests(McpTestCase):
         with contextlib.closing(sqlite3.connect(sentinel)) as connection:
             connection.execute("CREATE TABLE sentinel (x)")
         self.isolation.expect_recipient(pane)  # a live, idle planner: only the binding can refuse it
-        real_connect, outside = sqlite3.connect, []
-
-        def spy(database, *args, **kwargs):
-            text = str(database)
-            if text.startswith("file:"):
-                text = text[len("file:"):].split("?", 1)[0]
-                text = text[2:] if text.startswith("//") else text
-            if text != ":memory:" and not os.path.realpath(text).startswith(str(self.tmp)):
-                outside.append(str(database))
-                raise sqlite3.OperationalError("test refused to open a ledger outside the server tmp dir")
-            return real_connect(database, *args, **kwargs)
+        spy = LedgerOpenSpy(self.db)  # only the server's own ledger may be opened
 
         def fake_critic(t, **kwargs):
             return self.critic_report(t, kwargs)
@@ -662,7 +652,10 @@ class GateToolTests(McpTestCase):
         self.assertFalse(is_error, payload)
         self.assertEqual(payload["stage2"]["verdict"], "approve")
         self.assertEqual(self.isolation.transport.deliveries, [], "a worker-bound pane must get no prompt")
-        self.assertEqual(outside, [], "the default ledger must not be opened when the server has its own")
+        self.assertEqual(spy.opened, [], "the default ledger must not be opened when the server has its own")
+        with self.assertRaises(sqlite3.OperationalError):  # negative control: the sentinel would be caught
+            spy(sentinel)
+        self.assertEqual(spy.opened, [os.path.realpath(sentinel)])
 
     def test_notify_verdict_passes_the_given_ledger_and_stays_callable_without_it(self) -> None:
         task = mock.Mock(project="p", task_id="t", state="ready_to_merge")

@@ -24,8 +24,9 @@ from ocx.hooks import (
     notify_planner_review_verdict, planner_owner_from_env, process_hook_stdin, resolve_review_planner,
 )
 from ocx.mcp_server import PitloopMcpServer
-from ocx.schema import SQLITE_DDL, CriticReport
+from ocx.schema import SQLITE_DDL, CriticReport, default_db_path
 from ocx.state_machine import TaskStateMachine, set_task_planner_owner
+from tests._isolation import LedgerOpenSpy
 from tests._pitloop_shim import install_pitloop_shim_for_module
 
 
@@ -639,35 +640,41 @@ class CliReviewWakeupTests(GitCliBase):
 
     @contextlib.contextmanager
     def sentinel_default_ledger(self):
-        """Yield the list of ledger opens that land outside this test's temporary root.
+        """Yield the list of ledger opens other than `--db` (`self.db`); each one is also refused.
 
-        With `--db` (or `db_path`) given, the only ledger a command may open is that file. A spy on
-        `sqlite3.connect` records any other file (the default profile ledger under
-        `$HOME/.local/share/...`, whichever profile is active) and refuses to open it, so the test
-        never reads live state. A sentinel ledger also sits in the patched default data directory.
+        A sentinel ledger sits in the patched default data directory (`self.sentinel`). The spy on
+        `sqlite3.connect` allows only `self.db` (and in-memory databases). The sentinel, the active
+        profile's ledger under `$HOME/.local/share/...` and any other file are recorded and refused.
         """
         data_dir = self.root / "sentinel-home" / ".local" / "share" / "pitloop"
         data_dir.mkdir(parents=True)
-        with closing(sqlite3.connect(data_dir / "ocx.db")) as connection:
+        self.sentinel = data_dir / "ocx.db"
+        with closing(sqlite3.connect(self.sentinel)) as connection:
             connection.execute("CREATE TABLE sentinel (x)")
-        real_connect, opened = sqlite3.connect, []
-        root = str(self.root)
-
-        def spy(database, *args, **kwargs):
-            text = str(database)
-            if text.startswith("file:"):
-                text = text[len("file:"):].split("?", 1)[0]
-                text = text[2:] if text.startswith("//") else text
-            if text != ":memory:" and not os.path.realpath(text).startswith(os.path.realpath(root)):
-                opened.append(str(database))
-                raise sqlite3.OperationalError("test refused to open a ledger outside the test root")
-            return real_connect(database, *args, **kwargs)
-
+        spy = LedgerOpenSpy(self.db)
         with patch("ocx.schema.DEFAULT_DATA_DIR", data_dir), patch.object(sqlite3, "connect", spy), \
                 patch.dict(os.environ):
             for name in ("OCX_DB_PATH", "PITLOOP_DB_PATH", "PITLOOP_PROFILE"):
                 os.environ.pop(name, None)
-            yield opened
+            yield spy.opened
+
+    def test_sentinel_spy_catches_the_default_ledger_and_any_other_ledger(self) -> None:
+        """Negative control: opening the patched default ledger is recorded and refused."""
+        other = self.root / "other.db"
+        with self.sentinel_default_ledger() as opened:
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel.resolve().as_uri() + "?mode=ro", uri=True)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(other)  # inside the test root, but not the allowed --db
+            with closing(sqlite3.connect(self.db)):
+                pass  # the allowed ledger still opens
+            with closing(sqlite3.connect(":memory:")):
+                pass
+            self.assertEqual(
+                opened, [os.path.realpath(self.sentinel), os.path.realpath(self.sentinel), os.path.realpath(other)])
+            self.assertEqual(default_db_path(), self.sentinel)  # the default really is the sentinel
 
     def bind_worker(self, pane: str, session: str) -> None:
         with closing(sqlite3.connect(self.db)) as connection:
