@@ -20,8 +20,10 @@ import tempfile
 from typing import Any
 
 from .harnesses import (
+    BUILTIN_HARNESS_SPECS,
+    HarnessSpec,
+    build_registry,
     infer_harness_from_model,
-    is_canonical_harness,
     model_compatible_with_harness,
     resolve_harness_spec,
 )
@@ -198,8 +200,8 @@ def inspect_active_override(
     """Read the override file and report exactly what state it is in.
 
     "none": no file. "unreadable": the file exists but cannot be read. "corrupt": bad
-    UTF-8, bad JSON, a non-object, no executor and no reviewer, or an unparseable
-    expires_at. A healthy file that does not apply to `for_path` is load_state "none" with
+    UTF-8, bad JSON, a non-object, no executor and no reviewer, or an expires_at that is
+    neither absent, null, nor a parseable timestamp string. A healthy file that does not apply to `for_path` is load_state "none" with
     status "out_of_scope" or "excluded". Scope is judged before expiry, so an expired
     override scoped to another repository never nags this one; with no `for_path`
     (status views) an expired file is always reported. Otherwise "expired" or "valid".
@@ -215,7 +217,12 @@ def inspect_active_override(
         return OverrideInspection("corrupt", "corrupt", None, target, f"{type(error).__name__}: {error}")
     if not isinstance(data, dict):
         return OverrideInspection("corrupt", "corrupt", None, target, "override file is not a JSON object")
-    expires_raw = _optional_text(data.get("expires_at"))
+    raw_expires = data.get("expires_at")
+    if raw_expires is not None and (not isinstance(raw_expires, str) or not raw_expires.strip()):
+        return OverrideInspection(
+            "corrupt", "corrupt", None, target, f"invalid expires_at value: {raw_expires!r}",
+        )
+    expires_raw = _optional_text(raw_expires)
     override = ActiveOverride(
         executor=_optional_text(data.get("executor")),
         executor_model=_optional_text(data.get("executor_model")),
@@ -338,8 +345,11 @@ def override_role_model(
     harness: str | None,
     *,
     custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, HarnessSpec] | None = None,
 ) -> str | None:
     """Return the override's model for `role` when `harness` is that role's harness.
+
+    With `registry` (an in-memory snapshot) no discovery or filesystem access happens.
 
     This ties model choice to the chosen harness, not to how the harness was picked,
     so an explicit harness that equals the override harness still gets the override model.
@@ -351,7 +361,7 @@ def override_role_model(
     if not role_harness or not role_model:
         return None
     try:
-        _spec, alias_model = resolve_harness_spec(harness, custom=custom)
+        _spec, alias_model = resolve_harness_spec(harness, custom=custom, registry=registry)
     except ValueError:
         alias_model = None
     if alias_model:
@@ -359,7 +369,7 @@ def override_role_model(
 
     def canonical(name: str) -> str:
         try:
-            return resolve_harness_spec(name, custom=custom)[0].name
+            return resolve_harness_spec(name, custom=custom, registry=registry)[0].name
         except ValueError:
             return name.strip().lower()
 
@@ -382,10 +392,10 @@ class RoleOverrideDecision:
     notice: str | None = None
 
 
-def _canonical_and_alias(name: str, custom: Mapping[str, Any] | None) -> tuple[str, str | None, bool]:
+def _canonical_and_alias(name: str, registry: Mapping[str, HarnessSpec]) -> tuple[str, str | None, bool]:
     """Return (canonical harness, alias model, known). An unknown name keeps its lowercase token."""
     try:
-        spec, alias_model = resolve_harness_spec(name, custom=custom)
+        spec, alias_model = resolve_harness_spec(name, registry=registry)
     except ValueError:
         return name.strip().lower(), None, False
     return spec.name, alias_model, True
@@ -410,9 +420,14 @@ def resolve_role_override(
     override_detail: str = "",
     ignore_override: bool = False,
     failover_reason: str | None = None,
-    custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, HarnessSpec] | None = None,
 ) -> RoleOverrideDecision:
     """The one pure decision for a role's harness and model. No filesystem access.
+
+    `registry` is the one in-memory harness snapshot every lookup uses; it defaults to the
+    built-in harnesses. Callers that need custom, manifest, or bundled harnesses build the
+    snapshot once outside this function (build_registry) and pass it in. Nothing here ever
+    discovers harnesses or reads a file.
 
     Frozen invariants (callers must not re-derive any of this):
 
@@ -457,12 +472,14 @@ def resolve_role_override(
     if eff_state not in OVERRIDE_LOAD_STATES:
         raise ValueError(f"Unknown override_state {eff_state!r}; expected one of {OVERRIDE_LOAD_STATES}")
 
+    effective_registry: Mapping[str, HarnessSpec] = BUILTIN_HARNESS_SPECS if registry is None else registry
+
     req_harness = _clean_token(requested_harness, drop_auto=True)
     req_model = _clean_token(requested_model, drop_auto=False)
     is_executor = role == "executor"
     stored_exec = _clean_token(stored_executor, drop_auto=True) if is_executor else None
     stored_mod = _clean_token(stored_model, drop_auto=False) if is_executor else None
-    stored_canon = _canonical_and_alias(stored_exec, custom)[0] if stored_exec is not None else None
+    stored_canon = _canonical_and_alias(stored_exec, effective_registry)[0] if stored_exec is not None else None
 
     role_target = None
     if override is not None:
@@ -480,7 +497,7 @@ def resolve_role_override(
         model: str | None
         clear_stored_model = False
         if req_harness is not None:
-            canon, alias_model, known = _canonical_and_alias(req_harness, custom)
+            canon, alias_model, known = _canonical_and_alias(req_harness, effective_registry)
             harness = canon if known else req_harness
             model = req_model if req_model is not None else alias_model
             if stored_exec is not None:
@@ -510,28 +527,28 @@ def resolve_role_override(
         )
 
     assert override is not None and role_target is not None
-    target_canon = _canonical_and_alias(role_target, custom)[0]
-    override_model = override_role_model(override, role, target_canon, custom=custom)
-    req_canon = _canonical_and_alias(req_harness, custom)[0] if req_harness is not None else None
+    target_canon = _canonical_and_alias(role_target, effective_registry)[0]
+    override_model = override_role_model(override, role, target_canon, registry=effective_registry)
+    req_canon = _canonical_and_alias(req_harness, effective_registry)[0] if req_harness is not None else None
     explicit_harness_conflict = req_harness is not None and req_canon != target_canon
     explicit_model_conflict = req_model is not None and not model_compatible_with_harness(
-        target_canon, req_model, custom=custom,
+        target_canon, req_model, registry=effective_registry,
     )
 
     def stored_model_dropped() -> bool:
         return bool(
             is_executor and stored_mod is not None
             and (stored_canon != target_canon
-                 or not model_compatible_with_harness(target_canon, stored_mod, custom=custom))
+                 or not model_compatible_with_harness(target_canon, stored_mod, registry=effective_registry))
         )
 
     if is_executor and failover_reason == "quota_exceeded" and explicit_harness_conflict:
         assert req_harness is not None
-        rep_canon, rep_alias, rep_known = _canonical_and_alias(req_harness, custom)
+        rep_canon, rep_alias, rep_known = _canonical_and_alias(req_harness, effective_registry)
         rep_harness = rep_canon if rep_known else req_harness
         rep_model = (
             req_model
-            if req_model is not None and model_compatible_with_harness(rep_harness, req_model, custom=custom)
+            if req_model is not None and model_compatible_with_harness(rep_harness, req_model, registry=effective_registry)
             else rep_alias
         )
         return RoleOverrideDecision(
@@ -563,12 +580,12 @@ def resolve_role_override(
         )
 
     if req_harness is not None or req_model is not None:
-        req_alias = _canonical_and_alias(req_harness, custom)[1] if req_harness is not None else None
+        req_alias = _canonical_and_alias(req_harness, effective_registry)[1] if req_harness is not None else None
         eff_model = req_model if req_model is not None else (req_alias if req_alias is not None else override_model)
         if (
             eff_model is None and is_executor and stored_mod is not None
             and stored_canon == target_canon
-            and model_compatible_with_harness(target_canon, stored_mod, custom=custom)
+            and model_compatible_with_harness(target_canon, stored_mod, registry=effective_registry)
         ):
             eff_model = stored_mod
         return RoleOverrideDecision(
@@ -579,7 +596,7 @@ def resolve_role_override(
 
     stored_harness_conflict = bool(stored_exec and stored_canon != target_canon)
     stored_model_conflict = bool(
-        stored_mod and not model_compatible_with_harness(target_canon, stored_mod, custom=custom)
+        stored_mod and not model_compatible_with_harness(target_canon, stored_mod, registry=effective_registry)
     )
     clear_stored = bool(stored_mod and (stored_harness_conflict or stored_model_conflict))
     if stored_harness_conflict or stored_model_conflict:
@@ -601,10 +618,10 @@ def resolve_role_override(
     )
 
 
-def _normalize_harness(name: str, custom: Mapping[str, Any] | None) -> tuple[str, str | None]:
+def _normalize_harness(name: str, registry: Mapping[str, HarnessSpec]) -> tuple[str, str | None]:
     """Return (canonical harness, alias model) for a harness name or alias."""
     try:
-        spec, alias_model = resolve_harness_spec(name, custom=custom)
+        spec, alias_model = resolve_harness_spec(name, registry=registry)
     except ValueError as error:
         raise ValueError(f"Unknown harness: {name!r}") from error
     return spec.name, alias_model
@@ -625,7 +642,8 @@ def build_override_from_args(
     """Build an override from `pitloop use` arguments.
 
     `target` is either a harness name (both roles use it) or a model ID whose harness
-    is inferred. `--executor` and `--reviewer` split the roles.
+    is inferred. `--executor` and `--reviewer` split the roles. This boundary function builds
+    the harness registry from `custom_harnesses` once and uses that snapshot for every lookup.
     """
     created = now if now is not None else datetime.now(timezone.utc)
     lifetime = parse_ttl(ttl)
@@ -642,13 +660,20 @@ def build_override_from_args(
     if target is None and executor is None and reviewer is None and model is None:
         raise ValueError("Nothing to set: give a harness or model, or --executor / --reviewer / --model.")
 
+    # One registry build for the whole call; a model-only request never needs one.
+    registry: Mapping[str, HarnessSpec] = (
+        build_registry(custom_harnesses)
+        if (target is not None or executor is not None or reviewer is not None)
+        else {}
+    )
+
     eff_exec: str | None = None
     eff_rev: str | None = None
     exec_model: str | None = None
     rev_model: str | None = None
 
     if target is not None:
-        if is_canonical_harness(target, custom=custom_harnesses):
+        if target in registry:
             base_harness: str | None = target
             base_model = model
         else:
@@ -662,16 +687,16 @@ def build_override_from_args(
             eff_exec = eff_rev = base_harness
             exec_model = rev_model = base_model
         if executor is not None:
-            eff_exec, alias_model = _normalize_harness(executor, custom_harnesses)
+            eff_exec, alias_model = _normalize_harness(executor, registry)
             exec_model = base_model if (
                 base_model is not None
-                and model_compatible_with_harness(eff_exec, base_model, custom=custom_harnesses)
+                and model_compatible_with_harness(eff_exec, base_model, registry=registry)
             ) else alias_model
         if reviewer is not None:
-            eff_rev, alias_model = _normalize_harness(reviewer, custom_harnesses)
+            eff_rev, alias_model = _normalize_harness(reviewer, registry)
             rev_model = base_model if (
                 base_model is not None
-                and model_compatible_with_harness(eff_rev, base_model, custom=custom_harnesses)
+                and model_compatible_with_harness(eff_rev, base_model, registry=registry)
             ) else alias_model
         return ActiveOverride(
             executor=eff_exec, executor_model=exec_model,
@@ -681,10 +706,10 @@ def build_override_from_args(
         )
 
     if executor is not None:
-        eff_exec, exec_alias = _normalize_harness(executor, custom_harnesses)
+        eff_exec, exec_alias = _normalize_harness(executor, registry)
         exec_model = exec_alias
     if reviewer is not None:
-        eff_rev, rev_alias = _normalize_harness(reviewer, custom_harnesses)
+        eff_rev, rev_alias = _normalize_harness(reviewer, registry)
         rev_model = rev_alias
     if model is not None:
         inferred = infer_harness_from_model(model)
@@ -696,9 +721,9 @@ def build_override_from_args(
             eff_exec = eff_rev = inferred
             exec_model = rev_model = model
         else:
-            if eff_exec is not None and model_compatible_with_harness(eff_exec, model, custom=custom_harnesses):
+            if eff_exec is not None and model_compatible_with_harness(eff_exec, model, registry=registry):
                 exec_model = model
-            if eff_rev is not None and model_compatible_with_harness(eff_rev, model, custom=custom_harnesses):
+            if eff_rev is not None and model_compatible_with_harness(eff_rev, model, registry=registry):
                 rev_model = model
     return ActiveOverride(
         executor=eff_exec, executor_model=exec_model,

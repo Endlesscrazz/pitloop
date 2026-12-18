@@ -3,12 +3,16 @@ single role-override resolver. Model names are fixtures only."""
 
 from __future__ import annotations
 
+import ast
+import builtins
+import contextlib
 import inspect
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
+import textwrap
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -156,15 +160,55 @@ class ModelCompatibilityTests(HermeticCase):
                 self.assertFalse(model_compatible_with_harness(target, model, custom=CUSTOM))
 
     def test_no_hardcoded_vendor_names_in_decision_bodies(self) -> None:
+        # Executable code only: string constants (docstring expression statements excluded),
+        # identifiers, and attribute names. Docstrings and comments may name vendors.
         for fn in (
             harnesses.model_compatible_with_harness,
             harnesses._pinned_model_provider,
             active_override.resolve_role_override,
         ):
-            body = inspect.getsource(fn).lower()
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            docstrings = {
+                id(node.body[0].value)
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module))
+                and node.body and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)
+            }
+            tokens: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                    tokens.append(node.value.lower())
+                elif isinstance(node, ast.Name):
+                    tokens.append(node.id.lower())
+                elif isinstance(node, ast.Attribute):
+                    tokens.append(node.attr.lower())
+                elif isinstance(node, ast.arg):
+                    tokens.append(node.arg.lower())
+            self.assertTrue(tokens, fn.__name__)
             for vendor in ("anthropic", "openai", "google", "claude", "codex", "gemini"):
                 with self.subTest(fn=fn.__name__, vendor=vendor):
-                    self.assertNotIn(vendor, body)
+                    self.assertFalse([t for t in tokens if vendor in t], tokens)
+
+    def test_vendor_check_ignores_docstrings_but_sees_code(self) -> None:
+        def documented() -> str:
+            """Mentions claude and codex only in prose."""
+            return "neutral"
+
+        def coded() -> str:
+            return "claude"
+
+        def tokens_of(fn) -> list[str]:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            fdef = tree.body[0]
+            doc = fdef.body[0].value if isinstance(fdef.body[0], ast.Expr) else None
+            return [
+                n.value.lower() for n in ast.walk(tree)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and n is not doc
+            ]
+
+        self.assertEqual(tokens_of(documented), ["neutral"])
+        self.assertEqual(tokens_of(coded), ["claude"])
 
 
 # --------------------------------------------------------------------------------------
@@ -198,6 +242,14 @@ def _cell_inputs(shape: str, model_ok: str, model_foreign: str, target: str, con
 
 
 class TruthTableTests(HermeticCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # One registry snapshot per kind family, built here, outside resolve_role_override.
+        self.snapshots = {
+            id(None): harnesses.build_registry({}),
+            id(CUSTOM): harnesses.build_registry(CUSTOM),
+        }
+
     def _override(self, role: str, state: str, target: str, override_model: str) -> ActiveOverride | None:
         if state == "none":
             return None
@@ -241,7 +293,7 @@ class TruthTableTests(HermeticCase):
                                 role,
                                 override=self._override(role, state, target, ovm),
                                 ignore_override=(state == "ignored"),
-                                custom=custom,
+                                registry=self.snapshots[id(custom)],
                                 **_cell_inputs(shape, ok, bad, target, conflict),
                             )
                             got = (
@@ -321,6 +373,168 @@ class TruthTableTests(HermeticCase):
             resolve_role_override("executor", requested_harness="claude", override=override)
             resolve_role_override("reviewer", override=override, override_state="expired")
         boom.assert_not_called()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def no_filesystem():
+        def blocked(name):
+            def raiser(*args, **kwargs):
+                raise AssertionError(f"filesystem access: {name}{args!r}")
+            return raiser
+
+        patches = [
+            mock.patch.object(builtins, "open", blocked("builtins.open")),
+            mock.patch.object(io, "open", blocked("io.open")),
+            mock.patch.object(os, "stat", blocked("os.stat")),
+            mock.patch.object(os, "lstat", blocked("os.lstat")),
+            mock.patch.object(os, "scandir", blocked("os.scandir")),
+            mock.patch.object(os, "listdir", blocked("os.listdir")),
+        ]
+        for name in ("open", "read_text", "read_bytes", "exists", "is_file", "stat"):
+            patches.append(mock.patch.object(Path, name, blocked(f"Path.{name}")))
+        patches += [
+            mock.patch.object(harnesses, "build_registry", blocked("build_registry")),
+            mock.patch.object(harnesses, "_ambient_custom_harnesses", blocked("_ambient_custom_harnesses")),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            yield
+
+    def test_guard_really_blocks_filesystem_access(self) -> None:
+        with self.no_filesystem():
+            for probe in (
+                lambda: open(__file__),
+                lambda: Path(__file__).exists(),
+                lambda: Path(__file__).read_text(),
+                lambda: os.stat(__file__),
+                lambda: os.listdir("."),
+                lambda: harnesses.build_registry({}),
+            ):
+                with self.assertRaises(AssertionError):
+                    probe()
+
+    def _scenarios(self, a: str, b: str, model_a: str, model_b: str) -> list[tuple[str, dict]]:
+        """Every decision path, for override harness `a` and a conflicting harness `b`."""
+        ov = ActiveOverride(executor=a, executor_model=model_a, reviewer=a, reviewer_model=model_a)
+        return [
+            ("active", {"override": ov}),
+            ("explicit-conflict", {"override": ov, "requested_harness": b}),
+            ("compatible-model-only", {"override": ov, "requested_model": model_a}),
+            ("foreign-model-only", {"override": ov, "requested_model": model_b}),
+            ("stored-executor", {"override": ov, "stored_executor": b, "stored_model": model_b}),
+            ("stored-same", {"override": ov, "stored_executor": a, "stored_model": model_a}),
+            ("quota-failover", {"override": ov, "requested_harness": b, "failover_reason": "quota_exceeded"}),
+            ("no-override", {"requested_harness": b, "requested_model": model_b, "stored_executor": a}),
+            ("ignored", {"override": ov, "requested_harness": b, "ignore_override": True}),
+            ("corrupt", {"override": None, "override_state": "corrupt", "override_detail": "bad"}),
+            ("unreadable", {"override": None, "override_state": "unreadable", "override_detail": "denied"}),
+            ("expired", {"override": ov, "override_state": "expired"}),
+        ]
+
+    def test_resolver_touches_no_filesystem_at_all(self) -> None:
+        snapshot = harnesses.build_registry(CUSTOM)
+        pairs = [
+            (None, "claude", "codex", "claude-opus-5-5", "gpt-6.1-sol"),
+            (None, "codex", "claude", "gpt-6.1-sol", "claude-opus-5-5"),
+            (snapshot, "claude", "codex", "claude-opus-5-5", "gpt-6.1-sol"),
+            (snapshot, "aider", "claude", "gpt-5", "claude-opus-5-5"),
+            (snapshot, "custom_pinned", "claude", "gpt-5", "claude-sonnet-5-5"),
+            (snapshot, "custom_unpinned", "codex", "mystery-model", "gpt-6.1-sol"),
+            (snapshot, "custom_local", "claude", "mystery-model", "claude-opus-5-5"),
+        ]
+        ran = 0
+        for registry, a, b, model_a, model_b in pairs:
+            for name, kwargs in self._scenarios(a, b, model_a, model_b):
+                for role in ("executor", "reviewer"):
+                    with self.subTest(registry=registry is not None, a=a, scenario=name, role=role):
+                        with self.no_filesystem():
+                            decision = resolve_role_override(role, registry=registry, **kwargs)
+                        self.assertIsInstance(decision, RoleOverrideDecision)
+                        ran += 1
+        self.assertEqual(ran, len(pairs) * 12 * 2)
+
+    def test_resolver_decisions_under_the_guard(self) -> None:
+        snapshot = harnesses.build_registry(CUSTOM)
+        with self.no_filesystem():
+            conflict = resolve_role_override(
+                "executor", registry=snapshot,
+                override=ActiveOverride(executor="custom_pinned", executor_model="gpt-5"),
+                requested_harness="claude",
+            )
+            failover = resolve_role_override(
+                "executor", registry=snapshot,
+                override=ActiveOverride(executor="aider", executor_model="gpt-5"),
+                requested_harness="claude", failover_reason="quota_exceeded",
+            )
+            bad = resolve_role_override("reviewer", override_state="corrupt", override_detail="x")
+        self.assertEqual((conflict.harness, conflict.model, conflict.enforced), ("custom_pinned", "gpt-5", True))
+        self.assertEqual((failover.harness, failover.quota_failover_allowed, failover.override_applied), ("claude", True, False))
+        self.assertIn("pitloop use --reset", bad.override_problem or "")
+
+    def test_registry_snapshot_is_the_only_source_of_harness_names(self) -> None:
+        override = ActiveOverride(executor="aider", executor_model="gpt-5")
+        builtin_only = harnesses.build_registry({})
+        # Built-ins only: "aider" is unknown, so the token is kept as given and nothing is looked up on disk.
+        with self.no_filesystem():
+            decision = resolve_role_override("executor", override=override, registry=builtin_only)
+            default = resolve_role_override("executor", override=override)
+        self.assertEqual(decision.harness, "aider")
+        self.assertEqual(default.harness, "aider")
+        with self.assertRaises(ValueError):
+            harnesses.resolve_harness_spec("aider", registry=builtin_only)
+        snapshot = harnesses.build_registry(CUSTOM)
+        self.assertEqual(harnesses.resolve_harness_spec("aider", registry=snapshot)[0].name, "aider")
+
+    def test_resolve_harness_spec_with_registry_does_no_discovery(self) -> None:
+        snapshot = harnesses.build_registry(CUSTOM)
+        with self.no_filesystem():
+            spec, alias_model = harnesses.resolve_harness_spec("custom_pinned", registry=snapshot)
+            self.assertEqual((spec.name, alias_model), ("custom_pinned", None))
+            spec, alias_model = harnesses.resolve_harness_spec("sonnet", registry=snapshot)
+            self.assertEqual((spec.name, alias_model), ("claude", "claude-sonnet-5-5"))
+            with self.assertRaises(ValueError):
+                harnesses.resolve_harness_spec("nope", registry=snapshot)
+            with self.assertRaises(ValueError):
+                harnesses.resolve_harness_spec("  ", registry=snapshot)
+
+    def test_model_compatibility_with_registry_does_no_discovery(self) -> None:
+        custom = {
+            "pin_a": {"family": "a", "executable": "a", "default_model": "a-1", "model_provider": "openai"},
+            "pin_b": {"family": "b", "executable": "b", "default_model": "b-1", "model_provider": "anthropic"},
+        }
+        built = harnesses.build_registry(custom)
+        owned = {**built, "pin_b": harnesses.replace(built["pin_b"], alias_models={"zeta": "b-zeta"})}
+        snapshot = harnesses.build_registry(CUSTOM)
+        with self.no_filesystem():
+            self.assertFalse(model_compatible_with_harness("pin_a", "zeta", registry=owned))
+            self.assertTrue(model_compatible_with_harness("pin_b", "zeta", registry=owned))
+            self.assertTrue(model_compatible_with_harness("pin_a", "unmapped-thing", registry=owned))
+            self.assertTrue(model_compatible_with_harness("claude", "claude-opus-5-5", registry=snapshot))
+            self.assertFalse(model_compatible_with_harness("claude", "gpt-6.1-sol", registry=snapshot))
+            self.assertTrue(model_compatible_with_harness("aider", "claude-opus-5-5", registry=snapshot))
+            self.assertFalse(model_compatible_with_harness("custom_pinned", "claude-sonnet-5-5", registry=snapshot))
+            self.assertTrue(model_compatible_with_harness("custom_unpinned", "claude-opus-5-5", registry=snapshot))
+            self.assertTrue(model_compatible_with_harness("custom_local", "claude-opus-5-5", registry=snapshot))
+            self.assertTrue(model_compatible_with_harness("not-registered", "claude-opus-5-5", registry=snapshot))
+            self.assertTrue(model_compatible_with_harness("claude", "auto", registry=snapshot))
+
+    def test_model_compatibility_without_registry_builds_it_at_most_once(self) -> None:
+        custom = {
+            "pin_a": {"family": "a", "executable": "a", "default_model": "a-1", "model_provider": "openai"},
+            "pin_b": {"family": "b", "executable": "b", "default_model": "b-1", "model_provider": "anthropic"},
+        }
+        built = harnesses.build_registry(custom)
+        owned = {**built, "pin_b": harnesses.replace(built["pin_b"], alias_models={"zeta": "b-zeta"})}
+        real = harnesses.build_registry
+        for model in ("zeta", "gpt-5", "claude-opus-5-5", "unmapped-thing", "auto"):
+            with self.subTest(model=model):
+                with mock.patch.object(harnesses, "build_registry", wraps=real) as spy:
+                    harnesses.model_compatible_with_harness("pin_a", model, custom=owned)
+                self.assertLessEqual(spy.call_count, 1)
+        with mock.patch.object(harnesses, "build_registry", wraps=real) as spy:
+            self.assertFalse(harnesses.model_compatible_with_harness("pin_a", "zeta", custom=owned))
+        self.assertEqual(spy.call_count, 1)
 
 
 # --------------------------------------------------------------------------------------
@@ -647,6 +861,23 @@ class InspectOverrideTests(HermeticCase):
                 self.assertEqual((r.load_state, r.status, r.override), ("corrupt", "corrupt", None))
                 self.assertTrue(r.detail)
                 self.assertIsNone(load_active_override(self.path, now=NOW))
+
+    def test_non_string_or_blank_expires_at_is_corrupt(self) -> None:
+        for raw in (12345, 0, [], {}, True, False, "", "   "):
+            with self.subTest(expires_at=raw):
+                self.write({"executor": "codex", "expires_at": raw})
+                r = self.inspect()
+                self.assertEqual((r.load_state, r.status, r.override), ("corrupt", "corrupt", None))
+                self.assertIn("expires_at", r.detail)
+                self.assertIsNotNone(r.problem_text())
+                self.assertIsNone(load_active_override(self.path, now=NOW))
+
+    def test_absent_or_null_expires_at_means_no_expiry(self) -> None:
+        self.write({"executor": "codex"})
+        self.assertEqual(self.inspect().load_state, "valid")
+        self.write({"executor": "codex", "expires_at": None})
+        r = self.inspect()
+        self.assertEqual((r.load_state, r.override.expires_at), ("valid", None))
 
     def test_invalid_utf8_is_corrupt(self) -> None:
         self.path.write_bytes(b'{"executor": "\xff\xfe"}')

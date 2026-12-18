@@ -461,11 +461,18 @@ def resolve_harness_spec(
     identifier: str,
     *,
     custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, HarnessSpec] | None = None,
 ) -> tuple[HarnessSpec, str | None]:
+    """Resolve a harness name or alias to (spec, alias model).
+
+    With `registry` the lookup uses that in-memory mapping only (no discovery, no
+    filesystem access); without it the registry is built from `custom` as before.
+    """
     if not isinstance(identifier, str) or not identifier.strip():
         raise ValueError(f"Unknown executor: {identifier!r}")
     token = identifier.strip().lower()
-    registry = build_registry(custom)
+    if registry is None:
+        registry = build_registry(custom)
     if token in registry:
         return registry[token], None
     for spec in registry.values():
@@ -581,9 +588,13 @@ def harness_sends_model(
     return template_sends_model(spec, role=role, restricted=restricted)
 
 
-def _lookup_spec(harness: str, custom: Mapping[str, Any] | None) -> tuple[HarnessSpec | None, str | None]:
+def _lookup_spec(
+    harness: str,
+    custom: Mapping[str, Any] | None,
+    registry: Mapping[str, HarnessSpec] | None = None,
+) -> tuple[HarnessSpec | None, str | None]:
     try:
-        return resolve_harness_spec(harness, custom=custom)
+        return resolve_harness_spec(harness, custom=custom, registry=registry)
     except ValueError:
         return None, None
 
@@ -823,8 +834,12 @@ def model_compatible_with_harness(
     requested_model: str | None,
     *,
     custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, HarnessSpec] | None = None,
 ) -> bool:
     """True when `requested_model` may run on harness `target`; False only on proven mismatch.
+
+    With `registry` every lookup uses that in-memory mapping only: no discovery and no
+    filesystem access. Without it the registry is built from `custom` at most once.
 
     Decided from registered spec metadata only (alias_models, profile_models, default_model,
     model_provider, provider_host), VALID_MODEL_PROFILES, and model_provider_from_name().
@@ -845,7 +860,13 @@ def model_compatible_with_harness(
     low = (requested_model or "").strip().lower()
     if not low or low == "auto":
         return True
-    spec, _alias = _lookup_spec(target, custom)
+    active_registry = registry
+    if active_registry is None:
+        try:
+            active_registry = build_registry(custom)
+        except ValueError:
+            return True  # an unusable registry proves nothing; later harness validation reports it
+    spec, _alias = _lookup_spec(target, custom, active_registry)
     if spec is None:
         return True
     if (
@@ -863,15 +884,11 @@ def model_compatible_with_harness(
     if model_provider is None:
         inferred = infer_harness_from_model(low)
         if inferred is not None:
-            model_provider = _pinned_model_provider(_lookup_spec(inferred, custom)[0]) or None
+            model_provider = _pinned_model_provider(_lookup_spec(inferred, custom, active_registry)[0]) or None
     if model_provider is None:
-        try:
-            registry = build_registry(custom)
-        except ValueError:
-            return True
         owners = {
             _pinned_model_provider(other)
-            for other in registry.values()
+            for other in active_registry.values()
             if other.name != spec.name and low in other.alias_models
         }
         owners.discard("")
