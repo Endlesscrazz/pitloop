@@ -81,6 +81,19 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 - **Honest Offline Evidence & Reconciliation (`16-D`):** Read-only `pitloop outcomes --evidence-report --json` (`src/ocx/outcomes.py`) covering request-ID overlap scoring with dependency checks, producer-receipt provider independence, Window 1 diagnosis replay across amendments, and explicit `"unknown"` / `None` reporting for unrecorded metrics.
 - **Verification:** `4,060` Python tests passing in clean `env -i` (`0` live-DB reads across `117` test modules) + `uv build` + offline wheel install gate.
 
+### C1a benchmark audit & disposable observer hold (`2026-12-13`)
+
+The benchmark draft separates delivery from lesson outcomes and destination integration from independent verification.
+See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility addendum](docs/benchmarks/PILOT-PROTOCOL-ADDENDUM-2026-12-13.md).
+**Hold:** Complete the disposable observer rehearsal before any canary or enrollment.
+
+### Status of former `v1.5.0` checklist items
+
+- **Shared learning middleware:** Done (offline-tested; default-on since `v1.4.0` with `PITLOOP_AUTO_MW=0` kill switch; evidence: `tests/test_v2_invisible_middleware.py`, `tests/test_v14_cli_and_release.py`).
+- **tmux backend:** Done for baseline worker runs (offline-tested; evidence: `tests/test_backends.py`, `tests/test_v16_m03_pitloop_settings.py`; broader terminal-agnostic portability continues in `v1.7.0`).
+- **Release automation:** Done (CI workflow `.github/workflows/release.yml`, `scripts/render_homebrew_formula.py`, `tests/test_release_distribution.py`, and `v1.6.0` tag push).
+- **Publication and tap availability before recommending registry installs:** **Not done** — PyPI Trusted Publisher publication and `Endlesscrazz/homebrew-tap` availability are not yet live-verified. Tracked under `v1.7.0` below (and `README.md` keeps git-tag installation until both are confirmed live).
+
 ---
 
 ## Next Milestones
@@ -89,6 +102,7 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 - Move engine modules from `src/ocx/` to `src/pitloop/` (`M08`), switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
 - Strengthen runtime portability so workflows run identically across `herdr`, `tmux`, and headless modes.
+- Confirm live PyPI publication and `Endlesscrazz/homebrew-tap` availability before recommending registry installs in `README.md`.
 
 ### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
