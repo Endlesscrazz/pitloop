@@ -810,6 +810,78 @@ def infer_harness_from_model(model: str | None) -> str | None:
     return None
 
 
+def _pinned_model_provider(spec: HarnessSpec | None) -> str:
+    """The concrete vendor a spec is pinned to, or "" for unpinned, unknown, and local specs."""
+    if spec is None or spec.provider_host == "local":
+        return ""
+    pinned = (spec.model_provider or "").strip().lower()
+    return "" if pinned in ("", "unknown", "local") else pinned
+
+
+def model_compatible_with_harness(
+    target: str,
+    requested_model: str | None,
+    *,
+    custom: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when `requested_model` may run on harness `target`; False only on proven mismatch.
+
+    Decided from registered spec metadata only (alias_models, profile_models, default_model,
+    model_provider, provider_host), VALID_MODEL_PROFILES, and model_provider_from_name().
+    No vendor name appears in the comparison. Contract:
+
+    1. A blank model or "auto" is compatible.
+    2. An unregistered `target` is compatible: incompatibility cannot be proven, and later
+       harness validation rejects the unknown name.
+    3. A profile name, an alias key, the default model, or any alias/profile model value of
+       `target` is compatible.
+    4. A multi-provider, local, or unpinned harness (no model_provider, "unknown", "local",
+       or provider_host == "local") accepts any model.
+    5. A pinned harness accepts a model only when the model's vendor equals its own. The
+       vendor comes from the model name, else from a registered spec that owns the name
+       (infer_harness_from_model, or a unique alias key of another pinned spec). A name that
+       proves no vendor stays unrestricted, matching resolve_model_for_harness.
+    """
+    low = (requested_model or "").strip().lower()
+    if not low or low == "auto":
+        return True
+    spec, _alias = _lookup_spec(target, custom)
+    if spec is None:
+        return True
+    if (
+        low in VALID_MODEL_PROFILES
+        or low in spec.alias_models
+        or low == spec.default_model.strip().lower()
+        or low in {v.strip().lower() for v in spec.alias_models.values()}
+        or low in {v.strip().lower() for v in spec.profile_models.values()}
+    ):
+        return True
+    pinned = _pinned_model_provider(spec)
+    if not pinned:
+        return True
+    model_provider = model_provider_from_name(low)
+    if model_provider is None:
+        inferred = infer_harness_from_model(low)
+        if inferred is not None:
+            model_provider = _pinned_model_provider(_lookup_spec(inferred, custom)[0]) or None
+    if model_provider is None:
+        try:
+            registry = build_registry(custom)
+        except ValueError:
+            return True
+        owners = {
+            _pinned_model_provider(other)
+            for other in registry.values()
+            if other.name != spec.name and low in other.alias_models
+        }
+        owners.discard("")
+        if len(owners) == 1:
+            model_provider = next(iter(owners))
+    if model_provider is None:
+        return True
+    return model_provider == pinned
+
+
 def resolve_model_for_harness(
     harness: str,
     raw_model: str,
