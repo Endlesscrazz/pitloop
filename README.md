@@ -172,13 +172,13 @@ pitloop review add-value --project demo
 # After review passes, merge from the main checkout before cleanup.
 cd "$REPO_ROOT"
 git checkout main
-git merge --no-ff pitloop/add-value -m "Merge add-value"
+git merge --no-ff ocx/add-value -m "Merge add-value"
 pitloop clean add-value --project demo --into main
 ```
 
 `verify` checks committed `base..HEAD` changes and requires a clean worktree. Commit your edits before verification.
 Tier 1 skips the AI critic after deterministic verification. Tier 2 allows two review rounds; Tier 3 allows three.
-Tasks cut before v1.6 keep their `ocx/<task_id>` branch name; use that name when you merge them.
+This v1.4.0 tutorial uses the v1.4.0 default branch, `ocx/<task_id>`. From v1.6, `pitloop cut` defaults to `pitloop/<task_id>`; use the branch name `cut` prints when you merge.
 A lower configured cap still applies. Tier 2/3 review needs a working critic harness; fix blockers and commit before retrying.
 `clean --into main` verifies merge ancestry. It does not perform the merge.
 
@@ -270,6 +270,7 @@ pitloop profile init ./my-profile --preset solo --runtime headless --apply
 pitloop profile status
 pitloop profile migrate --preview                       # read-only plan to move an old OCX home into a Pitloop profile
 pitloop profile eject                                   # byte-exact SHA-256 restore
+pitloop outcomes --evidence-report --json               # read-only scorecard; figures the ledger lacks stay "unknown"
 # Self-learning, calibration, locking & harnesses
 pitloop harnesses --include-bundled                     # list built-in + TOML-manifest harnesses
 pitloop learn --mine                                    # surface blockers seen >= 2 tasks (auto-mined by default in v1.4)

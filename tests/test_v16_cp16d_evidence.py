@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -29,6 +30,8 @@ from tests.test_provider_identity import (
     AIDER, AIDER_PINNED_OPENAI, DIFF, GIT_ENV, NOW, managed_task, verdict_json,
 )
 from tests._pitloop_shim import install_pitloop_shim_for_module
+
+REPO = Path(__file__).resolve().parents[1]
 
 def setUpModule() -> None:
     install_pitloop_shim_for_module()
@@ -153,6 +156,40 @@ class OverlapScoringTests(unittest.TestCase):
                            request("c", task="tc", depends=["tb"], start=11, end=30))
         self.assertEqual(score["ordinary_overlap_credit"], 0)
         self.assertEqual(len(score["dependency_violations"]), 1)
+
+    def test_three_tasks_violated_dependency_earns_no_credit_against_an_independent_task(self) -> None:
+        # A [0,10]; B depends on A but starts at 5; independent C [5,15] overlaps both.
+        score = self.score(request("a", task="ta", start=0, end=10),
+                           request("b", task="tb", depends=["ta"], start=5, end=15),
+                           request("c", task="tc", start=5, end=15))
+        self.assertEqual(score["ordinary_overlaps"], [["a", "c"]])
+        self.assertEqual(score["ordinary_overlap_credit"], 1)
+        self.assertEqual(score["excluded_from_overlap"], ["b"])
+        self.assertEqual([v["task_id"] for v in score["dependency_violations"]], ["tb"])
+
+    def test_three_tasks_unknown_predecessor_earns_no_credit_against_an_independent_task(self) -> None:
+        score = self.score(request("c", task="tc", start=5, end=15),
+                           request("d", task="td", depends=["ghost"], start=5, end=15))
+        self.assertEqual(score["ordinary_overlap_credit"], 0)
+        self.assertEqual(score["excluded_from_overlap"], ["d"])
+        self.assertEqual(len(score["dependency_unverifiable"]), 1)
+        # With a second independent task the pool still credits only the independent pair.
+        score = self.score(request("a", task="ta", start=0, end=10), request("c", task="tc", start=5, end=15),
+                           request("d", task="td", depends=["ghost"], start=5, end=15))
+        self.assertEqual(score["ordinary_overlaps"], [["a", "c"]])
+
+    def test_predecessor_without_an_interval_makes_the_dependent_unverifiable(self) -> None:
+        score = self.score(request("a", task="ta", full=False), request("b", task="tb", depends=["ta"], start=5, end=9),
+                           request("c", task="tc", start=6, end=8))
+        self.assertEqual(score["ordinary_overlap_credit"], 0)
+        self.assertEqual(score["excluded_from_overlap"], ["b"])
+
+    def test_satisfied_dependent_still_earns_credit_with_an_independent_task(self) -> None:
+        score = self.score(request("a", task="ta", start=0, end=10),
+                           request("b", task="tb", depends=["ta"], start=10, end=20),
+                           request("c", task="tc", start=12, end=18))
+        self.assertEqual(score["ordinary_overlaps"], [["b", "c"]])
+        self.assertEqual(score["excluded_from_overlap"], [])
 
     def test_unknown_predecessor_is_unverifiable_not_passing(self) -> None:
         score = self.score(request("b", task="tb", depends=["ghost"], start=5, end=15))
@@ -345,6 +382,44 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual((on["diagnoses"], off["diagnoses"]), (1, 0))  # only the observation differs
         self.assertEqual(state, before)  # the observer never mutates its inputs
 
+    def test_rejection_history_survives_a_real_contract_amendment_in_the_same_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            machine = TaskStateMachine(home / "ledger.db", home / "state.json")
+            conn = machine.connection
+            conn.execute(
+                "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, state, created_at, updated_at)"
+                " VALUES ('repo','t1','/x','pitloop/t1','main','g','reviewing',?,?)", (NOW, NOW))
+            conn.commit()
+
+            def reject(round_num, attempt=1, pending=0):
+                conn.execute(
+                    "INSERT INTO critic_reviews (project, task_id, round_num, reviewer, model, base_sha, head_sha, "
+                    "verdict, summary, created_at, attempt_id, pending) VALUES "
+                    "('repo','t1',?,'codex','m','b','h','changes_requested','s',?,?,?)",
+                    (round_num, NOW, attempt, pending))
+                conn.commit()
+
+            reject(1)
+            machine.amend_task_contract("repo", "t1", reason="widen scope", acceptance_cmd="true")
+            superseded = conn.execute("SELECT superseded FROM critic_reviews WHERE round_num = 1").fetchone()[0]
+            self.assertEqual(superseded, 1)  # the real amend path retired the round-1 row
+            attempt = conn.execute("SELECT attempt_id FROM tasks WHERE task_id = 't1'").fetchone()[0]
+            self.assertEqual(attempt, 1)  # ... without a new attempt
+            self.assertEqual(evaluate_diagnosis_observations(load_diagnosis_events(conn, "repo", "t1"))["diagnoses"], 0)
+            reject(2)
+            result = evaluate_diagnosis_observations(load_diagnosis_events(conn, "repo", "t1"))
+            self.assertEqual(result["substantive_rejections"], 2)
+            self.assertEqual(result["diagnoses"], 1)
+            # Attempt boundary and publication checks still hold.
+            reject(3, attempt=2)
+            reject(4, pending=1)
+            again = evaluate_diagnosis_observations(load_diagnosis_events(conn, "repo", "t1"))
+            self.assertEqual(again["substantive_rejections"], 2)
+            other = evaluate_diagnosis_observations(load_diagnosis_events(conn, "repo", "t1", attempt_id=2))
+            self.assertEqual(other["substantive_rejections"], 1)
+            conn.close()
+
     def test_replay_from_a_persisted_ledger_matches_the_pure_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "ledger.db"
@@ -482,6 +557,86 @@ class LedgerReportTests(unittest.TestCase):
             self.assertEqual(report["effectiveness"], "unknown")
             self.assertIsNone(report["verified_merge_ratio"])
             self.assertEqual(report["live_claims"], "none")
+
+
+def _clean_env(home: Path) -> dict[str, str]:
+    return {"HOME": str(home), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO / "src"),
+            "PITLOOP_DISABLE_PLANNER_NOTIFY": "1", "XDG_CONFIG_HOME": str(home / "cfg"),
+            "XDG_DATA_HOME": str(home / "data"), "TMPDIR": str(home)}
+
+
+class OutcomesCliTests(unittest.TestCase):
+    """pitloop outcomes --evidence-report: JSON on stdout, zero ledger writes, nothing invented."""
+
+    def run_cli(self, home: Path, *args: str):
+        return subprocess.run([sys.executable, "-B", "-m", "pitloop", *args], cwd=home, env=_clean_env(home),
+                              capture_output=True, text=True, timeout=120)
+
+    def test_evidence_report_reads_a_ledger_without_writing_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            db = home / "ledger.db"
+            machine = TaskStateMachine(db, home / "state.json")
+            machine.connection.execute(
+                "INSERT INTO tasks (project, task_id, repo_root, branch, base_ref, goal, state, created_at, updated_at)"
+                " VALUES ('repo','t1','/x','pitloop/t1','main','g','queued',?,?)", (NOW, NOW))
+            machine.connection.commit()
+            machine.connection.close()
+            before = (hashlib.sha256(db.read_bytes()).hexdigest(), db.stat().st_size, db.stat().st_mtime_ns)
+            names_before = {p.name for p in home.iterdir()}
+            done = self.run_cli(home, "--db", str(db), "--state-out", str(home / "state.json"),
+                                "outcomes", "--evidence-report", "--json", "--project", "repo",
+                                "--logs-dir", str(home / "logs"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+            report = json.loads(done.stdout)
+            self.assertEqual(report["effectiveness"], "unknown")
+            self.assertIsNone(report["merge_ratio"])
+            self.assertIsNone(report["verified_merge_ratio"])
+            self.assertEqual(report["failed_starts"], "unknown")
+            self.assertEqual(report["human_event_coverage"]["coverage"], "unknown")
+            self.assertEqual(report["live_claims"], "none")
+            self.assertEqual(report["scorecard"]["total_count"], 1)
+            after = (hashlib.sha256(db.read_bytes()).hexdigest(), db.stat().st_size, db.stat().st_mtime_ns)
+            self.assertEqual(after, before)
+            # A mode=ro open of a WAL ledger may create the empty -shm/-wal sidecars; nothing else.
+            extra = {p.name for p in home.iterdir()} - names_before
+            self.assertLessEqual(extra, {"ledger.db-wal", "ledger.db-shm"})
+            wal = home / "ledger.db-wal"
+            self.assertEqual(wal.stat().st_size if wal.exists() else 0, 0)
+            self.assertFalse((home / "logs").exists())
+
+    def test_empty_ledger_keeps_every_unknown_field_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            db = home / "ledger.db"
+            TaskStateMachine(db, home / "state.json").connection.close()
+            report = json.loads(self.run_cli(home, "--db", str(db), "--state-out", str(home / "s.json"),
+                                             "outcomes", "--evidence-report", "--json").stdout)
+            self.assertEqual(report["scorecard"]["total_count"], 0)
+            self.assertEqual(report["effectiveness"], "unknown")
+            self.assertIsNone(report["merge_ratio"])
+            self.assertEqual(set(report["migration_evidence"].values()), {"unknown"})
+            self.assertIn("effectiveness", report["unknown_fields"])
+
+    def test_missing_ledger_reads_as_empty_and_is_not_created(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            db = home / "absent.db"
+            done = self.run_cli(home, "--db", str(db), "--state-out", str(home / "s.json"),
+                                "outcomes", "--evidence-report", "--json")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["scorecard"]["total_count"], 0)
+            self.assertFalse(db.exists())
+
+    def test_plain_outcomes_command_keeps_the_scorecard_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            done = self.run_cli(home, "--db", str(home / "x.db"), "--state-out", str(home / "s.json"),
+                                "outcomes", "--json")
+            self.assertEqual(set(json.loads(done.stdout)), {
+                "verified_passes", "failures", "pending_count", "unknown_count", "assisted_count",
+                "resolved_count", "total_count", "coverage", "first_pass_rate"})
 
 
 if __name__ == "__main__":

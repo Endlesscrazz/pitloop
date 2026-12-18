@@ -33,6 +33,6 @@ It makes no claim about a live model, account, billing plan or live planner tria
 - `src/ocx/outcomes.py` scores read-only. It traces one `request_id` across choice, job, response, decision and outcome. A field nobody recorded stays `unknown`.
 - Ordinary-choice overlap and forced-delegation success are scored apart. A forced run never earns ordinary credit.
 - Reviewer independence is judged from the executed provider in a producer-written receipt, never from the requested harness or model.
-- `evidence_report_from_ledger()` opens the ledger read-only (`mode=ro`). With no organic live evidence, effectiveness is `unknown`. With no verified destination merge, the merge ratio is `null`. No CLI command exposes it yet: the v1.6 command inventory freezes the command list.
+- `pitloop outcomes --evidence-report --json` opens the ledger read-only (`mode=ro`) and never writes it. With no organic live evidence, effectiveness is `unknown`. With no verified destination merge, the merge ratio is `null`.
 - The installed-wheel gate builds a wheel from `pyproject.toml`, installs it into a fresh venv, and runs it outside the checkout from clean and synthetically upgraded homes.
 - Live planner trials (`CP11`) have not run. No document here claims one.

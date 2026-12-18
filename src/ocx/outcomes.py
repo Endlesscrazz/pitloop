@@ -291,17 +291,35 @@ def score_delegation_overlap(traces: dict[str, dict[str, Any]]) -> dict[str, Any
     (started_at, completed_at) intervals overlap. Forced runs are counted in forced_only and
     never earn ordinary credit. An eligible ordinary request with no persisted interval is a
     missed ordinary delegation. A dependent task that starts before a predecessor completes is
-    a dependency violation, and a dependent pair never counts as overlap.
+    a dependency violation. A request with a violated or unverifiable dependency is excluded
+    from the overlap pool (excluded_from_overlap) and earns no credit against any task.
     """
     rows = list(traces.values())
     by_task = {row["task_id"]: row for row in rows if row["task_id"] != UNKNOWN}
     deps = {row["task_id"]: row["depends_on"] for row in rows if row["task_id"] != UNKNOWN}
+    # Dependency satisfaction comes first: a request whose predecessor is unmet or cannot be
+    # verified never enters the overlap pool, so it earns no credit against any other task.
+    violations, satisfied, unverifiable = [], [], []
+    unmet: set[str] = set()
+    for row in rows:
+        for parent_id in row["depends_on"]:
+            parent = by_task.get(parent_id)
+            pair = {"request_id": row["request_id"], "task_id": row["task_id"], "depends_on": parent_id}
+            if parent is None or not (row["interval_valid"] and parent["interval_valid"]):
+                unverifiable.append(pair)
+                unmet.add(row["request_id"])
+            elif row["started_at"] < parent["completed_at"]:
+                violations.append(pair)
+                unmet.add(row["request_id"])
+            else:
+                satisfied.append(pair)
     ordinary = [row for row in rows if row["mode"] == "ordinary" and row["eligible"]]
-    scored = [row for row in ordinary if row["interval_valid"]]
     missed = sorted(row["request_id"] for row in ordinary if not row["interval_valid"])
+    pool = [row for row in ordinary if row["interval_valid"] and row["request_id"] not in unmet]
+    excluded = sorted(row["request_id"] for row in ordinary if row["interval_valid"] and row["request_id"] in unmet)
     overlaps: list[list[str]] = []
-    for index, left in enumerate(scored):
-        for right in scored[index + 1:]:
+    for index, left in enumerate(pool):
+        for right in pool[index + 1:]:
             related = (
                 (left["task_id"] != UNKNOWN and left["task_id"] in _ancestors(right["task_id"], deps))
                 or (right["task_id"] != UNKNOWN and right["task_id"] in _ancestors(left["task_id"], deps))
@@ -310,17 +328,6 @@ def score_delegation_overlap(traces: dict[str, dict[str, Any]]) -> dict[str, Any
                 continue
             if left["started_at"] < right["completed_at"] and right["started_at"] < left["completed_at"]:
                 overlaps.append(sorted((left["request_id"], right["request_id"])))
-    violations, satisfied, unverifiable = [], [], []
-    for row in rows:
-        for parent_id in row["depends_on"]:
-            parent = by_task.get(parent_id)
-            pair = {"request_id": row["request_id"], "task_id": row["task_id"], "depends_on": parent_id}
-            if parent is None or not (row["interval_valid"] and parent["interval_valid"]):
-                unverifiable.append(pair)
-            elif row["started_at"] < parent["completed_at"]:
-                violations.append(pair)
-            else:
-                satisfied.append(pair)
     forced = [row for row in rows if row["mode"] == "forced"]
     return {
         "ordinary_overlap_credit": len(overlaps),
@@ -333,6 +340,7 @@ def score_delegation_overlap(traces: dict[str, dict[str, Any]]) -> dict[str, Any
         "dependency_violations": violations,
         "dependency_satisfied": satisfied,
         "dependency_unverifiable": unverifiable,
+        "excluded_from_overlap": excluded,
         "unlinked_requests": sorted(row["request_id"] for row in rows if not row["linked"]),
     }
 
@@ -440,17 +448,34 @@ def evaluate_diagnosis_observations(
     }
 
 
-def load_diagnosis_events(connection: sqlite3.Connection, project: str, task_id: str) -> list[dict[str, Any]]:
-    """Persisted review rows and queue-rollback task events for one task, in ledger order (SELECT only)."""
+def load_diagnosis_events(
+    connection: sqlite3.Connection, project: str, task_id: str, *, attempt_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Persisted review rows and queue-rollback task events for one task attempt (SELECT only).
+
+    The attempt defaults to the task's current one. Review rows retired by a contract amendment
+    (superseded=1) still count: an amendment changes neither the attempt nor the spent review
+    rounds, so a completed rejection stays history. Rows of other attempts, rows from before
+    the latest re-cut, and unpublished (pending) rows never count.
+    """
+    tasks = [t for t in _rows(connection, "tasks") if t["project"] == project and t["task_id"] == task_id]
+    attempt = attempt_id if attempt_id is not None else ((tasks[0].get("attempt_id") or 1) if tasks else 1)
+    all_events = sorted((e for e in _rows(connection, "task_events")
+                         if e["project"] == project and e["task_id"] == task_id), key=lambda e: e["event_id"])
+    cuts = [e for e in all_events if e.get("from_state") is None]
+    cut = cuts[-1] if len(cuts) > 1 else None
+    fence = _timestamp(cut.get("created_at")) if cut else float("-inf")
     events: list[dict[str, Any]] = []
     for row in _rows(connection, "critic_reviews"):
-        if row["project"] == project and row["task_id"] == task_id and not row.get("superseded") and _published(row):
+        if (row["project"] == project and row["task_id"] == task_id and _published(row)
+                and (row.get("attempt_id") or 1) == attempt and _timestamp(row.get("created_at")) >= fence):
             events.append({"kind": "review", "order": ("r", row["review_id"]), "round_num": row.get("round_num"),
                            "verdict": row.get("verdict"), "override_reason": row.get("override_reason")})
-    for row in _rows(connection, "task_events"):
+    for row in all_events:
         reason = str(row.get("reason") or "").lower()
-        if (row["project"] == project and row["task_id"] == task_id and not row.get("superseded")
-                and str(row.get("source") or "").startswith("queue") and "rollback" in reason.replace("_", "").replace(" ", "")):
+        if (not row.get("superseded") and (cut is None or row["event_id"] >= cut["event_id"])
+                and str(row.get("source") or "").startswith("queue")
+                and "rollback" in reason.replace("_", "").replace(" ", "")):
             events.append({"kind": "queue_rollback", "order": ("e", row["event_id"])})
     # Reviews and events have separate id spaces: reviews keep their own order, rollbacks follow.
     events.sort(key=lambda e: (0 if e["order"][0] == "r" else 1, e["order"][1]))

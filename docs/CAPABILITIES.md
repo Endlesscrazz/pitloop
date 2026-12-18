@@ -50,6 +50,7 @@ Each row names the offline tests that exercised it. None of these rows certifies
 - `build_delegate_env()` inherits the parent's global settings (`DB_PATH`, `CONFIG_PATH`, `ROLLOVER_STATE_DIR` and the toggles) under both `PITLOOP_*` and `OCX_*` names. It scrubs the parent's task and session identity.
 - A real `herdr pane get` report omits `role` and `session`. Live recipient checks therefore rely on the pane ID, the agent name and an active `task_runtime_bindings` row.
   A worker with no active binding row, or an unreadable ledger, cannot be told apart from a planner by `pane get` alone. No `src/` caller passes `expected_recipient` yet.
+- `pitloop outcomes --evidence-report --json` is the read-only CLI for the report. It opens the ledger `mode=ro`. An overlap pool excludes any request with a violated or unverifiable dependency.
 - The 16-D scores are offline replays of persisted or synthetic records. The evidence report states every figure the ledger does not record (organic live count, destination merges, human events, migration counts) as `unknown`.
 - A mode=ro read of a WAL ledger can create empty `-wal` and `-shm` files. It never changes the ledger.
 - With no profile and no `PITLOOP_*` path setting, the engine still keeps state under `~/.local/share/ocx`. The M07 gate runs its Pitloop-only workflow with explicit `PITLOOP_*` paths.
