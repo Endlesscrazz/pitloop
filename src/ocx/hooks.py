@@ -732,9 +732,22 @@ def notify_planner_message(
             session = (fallback_owner[1] or "").strip()  # the persisted address names the server
         if not planner_pane or _is_own_pane(planner_pane, session, env):
             return False
-        status = _send_verified(
-            planner_pane, session, message, env=env, runner=runner, expected_recipient=expected_recipient)
-        if status == "unverified":
+        if _is_tmux_pane(planner_pane):
+            status = _send_verified(
+                planner_pane, session, message, env=env, runner=runner,
+                expected_recipient=expected_recipient)
+        else:
+            # One live `pane get` answers both questions: who is it, and is it free to take input.
+            checker = _RecipientChecker(env, runner)
+            status, _ = checker.check(planner_pane, session, expected_recipient)
+            if status == "ok":
+                live = (_find_agent_status(checker.probe(planner_pane, session).report) or "").strip().lower()
+                if live and live not in _IDLE_AGENT_STATUSES:
+                    status = "busy"  # verified but working: keep the ping for the flusher, never type now
+                else:
+                    status = "sent" if _send_planner_prompt(
+                        planner_pane, session, message, runner=runner) else "failed"
+        if status in ("unverified", "busy"):
             _queue_for_retry(
                 planner_pane, session, message, env=env, runner=runner, queue_path=queue_path,
                 project=project, task_id=task_id, expected_state=expected_state,
@@ -1635,7 +1648,10 @@ def process_hook_stdin(
             except Exception:
                 pass
     if notify_action is not None:
-        notify_planner_pane(notify_action, env, runner=notify_runner, fallback_owner=persisted_owner)
+        notify_planner_pane(
+            notify_action, env, runner=notify_runner, fallback_owner=persisted_owner,
+            queue_path=(Path(state_path).parent / _PENDING_PING_FILENAME) if state_path is not None else None,
+        )
     return action
 
 

@@ -1064,6 +1064,37 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
                 self.assertEqual(entries[0]["task_id"], "task-001")
                 self.assertIn(f"-> {state}", entries[0]["message"])
 
+    def test_busy_verified_planner_defers_and_dedupes_unchanged_state_pings(self):
+        for state, reason, rounds in (
+            ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+        ):
+            with self.subTest(state=state):
+                (self.state_path.parent / "pending-planner-pings.json").unlink(missing_ok=True)
+                self.put(state, reason=reason, rounds=rounds)
+                # Verified recipient (producer-shaped report) whose agent is still working.
+                runner = self.planner_runner(status="working")
+                with patch("ocx.hooks._spawn_pending_ping_flusher") as spawn:
+                    self.fire_planner(self.STOP, runner)
+                    self.fire_planner(self.STOP, runner)
+                runner.sends.assert_not_called()
+                spawn.assert_not_called()  # an injected runner never spawns a real flusher
+                entries = self.queue_entries()
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["expected_state"], state)
+                self.assertEqual(entries[0]["task_id"], "task-001")
+                self.assertEqual(entries[0]["pane_id"], "w1:p2H")
+                self.assertIn(f"-> {state}", entries[0]["message"])
+                self.assertIn("state unchanged", entries[0]["message"])
+
+    def test_idle_or_done_verified_planner_still_gets_a_direct_ping(self):
+        for status in ("idle", "done"):
+            with self.subTest(status=status):
+                self.put("failed", reason="Stage 1 failed: acceptance")
+                runner = self.planner_runner(status=status)
+                self.fire_planner(self.STOP, runner)
+                runner.sends.assert_called_once()
+                self.assertEqual(self.queue_entries(), [])
+
     def test_each_stop_pings_at_most_once(self):
         self.put("failed", reason="Stage 1 failed: acceptance")
         runner = self.planner_runner()
