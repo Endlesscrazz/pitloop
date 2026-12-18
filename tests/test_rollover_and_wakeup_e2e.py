@@ -8,9 +8,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from ocx.hooks import _spawn_pending_ping_flusher, enqueue_pending_planner_ping
 from ocx.rollover import evaluate_rollover_stop
+
+
+def setUpModule():
+    # The outer shell may disable planner notification; these tests exercise the enabled path.
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -70,7 +80,7 @@ if args[:2] == ["agent", "wait"]:
 if args[:2] == ["agent", "prompt"]:
     raise SystemExit(int(os.environ.get("SHIM_PROMPT_RC", "0")))
 if args[:2] == ["pane", "get"]:
-    print(json.dumps({"agent_status": os.environ.get("SHIM_STATUS", "idle")}))
+    print(json.dumps({"id": "cli:pane:get", "result": {"pane": {"agent": "claude", "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "sess-1"}, "agent_status": os.environ.get("SHIM_STATUS", "idle"), "cwd": "/tmp", "label": "planner", "pane_id": args[-1], "tab_id": "w1:t1", "terminal_id": "term_1", "workspace_id": "w1"}, "type": "pane_info"}}))
 if args[:2] == ["pane", "run"]:
     raise SystemExit(int(os.environ.get("SHIM_CLEAR_RC", "0")))
 ''')

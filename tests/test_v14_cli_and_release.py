@@ -310,14 +310,15 @@ class ReviewCriticMcpAllowlistTests(CliBase):
                               capture_output=True, text=True).stdout.strip()
         self.db, self.state = self.root / "tasks.db", self.root / "state.json"
         with TaskStateMachine(self.db, self.state) as machine:
-            machine.create_task(build_contract(
+            contract = build_contract(
                 task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
                 goal="Handle input", base_ref="main", base_sha=base, tier=2,
                 allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
-            ))
+            )
+            machine.create_task(contract)
             machine.transition_task("sample", "candidate", "running", source="test")
         # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
-        _git(self.repo, "checkout", "-q", "-b", "ocx/candidate")
+        _git(self.repo, "checkout", "-q", "-b", contract.branch)
         (self.repo / "module.py").write_text("value = 1\n", encoding="utf-8")
         _git(self.repo, "commit", "-q", "-am", "change")
         self.commands: list[list[str]] = []

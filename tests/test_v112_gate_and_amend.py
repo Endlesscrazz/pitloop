@@ -147,7 +147,7 @@ class CleanIntoTests(_Base):
     def _merged_into_wave(self, task_id: str) -> tuple[Path, str]:
         wt = self.cut(task_id)
         self.commit(wt, f"{task_id}.py")
-        branch = f"ocx/{task_id}"
+        branch = f"pitloop/{task_id}"
         _git(self.repo, "checkout", "-b", "wave/foo", "main")
         _git(self.repo, "merge", "--no-ff", branch, "-m", "merge")
         _git(self.repo, "checkout", "main")
@@ -168,7 +168,7 @@ class CleanIntoTests(_Base):
         self.assertEqual(code, 1)
         self.assertIn("not merged", err)
         self.assertTrue(wt.is_dir())
-        self.assertNotEqual(_git(self.repo, "branch", "--list", "ocx/pkt-u"), "")
+        self.assertNotEqual(_git(self.repo, "branch", "--list", "pitloop/pkt-u"), "")
 
 
 class AmendTests(_Base):

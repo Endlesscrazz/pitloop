@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from ocx.backends import make_tmux_address, tmux_command, tmux_socket_from_env
+from ocx.config import SettingConflictError, check_settings, resolve_setting, setting_disabled, worker_setting_env
 from ocx.schema import LifecycleState, default_db_path, default_state_path
 
 
@@ -53,13 +54,47 @@ class HookAction:
     origin_session: str | None = None
 
 
+def _setting(env: Mapping[str, str] | None, suffix: str) -> str:
+    """Resolved PITLOOP_<suffix> / OCX_<suffix> value ('' when unset).
+
+    Raises SettingConflictError when the two names differ; every entry point calls
+    check_settings first, so a conflict never gets this far.
+    """
+    return (resolve_setting(suffix, os.environ if env is None else env) or "").strip()
+
+
+def _setting_path(env: Mapping[str, str] | None, suffix: str) -> Path | None:
+    value = _setting(env, suffix)
+    return Path(value).expanduser() if value else None
+
+
+def _settings_conflict(env: Mapping[str, str] | None) -> bool:
+    """True after printing the conflict to stderr (names only, never values)."""
+    try:
+        check_settings(os.environ if env is None else env)
+    except SettingConflictError as error:
+        print(f"pitloop: {error}", file=sys.stderr)
+        return True
+    return False
+
+
+def _notify_blocked(env: Mapping[str, str] | None) -> bool:
+    """True when nothing may be sent, queued or spawned: conflicting settings, or notify disabled.
+
+    Either PITLOOP_DISABLE_PLANNER_NOTIFY or OCX_DISABLE_PLANNER_NOTIFY disables, with or without
+    an injected runner.
+    """
+    source = os.environ if env is None else env
+    return _settings_conflict(source) or setting_disabled("DISABLE_PLANNER_NOTIFY", source)
+
+
 def _origin_session_kwargs(action: HookAction) -> dict[str, str]:
     """`origin_session` for transition_task, only when the hook's Herdr session is known."""
     return {"origin_session": action.origin_session} if action.origin_session else {}
 
 
 def _attempt_from_env(env: Mapping[str, str]) -> int | None:
-    raw = (env.get("OCX_ATTEMPT_ID") or "").strip()
+    raw = _setting(env, "ATTEMPT_ID")
     if not raw:
         return None
     try:
@@ -87,10 +122,10 @@ def classify_claude_hook(
     payload: dict[str, Any], env: Mapping[str, str]
 ) -> HookAction | None:
     """Classify only top-level events from managed executor sessions."""
-    if env.get("OCX_ROLE", "").lower() != "executor":
+    if _setting(env, "ROLE").lower() != "executor":
         return None
-    project = env.get("OCX_PROJECT", "").strip()
-    task_id = env.get("OCX_TASK_ID", "").strip()
+    project = _setting(env, "PROJECT")
+    task_id = _setting(env, "TASK_ID")
     if not project or not task_id:
         return None
     if payload.get("agent_id"):
@@ -209,7 +244,7 @@ def current_pane_from_env(env: Mapping[str, str] | None = None) -> str:
 
 
 def _is_executor_env(env: Mapping[str, str]) -> bool:
-    return (env.get("OCX_ROLE") or "").strip().lower() == "executor"
+    return _setting(env, "ROLE").lower() == "executor"
 
 
 # Only a pane that is running a known coding agent may receive typed text. Anything else
@@ -301,21 +336,397 @@ def _pane_is_idle(
     return _herdr_pane_is_idle(pane, session, runner=runner)
 
 
+# Live recipient verification. Typing into a pane is only safe when the pane is still the planner
+# that was addressed. Two failure outcomes, never mixed up:
+#   "refused": the live report PROVES a different recipient (reused pane, other session, a shell
+#     or another agent, a worker). Nothing is sent, queued or recorded; the stale ping is dropped.
+#   "unverified": the report is missing or incomplete. Nothing is sent now; the ping may be retried.
+_WORKER_ROLES = frozenset({"executor", "worker"})
+_EXPECTED_RECIPIENT_FIELDS = ("agent", "session", "terminal_id", "generation", "pane_id")
+
+
+def _find_pane_report(node: Any) -> Mapping[str, Any] | None:
+    """The first object of a `herdr pane get` answer that carries a `pane_id`."""
+    if isinstance(node, Mapping):
+        if isinstance(node.get("pane_id"), str):
+            return node
+        children: Any = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        found = _find_pane_report(child)
+        if found is not None:
+            return found
+    return None
+
+
+def _active_worker_binding(
+    pane: str, session: str, env: Mapping[str, str], *, runner_injected: bool,
+    db_path: Path | None = None,
+) -> bool:
+    """True when an active task runtime binding owns this pane (it is a worker, not a planner).
+
+    Read-only. The ledger is, in order: the explicit `db_path` (always read, even with an injected
+    runner), the DB_PATH setting, then the default profile database. With an injected fake runner
+    and neither of the first two, the real profile database is never opened.
+    """
+    try:
+        path = db_path if db_path is not None else _setting_path(env, "DB_PATH")
+        if path is None:
+            if runner_injected:
+                return False
+            path = default_db_path()
+        if not path.is_file():
+            return False
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        try:
+            rows = connection.execute(
+                "SELECT herdr_session FROM task_runtime_bindings WHERE status = 'active' AND pane_id = ?",
+                (pane,),
+            ).fetchall()
+        finally:
+            connection.close()
+        return any(not session or not (row[0] or "") or row[0] == session for row in rows)
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
+def _sanitize_expected(expected: Mapping[str, Any] | None) -> dict[str, str]:
+    """Keep only the known recipient fields that carry a non-empty value, as strings."""
+    if not isinstance(expected, Mapping):
+        return {}
+    return {
+        name: str(expected[name]).strip() for name in _EXPECTED_RECIPIENT_FIELDS
+        if expected.get(name) is not None and not isinstance(expected[name], (Mapping, list))
+        and str(expected[name]).strip()
+    }
+
+
+@dataclass(frozen=True)
+class _Probe:
+    """One `herdr pane get` answer: the pane report, or why there is none."""
+
+    report: Mapping[str, Any] | None
+    reason: str = ""
+
+
+def _probe_herdr_pane(pane: str, session: str, runner: Callable[..., Any] | None) -> _Probe:
+    """Run `herdr [--session s] pane get <pane>` once; never raises."""
+    command = ["herdr"]
+    if session:
+        command.extend(["--session", session])
+    command.extend(["pane", "get", pane])
+    try:
+        result = (runner or subprocess.run)(command, capture_output=True, text=True, timeout=5)
+        if getattr(result, "returncode", 1) != 0:
+            return _Probe(None, "herdr_pane_get_failed")
+        stdout = getattr(result, "stdout", "")
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if not isinstance(stdout, str) or not stdout.strip():
+            return _Probe(None, "herdr_pane_get_empty")
+        report = _find_pane_report(json.loads(stdout))
+    except Exception:
+        return _Probe(None, "herdr_pane_get_unreadable")
+    return _Probe(report, "") if report is not None else _Probe(None, "herdr_pane_report_invalid")
+
+
+def _judge_recipient(
+    probe: _Probe, pane: str, session: str, env: Mapping[str, str], *, runner_injected: bool,
+    expected: Mapping[str, Any] | None = None, db_path: Path | None = None,
+) -> tuple[str, str]:
+    """Return ("ok" | "refused" | "unverified", reason) for one probe and one expected recipient."""
+    report = probe.report
+    if report is None:
+        return "unverified", probe.reason or "herdr_pane_report_invalid"
+
+    def text(*keys: str) -> str:
+        for key in keys:
+            value = report.get(key)
+            if value is not None and not isinstance(value, (Mapping, list)) and str(value).strip():
+                return str(value).strip()
+        return ""
+
+    live_pane, live_session, agent = text("pane_id"), text("session", "herdr_session"), text("agent")
+    # Proven mismatches first: they need no further evidence.
+    if live_pane != pane:
+        return "refused", "recipient_pane_mismatch"
+    if live_session and session and live_session != session:
+        return "refused", "recipient_session_mismatch"
+    if text("role").lower() in _WORKER_ROLES:
+        return "refused", "recipient_is_worker"
+    if agent and not _is_planner_recipient(agent):
+        return "refused", "recipient_not_planner_agent"
+    missing = False
+    wanted_all = _sanitize_expected(expected)
+    for name in _EXPECTED_RECIPIENT_FIELDS:
+        want = wanted_all.get(name)
+        if want is None:
+            continue
+        have = live_session if name == "session" else text(name)
+        if not have:
+            missing = missing or name != "session"  # an omitted optional session is never a mismatch
+            continue
+        same = have.lower() == want.lower() if name == "agent" else have == want
+        if not same:
+            return "refused", f"recipient_{name}_mismatch"
+    if _active_worker_binding(pane, session, env, runner_injected=runner_injected, db_path=db_path):
+        return "refused", "recipient_active_worker_binding"
+    if not agent:
+        return "unverified", "recipient_agent_unknown"
+    if missing:
+        return "unverified", "recipient_identity_incomplete"
+    return "ok", "verified"
+
+
+def _report_recipient_problem(status: str, reason: str, pane: str, env: Mapping[str, str]) -> None:
+    """Say why nothing was sent, on stderr. Only an unverified recipient leaves a diagnostic row."""
+    print(f"pitloop: planner notify {status}: {reason} (pane {pane})", file=sys.stderr)
+    if status != "unverified":
+        return  # a proven mismatch writes nothing anywhere
+    try:
+        from ocx.schema import record_diagnostic
+
+        record_diagnostic(
+            "planner_recipient_unverified", reason, command="planner-notify",
+            extra={"pane_id": pane}, diagnostics_path=_setting_path(env, "DIAGNOSTICS_PATH"),
+        )
+    except Exception:
+        pass
+
+
+class _RecipientChecker:
+    """Live recipient checks for one call or one flush.
+
+    The live report is fetched ONCE per (pane, session). Each entry is judged against that report
+    with its own `expected_recipient`, and the same report answers the idle question, so a busy
+    pane is still verified (and a failed probe still recorded) before anything is deferred.
+    """
+
+    def __init__(
+        self, env: Mapping[str, str], runner: Callable[..., Any] | None, db_path: Path | None = None,
+    ) -> None:
+        self.env, self.runner, self.db_path = env, runner, db_path
+        self._probes: dict[tuple[str, str], _Probe] = {}
+        self._reported: set[tuple[str, str, str, str]] = set()
+
+    def probe(self, pane: str, session: str) -> _Probe:
+        key = (pane, session)
+        if key not in self._probes:
+            self._probes[key] = _probe_herdr_pane(pane, session, self.runner)
+        return self._probes[key]
+
+    def check(
+        self, pane: str, session: str, expected: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        status, reason = _judge_recipient(
+            self.probe(pane, session), pane, session, self.env,
+            runner_injected=self.runner is not None, expected=expected, db_path=self.db_path)
+        if status != "ok" and (pane, session, status, reason) not in self._reported:
+            self._reported.add((pane, session, status, reason))
+            _report_recipient_problem(status, reason, pane, self.env)
+        return status, reason
+
+    def idle(self, pane: str, session: str) -> bool:
+        """Idle or done, read from the report already fetched (no second `pane get`)."""
+        report = self.probe(pane, session).report
+        status = _find_agent_status(report) if report is not None else None
+        return (status or "").strip().lower() in _IDLE_AGENT_STATUSES
+
+
+def _send_verified(
+    pane: str, session: str, message: str, *, env: Mapping[str, str],
+    runner: Callable[..., Any] | None = None, expected_recipient: Mapping[str, Any] | None = None,
+    checker: _RecipientChecker | None = None, db_path: Path | None = None,
+) -> str:
+    """Verify the live recipient, then type `message`. Returns sent | failed | refused | unverified.
+
+    A Herdr pane is checked live on every public call. A tmux pane keeps its own foreground-command
+    check (`_tmux_may_receive`).
+    """
+    if not _is_tmux_pane(pane):
+        status, _ = (checker or _RecipientChecker(env, runner, db_path)).check(pane, session, expected_recipient)
+        if status != "ok":
+            return status
+    return "sent" if _send_planner_prompt(pane, session, message, runner=runner) else "failed"
+
+
+def _queue_for_retry(
+    pane: str, session: str, message: str, *, env: Mapping[str, str],
+    runner: Callable[..., Any] | None, queue_path: Path | None, project: str = "",
+    task_id: str = "", expected_state: str = "", spawn_flusher: bool | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
+) -> bool:
+    """Keep a ping for bounded retry. With an injected runner, only an explicit queue is written."""
+    target = queue_path
+    if target is None and (runner is None or _setting(env, "STATE_PATH")):
+        target = default_pending_pings_path(env)
+    if target is None:
+        return False
+    enqueued = enqueue_pending_planner_ping(
+        pane, session, message, queue_path=target, project=project, task_id=task_id,
+        expected_state=expected_state, env=env, expected_recipient=expected_recipient,
+    )
+    if enqueued and ((runner is None) if spawn_flusher is None else bool(spawn_flusher)):
+        _spawn_pending_ping_flusher(pane, session, target, env)
+    return enqueued
+
+
+# Push is an optional wake-up on top of the pull inbox (16-C). It types text into a pane, so it
+# runs only with positive proof that the pane is the exact recipient and its input box is empty.
+_PUSH_RECIPIENT_FIELDS = ("recipient_endpoint", "recipient_session", "recipient_pane")
+_PUSH_STATUSES = frozenset({"pending"})
+
+
+def can_push_planner_delivery(
+    delivery: Mapping[str, Any], *, recipient_endpoint: str, recipient_session: str, recipient_pane: str,
+    recipient_generation: int, input_state: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Decide whether a delivery may be pushed into the live pane; else it stays pull-only.
+
+    `recipient_*` describe the live pane now. `input_state` is fresh evidence of its input box:
+    `{"draft": <current text>}`, optionally with `agent_status`. Missing or malformed evidence,
+    any draft text (whitespace too), a busy agent, a different server or session or pane, or a
+    different generation refuses the push. A refusal never sends anything; the item waits for
+    `claim`. Returns `{"push": bool, "mode": "push" | "pull_only", "reason": str}`.
+    """
+    def refuse(reason: str) -> dict[str, Any]:
+        return {"push": False, "mode": "pull_only", "reason": reason}
+
+    try:
+        if not isinstance(delivery, Mapping):
+            return refuse("delivery_unknown")
+        if delivery.get("binding_unresolved"):
+            return refuse("binding_unresolved")
+        if delivery.get("status") not in _PUSH_STATUSES:
+            return refuse("delivery_not_pending")
+        live = (recipient_endpoint, recipient_session, recipient_pane)
+        if not all(isinstance(part, str) and part and part == part.strip() for part in live):
+            return refuse("recipient_identity_unknown")
+        if tuple(delivery.get(name) for name in _PUSH_RECIPIENT_FIELDS) != live:
+            return refuse("recipient_mismatch")
+        if type(recipient_generation) is not int or delivery.get("recipient_generation") != recipient_generation:
+            return refuse("stale_generation")
+        if not isinstance(input_state, Mapping) or "draft" not in input_state:
+            return refuse("input_state_unknown")
+        draft = input_state["draft"]
+        if not isinstance(draft, str):
+            return refuse("input_state_unknown")
+        if draft:
+            return refuse("draft_in_progress")
+        status = input_state.get("agent_status")
+        if status is not None and (not isinstance(status, str) or status.strip().lower() not in _IDLE_AGENT_STATUSES):
+            return refuse("recipient_busy")
+        return {"push": True, "mode": "push", "reason": "safe_to_push"}
+    except Exception:
+        return refuse("push_gate_error")
+
+
+def _push_route(endpoint: str, pane: str) -> tuple[str, str] | None:
+    """Return (transport, server socket) when `endpoint` names exactly one server, else None.
+
+    Only an absolute socket path is an explicit address: `tmux:<path>` for a tmux pane (`%N`),
+    `herdr:<path>` for a Herdr pane. Any other endpoint (a label such as `herdr:server-a`) cannot
+    be addressed, and the push must not fall back to the ambient server.
+    """
+    transport, _, socket = (endpoint or "").partition(":")
+    if not socket.startswith("/") or socket != socket.strip():
+        return None
+    if transport == "tmux" and _is_tmux_pane(pane):
+        return transport, socket
+    if transport == "herdr" and pane and not _is_tmux_pane(pane):
+        return transport, socket
+    return None
+
+
+def _send_herdr_prompt_at(
+    socket: str, pane: str, message: str, runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Prompt a Herdr pane on the server at `socket`, never on the inherited one.
+
+    Herdr selects its server from `HERDR_SOCKET_PATH`, and `--session` (or `HERDR_SESSION`)
+    overrides that socket, so both are left out (verified live 2026-12-16 against herdr CLI).
+    """
+    env = {name: value for name, value in os.environ.items() if name != "HERDR_SESSION"}
+    env["HERDR_SOCKET_PATH"] = socket
+    result = (runner or subprocess.run)(
+        ["herdr", "agent", "prompt", pane, message], capture_output=True, text=True, timeout=5, env=env)
+    return getattr(result, "returncode", 1) == 0
+
+
+def push_planner_delivery(
+    delivery: Mapping[str, Any], message: str, *, recipient_endpoint: str, recipient_session: str,
+    recipient_pane: str, recipient_generation: int, input_state: Mapping[str, Any] | None,
+    runner: Callable[..., Any] | None = None, env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Push `message` only when `can_push_planner_delivery` allows it; never raises.
+
+    Conflicting PITLOOP_/OCX_ settings and a disabled planner notification (either name, with or
+    without an injected runner) end the call first: no gate, no process, no write.
+
+    The send is addressed through the validated `recipient_endpoint` (the same pane ID can exist
+    on two servers). When the endpoint is not an explicit server address (`_push_route`), nothing
+    runs and the item stays pull-only with reason `endpoint_routing_unsupported`. Returns the gate
+    decision plus `sent`.
+    """
+    source = os.environ if env is None else env
+    try:
+        if _settings_conflict(source):
+            return {"push": False, "mode": "pull_only", "reason": "setting_conflict", "sent": False}
+        if setting_disabled("DISABLE_PLANNER_NOTIFY", source):
+            return {"push": False, "mode": "pull_only", "reason": "planner_notify_disabled", "sent": False}
+    except Exception:
+        return {"push": False, "mode": "pull_only", "reason": "push_gate_error", "sent": False}
+    decision = can_push_planner_delivery(
+        delivery, recipient_endpoint=recipient_endpoint, recipient_session=recipient_session,
+        recipient_pane=recipient_pane, recipient_generation=recipient_generation, input_state=input_state)
+    if not decision["push"]:
+        return decision | {"sent": False}
+    route = _push_route(recipient_endpoint, recipient_pane)
+    if route is None:
+        return {"push": False, "mode": "pull_only", "reason": "endpoint_routing_unsupported", "sent": False}
+    transport, socket = route
+    try:
+        if transport == "tmux":
+            sent = _tmux_send_prompt(recipient_pane, message, runner=runner, socket=socket)
+        else:
+            sent = _send_herdr_prompt_at(socket, recipient_pane, message, runner=runner)
+    except Exception:
+        sent = False
+    return decision | {"sent": True} if sent else {"push": False, "mode": "pull_only",
+                                                   "reason": "push_send_failed", "sent": False}
+
+
 def notify_planner_message(
     message: str,
     env: Mapping[str, str],
     *,
     runner: Callable[..., Any] | None = None,
     fallback_owner: tuple[str, str] | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
+    queue_path: Path | None = None,
+    project: str = "",
+    task_id: str = "",
+    expected_state: str = "",
+    db_path: Path | None = None,
 ) -> bool:
     """Send `message` to the owning planner pane (Herdr or tmux); never raises, never self-pings.
 
     The env address wins; when it is absent, the address persisted on the task
     (`fallback_owner` = pane, session) is used.
+
+    Nothing happens when PITLOOP_/OCX_ settings conflict or either DISABLE_PLANNER_NOTIFY name is
+    on (also with an injected runner). A Herdr pane is verified live first (`expected_recipient`
+    may add agent, session, terminal_id, generation, pane_id): a proven mismatch is refused with
+    no write at all; an unverifiable recipient is recorded and the ping is kept for bounded retry.
     """
     try:
-        planner_pane = (env.get("OCX_PLANNER_PANE") or "").strip()
-        session = (env.get("OCX_PLANNER_SESSION") or "").strip()
+        if _notify_blocked(env):
+            return False
+        planner_pane = _setting(env, "PLANNER_PANE")
+        session = _setting(env, "PLANNER_SESSION")
         if not planner_pane and fallback_owner:
             planner_pane = (fallback_owner[0] or "").strip()
             session = (fallback_owner[1] or "").strip()
@@ -326,9 +737,27 @@ def notify_planner_message(
             session = (fallback_owner[1] or "").strip()  # the persisted address names the server
         if not planner_pane or _is_own_pane(planner_pane, session, env):
             return False
-        if runner is None and (env.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
-            return False
-        return _send_planner_prompt(planner_pane, session, message, runner=runner)
+        if _is_tmux_pane(planner_pane):
+            status = _send_verified(
+                planner_pane, session, message, env=env, runner=runner,
+                expected_recipient=expected_recipient, db_path=db_path)
+        else:
+            # One live `pane get` answers both questions: who is it, and is it free to take input.
+            checker = _RecipientChecker(env, runner, db_path)
+            status, _ = checker.check(planner_pane, session, expected_recipient)
+            if status == "ok":
+                live = (_find_agent_status(checker.probe(planner_pane, session).report) or "").strip().lower()
+                if live and live not in _IDLE_AGENT_STATUSES:
+                    status = "busy"  # verified but working: keep the ping for the flusher, never type now
+                else:
+                    status = "sent" if _send_planner_prompt(
+                        planner_pane, session, message, runner=runner) else "failed"
+        if status in ("unverified", "busy"):
+            _queue_for_retry(
+                planner_pane, session, message, env=env, runner=runner, queue_path=queue_path,
+                project=project, task_id=task_id, expected_state=expected_state,
+                expected_recipient=expected_recipient)
+        return status == "sent"
     except Exception:
         return False
 
@@ -339,16 +768,25 @@ def notify_planner_pane(
     *,
     runner: Callable[..., Any] | None = None,
     fallback_owner: tuple[str, str] | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
+    queue_path: Path | None = None,
+    db_path: Path | None = None,
 ) -> bool:
     """Ping the owning planner pane for a lifecycle transition; never raises, never self-pings."""
     try:
+        if _notify_blocked(env):
+            return False
         if action.to_state not in _NOTIFY_STATES:
             return False
         reason = (action.reason or "").strip()
         message = f"[pitloop] {action.project}/{action.task_id} -> {action.to_state}"
         if reason:
             message += f" ({reason})"
-        return notify_planner_message(message, env, runner=runner, fallback_owner=fallback_owner)
+        return notify_planner_message(
+            message, env, runner=runner, fallback_owner=fallback_owner,
+            expected_recipient=expected_recipient, queue_path=queue_path,
+            project=action.project, task_id=action.task_id, expected_state=str(action.to_state),
+            db_path=db_path)
     except Exception:
         return False
 
@@ -408,13 +846,10 @@ def planner_owner_from_env(env: Mapping[str, str] | None = None) -> tuple[str, s
     Order: explicit OCX_PLANNER_*, then HERDR_PANE_ID/HERDR_SESSION, then TMUX_PANE.
     """
     source = os.environ if env is None else env
-    pane = (source.get("OCX_PLANNER_PANE") or "").strip()
+    pane = _setting(source, "PLANNER_PANE")
     if pane:
-        session = (source.get("OCX_PLANNER_SESSION") or "").strip()
-        if (
-            not session and _is_tmux_pane(pane)
-            and (source.get("OCX_ROLE") or "").strip().lower() != "executor"
-        ):
+        session = _setting(source, "PLANNER_SESSION")
+        if not session and _is_tmux_pane(pane) and not _is_executor_env(source):
             # Only a planner may say its own server holds the explicit pane; an executor's
             # server is just where it happens to run, so the address stays incomplete.
             session = tmux_socket_from_env(source)
@@ -442,8 +877,7 @@ _PENDING_PING_FILENAME = "pending-planner-pings.json"
 def default_pending_pings_path(env: Mapping[str, str] | None = None) -> Path:
     """Return the per-profile pending planner ping queue file alongside state.json."""
     source = os.environ if env is None else env
-    raw_state = (source.get("OCX_STATE_PATH") or "").strip()
-    state_path = Path(raw_state).expanduser() if raw_state else default_state_path()
+    state_path = _setting_path(source, "STATE_PATH") or default_state_path()
     return state_path.parent / _PENDING_PING_FILENAME
 
 
@@ -484,6 +918,7 @@ def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, 
             continue
         if isinstance(created, (int, float)) and (now_epoch - float(created)) > _PENDING_PING_TTL_SEC:
             continue
+        expected = _sanitize_expected(item.get("expected_recipient"))
         fresh.append({
             "pane_id": pane,
             "session": str(item.get("session") or "").strip(),
@@ -491,6 +926,7 @@ def _read_pending_entries(queue_path: Path, now_epoch: float) -> list[dict[str, 
             "created_at": float(created) if isinstance(created, (int, float)) else now_epoch,
             **{key: str(item[key]).strip() for key in ("project", "task_id", "expected_state")
                if item.get(key)},
+            **({"expected_recipient": expected} if expected else {}),
         })
     return fresh
 
@@ -523,23 +959,39 @@ def enqueue_pending_planner_ping(
     project: str = "",
     task_id: str = "",
     expected_state: str = "",
+    env: Mapping[str, str] | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Persist one planner ping to deliver when the pane next reports idle or done."""
+    """Persist one planner ping to deliver when the pane next reports idle or done.
+
+    `expected_recipient` (agent, session, terminal_id, generation, pane_id) is stored with the
+    ping and checked again against the live pane at delivery time.
+
+    When planner notification is disabled (either name) it writes no file and no lock, and
+    returns False.
+    """
+    if setting_disabled("DISABLE_PLANNER_NOTIFY", os.environ if env is None else env):
+        return False
     pane = (pane_id or "").strip()
     sess = (session or "").strip()
     msg = (message or "").strip()
     if not pane or not msg:
         return False
     now = time.time() if now_epoch is None else float(now_epoch)
+    expected = _sanitize_expected(expected_recipient)
     try:
         with _pending_queue_lock(queue_path):
             entries = _read_pending_entries(queue_path, now)
-            if not any(e["pane_id"] == pane and e["session"] == sess and e["message"] == msg for e in entries):
+            if not any(
+                e["pane_id"] == pane and e["session"] == sess and e["message"] == msg
+                and e.get("expected_recipient", {}) == expected for e in entries
+            ):
                 entries.append({
                     "pane_id": pane, "session": sess, "message": msg, "created_at": now,
                     **{key: value for key, value in (
                         ("project", project), ("task_id", task_id), ("expected_state", expected_state),
                     ) if value},
+                    **({"expected_recipient": expected} if expected else {}),
                 })
             _write_pending_entries(queue_path, entries)
         return True
@@ -569,7 +1021,7 @@ def _pending_ping_is_stale(entry: Mapping[str, Any], env: Mapping[str, str]) -> 
     if not entry.get("project") or not entry.get("task_id"):
         return False
     try:
-        path = Path(env["OCX_DB_PATH"]).expanduser() if env.get("OCX_DB_PATH") else default_db_path()
+        path = _setting_path(env, "DB_PATH") or default_db_path()
         if not path.is_file():
             return False
         connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
@@ -605,10 +1057,20 @@ def flush_pending_planner_pings(
     assume_idle: bool = False,
     now_epoch: float | None = None,
 ) -> int:
-    """Deliver queued pings for idle/done planner panes atomically (at-most-once); never raises."""
+    """Deliver queued pings for idle/done planner panes atomically (at-most-once); never raises.
+
+    Conflicting settings or a disabled planner notification (either name, also with a runner) end
+    the call before any read, write, send or process. The live `pane get` report is fetched once
+    per (pane, session) and each entry is judged against it with its own stored
+    `expected_recipient`, BEFORE the idle check (the same report answers both):
+
+    * proven mismatch: the ping is dropped (not re-queued, nothing recorded), even for a busy pane;
+    * unverifiable: a diagnostic is recorded and the ping stays queued for bounded retry;
+    * verified: an idle or done pane (or `assume_idle`) gets the ping, a busy one keeps it queued.
+    """
     try:
         environment = os.environ if env is None else env
-        if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
+        if _notify_blocked(environment):
             return 0
         target_queue = queue_path or default_pending_pings_path(environment)
         if not target_queue.is_file():
@@ -616,9 +1078,7 @@ def flush_pending_planner_pings(
         now = time.time() if now_epoch is None else float(now_epoch)
         target_pane = (pane_id or "").strip()
         target_session = (session or "").strip()
-        idle_fn = is_pane_idle_fn or (
-            lambda pid, sess: _pane_is_idle(pid, sess, runner=runner)
-        )
+        checker = _RecipientChecker(environment, runner)
         executor_env = _is_executor_env(environment)
         idle_cache: dict[tuple[str, str], bool] = {}
         to_deliver: list[dict[str, Any]] = []
@@ -640,13 +1100,25 @@ def flush_pending_planner_pings(
                 if target_session and e_sess != target_session:
                     remaining.append(entry)
                     continue
+                if not _is_tmux_pane(e_pane):
+                    status, _ = checker.check(e_pane, e_sess, entry.get("expected_recipient"))
+                    if status == "refused":
+                        continue  # a stale ping for another recipient: dropped, never re-queued
+                    if status != "ok":
+                        remaining.append(entry)  # unverified: kept for the next bounded retry
+                        continue
                 if assume_idle:
                     is_idle = True
                 else:
                     key = (e_pane, e_sess)
                     if key not in idle_cache:
                         try:
-                            idle_cache[key] = bool(idle_fn(e_pane, e_sess))
+                            if is_pane_idle_fn is not None:
+                                idle_cache[key] = bool(is_pane_idle_fn(e_pane, e_sess))
+                            elif _is_tmux_pane(e_pane):
+                                idle_cache[key] = _pane_is_idle(e_pane, e_sess, runner=runner)
+                            else:
+                                idle_cache[key] = checker.idle(e_pane, e_sess)  # same report, no 2nd call
                         except Exception:
                             idle_cache[key] = False
                     is_idle = idle_cache[key]
@@ -662,6 +1134,7 @@ def flush_pending_planner_pings(
             if _pending_ping_is_stale(entry, environment):
                 continue
             try:
+                # Already verified above (a tmux pane keeps its own foreground-command check).
                 if _send_planner_prompt(entry["pane_id"], entry["session"], entry["message"], runner=runner):
                     delivered += 1
                 else:
@@ -674,7 +1147,8 @@ def flush_pending_planner_pings(
                     entry["pane_id"], entry["session"], entry["message"],
                     queue_path=target_queue, now_epoch=entry.get("created_at", now),
                     project=entry.get("project", ""), task_id=entry.get("task_id", ""),
-                    expected_state=entry.get("expected_state", ""),
+                    expected_state=entry.get("expected_state", ""), env=environment,
+                    expected_recipient=entry.get("expected_recipient"),
                 )
         return delivered
     except Exception:
@@ -693,6 +1167,10 @@ def run_pending_ping_flusher(
         if not pane_id.strip() or max_attempts < 1 or interval_sec < 0:
             raise ValueError("pane, positive max_attempts, and nonnegative interval_sec are required")
         environment = os.environ if env is None else env
+        if _settings_conflict(environment):
+            return 1
+        if setting_disabled("DISABLE_PLANNER_NOTIFY", environment):
+            return 0  # disabled: nothing to flush and nothing to wait for
         target_queue = Path(queue_path) if queue_path is not None else default_pending_pings_path(environment)
         for attempt in range(max_attempts):
             flush_pending_planner_pings(
@@ -723,10 +1201,14 @@ def _spawn_pending_ping_flusher(
 ) -> subprocess.Popen | None:
     """Spawn a bounded one-shot helper that flushes once Herdr reports idle/done."""
     try:
-        child_env = dict(env)
-        # Context-local workspace profiles do not survive a new interpreter.
-        database = Path(env["OCX_DB_PATH"]).expanduser() if env.get("OCX_DB_PATH") else default_db_path()
-        child_env["OCX_DB_PATH"] = str(database.resolve())
+        if setting_disabled("DISABLE_PLANNER_NOTIFY", env):
+            return None
+        # Context-local workspace profiles do not survive a new interpreter. The child gets one
+        # resolved value under both names, so the two names can never disagree there.
+        database = _setting_path(env, "DB_PATH") or default_db_path()
+        child_env = {name: value for name, value in env.items() if name != "OCX_DB_PATH"}
+        child_env["PITLOOP_DB_PATH"] = str(database.resolve())
+        child_env = worker_setting_env(child_env)
         src_dir = str(Path(__file__).resolve().parent.parent)
         existing_pp = child_env.get("PYTHONPATH", "")
         if src_dir not in existing_pp.split(os.pathsep):
@@ -762,6 +1244,8 @@ def notify_planner_review_verdict(
     is_pane_idle_fn: Callable[[str, str], bool] | None = None,
     queue_path: Path | None = None,
     spawn_flusher: bool | None = None,
+    expected_recipient: Mapping[str, Any] | None = None,
+    db_path: Path | None = None,
 ) -> bool:
     """Send the review verdict to the owning planner pane; never raises.
 
@@ -769,14 +1253,17 @@ def notify_planner_review_verdict(
     own pane and Herdr reports the pane is still working (for example while a background
     shell is open), the ping is queued rather than dropped and delivered as soon as the
     pane next reports idle or done (via the Stop hook or a bounded 15s one-shot flusher).
+    The Herdr recipient is verified from one live `pane get` BEFORE any busy deferral: a proven
+    mismatch queues and spawns nothing; an unverifiable recipient is recorded and kept for retry;
+    only a verified busy pane is deferred (with `expected_recipient` stored for the retry).
     Returns True when delivered immediately, False when queued or suppressed.
     """
     try:
+        environment = os.environ if env is None else env
+        if _notify_blocked(environment):
+            return False
         pane = (planner_pane or "").strip()
         if not pane:
-            return False
-        environment = os.environ if env is None else env
-        if runner is None and (environment.get("OCX_DISABLE_PLANNER_NOTIFY") or "").strip() == "1":
             return False
         session = (planner_session or "").strip()
         own_pane = _is_own_pane(pane, session, environment)
@@ -786,28 +1273,43 @@ def notify_planner_review_verdict(
             f"[pitloop] {project}/{task_id} R{round_num} {str(verdict).upper()} "
             f"(blockers={blockers} notes={notes}) -> {to_state}"
         )
+        def keep_for_retry() -> None:
+            _queue_for_retry(
+                pane, session, message, env=environment, runner=runner, queue_path=queue_path,
+                project=project, task_id=task_id, expected_state=to_state, spawn_flusher=spawn_flusher,
+                expected_recipient=expected_recipient)
+
+        checker = _RecipientChecker(environment, runner, db_path)
+        verified = False
         if pane == (current_pane or "").strip() and (own_pane or not _is_tmux_pane(pane)):
-            idle_fn = is_pane_idle_fn or (
-                lambda pane_id, session_name: _pane_is_idle(pane_id, session_name)
-            )
+            if not _is_tmux_pane(pane):
+                recipient, _ = checker.check(pane, session, expected_recipient)
+                if recipient == "refused":
+                    return False  # busy or not: a proven mismatch queues and spawns nothing
+                if recipient != "ok":
+                    keep_for_retry()
+                    return False
+                verified = True
             try:
-                idle = bool(idle_fn(pane, session))
+                if is_pane_idle_fn is not None:
+                    idle = bool(is_pane_idle_fn(pane, session))
+                elif _is_tmux_pane(pane):
+                    idle = _pane_is_idle(pane, session)
+                else:
+                    idle = checker.idle(pane, session)  # the report fetched for the check above
             except Exception:
                 idle = False
             if not idle:
-                target_queue = queue_path
-                if target_queue is None and (runner is None or "OCX_STATE_PATH" in environment):
-                    target_queue = default_pending_pings_path(environment)
-                if target_queue is not None:
-                    enqueued = enqueue_pending_planner_ping(
-                        pane, session, message, queue_path=target_queue,
-                        project=project, task_id=task_id, expected_state=to_state,
-                    )
-                    should_spawn = (runner is None) if spawn_flusher is None else bool(spawn_flusher)
-                    if enqueued and should_spawn:
-                        _spawn_pending_ping_flusher(pane, session, target_queue, environment)
+                keep_for_retry()
                 return False
-        return _send_planner_prompt(pane, session, message, runner=runner)
+        if verified:
+            return _send_planner_prompt(pane, session, message, runner=runner)
+        status = _send_verified(
+            pane, session, message, env=environment, runner=runner,
+            expected_recipient=expected_recipient, checker=checker, db_path=db_path)
+        if status == "unverified":
+            keep_for_retry()
+        return status == "sent"
     except Exception:
         return False
 
@@ -945,8 +1447,12 @@ def process_hook_stdin(
     apply_action receives the classified action. transition_fn instead accepts
     transition_task arguments. Both avoid importing the optional state machine.
     The returned action describes the event, even if its transition was rejected.
+    Conflicting PITLOOP_/OCX_ settings are reported on stderr and nothing else happens: no
+    classification, no store access, no diagnostic, no notification.
     """
     try:
+        if _settings_conflict(env):
+            return None
         payload = json.loads(raw_json)
         if not isinstance(payload, dict):
             return None
@@ -969,16 +1475,10 @@ def process_hook_stdin(
 
                 resolved_db = db_path
                 if resolved_db is None:
-                    resolved_db = (
-                        Path(env["OCX_DB_PATH"]).expanduser()
-                        if env.get("OCX_DB_PATH") else default_db_path()
-                    )
+                    resolved_db = _setting_path(env, "DB_PATH") or default_db_path()
                 resolved_state = state_path
                 if resolved_state is None:
-                    resolved_state = (
-                        Path(env["OCX_STATE_PATH"]).expanduser()
-                        if env.get("OCX_STATE_PATH") else default_state_path()
-                    )
+                    resolved_state = _setting_path(env, "STATE_PATH") or default_state_path()
                 machine = TaskStateMachine(db_path=resolved_db, state_path=resolved_state)
                 before = machine.get_task(action.project, action.task_id)
                 if is_stale_attempt_event(action, before):
@@ -1056,20 +1556,64 @@ def process_hook_stdin(
                         preserve_held=True,
                         expected_attempt_id=action.attempt_id,
                     )
-                updated = machine.transition_task(
-                    action.project,
-                    action.task_id,
-                    effective_to_state,
-                    source=action.source,
-                    reason=effective_reason,
-                    herdr_pane_id=action.herdr_pane_id,
-                    herdr_state=action.herdr_state,
-                    origin_pane_id=action.origin_pane_id,
-                    **_origin_session_kwargs(action),
-                    preserve_held=True,
-                    expected_attempt_id=action.attempt_id,
+                # N1: a Stop on a task that stays failed/needs_you pings the planner once with the
+                # unchanged state. The ping is armed only by `before_commit`, which the state machine
+                # runs after every legality, stale-attempt, foreign-session, foreign-pane, closed-pane
+                # and held guard has passed; a skipped hook never reaches it and so never pings.
+                unchanged_candidate = (
+                    action.reason == "executor turn finished"
+                    and already_at_state
+                    and effective_to_state in ("failed", "needs_you")
+                    and (before is None or before.herdr_state != "closed")
+                    and not (effective_reason or "").strip().upper().startswith("HELD:")
                 )
-                if not already_at_state and _transition_applied(
+                transition_accepted = False
+
+                def _accept_unchanged_stop(_current: Any) -> None:
+                    nonlocal transition_accepted
+                    transition_accepted = True
+
+                try:
+                    updated = machine.transition_task(
+                        action.project,
+                        action.task_id,
+                        effective_to_state,
+                        source=action.source,
+                        reason=effective_reason,
+                        herdr_pane_id=action.herdr_pane_id,
+                        herdr_state=action.herdr_state,
+                        origin_pane_id=action.origin_pane_id,
+                        **_origin_session_kwargs(action),
+                        preserve_held=True,
+                        expected_attempt_id=action.attempt_id,
+                        **({"before_commit": _accept_unchanged_stop} if unchanged_candidate else {}),
+                    )
+                except Exception as error:
+                    # With `before_commit` the state machine raises (instead of returning the
+                    # untouched task) when it skips a hook. That stays a silent no-op as before.
+                    if (
+                        not unchanged_candidate
+                        or type(error).__name__ != "InvalidTransitionError"
+                    ):
+                        raise
+                    updated = None
+                if (
+                    unchanged_candidate
+                    and transition_accepted
+                    and updated is not None
+                    and updated.state == effective_to_state
+                ):
+                    # `elif` below: one hook turn can never produce two pings.
+                    notify_action = replace(
+                        action,
+                        to_state=effective_to_state,
+                        reason=(
+                            f"executor turn finished (state unchanged: {effective_reason})"
+                            if (effective_reason or "").strip()
+                            else "executor turn finished (state unchanged)"
+                        ),
+                    )
+                elif not already_at_state and _transition_applied(
                     before, updated, effective_to_state,
                     events_before=events_before,
                     events_after=_last_event_id(machine, action.project, action.task_id),
@@ -1112,7 +1656,11 @@ def process_hook_stdin(
             except Exception:
                 pass
     if notify_action is not None:
-        notify_planner_pane(notify_action, env, runner=notify_runner, fallback_owner=persisted_owner)
+        notify_planner_pane(
+            notify_action, env, runner=notify_runner, fallback_owner=persisted_owner,
+            queue_path=(Path(state_path).parent / _PENDING_PING_FILENAME) if state_path is not None else None,
+            db_path=db_path,
+        )
     return action
 
 
@@ -1161,10 +1709,15 @@ def process_codex_notify(
     notify_runner: Callable[..., Any] | None = None,
 ) -> HookAction | None:
     """Translate a Codex notify JSON payload (e.g. agent-turn-complete) into an OCX transition."""
-    if env.get("OCX_ROLE", "").strip().lower() != "executor":
+    try:
+        if _settings_conflict(env):
+            return None  # reported on stderr; the harness is never blocked
+        if _setting(env, "ROLE").lower() != "executor":
+            return None
+        project = _setting(env, "PROJECT")
+        task_id = _setting(env, "TASK_ID")
+    except Exception:
         return None
-    project = env.get("OCX_PROJECT", "").strip()
-    task_id = env.get("OCX_TASK_ID", "").strip()
     if not project or not task_id:
         return None
     try:

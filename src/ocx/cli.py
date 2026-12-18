@@ -80,6 +80,7 @@ from .dag import (
 )
 from .backends import (
     BackendError, ExecutorPoolBackend, HerdrBackend, InPlaceBackend, SubprocessBackend, TmuxBackend,
+    resolve_pitloop_command,
     list_tmux_live_pane_ids, select_backend, split_tmux_address,
 )
 from .budgets import BudgetExceededError, enforce_task_budget, evaluate_task_budget, sync_budget_tokens
@@ -92,6 +93,8 @@ from .otel import (
     render_ascii_waterfall,
 )
 from .config import (
+    SettingConflictError, apply_setting_compat, resolve_setting, restore_setting_compat, setting_disabled,
+    worker_setting_env,
     default_config_path, load_config, resolve_project_config, resolve_project_defaults, resolve_project_receipts_dir,
     resolve_project_port_config, resolve_project_review_spec, save_default_config,
 )
@@ -219,6 +222,7 @@ from .workspace_profiles import (
     load_workspace_profiles,
     remove_workspace_profile,
     resolve_workspace_profile,
+    retired_store_profile,
 )
 from .profile_models import default_models_path, load_model_overrides, render_default_models_toml
 from .profile_manager import (
@@ -362,9 +366,9 @@ def _persist_planner_owner(
         pass
     try:
         pane, session = planner_owner_from_env()  # OCX_PLANNER_* first, then HERDR_*
-        if not (os.environ.get("OCX_PLANNER_PANE") or "").strip():
+        if not (resolve_setting("PLANNER_PANE") or "").strip():
             in_executor = (
-                (os.environ.get("OCX_ROLE") or "").strip() == "executor"
+                (resolve_setting("ROLE") or "").strip() == "executor"
                 or (backend or "") == "inplace"
                 or (pane and pane == executor_pane)
             )
@@ -386,15 +390,20 @@ def _persist_planner_owner(
     return saved
 
 
-def _notify_review_verdict(task: Any, report: Any, to_state: str) -> None:
-    """Wake the owning planner with the review verdict; fail-open."""
+def _notify_review_verdict(
+    task: Any, report: Any, to_state: str, *, db_path: Path | None = None,
+) -> None:
+    """Wake the owning planner with the review verdict; fail-open.
+
+    `db_path` is the ledger the command opened; the worker-binding check reads it, not the default.
+    """
     try:
         pane, session = resolve_review_planner(task)
         notify_planner_review_verdict(
             project=task.project, task_id=task.task_id, round_num=report.round_num,
             verdict=report.verdict, blockers=len(report.blockers), notes=len(report.notes),
             to_state=to_state, planner_pane=pane, planner_session=session,
-            current_pane=current_pane_from_env(),
+            current_pane=current_pane_from_env(), db_path=db_path,
         )
     except Exception:
         pass
@@ -594,6 +603,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("hook", "Fail-open universal harness hook handler"),
         ("mcp", "Serve Pitloop tools over MCP stdio"),
         ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
+        ("inbox", "Pull, inspect, and reconcile the planner inbox (pull/lease delivery; same service as MCP)"),
+        ("outcomes", "Read-only task outcome scorecard and honest evidence report (never writes the ledger)"),
     ):
         add_kwargs: dict[str, Any] = {"description": help_text}
         if not is_pitloop or name in _PRIMARY_PITLOOP_COMMANDS:
@@ -1032,6 +1043,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--tasks", required=True, help="Comma-separated ordered task IDs to merge")
             command.add_argument("--reset", action="store_true", help="Reset existing wave branch back to --base before merging")
             command.add_argument("--project", help="Optional project filter")
+            command.add_argument("--timeout", type=_positive_interval, default=None, help="Per-check timeout in seconds (default: max(180, projects.<name>.verify_timeout_sec))")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "harness-sync":
             command.add_argument("--harnesses", default="claude,codex,agy,gemini", help="Comma-separated target harnesses")
@@ -1050,6 +1062,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--repo", action="append", default=None, type=lambda v: Path(v).expanduser(), help="Repository to audit (repeatable; default: current directory)")
             command.add_argument("--stale-lock-sec", type=float, default=300.0, help="Minimum lock age in seconds before it counts as stale (default: 300)")
             command.add_argument("--no-hook-repair", action="store_true", help="Skip drifted-hook audit and repair")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "outcomes":
+            command.add_argument("--project", help="Filter outcomes to one project")
+            command.add_argument("--evidence-report", action="store_true",
+                                 help="Print the honest evidence report; figures the ledger does not record stay 'unknown'")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "calibrate":
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -1174,6 +1191,26 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             p_remove.add_argument("name", help="Profile name")
             p_remove.add_argument("--purge", action="store_true", help="Also delete the profile's config, data, and cache files")
             p_remove.add_argument("--json", action="store_true", help="Print JSON")
+
+            p_migrate = profile_sub.add_parser(
+                "migrate",
+                help="Preview (default, read-only) or apply a single-profile migration of the legacy OCX store into a Pitloop profile",
+            )
+            p_migrate.add_argument("--profile", dest="migrate_source", default=None, metavar="NAME",
+                                   help="Source store: 'ocx' (legacy OCX store, the default) or a registered profile name")
+            p_migrate.add_argument("--target-profile", dest="target_profile", default=None, metavar="NAME",
+                                   help="Destination Pitloop profile (default: 'default'); must not exist yet")
+            migrate_mode = p_migrate.add_mutually_exclusive_group()
+            migrate_mode.add_argument("--preview", action="store_true", help="Report the plan without writing anything (default)")
+            migrate_mode.add_argument("--apply", action="store_true", help="Back up, stage, verify parity, and switch one profile")
+            migrate_mode.add_argument("--resume", action="store_true",
+                                      help="Finish an interrupted migration from its sealed restore manifest (a completed one is a no-op)")
+            migrate_mode.add_argument("--rollback", action="store_true",
+                                      help="Undo a migration from its verified backup; refused when the profile holds newer work")
+            p_migrate.add_argument("--manifest", dest="migrate_manifest", type=lambda v: Path(v).expanduser(), default=None,
+                                   metavar="PATH", help="With --resume or --rollback: the restore manifest (default: found from the retired store)")
+            p_migrate.add_argument("--home", dest="home_dir", type=lambda v: Path(v).expanduser(), help="Home directory to migrate (default: current user)")
+            p_migrate.add_argument("--json", action="store_true", help="Print JSON only on stdout")
         elif name == "loop":
             loop_sub = command.add_subparsers(dest="loop_action", required=True)
 
@@ -1202,6 +1239,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_stop.add_argument("run_id", help="Loop run ID to stop")
             l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
             l_stop.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "inbox":
+            _add_inbox_parsers(command)
         elif name == "quota":
             command.add_argument("--provider", default=None, help="CodexBar provider or executor alias (e.g. claude, codex)")
             command.add_argument("--json", action="store_true", help="Print JSON")
@@ -1673,6 +1712,32 @@ def _fresh_goal_dicts(db_path: Path) -> list[dict[str, Any]] | None:
             return [goal.to_dict() for goal in list_goals_from_connection(conn, include_done=False)]
     except sqlite3.Error:
         return None
+
+
+def _outcomes(arguments: argparse.Namespace) -> int:
+    """Read-only outcome scorecard; the ledger is opened mode=ro and a missing one reads as empty."""
+    from .outcomes import evidence_report_from_ledger, summarize_outcomes, collect_outcomes
+
+    if arguments.evidence_report:
+        # The ledger holds no organic-live, destination-merge or human-event counters yet, so
+        # the report states them as unknown instead of inventing them.
+        payload: dict[str, Any] = evidence_report_from_ledger(arguments.db, project=arguments.project)
+    else:
+        rows: list[dict[str, Any]] = []
+        if Path(arguments.db).is_file():
+            with contextlib.closing(sqlite3.connect(
+                f"{Path(arguments.db).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0,
+            )) as conn:
+                rows = collect_outcomes(conn)
+        if arguments.project is not None:
+            rows = [row for row in rows if row.get("project") == arguments.project]
+        payload = summarize_outcomes(rows)
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    for key, value in payload.items():
+        print(f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value}")
+    return 0
 
 
 def _status(arguments: argparse.Namespace) -> int:
@@ -2321,7 +2386,7 @@ def _update(arguments: argparse.Namespace) -> int:
 
     actor = (
         getattr(arguments, "actor", None)
-        or os.environ.get("OCX_ACTOR")
+        or resolve_setting("ACTOR")
         or os.environ.get("HERDR_PANE_ID")
         or "cli"
     ).strip()
@@ -3019,19 +3084,25 @@ def _run(arguments: argparse.Namespace) -> int:
         # The saved return address reaches the executor even when this run starts from a plain shell
         # or inside an executor pane (where build_worker_env would fall back to that pane itself).
         # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
-        explicit_pane = (os.environ.get("OCX_PLANNER_PANE") or "").strip()
+        explicit_pane = (resolve_setting("PLANNER_PANE") or "").strip()
         if saved_owner[0] and not explicit_pane:
-            plan.env["OCX_PLANNER_PANE"] = saved_owner[0]
-            if saved_owner[1]:
-                plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
-            else:
-                plan.env.pop("OCX_PLANNER_SESSION", None)
+            for prefix in ("OCX_", "PITLOOP_"):  # one value under both names, never two
+                plan.env[prefix + "PLANNER_PANE"] = saved_owner[0]
+                if saved_owner[1]:
+                    plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+                else:
+                    plan.env.pop(prefix + "PLANNER_SESSION", None)
         elif (
             explicit_pane.startswith("%") and saved_owner[0] == explicit_pane and saved_owner[1]
-            and not (os.environ.get("OCX_PLANNER_SESSION") or "").strip()
+            and not (resolve_setting("PLANNER_SESSION") or "").strip()
         ):
             # An explicit tmux pane without a server: the planner's own socket completes it.
-            plan.env["OCX_PLANNER_SESSION"] = saved_owner[1]
+            for prefix in ("OCX_", "PITLOOP_"):
+                plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+
+        # The worker gets every setting under both names with one value (never a conflicting pair);
+        # a conflict was already refused at startup, before any claim or launch.
+        plan.env.update(worker_setting_env(plan.env))
 
         if run_override_note and not arguments.json:
             print(f"override active: {run_override_note}")
@@ -3161,13 +3232,16 @@ def _run(arguments: argparse.Namespace) -> int:
 
         want_pool = bool(getattr(arguments, "pool", False) or arguments.backend == "pool")
         if want_pool:
-            raw_cfg = getattr(arguments, "config_path", None) or (os.environ.get("OCX_CONFIG_PATH") or "").strip() or None
+            raw_cfg = getattr(arguments, "config_path", None) or (resolve_setting("CONFIG_PATH") or "").strip() or None
             effective_config_path = Path(os.path.abspath(os.path.expanduser(str(raw_cfg)))) if raw_cfg is not None else None
             reserved_panes = {
                 t.herdr_pane_id for t in machine.list_tasks(include_archived=False)
                 if t.herdr_pane_id and t.state in ("running", "verifying", "reviewing") and t.task_id != task.task_id
             }
-            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
+            # Refuse before any claim or pane side effect when `pitloop` cannot be resolved.
+            pitloop_cmd = resolve_pitloop_command(
+                pythonpath=(getattr(plan, "env", None) or {}).get("PYTHONPATH"),
+            )
             # One pending, single-use worker launch claim, bound to this attempt and contract.
             pool_claim = issue_launch_claim(
                 machine.connection, project=task.project, task_id=task.task_id,
@@ -3182,7 +3256,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
             def _build_pool_cmd(_pane_id: str) -> list[str]:
                 cmd = [
-                    ocx_bin,
+                    *pitloop_cmd,
                     "--db", str(arguments.db),
                     "--state-out", str(arguments.state_out),
                     "run", task.task_id,
@@ -3509,7 +3583,7 @@ def _run(arguments: argparse.Namespace) -> int:
         if not arguments.json:
             mode_tag = " · restricted" if effective_restricted else ""
             print(
-                f"▸ ocx2 · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}{_profile_suffix()}\n"
+                f"▸ pitloop · {project_name}/{task_name} · {plan.executor} ({plan.model}){mode_tag}{_profile_suffix()}\n"
                 f"  cwd: {plan.cwd}",
                 flush=True,
             )
@@ -5416,7 +5490,7 @@ def _review(arguments: argparse.Namespace) -> int:
             print(f"  [note]    {loc} · {item.title}")
     if report.verdict == "approve" and not gate_passed and not arguments.json:
         print(f"  [admission] refused: {admission.get('reason')}", file=sys.stderr)
-    _notify_review_verdict(updated, report, updated.state)
+    _notify_review_verdict(updated, report, updated.state, db_path=arguments.db)
     return 0 if gate_passed else 1
 
 def _parse_expires_at(raw: str | None) -> str | None:
@@ -6094,7 +6168,7 @@ def _passive_telemetry(connection: sqlite3.Connection, command: str, operation: 
 
 
 def _auto_sync_tokens(connection: sqlite3.Connection) -> None:
-    if os.environ.get("OCX_DISABLE_AUTO_SYNC") == "1":
+    if setting_disabled("DISABLE_AUTO_SYNC"):
         return
     roots = [default_claude_projects_dir(), *default_codex_sessions_dirs(), *default_gemini_dirs()]
     if any(root.is_dir() for root in roots):
@@ -6232,8 +6306,8 @@ def _bulk_read(arguments: argparse.Namespace) -> int:
             summary_tokens=result["summary_tokens"],
             tokens_saved=result["tokens_saved"],
             duration_ms=result["duration_ms"],
-            project=arguments.project or os.environ.get("OCX_PROJECT"),
-            task_id=arguments.task_id or os.environ.get("OCX_TASK_ID"),
+            project=arguments.project or resolve_setting("PROJECT"),
+            task_id=arguments.task_id or resolve_setting("TASK_ID"),
         )
         machine.connection.commit()
         machine.publish_state()
@@ -6255,7 +6329,7 @@ def _exec(arguments: argparse.Namespace) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        raise ValueError("Provide a command to run after '--' (e.g. ocx2 exec -- pytest -q).")
+        raise ValueError("Provide a command to run after '--' (e.g. pitloop exec -- pytest -q).")
     result = run_quiet_command(
         cmd,
         cwd=arguments.cwd,
@@ -6307,7 +6381,7 @@ def _lock(arguments: argparse.Namespace) -> int:
 def _shunt_guard(arguments: argparse.Namespace) -> int:
     cfg = load_config(arguments.config_path)
     min_lines = arguments.min_lines if arguments.min_lines is not None else int(
-        os.environ.get("OCX_SHUNT_MIN_LINES", cfg.shunt_min_lines)
+        resolve_setting("SHUNT_MIN_LINES") or cfg.shunt_min_lines
     )
     raw = sys.stdin.read()
     try:
@@ -6328,8 +6402,8 @@ def _shunt_guard(arguments: argparse.Namespace) -> int:
             tool_name=decision.tool_name,
             file_path=decision.file_path,
             line_count=decision.line_count,
-            project=os.environ.get("OCX_PROJECT"),
-            task_id=os.environ.get("OCX_TASK_ID"),
+            project=resolve_setting("PROJECT"),
+            task_id=resolve_setting("TASK_ID"),
         )
         machine.connection.commit()
     if arguments.json:
@@ -7457,6 +7531,13 @@ def _admission_refused(command: str, task: Any, decision: Any) -> None:
     )
 
 
+def _resolve_queue_check_timeout_sec(cfg: Any, tasks: Sequence[Any], *, timeout_override: float | None = None) -> float:
+    """Per-check timeout for integration checks: the override, else max(180, each task's verify_timeout_sec)."""
+    if timeout_override is not None:
+        return float(timeout_override)
+    return max([180.0, *(float(build_gate_execution_plan(cfg, task).verify_timeout_sec) for task in tasks)])
+
+
 def _queue(arguments: argparse.Namespace) -> int:
     # The target is checked before any lookup, git, or filesystem change.
     validate_wave_branch(arguments.wave_branch)
@@ -7468,6 +7549,7 @@ def _queue(arguments: argparse.Namespace) -> int:
     with _open_machine(arguments.db, arguments.state_out) as machine:
         entries: list[tuple[str, str, str | None]] = []
         queued_projects: list[tuple[str, str]] = []
+        queued_task_rows: list[Any] = []
         admitted_identity: dict[str, tuple[int, str]] = {}
         proj_name = arguments.project
         for tid in task_ids:
@@ -7499,6 +7581,7 @@ def _queue(arguments: argparse.Namespace) -> int:
             )
             proj_name = t.project
             queued_projects.append((t.task_id, t.project))
+            queued_task_rows.append(t)
             entries.append((t.task_id, cand_sha, t.acceptance_cmd))
 
         project_by_task = dict(queued_projects)
@@ -7538,6 +7621,9 @@ def _queue(arguments: argparse.Namespace) -> int:
                 _admission_refused("queue:recheck", fresh, decision)
             return decision
 
+        queue_check_limit = _resolve_queue_check_timeout_sec(
+            cfg, queued_task_rows, timeout_override=getattr(arguments, "timeout", None),
+        )
         try:
             report = run_wave_merge_queue(
                 resolved_repo,
@@ -7548,6 +7634,7 @@ def _queue(arguments: argparse.Namespace) -> int:
                 conn=machine.connection,
                 project=proj_name,
                 admission_fn=_recheck,
+                check_runner=lambda cmd, wt: _run_guarded_check(cmd, wt, timeout_sec=queue_check_limit),
             )
         except MergeQueueError:
             # Earlier candidates stay merged on the wave branch when a later one rolls back.
@@ -8010,8 +8097,57 @@ def _profile_install_summary(result: dict[str, Any]) -> None:
         print(f"  [template_only] {rel} · source template; not compiled into runtime config")
 
 
+def _profile_migrate(arguments: argparse.Namespace) -> int:
+    from .profile_migration import (
+        preview_profile_migration,
+        render_preview_text,
+        render_recovery_text,
+        resume_profile_migration,
+        rollback_profile_migration,
+        upgrade_profile,
+    )
+
+    source = arguments.migrate_source or getattr(arguments, "workspace_profile", None)
+    if arguments.resume or arguments.rollback:
+        recover = resume_profile_migration if arguments.resume else rollback_profile_migration
+        result = recover(
+            target_profile=arguments.target_profile, manifest_path=arguments.migrate_manifest,
+            home_dir=arguments.home_dir,
+        )
+        print(json.dumps(result, ensure_ascii=False) if arguments.json else render_recovery_text(result))
+        return 0 if result["status"] in ("completed", "rolled_back") else 1
+    if arguments.migrate_manifest is not None:
+        raise SystemExit("--manifest needs --resume or --rollback")
+    if arguments.apply:
+        result = upgrade_profile(
+            target_profile=arguments.target_profile or "default", source=source, home_dir=arguments.home_dir,
+        )
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"Profile migrate [apply] · status={result['status']} · target={result['target_profile']}")
+            for item in result.get("blockers", []):
+                print(f"  [blocker ] {item['kind']}: {item['detail']}")
+            for name in result.get("mismatches", []):
+                print(f"  [mismatch] {name}")
+            if result["status"] == "completed":
+                print(f"  [db      ] {result['profile']['db_path']}")
+                print(f"  [manifest] {result['manifest_path']}")
+                print(f"  [fenced  ] legacy store rejects writes · sentinel {result['sentinel']}")
+            for item in result.get("unmanaged_items", []):
+                print(f"  [left    ] {item['kind']}: {item['path']} (your decision)")
+        return 0 if result["status"] == "completed" else 1
+    report = preview_profile_migration(
+        home_dir=arguments.home_dir, source=source, target_profile=arguments.target_profile,
+    )
+    print(json.dumps(report, ensure_ascii=False) if arguments.json else render_preview_text(report))
+    return 0
+
+
 def _profile(arguments: argparse.Namespace) -> int:
     action = arguments.profile_action
+    if action == "migrate":
+        return _profile_migrate(arguments)
     if action in ("add", "list", "which", "remove"):
         return _workspace_profile_action(arguments)
     if action == "presets":
@@ -8976,6 +9112,8 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                     if name != wave_ref and refs_before.get(name) != refs_now.get(name)
                 ]
 
+            merge_check_limit = _resolve_queue_check_timeout_sec(cfg, [row])
+
             def _ref_guarded_check_runner(cmd: str, wt: Path) -> subprocess.CompletedProcess[str]:
                 """Run one integration check, then fail it if it moved HEAD or any non-wave local ref.
 
@@ -8986,7 +9124,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 """
                 problems: list[str] = []
                 try:
-                    check = _run_guarded_check(cmd, wt)
+                    check = _run_guarded_check(cmd, wt, timeout_sec=merge_check_limit)
                 finally:
                     # Also on a timeout or any other exception: the queue's rollback must rewind
                     # the wave branch, so HEAD goes back to it before the exception propagates.
@@ -9621,6 +9759,151 @@ def _hook(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _add_inbox_parsers(command: argparse.ArgumentParser) -> None:
+    """`pitloop inbox`: CLI recovery for the planner pull inbox, through the shared PlannerInbox."""
+    from .delegate_jobs import PRIORITIES
+
+    inbox_sub = command.add_subparsers(dest="inbox_action", required=True)
+
+    def recipient(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--project", required=True, help="Project of the request")
+        sub.add_argument("--endpoint", dest="recipient_endpoint", required=True, help="Exact recipient server endpoint")
+        sub.add_argument("--session", dest="recipient_session", required=True, help="Exact recipient session")
+        sub.add_argument("--pane", dest="recipient_pane", required=True, help="Exact recipient pane")
+        sub.add_argument("--generation", dest="recipient_generation", type=int, required=True,
+                         help="Exact recipient generation")
+
+    def identity(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--task-id", default="", help="Task id of the request")
+        sub.add_argument("--attempt-id", type=int, default=1, help="Task attempt of the request (default: 1)")
+        sub.add_argument("--contract-fingerprint", default="", help="Contract fingerprint of the request")
+
+    def fence(sub: argparse.ArgumentParser) -> None:
+        recipient(sub)
+        identity(sub)
+        sub.add_argument("--delivery-id", type=int, required=True, help="Inbox item id")
+        sub.add_argument("--claim-token", required=True, help="Lease token from 'inbox pull'")
+        sub.add_argument("--request-id", required=True, help="Request id of the item")
+
+    def finish(sub: argparse.ArgumentParser) -> None:
+        _add_paths(sub, inherited=True)
+        sub.add_argument("--json", action="store_true", help="Print JSON")
+
+    enqueue = inbox_sub.add_parser("enqueue", help="Queue one request for one exact recipient (refused while background delegation is disabled)")
+    recipient(enqueue)
+    identity(enqueue)
+    enqueue.add_argument("--event-id", required=True, help="Unique event id per recipient")
+    enqueue.add_argument("--request-id", required=True, help="Request id")
+    enqueue.add_argument("--message", required=True, help="Message for the recipient")
+    enqueue.add_argument("--logical-request-key", default=None, help="Key shared by re-sends of one request")
+    enqueue.add_argument("--priority", choices=PRIORITIES, default="routine", help="Delivery priority")
+    enqueue.add_argument("--ttl-sec", type=float, default=3600.0, help="Seconds until the request deadline")
+    enqueue.add_argument("--max-attempts", type=int, default=3, help="Claim attempts allowed")
+    finish(enqueue)
+
+    pull = inbox_sub.add_parser("pull", help="Claim (lease) the next item for this exact recipient; awards no credit")
+    recipient(pull)
+    pull.add_argument("--lease-ttl", type=float, default=300.0, help="Lease length in seconds (default: 300)")
+    pull.add_argument("--confirm-receipt", action="store_true", help="Also confirm receipt under the new lease")
+    finish(pull)
+
+    for action_name, action_help in (
+        ("confirm-receipt", "Confirm that the claimant holds the item (fenced by the live lease)"),
+        ("ack", "Record an acknowledgement after a confirmed receipt; awards no credit"),
+        ("action", "Record the proposed action once per logical request; awards no credit"),
+    ):
+        sub = inbox_sub.add_parser(action_name, help=action_help)
+        fence(sub)
+        if action_name == "action":
+            sub.add_argument("--payload", required=True, help="Proposed action as a JSON object")
+        finish(sub)
+
+    status = inbox_sub.add_parser("status", help="Show items with age and reason (never shows claim tokens)")
+    status.add_argument("--project", default=None, help="Filter to one project")
+    status.add_argument("--delivery-id", type=int, default=None, help="Show one item")
+    finish(status)
+
+    reconcile = inbox_sub.add_parser("reconcile", help="Settle lapsed leases and passed deadlines; never replays")
+    reconcile.add_argument("--project", default=None, help="Filter to one project")
+    finish(reconcile)
+
+
+def _inbox(arguments: argparse.Namespace) -> int:
+    """Run one `pitloop inbox` operation through the shared PlannerInbox service."""
+    from .delegate_jobs import DeliveryRefused, PlannerInbox
+
+    action = arguments.inbox_action
+    as_json = bool(getattr(arguments, "json", False))
+    recipient = {name: getattr(arguments, name) for name in (
+        "project", "recipient_endpoint", "recipient_session", "recipient_pane", "recipient_generation",
+    ) if hasattr(arguments, name)}
+    identity = {name: getattr(arguments, name) for name in ("task_id", "attempt_id", "contract_fingerprint")
+                if hasattr(arguments, name)}
+    try:
+        inbox = PlannerInbox(arguments.db)
+        if action == "enqueue":
+            # External intake: never allow_drain_internal, so a disabled config refuses new requests.
+            result: Any = inbox.enqueue(
+                **recipient, **identity, event_id=arguments.event_id, request_id=arguments.request_id,
+                message=arguments.message, logical_request_key=arguments.logical_request_key,
+                priority=arguments.priority, ttl_sec=arguments.ttl_sec, max_attempts=arguments.max_attempts,
+            )
+        elif action == "pull":
+            result = {"item": inbox.claim(**recipient, lease_ttl=arguments.lease_ttl)}
+            item = result["item"]
+            if item is not None and arguments.confirm_receipt:
+                fence = {"claim_token": item["claim_token"], "request_id": item["request_id"], "task_id": item["task_id"],
+                         "attempt_id": item["attempt_id"], "contract_fingerprint": item["contract_fingerprint"]}
+                result["receipt"] = inbox.confirm_receipt(item["delivery_id"], **recipient, **fence)
+        elif action in ("confirm-receipt", "ack", "action"):
+            fence = {**recipient, **identity, "claim_token": arguments.claim_token, "request_id": arguments.request_id}
+            if action == "confirm-receipt":
+                result = inbox.confirm_receipt(arguments.delivery_id, **fence)
+            elif action == "ack":
+                result = inbox.ack(arguments.delivery_id, **fence)
+            else:
+                try:
+                    payload = json.loads(arguments.payload)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"--payload must be a JSON object: {error}") from error
+                result = inbox.submit_action(arguments.delivery_id, action_payload=payload, **fence)
+        elif action == "status":
+            result = inbox.status(project=arguments.project, delivery_id=arguments.delivery_id)
+        else:
+            result = inbox.reconcile(project=arguments.project)
+    except (DeliveryRefused, ValueError) as refused:
+        reason = refused.reason if isinstance(refused, DeliveryRefused) else str(refused)
+        if as_json:
+            print(json.dumps({"ok": False, "operation": action, "refused": True, "reason": reason}, sort_keys=True))
+        else:
+            print(f"inbox {action} refused: {reason}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps({"ok": True, "operation": action, **(result if isinstance(result, dict) else {})},
+                         sort_keys=True, default=str))
+        return 0
+    if action == "pull":
+        item = result["item"]
+        if item is None:
+            print("inbox: nothing to pull")
+        else:
+            print(f"delivery {item['delivery_id']} ({item['priority']}) request {item['request_id']}; "
+                  f"lease until {item['lease_expires_at']}; claim token {item['claim_token']}")
+            print(item["message"])
+    elif action == "status":
+        print(f"inbox: {result['outstanding']} outstanding of {len(result['items'])}")
+        for item in result["items"]:
+            print(f"  {item['delivery_id']} {item['status']} ({item['reason']}) age {item['age_sec']:.0f}s "
+                  f"request {item['request_id']}{' needs reconciliation' if item['needs_reconciliation'] else ''}")
+    elif action == "reconcile":
+        print("inbox reconcile: " + ", ".join(f"{name}={count}" for name, count in result["counts"].items()))
+        for change in result["changes"]:
+            print(f"  {change['delivery_id']}: {change['from']} -> {change['to']} ({change['reason']})")
+    else:
+        print(f"inbox {action}: ok")
+    return 0
+
+
 def serve_stdio(
     *, db_path: Path | None = None, state_out: Path | None = None, workspace_profile: str | None = None,
 ) -> int:
@@ -9777,6 +10060,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return 0
     if arguments.command == "status":
         return _status(arguments)
+    if arguments.command == "outcomes":
+        return _outcomes(arguments)
     if arguments.command == "use":
         return _use(arguments)
     if arguments.command == "stats":
@@ -9891,19 +10176,160 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _learn(arguments)
     if arguments.command == "rollover":
         return _rollover(arguments)
+    if arguments.command == "inbox":
+        return _inbox(arguments)
     return _list(arguments)
+
+
+LEGACY_ALIASES = ("ocx", "ocx2")
+# Commands that still run when the selected ledger is retired: they inspect or repair the setup.
+_RETIRED_STORE_EXEMPT = frozenset({"profile", "config", "models", "harnesses", "doctor", "init"})
+ALIAS_USAGE_FILENAME = "alias-usage.json"
+
+
+def _invoked_legacy_alias(prog: str | None) -> str | None:
+    """Return 'ocx' or 'ocx2' when this process was started under a legacy name, else None."""
+    if prog == "pitloop":
+        return None
+    name = Path(sys.argv[0] or "").name
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name if name in LEGACY_ALIASES else None
+
+
+def _warn_legacy_alias(alias: str, route: str) -> None:
+    print(
+        f"warning: '{alias}' is deprecated and will be removed in v1.7; use 'pitloop {route}' instead.",
+        file=sys.stderr,
+    )
+
+
+def _record_legacy_alias_use(alias: str, command: str | None, data_dir: Path) -> None:
+    """Warn on stderr and bump a local counter keyed by alias and subcommand only.
+
+    The counter stores no prompts, arguments, paths or other values. It never raises.
+    """
+    route = command or "(none)"
+    _warn_legacy_alias(alias, route)
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        target = data_dir / ALIAS_USAGE_FILENAME
+        lock = data_dir / (ALIAS_USAGE_FILENAME + ".lock")
+        with open(lock, "a+") as lock_handle:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                counts = dict(loaded.get("counts", {})) if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                counts = {}
+            key = f"{alias}:{route}"
+            counts[key] = int(counts.get(key, 0)) + 1
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text(json.dumps({"schema": 1, "counts": counts}, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, target)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _record_legacy_alias_parser_exit(alias: str, parser: argparse.ArgumentParser, argv: list[str]) -> None:
+    """Record a parser-handled alias run (--help/--version) under a fixed, safe route name.
+
+    The route is `version`, a subcommand name owned by the parser, or `help`. Argument values
+    are never stored; `--db` is read only to choose where the counter file lives.
+    """
+    commands: set[str] = set()
+    for action in getattr(parser, "_actions", []):
+        choices = getattr(action, "choices", None)
+        if isinstance(action, argparse._SubParsersAction) and choices:
+            commands.update(str(name) for name in choices)
+    route = "help"
+    if "--version" in argv:
+        route = "version"
+    else:
+        for token in argv:
+            if token in commands:
+                route = token
+                break
+    data_dir: Path | None = None
+    for index, token in enumerate(argv):
+        if token == "--db" and index + 1 < len(argv):
+            data_dir = Path(argv[index + 1]).expanduser().parent
+        elif token.startswith("--db="):
+            data_dir = Path(token[len("--db="):]).expanduser().parent
+    if data_dir is None:
+        try:
+            data_dir = default_db_path().parent
+        except (OSError, ValueError):
+            data_dir = Path(os.devnull).parent
+    _record_legacy_alias_use(alias, route, data_dir)
+
+
+_HOOK_COMMANDS = frozenset({"hook", "hook-event", "codex-notify"})
+_GLOBAL_VALUE_OPTIONS = frozenset({"--logs-dir", "--db", "--state-out", "-P", "--workspace-profile", "--profile"})
+
+
+def _invoked_hook_command(argv: list[str]) -> bool:
+    """True when the first subcommand in argv is an installed hook command.
+
+    Global options may come first; the ones that take a value consume the next token, so a value
+    that happens to be spelled like a hook command is not mistaken for the subcommand.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return index + 1 < len(argv) and argv[index + 1] in _HOOK_COMMANDS
+        if token.startswith("-"):
+            index += 2 if token in _GLOBAL_VALUE_OPTIONS else 1
+            continue
+        return token in _HOOK_COMMANDS
+    return False
 
 
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     """Run one OCX/Pitloop command and return its process exit code."""
-    arguments = _parser(prog=prog).parse_args(argv)
+    legacy_alias = _invoked_legacy_alias(prog)
+    try:
+        # Refuse a conflicting PITLOOP_*/OCX_* pair before the parser reads a default path or
+        # anything opens a store; PITLOOP_*-only settings are mirrored for legacy-only readers.
+        undo = apply_setting_compat()
+    except SettingConflictError as conflict:
+        print(f"pitloop: {conflict}", file=sys.stderr)
+        # Stderr only, no file written. A hook must never block the agent: it refuses to act and
+        # exits cleanly; every other command exits 2.
+        return 0 if _invoked_hook_command(list(sys.argv[1:] if argv is None else argv)) else 2
+    try:
+        return _main_after_compat(argv, prog, legacy_alias)
+    finally:
+        restore_setting_compat(undo)  # the mirror lives for this command only
+
+
+def _main_after_compat(argv: list[str] | None, prog: str | None, legacy_alias: Any) -> int:
+    parser = _parser(prog=prog)
+    try:
+        arguments = parser.parse_args(argv)
+    except SystemExit as parser_exit:
+        # argparse exits itself on --help/--version/subcommand --help; count those successful
+        # legacy-alias runs too. Errors (non-zero exit) are not usage and stay unrecorded.
+        if legacy_alias and parser_exit.code in (0, None):
+            _record_legacy_alias_parser_exit(legacy_alias, parser, list(sys.argv[1:] if argv is None else argv))
+        raise
     # Hooks must remain fail-open even if unrelated local configuration is broken.
     if arguments.command == "hook":
+        if legacy_alias:
+            _record_legacy_alias_use(legacy_alias, "hook", default_db_path().parent)
         return _hook(arguments)
     active_wp = None
+    # A migration run writes only what it reports, so it leaves no usage counter or diagnostic row.
+    migrates = arguments.command == "profile" and getattr(arguments, "profile_action", None) == "migrate"
     try:
         manages_registry = arguments.command == "profile" and getattr(arguments, "profile_action", None) in (
-            "add", "list", "which", "remove", "presets",
+            "add", "list", "which", "remove", "presets", "migrate",
         )
         if arguments.command != "mcp" and not manages_registry:
             if arguments.command == "cut" and getattr(arguments, "repo", None):
@@ -9920,6 +10346,20 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
                     arguments.db = default_db_path()
                 if getattr(arguments, "state_out", None) is None:
                     arguments.state_out = default_state_path()
+            if legacy_alias and migrates:
+                _warn_legacy_alias(legacy_alias, "profile migrate")
+            elif legacy_alias:
+                _record_legacy_alias_use(
+                    legacy_alias, arguments.command,
+                    Path(arguments.db).parent if getattr(arguments, "db", None) is not None else default_db_path().parent,
+                )
+            if arguments.command not in _RETIRED_STORE_EXEMPT and getattr(arguments, "db", None) is not None:
+                replacement = retired_store_profile(arguments.db)
+                if replacement is not None:
+                    raise ProfileError(
+                        f"{arguments.db} is retired: its work moved to profile {replacement!r}. "
+                        f"Use 'pitloop -P {replacement} {arguments.command}' instead."
+                    )
             active_custom = None
             cfg_override = getattr(arguments, "config_path", None)
             if cfg_override is None and active_wp is not None:
@@ -9956,7 +10396,7 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         EnvelopeValidationError,
         LoopBreakerTripped,
     ) as error:
-        if argv is None:
+        if argv is None and not migrates:
             # The with-block above has exited; re-enter it so the diagnostic lands in the profile's own log.
             with activate_workspace_profile(active_wp):
                 record_diagnostic(

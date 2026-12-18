@@ -13,7 +13,10 @@ import re
 import sqlite3
 from typing import Any
 
-from .schema import SQLITE_DDL, TASK_LESSONS_DDL
+from .schema import (
+    LEDGER_TABLES_DDL, TASK_LESSONS_DDL, apply_ledger_pragmas, assert_database_not_retired,
+    ddl_transaction, execute_ddl_script,
+)
 
 LESSON_KINDS = ("code_invariant", "check", "review", "repo_rule", "global_rule")
 LESSON_TIERS = ("pinned", "aging", "perishable")
@@ -171,8 +174,11 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
     ).fetchone()
     if row is None or int(row[0]) < 2:
         try:
-            conn.executescript(SQLITE_DDL)
+            with ddl_transaction(conn):
+                execute_ddl_script(conn, LEDGER_TABLES_DDL)
+            apply_ledger_pragmas(conn)
         except sqlite3.OperationalError as exc:
+            assert_database_not_retired(conn)
             # Read-only legacy DBs must stay usable for read paths.
             if "readonly" not in str(exc).lower().replace(" ", ""):
                 raise
@@ -184,6 +190,7 @@ def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
     Returns True when the column exists or was added; False when the table is
     missing or the connection cannot write. Never commits a caller's open
     transaction (SQLite DDL is transactional and rolls back with the caller).
+    A retired ledger always raises `sqlite3.OperationalError`.
     """
     def _has_column() -> bool | None:
         info = conn.execute("PRAGMA table_info(lessons)").fetchall()
@@ -191,30 +198,37 @@ def ensure_lessons_decay_schema(conn: sqlite3.Connection) -> bool:
             return None
         return any(str(row[1]) == "last_triggered_at" for row in info)
 
+    assert_database_not_retired(conn)
     present = _has_column()
     if present is None:
         return False
     if present:
         return True
     try:
-        with _write_tx(conn):
+        with ddl_transaction(conn):
             if _has_column():
                 return True
             conn.execute("ALTER TABLE lessons ADD COLUMN last_triggered_at TEXT")
     except sqlite3.OperationalError:
+        assert_database_not_retired(conn)
         # Read-only database, or a concurrent writer already added the column.
         return bool(_has_column())
     return True
 
 
 def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
-    """Upgrade deliveries and split legacy non-recurrence from executable catches."""
+    """Upgrade deliveries and split legacy non-recurrence from executable catches.
+
+    Returns False when the connection cannot migrate; a retired ledger always raises
+    `sqlite3.OperationalError`.
+    """
+    assert_database_not_retired(conn)
     if ({"attempt_id", "lesson_revision", "superseded"} <= _table_columns(conn, "task_lessons")
             and {"revision", "priority", "non_recurrence_count", "parent_lesson_id"} <= _table_columns(conn, "lessons")):
         return True
 
     try:
-        with _write_tx(conn):
+        with ddl_transaction(conn):
             columns = _table_columns(conn, "lessons")
             if columns:
                 for name, definition in (
@@ -238,6 +252,7 @@ def ensure_task_lessons_schema(conn: sqlite3.Connection) -> bool:
                 conn.execute("DROP TABLE old_task_lessons")
             conn.execute(index)
     except sqlite3.OperationalError:
+        assert_database_not_retired(conn)
         return False
     return True
 

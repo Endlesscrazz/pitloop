@@ -13,8 +13,9 @@ import zlib
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
+from ocx.config import resolve_setting
 from ocx.herdr import extract_worktree_identity
-from ocx.schema import TokenSummary, ensure_telemetry_v2_schema
+from ocx.schema import TokenSummary, ddl_transaction, ensure_telemetry_v2_schema
 
 def estimate_weighted_cost_usd(
     model: str | None, *, input_tokens: int = 0, cache_create_tokens: int = 0,
@@ -159,18 +160,33 @@ def _ensure_codex_session_totals(connection: sqlite3.Connection) -> None:
 
 
 def _ensure_session_totals(connection: sqlite3.Connection, table: str) -> None:
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {table} ("
-        "turn_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts TEXT NOT NULL, "
-        "cwd TEXT, model TEXT NOT NULL, "
-        + ", ".join(f"{column} INTEGER NOT NULL" for column in _TOKEN_COLUMNS) + ")"
-    )
-    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-    for column in _TOKEN_COLUMNS:
-        if f"sup_{column}" not in columns:
-            connection.execute(
-                f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
-            )
+    with ddl_transaction(connection):
+        connection.execute(
+            f"CREATE TABLE IF NOT EXISTS {table} ("
+            "turn_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts TEXT NOT NULL, "
+            "cwd TEXT, model TEXT NOT NULL, "
+            + ", ".join(f"{column} INTEGER NOT NULL" for column in _TOKEN_COLUMNS) + ")"
+        )
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for column in _TOKEN_COLUMNS:
+            if f"sup_{column}" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
+                )
+
+
+def _ensure_token_file_contexts(connection: sqlite3.Connection) -> None:
+    """A private metadata ledger links arbitrary imported filenames to their session IDs.
+
+    It includes files that have not emitted usage yet. Keeping it beside the watermark
+    prevents replaying headers after a restart.
+    """
+    with ddl_transaction(connection):
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS token_file_contexts ("
+            "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
+            "model TEXT NOT NULL)"
+        )
 
 
 def _seed_codex_session_totals(
@@ -526,13 +542,13 @@ def _reconcile_agy_session(
 
 def default_claude_projects_dir() -> Path:
     """Return the configured Claude projects directory."""
-    configured = os.environ.get("OCX_CLAUDE_PROJECTS_DIR")
+    configured = resolve_setting("CLAUDE_PROJECTS_DIR")
     return Path(configured).expanduser() if configured else Path.home() / ".claude" / "projects"
 
 
 def default_codex_sessions_dirs() -> list[Path]:
     """Return configured session roots, or the existing standard roots."""
-    configured = os.environ.get("OCX_CODEX_SESSIONS_DIRS")
+    configured = resolve_setting("CODEX_SESSIONS_DIRS")  # "" is an explicit empty list, None is unset
     if configured is not None:
         return [Path(part).expanduser() for part in configured.split(":") if part]
     return [
@@ -545,7 +561,7 @@ def default_codex_sessions_dirs() -> list[Path]:
 
 def default_gemini_dirs() -> list[Path]:
     """Return configured Antigravity / Gemini session directories."""
-    configured = os.environ.get("OCX_GEMINI_DIRS")
+    configured = resolve_setting("GEMINI_DIRS")  # "" is an explicit empty list, None is unset
     if configured is not None:
         return [Path(part).expanduser() for part in configured.split(":") if part]
     return [
@@ -1299,14 +1315,7 @@ def sync_token_logs(
         ensure_telemetry_v2_schema(connection)
         _ensure_agy_stream_totals(connection)
         _ensure_codex_session_totals(connection)
-        # A private metadata ledger links arbitrary imported filenames to their
-        # session IDs, including files that have not emitted usage yet. Keeping
-        # it beside the watermark prevents replaying headers after a restart.
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS token_file_contexts ("
-            "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
-            "model TEXT NOT NULL)"
-        )
+        _ensure_token_file_contexts(connection)
         for harness, root in [("claude", claude_root), *(
             ("codex", directory) for directory in codex_roots
         )]:

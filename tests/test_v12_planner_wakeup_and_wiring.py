@@ -24,8 +24,36 @@ from ocx.hooks import (
     notify_planner_review_verdict, planner_owner_from_env, process_hook_stdin, resolve_review_planner,
 )
 from ocx.mcp_server import PitloopMcpServer
-from ocx.schema import SQLITE_DDL, CriticReport
+from ocx.schema import SQLITE_DDL, CriticReport, default_db_path
 from ocx.state_machine import TaskStateMachine, set_task_planner_owner
+from tests._isolation import LedgerOpenSpy
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
+    # The outer shell may disable planner notification; these tests exercise the enabled path.
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
+
+
+def verified(inner):
+    """Wrap a prompt runner so the live `herdr pane get` identity check answers "claude".
+
+    Everything else goes to `inner`, so call-count assertions still see only the prompt.
+    """
+    def run(command, *args, **kwargs):
+        if list(command)[-3:-1] == ["pane", "get"]:
+            body = {"result": {"pane": {"pane_id": command[-1], "agent": "claude", "agent_status": "idle"}}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(body), "")
+        return inner(command, *args, **kwargs)
+
+    return run
+
 
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -212,7 +240,8 @@ class StopHookFallbackTests(unittest.TestCase):
     def stop(self, env: dict[str, str]) -> Mock:
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         process_hook_stdin(
-            '{"hook_event_name":"Stop"}', env=env, db_path=self.db, state_path=self.state, notify_runner=runner)
+            '{"hook_event_name":"Stop"}', env=env, db_path=self.db, state_path=self.state,
+            notify_runner=verified(runner))
         return runner
 
     def test_persisted_owner_is_used_when_env_address_is_absent(self) -> None:
@@ -239,7 +268,7 @@ class StopHookFallbackTests(unittest.TestCase):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         action = HookAction("p", "t", "ready_to_merge", "s", "done", None, None)
         self.assertTrue(notify_planner_pane(
-            action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("w1:p2H", "")))
+            action, {"HERDR_PANE_ID": "w1:p5"}, runner=verified(runner), fallback_owner=("w1:p2H", "")))
         self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
         self.assertFalse(notify_planner_pane(action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("", "")))
 
@@ -249,6 +278,16 @@ class VerdictWakeupTests(unittest.TestCase):
         project="proj", task_id="t1", round_num=2, verdict="approve", blockers=0, notes=3,
         to_state="ready_to_merge", planner_pane="p-9", planner_session="sess",
     )
+
+    def setUp(self) -> None:
+        # A queued ping for an unknown task counts as stale when a profile database exists, so the
+        # lookup is pointed at a database that does not exist (hermetic: never the real profile DB).
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.absent_db = str(Path(directory.name) / "absent.db")
+        patcher = patch.dict(os.environ, {"OCX_DB_PATH": self.absent_db})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     class Runner:
         """Records herdr calls; answers 'pane get' with a configurable agent status."""
@@ -262,7 +301,8 @@ class VerdictWakeupTests(unittest.TestCase):
             if "pane" in command and "get" in command:
                 out = self.get_stdout
                 if out is None:
-                    out = json.dumps({"result": {"pane": {"pane_id": "p-9", "agent_status": self.status}}})
+                    out = json.dumps({"result": {"pane": {
+                        "pane_id": command[-1], "agent": "claude", "agent_status": self.status}}})
                 return subprocess.CompletedProcess(command, self.get_returncode, out, "")
             return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -297,15 +337,17 @@ class VerdictWakeupTests(unittest.TestCase):
 
     def test_default_idle_probe_uses_herdr_pane_get(self) -> None:
         for status, expected in (("idle", True), ("done", True), ("working", False), ("blocked", False)):
-            probe = self.Runner(status=status)  # answers 'pane get'; the prompt goes to its own runner
-            prompt_runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-            with patch("ocx.hooks.subprocess.run", probe):
-                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=prompt_runner)
+            # One live `pane get` answers both the recipient check and the idle check (no second call).
+            probe = self.Runner(status=status)
+            with patch("ocx.hooks.subprocess.run", Mock(side_effect=AssertionError("global run"))):
+                sent = notify_planner_review_verdict(**self.KWARGS, current_pane="p-9", runner=probe)
             self.assertEqual(sent, expected, status)
-            self.assertEqual(probe.calls, [["herdr", "--session", "sess", "pane", "get", "p-9"]])
-            self.assertEqual(prompt_runner.call_count, 1 if expected else 0)
+            self.assertEqual(
+                [call for call in probe.calls if call[-3:-1] == ["pane", "get"]],
+                [["herdr", "--session", "sess", "pane", "get", "p-9"]])
+            self.assertEqual(len(probe.prompts()), 1 if expected else 0)
             if expected:
-                self.assertEqual(prompt_runner.call_args[0][0][3:6], ["agent", "prompt", "p-9"])
+                self.assertEqual(probe.prompts()[0][3:6], ["agent", "prompt", "p-9"])
 
     def test_default_idle_probe_is_false_on_error_or_garbage(self) -> None:
         self.assertFalse(_herdr_pane_is_idle("p-9", "s", runner=self.Runner(get_returncode=1)))
@@ -376,6 +418,7 @@ class VerdictWakeupTests(unittest.TestCase):
                 "HERDR_PANE_ID": "p-9",
                 "HERDR_SESSION": "sess",
                 "OCX_STATE_PATH": str(state),
+                "OCX_DB_PATH": self.absent_db,
             }
             runner = self.Runner()
             self.assertFalse(notify_planner_review_verdict(
@@ -386,6 +429,9 @@ class VerdictWakeupTests(unittest.TestCase):
             delivered_cmds: list[list[str]] = []
 
             def fake_run(cmd, **kwargs):
+                if cmd and cmd[0] == "herdr" and cmd[-3:-1] == ["pane", "get"]:
+                    body = {"result": {"pane": {"pane_id": cmd[-1], "agent": "claude"}}}
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
                 if cmd and cmd[0] == "herdr":
                     delivered_cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -443,14 +489,15 @@ class GitCliBase(unittest.TestCase):
         self.plain_config = self.root / "plain.json"
         self.plain_config.write_text("{}")
         with TaskStateMachine(self.db, self.state) as machine:
-            machine.create_task(build_contract(
+            contract = build_contract(
                 task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
                 goal="Handle input", base_ref="main", base_sha=self.base, tier=2,
                 allowed_paths=("module.py",), acceptance_cmd="true", executor="claude",
-            ))
+            )
+            machine.create_task(contract)
             machine.transition_task("sample", "candidate", "running", source="test")
         # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
-        git(self.repo, "checkout", "-q", "-b", "ocx/candidate")
+        git(self.repo, "checkout", "-q", "-b", contract.branch)
 
     def commit_file(self, rel: str, text: str = "x\n") -> str:
         target = self.repo / rel
@@ -591,12 +638,89 @@ class CliReviewWakeupTests(GitCliBase):
             code, _, error = self.review(self.APPROVE)
         self.assertEqual(code, 0, error)
 
+    @contextlib.contextmanager
+    def sentinel_default_ledger(self):
+        """Yield the list of ledger opens other than `--db` (`self.db`); each one is also refused.
+
+        A sentinel ledger sits in the patched default data directory (`self.sentinel`). The spy on
+        `sqlite3.connect` allows only `self.db` (and in-memory databases). The sentinel, the active
+        profile's ledger under `$HOME/.local/share/...` and any other file are recorded and refused.
+        """
+        data_dir = self.root / "sentinel-home" / ".local" / "share" / "pitloop"
+        data_dir.mkdir(parents=True)
+        self.sentinel = data_dir / "ocx.db"
+        with closing(sqlite3.connect(self.sentinel)) as connection:
+            connection.execute("CREATE TABLE sentinel (x)")
+        spy = LedgerOpenSpy(self.db)
+        with patch("ocx.schema.DEFAULT_DATA_DIR", data_dir), patch.object(sqlite3, "connect", spy), \
+                patch.dict(os.environ):
+            for name in ("OCX_DB_PATH", "PITLOOP_DB_PATH", "PITLOOP_PROFILE"):
+                os.environ.pop(name, None)
+            yield spy.opened
+
+    def test_sentinel_spy_catches_the_default_ledger_and_any_other_ledger(self) -> None:
+        """Negative control: opening the patched default ledger is recorded and refused."""
+        other = self.root / "other.db"
+        with self.sentinel_default_ledger() as opened:
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel.resolve().as_uri() + "?mode=ro", uri=True)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(other)  # inside the test root, but not the allowed --db
+            with closing(sqlite3.connect(self.db)):
+                pass  # the allowed ledger still opens
+            with closing(sqlite3.connect(":memory:")):
+                pass
+            self.assertEqual(
+                opened, [os.path.realpath(self.sentinel), os.path.realpath(self.sentinel), os.path.realpath(other)])
+            self.assertEqual(default_db_path(), self.sentinel)  # the default really is the sentinel
+
+    def bind_worker(self, pane: str, session: str) -> None:
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, "
+                "herdr_session, pane_id, agent, status, bound_at) "
+                "VALUES ('sample', 'other-worker', 1, 1, ?, ?, 'claude', 'active', '2026-12-18T00:00:00Z')",
+                (session, pane))
+            connection.commit()
+
+    def test_review_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        self.bind_worker("w1:p2H", "side")  # the --db ledger says the planner pane is really a worker
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
+                patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
+            code, _, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(sent.call_count, 0, "a worker-bound pane in --db must receive no prompt")
+        self.assertEqual(opened, [], "the default ledger must not be opened when --db is given")
+
+    def test_hook_event_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
+        self.bind_worker("w1:p2H", "side")
+        self.set_owner("w1:p2H", "side")
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        env = {
+            "OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
+            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side", "HERDR_PANE_ID": "w1:p7",
+        }
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), patch.dict(os.environ, env):
+            hooks_action = process_hook_stdin(
+                json.dumps({"hook_event_name": "Stop"}), env=os.environ, db_path=self.db, state_path=self.state)
+        self.assertIsNotNone(hooks_action)
+        self.assertEqual(sent.call_count, 0)
+        self.assertEqual(opened, [])
+
     def test_real_notify_sends_exactly_one_prompt_to_other_pane(self) -> None:
         self.set_owner("w1:p2H", "side")
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        with patch("ocx.hooks.subprocess.run", herdr_only(sent)), \
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
                 patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
             code, _, error = self.review(self.APPROVE)
+        self.assertEqual(opened, [], "the default ledger must never be opened by this test")
         self.assertEqual(code, 0, error)
         sent.assert_called_once()
         command = sent.call_args[0][0]
@@ -713,7 +837,7 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         # Stop hook inside the executor pane (no OCX_PLANNER_PANE in its env).
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         process_hook_stdin(
-            '{"hook_event_name":"Stop"}', db_path=self.db, state_path=self.state, notify_runner=sent,
+            '{"hook_event_name":"Stop"}', db_path=self.db, state_path=self.state, notify_runner=verified(sent),
             env={"OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
                  "HERDR_PANE_ID": self.EXECUTOR, "OCX_DISABLE_AUTO_SYNC": "1"},
         )

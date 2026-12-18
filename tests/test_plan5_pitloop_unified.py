@@ -21,6 +21,12 @@ from ocx.backends import BackendError, ExecutorPoolBackend
 from ocx.herdr import default_pool_tab, inspect_executor_pool, resolve_pool_tab
 from ocx.schema import LaunchPlan, TaskContract
 from ocx.state_machine import TaskStateMachine
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 

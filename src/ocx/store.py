@@ -19,7 +19,10 @@ from ocx.parsers import (
     parse_launch_line,
     parse_review_line,
 )
-from ocx.schema import SQLITE_DDL
+from ocx.schema import (
+    LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
+    execute_ddl_script, schema_is_current,
+)
 
 _LOGS = (
     ("ocx.log", "launches", parse_launch_line),
@@ -92,8 +95,13 @@ class OcxStore:
         self.connection = sqlite3.connect(db_path)
         self.connection.row_factory = sqlite3.Row
         try:
-            self.connection.executescript(SQLITE_DDL)
-            self.connection.executescript(_ERROR_DDL)
+            if schema_is_current(self.connection, LEDGER_TABLES_DDL + _ERROR_DDL):
+                assert_database_not_retired(self.connection)
+            else:
+                with ddl_transaction(self.connection):
+                    execute_ddl_script(self.connection, LEDGER_TABLES_DDL)
+                    execute_ddl_script(self.connection, _ERROR_DDL)
+            apply_ledger_pragmas(self.connection)
         except BaseException:
             self.connection.close()
             raise

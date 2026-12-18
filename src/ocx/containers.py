@@ -22,7 +22,10 @@ import uuid
 from .adapters import codex_unattended_policy_args
 from .backends import BackendError, RuntimeBackend
 from .harnesses import build_registry
-from .schema import BackendHandle, ContainerSpec, LaunchPlan, SQLITE_DDL, default_db_path
+from .schema import (
+    BackendHandle, ContainerSpec, LaunchPlan, LEDGER_TABLES_DDL, apply_ledger_pragmas, ddl_transaction,
+    default_db_path, execute_ddl_script,
+)
 
 HARNESS_EXECUTABLES = frozenset({"claude", "codex", "agy", "gemini"})
 DEFAULT_BARE_IMAGE = "python:3.12-slim"
@@ -1533,7 +1536,7 @@ def ingest_container_runtime_usage(
 
             mem_conn = sqlite3.connect(":memory:")
             try:
-                mem_conn.executescript(SQLITE_DDL)
+                execute_ddl_script(mem_conn, LEDGER_TABLES_DDL)
                 sync_token_logs(
                     mem_conn,
                     claude_projects_dir=claude_dir,
@@ -1566,7 +1569,9 @@ def ingest_container_runtime_usage(
                 resolved_db.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(resolved_db)
                 try:
-                    conn.executescript(SQLITE_DDL)
+                    with ddl_transaction(conn):
+                        execute_ddl_script(conn, LEDGER_TABLES_DDL)
+                    apply_ledger_pragmas(conn)
                     with conn:
                         prefix = f"container:{len(project)}:{project}:{len(task_id)}:{task_id}:"
                         _ensure_agy_stream_totals(conn)

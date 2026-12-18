@@ -20,6 +20,8 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from .schema import ddl_transaction
+
 DEFAULT_PORT_RANGE = (41000, 41999)
 DEFAULT_ENV_VAR = "TEST_DB_PORT"
 _TEARDOWN_TIMEOUT_SEC = 120.0
@@ -55,10 +57,9 @@ class PortLease:
 
 def ensure_port_leases_schema(conn: sqlite3.Connection) -> None:
     """Create the table and port index; commit only when the caller has no open transaction."""
-    conn.execute(PORT_LEASES_DDL)
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_port_leases_port ON port_leases(port)")
-    if not conn.in_transaction:
-        conn.commit()
+    with ddl_transaction(conn):
+        conn.execute(PORT_LEASES_DDL)
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_port_leases_port ON port_leases(port)")
 
 
 def make_compose_project_name(project: str, task_id: str, lease_token: str | None = None) -> str:

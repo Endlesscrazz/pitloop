@@ -19,6 +19,7 @@ import subprocess
 import time
 from typing import Any, Literal
 
+from .config import resolve_setting
 from .evals import _load_task_cuts, _parse_iso_ts
 from .process_utils import terminate_process_group
 from .schema import CheckResult, ManagedTask, SecretFinding, VerificationReport
@@ -956,9 +957,18 @@ def run_shell_check(
             )
             sub_env = dict(os.environ)
             if port_offset is not None:
-                # Never overwrite a caller-leased port offset already present in the environment.
-                sub_env.setdefault("PITLOOP_PORT_OFFSET", str(int(port_offset)))
-                sub_env.setdefault("OCX_PORT_OFFSET", str(int(port_offset)))
+                # Resolve once, so both names always carry ONE value and a nested CLI never meets a
+                # PITLOOP_/OCX_ pair that differs. A caller-leased offset under either name wins; a
+                # caller pair that already conflicts raises SettingConflictError (no value shown).
+                resolved = resolve_setting("PORT_OFFSET", sub_env, warn=False)
+                effective = resolved if resolved is not None else str(int(port_offset))
+                caller_supplied_legacy = bool(str(sub_env.get("OCX_PORT_OFFSET") or "").strip())
+                sub_env["PITLOOP_PORT_OFFSET"] = sub_env["OCX_PORT_OFFSET"] = effective
+                if not caller_supplied_legacy:
+                    # We filled in the legacy name: tell the nested CLI so it does not warn about it.
+                    # A legacy name the caller supplied keeps its deprecation warning.
+                    marked = {part for part in str(sub_env.get("PITLOOP_SETTINGS_MIRRORED") or "").split(",") if part}
+                    sub_env["PITLOOP_SETTINGS_MIRRORED"] = ",".join(sorted(marked | {"PORT_OFFSET"}))
             with slot_cm:
                 _mark("start")
                 proc = subprocess.Popen(

@@ -23,12 +23,15 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import tomllib
 from typing import Any
 
 PROFILES_PATH_ENV = "PITLOOP_PROFILES_PATH"
 PROFILE_ENV = "PITLOOP_PROFILE"
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+RETIRED_STORE_SENTINEL = "MIGRATED-TO-PITLOOP.json"
 
 _PATH_KEYS = ("config_path", "models_path", "db_path", "state_path", "diagnostics_path", "override_path")
 _PROFILE_KEYS = frozenset({"match_paths", *_PATH_KEYS})
@@ -147,12 +150,37 @@ def _profiles_from_raw(raw: Mapping[str, Any], home: Path) -> tuple[str | None, 
     return default_name, profiles
 
 
-def load_workspace_profiles(path: Path | None = None) -> tuple[str | None, dict[str, WorkspaceProfile]]:
-    """Return (default_profile, profiles_by_name); (None, {}) when the registry file is absent."""
+def load_workspace_profiles(
+    path: Path | None = None, *, home_dir: Path | None = None,
+) -> tuple[str | None, dict[str, WorkspaceProfile]]:
+    """Return (default_profile, profiles_by_name); (None, {}) when the registry file is absent.
+
+    home_dir anchors the default per-profile paths (default: the current user's home).
+    """
     source = default_profiles_registry_path() if path is None else Path(path)
     if not source.is_file():
         return None, {}
-    return _profiles_from_raw(_read_registry_raw(source), Path.home())
+    return _profiles_from_raw(_read_registry_raw(source), Path.home() if home_dir is None else Path(home_dir))
+
+
+def retired_store_profile(db_path: Path | str) -> str | None:
+    """Name of the profile that replaced this ledger, or None when it was never migrated.
+
+    A migration leaves a sentinel file beside the retired ledger. An unreadable sentinel still
+    counts as retired: a damaged marker must not open the old store for writes again.
+    """
+    ledger = Path(db_path).expanduser().resolve()
+    try:
+        payload = json.loads(ledger.with_name(RETIRED_STORE_SENTINEL).read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get("source_db_name", "ocx.db") != ledger.name:
+        return None
+    return str(payload.get("migrated_to_profile") or "unknown")
 
 
 def _resolved(value: Path | str) -> Path:
@@ -286,21 +314,45 @@ def _write_registry(path: Path, raw: Mapping[str, Any]) -> Path | None:
     return backup
 
 
-@contextmanager
-def _registry_lock(registry: Path) -> Iterator[None]:
-    """Hold an exclusive cross-process lock for a registry read-modify-write.
+class RegistryBusy(TimeoutError):
+    """The registry lock stayed taken for longer than the caller was willing to wait."""
 
-    The lock lives on a stable sibling file, not the registry itself, because the registry is
-    replaced atomically and a lock on a replaced inode would protect nothing.
+
+@contextmanager
+def registry_lock(profiles_path: Path | str, *, timeout_sec: float | None = None) -> Iterator[None]:
+    """Hold the exclusive cross-process lock for a registry read-modify-write.
+
+    The lock lives on a stable sibling file (`<profiles_path>.lock`), not the registry itself,
+    because the registry is replaced atomically and a lock on a replaced inode would protect
+    nothing. add, remove and the migration switch all take this one lock.
+
+    timeout_sec=None waits as long as it takes. A number waits at most that long and then raises
+    RegistryBusy: a caller that already holds another lock (the profile migration holds a SQLite
+    write lock) must never wait without bound.
     """
+    registry = Path(profiles_path)
     lock_path = registry.with_name(registry.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if timeout_sec is None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RegistryBusy(f"{lock_path} stayed locked for {timeout_sec:g}s") from None
+                    time.sleep(0.02)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+_registry_lock = registry_lock  # the unbounded form, used by add and remove
 
 
 def add_workspace_profile(
@@ -386,6 +438,62 @@ def _add_locked(
         "created_files": created,
         "backup_path": str(backup) if backup is not None else None,
         "undo_command": f"pitloop profile remove {name}",
+    }
+
+
+def register_migrated_profile(
+    name: str,
+    *,
+    paths: Mapping[str, Path | str],
+    profiles_path: Path,
+    match_paths: list[str] | tuple[str, ...] = (),
+    make_default: bool | None = None,
+) -> dict[str, Any]:
+    """Atomically register a profile whose files a migration already placed (the reader switch).
+
+    Every path key is written explicitly. An existing name is refused, and other profiles' entries
+    are carried over unchanged. make_default=None makes the profile the default only when the
+    registry has no default yet, so readers that used the legacy fallback move to it.
+    """
+    with registry_lock(profiles_path):
+        return register_migrated_profile_locked(
+            name, paths=paths, profiles_path=profiles_path, match_paths=match_paths, make_default=make_default,
+        )
+
+
+def register_migrated_profile_locked(
+    name: str,
+    *,
+    paths: Mapping[str, Path | str],
+    profiles_path: Path,
+    match_paths: list[str] | tuple[str, ...] = (),
+    make_default: bool | None = None,
+) -> dict[str, Any]:
+    """register_migrated_profile for a caller that already holds registry_lock(profiles_path)."""
+    _validate_name(name)
+    missing = [key for key in _PATH_KEYS if key not in paths]
+    if missing:
+        raise ValueError(f"register_migrated_profile needs every path key; missing {missing[0]}")
+    target = Path(profiles_path)
+    raw = _read_registry_raw(target)
+    tables: dict[str, Any] = {key: dict(value) for key, value in (raw.get("profiles") or {}).items()}
+    if name in tables:
+        raise ValueError(f"Workspace profile {name!r} already exists; a migration never replaces it")
+    tables[name] = {"match_paths": [str(item) for item in match_paths], **{key: str(paths[key]) for key in _PATH_KEYS}}
+    default_name = raw.get("default_profile")
+    became_default = bool(make_default) or (make_default is None and not default_name)
+    if became_default:
+        default_name = name
+    new_raw: dict[str, Any] = {"profiles": tables}
+    if default_name:
+        new_raw["default_profile"] = default_name
+    _profiles_from_raw(new_raw, Path.home())  # validate before the write
+    backup = _write_registry(target, new_raw)
+    return {
+        "profile": name,
+        "profiles_path": str(target),
+        "is_default": became_default,
+        "backup_path": str(backup) if backup is not None else None,
     }
 
 

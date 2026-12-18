@@ -26,11 +26,13 @@ from ocx.active_override import (
 )
 from ocx.adapters import ClaudeAdapter, build_worker_env
 from ocx.backends import ExecutorPoolBackend
+from ocx.config import SETTINGS
 from ocx.contracts import TaskContract
 from ocx.critic import resolve_executed_model_id, run_critic_review
 from ocx.schema import CriticReport, OcxConfig
 from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.hooks import HookAction, notify_planner_pane, process_codex_notify, process_hook_stdin
+from tests._isolation import verified_runner
 from tests.test_critic import managed_task, response_payload
 from tests.test_mcp_server import McpTestCase
 from tests.test_phase3_cli import _git, _make_repo
@@ -135,6 +137,29 @@ class ActiveOverrideTests(HermeticCase):
         self.assertEqual(code, 0)
         self.assertIsNone(json.loads(out)["active_override"])
         self.assertIsNone(load_active_override())
+
+    def test_pitloop_override_path_name_is_honored_and_conflict_refuses(self) -> None:
+        new_path = self.root / "pitloop-override.json"
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OCX_ACTIVE_OVERRIDE_PATH")
+            os.environ["PITLOOP_ACTIVE_OVERRIDE_PATH"] = str(new_path)
+            code, _, err = self.run_cli(["use", "codex"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue(new_path.is_file())
+            self.assertFalse(self.override_path.exists())
+        # Equal values under both names are accepted (the legacy name only warns).
+        with mock.patch.dict(os.environ, {"PITLOOP_ACTIVE_OVERRIDE_PATH": str(self.override_path)}):
+            code, _, err = self.run_cli(["use", "agy"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue(self.override_path.is_file())
+        # Different values refuse before anything is written.
+        self.override_path.unlink()
+        with mock.patch.dict(os.environ, {"PITLOOP_ACTIVE_OVERRIDE_PATH": str(new_path)}):
+            code, out, err = self.run_cli(["use", "codex", "--reset"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("PITLOOP_ACTIVE_OVERRIDE_PATH", err)
+        self.assertIn("OCX_ACTIVE_OVERRIDE_PATH", err)
+        self.assertFalse(self.override_path.exists())
 
     def test_cli_use_rejects_bad_target(self) -> None:
         code, _, err = self.run_cli(["use", "mystery-model", "--override-path", str(self.override_path)])
@@ -821,7 +846,7 @@ class PlannerReturnTests(HermeticCase):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         backend = ExecutorPoolBackend(
             tab_substr="executor", runner=runner,
-            ocx_argv_builder=lambda pane: ["ocx2", "run", "task-1", "--executor", "claude"],
+            ocx_argv_builder=lambda pane: ["pitloop", "run", "task-1", "--executor", "claude"],
         )
         slot = {"session": "pool-session", "pane_id": "w2:p1", "tab_label": "6-executor-sessions"}
         plan = SimpleNamespace(
@@ -833,23 +858,27 @@ class PlannerReturnTests(HermeticCase):
         shared = mock.patch.dict(os.environ)
         shared.start()
         self.addCleanup(shared.stop)
-        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR"):
+        # The pool launch also forwards resolved global settings (suppression, storage paths,
+        # policy), so none of them may be set here either.
+        for name in ("OCX_MODELS_PATH", "PITLOOP_HARNESS_DIR", *(
+                prefix + suffix for suffix in SETTINGS for prefix in ("OCX_", "PITLOOP_"))):
             os.environ.pop(name, None)
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             handle = backend.launch(plan, task_id="task-1")
         self.assertEqual(handle.pane_id, "w2:p1")
         command = runner.call_args_list[0][0][0]
         self.assertEqual(command[:6], ["herdr", "--session", "pool-session", "pane", "run", "w2:p1"])
-        self.assertTrue(command[6].startswith("HERDR_SESSION=pool-session OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' ocx2 run"))
+        self.assertTrue(command[6].startswith("HERDR_SESSION=pool-session OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' pitloop run"))
         plain = SimpleNamespace(executor="claude", model="m", herdr_kind="claude", env={})
         runner.reset_mock()
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             backend.launch(plain, task_id="task-1")
-        self.assertTrue(runner.call_args_list[0][0][0][6].startswith("HERDR_SESSION=pool-session ocx2 run"))
+        self.assertTrue(runner.call_args_list[0][0][0][6].startswith("HERDR_SESSION=pool-session pitloop run"))
 
     def test_stop_hook_prompts_planner_pane(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+        action = process_hook_stdin(
+            self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
         self.assertEqual(action.to_state, "ready_to_merge")
         runner.assert_called_once()
         command = runner.call_args[0][0]
@@ -860,7 +889,7 @@ class PlannerReturnTests(HermeticCase):
     def test_no_session_flag_without_planner_session(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         env = {k: v for k, v in self.ENV.items() if k != "OCX_PLANNER_SESSION"}
-        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=runner)
+        process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
         self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
 
     def test_never_self_pings(self) -> None:
@@ -882,16 +911,19 @@ class PlannerReturnTests(HermeticCase):
         for runner in (mock.Mock(side_effect=OSError("no herdr")),
                        mock.Mock(side_effect=subprocess.TimeoutExpired("herdr", 5)),
                        mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "bad pane"))):
-            action = process_hook_stdin(self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=runner)
+            action = process_hook_stdin(
+                self.STOP, env=self.ENV, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
             self.assertEqual(action.to_state, "ready_to_merge")
         self.assertFalse(notify_planner_pane(
-            HookAction("p", "t", "ready_to_merge", "s", "r", None, None), self.ENV, runner=runner))
+            HookAction("p", "t", "ready_to_merge", "s", "r", None, None), self.ENV,
+            runner=verified_runner(runner)))
 
     def test_only_terminal_states_notify(self) -> None:
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         for state, expected in (("running", False), ("reviewing", False), ("needs_you", True), ("failed", True)):
             runner.reset_mock()
-            sent = notify_planner_pane(HookAction("p", "t", state, "s", "why", None, None), self.ENV, runner=runner)
+            sent = notify_planner_pane(
+                HookAction("p", "t", state, "s", "why", None, None), self.ENV, runner=verified_runner(runner))
             self.assertEqual(sent, expected, state)
             self.assertEqual(runner.called, expected, state)
 
@@ -905,7 +937,7 @@ class PlannerReturnTests(HermeticCase):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         action = process_codex_notify(
             json.dumps({"type": "agent-turn-complete"}), env=self.ENV,
-            apply_action=mock.Mock(), notify_runner=runner,
+            apply_action=mock.Mock(), notify_runner=verified_runner(runner),
         )
         self.assertEqual(action.to_state, "ready_to_merge")
         self.assertEqual(runner.call_args[0][0][5], "w1:p2H")

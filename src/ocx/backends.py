@@ -16,7 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from .adapters import build_headless_argv
+from .adapters import _GLOBAL_SETTINGS, build_headless_argv
+from .config import SETTINGS, SettingConflictError, canonical_setting_value, check_settings, resolve_setting, setting_disabled, worker_setting_env
 from .schema import BackendHandle, LaunchPlan
 from .workspace_profiles import worker_profile_env
 
@@ -39,8 +40,145 @@ _HERDR_PROMPT_EQ_PREFIXES = (
 )
 
 
+_SETTING_ENV_NAMES = frozenset(f"PITLOOP_{suffix}" for suffix in SETTINGS) | {"PITLOOP_SETTINGS_MIRRORED"}
+
+# Every global setting in config.SETTINGS (the task-owned ones are written by the launch itself).
+_POOL_FORWARDED_SETTINGS = ("DISABLE_PLANNER_NOTIFY", *_GLOBAL_SETTINGS)
+
+
+def _pool_forwarded_settings(plan_env: Mapping[str, str]) -> dict[str, str]:
+    """Resolved global settings to type into a fresh pool shell, under both names.
+
+    The plan's value wins over this process's; a notification disable from either source holds
+    (safety wins). Paths are made absolute because the pane starts in its own directory.
+    """
+    forwarded: dict[str, str] = {}
+    for suffix in _POOL_FORWARDED_SETTINGS:
+        if SETTINGS[suffix] == "notify_disable":
+            value = "1" if any(
+                setting_disabled(suffix, source, warn=False) for source in (plan_env, os.environ)
+            ) else None
+        else:
+            # "is None", not "or": an explicit empty path_list in the plan is a value and beats the process.
+            value = resolve_setting(suffix, plan_env, warn=False)
+            if value is None:
+                value = resolve_setting(suffix, os.environ, warn=False)
+        if value is None or (not value and SETTINGS[suffix] != "path_list"):
+            continue
+        if SETTINGS[suffix] == "path":
+            value = absolute_path(value)
+        elif SETTINGS[suffix] == "path_list":
+            value = ":".join(absolute_path(part) for part in value.split(":") if part.strip())
+        value = canonical_setting_value(suffix, value)  # toggles as "1"/"0" for legacy readers
+        forwarded[f"PITLOOP_{suffix}"] = forwarded[f"OCX_{suffix}"] = value
+    marker = worker_setting_env(forwarded).get("PITLOOP_SETTINGS_MIRRORED")
+    if marker:
+        forwarded["PITLOOP_SETTINGS_MIRRORED"] = marker
+    return forwarded
+
+
+def _checked_setting_env(env: Mapping[str, str]) -> Mapping[str, str]:
+    """Return `env` unchanged after proving no PITLOOP_*/OCX_* pair in it conflicts.
+
+    A conflicting pair raises BackendError before the caller launches or sends anything, so a
+    worker never starts with two different values for the same setting. The launch plan already
+    carries each setting under both names with one value (the CLI builds it with
+    `worker_setting_env`).
+    """
+    try:
+        check_settings(env)
+    except SettingConflictError as conflict:
+        raise BackendError(str(conflict)) from conflict
+    return env
+
+
 class BackendError(RuntimeError):
     """A runtime could not launch the worker."""
+
+
+class PitloopUnavailableError(BackendError):
+    """The `pitloop` executable cannot be found, so nothing may be dispatched."""
+
+
+MODULE_FALLBACK_ENV = "PITLOOP_ALLOW_MODULE_FALLBACK"
+
+
+def _pitloop_module_importable(python: str, pythonpath: str | None) -> bool:
+    """Return whether `python -m pitloop` can start in a fresh pane-like environment.
+
+    A pane shell does not inherit this process's `sys.path` tweaks, so the probe runs with
+    `PYTHONPATH` removed (or set to exactly `pythonpath`) from a neutral working directory.
+    """
+    import sys
+    import tempfile
+
+    probe_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if pythonpath:
+        probe_env["PYTHONPATH"] = pythonpath
+    code = (
+        "import importlib.util, sys; "
+        "sys.exit(0 if importlib.util.find_spec('pitloop.__main__') else 1)"
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="pitloop-probe-") as neutral_cwd:
+            done = subprocess.run(
+                [python, "-c", code], env=probe_env, cwd=neutral_cwd,
+                capture_output=True, timeout=20,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def resolve_pitloop_command(
+    *,
+    allow_module_fallback: bool | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    executable: str | None = None,
+    pythonpath: str | None = None,
+) -> list[str]:
+    """Return the argv prefix that runs Pitloop; never route through `ocx` or `ocx2`.
+
+    Order: `pitloop` on PATH, then a `pitloop` next to the running interpreter, then
+    `[python, -m, pitloop]` only when explicitly allowed (argument, or
+    PITLOOP_ALLOW_MODULE_FALLBACK=1). The module fallback is validated in a clean,
+    pane-like environment first. When `pitloop` imports only with a `PYTHONPATH` (a source
+    checkout), that path is forwarded explicitly as an absolute `env PYTHONPATH=...` prefix.
+    Raises PitloopUnavailableError otherwise, so callers fail before any dispatch side effect.
+    """
+    import sys
+
+    found = which("pitloop")
+    if found:
+        return [str(found)]
+    python = executable if executable is not None else sys.executable
+    if python:
+        sibling = Path(python).parent / "pitloop"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return [str(sibling)]
+    if allow_module_fallback is None:
+        allow_module_fallback = (os.environ.get(MODULE_FALLBACK_ENV) or "").strip() == "1"
+    if allow_module_fallback and python:
+        if _pitloop_module_importable(python, None):
+            return [python, "-m", "pitloop"]
+        raw_path = pythonpath if pythonpath is not None else os.environ.get("PYTHONPATH", "")
+        forwarded = os.pathsep.join(
+            os.path.abspath(os.path.expanduser(part)) for part in str(raw_path or "").split(os.pathsep) if part
+        )
+        if forwarded and _pitloop_module_importable(python, forwarded):
+            return ["/usr/bin/env", f"PYTHONPATH={forwarded}", python, "-m", "pitloop"]
+        raise PitloopUnavailableError(
+            f"{MODULE_FALLBACK_ENV}=1 was set, but 'python -m pitloop' cannot import pitloop in a "
+            "clean pane environment (no ambient PYTHONPATH), so the worker was not launched. "
+            "Install it (for example: uv tool install pitloop) or put 'pitloop' on PATH. "
+            "Pitloop never falls back to the legacy 'ocx' or 'ocx2' commands."
+        )
+    raise PitloopUnavailableError(
+        "The 'pitloop' executable was not found on PATH or next to the Python interpreter, "
+        "so the worker was not launched. Install it (for example: uv tool install pitloop) "
+        f"or set {MODULE_FALLBACK_ENV}=1 to allow 'python -m pitloop'. "
+        "Pitloop never falls back to the legacy 'ocx' or 'ocx2' commands."
+    )
 
 
 class RuntimeBackend(ABC):
@@ -177,11 +315,12 @@ class HerdrBackend(RuntimeBackend):
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
     ) -> BackendHandle:
         """Start a pane worker across the owning Herdr session and verify liveness."""
+        _checked_setting_env(plan.env)  # first: a conflicting pair refuses before any herdr call
         prefix = self._herdr_prefix()
         env_flags = [
             argument
             for name, value in plan.env.items()
-            if name.startswith("OCX_")
+            if name.startswith("OCX_") or name in _SETTING_ENV_NAMES
             for argument in ("--env", f"{name}={value}")
         ]
         if self.mode == "tab":
@@ -397,12 +536,12 @@ def build_tmux_shell_command(
     """
     if restricted:
         forwarded = {
-            name: str(value) for name, value in plan.env.items()
+            name: str(value) for name, value in _checked_setting_env(plan.env).items()
             if _ENV_NAME.match(name) and name not in _TMUX_PANE_ENV
             and not name.startswith("HERDR_")
         }
     else:
-        forwarded = tmux_forwarded_env({**(extra_env or {}), **plan.env})
+        forwarded = tmux_forwarded_env({**(extra_env or {}), **_checked_setting_env(plan.env)})
     assignments = [f"{name}={shlex.quote(value)}" for name, value in sorted(forwarded.items())]
     if restricted:
         # Expanded by the pane's own sh, before env -i clears the environment.
@@ -411,9 +550,13 @@ def build_tmux_shell_command(
     if restricted:
         clear = "env -i"
     else:
-        # Also drop any planner address the tmux server inherited; plan.env re-applies the resolved one.
+        # Also drop any planner address the tmux server inherited, under both names; plan.env
+        # re-applies the resolved one.
         clear = "env " + " ".join(
-            f"-u {name}" for name in (*_HERDR_WORKER_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION"))
+            f"-u {name}" for name in (
+                *_HERDR_WORKER_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION",
+                "PITLOOP_PLANNER_PANE", "PITLOOP_PLANNER_SESSION",
+            ))
     inner = f"cd {shlex.quote(plan.cwd)} && exec {clear} {' '.join([*assignments, *argv])}"
     return f"sh -c {shlex.quote(inner)}"
 
@@ -597,6 +740,7 @@ class TmuxBackend(RuntimeBackend):
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
     ) -> BackendHandle:
         """Create the pane with the forwarded env, then probe it before reporting success."""
+        _checked_setting_env(plan.env)  # first: a conflicting pair refuses before any tmux call
         created = self._run(self._create_command(plan, task_id))
         if created.returncode != 0:
             raise BackendError(f"tmux pane creation failed: {self._failure_reason(created)}")
@@ -657,6 +801,7 @@ class SubprocessBackend(RuntimeBackend):
         on_launch: Callable[[int | None], None] | None = None,
     ) -> BackendHandle:
         """Start the worker; on_launch(pid) runs once it has started, before any wait."""
+        _checked_setting_env(plan.env)  # first: a conflicting pair refuses before the process starts
         try:
             process = self._popen(
                 build_headless_argv(plan), cwd=plan.cwd, env=plan.env,
@@ -730,6 +875,7 @@ class InPlaceBackend(RuntimeBackend):
         on_launch: Callable[[int | None], None] | None = None,
     ) -> BackendHandle:
         """Run the worker in this terminal; on_launch(pid) runs once it started, before the wait."""
+        _checked_setting_env(plan.env)  # first: a conflicting pair refuses before the process starts
         pane_id = (self._env.get("HERDR_PANE_ID") or "").strip() or None
         if on_launch is not None and self._runner is subprocess.run:
             # Start the process ourselves so the launch can be confirmed while it runs.
@@ -973,7 +1119,7 @@ class ExecutorPoolBackend(RuntimeBackend):
         if self.db_path is not None:
             return self.db_path
         for source in (dict(getattr(plan, "env", None) or {}), os.environ):
-            value = str(source.get("OCX_DB_PATH") or "").strip()
+            value = str(resolve_setting("DB_PATH", source) or "").strip()
             if value:
                 return Path(value).expanduser()
         from .schema import default_db_path
@@ -984,7 +1130,7 @@ class ExecutorPoolBackend(RuntimeBackend):
         if self._pane_task_states_fn is not None:
             return self._pane_task_states_fn
         # Real runs and explicit db_path read the bindings from SQLite; other injected runners opt in.
-        plan_db = str((getattr(plan, "env", None) or {}).get("OCX_DB_PATH") or "").strip()
+        plan_db = str(resolve_setting("DB_PATH", getattr(plan, "env", None) or {}) or "").strip()
         if self.db_path is None and not plan_db and self._runner is not subprocess.run:
             return None
         path = self._resolve_db_path(plan)
@@ -1013,6 +1159,15 @@ class ExecutorPoolBackend(RuntimeBackend):
     ) -> BackendHandle:
         import shlex
         from .herdr import find_free_executor_pool_pane, inspect_executor_pool, split_executor_pool_pane
+
+        # One settings check first: a conflict between the plan and this process's own environment
+        # refuses before any pane lookup, reclaim or split, and before the launch line is built.
+        _checked_setting_env({**os.environ, **dict(getattr(plan, "env", None) or {})})
+        # Resolve Pitloop first: a missing executable must refuse before any pane is touched.
+        pitloop_cmd = (
+            resolve_pitloop_command(pythonpath=(getattr(plan, "env", None) or {}).get("PYTHONPATH"))
+            if self._ocx_argv_builder is None else None
+        )
 
         slot, total = find_free_executor_pool_pane(
             tab_substr=self.tab_substr,
@@ -1057,9 +1212,8 @@ class ExecutorPoolBackend(RuntimeBackend):
         if self._ocx_argv_builder is not None:
             cmd_tokens = self._ocx_argv_builder(pane_id)
         else:
-            ocx_bin = str(Path.home() / ".local" / "bin" / "ocx2")
-            cmd_tokens = [ocx_bin, "run", task_id, "--backend", "inplace", "--executor", plan.executor,
-                          "--model", plan.model, "--model-resolved"]
+            cmd_tokens = [*pitloop_cmd, "run", task_id, "--backend", "inplace",
+                          "--executor", plan.executor, "--model", plan.model, "--model-resolved"]
         shell_line = " ".join(shlex.quote(tok) for tok in cmd_tokens)
         plan_env = dict(getattr(plan, "env", None) or {})
         # The pane must write back to the same workspace profile's database.
@@ -1069,26 +1223,32 @@ class ExecutorPoolBackend(RuntimeBackend):
         # or a harness the CLI/MCP accepted would not resolve where the worker launches.
         # Manifests and model aliases must resolve the same in the pane as here: the nested
         # run re-reads models.toml (aliases) and $PITLOOP_HARNESS_DIR (manifests).
-        for shared in ("PITLOOP_HARNESS_DIR", "OCX_MODELS_PATH"):
-            shared_value = (os.environ.get(shared) or "").strip()
-            if shared_value:
-                plan_env.setdefault(shared, shared_value)
+        shared_models = (resolve_setting("MODELS_PATH") or "").strip()
+        if shared_models and not resolve_setting("MODELS_PATH", plan_env):
+            plan_env["OCX_MODELS_PATH"] = shared_models
+        shared_harness = (os.environ.get("PITLOOP_HARNESS_DIR") or "").strip()
+        if shared_harness:
+            plan_env.setdefault("PITLOOP_HARNESS_DIR", shared_harness)
+        forwarded = _pool_forwarded_settings(plan_env)  # suppression, storage paths and policy reach the pane
+        plan_env.update(forwarded)
         # The pane shell starts in its own working directory: relative paths would resolve
         # against it, not against ours, so forward them as absolute paths.
         if str(plan_env.get("PITLOOP_HARNESS_DIR") or "").strip():
             # default_manifest_dirs() reads $PITLOOP_HARNESS_DIR as ONE directory (not a path
             # list), so it is forwarded as that one directory, made absolute.
             plan_env["PITLOOP_HARNESS_DIR"] = absolute_path(str(plan_env["PITLOOP_HARNESS_DIR"]))
-        for path_var in ("PITLOOP_PROFILES_PATH", "OCX_MODELS_PATH"):
+        for path_var in ("PITLOOP_PROFILES_PATH", "OCX_MODELS_PATH", "PITLOOP_MODELS_PATH"):
             if str(plan_env.get(path_var) or "").strip():
                 plan_env[path_var] = absolute_path(str(plan_env[path_var]))
         env_prefix = " ".join(
             f"{name}={shlex.quote(str(plan_env[name]))}"
             for name in (
-                "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH",
+                "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "PITLOOP_PLANNER_PANE", "PITLOOP_PLANNER_SESSION",
+                "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH",
                 "PITLOOP_HARNESS_DIR", "OCX_MODELS_PATH",
+                *sorted(name for name in forwarded if name != "OCX_MODELS_PATH"),
             )
-            if str(plan_env.get(name) or "").strip()
+            if name in forwarded or str(plan_env.get(name) or "").strip()  # a forwarded "" is the empty list
         )
         # The nested in-place run binds its pane to exactly this Herdr session (CP03): pane IDs
         # repeat across sessions, so it must never guess the session by first match.

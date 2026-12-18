@@ -70,7 +70,7 @@ def build_contract(
                 f"executor must be 'claude', 'codex', 'agy', 'gemini', or a registered harness (got {executor!r})"
             ) from exc
     if branch is None:
-        branch = f"ocx/{task_id}"
+        branch = f"pitloop/{task_id}"
     _nonempty(branch, "branch")
     if isinstance(worktree, Path):
         worktree = str(worktree)
@@ -300,13 +300,13 @@ def render_pointer_prompt(
         "## Specification (on disk)",
         "",
         f"Full task instructions: `{resolved_path}`{size_label}",
-        "Read only the sections you need using targeted offset/limit reads or `ocx2 bulk-read`.",
+        "Read only the sections you need using targeted offset/limit reads or `pitloop bulk-read`.",
         "Avoid pasting the entire specification or huge raw logs into chat.",
         "",
         "## Hand-back",
         "",
         f"Commit completed changes on branch `{contract.branch}`.",
-        "Run acceptance checks (prefer `ocx2 exec -- <cmd>` for noisy suites) and report the command, result, and test count.",
+        "Run acceptance checks (prefer `pitloop exec -- <cmd>` for noisy suites) and report the command, result, and test count.",
         "Report the commit SHA, changed files, and any unresolved blockers.",
         "",
     ])

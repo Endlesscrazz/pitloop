@@ -22,27 +22,134 @@ import os
 import shlex
 import subprocess
 import tempfile
+import sqlite3
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import unquote
 
-from ocx import hooks, schema
+from ocx import config, hooks, schema
 
-# Every variable that can name the planner pane to wake (or the pane we run in).
+SETTING_PREFIXES = ("PITLOOP_", "OCX_")
+
+
+def setting_env_names() -> tuple[str, ...]:
+    """Every `PITLOOP_<k>` and `OCX_<k>` name for each k in `config.SETTINGS`, read at call time.
+
+    A setting added to `config.SETTINGS` later is isolated with no edit here.
+    """
+    return tuple(f"{prefix}{key}" for key in config.SETTINGS for prefix in SETTING_PREFIXES)
+
+
+# Every variable that can name the planner pane to wake (or the pane we run in). The `OCX_PLANNER_*`
+# names are also covered by `setting_env_names()`; they stay listed for importers of this tuple.
 LIVE_ADDRESS_VARS = (
     "HERDR_PANE_ID", "HERDR_SESSION", "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "TMUX_PANE", "TMUX",
 )
 # Herdr socket variables: they let helper code talk to a live Herdr server directly.
 HERDR_SOCKET_VARS = ("HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID")
-# Removed so a test starts with notifications enabled and no ambient profile/database.
+# Removed so a test starts with no ambient profile. Notification toggles and the database path are
+# `config.SETTINGS` names and are stripped through `setting_env_names()`; they stay listed here for
+# importers of this tuple.
 OTHER_STRIPPED_VARS = ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_PROFILE", "OCX_DB_PATH")
+# `config.SETTINGS` path settings that are redirected under the per-test root (suffix -> relative path).
+# The legacy `OCX_` name is set; the `PITLOOP_` twin is stripped, so the pair never conflicts.
+_ISOLATED_SETTING_PATHS = {
+    "STATE_PATH": "state.json",
+    "CONFIG_PATH": "ocx-config.json",
+    "MODELS_PATH": "models.toml",
+    "LOGS_DIR": "logs",
+    "DIAGNOSTICS_PATH": "diagnostics.jsonl",
+}
+# Path names outside `config.SETTINGS` that are redirected under the per-test root.
+_ISOLATED_OTHER_PATHS = {
+    "XDG_CONFIG_HOME": "xdg-config",
+    "XDG_DATA_HOME": "xdg-data",
+    "XDG_CACHE_HOME": "xdg-cache",
+    "PITLOOP_PROFILES_PATH": "profiles.toml",
+    "HOME": "home",
+}
+assert all(key in config.SETTINGS for key in _ISOLATED_SETTING_PATHS), "isolated setting left config.SETTINGS"
 # Variables that name live state; each one is pointed at the per-test temporary directory.
 ISOLATED_PATH_VARS = (
-    "OCX_STATE_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "OCX_CONFIG_PATH",
-    "OCX_MODELS_PATH", "PITLOOP_PROFILES_PATH", "OCX_LOGS_DIR", "OCX_DIAGNOSTICS_PATH", "HOME",
+    *(f"OCX_{key}" for key in _ISOLATED_SETTING_PATHS), *_ISOLATED_OTHER_PATHS,
 )
 QUEUE_FILENAME = hooks._PENDING_PING_FILENAME
+
+
+def pane_get_body(pane: str, status: str = "idle", agent: str = "claude") -> dict[str, Any]:
+    """The `herdr pane get <pane>` answer exactly as the real producer shapes it (verified live).
+
+    There is no `session` and no `role` field; `terminal_id` and `agent_session` identify the agent.
+    """
+    return {
+        "id": "cli:pane:get",
+        "result": {
+            "pane": {
+                "agent": agent,
+                "agent_session": {"agent": agent, "kind": "id", "source": f"herdr:{agent}", "value": "sess-1"},
+                "agent_status": status,
+                "cwd": "/tmp",
+                "label": "planner",
+                "pane_id": pane,
+                "tab_id": "w1:t1",
+                "terminal_id": "term_1",
+                "workspace_id": "w1",
+            },
+            "type": "pane_info",
+        },
+    }
+
+
+def verified_runner(inner: Any, status: str = "idle") -> Any:
+    """Wrap a prompt runner so the live `pane get` identity check gets a producer-shaped answer.
+
+    Everything else goes to `inner`, so the call-count and argument assertions still see only the prompt.
+    """
+    def run(command: Any, *args: Any, **keywords: Any) -> Any:
+        argv = [os.fsdecode(part) for part in command]
+        if argv[-3:-1] == ["pane", "get"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(pane_get_body(argv[-1], status)), "")
+        return inner(command, *args, **keywords)
+
+    return run
+
+
+def ledger_target(database: Any) -> str | None:
+    """The real path a `sqlite3.connect` argument names; None for an in-memory or private temp database.
+
+    Handles plain paths and `file:` URIs (with `?mode=ro` and percent escapes).
+    """
+    text = os.fsdecode(database) if isinstance(database, (str, bytes, os.PathLike)) else str(database)
+    if text.startswith("file:"):
+        text = unquote(text[len("file:"):].split("?", 1)[0])
+        if text.startswith("//"):
+            text = text[2:]
+    if text in ("", ":memory:"):
+        return None
+    return os.path.realpath(text)
+
+
+class LedgerOpenSpy:
+    """Stand-in for `sqlite3.connect` that allows ONLY the named ledger files.
+
+    Any other file, even one inside the test's own temporary directory (for example a sentinel default
+    ledger), is recorded in `opened` and refused with `sqlite3.OperationalError`, so a test never
+    reads a ledger it should not touch and the open is still visible to the assertion.
+    """
+
+    def __init__(self, *allowed: Path, real_connect: Any = None) -> None:
+        self.allowed = {os.path.realpath(path) for path in allowed}
+        self.real_connect = real_connect or sqlite3.connect
+        self.opened: list[str] = []
+
+    def __call__(self, database: Any, *args: Any, **keywords: Any) -> Any:
+        target = ledger_target(database)
+        if target is not None and target not in self.allowed:
+            self.opened.append(target)
+            raise sqlite3.OperationalError(f"test refused to open a ledger it did not allow: {target}")
+        return self.real_connect(database, *args, **keywords)
 
 
 class OutboundTransportViolation(Exception):
@@ -50,18 +157,14 @@ class OutboundTransportViolation(Exception):
 
 
 def isolated_path_env(root: Path) -> dict[str, str]:
-    """Map each live-state variable to a location under `root`."""
+    """Map each live-state variable to a location under `root`.
+
+    Apply it AFTER stripping `setting_env_names()`: every `PITLOOP_<k>` twin is then absent, so none
+    of these `OCX_<k>` values can conflict with an ambient name.
+    """
     return {
-        "OCX_STATE_PATH": str(root / "state.json"),
-        "XDG_CONFIG_HOME": str(root / "xdg-config"),
-        "XDG_DATA_HOME": str(root / "xdg-data"),
-        "XDG_CACHE_HOME": str(root / "xdg-cache"),
-        "OCX_CONFIG_PATH": str(root / "ocx-config.json"),
-        "OCX_MODELS_PATH": str(root / "models.toml"),
-        "PITLOOP_PROFILES_PATH": str(root / "profiles.toml"),
-        "OCX_LOGS_DIR": str(root / "logs"),
-        "OCX_DIAGNOSTICS_PATH": str(root / "diagnostics.jsonl"),
-        "HOME": str(root / "home"),
+        **{f"OCX_{key}": str(root / name) for key, name in _ISOLATED_SETTING_PATHS.items()},
+        **{name: str(root / relative) for name, relative in _ISOLATED_OTHER_PATHS.items()},
     }
 
 
@@ -129,8 +232,7 @@ class NotifyTransport:
             words = words[2:]
         if len(words) == 3 and words[:2] == ["pane", "get"] and words[2] in self.recipients:
             pane = words[2]
-            body = {"result": {"pane": {"pane_id": pane, "agent_status": self.recipients[pane]}}}
-            return self._answer(argv, 0, json.dumps(body))
+            return self._answer(argv, 0, json.dumps(pane_get_body(pane, self.recipients[pane])))
         if len(words) == 4 and words[:2] == ["agent", "prompt"] and words[2] in self.recipients:
             self.deliveries.append({"transport": "herdr", "pane": words[2], "message": words[3]})
             return self._answer(argv)
@@ -209,11 +311,13 @@ class NotifyIsolation:
     def __enter__(self) -> "NotifyIsolation":
         for name in ("home", "xdg-config", "xdg-data", "xdg-cache", "logs"):
             (self.root / name).mkdir()
-        env = mock.patch.dict(os.environ, isolated_path_env(self.root))
+        env = mock.patch.dict(os.environ)
         env.start()
         self._patches.append(env)
-        for name in (*LIVE_ADDRESS_VARS, *HERDR_SOCKET_VARS, *OTHER_STRIPPED_VARS):
+        # Strip first, then redirect: no ambient `PITLOOP_<k>` / `OCX_<k>` value survives or conflicts.
+        for name in (*setting_env_names(), *LIVE_ADDRESS_VARS, *HERDR_SOCKET_VARS, *OTHER_STRIPPED_VARS):
             os.environ.pop(name, None)
+        os.environ.update(isolated_path_env(self.root))
         transport = self.transport
         # Only `ocx.hooks` sees the spy. Patching the real `subprocess` module would also break
         # identity checks elsewhere (for example `runner is subprocess.run` in the in-place backend).

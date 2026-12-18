@@ -340,11 +340,24 @@ class NotifyReviewVerdictTests(unittest.TestCase):
         to_state="ready_to_merge", planner_pane="p-9", planner_session="sess",
     )
 
+    def setUp(self):
+        # The outer shell may disable planner notification; these tests exercise the enabled path.
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+            os.environ.pop(name, None)
+
     class Runner:
         def __init__(self, returncode=0, error=None):
             self.calls, self.returncode, self.error = [], returncode, error
+            self.probes = []  # live `herdr pane get` identity checks; `calls` holds only prompts
 
         def __call__(self, command, **kwargs):
+            if list(command)[-3:-1] == ["pane", "get"]:
+                self.probes.append(command)
+                body = {"result": {"pane": {"pane_id": command[-1], "agent": "claude"}}}
+                return type("R", (), {"returncode": 0, "stdout": json.dumps(body)})()
             self.calls.append((command, kwargs))
             if self.error:
                 raise self.error

@@ -67,6 +67,12 @@ from ocx.schema import (
 )
 from ocx.state_machine import TaskStateMachine
 from tests._isolation import IsolatedTestCase
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 NOW = "2026-12-15T12:00:00Z"
 LATER = "2026-12-15T12:30:00Z"
@@ -251,13 +257,14 @@ class _CliReviewCase(IsolatedTestCase):
         self.config.write_text(json.dumps({"review": {"max_rounds_by_tier": {"2": 1}}}))
         self.receipt = self.root / "candidate.receipt.json"
         with self.machine() as machine:
-            machine.create_task(build_contract(
+            contract = build_contract(
                 task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
                 goal="Handle input", base_ref="main", base_sha=self.base, tier=2,
                 allowed_paths=("module.py", "evidence/", "tests/"), acceptance_cmd="true", executor="claude",
-            ))
+            )
+            machine.create_task(contract)
             machine.transition_task("sample", "candidate", "running", source="test")
-        self.git("checkout", "-b", "ocx/candidate")
+        self.git("checkout", "-b", contract.branch)
         self.change("value = 1\n")
         self.responses, self.calls = [], []
         env = patch.dict(os.environ, {"OCX_AUTO_MW": "0"})

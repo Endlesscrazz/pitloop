@@ -1,6 +1,6 @@
-# Pitloop capabilities during the 1.4.0 freeze
+# Pitloop capabilities: v1.6 offline proof
 
-This matrix covers the preview checkout. **tested** means an offline test exercised the named operation.
+This matrix covers the v1.6 preview checkout. **tested** means an offline test exercised the named operation.
 **unsupported** means the current path lacks the feature. **unknown** means we lack evidence for that combination.
 A fixture can prove routing or receipt handling without proving that an installed vendor CLI works.
 No row certifies a live model, account, billing plan or CLI version.
@@ -29,6 +29,32 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [recovery](../tests/test_loop_quota_failover.py) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 | [worktree_sandbox_git_writes](#worktree-sandbox-git-writes) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
 | [sandbox_browser_mcp](#sandboxed-browser-mcp-route) | tested | tested | unknown | unknown | unknown | unknown | unknown | unknown |
+
+## v1.6 offline proof
+
+Each row names the offline tests that exercised it. None of these rows certifies a live model, account, billing plan or live planner trial.
+
+| Capability | Status | Evidence |
+|---|---|---|
+| `pitloop` command, `PITLOOP_*` settings, dual-disable of planner notification, live recipient verification | tested | [inventory](../tests/test_v16_m01_inventory.py), [launches](../tests/test_v16_m02_pitloop_launches.py), [branch defaults](../tests/test_v16_m02_branch_defaults.py), [settings](../tests/test_v16_m03_pitloop_settings.py), [planner notify](../tests/test_v16_m03_planner_notify.py) |
+| Pull/lease `PlannerInbox` and durable background delegation, through an offline MCP stdio client | tested | [inbox store](../tests/test_v16_cp16c_inbox_store.py), [inbox reconcile](../tests/test_v16_cp16c_inbox_reconcile.py), [planner inbox](../tests/test_v16_cp05_cp07_planner_inbox.py) |
+| Synthetic profile migration preview, WAL-aware upgrade and recovery | tested | [preview](../tests/test_v16_m04_migration_preview.py), [upgrade](../tests/test_v16_m05_profile_upgrade.py), [recovery](../tests/test_v16_m06_migration_recovery.py) |
+| Honest offline evidence scoring (request trace, producer-receipt independence, diagnosis replay, reconciliation report) | tested | [16-D evidence](../tests/test_v16_cp16d_evidence.py) |
+| Installed wheel outside the checkout: clean Pitloop-only workflow, `ocx` and `ocx2` aliases, synthetically upgraded home | tested | [M07 gate](../tests/test_v16_m07_installed_wheel_gate.py) |
+| Live planner trials (`CP11`) | unknown | No live trial has run. |
+| `mid_turn_peer_delivery` | unsupported | See the matrix above. |
+| Harness combinations with no test | unknown | See the matrix above. |
+
+### v1.6 Behavior & Known Limits
+
+- `build_delegate_env()` inherits the parent's global settings (`DB_PATH`, `CONFIG_PATH`, `ROLLOVER_STATE_DIR` and the toggles) under both `PITLOOP_*` and `OCX_*` names. It scrubs the parent's task and session identity.
+- A real `herdr pane get` report omits `role` and `session`. Live recipient checks therefore rely on the pane ID, the agent name and an active `task_runtime_bindings` row.
+  A worker with no active binding row, or an unreadable ledger, cannot be told apart from a planner by `pane get` alone. No `src/` caller passes `expected_recipient` yet.
+- `pitloop outcomes --evidence-report --json` is the read-only CLI for the report. It opens the ledger `mode=ro`. An overlap pool excludes any request with a violated or unverifiable dependency.
+- The 16-D scores are offline replays of persisted or synthetic records. The evidence report states every figure the ledger does not record (organic live count, destination merges, human events, migration counts) as `unknown`.
+- A mode=ro read of a WAL ledger can create empty `-wal` and `-shm` files. It never changes the ledger.
+- With no profile and no `PITLOOP_*` path setting, the engine still keeps state under `~/.local/share/ocx`. The M07 gate runs its Pitloop-only workflow with explicit `PITLOOP_*` paths.
+- `ocx2 --version` prints the name `ocx`. Both aliases are removed in v1.7.
 
 Loop and recovery evidence covers simulated quota failover from Claude to Codex.
 [External worker loop tests](../tests/test_loop_cli_e2e.py) use a custom Python fixture.
@@ -156,4 +182,6 @@ The [MCP server](../src/ocx/mcp_server.py) handles one request at a time per str
 The [offline regression test](../tests/test_cross_harness_demo.py) holds delegation A at a barrier.
 A ping and independent `pitloop_delegate` B both wait on that stream.
 A second server answers ping and finishes B before A resumes.
-This gives no mid-turn peer delivery on the original stream. Background delegation is planned for v1.6.
+This gives no mid-turn peer delivery on the original stream.
+v1.6 adds offline-tested background delegation jobs and a pull/lease planner inbox (see [v1.6 offline proof](#v16-offline-proof)).
+That path was not run against a live planner, so live delivery stays unverified.

@@ -23,9 +23,10 @@ from ocx.critic import CriticFinding, CriticError, default_max_rounds_for_tier, 
 from ocx.delegate_runner import DelegationRunResult
 from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
-from ocx.schema import CriticReport
+from ocx.schema import CriticReport, default_db_path
+from ocx.state_machine import TaskStateMachine, set_task_planner_owner
 from ocx.worktree import default_worktree_path, remove_worktree
-from tests._isolation import IsolatedTestCase
+from tests._isolation import IsolatedTestCase, LedgerOpenSpy
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -36,6 +37,18 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "Test",
     "GIT_COMMITTER_EMAIL": "test@example.com",
 }
+
+
+def setUpModule() -> None:
+    """Isolated temp-DB inbox tests must not be blocked by an outer planner-notify disable.
+
+    Both disable names are removed for this module only and restored when it ends.
+    """
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_DISABLE_PLANNER_NOTIFY"):
+        os.environ.pop(name, None)
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -164,9 +177,15 @@ class ProtocolTests(McpTestCase):
 
     def test_tools_list_has_four_tools_with_schemas(self) -> None:
         tools = self.server.handle_message(rpc("tools/list"))["result"]["tools"]
+        # The four core tools keep their order; 16-C P4c appends the background job and inbox tools.
         self.assertEqual(
-            [t["name"] for t in tools],
+            [t["name"] for t in tools][:4],
             ["pitloop_delegate", "pitloop_dispatch", "pitloop_gate", "pitloop_status"],
+        )
+        self.assertEqual(
+            [t["name"] for t in tools][4:],
+            ["pitloop_delegate_status", "pitloop_delegate_cancel", "pitloop_delegate_reconcile",
+             "pitloop_planner_delivery"],
         )
         for tool in tools:
             self.assertTrue(tool["description"])
@@ -234,7 +253,7 @@ class FramingTests(McpTestCase):
         self.assertEqual(len(lines), 3)
         replies = [json.loads(line) for line in lines]
         self.assertEqual([r["id"] for r in replies], [1, 2, 3])
-        self.assertEqual(len(replies[2]["result"]["tools"]), 4)
+        self.assertEqual(len(replies[2]["result"]["tools"]), 8)  # 4 core + 4 background/inbox tools (16-C P4c)
 
     def test_content_length_round_trip_echoes_framing(self) -> None:
         def frame(message: dict) -> bytes:
@@ -422,12 +441,12 @@ class DispatchToolTests(McpTestCase):
         task = payload["task"]
         worktree = Path(task["worktree"])
         self.assertTrue(worktree.is_dir())
-        self.assertEqual(task["branch"], "ocx/task-one")
+        self.assertEqual(task["branch"], "pitloop/task-one")
         self.assertEqual(task["state"], "queued")
         self.assertEqual(task["tier"], 2)
         self.assertEqual(task["allowed_paths"], ["src/"])
         self.assertFalse(payload["launched"])
-        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "ocx/task-one")
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "pitloop/task-one")
         prompt = Path(payload["prompt_path"]).read_text(encoding="utf-8")
         self.assertIn("## Pitloop Context (auto)", prompt)
         self.assertIn("Add a helper module", prompt)
@@ -456,7 +475,7 @@ class DispatchToolTests(McpTestCase):
         self.assertFalse(is_error, payload)
         self.assertTrue(payload["dry_run"])
         self.assertFalse(Path(payload["worktree"]).exists())
-        self.assertNotIn("ocx/dry-one", git(repo, "branch", "--list", "ocx/*"))
+        self.assertNotIn("pitloop/dry-one", git(repo, "branch", "--list", "pitloop/*"))
 
     def test_dispatch_duplicate_task_is_error_and_leaves_first_intact(self) -> None:
         repo = self.make_repo()
@@ -482,7 +501,7 @@ class DispatchToolTests(McpTestCase):
         self.assertTrue(is_error)
         self.assertIn("publish failed", payload["error"])
         self.assertEqual(self.rows("SELECT * FROM tasks WHERE task_id = 'rb-one'"), [])
-        self.assertEqual(git(repo, "branch", "--list", "ocx/rb-one"), "")
+        self.assertEqual(git(repo, "branch", "--list", "pitloop/rb-one"), "")
 
     def test_dispatch_not_a_repo_is_tool_error(self) -> None:
         plain = self.tmp / "plain"
@@ -595,6 +614,58 @@ class GateToolTests(McpTestCase):
         self.assertEqual(payload["state"], "ready_to_merge")
         rows = self.rows("SELECT task_id, round_num, reviewer, verdict FROM critic_reviews")
         self.assertEqual(rows, [("task-one", 1, "codex", "approve")])
+
+    def test_gate_review_checks_worker_binding_in_server_ledger_never_the_default(self) -> None:
+        """An active worker binding in the ledger the server opened refuses the verdict ping.
+
+        The default ledger (a sentinel here) must never be opened while the server has its own.
+        """
+        pane, session = "w1:p2H", "side"
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        with TaskStateMachine(self.db, self.state) as machine:
+            set_task_planner_owner(machine.connection, task["project"], "task-one",
+                                   planner_pane_id=pane, planner_session=session)
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, "
+                "herdr_session, pane_id, agent, status, bound_at) "
+                "VALUES (?, 'other-worker', 1, 1, ?, ?, 'claude', 'active', '2026-12-18T00:00:00Z')",
+                (task["project"], session, pane))
+            connection.commit()
+        sentinel = default_db_path()
+        self.assertFalse(sentinel.is_relative_to(self.tmp))
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(sentinel)) as connection:
+            connection.execute("CREATE TABLE sentinel (x)")
+        self.isolation.expect_recipient(pane)  # a live, idle planner: only the binding can refuse it
+        spy = LedgerOpenSpy(self.db)  # only the server's own ledger may be opened
+
+        def fake_critic(t, **kwargs):
+            return self.critic_report(t, kwargs)
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic), \
+                mock.patch.object(sqlite3, "connect", spy):
+            payload, is_error = self.call(
+                "pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "codex"})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertEqual(self.isolation.transport.deliveries, [], "a worker-bound pane must get no prompt")
+        self.assertEqual(spy.opened, [], "the default ledger must not be opened when the server has its own")
+        with self.assertRaises(sqlite3.OperationalError):  # negative control: the sentinel would be caught
+            spy(sentinel)
+        self.assertEqual(spy.opened, [os.path.realpath(sentinel)])
+
+    def test_notify_verdict_passes_the_given_ledger_and_stays_callable_without_it(self) -> None:
+        task = mock.Mock(project="p", task_id="t", state="ready_to_merge")
+        critic = mock.Mock(round_num=1, verdict="approve", blockers=(), notes=())
+        with mock.patch.object(mcp_server, "resolve_review_planner", return_value=("w1:p2H", "side")), \
+                mock.patch.object(mcp_server, "notify_planner_review_verdict") as notify:
+            PitloopMcpServer._notify_verdict(task, critic)
+            self.assertIsNone(notify.call_args.kwargs.get("db_path"))
+            self.server._notify_verdict(task, critic, db_path=self.db)
+            self.assertEqual(notify.call_args.kwargs["db_path"], self.db)
 
     def test_gate_unknown_task_is_tool_error(self) -> None:
         payload, is_error = self.call("pitloop_gate", {"task_id": "ghost"})
@@ -949,7 +1020,7 @@ class DispatchBlockerTests(McpTestCase):
             machine.create_goal(goal_id="goal-1", title="Ship it", project="demo-repo")
             machine.link_task_to_goal("goal-1", "demo-repo", "task-one")
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, worktree, branch="ocx/task-one", base_ref="HEAD",
+        remove_worktree(repo, worktree, branch="pitloop/task-one", base_ref="HEAD",
                         force=True, delete_branch=True)
 
     def test_dry_run_with_auto_executor_never_creates_the_db(self) -> None:
@@ -986,7 +1057,7 @@ class DispatchBlockerTests(McpTestCase):
         # Archive the task, free the id, then reuse it with a different explicit executor.
         with self.server._machine() as machine:
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, Path(first["task"]["worktree"]), branch="ocx/task-one",
+        remove_worktree(repo, Path(first["task"]["worktree"]), branch="pitloop/task-one",
                         base_ref="HEAD", force=True, delete_branch=True)
         second = self.dispatch_task(repo, executor="codex")
         routing = self.rows("SELECT task_id, domain, routing_reason FROM task_routing")
@@ -1013,7 +1084,7 @@ class DispatchBlockerTests(McpTestCase):
         self.assertTrue(is_error)
         self.assertIn("publish failed", payload["error"])
         self.assertEqual(self.db_state(), before)
-        self.assertEqual(git(repo, "branch", "--list", "ocx/task-one"), "")
+        self.assertEqual(git(repo, "branch", "--list", "pitloop/task-one"), "")
 
     def test_successful_reuse_supersedes_old_evidence(self) -> None:
         repo = self.make_repo()
@@ -1103,7 +1174,7 @@ class SelfLearningMcpTests(McpTestCase):
     def archive_dispatch(self, repo, task):
         with self.server._machine() as machine:
             machine.transition_task("demo-repo", "task-one", "archived", source="test", reason="done")
-        remove_worktree(repo, Path(task["task"]["worktree"]), branch="ocx/task-one",
+        remove_worktree(repo, Path(task["task"]["worktree"]), branch="pitloop/task-one",
                         base_ref="HEAD", force=True, delete_branch=True)
 
     def test_reused_dispatch_records_non_recurrence_once_per_attempt(self):
@@ -2034,6 +2105,293 @@ class ProfilePolicyTests(McpTestCase):
         payload, is_error = self.call("pitloop_gate", {"task_id": "capped", "run_review": True}, server=server)
         self.assertTrue(is_error)
         self.assertIn("exceeds the automated cap (0 for tier 2)", payload["error"])
+
+
+
+
+class BackgroundServerCase(McpTestCase):
+    """A server with an enabled config file and a recording job launcher."""
+
+    INBOX = {"project": "demo", "recipient_endpoint": "herdr:server-a", "recipient_session": "main",
+             "recipient_pane": "w1:p2", "recipient_generation": 1}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config_file = self.tmp / "background-config.json"
+        self.set_intake(True)
+        self.launched: list[tuple[str, str]] = []
+        self.server = PitloopMcpServer(
+            db_path=self.db, state_path=self.state, config_path=self.config_file,
+            skills_dir=self.tmp / "no-global-skills", job_launcher=lambda job_id, profile: self.launched.append(
+                (job_id, profile)) or 4242,
+        )
+
+    def set_intake(self, enabled: bool) -> None:
+        self.config_file.write_text(json.dumps({"defaults": {"background_delegation_enabled": enabled}}),
+                                    encoding="utf-8")
+
+    def inbox(self, operation: str, **arguments: object) -> tuple[dict, bool]:
+        return self.call("pitloop_planner_delivery", {"operation": operation, **arguments})
+
+
+class BackgroundDelegateAndInboxToolTests(BackgroundServerCase):
+    """16-C P4c: background jobs through DelegationJobs and the inbox through PlannerInbox."""
+
+    def test_schemas_for_background_and_inbox_tools(self) -> None:
+        tools = {t["name"]: t["inputSchema"] for t in self.server.handle_message(rpc("tools/list"))["result"]["tools"]}
+        delegate = tools["pitloop_delegate"]["properties"]
+        self.assertEqual(delegate["background"], {**delegate["background"], "type": "boolean", "default": False})
+        for name in ("request_key", "owner_session", "contract_fingerprint", "input_revision", "task_id"):
+            self.assertEqual(delegate[name]["type"], "string", name)
+        self.assertEqual(delegate["owner_generation"]["type"], "integer")
+        self.assertEqual(tools["pitloop_delegate_status"]["required"], ["job_id"])
+        self.assertEqual(tools["pitloop_delegate_cancel"]["required"], ["job_id"])
+        self.assertEqual(tools["pitloop_delegate_reconcile"]["properties"]["profile"]["type"], "string")
+        inbox = tools["pitloop_planner_delivery"]
+        self.assertEqual(inbox["required"], ["operation"])
+        self.assertEqual(inbox["properties"]["operation"]["enum"],
+                         ["enqueue", "claim", "confirm_receipt", "ack", "action", "record", "status", "reconcile"])
+        self.assertEqual(inbox["properties"]["action_payload"]["type"], "object")
+        self.assertEqual(inbox["properties"]["lease_ttl"]["type"], "number")
+        self.assertFalse(inbox["additionalProperties"])
+
+    def test_number_and_object_arguments_are_type_checked(self) -> None:
+        payload, is_error = self.inbox("claim", **self.INBOX, lease_ttl="soon")
+        self.assertTrue(is_error)
+        self.assertIn("lease_ttl must be a number", payload["error"])
+        payload, is_error = self.inbox("record", delivery_id=1, kind="acknowledgement", evidence=["x"])
+        self.assertTrue(is_error)
+        self.assertIn("evidence must be an object", payload["error"])
+        payload, is_error = self.inbox("claim", **self.INBOX, lease_ttl=True)
+        self.assertTrue(is_error)
+
+    def test_background_delegate_returns_a_job_at_once_and_the_worker_publishes_the_result(self) -> None:
+        from ocx.delegate_jobs import DelegationJobs
+        from ocx.delegate_runner import run_background_jobs
+        from ocx.schema import OcxConfig
+
+        with mock.patch.object(mcp_server, "run_delegation", wraps=mcp_server.run_delegation) as planned:
+            payload, is_error = self.call("pitloop_delegate", {
+                "task_class": "research", "prompt": "Read the notes", "background": True, "project": "demo",
+                "request_key": "req-1", "owner_session": "planner-1", "paths": ["notes.md"],
+            })
+        self.assertFalse(is_error, payload)
+        self.assertEqual([call.kwargs["dry_run"] for call in planned.call_args_list], [True])  # nothing ran
+        self.assertEqual((payload["background"], payload["state"], payload["created"]), (True, "queued", True))
+        self.assertTrue(payload["worker_launched"])
+        self.assertEqual(self.launched, [(payload["job_id"], "")])
+        self.assertNotIn("claim_token", json.dumps(payload))
+        again, _ = self.call("pitloop_delegate", {
+            "task_class": "research", "prompt": "Read the notes", "background": True, "project": "demo",
+            "request_key": "req-1", "owner_session": "planner-1", "paths": ["notes.md"],
+        })
+        self.assertEqual((again["job_id"], again["created"]), (payload["job_id"], False))
+        # Still queued and unclaimed, so the retry starts a worker again; claim_job keeps execution single.
+        self.assertEqual(self.launched, [(payload["job_id"], "")] * 2)
+
+        prompts: list[str] = []
+
+        def fake_worker(argv, **kwargs):
+            prompts.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout="background summary\n", stderr="")
+
+        jobs = DelegationJobs(self.db, profile="", config=OcxConfig(background_delegation_enabled=True))
+        outcomes = run_background_jobs(jobs, job_id=payload["job_id"], worker_pid=os.getpid(), runner=fake_worker,
+                                       config=OcxConfig(), output_dir=self.tmp / "delegations")
+        self.assertEqual([(o["state"], o["accepted"]) for o in outcomes], [("succeeded", True)])
+        self.assertIn("- notes.md", prompts[0])
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": payload["job_id"]})
+        self.assertFalse(is_error, status)
+        self.assertEqual((status["state"], status["result"]["summary"]), ("succeeded", "background summary"))
+        self.assertFalse(status["slot_held"])
+        finished, _ = self.call("pitloop_delegate", {
+            "task_class": "research", "prompt": "Read the notes", "background": True, "project": "demo",
+            "request_key": "req-1", "owner_session": "planner-1", "paths": ["notes.md"],
+        })
+        self.assertEqual((finished["state"], finished["worker_launched"], len(self.launched)), ("succeeded", False, 2))
+
+    def test_disabled_intake_refuses_background_work_but_keeps_status_cancel_and_reconcile(self) -> None:
+        payload, _ = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x", "background": True,
+                                                    "project": "demo", "request_key": "keep"})
+        self.set_intake(False)
+        refused, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "y",
+                                                           "background": True, "project": "demo"})
+        self.assertTrue(is_error)
+        self.assertEqual((refused["refused"], refused["reason"]), (True, "background_delegation_disabled"))
+        self.assertEqual(len(self.launched), 1)
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": payload["job_id"]})
+        self.assertEqual((is_error, status["state"]), (False, "queued"))
+        report, is_error = self.call("pitloop_delegate_reconcile", {})
+        self.assertFalse(is_error, report)
+        cancelled, is_error = self.call("pitloop_delegate_cancel", {"job_id": payload["job_id"], "reason": "stop"})
+        self.assertEqual((is_error, cancelled["state"], cancelled["reason"]), (False, "cancelled", "stop"))
+
+    def test_background_only_arguments_need_background_and_never_combine_with_dry_run(self) -> None:
+        payload, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x",
+                                                           "request_key": "k", "dry_run": True})
+        self.assertTrue(is_error)
+        self.assertIn("request_key requires background=true", payload["error"])
+        payload, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x",
+                                                           "background": True, "dry_run": True})
+        self.assertTrue(is_error)
+        self.assertIn("background and dry_run cannot be combined", payload["error"])
+        self.assertEqual(self.launched, [])
+
+    def test_inbox_dispatch_goes_through_planner_inbox_with_per_operation_arguments(self) -> None:
+        queued, is_error = self.inbox("enqueue", **self.INBOX, event_id="e1", request_id="r1", message="hello")
+        self.assertFalse(is_error, queued)
+        self.assertTrue(queued["item"]["created"])
+        missing, is_error = self.inbox("claim", project="demo")
+        self.assertTrue(is_error)
+        self.assertIn("missing required argument for claim: recipient_endpoint", missing["error"])
+        unused, is_error = self.inbox("status", claim_token="t")
+        self.assertTrue(is_error)
+        self.assertIn("argument not used by status: claim_token", unused["error"])
+        claimed, is_error = self.inbox("claim", **self.INBOX, lease_ttl=30)
+        self.assertFalse(is_error, claimed)
+        token = claimed["item"]["claim_token"]
+        fence = {**self.INBOX, "delivery_id": claimed["item"]["delivery_id"], "claim_token": token,
+                 "request_id": "r1"}
+        refused, is_error = self.inbox("ack", **fence)
+        self.assertTrue(is_error)
+        self.assertEqual((refused["refused"], refused["reason"]), (True, "receipt_not_confirmed"))
+        self.assertFalse(self.inbox("confirm_receipt", **fence)[1])
+        self.assertFalse(self.inbox("ack", **fence)[1])
+        acted, is_error = self.inbox("action", **fence, action_payload={"answer": 42})
+        self.assertFalse(is_error, acted)
+        self.assertEqual((acted["action"]["credit_awarded"], acted["action"]["credit_source"]), (0, "ungraded"))
+        reply = self.server.handle_message(tool_call("pitloop_planner_delivery", {"operation": "status"}))
+        text = reply["result"]["content"][0]["text"]
+        self.assertNotIn(token, text)
+        self.assertEqual(json.loads(text)["items"][0]["status"], "acted")
+        record, is_error = self.inbox("record", delivery_id=fence["delivery_id"], kind="useful_action")
+        self.assertEqual((is_error, record["credit_awarded"]), (False, 0))
+        self.assertFalse(self.inbox("reconcile", project="demo")[1])
+
+    def test_inbox_enqueue_is_refused_while_intake_is_disabled(self) -> None:
+        self.set_intake(False)
+        refused, is_error = self.inbox("enqueue", **self.INBOX, event_id="e1", request_id="r1", message="hello")
+        self.assertTrue(is_error)
+        self.assertEqual(refused["reason"], "background_delegation_disabled")
+        status, is_error = self.inbox("status")
+        self.assertEqual((is_error, status["items"]), (False, []))
+
+
+
+class BackgroundLaunchRecoveryTests(BackgroundServerCase):
+    """R1 blocker 2: a queued, unclaimed job is relaunched on retry and on reconcile."""
+
+    def test_failed_launch_is_retried_by_an_idempotent_resubmit(self) -> None:
+        attempts: list[str] = []
+
+        def flaky(job_id: str, profile: str) -> int:
+            attempts.append(job_id)
+            if len(attempts) == 1:
+                raise OSError("spawn failed")
+            return 4242
+        self.server.job_launcher = flaky
+        request = {"task_class": "research", "prompt": "x", "background": True, "project": "demo",
+                   "request_key": "retry-me"}
+        first, is_error = self.call("pitloop_delegate", request)
+        self.assertFalse(is_error, first)
+        self.assertEqual((first["state"], first["created"], first["worker_launched"]), ("queued", True, False))
+        self.assertIn("spawn failed", first["worker_launch_error"])
+        again, is_error = self.call("pitloop_delegate", request)
+        self.assertFalse(is_error, again)
+        self.assertEqual((again["job_id"], again["created"], again["worker_launched"]),
+                         (first["job_id"], False, True))
+        self.assertEqual(attempts, [first["job_id"], first["job_id"]])
+
+    def test_reconcile_launches_a_job_left_queued_by_a_crash_before_launch(self) -> None:
+        from ocx.delegate_jobs import DelegationJobs
+        from ocx.schema import OcxConfig
+
+        jobs = DelegationJobs(self.db, profile="", config=OcxConfig(background_delegation_enabled=True))
+        # A crash between the durable submit and the launch: the job exists, no worker was started.
+        orphan = jobs.submit_job(project="demo", request_key="orphan", payload={"task_class": "research"},
+                                 owner_session="planner-1")
+        running = jobs.submit_job(project="demo", request_key="running", payload={"task_class": "research"},
+                                  owner_session="planner-2")
+        jobs.claim_job(job_id=running["job_id"], worker_pid=os.getpid())
+        report, is_error = self.call("pitloop_delegate_reconcile", {})
+        self.assertFalse(is_error, report)
+        self.assertEqual(self.launched, [(orphan["job_id"], "")])
+        self.assertEqual(report["launched"], [orphan["job_id"]])
+        self.assertEqual(jobs.get_status(orphan["job_id"])["state"], "queued")  # only a worker's claim starts it
+        self.set_intake(False)
+        report, _ = self.call("pitloop_delegate_reconcile", {})
+        self.assertEqual((report["launched"], len(self.launched)), ([], 1))  # disabled intake starts nothing new
+
+
+class CrossProfileJobTests(McpTestCase):
+    """R1 blocker 1: job follow-ups select the profile that owns the job handle."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tree_a = self.tmp / "trees" / "alpha"
+        self.tree_b = self.tmp / "trees" / "beta"
+        for tree in (self.tree_a, self.tree_b):
+            tree.mkdir(parents=True)
+        registry = self.tmp / "profiles.toml"
+        registry.write_text(f'[profiles.alpha]\nmatch_paths = ["{self.tree_a}"]\n'
+                            f'[profiles.beta]\nmatch_paths = ["{self.tree_b}"]\n', encoding="utf-8")
+        os.environ["PITLOOP_PROFILES_PATH"] = str(registry)
+        Path(os.environ["OCX_CONFIG_PATH"]).write_text(
+            json.dumps({"defaults": {"background_delegation_enabled": True}}), encoding="utf-8")
+        self.launched: list[tuple[str, str]] = []
+
+    def unpinned(self, **options) -> PitloopMcpServer:
+        return PitloopMcpServer(skills_dir=self.tmp / "no-global-skills",
+                                job_launcher=lambda job_id, profile: self.launched.append((job_id, profile)) or 1,
+                                **options)
+
+    def submit(self, server: PitloopMcpServer, tree: Path, key: str) -> dict:
+        payload, is_error = self.call("pitloop_delegate", {"task_class": "research", "prompt": "x",
+                                                           "background": True, "cwd": str(tree),
+                                                           "request_key": key}, server)
+        self.assertFalse(is_error, payload)
+        return payload
+
+    def test_status_cancel_and_reconcile_follow_the_job_profile(self) -> None:
+        server = self.unpinned()
+        job = self.submit(server, self.tree_b, "beta-job")
+        self.assertTrue(job["job_id"].startswith("job:beta:"))
+        self.assertEqual(self.launched, [(job["job_id"], "beta")])
+        beta_db = Path(os.environ["HOME"]) / ".local" / "share" / "pitloop" / "profiles" / "beta" / "pitloop.db"
+        self.assertTrue(beta_db.is_file())
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": job["job_id"]}, server)
+        self.assertFalse(is_error, status)  # the server cwd matches no profile; the handle names beta
+        self.assertEqual((status["profile"], status["state"]), ("beta", "queued"))
+        report, is_error = self.call("pitloop_delegate_reconcile", {"profile": "beta"}, server)
+        self.assertFalse(is_error, report)
+        self.assertEqual(report["launched"], [job["job_id"]])
+        cancelled, is_error = self.call("pitloop_delegate_cancel", {"job_id": job["job_id"]}, server)
+        self.assertFalse(is_error, cancelled)
+        self.assertEqual((cancelled["profile"], cancelled["state"]), ("beta", "cancelled"))
+
+    def test_a_pinned_server_never_crosses_into_another_profile(self) -> None:
+        beta_job = self.submit(self.unpinned(), self.tree_b, "beta-job")
+        loose_job = self.submit(self.unpinned(), self.tmp, "no-profile-job")
+        self.assertTrue(loose_job["job_id"].startswith("job:-:"))
+        pinned = self.unpinned(workspace_profile="alpha")
+        for name, arguments in (("pitloop_delegate_status", {"job_id": beta_job["job_id"]}),
+                                ("pitloop_delegate_cancel", {"job_id": beta_job["job_id"]}),
+                                ("pitloop_delegate_status", {"job_id": loose_job["job_id"]}),
+                                ("pitloop_delegate_reconcile", {"profile": "beta"})):
+            payload, is_error = self.call(name, arguments, pinned)
+            self.assertTrue(is_error, (name, payload))
+            self.assertIn("pinned to profile 'alpha'", payload["error"])
+        status, _ = self.call("pitloop_delegate_status", {"job_id": beta_job["job_id"]}, self.unpinned())
+        self.assertEqual(status["state"], "queued")  # the refused cancel changed nothing
+        alpha_job = self.submit(pinned, self.tree_b, "alpha-job")  # pinned: the cwd cannot pick beta
+        self.assertTrue(alpha_job["job_id"].startswith("job:alpha:"))
+        status, is_error = self.call("pitloop_delegate_status", {"job_id": alpha_job["job_id"]}, pinned)
+        self.assertEqual((is_error, status["profile"]), (False, "alpha"))
+
+    def test_an_invalid_job_handle_is_a_tool_error(self) -> None:
+        payload, is_error = self.call("pitloop_delegate_status", {"job_id": "job:bad handle"}, self.unpinned())
+        self.assertTrue(is_error)
+        self.assertIn("invalid_job_handle", payload["error"])
 
 
 if __name__ == "__main__":

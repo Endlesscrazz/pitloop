@@ -33,6 +33,12 @@ from ocx.sandbox_browser import attach_sandbox_browser_note
 from ocx.state_machine import TaskStateMachine
 from ocx.tokens import sync_token_logs
 from tests._isolation import IsolatedTestCase
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 def _encode_varint(val: int) -> bytes:
   out = bytearray()
   v = int(val)
@@ -317,7 +323,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
       self.assertEqual(cx_parsed["mcp_servers"]["env-srv"]["env"], {"API_TOKEN": "tok-1"})
       doc1 = run_harness_doctor(
         home_dir=home, agents_dir=agents_dir,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None,
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None,
       )
       self.assertTrue(doc1["healthy"], doc1["summary"])
       mcp_path.write_text(json.dumps({
@@ -326,17 +332,17 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
           "env-srv": {"type": "stdio", "command": "/usr/bin/python3", "args": ["-c", "pass"], "env": {"API_TOKEN": "tok-2"}},
         }
       }), encoding="utf-8")
-      doc_drift = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'ocx2' else None)
+      doc_drift = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'pitloop' else None)
       self.assertFalse(doc_drift["healthy"])
       self.assertFalse(doc_drift["harnesses"]["codex"]["mcp_parity_ok"])
       sync_harnesses(home_dir=home, agents_dir=agents_dir)
-      doc_fixed = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'ocx2' else None)
+      doc_fixed = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'pitloop' else None)
       self.assertTrue(doc_fixed["healthy"], doc_fixed["summary"])
       self.assertIn("https://v2.example.invalid/mcp", (home / ".codex" / "config.toml").read_text(encoding="utf-8"))
       self.assertIn("https://v2.example.invalid/mcp", (home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
       self.assertIn("https://v2.example.invalid/mcp", (home / ".claude.json").read_text(encoding="utf-8"))
       gd.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'decision': 'allow'}))\n", encoding="utf-8")
-      doc_weak = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'ocx2' else None)
+      doc_weak = run_harness_doctor(home_dir=home, agents_dir=agents_dir, which_fn=lambda name: '/usr/bin/true' if name == 'pitloop' else None)
       self.assertFalse(doc_weak["healthy"])
       self.assertFalse(doc_weak["harnesses"]["agy"]["guardrail_probe_ok"])
   def test_module_7c_wal_unfinished_steps_gemini_replay_malformed_isolation_custom_route_and_sha_calibration(self) -> None:
@@ -619,7 +625,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
       sync_harnesses(home_dir=hdir, agents_dir=adir)
       parsed_toml = _tomllib.loads((hdir / ".codex" / "config.toml").read_text(encoding="utf-8"))
       self.assertEqual(parsed_toml["mcp_servers"]["demo"]["args"], ["-c", "print('a\\nb')"])
-      doc_good = run_harness_doctor(home_dir=hdir, agents_dir=adir, which_fn=lambda n: "/usr/bin/true" if n == "ocx2" else None)
+      doc_good = run_harness_doctor(home_dir=hdir, agents_dir=adir, which_fn=lambda n: "/usr/bin/true" if n == "pitloop" else None)
       self.assertTrue(doc_good["healthy"], doc_good["summary"])
       (hdir / ".codex" / "hooks.json").write_text(json.dumps({
         "hooks": {
@@ -630,7 +636,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
           "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "/usr/bin/true"}]}],
         }
       }), encoding="utf-8")
-      doc_broken_hook = run_harness_doctor(home_dir=hdir, agents_dir=adir, which_fn=lambda n: "/usr/bin/true" if n == "ocx2" else None)
+      doc_broken_hook = run_harness_doctor(home_dir=hdir, agents_dir=adir, which_fn=lambda n: "/usr/bin/true" if n == "pitloop" else None)
       self.assertFalse(doc_broken_hook["healthy"])
       self.assertFalse(doc_broken_hook["harnesses"]["codex"]["guardrail_probe_ok"])
       g_logs = root / "glogs"
@@ -731,7 +737,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
     def doctor(home: Path, agents: Path) -> dict:
       return run_harness_doctor(
         home_dir=home, agents_dir=agents,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None,
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None,
       )
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -1141,7 +1147,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
     def doctor(home: Path, agents: Path, *, live_mcp: bool = False) -> dict:
       return run_harness_doctor(
         home_dir=home, agents_dir=agents, harnesses=("claude",), live_mcp=live_mcp,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None,
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None,
       )
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -1424,7 +1430,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
     def doctor(*, live_mcp: bool = False) -> dict:
       return run_harness_doctor(
         home_dir=home, agents_dir=agents, harnesses=("claude",), live_mcp=live_mcp,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None,
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None,
       )
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -1777,7 +1783,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
       (agents / "AGENTS.md").write_text("# Shared contract\n", encoding="utf-8")
       (agents / "hooks/guardrail_dispatch.py").write_text(_realistic_guard_script(), encoding="utf-8")
       (agents / "hooks/ocx_hook_bridge.py").write_text("print('{}')\n", encoding="utf-8")
-    which = lambda name: "/usr/bin/true" if name == "ocx2" else None
+    which = lambda name: "/usr/bin/true" if name == "pitloop" else None
     keys = ("tp_approved_merged", "tn_blocked_failed", "fp_approved_failed", "fn_blocked_merged")
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -2083,7 +2089,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
         self.assertNotIn("/missing/guardrail_dispatch.py", path.read_text())
         self.assertIn("keep-me", path.read_text())
       report = run_harness_doctor(home_dir=home, agents_dir=agents,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None)
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None)
       self.assertIs(report["healthy"], True, report["checks"])
   def test_r4_round10_all_6_astra_and_session_close_edge_cases(self) -> None:
     from ocx.backends import HerdrBackend
@@ -2331,7 +2337,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
         "env_http_headers": {"X-Key": "KEY"}, "http_headers": {"X-Static": "1"}})
       def doctor():
         return run_harness_doctor(home_dir=home, agents_dir=agents,
-          which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None)
+          which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None)
       report = doctor()
       self.assertTrue(report["healthy"], report["checks"])
       for harness in ("claude", "codex", "agy"):
@@ -2427,7 +2433,7 @@ class Phase7UniversalHarnessTests(IsolatedTestCase):
         self.assertEqual(compile_mcp_entry_for_harness(harness, spec), expected)
         self.assertEqual(json.loads((home / path).read_text())["mcpServers"]["api"], expected)
       doctor = lambda: run_harness_doctor(home_dir=home, agents_dir=agents,
-        which_fn=lambda name: "/usr/bin/true" if name == "ocx2" else None)
+        which_fn=lambda name: "/usr/bin/true" if name == "pitloop" else None)
       self.assertTrue(doctor()["healthy"])
       config = home / ".claude.json"
       doc = json.loads(config.read_text())

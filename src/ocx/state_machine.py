@@ -17,9 +17,11 @@ from .harnesses import HARNESS_NAME_RE, is_canonical_harness
 from .reconciler import STATE_PRIORITY, state_snapshot_lock, write_state_atomic
 from .admission import FAILED, PUBLISHED, set_evidence_state, supersede_task_evidence
 from .schema import (
-    ALLOWED_TRANSITIONS, LIFECYCLE_TO_UI_STATE, SQLITE_DDL, STATE_VERSION,
+    ALLOWED_TRANSITIONS, LEDGER_TABLES_DDL, LIFECYCLE_TO_UI_STATE, STATE_VERSION,
     GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
-    TaskEventRecord, TaskSnapshot, ensure_admission_schema, ensure_runtime_bindings_schema,
+    TaskEventRecord, TaskSnapshot, admission_schema_is_current, apply_ledger_pragmas, assert_database_not_retired,
+    ddl_transaction, ensure_admission_schema, ensure_runtime_bindings_schema, execute_ddl_script,
+    schema_is_current,
 )
 
 
@@ -488,7 +490,8 @@ def set_planner_wait(
     now_iso: str | None = None,
 ) -> None:
     """Upsert one waiting-planner row keyed by pane; creates the table when missing."""
-    connection.execute(_PLANNER_WAITS_DDL)
+    with ddl_transaction(connection):
+        connection.execute(_PLANNER_WAITS_DDL)
     connection.execute(
         """
         INSERT INTO planner_waits (pane_id, session, planner_name, project, harness, reason, updated_at)
@@ -672,20 +675,19 @@ _PLANNER_COLUMNS = ("planner_pane_id", "planner_session")
 def _ensure_planner_columns(connection: sqlite3.Connection) -> bool:
     """Add the planner return-address columns to a legacy tasks table; idempotent, never raises.
 
-    Returns True when both columns exist afterwards. A read-only or locked database simply
-    reports False so callers can carry on without the persisted address.
+    Returns True when both columns exist afterwards. A read-only, locked or retired database
+    simply reports False so callers can carry on without the persisted address.
     """
+    def _missing() -> list[str]:
+        present = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+        return [column for column in _PLANNER_COLUMNS if column not in present]
+
     try:
-        present = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
-        for column in _PLANNER_COLUMNS:
-            if column not in present:
-                try:
+        if _missing():
+            with ddl_transaction(connection):
+                for column in _missing():  # another writer may have added them first
                     connection.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
-                except sqlite3.OperationalError:
-                    # Another writer may have added it first; re-check below.
-                    pass
-        present = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
-        return all(column in present for column in _PLANNER_COLUMNS)
+        return True
     except sqlite3.Error:
         return False
 
@@ -766,17 +768,31 @@ class TaskStateMachine:
             except (ValueError, TypeError):
                 return None
 
-        self.connection.executescript(SQLITE_DDL)
         from .lessons import ensure_task_lessons_schema
-        if not ensure_task_lessons_schema(self.connection):
-            raise sqlite3.OperationalError("Cannot migrate lesson history")
+        # Every column migrated below is in LEDGER_TABLES_DDL or is an admission column, so a
+        # current ledger needs no DDL and takes no write lock; it is still refused when retired.
+        if (schema_is_current(self.connection, LEDGER_TABLES_DDL)
+                and admission_schema_is_current(self.connection)):
+            assert_database_not_retired(self.connection)
+        else:
+            with ddl_transaction(self.connection):
+                execute_ddl_script(self.connection, LEDGER_TABLES_DDL)
+                if not ensure_task_lessons_schema(self.connection):
+                    raise sqlite3.OperationalError("Cannot migrate lesson history")
+                goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
+                if "owner_planner" not in goal_columns:
+                    self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
+                _ensure_planner_columns(self.connection)
+                ensure_admission_schema(self.connection)
+                ensure_runtime_bindings_schema(self.connection)
+                for table in ("critic_reviews", "verifications", "token_turns"):
+                    columns = {row[1] for row in self.connection.execute(f"PRAGMA table_info({table})")}
+                    if "superseded" not in columns:
+                        self.connection.execute(
+                            f"ALTER TABLE {table} ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0"
+                        )
+        apply_ledger_pragmas(self.connection)
         with self.connection:
-            goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
-            if "owner_planner" not in goal_columns:
-                self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
-            _ensure_planner_columns(self.connection)
-            ensure_admission_schema(self.connection)
-            ensure_runtime_bindings_schema(self.connection)
             cuts: dict[tuple[str, str], list[sqlite3.Row]] = {}
             for row in self.connection.execute(
                 "SELECT event_id, project, task_id, created_at FROM task_events WHERE from_state IS NULL"
@@ -797,11 +813,6 @@ class TaskStateMachine:
                 ("verifications", "verification_id", "created_at"),
                 ("token_turns", "turn_key", "ts"),
             ):
-                columns = {row[1] for row in self.connection.execute(f"PRAGMA table_info({table})")}
-                if "superseded" not in columns:
-                    self.connection.execute(
-                        f"ALTER TABLE {table} ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0"
-                    )
                 for (project, task_id), cutoff in cutoffs.items():
                     rows = self.connection.execute(
                         f"SELECT {key}, {timestamp} FROM {table} "

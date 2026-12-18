@@ -315,7 +315,7 @@ class UniversalHookTests(unittest.TestCase):
 
     def test_direct_shunt_keeps_legacy_redirect(self):
         decision = evaluate_pre_tool_use(self.read(), cwd=self.root, harness="claude")
-        self.assertEqual(shlex.split(decision.redirect_command)[0:2], ["ocx2", "bulk-read"])
+        self.assertEqual(shlex.split(decision.redirect_command)[0:2], ["pitloop", "bulk-read"])
 
     def test_argv_preserves_literal_shell_metacharacters(self):
         unusual = self.root / "literal $(name) | file.txt"

@@ -16,6 +16,12 @@ from ocx.backends import (
 )
 from ocx.adapters import ClaudeAdapter
 from ocx.schema import LaunchPlan, TaskContract
+from tests._pitloop_shim import install_pitloop_shim_for_module
+
+
+def setUpModule() -> None:
+    # CI has no installed `pitloop`; the launcher resolver needs a resolvable name (test-only shim).
+    install_pitloop_shim_for_module()
 
 
 def launch_plan(**changes):
@@ -631,7 +637,8 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(outer[:2], ["sh", "-c"])
         inner = shlex.split(outer[2])
         self.assertEqual(inner[:5], ["cd", "/work/dir with space", "&&", "exec", "env"])
-        unset = [token for name in (*HERDR_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION")
+        unset = [token for name in (*HERDR_VARS, "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION",
+                                    "PITLOOP_PLANNER_PANE", "PITLOOP_PLANNER_SESSION")
                  for token in ("-u", name)]
         self.assertEqual(inner[5:5 + len(unset)], unset)
         self.assertEqual(

@@ -307,7 +307,10 @@ class UniversalCliTests(unittest.TestCase):
         self.assertEqual(len(responses), 2)
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "pitloop")
         self.assertEqual({t["name"] for t in responses[1]["result"]["tools"]},
-                         {"pitloop_delegate", "pitloop_dispatch", "pitloop_gate", "pitloop_status"})
+                         {"pitloop_delegate", "pitloop_dispatch", "pitloop_gate", "pitloop_status",
+                          # 16-C P4c: background delegation jobs and the planner pull inbox.
+                          "pitloop_delegate_status", "pitloop_delegate_cancel", "pitloop_delegate_reconcile",
+                          "pitloop_planner_delivery"})
 
     def test_mcp_forwards_paths(self):
         with patch("ocx.mcp_server.isolate_stdio") as streams, patch("ocx.mcp_server.PitloopMcpServer") as server:

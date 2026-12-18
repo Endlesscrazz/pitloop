@@ -72,7 +72,7 @@ class ShuntTests(unittest.TestCase):
         self.assertIn("offset/limit", decision.reason)
         self.assertIn("understanding", decision.reason)
         self.assertEqual(shlex.split(decision.redirect_command), [
-            "ocx2", "bulk-read", "--question", "<your question>", "--paths", str(self.large)])
+            "pitloop", "bulk-read", "--question", "<your question>", "--paths", str(self.large)])
 
     def test_targeted_reads_always_pass_including_offset_zero(self):
         for targeting in ({"offset": 0}, {"offset": 100}, {"limit": 10}, {"limit": 0}, {"offset": 1, "limit": 20}):

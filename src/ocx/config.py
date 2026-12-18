@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
 import json
 import math
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 from typing import Any
 
@@ -27,11 +29,274 @@ _MAX_REVIEW_ROUNDS = 5
 
 
 def default_config_path() -> Path:
-    configured = os.environ.get("OCX_CONFIG_PATH")
+    configured = resolve_setting("CONFIG_PATH")
     if configured:
         return Path(configured).expanduser()
     profile = get_active_workspace_profile()
     return profile.config_path if profile is not None else Path.home() / ".config" / "ocx" / "config.json"
+
+
+# ---- Unified PITLOOP_* / OCX_* settings (v1.6 compatibility layer) ----------------------------
+# Each setting has a Pitloop name (PITLOOP_<X>) and a legacy name (OCX_<X>). Rules:
+#   new only   -> use it, no warning.      old only -> use it, one stderr deprecation warning.
+#   equal      -> use it, warn about the legacy name.   unset -> default.
+#   conflicting identity / planner target / policy / path / toggle -> refuse (SettingConflictError)
+#     before any side effect; the message names both variables and never shows a value.
+#   DISABLE_PLANNER_NOTIFY alone is different: safety wins. Either name truthy disables, and one
+#     name can never undo a disable set by the other.
+# Legacy names covered: OCX_CONFIG_PATH OCX_MODELS_PATH OCX_DB_PATH OCX_STATE_PATH OCX_LOGS_DIR OCX_DIAGNOSTICS_PATH
+# OCX_ACTIVE_OVERRIDE_PATH OCX_LOG_DIR OCX_PLANNER_PANE OCX_PLANNER_SESSION OCX_ACTOR OCX_PROJECT OCX_TASK_ID
+# OCX_ROLE OCX_TIER OCX_ATTEMPT_ID OCX_DISABLE_PLANNER_NOTIFY OCX_DISABLE_AUTO_SYNC OCX_DISABLE_HERDR_LABEL_LOOKUP
+# OCX_DISABLE_VERIFY_SLOT OCX_SHUNT_MIN_LINES OCX_CLAUDE_PROJECTS_DIR OCX_CODEX_SESSIONS_DIR OCX_CODEX_SESSIONS_DIRS
+# OCX_GEMINI_DIRS OCX_POOL_TAB OCX_ROLLOVER_STATE_DIR OCX_PORT_OFFSET (the migration inventory tracks these names; keep the list).
+# Every OCX_* environment setting read anywhere in src/ is registered here. Other OCX-looking tokens in src/ are
+# not environment settings: the "OCX_PLANNER_*" prefix glob in docstrings, profile_migration._OCX_OWNED (a dict),
+# profile_migration._PITLOOP_COMMAND (a regex) and cli._PRIMARY_PITLOOP_COMMANDS (a frozenset).
+# "path_list" is a colon-separated list; an explicitly set empty value means the empty list, never "unset".
+_NEW_PREFIX = "PITLOOP_"
+_LEGACY_PREFIX = "OCX_"
+_MIRROR_MARKER = "PITLOOP_SETTINGS_MIRRORED"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+_CASE_INSENSITIVE = frozenset({"ROLE", "TIER"})
+_NOTIFY_DISABLE = "DISABLE_PLANNER_NOTIFY"
+SETTINGS: dict[str, str] = {
+    **{name: "path" for name in (
+        "CONFIG_PATH", "MODELS_PATH", "DB_PATH", "STATE_PATH", "LOGS_DIR", "DIAGNOSTICS_PATH",
+        "ACTIVE_OVERRIDE_PATH", "LOG_DIR", "CLAUDE_PROJECTS_DIR", "CODEX_SESSIONS_DIR", "ROLLOVER_STATE_DIR",
+    )},
+    **{name: "path_list" for name in ("CODEX_SESSIONS_DIRS", "GEMINI_DIRS")},
+    **{name: "identity" for name in (
+        "PLANNER_PANE", "PLANNER_SESSION", "ACTOR", "PROJECT", "TASK_ID", "ROLE", "TIER", "ATTEMPT_ID",
+    )},
+    _NOTIFY_DISABLE: "notify_disable",
+    **{name: "toggle" for name in (
+        "DISABLE_AUTO_SYNC", "DISABLE_HERDR_LABEL_LOOKUP", "DISABLE_VERIFY_SLOT",
+    )},
+    **{name: "policy" for name in ("SHUNT_MIN_LINES", "POOL_TAB", "PORT_OFFSET")},
+}
+_warned_legacy: set[str] = set()
+
+
+class SettingConflictError(ValueError):
+    """PITLOOP_<X> and OCX_<X> are both set to different values; the message never shows a value."""
+
+    def __init__(self, suffix: str) -> None:
+        self.suffix = suffix
+        self.names = (_NEW_PREFIX + suffix, _LEGACY_PREFIX + suffix)
+        super().__init__(
+            f"refusing to continue: {self.names[0]} and {self.names[1]} are both set and differ; "
+            f"unset one of them (values are not shown)"
+        )
+
+
+def reset_legacy_setting_warnings() -> None:
+    """Forget which legacy names already warned (the warning is once per process per name)."""
+    _warned_legacy.clear()
+
+
+def _clean(source: Any, name: str) -> str:
+    return str(source.get(name) or "").strip()
+
+
+def _present(source: Any, suffix: str, name: str) -> bool:
+    """True when `name` is set. A path_list counts as set even when empty (the empty list)."""
+    if SETTINGS[suffix] == "path_list":
+        return source.get(name) is not None
+    return bool(_clean(source, name))
+
+
+def _comparable(suffix: str, value: str) -> str:
+    kind = SETTINGS[suffix]
+    if kind == "path":
+        return os.path.normpath(os.path.expanduser(value))
+    if kind == "path_list":  # per-path normalisation; empty parts are not paths
+        return ":".join(os.path.normpath(os.path.expanduser(part)) for part in value.split(":") if part.strip())
+    if kind == "toggle":
+        lowered = value.lower()
+        return "1" if lowered in _TRUTHY else "0" if lowered in _FALSY else lowered
+    return value.lower() if suffix in _CASE_INSENSITIVE else value
+
+
+def canonical_setting_value(suffix: str, value: str) -> str:
+    """Return "1" or "0" for a recognised toggle spelling (1/true/yes/on, 0/false/no/off), else `value`.
+
+    Legacy readers compare a toggle to the exact string "1", so a legacy or mirrored name must
+    carry the canonical form. Non-toggle settings and unrecognised toggle values pass through.
+    """
+    if SETTINGS.get(suffix) != "toggle":
+        return value
+    lowered = str(value).strip().lower()
+    return "1" if lowered in _TRUTHY else "0" if lowered in _FALSY else value
+
+
+def _is_canonical_toggle(suffix: str, value: str) -> bool:
+    return SETTINGS.get(suffix) == "toggle" and str(value).strip().lower() in (_TRUTHY | _FALSY)
+
+
+def _mirrored_suffixes(source: Any) -> frozenset[str]:
+    return frozenset(part for part in _clean(source, _MIRROR_MARKER).split(",") if part)
+
+
+def _warn_legacy(suffix: str) -> None:
+    name = _LEGACY_PREFIX + suffix
+    if name in _warned_legacy:
+        return
+    _warned_legacy.add(name)
+    print(f"pitloop: warning: {name} is deprecated; use {_NEW_PREFIX + suffix}", file=sys.stderr)
+
+
+def _warn_if_caller_supplied(suffix: str, source: Any) -> None:
+    """Warn once when OCX_<suffix> was supplied by the caller (not filled in by Pitloop itself)."""
+    if _present(source, suffix, _LEGACY_PREFIX + suffix) and not (
+        _present(source, suffix, _NEW_PREFIX + suffix) and suffix in _mirrored_suffixes(source)
+    ):
+        _warn_legacy(suffix)
+
+
+def setting_disabled(suffix: str, env: Mapping[str, str] | None = None, *, warn: bool = True) -> bool:
+    """True when a disable toggle is on (1/true/yes/on).
+
+    DISABLE_PLANNER_NOTIFY is on when EITHER name is truthy and never raises. Every other toggle
+    raises SettingConflictError when its two names disagree. A legacy name warns once on stderr.
+    """
+    source = os.environ if env is None else env
+    if SETTINGS[suffix] == "notify_disable":
+        disabled = any(
+            _clean(source, prefix + suffix).lower() in _TRUTHY for prefix in (_NEW_PREFIX, _LEGACY_PREFIX)
+        )
+    else:
+        disabled = (resolve_setting(suffix, source, warn=False) or "").lower() in _TRUTHY
+    if warn:
+        _warn_if_caller_supplied(suffix, source)
+    return disabled
+
+
+def resolve_setting(suffix: str, env: Mapping[str, str] | None = None, *, warn: bool = True) -> str | None:
+    """Return the value of PITLOOP_<suffix> / OCX_<suffix>, or None when both are unset.
+
+    Raises SettingConflictError when both are set to different values (DISABLE_PLANNER_NOTIFY
+    excepted: any truthy name wins). A legacy name in use warns once on stderr, without its value.
+    """
+    if suffix not in SETTINGS:
+        raise ValueError(f"unknown setting {suffix!r}")
+    source = os.environ if env is None else env
+    new = _clean(source, _NEW_PREFIX + suffix)
+    old = _clean(source, _LEGACY_PREFIX + suffix)
+    new_set = _present(source, suffix, _NEW_PREFIX + suffix)
+    old_set = _present(source, suffix, _LEGACY_PREFIX + suffix)
+    if SETTINGS[suffix] == "notify_disable":
+        result = "1" if setting_disabled(suffix, source, warn=False) else (new or old or None)
+    elif new_set and old_set and _comparable(suffix, new) != _comparable(suffix, old):
+        raise SettingConflictError(suffix)  # the mirror marker silences warnings only, never a conflict
+    elif SETTINGS[suffix] == "path_list":
+        result = new if new_set else old if old_set else None  # "" is the empty list, not unset
+    else:
+        result = new or old or None
+    if warn:
+        _warn_if_caller_supplied(suffix, source)
+    return result
+
+
+def resolve_path_setting(suffix: str, env: Mapping[str, str] | None = None) -> Path | None:
+    value = resolve_setting(suffix, env)
+    return Path(value).expanduser() if value else None
+
+
+def check_settings(env: Mapping[str, str] | None = None) -> None:
+    """Raise SettingConflictError for the first conflicting pair.
+
+    Pure: it reads only `env` (default os.environ) and touches no file, database or process, so
+    every entry point may call it first without causing a side effect itself.
+    """
+    source = os.environ if env is None else env
+    for suffix in SETTINGS:
+        resolve_setting(suffix, source, warn=False)
+
+
+def apply_setting_compat(env: MutableMapping[str, str] | None = None) -> dict[str, str | None]:
+    """Refuse conflicts, warn about caller-supplied legacy names, then mirror for legacy readers.
+
+    Modules that still read only OCX_* then see a PITLOOP_*-only setting, and the legacy name
+    of DISABLE_PLANNER_NOTIFY is forced to "1" when either name disables. PITLOOP_* names are
+    never written, so a process that strips the legacy names starts clean.
+
+    Returns what it changed (name -> previous value or None) so the caller can hand the process
+    environment back with restore_setting_compat once the command is done.
+    """
+    target = os.environ if env is None else env
+    check_settings(target)
+    for suffix in SETTINGS:  # before mirroring hides which names the caller supplied
+        _warn_if_caller_supplied(suffix, target)
+    undo: dict[str, str | None] = {}
+
+    def put(name: str, value: str) -> None:
+        undo.setdefault(name, target.get(name))
+        target[name] = value
+
+    mirrored = set(_mirrored_suffixes(target))
+    for suffix, kind in SETTINGS.items():
+        names = (_NEW_PREFIX + suffix, _LEGACY_PREFIX + suffix)
+        if kind == "notify_disable":
+            if setting_disabled(suffix, target, warn=False) and _clean(target, names[1]) != "1":
+                put(names[1], "1")
+                mirrored.add(suffix)
+        elif kind == "toggle":
+            # Legacy readers test == "1": write the canonical form on the legacy name, also over a
+            # caller-supplied "true"/"off". An unrecognised value is mirrored as it is, never invented.
+            value = resolve_setting(suffix, target, warn=False)  # a conflict was refused above
+            if value is None:
+                continue
+            canonical, legacy_now = canonical_setting_value(suffix, value), _clean(target, names[1])
+            if not legacy_now or (_is_canonical_toggle(suffix, value) and legacy_now != canonical):
+                put(names[1], canonical)
+                if not legacy_now:
+                    mirrored.add(suffix)
+        elif _present(target, suffix, names[0]) and not _present(target, suffix, names[1]):
+            put(names[1], _clean(target, names[0]))  # a path_list "" is mirrored as ""
+            mirrored.add(suffix)
+    if mirrored:
+        put(_MIRROR_MARKER, ",".join(sorted(mirrored)))
+    return undo
+
+
+def restore_setting_compat(undo: Mapping[str, str | None], env: MutableMapping[str, str] | None = None) -> None:
+    """Undo apply_setting_compat, so a later call in the same process never meets a stale mirror."""
+    target = os.environ if env is None else env
+    for name, previous in undo.items():
+        if previous is None:
+            target.pop(name, None)
+        else:
+            target[name] = previous
+
+
+def worker_setting_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Copy `env` so a worker gets every set setting under BOTH names with one resolved value.
+
+    Raises SettingConflictError before anything is launched when a pair conflicts. Names Pitloop
+    filled in are listed in the mirror marker so the worker does not warn about them.
+    """
+    result = {str(name): str(value) for name, value in env.items()}
+    mirrored = set(_mirrored_suffixes(result))
+    for suffix in SETTINGS:
+        value = resolve_setting(suffix, result, warn=False)
+        if value is None:
+            continue
+        value = canonical_setting_value(suffix, value)  # a toggle travels as "1"/"0" for legacy readers
+        for prefix in (_NEW_PREFIX, _LEGACY_PREFIX):
+            current = _clean(result, prefix + suffix)
+            rewrite = (suffix == _NOTIFY_DISABLE and current != value) or (
+                prefix == _LEGACY_PREFIX and _is_canonical_toggle(suffix, current) and current != value
+            )
+            if (not _present(result, suffix, prefix + suffix)) or rewrite:
+                result[prefix + suffix] = value
+                if prefix == _LEGACY_PREFIX:
+                    mirrored.add(suffix)
+        if _present(result, suffix, _LEGACY_PREFIX + suffix):
+            mirrored.add(suffix)
+    if mirrored:
+        result[_MIRROR_MARKER] = ",".join(sorted(mirrored))
+    return result
 
 
 _PROJECT_PORT_KEYS = ("port_range", "port_env_var", "compose_teardown_cmd")
@@ -116,6 +381,21 @@ def _integer(value: Any, label: str, minimum: int, maximum: int | None = None) -
     if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
         bounds = f"{minimum} to {maximum}" if maximum is not None else f"at least {minimum}"
         raise ValueError(f"{label} must be an integer {bounds}")
+
+
+def _background_budget_cap(value: Any) -> float | None:
+    if value is None:
+        return None
+    message = "defaults.background_budget_cap must be a finite non-negative number or null"
+    if type(value) not in (int, float):
+        raise ValueError(message)
+    try:
+        cap = float(value)
+    except OverflowError as error:
+        raise ValueError(message) from error
+    if not math.isfinite(cap) or cap < 0:
+        raise ValueError(message)
+    return cap
 
 
 def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = None) -> None:
@@ -307,6 +587,13 @@ def _parse_config(payload: Any) -> OcxConfig:
     _integer(shunt["max_inline_prompt_bytes"], "shunt.max_inline_prompt_bytes", 0)
     _executor(defaults["executor"], "defaults.executor", merged["harnesses"])
     _integer(defaults["tier"], "defaults.tier", 1, 3)
+    if type(defaults["background_delegation_enabled"]) is not bool:
+        raise ValueError("defaults.background_delegation_enabled must be a boolean")
+    if defaults["profile_recommendation_mode"] not in ("off", "observe"):
+        raise ValueError("defaults.profile_recommendation_mode must be 'off' or 'observe'")
+    for slots_key in ("background_global_slots", "background_owner_slots"):
+        _integer(defaults[slots_key], f"defaults.{slots_key}", 1, 32)
+    background_cap = _background_budget_cap(defaults["background_budget_cap"])
     for pool_key in ("pool_session", "pool_tab"):
         if not isinstance(defaults[pool_key], str):
             raise ValueError(f"defaults.{pool_key} must be a string")
@@ -422,6 +709,11 @@ def _parse_config(payload: Any) -> OcxConfig:
         hooks=HooksSpec(**merged["hooks"]),
         mcp=McpSpec(**merged["mcp"]),
         rollover=rollover, guardrails=guardrails,
+        background_delegation_enabled=defaults["background_delegation_enabled"],
+        profile_recommendation_mode=defaults["profile_recommendation_mode"],
+        background_global_slots=defaults["background_global_slots"],
+        background_owner_slots=defaults["background_owner_slots"],
+        background_budget_cap=background_cap,
     )
 
 
@@ -436,7 +728,7 @@ def load_config(path: Path | None = None) -> OcxConfig:
         raise ValueError(f"Cannot read configuration {source}: {error}") from error
     else:
         cfg = _parse_config(payload)
-    env_models = (os.environ.get("OCX_MODELS_PATH") or "").strip()
+    env_models = resolve_setting("MODELS_PATH") or ""
     models_path: Path | None = None
     if env_models:
         models_path = Path(env_models).expanduser()

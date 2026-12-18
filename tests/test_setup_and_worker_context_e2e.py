@@ -128,12 +128,30 @@ class SetupAndWorkerContextE2E(unittest.TestCase):
         self.assertEqual(received["PITLOOP_WORKER_PURPOSE"], "delegate")
         self.assertEqual(received["PITLOOP_PROFILE"], "personal")
         self.assertEqual(received["PITLOOP_PROFILES_PATH"], str(registry))
-        self.assertEqual({k for k in received if k.startswith("OCX_")}, {"OCX_ROLE"})
+        self.assertEqual({k for k in received if k.startswith("OCX_")},
+                         {"OCX_CONFIG_PATH", "OCX_DB_PATH", "OCX_ROLE", "OCX_ROLLOVER_STATE_DIR"})
+        self.assertEqual({k for k in received if k.startswith("PITLOOP_")},
+                         {"PITLOOP_CONFIG_PATH", "PITLOOP_DB_PATH", "PITLOOP_PROFILE", "PITLOOP_PROFILES_PATH",
+                          "PITLOOP_ROLE", "PITLOOP_ROLLOVER_STATE_DIR", "PITLOOP_SETTINGS_MIRRORED",
+                          "PITLOOP_WORKER_PURPOSE"})
+        self.assertEqual(received["PITLOOP_ROLE"], "delegate")
+        self.assertEqual(received["OCX_DB_PATH"], str(parent_db))
+        self.assertEqual(received["PITLOOP_DB_PATH"], str(parent_db))
+        self.assertEqual(received["OCX_CONFIG_PATH"], str(self.config))
+        self.assertEqual(received["PITLOOP_CONFIG_PATH"], str(self.config))
+        self.assertEqual(received["OCX_ROLLOVER_STATE_DIR"], str(markers))
+        self.assertEqual(received["PITLOOP_ROLLOVER_STATE_DIR"], str(markers))
+        for prefix in ("OCX_", "PITLOOP_"):
+            for suffix in ("TASK_ID", "SESSION_ID", "PROJECT", "TIER", "ATTEMPT_ID",
+                           "PLANNER_PANE", "PLANNER_SESSION"):
+                self.assertNotIn(prefix + suffix, received)
         for key in ("HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_PROJECT_DIR"):
             self.assertNotIn(key, received)
         self.assertEqual(output["large"], {"decision": "allow"})
         self.assertEqual(output["secret"]["decision"], "deny")
         self.assertEqual(parent_db.read_bytes(), before_db)
+        with closing(sqlite3.connect(parent_db)) as db:
+            self.assertEqual(db.execute("SELECT id, status FROM tasks").fetchall(), [("parent-task", "running")])
         self.assertEqual(marker.read_bytes(), before_marker)
         self.assertEqual(list((markers / "sessions").glob("*.json")), [])
         self.assertFalse((markers / "pending").exists())

@@ -23,7 +23,10 @@ from typing import Any
 import uuid
 
 from .dag import _task_walls_overlap
-from .schema import SQLITE_DDL
+from .schema import (
+    LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
+    execute_ddl_script, schema_is_current,
+)
 
 
 def _accepts_candidate(fn: Callable[..., Any]) -> bool:
@@ -209,8 +212,11 @@ _FAILOVER_TABLE_DDL = """CREATE TABLE IF NOT EXISTS loop_failover_checkpoints (
 
 
 def _ensure_failover_table(conn: sqlite3.Connection) -> None:
-    # Single-statement DDL via execute() never commits an open transaction.
-    conn.execute(_FAILOVER_TABLE_DDL)
+    if schema_is_current(conn, _FAILOVER_TABLE_DDL):
+        assert_database_not_retired(conn)
+        return
+    with ddl_transaction(conn):
+        conn.execute(_FAILOVER_TABLE_DDL)
 
 
 # Columns added after loop_runs shipped; migrated in place on older databases.
@@ -224,28 +230,39 @@ def _loop_run_columns(conn: sqlite3.Connection) -> set[str]:
 def _ensure_loop_run_columns(conn: sqlite3.Connection) -> None:
     present = _loop_run_columns(conn)
     if not present or all(name in present for name, _ in _LOOP_RUN_COLUMNS):
+        assert_database_not_retired(conn)
         return
     # Re-check under the write lock: a second connection may have migrated the table
     # between the read above and this point (no "duplicate column name" race).
-    with _write_tx(conn):
+    with ddl_transaction(conn):
         present = _loop_run_columns(conn)
         for name, kind in _LOOP_RUN_COLUMNS:
             if name not in present:
                 conn.execute(f"ALTER TABLE loop_runs ADD COLUMN {name} {kind}")
 
 
-def _ensure_tables(conn: sqlite3.Connection) -> None:
-    _ensure_failover_table(conn)
-    _ensure_loop_run_columns(conn)
-    if conn.in_transaction:
-        return
+def _loop_tables_present(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT COUNT(*) FROM sqlite_master "
         "WHERE type = 'table' AND name IN ('loop_runs', 'loop_breakers')"
     ).fetchone()
-    if row is None or int(row[0]) < 2:
-        conn.executescript(SQLITE_DDL)
+    return row is not None and int(row[0]) >= 2
+
+
+def _ensure_tables(conn: sqlite3.Connection) -> None:
+    nested = conn.in_transaction
+    if (_loop_tables_present(conn) and schema_is_current(conn, _FAILOVER_TABLE_DDL)
+            and {name for name, _ in _LOOP_RUN_COLUMNS} <= _loop_run_columns(conn)):
+        assert_database_not_retired(conn)
+        return
+    with ddl_transaction(conn):
+        _ensure_failover_table(conn)
         _ensure_loop_run_columns(conn)
+        if nested or _loop_tables_present(conn):
+            return
+        execute_ddl_script(conn, LEDGER_TABLES_DDL)
+        _ensure_loop_run_columns(conn)
+    apply_ledger_pragmas(conn)
 
 
 def _fetch_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:

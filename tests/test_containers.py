@@ -1945,5 +1945,67 @@ class ContainerReaperTests(unittest.TestCase):
             self.assertFalse((stopped_stages[0] / CONTAINER_RUNTIME_HOME_REL).exists())
             self.assertTrue(stopped_stages[0].is_dir(), "Nonzero exit preserves recovery stage after confirmed stop")
 
+class ContainerIngestRetiredLedgerTests(unittest.TestCase):
+    """v1.6 DDL guards: container telemetry import must refuse a retired legacy ledger."""
+
+    MARKER = {"migration_id": "mig-1", "target_profile": "work", "retired_at": "2026-12-17T01:11:00Z"}
+
+    @staticmethod
+    def _master(path):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path)) as conn:
+            return conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            ).fetchall()
+
+    def _mount_with_claude_turn(self, root):
+        from ocx.containers import CONTAINER_RUNTIME_HOME_REL
+        mount = root / "mount"
+        logs = mount / CONTAINER_RUNTIME_HOME_REL / ".claude" / "projects" / "p"
+        logs.mkdir(parents=True)
+        (logs / "turn.jsonl").write_text(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-03T12:00:00Z",
+            "cwd": "/workspace",
+            "message": {"id": "mc1", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}},
+        }) + "\n", encoding="utf-8")
+        return mount
+
+    def test_ingest_fails_closed_on_a_retired_wal_ledger_without_mutating_it(self):
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        from pathlib import Path
+        from ocx import schema
+        from ocx.containers import CONTAINER_RUNTIME_HOME_REL, ingest_container_runtime_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "legacy.db"
+            with closing(sqlite3.connect(db_path)) as setup:
+                setup.execute("PRAGMA journal_mode=wal")
+                setup.execute("CREATE TABLE legacy_meta (k TEXT PRIMARY KEY, v TEXT)")
+                setup.commit()
+            idle = sqlite3.connect(db_path)  # pre-opened WAL handle, idle across the retirement
+            self.addCleanup(idle.close)
+            with closing(sqlite3.connect(db_path)) as retirer:
+                retirer.execute("BEGIN IMMEDIATE")
+                schema.write_ledger_retired_marker(retirer, **self.MARKER)
+                retirer.execute("COMMIT")
+            before = self._master(db_path)
+            mount = self._mount_with_claude_turn(root)
+
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                ingest_container_runtime_usage(
+                    mount, project="p", task_id="t", host_worktree=str(root), db_path=db_path)
+            self.assertIn("retired", str(caught.exception))
+            self.assertIn("'work'", str(caught.exception))
+            self.assertEqual(self._master(db_path), before)
+            self.assertNotIn("token_turns", [row[1] for row in before])
+            self.assertFalse(idle.in_transaction)
+            self.assertFalse((mount / CONTAINER_RUNTIME_HOME_REL).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

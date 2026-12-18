@@ -183,7 +183,7 @@ class LearningAndOnboardingE2E(unittest.TestCase):
         self.assertEqual(catchup_json["wave_pulse"][0]["awaiting_review"], 1)
         self.assertEqual(catchup_json["proposed_lessons"], 1)
         self.assertEqual(catchup_json["awaiting_review"][0]["task_id"], "lifecycle")
-        self.git(self.repo, "merge", "--no-ff", "ocx/lifecycle", "-m", "Merge lifecycle")
+        self.git(self.repo, "merge", "--no-ff", "pitloop/lifecycle", "-m", "Merge lifecycle")
         self.cli("clean", "lifecycle", "--into", "main")
         self.assertFalse(worktree.exists())
         self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")

@@ -40,15 +40,16 @@ class CriticGateV2E2ETests(IsolatedTestCase):
         self.config.write_text("{}")
         self.receipt = self.root / "candidate.receipt.json"
         with self.machine() as machine:
-            machine.create_task(build_contract(
+            contract = build_contract(
                 task_id="candidate", project="sample", repo_root=self.repo, worktree=self.repo,
                 goal="Handle input", base_ref="main", base_sha=self.base, tier=2,
                 allowed_paths=("module.py", "evidence/", "auth.py", "tests/"),
                 acceptance_cmd="true", executor="claude",
-            ))
+            )
+            machine.create_task(contract)
             machine.transition_task("sample", "candidate", "running", source="test")
         # The worktree sits on the task's own branch: admission requires branch and HEAD to agree.
-        self.git("checkout", "-b", "ocx/candidate")
+        self.git("checkout", "-b", contract.branch)
         self.change("value = 1\n")
         self.responses = []
         self.calls = []
