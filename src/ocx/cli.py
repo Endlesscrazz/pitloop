@@ -604,6 +604,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("mcp", "Serve Pitloop tools over MCP stdio"),
         ("rollover", "Subagent-aware context rollover leeway tracking and stop evaluation"),
         ("inbox", "Pull, inspect, and reconcile the planner inbox (pull/lease delivery; same service as MCP)"),
+        ("outcomes", "Read-only task outcome scorecard and honest evidence report (never writes the ledger)"),
     ):
         add_kwargs: dict[str, Any] = {"description": help_text}
         if not is_pitloop or name in _PRIMARY_PITLOOP_COMMANDS:
@@ -1061,6 +1062,11 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--repo", action="append", default=None, type=lambda v: Path(v).expanduser(), help="Repository to audit (repeatable; default: current directory)")
             command.add_argument("--stale-lock-sec", type=float, default=300.0, help="Minimum lock age in seconds before it counts as stale (default: 300)")
             command.add_argument("--no-hook-repair", action="store_true", help="Skip drifted-hook audit and repair")
+            command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "outcomes":
+            command.add_argument("--project", help="Filter outcomes to one project")
+            command.add_argument("--evidence-report", action="store_true",
+                                 help="Print the honest evidence report; figures the ledger does not record stay 'unknown'")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "calibrate":
             command.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
@@ -1706,6 +1712,32 @@ def _fresh_goal_dicts(db_path: Path) -> list[dict[str, Any]] | None:
             return [goal.to_dict() for goal in list_goals_from_connection(conn, include_done=False)]
     except sqlite3.Error:
         return None
+
+
+def _outcomes(arguments: argparse.Namespace) -> int:
+    """Read-only outcome scorecard; the ledger is opened mode=ro and a missing one reads as empty."""
+    from .outcomes import evidence_report_from_ledger, summarize_outcomes, collect_outcomes
+
+    if arguments.evidence_report:
+        # The ledger holds no organic-live, destination-merge or human-event counters yet, so
+        # the report states them as unknown instead of inventing them.
+        payload: dict[str, Any] = evidence_report_from_ledger(arguments.db, project=arguments.project)
+    else:
+        rows: list[dict[str, Any]] = []
+        if Path(arguments.db).is_file():
+            with contextlib.closing(sqlite3.connect(
+                f"{Path(arguments.db).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0,
+            )) as conn:
+                rows = collect_outcomes(conn)
+        if arguments.project is not None:
+            rows = [row for row in rows if row.get("project") == arguments.project]
+        payload = summarize_outcomes(rows)
+    if arguments.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    for key, value in payload.items():
+        print(f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value}")
+    return 0
 
 
 def _status(arguments: argparse.Namespace) -> int:
@@ -10028,6 +10060,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return 0
     if arguments.command == "status":
         return _status(arguments)
+    if arguments.command == "outcomes":
+        return _outcomes(arguments)
     if arguments.command == "use":
         return _use(arguments)
     if arguments.command == "stats":
