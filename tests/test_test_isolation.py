@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ocx import cli, hooks, mcp_server, schema
+from ocx import cli, config, hooks, mcp_server, schema
 from ocx.workspace_profiles import WorkspaceProfile, activate_workspace_profile
 from tests import (
     test_critic_gate_v2_e2e as e2e_module,
@@ -329,6 +329,41 @@ class IsolationHelperTests(unittest.TestCase):
             result = self.run_inside(body)
         self.assertEqual(result.errors + result.failures, [])
         self.assertFalse(seen["root"].exists(), "the per-test directory is removed")
+
+    def test_every_config_setting_is_stripped_or_redirected_under_both_prefixes(self):
+        """Every PITLOOP_<k> and OCX_<k> for k in config.SETTINGS is gone or under the test root."""
+        live = {f"{prefix}{key}": f"/live/{prefix}{key}" for key in config.SETTINGS for prefix in ("PITLOOP_", "OCX_")}
+        seen = {}
+
+        def body(case):
+            root = case.isolation.root
+            seen["root"] = root
+            for key in config.SETTINGS:
+                for prefix in ("PITLOOP_", "OCX_"):
+                    value = os.environ.get(f"{prefix}{key}")
+                    case.assertTrue(value is None or Path(value).is_relative_to(root), f"{prefix}{key}={value}")
+                    if value is not None:
+                        case.assertNotIn("/live/", value)
+            config.check_settings()  # never a SettingConflictError between the two prefixes
+            for key in config.SETTINGS:  # nothing live is readable through the unified lookup either
+                resolved = config.resolve_setting(key)
+                case.assertTrue(not resolved or "/live/" not in resolved, key)
+
+        with mock.patch.dict(os.environ, live):
+            result = self.run_inside(body)
+        self.assertEqual(result.errors + result.failures, [], result.errors + result.failures)
+
+    def test_a_setting_added_later_is_isolated_without_editing_the_helper(self):
+        live = {"PITLOOP_FUTURE_THING": "/live/a", "OCX_FUTURE_THING": "/live/b"}
+
+        def body(case):
+            for name in live:
+                case.assertNotIn(name, os.environ, name)
+            config.check_settings()
+
+        with mock.patch.dict(config.SETTINGS, {"FUTURE_THING": "path"}), mock.patch.dict(os.environ, live):
+            result = self.run_inside(body)
+        self.assertEqual(result.errors + result.failures, [], result.errors + result.failures)
 
     def test_environment_is_restored_after_each_test(self):
         before = dict(os.environ)

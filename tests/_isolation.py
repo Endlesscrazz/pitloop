@@ -27,20 +27,51 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from ocx import hooks, schema
+from ocx import config, hooks, schema
 
-# Every variable that can name the planner pane to wake (or the pane we run in).
+SETTING_PREFIXES = ("PITLOOP_", "OCX_")
+
+
+def setting_env_names() -> tuple[str, ...]:
+    """Every `PITLOOP_<k>` and `OCX_<k>` name for each k in `config.SETTINGS`, read at call time.
+
+    A setting added to `config.SETTINGS` later is isolated with no edit here.
+    """
+    return tuple(f"{prefix}{key}" for key in config.SETTINGS for prefix in SETTING_PREFIXES)
+
+
+# Every variable that can name the planner pane to wake (or the pane we run in). The `OCX_PLANNER_*`
+# names are also covered by `setting_env_names()`; they stay listed for importers of this tuple.
 LIVE_ADDRESS_VARS = (
     "HERDR_PANE_ID", "HERDR_SESSION", "OCX_PLANNER_PANE", "OCX_PLANNER_SESSION", "TMUX_PANE", "TMUX",
 )
 # Herdr socket variables: they let helper code talk to a live Herdr server directly.
 HERDR_SOCKET_VARS = ("HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID")
-# Removed so a test starts with notifications enabled and no ambient profile/database.
+# Removed so a test starts with no ambient profile. Notification toggles and the database path are
+# `config.SETTINGS` names and are stripped through `setting_env_names()`; they stay listed here for
+# importers of this tuple.
 OTHER_STRIPPED_VARS = ("OCX_DISABLE_PLANNER_NOTIFY", "PITLOOP_PROFILE", "OCX_DB_PATH")
+# `config.SETTINGS` path settings that are redirected under the per-test root (suffix -> relative path).
+# The legacy `OCX_` name is set; the `PITLOOP_` twin is stripped, so the pair never conflicts.
+_ISOLATED_SETTING_PATHS = {
+    "STATE_PATH": "state.json",
+    "CONFIG_PATH": "ocx-config.json",
+    "MODELS_PATH": "models.toml",
+    "LOGS_DIR": "logs",
+    "DIAGNOSTICS_PATH": "diagnostics.jsonl",
+}
+# Path names outside `config.SETTINGS` that are redirected under the per-test root.
+_ISOLATED_OTHER_PATHS = {
+    "XDG_CONFIG_HOME": "xdg-config",
+    "XDG_DATA_HOME": "xdg-data",
+    "XDG_CACHE_HOME": "xdg-cache",
+    "PITLOOP_PROFILES_PATH": "profiles.toml",
+    "HOME": "home",
+}
+assert all(key in config.SETTINGS for key in _ISOLATED_SETTING_PATHS), "isolated setting left config.SETTINGS"
 # Variables that name live state; each one is pointed at the per-test temporary directory.
 ISOLATED_PATH_VARS = (
-    "OCX_STATE_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "OCX_CONFIG_PATH",
-    "OCX_MODELS_PATH", "PITLOOP_PROFILES_PATH", "OCX_LOGS_DIR", "OCX_DIAGNOSTICS_PATH", "HOME",
+    *(f"OCX_{key}" for key in _ISOLATED_SETTING_PATHS), *_ISOLATED_OTHER_PATHS,
 )
 QUEUE_FILENAME = hooks._PENDING_PING_FILENAME
 
@@ -88,18 +119,14 @@ class OutboundTransportViolation(Exception):
 
 
 def isolated_path_env(root: Path) -> dict[str, str]:
-    """Map each live-state variable to a location under `root`."""
+    """Map each live-state variable to a location under `root`.
+
+    Apply it AFTER stripping `setting_env_names()`: every `PITLOOP_<k>` twin is then absent, so none
+    of these `OCX_<k>` values can conflict with an ambient name.
+    """
     return {
-        "OCX_STATE_PATH": str(root / "state.json"),
-        "XDG_CONFIG_HOME": str(root / "xdg-config"),
-        "XDG_DATA_HOME": str(root / "xdg-data"),
-        "XDG_CACHE_HOME": str(root / "xdg-cache"),
-        "OCX_CONFIG_PATH": str(root / "ocx-config.json"),
-        "OCX_MODELS_PATH": str(root / "models.toml"),
-        "PITLOOP_PROFILES_PATH": str(root / "profiles.toml"),
-        "OCX_LOGS_DIR": str(root / "logs"),
-        "OCX_DIAGNOSTICS_PATH": str(root / "diagnostics.jsonl"),
-        "HOME": str(root / "home"),
+        **{f"OCX_{key}": str(root / name) for key, name in _ISOLATED_SETTING_PATHS.items()},
+        **{name: str(root / relative) for name, relative in _ISOLATED_OTHER_PATHS.items()},
     }
 
 
@@ -246,11 +273,13 @@ class NotifyIsolation:
     def __enter__(self) -> "NotifyIsolation":
         for name in ("home", "xdg-config", "xdg-data", "xdg-cache", "logs"):
             (self.root / name).mkdir()
-        env = mock.patch.dict(os.environ, isolated_path_env(self.root))
+        env = mock.patch.dict(os.environ)
         env.start()
         self._patches.append(env)
-        for name in (*LIVE_ADDRESS_VARS, *HERDR_SOCKET_VARS, *OTHER_STRIPPED_VARS):
+        # Strip first, then redirect: no ambient `PITLOOP_<k>` / `OCX_<k>` value survives or conflicts.
+        for name in (*setting_env_names(), *LIVE_ADDRESS_VARS, *HERDR_SOCKET_VARS, *OTHER_STRIPPED_VARS):
             os.environ.pop(name, None)
+        os.environ.update(isolated_path_env(self.root))
         transport = self.transport
         # Only `ocx.hooks` sees the spy. Patching the real `subprocess` module would also break
         # identity checks elsewhere (for example `runner is subprocess.run` in the in-place backend).

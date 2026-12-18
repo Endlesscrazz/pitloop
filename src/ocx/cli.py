@@ -390,15 +390,20 @@ def _persist_planner_owner(
     return saved
 
 
-def _notify_review_verdict(task: Any, report: Any, to_state: str) -> None:
-    """Wake the owning planner with the review verdict; fail-open."""
+def _notify_review_verdict(
+    task: Any, report: Any, to_state: str, *, db_path: Path | None = None,
+) -> None:
+    """Wake the owning planner with the review verdict; fail-open.
+
+    `db_path` is the ledger the command opened; the worker-binding check reads it, not the default.
+    """
     try:
         pane, session = resolve_review_planner(task)
         notify_planner_review_verdict(
             project=task.project, task_id=task.task_id, round_num=report.round_num,
             verdict=report.verdict, blockers=len(report.blockers), notes=len(report.notes),
             to_state=to_state, planner_pane=pane, planner_session=session,
-            current_pane=current_pane_from_env(),
+            current_pane=current_pane_from_env(), db_path=db_path,
         )
     except Exception:
         pass
@@ -5453,7 +5458,7 @@ def _review(arguments: argparse.Namespace) -> int:
             print(f"  [note]    {loc} · {item.title}")
     if report.verdict == "approve" and not gate_passed and not arguments.json:
         print(f"  [admission] refused: {admission.get('reason')}", file=sys.stderr)
-    _notify_review_verdict(updated, report, updated.state)
+    _notify_review_verdict(updated, report, updated.state, db_path=arguments.db)
     return 0 if gate_passed else 1
 
 def _parse_expires_at(raw: str | None) -> str | None:
