@@ -26,7 +26,8 @@ from ocx import cli, mcp_server
 from ocx.active_override import ActiveOverride, save_active_override
 from ocx.backends import InPlaceBackend
 from ocx.config import load_config
-from ocx.harnesses import build_registry, resolve_model_for_harness
+from ocx.adapters import get_adapter
+from ocx.harnesses import build_registry, model_compatible_with_harness, resolve_model_for_harness, resolve_profile_model
 from ocx.routing_policy import pair_opposite_critic
 from ocx.schema import BackendHandle, CriticReport
 from tests._pitloop_shim import install_pitloop_shim_for_module
@@ -462,6 +463,58 @@ class RunAdoptionTests(CliAdoptionCase):
         code, data, err, plans, _ = self.run_real("run-auto-override", "--executor", "auto")
         self.assertEqual((plans[0].executor, plans[0].model), ("codex", "gpt-6.1-sol"))
 
+    def _exec_only(self, harness: str, model: str | None = None) -> ActiveOverride:
+        return ActiveOverride(
+            executor=harness, executor_model=model, updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def test_r2_b1_explicit_auto_override_switch_never_leaks_foreign_stored_model(self) -> None:
+        for pool in (False, True):
+            with self.subTest(pool=pool):
+                task_id = f"auto-switch-{'pool' if pool else 'direct'}"
+                self.clear_override()
+                self.cut(task_id, "--executor", "claude", "--model", "claude-opus-5-5")
+                self.set_override(self._exec_only("codex"))
+                code, data, err, plans, argvs = self.run_real(task_id, "--executor", "auto", pool=pool)
+                self.assertEqual(code, 0, err)
+                if pool:
+                    child = argvs[0]
+                    self.assertEqual(child[child.index("--executor") + 1], "codex")
+                    self.assertNotIn("claude-opus-5-5", child)
+                else:
+                    self.assertEqual(plans[0].executor, "codex")
+                    self.assertNotEqual(plans[0].model, "claude-opus-5-5")
+                    self.assertNotIn("claude", plans[0].model)
+
+    def test_r2_b2_enforced_override_model_beats_profile_even_when_equal_to_stored(self) -> None:
+        self.clear_override()
+        self.cut("prov-1", "--executor", "claude", "--model", "claude-opus-5-5")
+        self.set_override(self._exec_only("claude", "claude-opus-5-5"))
+        for flags in (("--executor", "codex", "--profile", "cheap"), ("--profile", "cheap")):
+            with self.subTest(flags=flags):
+                code, data, err, plans, _ = self.run_real("prov-1", *flags)
+                self.assertEqual(code, 0, err)
+                self.assertEqual((plans[0].executor, plans[0].model), ("claude", "claude-opus-5-5"))
+        # No override: --profile still beats the stored model (v1.6.0).
+        self.clear_override()
+        code, data, err, plans, _ = self.run_real("prov-1", "--profile", "cheap")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((plans[0].executor, plans[0].model), ("claude", "claude-haiku-5-5"))
+
+    def test_cut_profile_never_beats_override_model(self) -> None:
+        self.set_override(self._exec_only("claude", "claude-opus-5-5"))
+        for flags in (("--profile", "cheap"), ("--executor", "codex", "--profile", "cheap")):
+            with self.subTest(flags=flags):
+                data, _ = self.cut(f"cutprof-{len(flags)}", *flags)
+                self.assertEqual((data["task"]["executor"], data["task"]["model"]), ("claude", "claude-opus-5-5"))
+
+    def test_cut_profile_applies_when_override_has_no_model(self) -> None:
+        self.set_override(self._exec_only("claude"))
+        for flags in (("--profile", "cheap"), ("--executor", "codex", "--profile", "cheap")):
+            with self.subTest(flags=flags):
+                data, _ = self.cut(f"cutprof-nomodel-{len(flags)}", *flags)
+                self.assertEqual((data["task"]["executor"], data["task"]["model"]), ("claude", "claude-haiku-5-5"))
+
     def test_run_no_override_keeps_v160_behavior(self) -> None:
         self.cut("run-plain", "--executor", "claude", "--model", "claude-opus-5-5")
         code, data, err, plans, _ = self.run_real("run-plain")
@@ -716,6 +769,11 @@ class McpAdoptionCase(McpTestCase):
     def events(self, task_id: str) -> list[str]:
         return [r[0] for r in self.rows("SELECT source FROM task_events WHERE task_id = ? ORDER BY event_id", (task_id,))]
 
+    def clear_override(self) -> None:
+        if self.override_path.is_dir():
+            self.override_path.rmdir()
+        self.override_path.unlink(missing_ok=True)
+
     def dispatch(self, repo: Path, task_id: str, **extra: object) -> tuple[dict, bool]:
         args = {
             "task_id": task_id, "repo": str(repo), "goal": "Add a helper module", "allowed_paths": ["src/"],
@@ -740,8 +798,8 @@ class McpAdoptionCase(McpTestCase):
             )
         return mock.patch.object(mcp_server, "run_critic_review", side_effect=critic)
 
-    def gate_ready(self, repo: Path, task_id: str, author: str) -> None:
-        payload, is_error = self.dispatch(repo, task_id, executor=author)
+    def gate_ready(self, repo: Path, task_id: str, author: str, **extra: object) -> None:
+        payload, is_error = self.dispatch(repo, task_id, executor=author, **extra)
         self.assertFalse(is_error, payload)
         self.commit_change(Path(payload["task"]["worktree"]), f"src/{task_id.replace('-', '_')}.py")
 
@@ -750,6 +808,160 @@ GIT_ENV_FOR_MCP = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Test",
     "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
 }
+
+
+class RunClass1MatrixTests(CliAdoptionCase):
+    """Stored x override x --executor x --profile, through the real run (direct plan and --pool child argv)."""
+
+    STORED = {
+        "same": ("claude", "claude-opus-5-5"),
+        "other": ("codex", "gpt-6.1-sol"),
+    }
+    OVERRIDES = ("none", "executor-only", "executor-with-model")
+
+    def launched(self, task_id: str, flags: tuple[str, ...], pool: bool) -> tuple[str, str]:
+        code, _data, err, plans, argvs = self.run_real(task_id, *flags, pool=pool)
+        self.assertEqual(code, 0, err)
+        if pool:
+            child = argvs[0]
+            return child[child.index("--executor") + 1], child[child.index("--model") + 1]
+        return plans[0].executor, plans[0].model
+
+    def expected(self, stored: tuple[str, str], override: str, executor_flag: str, profile: bool):
+        """The exact (harness, model), or None when the executor is chosen by routing."""
+        stored_harness, stored_model = stored
+        cheap = {"claude": resolve_profile_model("claude", "cheap"), "codex": resolve_profile_model("codex", "cheap")}
+        default = {"claude": get_adapter("claude").default_model, "codex": get_adapter("codex").default_model}
+        if override == "executor-with-model":
+            return "claude", "claude-opus-5-5"  # the override model beats --profile and everything stored
+        if override == "executor-only":
+            harness = "claude"  # forced; an explicit conflicting or "auto" executor never changes it
+            if profile:
+                return harness, cheap[harness]
+            return harness, stored_model if stored_harness == harness else default[harness]
+        if executor_flag == "auto":
+            return None
+        harness = "codex" if executor_flag == "explicit" else stored_harness
+        if profile:
+            return harness, cheap[harness]
+        return harness, stored_model if stored_harness == harness else default[harness]
+
+    def test_class_1_full_matrix_direct_and_pool(self) -> None:
+        for stored_name, stored in self.STORED.items():
+            for override in self.OVERRIDES:
+                for executor_flag in ("omitted", "auto", "explicit"):
+                    for profile in (True, False):
+                        for pool in (False, True):
+                            label = (stored_name, override, executor_flag, profile, pool)
+                            with self.subTest(case=label):
+                                self.counter = getattr(self, "counter", 0) + 1
+                                task_id = f"m{self.counter}"
+                                self.clear_override()
+                                self.cut(task_id, "--executor", stored[0], "--model", stored[1])
+                                if override == "executor-only":
+                                    save_active_override(ActiveOverride(
+                                        executor="claude", updated_at=datetime.now(timezone.utc).isoformat()))
+                                elif override == "executor-with-model":
+                                    save_active_override(ActiveOverride(
+                                        executor="claude", executor_model="claude-opus-5-5",
+                                        updated_at=datetime.now(timezone.utc).isoformat()))
+                                flags: tuple[str, ...] = ()
+                                if executor_flag == "auto":
+                                    flags += ("--executor", "auto")
+                                elif executor_flag == "explicit":
+                                    flags += ("--executor", "codex")
+                                if profile:
+                                    flags += ("--profile", "cheap")
+                                harness, model = self.launched(task_id, flags, pool)
+                                want = self.expected(stored, override, executor_flag, profile)
+                                if want is not None:
+                                    self.assertEqual((harness, model), want)
+                                else:  # rerouted: any harness, but never a foreign model
+                                    self.assertTrue(model_compatible_with_harness(harness, model), (harness, model))
+                                    if profile:
+                                        self.assertEqual(model, resolve_profile_model(harness, "cheap"))
+
+
+class EntryInspectionTests(CliAdoptionCase):
+    """Class 3: the override file is inspected at entry, before any early return or refusal."""
+
+    def bad(self, state: str) -> None:
+        write_bad_override(self.override_path, state)
+
+    def seen(self, state: str, err: str, where: str) -> None:
+        self.assertIn(f"active override file is {state}", err, where)
+
+    def test_review_detach_reports_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                task_id = f"det-{state}"
+                self.verified_task(task_id, "claude")
+                self.bad(state)
+                with mock.patch.object(cli.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen:
+                    code, out, err = self.cli("review", task_id, "--detach", "--json")
+                self.assertEqual(code, 0, err)
+                popen.assert_called_once()
+                data = json.loads(out)
+                self.assertTrue(data["detached"])
+                self.assertEqual(data["override_status"], state)
+                self.assertIn(f"active override file is {state}", data["override_problem"])
+                self.seen(state, err, "review --detach")
+
+    def test_review_dry_run_and_refusal_report_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                task_id = f"rdr-{state}"
+                self.verified_task(task_id, "claude")
+                self.bad(state)
+                code, out, err = self.cli("review", task_id, "--dry-run", "--json")
+                self.assertEqual(code, 0, err)
+                self.seen(state, err, "review --dry-run")
+                self.assertEqual(json.loads(out)["override_status"], state)
+                # An early refusal (override reason too short) still names the bad file first.
+                code, _out, err = self.cli("review", task_id, "--override", "short")
+                self.assertNotEqual(code, 0)
+                self.seen(state, err, "review early refusal")
+
+    def test_run_dry_run_reports_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                task_id = f"rdry-{state}"
+                self.cut(task_id, "--executor", "claude")
+                self.bad(state)
+                code, out, err = self.cli("run", task_id, "--dry-run", "--json")
+                self.assertEqual(code, 0, err)
+                self.seen(state, err, "run --dry-run")
+                self.assertEqual(json.loads(out)["override_status"], state)
+                # A refusal before the launch (missing prompt file) also names the bad file.
+                code, _out, err = self.cli("run", task_id, "--prompt-file", str(self.root / "missing.md"))
+                self.assertNotEqual(code, 0)
+                self.seen(state, err, "run early refusal")
+
+    def test_cut_early_refusal_reports_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                self.bad(state)
+                code, _out, err = self.cli(
+                    "cut", f"early-{state}", "--repo", str(self.repo), "--prompt-file", str(self.root / "missing.md"),
+                )
+                self.assertNotEqual(code, 0)
+                self.seen(state, err, "cut early refusal")
+
+    def test_route_early_refusal_reports_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                self.bad(state)
+                code, _out, err = self.cli("route", "--packet", str(self.root / "missing.md"))
+                self.assertNotEqual(code, 0)
+                self.seen(state, err, "route early refusal")
+
+    def test_list_all_profiles_reports_bad_override(self) -> None:
+        for state in BAD_STATES:
+            with self.subTest(state=state):
+                self.bad(state)
+                code, _out, err = self.cli("list", "--all-profiles")
+                self.assertEqual(code, 0, err)
+                self.seen(state, err, "list --all-profiles")
 
 
 class McpDispatchAdoptionTests(McpAdoptionCase):
@@ -890,19 +1102,37 @@ class FindingDMcpTests(McpAdoptionCase):
                     self.assertIn(f"active override file is {state}", payload["override_problem"])
                     self.assertIn(payload["override_problem"], payload["warnings"])
 
-    def test_finding_d_mcp_gate_reports_bad_override(self) -> None:
+    def test_finding_d_mcp_dispatch_refusal_reports_bad_override(self) -> None:
         repo = self.make_repo()
         for state in BAD_STATES:
             with self.subTest(state=state):
-                task_id = f"fd-gate-{state}"
-                self.gate_ready(repo, task_id, "claude")
                 self.bad(state)
-                with self.fake_critic():
-                    payload, is_error = self.call("pitloop_gate", {"task_id": task_id, "run_review": True})
-                self.assertFalse(is_error, payload)
-                self.assertEqual(payload["override_status"], state)
+                payload, is_error = self.dispatch(repo, f"fd-refuse-{state}", executor="no-such-harness")
+                self.assertTrue(is_error, payload)
+                self.assertEqual(payload["override_status"], state, payload)
                 self.assertIn(f"active override file is {state}", payload["override_problem"])
-                self.assertIn(payload["override_problem"], payload["warnings"])
+
+    def test_finding_d_mcp_gate_reports_bad_override(self) -> None:
+        repo = self.make_repo()
+        fail_cmd = f"{sys.executable} -c \"import sys; sys.exit(1)\""
+        cases = (
+            ("verify-only", {}, {}),
+            ("stage1-fails", {"run_review": True}, {"acceptance_cmd": fail_cmd}),
+            ("stage1-passes", {"run_review": True}, {}),
+            ("parallel-review", {"run_review": True, "parallel_review": True}, {}),
+        )
+        for state in BAD_STATES:
+            for label, gate_args, dispatch_args in cases:
+                with self.subTest(state=state, case=label):
+                    task_id = f"fd-gate-{state}-{label}"
+                    self.clear_override()
+                    self.gate_ready(repo, task_id, "claude", **dispatch_args)
+                    self.bad(state)
+                    with self.fake_critic():
+                        payload, _is_error = self.call("pitloop_gate", {"task_id": task_id, **gate_args})
+                    self.assertEqual(payload["override_status"], state, payload)
+                    self.assertIn(f"active override file is {state}", payload["override_problem"])
+                    self.assertEqual(payload["warnings"].count(payload["override_problem"]), 1, payload)
 
     def test_finding_d_mcp_status_reports_bad_override(self) -> None:
         for state in BAD_STATES:
