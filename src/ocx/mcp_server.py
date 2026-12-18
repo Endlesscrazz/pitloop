@@ -2468,19 +2468,22 @@ class PitloopMcpServer:
         }
         if drift_after is not None:
             result["head_drift"] = drift_after
-        self._notify_verdict(updated, critic)
+        self._notify_verdict(updated, critic, db_path=self.db_path)
         return result
 
     @staticmethod
-    def _notify_verdict(task: Any, critic: Any) -> None:
-        """Wake the owning planner with the verdict; fail-open."""
+    def _notify_verdict(task: Any, critic: Any, db_path: Path | None = None) -> None:
+        """Wake the owning planner with the verdict; fail-open.
+
+        `db_path` is the ledger the server opened; the worker-binding check reads it, not the default.
+        """
         try:
             pane, session = resolve_review_planner(task)
             notify_planner_review_verdict(
                 project=task.project, task_id=task.task_id, round_num=critic.round_num,
                 verdict=critic.verdict, blockers=len(critic.blockers), notes=len(critic.notes),
                 to_state=task.state, planner_pane=pane, planner_session=session,
-                current_pane=(os.environ.get("HERDR_PANE_ID") or "").strip(),
+                current_pane=(os.environ.get("HERDR_PANE_ID") or "").strip(), db_path=db_path,
             )
         except Exception as exc:
             _log(f"planner verdict notify failed: {exc}")
