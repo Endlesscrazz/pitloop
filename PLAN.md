@@ -1,6 +1,6 @@
 # Pitloop Roadmap & Delivery Plan
 
-**Current Release:** `v1.4.0` is the stable tag. CI covers Linux and macOS with Python 3.11–3.13 and Node 24.
+**Current Release:** `v1.6.0` is the stable tag. CI covers Linux and macOS with Python 3.11–3.13 and Node 24.
 
 This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
 
@@ -73,32 +73,22 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 
 ---
 
-## Preview on main
+## Shipped (`v1.6.0`)
 
-Releases v1.0–v1.4 shipped. Wave A hardening is complete, including commit-bound admission,
-provider identity, lesson delivery reporting and unattended loop safeguards.
-The [offline demo](examples/cross-harness-demo/) and [capability matrix](docs/CAPABILITIES.md)
-cover B1. The release freeze stays active through B1 and the C1a benchmark audit.
-Keep the package version at 1.4.0 during the freeze.
+- **Control-Plane Governance & State Reliability (`16-A`, `16-B`):** Commit-bound admission (`attempt_id` + `contract_fingerprint`), scoped review-round authorizations (`CP02`), hard round caps, durable launch claims, and runtime bindings (`CP03`, `CP04`).
+- **Durable Background Delegation & Pull/Lease `PlannerInbox` (`16-C`, offline-tested):** Persistent `delegation_jobs` and `planner_delivery_*` tables with lease-based claim/ack/reconcile (`pitloop inbox`) and receipt-evidence-wins settlement (`F2`). Offline tests include an MCP stdio client; live planner trials (`CP11`) remain separately gated.
+- **Pitloop-First Commands, Settings & Reversible Synthetic Migration (`M01`–`M07`):** Public inventory guard (`docs/migrations/v16-ocx-inventory.md`), `pitloop/<task_id>` default branches, `PITLOOP_*` settings with `OCX_*` compatibility warnings, dual-disable and live recipient checks for planner notifications, WAL-aware `pitloop profile migrate` preview/apply/recovery with retired-ledger DDL guards (verified on synthetic homes), and an offline installed-wheel gate (`M07`).
+- **Honest Offline Evidence & Reconciliation (`16-D`):** Read-only `pitloop outcomes --evidence-report --json` (`src/ocx/outcomes.py`) covering request-ID overlap scoring with dependency checks, producer-receipt provider independence, Window 1 diagnosis replay across amendments, and explicit `"unknown"` / `None` reporting for unrecorded metrics.
+- **Verification:** `4,060` Python tests passing in clean `env -i` (`0` live-DB reads across `117` test modules) + `uv build` + offline wheel install gate.
 
-### C1a benchmark audit · 2026-12-13
-
-The draft separates delivery from lesson outcomes and destination integration from independent verification.
-See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility addendum](docs/benchmarks/PILOT-PROTOCOL-ADDENDUM-2026-12-13.md).
-The release freeze continues. Complete the disposable observer rehearsal before any canary or enrollment.
+---
 
 ## Next Milestones
 
-### `v1.5.0` — Release after the freeze
+### `v1.7.0` — Retire OCX (`M08`–`M12`)
 
-Validate the shared learning middleware, tmux backend and release automation before tagging.
-Confirm publication and tap availability before recommending registry installs.
-
-### `v1.6.0` — Background delegation
-
-Prioritize independent work while a delegate runs. Today a held delegate blocks both ping and
-the next delegation on its MCP stream. Keep the [offline control](tests/test_cross_harness_demo.py)
-as a baseline when changing that behavior.
+- Move engine modules from `src/ocx/` to `src/pitloop/` (`M08`), switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
+- Strengthen runtime portability so workflows run identically across `herdr`, `tmux`, and headless modes.
 
 ### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.

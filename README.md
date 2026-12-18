@@ -9,7 +9,7 @@ Support varies by [harness and operation](docs/CAPABILITIES.md).
 Our **target** is ten verified changes for one task's attention.
 
 [![CI](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Endlesscrazz/pitloop/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/stable-v1.4.0-blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/stable-v1.6.0-blue)](https://github.com/Endlesscrazz/pitloop/releases/tag/v1.6.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20%2B%20SQLite)-2ea043.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -112,10 +112,10 @@ Running parallel coding agents breaks in predictable ways. Pitloop enforces the 
 
 ## Stable install and manual tutorial
 
-### 1. Install v1.4.0
+### 1. Install v1.6.0
 
 ```bash
-uv tool install git+https://github.com/Endlesscrazz/pitloop.git@v1.4.0
+uv tool install git+https://github.com/Endlesscrazz/pitloop.git@v1.6.0
 pitloop --help
 ```
 
@@ -172,13 +172,13 @@ pitloop review add-value --project demo
 # After review passes, merge from the main checkout before cleanup.
 cd "$REPO_ROOT"
 git checkout main
-git merge --no-ff ocx/add-value -m "Merge add-value"
+git merge --no-ff pitloop/add-value -m "Merge add-value"
 pitloop clean add-value --project demo --into main
 ```
 
 `verify` checks committed `base..HEAD` changes and requires a clean worktree. Commit your edits before verification.
 Tier 1 skips the AI critic after deterministic verification. Tier 2 allows two review rounds; Tier 3 allows three.
-This v1.4.0 tutorial uses the v1.4.0 default branch, `ocx/<task_id>`. From v1.6, `pitloop cut` defaults to `pitloop/<task_id>`; use the branch name `cut` prints when you merge.
+From v1.6, `pitloop cut` defaults to `pitloop/<task_id>`. Pre-v1.6 tasks keep their `ocx/<task_id>` branch name; use the branch name `cut` prints when you merge.
 A lower configured cap still applies. Tier 2/3 review needs a working critic harness; fix blockers and commit before retrying.
 `clean --into main` verifies merge ancestry. It does not perform the merge.
 
@@ -313,7 +313,7 @@ node --test mod/ocx-mod/hooks/format.test.mjs
 | Doc | What's Inside |
 |---|---|
 | [`SPEC.md`](SPEC.md) | Canonical technical specification, CLI surface, and invariants |
-| [`PLAN.md`](PLAN.md) | Shipped `v1.0.0` → `v1.4.0` changelog and remaining distribution milestones |
+| [`PLAN.md`](PLAN.md) | Shipped `v1.0.0` → `v1.6.0` changelog and remaining milestones |
 | [`docs/benchmarks/METHODOLOGY.md`](docs/benchmarks/METHODOLOGY.md) | Reproducible `S0 → v1.4.0` anonymized benchmark records & CLI queries |
 | [`REVIEW.md`](REVIEW.md) | Base-commit code review contract loaded via `git show <base>:REVIEW.md` |
 | [`docs/architecture-overview.html`](docs/architecture-overview.html) | Interactive standalone visual system blueprint |
