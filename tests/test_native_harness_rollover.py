@@ -768,7 +768,7 @@ class SessionStartInlineBudgetTests(unittest.TestCase):
             self.assertIn(text, banner)
             self.assertIn("## Next three actions", banner)
             self.assertLess(banner.index("## Next three actions"), banner.index("## Extra Context: a.md"))
-            self.assertIn("immediately from `## Next three actions`", banner)
+            self.assertIn("start from `## Next three actions` below", banner)
 
     def test_oversized_handoff_keeps_head_and_tail_with_elision_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -840,7 +840,7 @@ class SessionStartInlineBudgetTests(unittest.TestCase):
                 (root / "a.md").write_text("A" * 9000, encoding="utf-8")
                 banner = self.start(root, ["a.md"], harness=harness)
                 self.assertLessEqual(len(banner), self.CAP)
-                self.assertIn("Resume the in-progress work immediately", banner)
+                self.assertIn("report state and wait; otherwise re-attach listed monitors", banner)
                 self.assertIn(self.NEXT, banner)
 
     def test_pane_clear_nudge_directs_resume_and_names_handoff(self):
@@ -861,7 +861,8 @@ class SessionStartInlineBudgetTests(unittest.TestCase):
         self.assertEqual(len(prompts), 1)
         self.assertIn("codex", prompts[0])
         self.assertIn(handoff, prompts[0])
-        self.assertIn("Resume the in-progress task now", prompts[0])
+        self.assertIn("If `Waiting on user` is `yes`, report state and wait", prompts[0])
+        self.assertIn("re-attach listed monitors", prompts[0])
         self.assertIn("Next three actions", prompts[0])
 
 
@@ -1236,6 +1237,157 @@ class RequestedAtStateTests(unittest.TestCase):
                 json.dumps({"phase": "HANDOFF_REQUESTED", "ts": 500.0}), encoding="utf-8")
             decision = evaluate_rollover_stop("old", context_pct=60, state_dir=state, now_epoch=520.0)
             self.assertEqual((decision.action, decision.requested_at), ("trigger_clear", 500.0))
+
+
+_PERSONAL_TOKENS = ("shreyas", "harry", "energy4life", "e4l", "patil")
+
+
+class ZeroBloatHandoffTests(unittest.TestCase):
+    CLAUSE = "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.state = self.root / "state"
+        self.transcript = self.root / "t.jsonl"
+
+    def write_rows(self, texts):
+        rows = [{"type": "user", "message": {"content": t}} for t in texts]
+        self.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.ws), *args], check=True, capture_output=True)
+
+    def test_request_handoff_prompt_has_lean_structure_and_no_personal_names(self):
+        out = handle_rollover_event(
+            "claude", "stop", {"session_id": "s1", "cwd": str(self.ws), "pct": 55},
+            env={}, state_dir=self.state, spawn_clear=False,
+        )
+        self.assertEqual(out["decision"], "block")
+        reason = out["reason"]
+        for expected in (
+            "<=400-word", "55%", "Waiting on user: yes (<what>) / no", "<role> (<pane>)",
+            "Playbook: <path or none>", "never guess it from cwd",
+            "## Intent & locked rulings", "## Active work & monitors",
+            "pending doc/status sync", "unpushed commits", "monitor/status commands",
+            "## Next three actions", "at most two on-demand file pointers",
+            "Do not start new work; finish writing the file and stop.",
+        ):
+            self.assertIn(expected, reason)
+        self.assertIn(".md", reason)  # target path present
+        for token in _PERSONAL_TOKENS:
+            self.assertNotIn(token, reason.lower())
+
+    def test_nudge_and_banner_carry_wait_or_reattach_clause_with_zero_extras(self):
+        prompts: list[str] = []
+
+        def fake_runner(argv, **kw):
+            if "prompt" in argv:
+                prompts.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        handoff = self.root / "h.md"
+        handoff.write_text("# H\n## Next three actions\n1. go\n" * 5, encoding="utf-8")
+        res = run_pane_clear(
+            harness="claude", pane_id="w1:p1", handoff_path=str(handoff), pending_dir=self.state,
+            runner=fake_runner, sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertIn(self.CLAUSE, prompts[0])
+        self.assertIn('start from the "Next three actions" section', prompts[0])
+        self.assertTrue(prompts[0].startswith("Context rollover complete (claude). Handoff saved at"))
+
+        harness_hooks._stage_pending_handoff(
+            pending_dir=default_pending_rollover_dir(self.state), harness="claude", cwd=str(self.ws),
+            pane_id="", handoff_path=handoff, session_id="old",
+        )
+        extra = self.root / "extra.md"
+        extra.write_text("EXTRA-SENTINEL", encoding="utf-8")
+        out = handle_rollover_event(
+            "claude", "session-start", {"session_id": "new", "cwd": str(self.ws)}, env={},
+            state_dir=self.state, spawn_clear=False, extra_context_files=(),
+        )
+        banner = out["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(banner.startswith("Pitloop auto-rollover handoff loaded"))
+        self.assertIn(self.CLAUSE, banner)
+        self.assertIn("start from `## Next three actions` below", banner)
+        self.assertNotIn("EXTRA-SENTINEL", banner)
+        self.assertNotIn("## Extra Context", banner)
+
+    def test_recent_user_messages_filters_noise_in_standalone_and_multiline_records(self):
+        self.write_rows([
+            "Stop hook feedback: hook said no",
+            "<agent-message from=x>ping</agent-message>",
+            "[Image: screenshot.png]",
+            "clean message one",
+            "[Image: a.png]\nreal text after image\nStop hook feedback: noise\n<agent-message id=1>x",
+            "Stop hook feedback: only noise\n[Image: b.png]",
+            "  \n  Real   spaced\n\ntext  ",
+            "x" * 150 + "\n" + "y" * 150,
+        ])
+        msgs = harness_hooks._recent_user_messages(str(self.transcript), limit=10)
+        self.assertEqual(msgs[0], "clean message one")
+        self.assertEqual(msgs[1], "real text after image")
+        self.assertEqual(msgs[2], "Real spaced text")
+        self.assertEqual(len(msgs), 4)
+        self.assertEqual(len(msgs[3]), 200)
+        for m in msgs:
+            for noise in ("Stop hook feedback:", "<agent-message", "[Image:"):
+                self.assertNotIn(noise, m)
+
+    def test_fallback_stamps_role_pane_and_live_git_branch(self):
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "feature/zero-bloat")
+        target = self.root / "fb.md"
+        harness_hooks._write_fallback_handoff(
+            target, "claude", str(self.ws), role_hint="lead-planner", pane_id="w1:p2",
+        )
+        text = target.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# HANDOFF (auto-fallback) - lead-planner - "))
+        self.assertIn(harness_hooks._FALLBACK_MARKER, text.splitlines()[0])
+        self.assertIn("- Pane: `w1:p2`", text)
+        self.assertIn("- Git branch: `feature/zero-bloat`", text)
+        self.assertIn("## Next three actions", text)
+
+    def test_fallback_fails_open_outside_git_and_keeps_old_call_shape(self):
+        plain = self.root / "plain"
+        plain.mkdir()
+        target = self.root / "fb2.md"
+        harness_hooks._write_fallback_handoff(target, "codex", str(plain))
+        text = target.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# HANDOFF (auto-fallback) - codex - "))
+        self.assertNotIn("Git branch", text)
+        self.assertNotIn("Pane:", text)
+        self.assertEqual(harness_hooks._detect_git_branch(str(plain / "missing")), "")
+        self.assertEqual(harness_hooks._detect_git_branch(""), "")
+        explicit = self.root / "fb3.md"
+        harness_hooks._write_fallback_handoff(explicit, "codex", str(plain), git_branch="pinned")
+        self.assertIn("- Git branch: `pinned`", explicit.read_text(encoding="utf-8"))
+
+    def test_trigger_clear_fallback_stamps_role_pane_and_branch(self):
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "wave/test-branch")
+        self.write_rows(["Stop hook feedback: skip", "keep this request"])
+        env = {"PITLOOP_SESSION_ROLE": "lead-planner", "HERDR_PANE_ID": "w9:p9"}
+        payload = {"session_id": "s1", "cwd": str(self.ws), "pct": 55, "transcript_path": str(self.transcript)}
+        for _ in range(2):
+            out = handle_rollover_event(
+                "claude", "stop", payload, env=env, state_dir=self.state, spawn_clear=False,
+            )
+        self.assertEqual(out, {})
+        files = sorted(default_pending_rollover_dir(self.state).glob("*.json"))
+        self.assertTrue(files)
+        data = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertTrue(data["is_fallback"])
+        text = Path(data["handoff_path"]).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# HANDOFF (auto-fallback) - lead-planner - "))
+        self.assertIn("- Pane: `w9:p9`", text)
+        self.assertIn("- Git branch: `wave/test-branch`", text)
+        self.assertIn("keep this request", text)
+        self.assertNotIn("Stop hook feedback", text)
 
 
 if __name__ == "__main__":
