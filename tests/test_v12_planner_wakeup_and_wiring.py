@@ -24,8 +24,9 @@ from ocx.hooks import (
     notify_planner_review_verdict, planner_owner_from_env, process_hook_stdin, resolve_review_planner,
 )
 from ocx.mcp_server import PitloopMcpServer
-from ocx.schema import SQLITE_DDL, CriticReport
+from ocx.schema import SQLITE_DDL, CriticReport, default_db_path
 from ocx.state_machine import TaskStateMachine, set_task_planner_owner
+from tests._isolation import LedgerOpenSpy
 from tests._pitloop_shim import install_pitloop_shim_for_module
 
 
@@ -637,12 +638,89 @@ class CliReviewWakeupTests(GitCliBase):
             code, _, error = self.review(self.APPROVE)
         self.assertEqual(code, 0, error)
 
+    @contextlib.contextmanager
+    def sentinel_default_ledger(self):
+        """Yield the list of ledger opens other than `--db` (`self.db`); each one is also refused.
+
+        A sentinel ledger sits in the patched default data directory (`self.sentinel`). The spy on
+        `sqlite3.connect` allows only `self.db` (and in-memory databases). The sentinel, the active
+        profile's ledger under `$HOME/.local/share/...` and any other file are recorded and refused.
+        """
+        data_dir = self.root / "sentinel-home" / ".local" / "share" / "pitloop"
+        data_dir.mkdir(parents=True)
+        self.sentinel = data_dir / "ocx.db"
+        with closing(sqlite3.connect(self.sentinel)) as connection:
+            connection.execute("CREATE TABLE sentinel (x)")
+        spy = LedgerOpenSpy(self.db)
+        with patch("ocx.schema.DEFAULT_DATA_DIR", data_dir), patch.object(sqlite3, "connect", spy), \
+                patch.dict(os.environ):
+            for name in ("OCX_DB_PATH", "PITLOOP_DB_PATH", "PITLOOP_PROFILE"):
+                os.environ.pop(name, None)
+            yield spy.opened
+
+    def test_sentinel_spy_catches_the_default_ledger_and_any_other_ledger(self) -> None:
+        """Negative control: opening the patched default ledger is recorded and refused."""
+        other = self.root / "other.db"
+        with self.sentinel_default_ledger() as opened:
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(self.sentinel.resolve().as_uri() + "?mode=ro", uri=True)
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(other)  # inside the test root, but not the allowed --db
+            with closing(sqlite3.connect(self.db)):
+                pass  # the allowed ledger still opens
+            with closing(sqlite3.connect(":memory:")):
+                pass
+            self.assertEqual(
+                opened, [os.path.realpath(self.sentinel), os.path.realpath(self.sentinel), os.path.realpath(other)])
+            self.assertEqual(default_db_path(), self.sentinel)  # the default really is the sentinel
+
+    def bind_worker(self, pane: str, session: str) -> None:
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, "
+                "herdr_session, pane_id, agent, status, bound_at) "
+                "VALUES ('sample', 'other-worker', 1, 1, ?, ?, 'claude', 'active', '2026-12-18T00:00:00Z')",
+                (session, pane))
+            connection.commit()
+
+    def test_review_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
+        self.set_owner("w1:p2H", "side")
+        self.bind_worker("w1:p2H", "side")  # the --db ledger says the planner pane is really a worker
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
+                patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
+            code, _, error = self.review(self.APPROVE)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(sent.call_count, 0, "a worker-bound pane in --db must receive no prompt")
+        self.assertEqual(opened, [], "the default ledger must not be opened when --db is given")
+
+    def test_hook_event_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
+        self.bind_worker("w1:p2H", "side")
+        self.set_owner("w1:p2H", "side")
+        sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        env = {
+            "OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
+            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side", "HERDR_PANE_ID": "w1:p7",
+        }
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), patch.dict(os.environ, env):
+            hooks_action = process_hook_stdin(
+                json.dumps({"hook_event_name": "Stop"}), env=os.environ, db_path=self.db, state_path=self.state)
+        self.assertIsNotNone(hooks_action)
+        self.assertEqual(sent.call_count, 0)
+        self.assertEqual(opened, [])
+
     def test_real_notify_sends_exactly_one_prompt_to_other_pane(self) -> None:
         self.set_owner("w1:p2H", "side")
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        with patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
+        with self.sentinel_default_ledger() as opened, \
+                patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
                 patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
             code, _, error = self.review(self.APPROVE)
+        self.assertEqual(opened, [], "the default ledger must never be opened by this test")
         self.assertEqual(code, 0, error)
         sent.assert_called_once()
         command = sent.call_args[0][0]

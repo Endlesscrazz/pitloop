@@ -23,9 +23,10 @@ from ocx.critic import CriticFinding, CriticError, default_max_rounds_for_tier, 
 from ocx.delegate_runner import DelegationRunResult
 from ocx.mcp_server import PitloopMcpServer
 from ocx.routing_policy import resolve_delegation
-from ocx.schema import CriticReport
+from ocx.schema import CriticReport, default_db_path
+from ocx.state_machine import TaskStateMachine, set_task_planner_owner
 from ocx.worktree import default_worktree_path, remove_worktree
-from tests._isolation import IsolatedTestCase
+from tests._isolation import IsolatedTestCase, LedgerOpenSpy
 
 SRC_DIR = Path(mcp_server.__file__).resolve().parent.parent
 GIT_ENV = {
@@ -613,6 +614,58 @@ class GateToolTests(McpTestCase):
         self.assertEqual(payload["state"], "ready_to_merge")
         rows = self.rows("SELECT task_id, round_num, reviewer, verdict FROM critic_reviews")
         self.assertEqual(rows, [("task-one", 1, "codex", "approve")])
+
+    def test_gate_review_checks_worker_binding_in_server_ledger_never_the_default(self) -> None:
+        """An active worker binding in the ledger the server opened refuses the verdict ping.
+
+        The default ledger (a sentinel here) must never be opened while the server has its own.
+        """
+        pane, session = "w1:p2H", "side"
+        repo = self.make_repo()
+        task = self.dispatch_task(repo)["task"]
+        self.commit_change(Path(task["worktree"]), "src/helper.py")
+        with TaskStateMachine(self.db, self.state) as machine:
+            set_task_planner_owner(machine.connection, task["project"], "task-one",
+                                   planner_pane_id=pane, planner_session=session)
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "INSERT INTO task_runtime_bindings (project, task_id, attempt_id, binding_version, "
+                "herdr_session, pane_id, agent, status, bound_at) "
+                "VALUES (?, 'other-worker', 1, 1, ?, ?, 'claude', 'active', '2026-12-18T00:00:00Z')",
+                (task["project"], session, pane))
+            connection.commit()
+        sentinel = default_db_path()
+        self.assertFalse(sentinel.is_relative_to(self.tmp))
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(sentinel)) as connection:
+            connection.execute("CREATE TABLE sentinel (x)")
+        self.isolation.expect_recipient(pane)  # a live, idle planner: only the binding can refuse it
+        spy = LedgerOpenSpy(self.db)  # only the server's own ledger may be opened
+
+        def fake_critic(t, **kwargs):
+            return self.critic_report(t, kwargs)
+
+        with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic), \
+                mock.patch.object(sqlite3, "connect", spy):
+            payload, is_error = self.call(
+                "pitloop_gate", {"task_id": "task-one", "run_review": True, "reviewer": "codex"})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload["stage2"]["verdict"], "approve")
+        self.assertEqual(self.isolation.transport.deliveries, [], "a worker-bound pane must get no prompt")
+        self.assertEqual(spy.opened, [], "the default ledger must not be opened when the server has its own")
+        with self.assertRaises(sqlite3.OperationalError):  # negative control: the sentinel would be caught
+            spy(sentinel)
+        self.assertEqual(spy.opened, [os.path.realpath(sentinel)])
+
+    def test_notify_verdict_passes_the_given_ledger_and_stays_callable_without_it(self) -> None:
+        task = mock.Mock(project="p", task_id="t", state="ready_to_merge")
+        critic = mock.Mock(round_num=1, verdict="approve", blockers=(), notes=())
+        with mock.patch.object(mcp_server, "resolve_review_planner", return_value=("w1:p2H", "side")), \
+                mock.patch.object(mcp_server, "notify_planner_review_verdict") as notify:
+            PitloopMcpServer._notify_verdict(task, critic)
+            self.assertIsNone(notify.call_args.kwargs.get("db_path"))
+            self.server._notify_verdict(task, critic, db_path=self.db)
+            self.assertEqual(notify.call_args.kwargs["db_path"], self.db)
 
     def test_gate_unknown_task_is_tool_error(self) -> None:
         payload, is_error = self.call("pitloop_gate", {"task_id": "ghost"})

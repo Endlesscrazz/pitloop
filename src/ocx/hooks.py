@@ -364,14 +364,16 @@ def _find_pane_report(node: Any) -> Mapping[str, Any] | None:
 
 def _active_worker_binding(
     pane: str, session: str, env: Mapping[str, str], *, runner_injected: bool,
+    db_path: Path | None = None,
 ) -> bool:
     """True when an active task runtime binding owns this pane (it is a worker, not a planner).
 
-    Read-only. With an injected fake runner and no explicit DB_PATH the real profile database is
-    never opened.
+    Read-only. The ledger is, in order: the explicit `db_path` (always read, even with an injected
+    runner), the DB_PATH setting, then the default profile database. With an injected fake runner
+    and neither of the first two, the real profile database is never opened.
     """
     try:
-        path = _setting_path(env, "DB_PATH")
+        path = db_path if db_path is not None else _setting_path(env, "DB_PATH")
         if path is None:
             if runner_injected:
                 return False
@@ -433,7 +435,7 @@ def _probe_herdr_pane(pane: str, session: str, runner: Callable[..., Any] | None
 
 def _judge_recipient(
     probe: _Probe, pane: str, session: str, env: Mapping[str, str], *, runner_injected: bool,
-    expected: Mapping[str, Any] | None = None,
+    expected: Mapping[str, Any] | None = None, db_path: Path | None = None,
 ) -> tuple[str, str]:
     """Return ("ok" | "refused" | "unverified", reason) for one probe and one expected recipient."""
     report = probe.report
@@ -470,7 +472,7 @@ def _judge_recipient(
         same = have.lower() == want.lower() if name == "agent" else have == want
         if not same:
             return "refused", f"recipient_{name}_mismatch"
-    if _active_worker_binding(pane, session, env, runner_injected=runner_injected):
+    if _active_worker_binding(pane, session, env, runner_injected=runner_injected, db_path=db_path):
         return "refused", "recipient_active_worker_binding"
     if not agent:
         return "unverified", "recipient_agent_unknown"
@@ -503,8 +505,10 @@ class _RecipientChecker:
     pane is still verified (and a failed probe still recorded) before anything is deferred.
     """
 
-    def __init__(self, env: Mapping[str, str], runner: Callable[..., Any] | None) -> None:
-        self.env, self.runner = env, runner
+    def __init__(
+        self, env: Mapping[str, str], runner: Callable[..., Any] | None, db_path: Path | None = None,
+    ) -> None:
+        self.env, self.runner, self.db_path = env, runner, db_path
         self._probes: dict[tuple[str, str], _Probe] = {}
         self._reported: set[tuple[str, str, str, str]] = set()
 
@@ -519,7 +523,7 @@ class _RecipientChecker:
     ) -> tuple[str, str]:
         status, reason = _judge_recipient(
             self.probe(pane, session), pane, session, self.env,
-            runner_injected=self.runner is not None, expected=expected)
+            runner_injected=self.runner is not None, expected=expected, db_path=self.db_path)
         if status != "ok" and (pane, session, status, reason) not in self._reported:
             self._reported.add((pane, session, status, reason))
             _report_recipient_problem(status, reason, pane, self.env)
@@ -535,7 +539,7 @@ class _RecipientChecker:
 def _send_verified(
     pane: str, session: str, message: str, *, env: Mapping[str, str],
     runner: Callable[..., Any] | None = None, expected_recipient: Mapping[str, Any] | None = None,
-    checker: _RecipientChecker | None = None,
+    checker: _RecipientChecker | None = None, db_path: Path | None = None,
 ) -> str:
     """Verify the live recipient, then type `message`. Returns sent | failed | refused | unverified.
 
@@ -543,7 +547,7 @@ def _send_verified(
     check (`_tmux_may_receive`).
     """
     if not _is_tmux_pane(pane):
-        status, _ = (checker or _RecipientChecker(env, runner)).check(pane, session, expected_recipient)
+        status, _ = (checker or _RecipientChecker(env, runner, db_path)).check(pane, session, expected_recipient)
         if status != "ok":
             return status
     return "sent" if _send_planner_prompt(pane, session, message, runner=runner) else "failed"
@@ -706,6 +710,7 @@ def notify_planner_message(
     project: str = "",
     task_id: str = "",
     expected_state: str = "",
+    db_path: Path | None = None,
 ) -> bool:
     """Send `message` to the owning planner pane (Herdr or tmux); never raises, never self-pings.
 
@@ -735,10 +740,10 @@ def notify_planner_message(
         if _is_tmux_pane(planner_pane):
             status = _send_verified(
                 planner_pane, session, message, env=env, runner=runner,
-                expected_recipient=expected_recipient)
+                expected_recipient=expected_recipient, db_path=db_path)
         else:
             # One live `pane get` answers both questions: who is it, and is it free to take input.
-            checker = _RecipientChecker(env, runner)
+            checker = _RecipientChecker(env, runner, db_path)
             status, _ = checker.check(planner_pane, session, expected_recipient)
             if status == "ok":
                 live = (_find_agent_status(checker.probe(planner_pane, session).report) or "").strip().lower()
@@ -765,6 +770,7 @@ def notify_planner_pane(
     fallback_owner: tuple[str, str] | None = None,
     expected_recipient: Mapping[str, Any] | None = None,
     queue_path: Path | None = None,
+    db_path: Path | None = None,
 ) -> bool:
     """Ping the owning planner pane for a lifecycle transition; never raises, never self-pings."""
     try:
@@ -779,7 +785,8 @@ def notify_planner_pane(
         return notify_planner_message(
             message, env, runner=runner, fallback_owner=fallback_owner,
             expected_recipient=expected_recipient, queue_path=queue_path,
-            project=action.project, task_id=action.task_id, expected_state=str(action.to_state))
+            project=action.project, task_id=action.task_id, expected_state=str(action.to_state),
+            db_path=db_path)
     except Exception:
         return False
 
@@ -1238,6 +1245,7 @@ def notify_planner_review_verdict(
     queue_path: Path | None = None,
     spawn_flusher: bool | None = None,
     expected_recipient: Mapping[str, Any] | None = None,
+    db_path: Path | None = None,
 ) -> bool:
     """Send the review verdict to the owning planner pane; never raises.
 
@@ -1271,7 +1279,7 @@ def notify_planner_review_verdict(
                 project=project, task_id=task_id, expected_state=to_state, spawn_flusher=spawn_flusher,
                 expected_recipient=expected_recipient)
 
-        checker = _RecipientChecker(environment, runner)
+        checker = _RecipientChecker(environment, runner, db_path)
         verified = False
         if pane == (current_pane or "").strip() and (own_pane or not _is_tmux_pane(pane)):
             if not _is_tmux_pane(pane):
@@ -1298,7 +1306,7 @@ def notify_planner_review_verdict(
             return _send_planner_prompt(pane, session, message, runner=runner)
         status = _send_verified(
             pane, session, message, env=environment, runner=runner,
-            expected_recipient=expected_recipient, checker=checker)
+            expected_recipient=expected_recipient, checker=checker, db_path=db_path)
         if status == "unverified":
             keep_for_retry()
         return status == "sent"
@@ -1651,6 +1659,7 @@ def process_hook_stdin(
         notify_planner_pane(
             notify_action, env, runner=notify_runner, fallback_owner=persisted_owner,
             queue_path=(Path(state_path).parent / _PENDING_PING_FILENAME) if state_path is not None else None,
+            db_path=db_path,
         )
     return action
 
