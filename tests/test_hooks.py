@@ -848,7 +848,7 @@ class FixUpStopTests(unittest.TestCase):
         self.git("add", "fix.txt")
         self.git("commit", "-q", "-m", "fix")
 
-    def test_failed_stays_failed_on_stop_without_notifying(self):
+    def test_failed_stays_failed_on_stop_and_pings_planner_once_unchanged(self):
         for change in ("none", "commit", "dirty"):
             with self.subTest(change=change):
                 self.setUp()
@@ -861,7 +861,10 @@ class FixUpStopTests(unittest.TestCase):
                 current = self.task()
                 self.assertEqual(current.state, "failed")
                 self.assertEqual(current.reason, "Stage 1 failed: acceptance")
-                runner.assert_not_called()
+                # N1: the state is kept, and the planner hears about the finished fix attempt once.
+                runner.assert_called_once()
+                self.assertIn("repo-alpha/task-001 -> failed", runner.call_args[0][0][6])
+                self.assertIn("state unchanged: Stage 1 failed: acceptance", runner.call_args[0][0][6])
 
     def test_non_transient_needs_you_stays_on_stop_even_with_new_commit(self):
         self.put_in_state("needs_you")
@@ -870,7 +873,9 @@ class FixUpStopTests(unittest.TestCase):
         current = self.task()
         self.assertEqual(current.state, "needs_you")
         self.assertEqual(current.reason, "Stage 1 failed: acceptance")
-        runner.assert_not_called()
+        runner.assert_called_once()
+        self.assertIn("repo-alpha/task-001 -> needs_you", runner.call_args[0][0][6])
+        self.assertIn("state unchanged: Stage 1 failed: acceptance", runner.call_args[0][0][6])
 
     def test_held_and_archived_are_not_transitioned(self):
         for state in ("held", "archived"):
@@ -963,6 +968,264 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
                 self.assertEqual(current.state, "ready_to_merge")
                 self.assertEqual(current.reason, "R4 approved by critic")
                 self.runner.assert_not_called()
+
+    # --- N1: Stop on an unchanged failed/needs_you task pings the planner once -------------------
+    PLANNER_ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+    NEEDS_YOU_CASES = (
+        ("R2 hit round cap (7 blockers)", 2),
+        ("R1 changes requested (3 blockers)", 1),
+        ("ambiguity: needs owner ruling", 0),
+    )
+
+    def planner_runner(self, status="idle", agent="claude", pane_get_returncode=0):
+        """Producer-shaped planner: answers `pane get`, records every other (send) call."""
+        from tests._isolation import pane_get_body
+
+        sends = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+
+        def run(command, *args, **kwargs):
+            argv = [os.fsdecode(part) for part in command]
+            if argv[-3:-1] == ["pane", "get"]:
+                if pane_get_returncode:
+                    return subprocess.CompletedProcess(argv, pane_get_returncode, "", "boom")
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps(pane_get_body(argv[-1], status, agent)), "")
+            return sends(command, *args, **kwargs)
+
+        run.sends = sends
+        return run
+
+    def fire_planner(self, payload, runner, env=None):
+        process_hook_stdin(
+            payload, env=env or self.PLANNER_ENV, db_path=self.db_path, state_path=self.state_path,
+            notify_runner=runner,
+        )
+        return self.machine.get_task("repo-alpha", "task-001")
+
+    def queue_entries(self):
+        queue = self.state_path.parent / "pending-planner-pings.json"
+        return json.loads(queue.read_text()) if queue.exists() else []
+
+    def assert_one_unchanged_ping(self, runner, state, reason):
+        runner.sends.assert_called_once()
+        argv = runner.sends.call_args[0][0]
+        self.assertEqual(argv[5], "w1:p2H")
+        self.assertIn(f"repo-alpha/task-001 -> {state}", argv[6])
+        self.assertIn("executor turn finished", argv[6])
+        self.assertIn("state unchanged", argv[6])
+        self.assertIn(reason, argv[6])
+
+    def test_stop_on_review_blocked_needs_you_pings_planner_once_with_unchanged_state(self):
+        for reason, rounds in self.NEEDS_YOU_CASES:
+            with self.subTest(reason=reason):
+                self.put("needs_you", reason=reason, rounds=rounds)
+                runner = self.planner_runner()
+                current = self.fire_planner(self.STOP, runner)
+                self.assertEqual(current.state, "needs_you")
+                self.assertEqual(current.reason, reason)
+                self.assertEqual(current.review_rounds, rounds)
+                self.assert_one_unchanged_ping(runner, "needs_you", reason)
+
+    def test_stop_on_failed_pings_planner_once_with_unchanged_state(self):
+        self.put("failed", reason="Stage 1 failed: acceptance")
+        runner = self.planner_runner()
+        current = self.fire_planner(self.STOP, runner)
+        self.assertEqual(current.state, "failed")
+        self.assertEqual(current.reason, "Stage 1 failed: acceptance")
+        self.assert_one_unchanged_ping(runner, "failed", "Stage 1 failed: acceptance")
+
+    def test_codex_notify_on_unchanged_failed_pings_once(self):
+        self.put("failed", reason="Stage 1 failed: acceptance")
+        runner = self.planner_runner()
+        process_codex_notify(
+            '{"type":"agent-turn-complete"}', env=self.PLANNER_ENV, db_path=self.db_path,
+            state_path=self.state_path, notify_runner=runner,
+        )
+        self.assertEqual(self.machine.get_task("repo-alpha", "task-001").state, "failed")
+        self.assert_one_unchanged_ping(runner, "failed", "Stage 1 failed: acceptance")
+
+    def test_unchanged_state_pings_dedupe_in_pending_queue(self):
+        env = {**self.PLANNER_ENV, "OCX_STATE_PATH": str(self.state_path)}
+        for state, reason, rounds in (
+            ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+        ):
+            with self.subTest(state=state):
+                queue = self.state_path.parent / "pending-planner-pings.json"
+                queue.unlink(missing_ok=True)
+                self.put(state, reason=reason, rounds=rounds)
+                # An unreadable `pane get` leaves the recipient unverified, so the ping is queued.
+                runner = self.planner_runner(pane_get_returncode=1)
+                self.fire_planner(self.STOP, runner, env)
+                self.fire_planner(self.STOP, runner, env)
+                runner.sends.assert_not_called()
+                entries = self.queue_entries()
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["expected_state"], state)
+                self.assertEqual(entries[0]["task_id"], "task-001")
+                self.assertIn(f"-> {state}", entries[0]["message"])
+
+    def test_busy_verified_planner_defers_and_dedupes_unchanged_state_pings(self):
+        for state, reason, rounds in (
+            ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+        ):
+            with self.subTest(state=state):
+                (self.state_path.parent / "pending-planner-pings.json").unlink(missing_ok=True)
+                self.put(state, reason=reason, rounds=rounds)
+                # Verified recipient (producer-shaped report) whose agent is still working.
+                runner = self.planner_runner(status="working")
+                with patch("ocx.hooks._spawn_pending_ping_flusher") as spawn:
+                    self.fire_planner(self.STOP, runner)
+                    self.fire_planner(self.STOP, runner)
+                runner.sends.assert_not_called()
+                spawn.assert_not_called()  # an injected runner never spawns a real flusher
+                entries = self.queue_entries()
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["expected_state"], state)
+                self.assertEqual(entries[0]["task_id"], "task-001")
+                self.assertEqual(entries[0]["pane_id"], "w1:p2H")
+                self.assertIn(f"-> {state}", entries[0]["message"])
+                self.assertIn("state unchanged", entries[0]["message"])
+
+    def test_idle_or_done_verified_planner_still_gets_a_direct_ping(self):
+        for status in ("idle", "done"):
+            with self.subTest(status=status):
+                self.put("failed", reason="Stage 1 failed: acceptance")
+                runner = self.planner_runner(status=status)
+                self.fire_planner(self.STOP, runner)
+                runner.sends.assert_called_once()
+                self.assertEqual(self.queue_entries(), [])
+
+    def test_each_stop_pings_at_most_once(self):
+        self.put("failed", reason="Stage 1 failed: acceptance")
+        runner = self.planner_runner()
+        self.fire_planner(self.STOP, runner)
+        self.assertEqual(runner.sends.call_count, 1)
+        self.fire_planner(self.STOP, runner)
+        self.assertEqual(runner.sends.call_count, 2)
+
+    def test_disable_switch_sends_queues_and_spawns_nothing(self):
+        for name in ("PITLOOP_DISABLE_PLANNER_NOTIFY", "OCX_DISABLE_PLANNER_NOTIFY"):
+            for state, reason, rounds in (
+                ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+            ):
+                with self.subTest(switch=name, state=state):
+                    self.put(state, reason=reason, rounds=rounds)
+                    env = {**self.PLANNER_ENV, "OCX_STATE_PATH": str(self.state_path), name: "1"}
+                    for pane_get_returncode in (0, 1):  # verified and unverified both stay silent
+                        runner = self.planner_runner(pane_get_returncode=pane_get_returncode)
+                        with patch("ocx.hooks._spawn_pending_ping_flusher") as spawn:
+                            current = self.fire_planner(self.STOP, runner, env)
+                        self.assertEqual(current.state, state)
+                        self.assertEqual(current.reason, reason)
+                        runner.sends.assert_not_called()
+                        spawn.assert_not_called()
+                        self.assertEqual(self.queue_entries(), [])
+
+    def test_unverified_or_wrong_recipient_refuses_delivery(self):
+        for label, runner_kwargs in (
+            ("wrong agent", {"agent": "zsh"}),
+            ("unreadable report", {"pane_get_returncode": 1}),
+        ):
+            for state, reason, rounds in (
+                ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+            ):
+                with self.subTest(case=label, state=state):
+                    self.put(state, reason=reason, rounds=rounds)
+                    runner = self.planner_runner(**runner_kwargs)
+                    current = self.fire_planner(self.STOP, runner)
+                    self.assertEqual(current.state, state)
+                    runner.sends.assert_not_called()
+
+    def test_executor_pane_as_planner_never_receives_the_ping(self):
+        self.put("failed", reason="Stage 1 failed: acceptance")
+        env = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p5", "OCX_PLANNER_SESSION": "side"}
+        runner = self.planner_runner()
+        self.fire_planner(self.STOP, runner, env)
+        runner.sends.assert_not_called()
+
+    def test_foreign_pane_session_closed_and_held_never_ping(self):
+        planner_runner = self.planner_runner
+        for state, reason, rounds in (
+            ("needs_you", "R2 hit round cap (7 blockers)", 2), ("failed", "Stage 1 failed: acceptance", 0),
+        ):
+            with self.subTest(case="foreign pane", state=state):
+                self.put(state, reason=reason, rounds=rounds)
+                runner = planner_runner()
+                current = self.fire_planner(
+                    self.STOP, runner, {**self.PLANNER_ENV, "HERDR_PANE_ID": "w1:p9"})
+                self.assertEqual((current.state, current.reason), (state, reason))
+                self.assertEqual(current.herdr_pane_id, "w1:p5")
+                runner.sends.assert_not_called()
+
+            with self.subTest(case="foreign session", state=state):
+                self.put(state, reason=reason, rounds=rounds)
+                self.machine.transition_task(
+                    "repo-alpha", "task-001", state, source="test", herdr_pane_id="w1:p5",
+                    herdr_session="sess-a")
+                runner = planner_runner()
+                current = self.fire_planner(
+                    self.STOP, runner, {**self.PLANNER_ENV, "HERDR_SESSION": "sess-b"})
+                self.assertEqual((current.state, current.reason), (state, reason))
+                runner.sends.assert_not_called()
+
+            with self.subTest(case="closed pane", state=state):
+                self.put(state, reason=reason, rounds=rounds)
+                self.machine.transition_task(
+                    "repo-alpha", "task-001", state, source="test", herdr_state="closed")
+                runner = planner_runner()
+                current = self.fire_planner(self.STOP, runner)
+                self.assertEqual(current.state, state)
+                runner.sends.assert_not_called()
+
+        with self.subTest(case="HELD: reason"):
+            self.put("needs_you", reason="HELD: waiting on pa-base", rounds=0)
+            runner = planner_runner()
+            current = self.fire_planner(self.STOP, runner)
+            self.assertEqual((current.state, current.reason), ("needs_you", "HELD: waiting on pa-base"))
+            runner.sends.assert_not_called()
+
+        with self.subTest(case="held task"):
+            self.put("failed", reason="Stage 1 failed: acceptance")
+            self.machine.transition_task("repo-alpha", "task-001", "held", source="hold:cli",
+                                         reason="waiting on base")
+            for payload in (self.STOP, self.SESSION_END):
+                runner = planner_runner()
+                current = self.fire_planner(payload, runner)
+                self.assertEqual(current.state, "held")
+                runner.sends.assert_not_called()
+
+    def test_session_end_stays_silent_with_a_planner_configured(self):
+        for state, reason, rounds in (
+            ("needs_you", "R2 hit round cap (7 blockers)", 2),
+            ("needs_you", "ambiguity: needs owner ruling", 0),
+            ("failed", "Stage 1 failed: acceptance", 0),
+        ):
+            with self.subTest(state=state, reason=reason):
+                self.put(state, reason=reason, rounds=rounds)
+                runner = self.planner_runner()
+                current = self.fire_planner(self.SESSION_END, runner)
+                self.assertEqual((current.state, current.reason), (state, reason))
+                runner.sends.assert_not_called()
+
+    def test_already_ready_to_merge_stays_silent_with_a_planner_configured(self):
+        for name, payload in self.both():
+            with self.subTest(hook=name):
+                self.put("ready_to_merge", reason="R4 approved by critic", rounds=4)
+                runner = self.planner_runner()
+                current = self.fire_planner(payload, runner)
+                self.assertEqual((current.state, current.reason), ("ready_to_merge", "R4 approved by critic"))
+                runner.sends.assert_not_called()
+
+    def test_transient_needs_you_still_recovers_and_pings_ready_to_merge(self):
+        for reason in sorted(_TRANSIENT_PROMPT_REASONS - {""}):
+            with self.subTest(reason=reason):
+                self.put("needs_you", reason=reason, rounds=0)
+                runner = self.planner_runner()
+                current = self.fire_planner(self.STOP, runner)
+                self.assertEqual((current.state, current.reason), ("ready_to_merge", "executor turn finished"))
+                runner.sends.assert_called_once()
+                self.assertIn("-> ready_to_merge", runner.sends.call_args[0][0][6])
+                self.assertNotIn("state unchanged", runner.sends.call_args[0][0][6])
 
 
 class PendingPingFlusherTests(unittest.TestCase):
