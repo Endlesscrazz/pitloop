@@ -30,12 +30,15 @@ except ImportError:  # pragma: no cover
 
 from . import middleware
 from .active_override import (
+    PROBLEM_LOAD_STATES,
+    OverrideInspection,
     build_override_from_args,
     clear_active_override,
     default_override_path,
-    load_active_override,
-    override_role_model,
+    inspect_active_override,
+    resolve_role_override,
     save_active_override,
+    warn_override_problem,
 )
 from .adapters import (
     CodexAdapter, _attempt_marker, build_headless_argv, ensure_claude_worktree_trusted,
@@ -46,14 +49,15 @@ from .evals import apply_routing_calibration, calibrate_critic, calibrate_routin
 from .harness_sync import sync_harnesses
 from .harnesses import (
     VALID_MODEL_PROFILES,
+    build_registry,
     is_canonical_harness,
-    infer_harness_from_model,
     resolve_harness_spec,
     resolve_model_for_harness,
+    resolve_profile_effort,
     resolve_profile_model,
     use_custom_harnesses,
 )
-from .routing_policy import VALID_DELEGATION_CLASSES, resolve_delegation
+from .routing_policy import VALID_DELEGATION_CLASSES, pair_opposite_critic, resolve_delegation
 from .arch_sync import check_architecture_sync
 from .autofix import build_repair_prompt, run_autofix_loop, run_guarded_host_repair
 from .autonomy import (
@@ -671,6 +675,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--branch", help="Branch name (default: ocx/<task_id>)")
             command.add_argument("--executor", default="auto", help="Executor harness or alias (claude, codex, agy, auto, or custom)")
             command.add_argument("--model", help="Optional model override")
+            command.add_argument("--ignore-override", action="store_true", default=False, help="Bypass the active 'pitloop use' override for this command (recorded as an audit event)")
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--domain", help="Optional task domain hint (e.g. auth-security, migration, visual-ui, docs-config)")
             command.add_argument("--tier", type=int, choices=(1, 2, 3), default=2)
@@ -711,6 +716,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--executor", help="Executor harness or alias (claude, codex, agy, sonnet, opus, haiku, gpt, gemini, auto, or custom)")
             command.add_argument("--restricted", action="store_true", help="Opt-in symmetric secret scrub + sandbox")
             command.add_argument("--model", help="Optional model override")
+            command.add_argument("--ignore-override", action="store_true", default=False, help="Bypass the active 'pitloop use' override for this command (recorded as an audit event)")
             # Internal: the pool parent passes its already-resolved model to the nested run.
             command.add_argument("--model-resolved", action="store_true", help=argparse.SUPPRESS)
             # Internal: the pool parent's single-use launch claim, claimed by the nested in-place run.
@@ -783,6 +789,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--detach", action="store_true", help="Run review in a detached session immune to planner /clear rollover")
             command.add_argument("--reviewer", help="Override critic family (claude, codex, agy)")
             command.add_argument("--model", help="Override critic model")
+            command.add_argument("--ignore-override", action="store_true", default=False, help="Bypass the active 'pitloop use' override for this command")
             command.add_argument("--force", action="store_true", help="Force AI critic even on Tier 1 tasks")
             command.add_argument("--round", dest="round_override", type=int, help="Explicit round number when continuing prior external reviews")
             command.add_argument("--max-rounds", type=int, default=None, help="Override round cap, 1..3 (defaults by tier: Tier 2=2, Tier 3=3; a lower configured cap still applies; >3 needs --override)")
@@ -894,6 +901,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--repo", type=lambda value: Path(value).expanduser(), help="Optional repository root for file LOC checks")
             command.add_argument("--domain", help="Optional explicit domain override")
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Optional portable profile override")
+            command.add_argument("--ignore-override", action="store_true", default=False, help="Bypass the active 'pitloop use' override for this command")
             command.add_argument("--include-legacy", action="store_true", help="Include pre-parity legacy dispatch logs")
             command.add_argument("--min-parity-runs", type=int, default=5, help="Per-lane parity exploration floor (default: 5)")
             command.add_argument("--lanes", help="Comma-separated candidate harness lanes (e.g. claude,codex,agy)")
@@ -1636,23 +1644,102 @@ def _format_goal_line(goal: dict[str, Any]) -> str:
     return f"  {gid}: " + " · ".join(parts)
 
 
-def _override_for(path: Path | str, config_path: Path | None = None, cfg: Any = None) -> Any:
-    """Load the active override only when it applies to `path` (TTL, scope, excludes)."""
+def _inspect_override_for(
+    path: Path | str, config_path: Path | None = None, cfg: Any = None,
+) -> OverrideInspection:
+    """Read the override file for `path` and report its exact state (TTL, scope, excludes).
+
+    A corrupt, unreadable, or expired file is reported in the result, never dropped silently.
+    """
     try:
         excludes = (cfg if cfg is not None else load_config(config_path)).override.exclude_paths
     except (ValueError, OSError):
         excludes = ()
-    return load_active_override(for_path=path, exclude_paths=excludes)
+    return inspect_active_override(for_path=path, exclude_paths=excludes)
 
 
-def _print_override(override: Any, *, as_json: bool, path: Path, action: str) -> None:
+def _override_fields(decision: Any) -> dict[str, Any]:
+    """JSON fields for a bad override file (Finding D); empty when the file is healthy or ignored."""
+    problem = getattr(decision, "override_problem", None)
+    if not problem:
+        return {}
+    return {"override_status": decision.override_state, "override_problem": problem}
+
+
+def _inspection_fields(inspection: OverrideInspection) -> dict[str, Any]:
+    """JSON fields for a bad override file from a plain inspection (status-style views)."""
+    problem = inspection.problem_text()
+    if problem is None:
+        return {}
+    return {"override_status": inspection.status, "override_problem": problem}
+
+
+def _emit_override_report(decision: Any, *, as_json: bool = False) -> None:
+    """Write the override problem or the enforcement notice to stderr."""
+    problem = getattr(decision, "override_problem", None)
+    if problem:
+        warn_override_problem(problem)
+    elif decision.notice:
+        # stderr never mixes with the JSON on stdout, so --json callers still see an ignored flag.
+        print(decision.notice, file=sys.stderr)
+
+
+def _role_decision(role: str, inspection: OverrideInspection, cfg: Any, arguments: argparse.Namespace, **requested: Any) -> Any:
+    """The single role-override decision for a CLI entry point (explicit registry snapshot)."""
+    return resolve_role_override(
+        role,
+        override=inspection.override,
+        override_state=inspection.load_state,
+        override_detail=inspection.detail,
+        ignore_override=bool(getattr(arguments, "ignore_override", False)),
+        registry=build_registry(cfg.harnesses),
+        **requested,
+    )
+
+
+def _ignored_executor_override(inspection: OverrideInspection, arguments: argparse.Namespace) -> bool:
+    """True when --ignore-override bypassed a valid active executor override."""
+    return bool(
+        getattr(arguments, "ignore_override", False)
+        and inspection.load_state == "valid"
+        and inspection.override is not None
+        and inspection.override.executor
+    )
+
+
+def _record_override_bypass_event(
+    connection: sqlite3.Connection, task: Any, source: str, inspection: OverrideInspection,
+) -> None:
+    """Append an audit row (task_events) that --ignore-override bypassed an executor override."""
+    reason = (
+        "--ignore-override bypassed the active executor override "
+        f"(executor={inspection.override.executor if inspection.override else None})"
+    )
+    with connection:
+        connection.execute(
+            "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task.project, task.task_id, task.state, task.state, source, reason,
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def _print_override(
+    override: Any, *, as_json: bool, path: Path, action: str, inspection: OverrideInspection | None = None,
+) -> None:
+    problem_fields = _inspection_fields(inspection) if inspection is not None else {}
+    if problem_fields:
+        warn_override_problem(problem_fields["override_problem"])
     if as_json:
         print(json.dumps({
             "action": action,
             "path": str(path),
             **_profile_json(),
             "active_override": override.to_dict() if override is not None else None,
+            **problem_fields,
         }, ensure_ascii=False))
+    elif problem_fields:
+        print(f"No usable override ({action}): the override file is {inspection.load_state}.{_profile_suffix()}")
     elif override is None:
         print(f"No active override ({action}).{_profile_suffix()}")
     else:
@@ -1671,7 +1758,11 @@ def _use(arguments: argparse.Namespace) -> int:
         return 0
     nothing_given = not any((arguments.target, arguments.executor, arguments.reviewer, arguments.model))
     if arguments.status or nothing_given:
-        _print_override(load_active_override(path), as_json=arguments.json, path=path, action="status")
+        status_inspection = inspect_active_override(path)
+        _print_override(
+            status_inspection.override, as_json=arguments.json, path=path, action="status",
+            inspection=status_inspection,
+        )
         return 0
     cfg = load_config(getattr(arguments, "config_path", None))
     override = build_override_from_args(
@@ -1685,8 +1776,12 @@ def _use(arguments: argparse.Namespace) -> int:
         ignore_excludes=arguments.ignore_excludes,
     )
     save_active_override(override, path)
-    _print_override(load_active_override(path) or override, as_json=arguments.json, path=path, action="set")
-    return 0
+    saved = inspect_active_override(path)
+    _print_override(
+        saved.override or override, as_json=arguments.json, path=path, action="set", inspection=saved,
+    )
+    # A file that was just written but cannot be read back means the override will not apply.
+    return 1 if saved.load_state in PROBLEM_LOAD_STATES else 0
 
 
 def _planner_pane_line(prompt_path: Path) -> None:
@@ -1742,7 +1837,11 @@ def _outcomes(arguments: argparse.Namespace) -> int:
 
 def _status(arguments: argparse.Namespace) -> int:
     _reconcile_dead_managed_panes(arguments.db, arguments.state_out)
-    active_override = _override_for(Path.cwd())
+    status_inspection = _inspect_override_for(Path.cwd(), getattr(arguments, "config_path", None))
+    active_override = status_inspection.override
+    status_problem = _inspection_fields(status_inspection)
+    if status_problem:
+        warn_override_problem(status_problem["override_problem"])
     state = _state(arguments)
     tasks = [
         task for task in _tasks(state)
@@ -1784,6 +1883,7 @@ def _status(arguments: argparse.Namespace) -> int:
                "awaiting_review_count": sum(task.get("display_state") == "awaiting_review" for task in tasks)}
         if active_override is not None:
             out["active_override"] = active_override.to_dict()
+        out.update(status_problem)
         if goals:
             out["goals"] = goals
         else:
@@ -2148,14 +2248,15 @@ def _cut(arguments: argparse.Namespace) -> int:
         acceptance = (arguments.acceptance or "").strip() or None
     elif plan.require_acceptance and not (acceptance or "").strip():
         raise ValueError("Acceptance command required; pass --acceptance, configure acceptance_cmd, or pass --allow-no-acceptance if intentional.")
-    chosen_executor = arguments.executor
-    active_override = _override_for(repo_root, cfg=cut_cfg)
-    if chosen_executor in (None, "auto"):
-        chosen_executor = infer_harness_from_model(arguments.model) or "auto"
-        if chosen_executor == "auto" and active_override is not None and active_override.executor:
-            chosen_executor = active_override.executor
+    cut_inspection = _inspect_override_for(repo_root, cfg=cut_cfg)
+    cut_decision = _role_decision(
+        "executor", cut_inspection, cut_cfg, arguments,
+        requested_harness=arguments.executor, requested_model=arguments.model,
+    )
+    _emit_override_report(cut_decision, as_json=bool(arguments.json))
+    chosen_executor = cut_decision.harness or "auto"
     route_rec = None
-    if chosen_executor == "auto":
+    if cut_decision.harness is None:
         with _open_machine(arguments.db, arguments.state_out) as machine:
             route_rec = suggest_route(
                 machine.connection,
@@ -2169,13 +2270,11 @@ def _cut(arguments: argparse.Namespace) -> int:
             )
             chosen_executor = route_rec.recommended
 
-    cut_model = arguments.model
+    cut_model = cut_decision.model
     if cut_model:
         cut_model = resolve_model_for_harness(chosen_executor, cut_model, custom=cut_cfg.harnesses)
-    elif getattr(arguments, "profile", None):
+    elif not cut_decision.enforced and getattr(arguments, "profile", None):
         cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
-    elif override_model := override_role_model(active_override, "executor", chosen_executor, custom=cut_cfg.harnesses):
-        cut_model = resolve_model_for_harness(chosen_executor, override_model, custom=cut_cfg.harnesses)
     elif route_rec is not None and route_rec.metrics.get("model"):
         cut_model = str(route_rec.metrics["model"])
 
@@ -2256,6 +2355,8 @@ def _cut(arguments: argparse.Namespace) -> int:
                 port_lease_report = _write_port_env_file(worktree_path, port_lease.env_exports)
             task = machine.create_task(contract, publish=False, custom_harnesses=cut_cfg.harnesses)
             _persist_planner_owner(machine, task.project, task.task_id)
+            if _ignored_executor_override(cut_inspection, arguments):
+                _record_override_bypass_event(machine.connection, task, "cut:ignore-override", cut_inspection)
             if route_rec is not None:
                 task = machine.update_task_routing(
                     task.project,
@@ -2344,6 +2445,7 @@ def _cut(arguments: argparse.Namespace) -> int:
         "adopted": bool(arguments.adopt),
         "contract_path": str(contract_path),
         "prompt_path": str(prompt_path),
+        **_override_fields(cut_decision),
     }
     if port_lease is not None:
         payload["port_lease"] = _port_lease_payload(port_lease, port_lease_report)
@@ -2934,22 +3036,21 @@ def _run(arguments: argparse.Namespace) -> int:
         if getattr(arguments, "prompt_file", None) is not None and not chosen_prompt_path.is_file():
             raise ValueError(f"Prompt file not found: {chosen_prompt_path}")
 
-        selected_executor = arguments.executor or contract.executor
-        if arguments.executor in (None, "auto") and arguments.model:
-            selected_executor = infer_harness_from_model(arguments.model) or selected_executor
-        run_override = _override_for(contract.repo_root, cfg=run_cfg)
-        run_override_executor_used = False
-        contract_model = contract.model
-        if (
-            arguments.executor in (None, "auto")
-            and not infer_harness_from_model(arguments.model)
-            and run_override is not None
-            and run_override.executor
-        ):
-            if run_override.executor != contract.executor:
-                contract_model = None
-            selected_executor = run_override.executor
-            run_override_executor_used = True
+        run_inspection = _inspect_override_for(contract.repo_root, cfg=run_cfg)
+        run_override = run_inspection.override
+        # An explicit "--executor auto" re-routes, exactly as in v1.6.0: the stored executor and
+        # model are not offered to the resolver then (the stored model stays a late fallback below).
+        explicit_auto = (arguments.executor or "").strip().lower() == "auto"
+        run_decision = _role_decision(
+            "executor", run_inspection, run_cfg, arguments,
+            requested_harness=arguments.executor, requested_model=arguments.model,
+            stored_executor=None if explicit_auto else contract.executor,
+            stored_model=None if explicit_auto else contract.model,
+        )
+        _emit_override_report(run_decision, as_json=bool(arguments.json))
+        selected_executor = run_decision.harness or "auto"
+        # Never leak a foreign stored model across a harness switch.
+        contract_model = None if run_decision.clear_stored_model else contract.model
         run_route_rec = None
         if selected_executor == "auto":
             probe_text = (
@@ -2970,16 +3071,21 @@ def _run(arguments: argparse.Namespace) -> int:
             )
             selected_executor = run_route_rec.recommended
         adapter = get_adapter(selected_executor, custom_harnesses=run_cfg.harnesses)
-        explicit_alias_model = adapter.default_model if arguments.executor in ("opus", "sonnet", "haiku") else None
-        if arguments.model and getattr(arguments, "model_resolved", False):
+        # The one decision model (explicit, alias, override, or stored). The stored contract model is
+        # already resolved and keeps its v1.6.0 place below profile/routed sources.
+        decision_model = (run_decision.model or "").strip() or None
+        decision_is_stored = bool(
+            decision_model is not None and not arguments.model and decision_model == contract_model
+        )
+        if decision_model is None or decision_is_stored:
+            validated_decision_model = None
+        elif arguments.model and getattr(arguments, "model_resolved", False) and decision_model == arguments.model.strip():
             # The pool parent already resolved this model: use it verbatim, never expand it again
             # (daily -> sonnet must not become gpt-6.1-sol inside the pane).
-            validated_arg_model = arguments.model.strip()
+            validated_decision_model = decision_model
         else:
-            validated_arg_model = (
-                resolve_model_for_harness(adapter.kind, arguments.model, custom=run_cfg.harnesses)
-                if arguments.model
-                else None
+            validated_decision_model = resolve_model_for_harness(
+                adapter.kind, decision_model, custom=run_cfg.harnesses,
             )
         profile_model = (
             resolve_profile_model(adapter.kind, arguments.profile, custom=run_cfg.harnesses)
@@ -2987,23 +3093,15 @@ def _run(arguments: argparse.Namespace) -> int:
             else None
         )
         routed_model = str(run_route_rec.metrics["model"]) if (run_route_rec and run_route_rec.metrics.get("model")) else None
-        run_override_model = (
-            None if arguments.model
-            else override_role_model(run_override, "executor", adapter.kind, custom=run_cfg.harnesses)
-        )
-        resolved_override_model = (
-            resolve_model_for_harness(adapter.kind, run_override_model, custom=run_cfg.harnesses)
-            if run_override_model
-            else None
-        )
-        # Aliases and profile names expand exactly once. Sources already resolved (--model,
-        # --profile, the override model, and the contract model that 'pitloop cut' resolved
-        # before storing it) are used as they are: expanding them again would chain user
-        # aliases (daily -> sonnet -> gpt-6.1-sol). Only raw sources (an alias executor's
-        # default, the routed model, the harness default) are expanded here, once.
+        # Aliases and profile names expand exactly once. Sources already resolved (the decision
+        # model, --profile, and the contract model that 'pitloop cut' resolved before storing
+        # it) are used as they are: expanding them again would chain user aliases
+        # (daily -> sonnet -> gpt-6.1-sol). Only raw sources (the routed model and the harness
+        # default) are expanded here, once.
+        stored_model_source = contract_model if (decision_is_stored or decision_model is None) else None
         model_sources = (
-            (validated_arg_model, True), (profile_model, True), (explicit_alias_model, False),
-            (resolved_override_model, True), (routed_model, False), (contract_model, True),
+            (validated_decision_model, True), (profile_model, True),
+            (routed_model, False), (stored_model_source, True),
             (adapter.default_model, False),
         )
         effective_model, model_resolved = next(
@@ -3016,10 +3114,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 pass
         run_override_note = (
             run_override.summary()
-            if run_override is not None and (
-                run_override_executor_used
-                or (resolved_override_model is not None and effective_model == resolved_override_model)
-            )
+            if run_override is not None and run_decision.override_applied
             else None
         )
         effective_effort = (
@@ -3111,6 +3206,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 "task_id": task.task_id,
                 "project": task.project,
                 **({"active_override": run_override_note} if run_override_note else {}),
+                **_override_fields(run_decision),
                 **_profile_json(),
                 "executor": plan.executor,
                 "model": plan.model,
@@ -3143,6 +3239,11 @@ def _run(arguments: argparse.Namespace) -> int:
             # (an audited `refused` claim); a nested claimed run is fenced by its claim.
             _raise_if_goal_stopped(machine, task)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        if _ignored_executor_override(run_inspection, arguments) and not (
+            (getattr(arguments, "launch_id", None) or "").strip()
+        ):
+            # A nested pool child never repeats the audit row its parent already wrote.
+            _record_override_bypass_event(machine.connection, task, "run:ignore-override", run_inspection)
         ensure_worktree_trusted(Path(task.repo_root), worktree_path)
         launch_snapshot = _ensure_launch_ref_snapshot(task, worktree_path)
         # Pointer launches fingerprint the on-disk spec; inline launches fingerprint the
@@ -3272,6 +3373,8 @@ def _run(arguments: argparse.Namespace) -> int:
                     cmd.append("--restricted")
                 if getattr(arguments, "inline_prompt", False):
                     cmd.append("--inline-prompt")
+                if getattr(arguments, "ignore_override", False):
+                    cmd.append("--ignore-override")
                 if getattr(arguments, "prompt_file", None) is not None:
                     cmd.extend(["--prompt-file", str(arguments.prompt_file)])
                 return cmd
@@ -3330,6 +3433,7 @@ def _run(arguments: argparse.Namespace) -> int:
             current = machine.get_task(task.project, task.task_id) or task
             payload = {
                 **({"active_override": run_override_note} if run_override_note else {}),
+                **_override_fields(run_decision),
                 **_profile_json(),
                 "task": current.to_dict(),
                 "backend": "pool",
@@ -3659,6 +3763,7 @@ def _run(arguments: argparse.Namespace) -> int:
 
     payload = {
         **({"active_override": run_override_note} if run_override_note else {}),
+        **_override_fields(run_decision),
         **_profile_json(),
         "task": updated.to_dict(),
         "backend": handle.backend,
@@ -4807,11 +4912,10 @@ def _run_cli_critic(
 def _review(arguments: argparse.Namespace) -> int:
     # "--reviewer auto" (or blank) means automatic routing, exactly like no --reviewer.
     arguments.reviewer = normalize_reviewer_choice(arguments.reviewer)
-    if not arguments.reviewer and arguments.model:
-        arguments.reviewer = infer_harness_from_model(arguments.model)
     cfg = load_config(getattr(arguments, "config_path", None))
     override_applied = False
     review_override_note: str | None = None
+    review_override_fields: dict[str, Any] = {}
     if arguments.override_reason is not None:
         arguments.override_reason = arguments.override_reason.strip()
         if len("".join(arguments.override_reason.split())) < 12:
@@ -4880,21 +4984,23 @@ def _review(arguments: argparse.Namespace) -> int:
             if task.worktree
             else default_worktree_path(Path(task.repo_root), task.task_id)
         )
-        review_override = _override_for(task.repo_root, cfg=cfg)
-        override_model_used = False
-        if not arguments.reviewer and review_override is not None and review_override.reviewer:
-            arguments.reviewer = review_override.reviewer
-            override_applied = True
-        if not arguments.model:
-            review_override_model = override_role_model(
-                review_override, "reviewer", arguments.reviewer, custom=cfg.harnesses,
+        review_inspection = _inspect_override_for(task.repo_root, cfg=cfg)
+        review_override = review_inspection.override
+        review_decision = _role_decision(
+            "reviewer", review_inspection, cfg, arguments,
+            requested_harness=normalize_reviewer_choice(arguments.reviewer), requested_model=arguments.model,
+        )
+        _emit_override_report(review_decision, as_json=bool(arguments.json))
+        review_override_fields = _override_fields(review_decision)
+        override_applied = review_decision.override_applied
+        review_requested_model = arguments.model
+        arguments.reviewer = review_decision.harness
+        arguments.model = review_decision.model
+        if arguments.model and arguments.model != review_requested_model and arguments.reviewer:
+            arguments.model = resolve_model_for_harness(
+                arguments.reviewer, arguments.model, custom=cfg.harnesses,
             )
-            if review_override_model:
-                arguments.model = resolve_model_for_harness(
-                    arguments.reviewer, review_override_model, custom=cfg.harnesses,
-                )
-                override_model_used = True
-        if review_override is not None and (override_applied or override_model_used):
+        if review_override is not None and override_applied:
             review_override_note = review_override.summary()
             if not arguments.json:
                 print(f"override active: {review_override_note}")
@@ -4972,6 +5078,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 "skipped": True, "receipt_path": str(receipt_target), "reason": tier_note,
                 "task": updated.to_dict(), "admission": skip_admission.to_dict(),
                 "passed": bool(skip_admission.admitted),
+                **review_override_fields,
             }
             if arguments.json:
                 print(json.dumps(payload, ensure_ascii=False))
@@ -5126,6 +5233,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 chosen_reviewer, chosen_model, preview_refusal = None, None, str(error)
             preview = {
                 **({"critic_refusal": preview_refusal} if preview_refusal else {}),
+                **review_override_fields,
                 "author_provider": skipped_identity["author_provider"],
                 "task_id": task.task_id,
                 "project": task.project,
@@ -5451,6 +5559,7 @@ def _review(arguments: argparse.Namespace) -> int:
     receipt_sha256 = _hashlib.sha256(receipt_target.read_bytes()).hexdigest()
     payload = {
         **({"active_override": review_override_note} if review_override_note else {}),
+        **review_override_fields,
         "verdict": report.verdict,
         "admission": admission,
         "passed": gate_passed,
@@ -6112,10 +6221,13 @@ def _list(arguments: argparse.Namespace) -> int:
             project=arguments.project,
             include_archived=arguments.include_archived,
         )
+    list_inspection = _inspect_override_for(Path.cwd(), getattr(arguments, "config_path", None))
+    # The JSON shape is a bare list of tasks, so a bad override file is reported on stderr only.
+    warn_override_problem(list_inspection)
     if arguments.json:
         print(json.dumps([task.to_dict() for task in tasks], ensure_ascii=False))
         return 0
-    list_override = _override_for(Path.cwd(), getattr(arguments, "config_path", None))
+    list_override = list_inspection.override
     if list_override is not None:
         print(f"override active: {list_override.banner()}")
     list_profile = get_active_workspace_profile()
@@ -6417,6 +6529,59 @@ def _shunt_guard(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _apply_route_override(
+    rec: Any, exec_decision: Any, rev_decision: Any, *, tier: int, cfg: Any,
+) -> Any:
+    """Apply the executor/reviewer override decisions to a route recommendation.
+
+    An overridden executor gets its own model and a freshly paired opposite-provider critic, so
+    route never reports a critic that shares a vendor with the executor it recommends. An
+    overridden reviewer is reported as the critic as it is.
+    """
+    exec_applied = bool(exec_decision.override_applied and exec_decision.harness)
+    rev_applied = bool(rev_decision.override_applied and rev_decision.harness)
+    if not (exec_applied or rev_applied):
+        return rec
+    metrics = dict(rec.metrics)
+    recommended = rec.recommended
+    reason = rec.reason
+    profile = str(metrics.get("profile") or "standard")
+    if exec_applied:
+        recommended = exec_decision.harness
+        if exec_decision.model:
+            author_model = resolve_model_for_harness(recommended, exec_decision.model, custom=cfg.harnesses)
+        else:
+            author_model = resolve_profile_model(recommended, profile, custom=cfg.harnesses)
+        metrics["model"] = author_model
+        if recommended != rec.recommended:
+            metrics["effort"] = resolve_profile_effort(recommended, profile, custom=cfg.harnesses)
+        reason = f"{reason} Active override forces executor {recommended}."
+    else:
+        author_model = metrics.get("model")
+    critic_profile = "frontier" if tier == 3 else "standard"
+    if rev_applied:
+        critic_harness = rev_decision.harness
+        critic_model = (
+            resolve_model_for_harness(critic_harness, rev_decision.model, custom=cfg.harnesses)
+            if rev_decision.model
+            else resolve_profile_model(critic_harness, critic_profile, custom=cfg.harnesses)
+        )
+        critic_effort = metrics.get("critic_effort") or "high"
+        reason = f"{reason} Active override forces reviewer {critic_harness}."
+    else:
+        try:
+            critic_harness, critic_model, critic_effort = pair_opposite_critic(
+                recommended, tier=tier, custom_harnesses=cfg.harnesses, author_model=author_model,
+            )
+        except ValueError:
+            critic_harness, critic_model, critic_effort = None, None, None
+    metrics.update({
+        "critic_harness": critic_harness, "critic_model": critic_model, "critic_effort": critic_effort,
+        "override_applied": True,
+    })
+    return replace(rec, recommended=recommended, reason=reason, metrics=metrics)
+
+
 def _route(arguments: argparse.Namespace) -> int:
     cfg = load_config(arguments.config_path)
     defaults = resolve_project_defaults(cfg, arguments.project)
@@ -6446,6 +6611,13 @@ def _route(arguments: argparse.Namespace) -> int:
             packet_text=packet_text,
             repo_root=getattr(arguments, "repo", None),
         )
+    route_repo = getattr(arguments, "repo", None)
+    route_inspection = _inspect_override_for(route_repo if route_repo is not None else Path.cwd(), cfg=cfg)
+    route_exec_decision = _role_decision("executor", route_inspection, cfg, arguments)
+    route_rev_decision = _role_decision("reviewer", route_inspection, cfg, arguments)
+    _emit_override_report(route_exec_decision, as_json=bool(arguments.json))
+    rec = _apply_route_override(rec, route_exec_decision, route_rev_decision, tier=tier, cfg=cfg)
+    route_override_fields = _override_fields(route_exec_decision)
     matched_skills = []
     if getattr(arguments, "with_skills", False) and packet_text:
         matched_skills = match_skills(
@@ -6454,7 +6626,7 @@ def _route(arguments: argparse.Namespace) -> int:
             global_skills_dir=getattr(arguments, "global_skills", None),
         )
     if arguments.json:
-        out_payload = rec.to_dict()
+        out_payload = {**rec.to_dict(), **route_override_fields}
         if getattr(arguments, "with_skills", False):
             out_payload["matched_skills"] = [m.to_dict() for m in matched_skills]
             out_payload["skill_pointers"] = format_skill_pointers(matched_skills)
