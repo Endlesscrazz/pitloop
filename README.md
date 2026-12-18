@@ -32,7 +32,20 @@ A Gemini stub writes 3. A Claude stub uses the failure report to write 2.
 A Codex stub approves the commit. The demo advances the branch and Pitloop refuses that approval.
 After fresh checks, expect `PASS wave/demo=2 main=1` and `PASS clean: zero worker worktrees`.
 The demo uses temporary files, no keys and no live agents. The demo and `--version` are preview features.
-MCP delegation blocks its stream. Unattended loops omit automatic lessons.
+Unattended loops omit automatic lessons.
+
+### v1.6 command names and delegation (offline-tested preview)
+
+`pitloop` (or `python -m pitloop`) is the primary command. `ocx` and `ocx2` still work as temporary forwarding aliases.
+Each alias prints a deprecation warning on stderr, keeps JSON on stdout clean, and goes away in v1.7.
+Settings use `PITLOOP_*` names; the matching `OCX_*` names stay accepted during v1.6.
+New task branches default to `pitloop/<task_id>`. Existing `ocx/*` branches keep working.
+To see what an upgrade of an old OCX home would do, run `pitloop profile migrate --preview`. It writes nothing.
+
+The legacy synchronous `pitloop_delegate` path still blocks its MCP stream while a delegation runs.
+v1.6 adds a durable background job store and a pull/lease planner inbox (`pitloop inbox`).
+Offline tests exercise both, including an MCP stdio client. No live planner trial has run, so live delivery to a planner stays unverified.
+See [capabilities](docs/CAPABILITIES.md#v16-offline-proof) for what each test covers.
 
 ---
 
@@ -159,12 +172,13 @@ pitloop review add-value --project demo
 # After review passes, merge from the main checkout before cleanup.
 cd "$REPO_ROOT"
 git checkout main
-git merge --no-ff ocx/add-value -m "Merge add-value"
+git merge --no-ff pitloop/add-value -m "Merge add-value"
 pitloop clean add-value --project demo --into main
 ```
 
 `verify` checks committed `base..HEAD` changes and requires a clean worktree. Commit your edits before verification.
 Tier 1 skips the AI critic after deterministic verification. Tier 2 allows two review rounds; Tier 3 allows three.
+Tasks cut before v1.6 keep their `ocx/<task_id>` branch name; use that name when you merge them.
 A lower configured cap still applies. Tier 2/3 review needs a working critic harness; fix blockers and commit before retrying.
 `clean --into main` verifies merge ancestry. It does not perform the merge.
 
@@ -254,8 +268,8 @@ pitloop goal create v1-auth --title "Ship OAuth flow" --project app --planned 3
 pitloop profile presets                                 # list solo/team/fleet topology presets
 pitloop profile init ./my-profile --preset solo --runtime headless --apply
 pitloop profile status
+pitloop profile migrate --preview                       # read-only plan to move an old OCX home into a Pitloop profile
 pitloop profile eject                                   # byte-exact SHA-256 restore
-
 # Self-learning, calibration, locking & harnesses
 pitloop harnesses --include-bundled                     # list built-in + TOML-manifest harnesses
 pitloop learn --mine                                    # surface blockers seen >= 2 tasks (auto-mined by default in v1.4)
