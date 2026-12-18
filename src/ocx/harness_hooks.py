@@ -507,7 +507,9 @@ _TRANSCRIPT_SKIP_PREFIXES = (
     "Stop hook feedback:", "<agent-message", "[Image:",
 )
 # Tag-style blocks are dropped whole; the rest are stripped line by line so real text survives.
-_TRANSCRIPT_BLOCK_PREFIXES = _TRANSCRIPT_SKIP_PREFIXES[:4] + ("<agent-message",)
+_TRANSCRIPT_BLOCK_PREFIXES = _TRANSCRIPT_SKIP_PREFIXES[:4]
+# Closed agent-message blocks are cut out first, so user text before or after them survives.
+_AGENT_MESSAGE_BLOCK_RE = re.compile(r"<agent-message\b[^>]*>.*?</agent-message>", re.DOTALL | re.IGNORECASE)
 
 
 def _user_record_text(obj: Any) -> str:
@@ -545,6 +547,7 @@ def _recent_user_messages(transcript_path: str, limit: int = 6) -> list[str]:
                 text = _user_record_text(obj).strip()
                 if not text or text.startswith(_TRANSCRIPT_BLOCK_PREFIXES):
                     continue
+                text = _AGENT_MESSAGE_BLOCK_RE.sub("\n", text)
                 kept = [
                     ln.strip() for ln in text.splitlines()
                     if ln.strip() and not ln.strip().startswith(_TRANSCRIPT_SKIP_PREFIXES)

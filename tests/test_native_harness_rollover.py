@@ -1338,6 +1338,26 @@ class ZeroBloatHandoffTests(unittest.TestCase):
             for noise in ("Stop hook feedback:", "<agent-message", "[Image:"):
                 self.assertNotIn(noise, m)
 
+    def test_leading_agent_message_noise_keeps_following_user_text(self):
+        self.write_rows([
+            "<agent-message from=worker>done</agent-message>\nPlease wait for my approval before continuing.",
+            "<agent-message from=worker id=2>\nline one of report\nline two of report\n</agent-message>\nSecond real ask.",
+            [
+                {"type": "text", "text": "<agent-message from=w>done</agent-message>"},
+                {"type": "text", "text": "Array real user text"},
+            ],
+            "<agent-message from=w>only noise</agent-message>",
+            "<AGENT-MESSAGE x=1>\nonly multi\nline noise\n</AGENT-MESSAGE>",
+            "<agent-message unclosed line\nreal after unclosed",
+        ])
+        msgs = harness_hooks._recent_user_messages(str(self.transcript), limit=10)
+        self.assertEqual(msgs, [
+            "Please wait for my approval before continuing.",
+            "Second real ask.",
+            "Array real user text",
+            "real after unclosed",
+        ])
+
     def test_fallback_stamps_role_pane_and_live_git_branch(self):
         self.git("init", "-q")
         self.git("checkout", "-q", "-b", "feature/zero-bloat")
