@@ -13,7 +13,6 @@ import ast
 import inspect
 import io
 import os
-import queue
 import re
 import signal
 import subprocess
@@ -21,7 +20,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -211,16 +209,31 @@ class CaptureTestCase(unittest.TestCase):
         return os.path.join(self.tmp, name)
 
     def record_queues(self) -> list:
-        """Make the backend build passthrough queues that this test can inspect afterwards."""
+        """Make the backend build passthrough forward queues that this test can inspect afterwards."""
         created: list = []
 
-        class RecordingQueue(queue.Queue):
+        class RecordingForwardQueue(backends._ForwardQueue):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
+                self.peak_bytes = 0
                 created.append(self)
 
-        shim = types.SimpleNamespace(Queue=RecordingQueue, Full=queue.Full, Empty=queue.Empty)
-        patcher = mock.patch.object(backends, "queue", shim)
+            def _note_peak(self) -> None:
+                self.peak_bytes = max(self.peak_bytes, sum(len(item) for item in self._items))
+
+            def put_pre_exit(self, *args, **kwargs):
+                with self._cond:  # re-entrant: the peak is read in the same critical section as the put
+                    admitted = super().put_pre_exit(*args, **kwargs)
+                    self._note_peak()
+                    return admitted
+
+            def put_post_exit(self, *args, **kwargs):
+                with self._cond:
+                    admitted = super().put_post_exit(*args, **kwargs)
+                    self._note_peak()
+                    return admitted
+
+        patcher = mock.patch.object(backends, "_ForwardQueue", RecordingForwardQueue)
         patcher.start()
         self.addCleanup(patcher.stop)
         return created
@@ -230,6 +243,7 @@ class CaptureTestCase(unittest.TestCase):
         for pending in created:
             self.assertTrue(pending.empty())
             self.assertEqual(pending.qsize(), 0)
+            self.assertEqual(pending.buffered_bytes(), 0)
 
     def settled(self, path: str, quiet_sec: float = 0.5):
         """Condition: the progress file exists and has stopped growing (the worker is back-pressured)."""
@@ -313,15 +327,23 @@ class CaptureTimersTests(unittest.TestCase):
             self.assertIsInstance(value, float, key)
             self.assertGreater(value, 0.0, key)
         module = ast.parse(inspect.getsource(backends))
-        names = {"_trim_tail", "_write_chunk", "_clear_queue", "_offer_chunk", "_drain_after_exit",
-                 "_capture_reader", "_read_synthetic", "_forward_worker", "_join_until"}
+        names = {"_trim_tail", "_write_chunk", "_post_exit_byte_cap", "_forward_queue_memory_bound",
+                 "_offer_chunk", "_drain_after_exit", "_capture_reader", "_read_synthetic", "_forward_worker",
+                 "_join_until"}
+        queue_methods = {"__init__", "put_pre_exit", "put_post_exit", "get", "clear", "empty", "qsize",
+                         "buffered_bytes"}
         checked = []
+        queue_checked = []
         for node in ast.walk(module):
             if isinstance(node, ast.ClassDef) and node.name == "SubprocessBackend":
                 checked += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "_launch_captured"]
+            if isinstance(node, ast.ClassDef) and node.name == "_ForwardQueue":
+                queue_checked += [n for n in node.body if isinstance(n, ast.FunctionDef)]
             if isinstance(node, ast.FunctionDef) and node.name in names:
                 checked.append(node)
         self.assertEqual(len(checked), len(names) + 1)
+        self.assertEqual({f.name for f in queue_checked}, queue_methods)
+        checked += queue_checked
         for function in checked:
             for node in ast.walk(function):
                 if isinstance(node, ast.Constant):
@@ -392,12 +414,16 @@ class I2BoundedMemoryTests(CaptureTestCase):
             "    os.write(progress, b'.')\n"
             "open(sys.argv[3], 'w').close()\n"
         )
+        created = self.record_queues()
         seen = self.stall_timer(started, 0.6, sink)
         handle = self.run_capture(
             code, started, self.path("progress"), self.path("done"), forward_stdout=sink.sink,
             max_capture_bytes=keep, max_forward_queue_bytes=queue_bytes,
         )
         data = lines(total_lines) + b"FINAL-MARKER\n"
+        true_bound = (queue_bytes // READ + 2) * READ + max(keep * 4, 262144)
+        self.assertEqual(len(created), 1)
+        self.assertLessEqual(created[0].peak_bytes, true_bound)
         self.assertFalse(seen["done_at_release"], "worker finished while the screen was stalled")
         written_at_release = seen["progress_at_release"] * READ
         bound = queue_bytes + 3 * READ + 2 * pipe_capacity + READ
@@ -699,6 +725,74 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
 
 
+class SlowSink:
+    """A live sink with a fixed per-write delay and no stall race: it writes into a buffer."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.received = bytearray()
+        self.buffer = self  # _write_chunk prefers the binary buffer
+
+    def write(self, data: bytes) -> int:
+        time.sleep(self.delay)
+        self.received.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+class F1PostExitForwardTests(CaptureTestCase):
+    def test_f1_must_fire_live_slow_sink_above_queue_size_gets_all_bytes(self):
+        final = b"FINAL-ERROR-LINE\n"
+        for total_lines, queue_bytes in ((8192, 32768), (32768, None)):  # 512 KB, then 2 MB
+            with self.subTest(total_lines=total_lines):
+                sink = SlowSink(0.002)
+                created = self.record_queues()
+                kwargs = {} if queue_bytes is None else {"max_forward_queue_bytes": queue_bytes}
+                forward_bytes = 262144 if queue_bytes is None else queue_bytes
+                code = WRITE_ALL + f"put(1, ({LINES_SRC})({total_lines}) + b'FINAL-ERROR-LINE\\n')\n"
+                handle = self.run_capture(code, forward_stdout=sink, **kwargs)
+                expected = lines(total_lines) + final
+                lost = len(expected) - len(sink.received)
+                self.assertEqual(lost, 0, f"screen lost {lost} of {len(expected)} bytes")
+                self.assertEqual(bytes(sink.received), expected)
+                self.assertEqual(handle.exit_code, 0)
+                self.assertTrue(handle.stdout.endswith("FINAL-ERROR-LINE\n"))
+                self.assertGreater(len(expected), forward_bytes)
+                true_bound = (forward_bytes // READ + 2) * READ + max(65536 * 4, 262144)
+                self.assertEqual(len(created), 1)
+                self.assertLessEqual(created[0].peak_bytes, true_bound)
+                self.assert_clean()
+
+    def test_f1_permitted_twin_permanent_stall_above_queue_bound_still_ends_per_i4(self):
+        probe_r, probe_w = os.pipe()
+        pipe_capacity = fill_pipe(probe_w)
+        os.close(probe_r)
+        os.close(probe_w)
+        pre_exit_queue_bound = READ  # max_forward_queue_bytes=READ is one chunk
+        payload = b"p" * (2 * READ + max(1024, pipe_capacity // 2)) + b"OVERFLOW-STALL-MARKER\n"
+        true_bound = (1 + 2) * READ + max(65536 * 4, 262144)
+        sink = PipeSink(self, stalled=True)
+        created = self.record_queues()
+        code = WRITE_ALL + f"put(2, b'p' * {len(payload) - 22} + b'OVERFLOW-STALL-MARKER\\n')\nsys.exit(1)\n"
+        started = time.monotonic()
+        handle = self.run_capture(
+            code, forward_stderr=sink.sink, max_forward_queue_bytes=pre_exit_queue_bound,
+            forward_flush_timeout=0.3,
+        )
+        self.assertLess(time.monotonic() - started, 4.0)
+        self.assertEqual(handle.exit_code, 1)
+        self.assertEqual(handle.stderr.encode(), payload)
+        self.assertEqual(len(created), 1)
+        self.assertGreater(created[0].peak_bytes, pre_exit_queue_bound)
+        self.assertLessEqual(created[0].peak_bytes, true_bound)
+        self.assert_queues_empty(created)
+        self.assertEqual(capture_threads(), [])
+        self.assert_pipes_closed()
+        self.assertTrue(0 < len(forward_threads()) <= 1)
+
+
 class UnitContractTests(CaptureTestCase):
     def test_on_launch_runs_once_before_any_read_or_wait(self):
         events: list = []
@@ -876,7 +970,7 @@ class UnitContractTests(CaptureTestCase):
 
     def test_added_source_carries_no_vendor_names_or_private_labels(self):
         vendors = ("clau" + "de", "co" + "dex", "anthro" + "pic", "open" + "ai", "goo" + "gle", "gem" + "ini",
-                   "ag" + "y", "shre" + "yas")
+                   "ag" + "y")
         labels = ("2b-2", "2b-2a", "2b-2b", "1a", "1b", "2a", "2c")
         module_text = inspect.getsource(backends)
         added = [

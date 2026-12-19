@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import collections
 from dataclasses import replace
 import io
 import json
 import os
-import queue
 import re
 import selectors
 import shlex
@@ -828,42 +828,102 @@ def _write_chunk(sink: Any, chunk: bytes) -> None:
         pass
 
 
-def _clear_queue(pending: queue.Queue) -> None:
-    while True:
-        try:
-            pending.get_nowait()
-        except queue.Empty:
-            return
+def _post_exit_byte_cap(keep: int) -> int:
+    """Most bytes a reader takes from one pipe after the worker exited."""
+    return max(keep * 4, 262144)
+
+
+def _forward_queue_memory_bound(max_chunks: int, keep: int) -> int:
+    """Most bytes one forwarding queue can hold: `max_chunks` pre-exit chunks, one chunk in the reader's
+    hand at exit, and the post-exit drained bytes. Reads are whole chunks, so the read that crosses the byte
+    cap adds less than one more chunk."""
+    return (max_chunks + 2) * _CAPTURE_READ_SIZE + _post_exit_byte_cap(keep)
+
+
+class _ForwardQueue:
+    """One FIFO between a capture reader and its forwarder. Before exit a full queue pauses the reader;
+    after exit every chunk is admitted in order (the byte cap on post-exit reads bounds the memory)."""
+
+    def __init__(self, max_chunks: int) -> None:
+        self._max_chunks = max(1, max_chunks)
+        self._items: collections.deque[bytes] = collections.deque()
+        self._cond = threading.Condition()
+
+    def put_pre_exit(
+        self, chunk: bytes, exited: threading.Event, cancel_read: threading.Event, poll: float,
+    ) -> bool:
+        """Wait while the queue is full. Return False when the worker exited or the read was cancelled first."""
+        with self._cond:
+            while len(self._items) >= self._max_chunks:
+                if exited.is_set() or cancel_read.is_set():
+                    return False
+                self._cond.wait(timeout=poll)
+            if cancel_read.is_set():
+                return False
+            self._items.append(chunk)
+            self._cond.notify()
+            return True
+
+    def put_post_exit(self, chunk: bytes, cancel_read: threading.Event) -> bool:
+        """Admit a chunk without a size check. The only refusal is a cancelled read."""
+        with self._cond:
+            if cancel_read.is_set():
+                return False
+            self._items.append(chunk)
+            self._cond.notify()
+            return True
+
+    def get(self, timeout: float) -> bytes | None:
+        """Pop the oldest chunk, or return None when none arrived in time. The lock is free on return."""
+        with self._cond:
+            if not self._items:
+                self._cond.wait(timeout=timeout)
+            if not self._items:
+                return None
+            chunk = self._items.popleft()
+            if len(self._items) < self._max_chunks:
+                self._cond.notify_all()
+        return chunk
+
+    def clear(self) -> None:
+        with self._cond:
+            self._items.clear()
+            self._cond.notify_all()
+
+    def empty(self) -> bool:
+        with self._cond:
+            return not self._items
+
+    def qsize(self) -> int:
+        with self._cond:
+            return len(self._items)
+
+    def buffered_bytes(self) -> int:
+        with self._cond:
+            return sum(len(item) for item in self._items)
 
 
 def _offer_chunk(
-    pending: queue.Queue | None, chunk: bytes, exited: threading.Event, cancel_read: threading.Event, poll: float,
+    pending: _ForwardQueue | None, chunk: bytes, exited: threading.Event, cancel_read: threading.Event,
+    poll: float,
 ) -> None:
     """Hand a chunk to the forwarder. Before exit a full queue pauses the reader (OS back-pressure on the
-    worker); after exit the offer is one best-effort put that never blocks."""
+    worker). A chunk already in hand when the worker exits is still admitted, in order."""
     if pending is None:
         return
-    while not cancel_read.is_set():
-        if exited.is_set():
-            try:
-                pending.put_nowait(chunk)
-            except queue.Full:
-                pass
-            return
-        try:
-            pending.put(chunk, timeout=poll)
-            return
-        except queue.Full:
-            continue
+    if pending.put_pre_exit(chunk, exited, cancel_read, poll):
+        return
+    if exited.is_set() and not cancel_read.is_set():
+        pending.put_post_exit(chunk, cancel_read)
 
 
 def _drain_after_exit(
-    fd: int, selector: selectors.BaseSelector, pending: queue.Queue | None, tail: bytearray, keep: int,
+    fd: int, selector: selectors.BaseSelector, pending: _ForwardQueue | None, tail: bytearray, keep: int,
     drain_sec: float, cancel_read: threading.Event, poll: float,
 ) -> None:
     """After the worker exited: read what is already buffered, then wait at most `drain_sec` in total
     (a fixed wall-clock deadline that incoming writes never reset) for descendants still holding the pipe."""
-    byte_cap = max(keep * 4, 262144)
+    byte_cap = _post_exit_byte_cap(keep)
     total = 0
     at_end = False
 
@@ -883,10 +943,7 @@ def _drain_after_exit(
         total += len(chunk)
         _trim_tail(tail, chunk, keep)
         if pending is not None:
-            try:
-                pending.put_nowait(chunk)
-            except queue.Full:
-                pass
+            pending.put_post_exit(chunk, cancel_read)
         return True
 
     while total < byte_cap and not cancel_read.is_set() and take():
@@ -903,7 +960,7 @@ def _drain_after_exit(
 
 
 def _capture_reader(
-    pipe: Any, pending: queue.Queue | None, tail: bytearray, keep: int, exited: threading.Event,
+    pipe: Any, pending: _ForwardQueue | None, tail: bytearray, keep: int, exited: threading.Event,
     cancel_read: threading.Event, done: threading.Event, drain_sec: float,
 ) -> None:
     """Own one worker pipe: keep its rolling tail current on every read, then offer chunks to the forwarder.
@@ -942,11 +999,17 @@ def _capture_reader(
 
 
 def _read_synthetic(
-    pipe: Any, pending: queue.Queue | None, tail: bytearray, keep: int, exited: threading.Event,
+    pipe: Any, pending: _ForwardQueue | None, tail: bytearray, keep: int, exited: threading.Event,
     cancel_read: threading.Event, poll: float,
 ) -> None:
-    """Read a stream that has no OS file descriptor, until end of stream or cancel."""
+    """Read a stream that has no OS file descriptor, until end of stream or cancel. After exit it reads at
+    most the post-exit byte cap, like a real pipe."""
+    byte_cap = _post_exit_byte_cap(keep)
+    post_total = 0
     while not cancel_read.is_set():
+        after_exit = exited.is_set()
+        if after_exit and post_total >= byte_cap:
+            return
         try:
             chunk = pipe.read(_CAPTURE_READ_SIZE)
         except (OSError, ValueError):
@@ -955,20 +1018,21 @@ def _read_synthetic(
             return
         if isinstance(chunk, str):
             chunk = chunk.encode("utf-8", errors="replace")
+        if after_exit:
+            post_total += len(chunk)
         _trim_tail(tail, chunk, keep)
         _offer_chunk(pending, chunk, exited, cancel_read, poll)
 
 
 def _forward_worker(
-    sink: Any, pending: queue.Queue, lock: threading.Lock, reader_done: threading.Event,
+    sink: Any, pending: _ForwardQueue, lock: threading.Lock, reader_done: threading.Event,
     cancel_forward: threading.Event,
 ) -> None:
     """Write queued chunks to one sink until cancelled, or until the reader is done and the queue is empty."""
     poll = CAPTURE_TIMERS["poll_interval_sec"]
     while not cancel_forward.is_set():
-        try:
-            chunk = pending.get(timeout=poll)
-        except queue.Empty:
+        chunk = pending.get(timeout=poll)
+        if chunk is None:
             if reader_done.is_set() and pending.empty():
                 return
             continue
@@ -1015,9 +1079,13 @@ class SubprocessBackend(RuntimeBackend):
         to `forward_stdout` / `forward_stderr` (file-like sinks).
 
         Capture is decoupled from forwarding. One reader thread per worker pipe owns that pipe and never
-        touches a sink; a separate forwarder thread per sink drains a bounded queue. Before the worker exits
-        a full queue pauses the reader, so OS pipe back-pressure slows the worker and memory stays bounded
-        (about `max_forward_queue_bytes` per stream). After it exits, forwarding offers never block.
+        touches a sink; a separate forwarder thread per sink drains one FIFO queue. Before the worker exits
+        a full queue pauses the reader, so OS pipe back-pressure slows the worker and memory stays bounded.
+        The pause starts once `max_forward_queue_bytes` (rounded up to 8192-byte chunks) is queued, and the
+        OS pipe buffer fills after that. After the worker exits, every chunk is queued in order and none is
+        dropped. The queue then holds fewer than `(max_chunks + 2) * 8192 + max(4 * max_capture_bytes, 262144)`
+        bytes per stream: the rounded forward queue, one chunk in the reader's hand at exit, the post-exit
+        byte cap, and the one whole chunk that crosses that cap.
 
         Permanent stall contract: capture completes independently of screen forwarding. Past
         `forward_flush_timeout`, `launch()` cancels further forwarding, clears unforwarded queued chunks,
@@ -1025,6 +1093,9 @@ class SubprocessBackend(RuntimeBackend):
         writes to a stalled sink still block; the backend only guarantees that the capture and the exit code
         are returned first. At most two daemon forwarder threads per launch can stay blocked on a wedged
         sink; they hold no lock that a later launch needs (the per-sink locks are local to each launch).
+        A live sink that is too slow to drain the post-exit backlog inside `forward_flush_timeout` loses the
+        rest of the unforwarded screen output when that timeout expires, as a stalled sink does; the
+        capture and the exit code stay complete.
         A worker that floods more than `max_capture_bytes` before a stalled sink is released is held by
         back-pressure, not buffered, so a sink that never drains can keep a heavy writer from exiting.
 
@@ -1084,7 +1155,7 @@ class SubprocessBackend(RuntimeBackend):
         tails = {name: bytearray() for name in pipes}
         exited, cancel_read, cancel_forward = threading.Event(), threading.Event(), threading.Event()
         reader_done = {name: threading.Event() for name in pipes}
-        queues: dict[str, queue.Queue] = {}
+        queues: dict[str, _ForwardQueue] = {}
         sink_locks = {id(sink): threading.Lock() for sink in sinks.values() if sink is not None}  # launch-local
         readers: list[threading.Thread] = []
         forwarders: list[threading.Thread] = []
@@ -1105,7 +1176,7 @@ class SubprocessBackend(RuntimeBackend):
             cancel_read.set()
             cancel_forward.set()
             for pending in queues.values():
-                _clear_queue(pending)
+                pending.clear()
             try:
                 if process.poll() is None:
                     _stop_and_reap(process)
@@ -1114,7 +1185,7 @@ class SubprocessBackend(RuntimeBackend):
                 # The first clear woke any reader blocked on a full queue, and that reader may have
                 # published one more chunk. Clear again now that no reader is publishing.
                 for pending in queues.values():
-                    _clear_queue(pending)
+                    pending.clear()
                 close_pipes()
                 _join_until(forwarders, CAPTURE_TIMERS["interrupt_forward_join_sec"])
 
@@ -1130,7 +1201,7 @@ class SubprocessBackend(RuntimeBackend):
                     continue
                 sink = sinks[name]
                 if sink is not None:
-                    queues[name] = queue.Queue(maxsize=max_chunks)
+                    queues[name] = _ForwardQueue(max_chunks)
                 reader = threading.Thread(
                     target=_capture_reader, name=f"pitloop-capture-{name}", daemon=True,
                     args=(pipe, queues.get(name), tails[name], keep, exited, cancel_read,
@@ -1158,7 +1229,7 @@ class SubprocessBackend(RuntimeBackend):
             if any(t.is_alive() for t in forwarders):
                 cancel_forward.set()
                 for pending in queues.values():
-                    _clear_queue(pending)
+                    pending.clear()
         except OSError as error:
             abort()
             raise BackendError(f"Subprocess launch failed: {error}") from error
