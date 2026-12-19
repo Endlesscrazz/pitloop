@@ -534,8 +534,10 @@ class CooldownVerbTests(CooldownCase):
                 self.assertIsNone(re.search(rf"\b{re.escape(word)}\b", lowered), (argv, word))
         code, out, _ = self.cli("cooldown", "--help")
         text = _normalize(out)
-        self.assertIn("Only 'pitloop loop start' switches tools automatically", text)
-        self.assertIn("manual (not automatic yet)", text)
+        self.assertIn("'pitloop loop start' and headless 'pitloop run --backend subprocess --wait' switch tools automatically", text)
+        self.assertIn("no tool's live limit output has been verified", text)
+        self.assertNotIn("not automatic yet", text)
+        self.assertNotIn("never detects a quota error by itself", text)
         for launch in ("--pool", "inplace", "herdr", "tmux", "container", "--backend subprocess --wait"):
             self.assertIn(launch, text)
         self.assertIn("honors active cooldown marks before launch", text)
@@ -1250,9 +1252,11 @@ class PublicHygieneTests(unittest.TestCase):
         self.assertIn("--ttl", text)
         self.assertIn("--all", text)
         lowered = text.lower()
-        self.assertIn("only pitloop loop start detects quota errors and switches automatically", lowered)
+        self.assertIn("pitloop loop start and headless pitloop run --backend subprocess --wait switch tools automatically", lowered)
         self.assertIn("manual", lowered)
-        self.assertIn("not automatic yet", lowered)
+        self.assertIn("no tool's live limit output has been verified", lowered)
+        self.assertNotIn("not automatic yet", lowered)
+        self.assertNotIn("never detects a quota error by itself", lowered)
         for launch in ("--pool", "inplace", "herdr", "tmux", "container", "--backend subprocess --wait"):
             self.assertIn(launch, text)
 

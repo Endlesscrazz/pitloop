@@ -1002,8 +1002,10 @@ class ReadmeHygieneTests(unittest.TestCase):
         for boundary in ("not per account", "never pick or block a reviewer", "autofix", "inplace"):
             self.assertIn(boundary, text)
         # Automatic switching belongs to the loop alone; every other launch is manual; the tail bound is stated.
-        self.assertIn("only pitloop loop start detects quota errors and switches automatically", flat)
-        self.assertIn("not automatic yet", flat)
+        self.assertIn("pitloop loop start and headless pitloop run --backend subprocess --wait switch tools automatically", flat)
+        self.assertIn("no tool's live limit output has been verified", flat)
+        self.assertNotIn("not automatic yet", flat)
+        self.assertNotIn("never detects a quota error by itself", flat)
         self.assertIn("last 5 non-empty lines", flat)
         for stale in ("not wired yet", "manual cooldown commands are not"):
             self.assertNotIn(stale, flat)
