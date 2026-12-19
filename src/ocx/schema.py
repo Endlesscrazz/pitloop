@@ -743,6 +743,9 @@ class OcxConfig:
     default_executor_mcp_allowlist: tuple[str, ...] = ()
     default_require_acceptance: bool | None = None
     default_acceptance_cmd: str | None = None
+    # Optional reactive quota failover settings (read by later packets; they switch nothing alone).
+    default_failover_executors: tuple[str, ...] = ()
+    default_failover_cooldown_sec: int = 1800
     projects: dict[str, dict[str, Any]] = field(default_factory=dict)
     container: ContainerSpec = field(default_factory=ContainerSpec)
     budgets: BudgetSpec = field(default_factory=BudgetSpec)
@@ -805,6 +808,10 @@ class OcxConfig:
             payload["defaults"]["require_acceptance"] = self.default_require_acceptance
         if self.default_acceptance_cmd is not None:
             payload["defaults"]["acceptance_cmd"] = self.default_acceptance_cmd
+        if self.default_failover_executors:
+            payload["defaults"]["failover_executors"] = list(self.default_failover_executors)
+        if self.default_failover_cooldown_sec != 1800:
+            payload["defaults"]["failover_cooldown_sec"] = self.default_failover_cooldown_sec
         if self.override.exclude_paths:
             payload["override"] = self.override.to_dict()
         if self.hooks != HooksSpec():
