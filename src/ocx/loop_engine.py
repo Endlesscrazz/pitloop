@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -17,12 +17,21 @@ import posixpath
 import re
 import sqlite3
 import stat
+import sys
 import time
 import tomllib
 from typing import Any
 import uuid
 
 from .dag import _task_walls_overlap
+from .failover_cooldown import (
+    DEFAULT_FAILOVER_COOLDOWN_SEC,
+    cooldown_family_for_harness,
+    earliest_cooldown_expiry,
+    load_active_cooldowns,
+    record_quota_cooldown,
+    select_healthy_failover,
+)
 from .schema import (
     LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
     execute_ddl_script, schema_is_current,
@@ -1141,48 +1150,74 @@ def normalize_error_signature(text: str) -> str:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
 
 
-_VENDOR_FAMILIES = {
-    "claude": "anthropic",
-    "sonnet": "anthropic",
-    "opus": "anthropic",
-    "haiku": "anthropic",
-    "codex": "openai",
-    "gpt": "openai",
-    "openai": "openai",
-    "gemini": "google",
-    "agy": "google",
-    "antigravity": "google",
-}
+def executor_vendor_family(
+    executor: str,
+    *,
+    custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, Any] | None = None,
+) -> str:
+    """Map an executor name to its provider family, read only from the harness registry.
 
-
-def executor_vendor_family(executor: str) -> str:
-    """Map an executor alias to its vendor family (fallback: normalized name)."""
-    name = str(executor or "").strip().lower()
-    return _VENDOR_FAMILIES.get(name, name)
+    The loop holds no vendor table: the cooldown store owns the one key
+    (`failover_cooldown.cooldown_family_for_harness`). An unregistered name is its own family.
+    """
+    return cooldown_family_for_harness(executor, custom=custom, registry=registry)
 
 
 def select_failover_executor(
     current_executor: str,
     failover_chain: Sequence[str],
     tried_executors: Sequence[str],
+    *,
+    cooling_down: Sequence[str] = (),
+    custom: Mapping[str, Any] | None = None,
+    registry: Mapping[str, Any] | None = None,
+    available_fn: Callable[[str], bool] | None = None,
 ) -> str | None:
-    """Pick the next untried executor from a vendor family not yet tried.
+    """Pick the next untried executor from a provider family not yet tried or cooling down.
 
-    A quota hit throttles the whole vendor family, so candidates sharing a family
-    with the current or any already-tried executor are skipped. Returns None when
-    the chain holds no such candidate.
+    A quota hit throttles the whole provider family, so candidates sharing a family with the
+    current or any already-tried executor, or with a cooling-down family, are skipped. Returns
+    the canonical lower-cased harness name, or None when the chain holds no such candidate.
+    An explicit chain never drops a candidate for a missing binary unless `available_fn` says so.
     """
-    blocked_names = {str(current_executor).strip().lower()}
-    blocked_names.update(str(item).strip().lower() for item in tried_executors)
-    blocked_families = {executor_vendor_family(name) for name in blocked_names}
-    for candidate in failover_chain:
-        name = str(candidate).strip()
-        if not name or name.lower() in blocked_names:
-            continue
-        if executor_vendor_family(name) in blocked_families:
-            continue
-        return name
-    return None
+    return select_healthy_failover(
+        current_executor,
+        failover_chain,
+        tried_executors=tried_executors,
+        cooling_down=cooling_down,
+        custom=custom,
+        registry=registry,
+        available_fn=available_fn if available_fn is not None else (lambda _name: True),
+    )
+
+
+def _stdout_tail(stdout: str, *, max_lines: int = 5, max_chars: int = 500) -> str:
+    """The last `max_lines` non-empty lines of `stdout`, capped at the last `max_chars` characters."""
+    lines = [line for line in str(stdout or "").splitlines() if line.strip()]
+    return "\n".join(lines[-max_lines:])[-max_chars:]
+
+
+def _quota_signal_in_stderr_or_tail(exit_code: int | None, stderr: str, stdout: str) -> bool:
+    """True when a quota phrase sits in stderr, or in the final output tail of a failed run.
+
+    A quota phrase earlier in normal stdout (for example a log line about rate limits) followed
+    by an ordinary crash is not a quota failure, so it never writes a cooldown or switches tools.
+    """
+    if _QUOTA_RE.search(stderr or ""):
+        return True
+    return exit_code != 0 and bool(_QUOTA_RE.search(_stdout_tail(stdout or "")))
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """True when a callback names `name` or takes **kwargs (legacy callbacks keep their old call)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def check_worker_watchdog(
@@ -1776,8 +1811,27 @@ def run_unattended_loop(
     hook_hash_fn: Callable[[], str] | None = None,
     wall_clock_fn: Callable[[], float] = time.time,
     quota_check_fn: Callable[[str], tuple[bool, str, str | None]] | None = None,
+    cooldown_path: Path | None = None,
+    cooldown_ttl_sec: int = DEFAULT_FAILOVER_COOLDOWN_SEC,
+    custom_harnesses: Mapping[str, Any] | None = None,
+    failover_registry: Mapping[str, Any] | None = None,
+    failover_chain_fn: Callable[[str], Sequence[str]] | None = None,
+    failover_mode: str | None = None,
+    resolve_executor_fn: Callable[[LoopTaskSpec], str] | None = None,
 ) -> dict[str, Any]:
-    """Execute a validated goal DAG unattended inside hard limits onto wave_branch."""
+    """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
+
+    Failover options (all keyword-only; omitting them keeps the legacy behavior and writes no
+    cooldown file):
+
+    * `cooldown_path`: when set, an active provider-family cooldown skips a doomed launch, and a
+      confirmed quota error records one (`cooldown_ttl_sec`).
+    * `failover_chain_fn(current_executor)`: when given it always supplies the chain; otherwise
+      `envelope.failover_executors` runs verbatim.
+    * `resolve_executor_fn(task)`: the executor each task starts on (for example an active override).
+    * `failover_mode`: a label printed in the one-line switch notice on stderr.
+    * A `worker_fn` that accepts `failover_reason` receives "quota_exceeded" once the task switched tools.
+    """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
         raise LoopBreakerTripped("Autonomous merge_to_main must never be allowed")
@@ -1799,6 +1853,32 @@ def run_unattended_loop(
 
     get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
     run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
+    effective_mode = failover_mode or ("explicit" if envelope.failover_executors else "derived")
+
+    def _cooldown_now() -> datetime | None:
+        """The injected clock as an aware UTC datetime; None lets the store read the real clock."""
+        if now_iso_fn is None:
+            return None
+        parsed = datetime.fromisoformat(str(now_iso_fn()).strip())
+        return (
+            parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        )
+
+    def _effective_failover_chain(current_exec: str) -> tuple[str, ...]:
+        if failover_chain_fn is not None:
+            return tuple(failover_chain_fn(current_exec))
+        return tuple(envelope.failover_executors)
+
+    def _announce_switch(from_exec: str, to_exec: str, reason_label: str) -> None:
+        print(
+            f"pitloop: loop failover (mode={effective_mode}): {from_exec} -> {to_exec} ({reason_label})",
+            file=sys.stderr, flush=True,
+        )
+
+    def _load_cooldowns() -> dict[str, Any]:
+        if cooldown_path is None:
+            return {}
+        return load_active_cooldowns(path=cooldown_path, now=_cooldown_now())
     breakers = CircuitBreakerTracker(conn)
 
     effective_quota_fn = quota_check_fn
@@ -1953,8 +2033,13 @@ def run_unattended_loop(
 
         # Per-task failover state; envelope.tasks and other tasks are never mutated.
         active_task = task
+        if resolve_executor_fn is not None:
+            active_task = replace(task, executor=resolve_executor_fn(task))
         tried_executors: list[str] = [active_task.executor]
         failover_retry = False
+        # Set once any quota failover happens on this task and kept for later rounds, so an
+        # active executor override never snaps a fix round back to the cooling-down executor.
+        task_failover_reason: str | None = None
 
         # A while loop (not range) so a failover retry can repeat a round without
         # consuming a fix round; failovers are bounded by len(failover_executors)
@@ -1969,6 +2054,61 @@ def run_unattended_loop(
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
                     break
+
+            active_cooldowns = _load_cooldowns()
+            if cooldown_path is not None:
+                cooling_entry = active_cooldowns.get(cooldown_family_for_harness(
+                    active_task.executor, custom=custom_harnesses, registry=failover_registry,
+                ))
+                if cooling_entry is not None:
+                    # Skip a doomed launch: the family is cooling down (automatic or manual).
+                    next_exec = select_failover_executor(
+                        active_task.executor,
+                        _effective_failover_chain(active_task.executor),
+                        tried_executors,
+                        cooling_down=tuple(active_cooldowns),
+                        custom=custom_harnesses,
+                        registry=failover_registry,
+                    )
+                    now_iso = get_now_iso()
+                    if next_exec is None:
+                        # Parking on an active cooldown writes no new cooldown and never extends it.
+                        earliest = earliest_cooldown_expiry(path=cooldown_path, now=_cooldown_now())
+                        reason_text = (
+                            f"quota_cooldown_active: no healthy failover executor for {active_task.executor}"
+                            + (f" (earliest_expiry={earliest})" if earliest else "")
+                        )
+                        breakers.record_hard_trip(
+                            run_id, task.task_id, "quota_exceeded", reason_text, now_iso
+                        )
+                        task_park_reason = reason_text
+                        break
+                    skip_takeover = (
+                        f"The harness '{active_task.executor}' is cooling down after a quota error. "
+                        f"You are '{next_exec}' taking over: resume cleanly from the existing "
+                        "worktree state and do not redo completed work."
+                    )
+                    if round_num > 1:
+                        feedback = f"{skip_takeover}\n\n{feedback}" if feedback else skip_takeover
+                    record_failover_checkpoint(
+                        conn,
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        round_num=round_num,
+                        from_executor=active_task.executor,
+                        to_executor=next_exec,
+                        reason=(
+                            f"quota_cooldown_active: {cooling_entry.family} ({cooling_entry.reason}, "
+                            f"source={cooling_entry.source}, expires={cooling_entry.expires_at})"
+                        )[:300],
+                        last_tree_hash=prev_tree_hash,
+                        feedback=skip_takeover,
+                        created_at=now_iso,
+                    )
+                    _announce_switch(active_task.executor, next_exec, "cooldown_active")
+                    tried_executors.append(next_exec)
+                    active_task = replace(active_task, executor=next_exec)
+                    task_failover_reason = "quota_exceeded"
 
             if effective_quota_fn is not None:
                 # Proactive quota gate: switch vendor BEFORE launching a worker.
@@ -1989,7 +2129,12 @@ def run_unattended_loop(
                     if q_reset:
                         gate_resets.append(q_reset)
                     next_exec = select_failover_executor(
-                        active_task.executor, envelope.failover_executors, tried_executors
+                        active_task.executor,
+                        _effective_failover_chain(active_task.executor),
+                        tried_executors,
+                        cooling_down=tuple(active_cooldowns),
+                        custom=custom_harnesses,
+                        registry=failover_registry,
                     )
                     if next_exec is None:
                         quota_parked = True
@@ -2015,6 +2160,8 @@ def run_unattended_loop(
                     break
                 if active_task.executor != gate_origin:
                     now_iso = get_now_iso()
+                    task_failover_reason = "quota_exceeded"
+                    _announce_switch(gate_origin, active_task.executor, "quota_gate")
                     takeover = (
                         f"The previous harness '{gate_origin}' reached its subscription quota "
                         f"cap. You are '{active_task.executor}' taking over: resume cleanly "
@@ -2037,7 +2184,12 @@ def run_unattended_loop(
 
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0
-            worker_result = worker_fn(active_task, round_num, feedback)
+            if _accepts_kwarg(worker_fn, "failover_reason"):
+                worker_result = worker_fn(
+                    active_task, round_num, feedback, failover_reason=task_failover_reason,
+                )
+            else:
+                worker_result = worker_fn(active_task, round_num, feedback)
             turn_end = float(clock()) if watchdog_on else 0.0
             turn_end_wall = float(wall_clock_fn()) if watchdog_on else 0.0
             _advance_clock()
@@ -2147,56 +2299,89 @@ def run_unattended_loop(
                     continue
 
                 if not retryable:
-                    if err_class == "quota_exceeded" and envelope.failover_executors:
+                    # Condition 3a: only a quota phrase in stderr or the final output tail counts;
+                    # one earlier in normal stdout before an ordinary crash parks as before.
+                    if err_class == "quota_exceeded" and _quota_signal_in_stderr_or_tail(
+                        exit_code, stderr, stdout,
+                    ):
                         current_exec = str(worker_result.get("executor") or active_task.executor)
-                        next_exec = select_failover_executor(
-                            current_exec, envelope.failover_executors, tried_executors
-                        )
-                        if next_exec is not None:
-                            quota_text = (stderr or stdout or "quota_exceeded").strip()
-                            failover_feedback = (
-                                f"The previous harness '{current_exec}' hit a rate or quota "
-                                f"limit in round {round_num}. You are '{next_exec}' taking over: "
-                                "resume cleanly from the existing worktree state and do not "
-                                "redo completed work."
+                        quota_text = (stderr or stdout or "quota_exceeded").strip()
+                        if cooldown_path is not None:
+                            # Recorded before choosing a successor, even if the chain is empty or spent.
+                            record_quota_cooldown(
+                                current_exec,
+                                reason="quota_exceeded",
+                                ttl_sec=cooldown_ttl_sec,
+                                error_excerpt=quota_text,
+                                source="automatic",
+                                custom=custom_harnesses,
+                                registry=failover_registry,
+                                path=cooldown_path,
+                                now=_cooldown_now(),
                             )
-                            if feedback:
-                                # Keep unresolved verify/critic repair instructions.
+                            active_cooldowns = _load_cooldowns()
+                        chain = _effective_failover_chain(current_exec)
+                        if chain:
+                            next_exec = select_failover_executor(
+                                current_exec,
+                                chain,
+                                tried_executors,
+                                cooling_down=tuple(active_cooldowns),
+                                custom=custom_harnesses,
+                                registry=failover_registry,
+                            )
+                            if next_exec is not None:
                                 failover_feedback = (
-                                    f"{failover_feedback}\n\n"
-                                    f"Unresolved feedback carried over:\n{feedback}"
+                                    f"The previous harness '{current_exec}' hit a rate or quota "
+                                    f"limit in round {round_num}. You are '{next_exec}' taking over: "
+                                    "resume cleanly from the existing worktree state and do not "
+                                    "redo completed work."
                                 )
-                            record_failover_checkpoint(
-                                conn,
-                                run_id=run_id,
-                                task_id=task.task_id,
-                                round_num=round_num,
-                                from_executor=current_exec,
-                                to_executor=next_exec,
-                                reason=f"quota_exceeded: {quota_text[:200]}",
-                                last_tree_hash=tree_hash or prev_tree_hash,
-                                feedback=failover_feedback,
-                                created_at=now_iso,
+                                if feedback:
+                                    # Keep unresolved verify/critic repair instructions.
+                                    failover_feedback = (
+                                        f"{failover_feedback}\n\n"
+                                        f"Unresolved feedback carried over:\n{feedback}"
+                                    )
+                                record_failover_checkpoint(
+                                    conn,
+                                    run_id=run_id,
+                                    task_id=task.task_id,
+                                    round_num=round_num,
+                                    from_executor=current_exec,
+                                    to_executor=next_exec,
+                                    reason=f"quota_exceeded: {quota_text[:200]}",
+                                    last_tree_hash=tree_hash or prev_tree_hash,
+                                    feedback=failover_feedback,
+                                    created_at=now_iso,
+                                )
+                                _announce_switch(current_exec, next_exec, "quota_exceeded")
+                                tried_executors.append(next_exec)
+                                active_task = replace(active_task, executor=next_exec)
+                                task_failover_reason = "quota_exceeded"
+                                feedback = failover_feedback
+                                if tree_hash is not None:
+                                    prev_tree_hash = tree_hash
+                                # Retry the same round on the new harness: no fix round
+                                # consumed and no hard breaker tripped.
+                                round_num -= 1
+                                failover_retry = True
+                                continue
+                            reason_text = (
+                                "quota_exceeded: failover chain exhausted "
+                                f"(tried {', '.join(tried_executors)})"
                             )
-                            tried_executors.append(next_exec)
-                            active_task = replace(active_task, executor=next_exec)
-                            feedback = failover_feedback
-                            if tree_hash is not None:
-                                prev_tree_hash = tree_hash
-                            # Retry the same round on the new harness: no fix round
-                            # consumed and no hard breaker tripped.
-                            round_num -= 1
-                            failover_retry = True
-                            continue
-                        reason_text = (
-                            "quota_exceeded: failover chain exhausted "
-                            f"(tried {', '.join(tried_executors)})"
-                        )
-                        breakers.record_hard_trip(
-                            run_id, task.task_id, err_class, reason_text, now_iso
-                        )
-                        task_park_reason = reason_text
-                        break
+                            if cooldown_path is not None:
+                                earliest = earliest_cooldown_expiry(
+                                    path=cooldown_path, now=_cooldown_now(),
+                                )
+                                if earliest:
+                                    reason_text += f" (earliest_expiry={earliest})"
+                            breakers.record_hard_trip(
+                                run_id, task.task_id, err_class, reason_text, now_iso
+                            )
+                            task_park_reason = reason_text
+                            break
                     breakers.record_hard_trip(
                         run_id,
                         task.task_id,

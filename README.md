@@ -47,9 +47,9 @@ v1.6 adds a durable background job store and a pull/lease planner inbox (`pitloo
 Offline tests exercise both, including an MCP stdio client. No live planner trial has run, so live delivery to a planner stays unverified.
 See [capabilities](docs/CAPABILITIES.md#v16-offline-proof) for what each test covers.
 
-### Quota failover settings (foundation only)
+### Quota failover settings
 
-This release adds the settings and the cooldown store that reactive quota failover will use. Nothing reads them yet. They are read by the loop and run commands in the next packets (`2c` and `2b`). They do not trigger automatic switching on their own yet.
+`pitloop loop start` reads `defaults.failover_executors`, `defaults.failover_cooldown_sec` and `PITLOOP_FAILOVER_COOLDOWN_PATH`. When a worker hits a quota error, it records a cooldown for that provider family and skips cooling-down families before it launches workers. If `--failover`, `goal.toml` and `defaults.failover_executors` are all unset, `pitloop loop start` now switches to another installed registered tool where it used to park. `pitloop run` and the manual cooldown commands are not wired yet.
 
 ```json
 {
@@ -70,6 +70,7 @@ Boundaries:
 - Cooldowns steer executors only. They never pick or block a reviewer.
 - `autofix` is out of scope for quota failover.
 - Nothing here switches an interactive `inplace` launch or a `--pool` launch.
+- `--failover` and `goal.toml` `failover_executors` keep your exact order. `defaults.failover_executors` keeps your order but drops tools that are not installed. `pitloop loop start --dry-run --json` shows `failover_mode` and, for an unset chain, `derived_failover_chains`.
 - No new command or flag ships with these settings.
 
 ---

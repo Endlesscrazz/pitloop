@@ -169,6 +169,7 @@ from .governance import (
     worker_replacement_problem,
 )
 from .delegate_runner import DelegationRunError, run_delegation
+from .failover_cooldown import default_cooldown_path, derive_failover_chain
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, record_measurement, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, observe_herdr_sessions, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
@@ -1230,7 +1231,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--spend", dest="spend_cap_usd", type=float, default=None, help="Required spend cap in USD (overrides goal.toml)")
             l_start.add_argument("--hours", dest="wall_clock_hours", type=float, default=None, help="Wall-clock cap in hours (default: 6)")
             l_start.add_argument("--hook", "--hook-paths", dest="hook_paths", action="append", default=[], type=lambda v: Path(v).expanduser(), help="Hook file to pin into hook_set_hash (repeatable; --hook-paths is an alias)")
-            l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. codex,gemini)")
+            l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. tool-b,tool-c)")
             l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--watchdog-sec", dest="watchdog_sec", type=float, default=None, help="Worker heartbeat watchdog in seconds (0 disables)")
@@ -8609,14 +8610,74 @@ def _worktree_fingerprint(worktree: Path) -> str:
     return "\n".join(parts)
 
 
-def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Namespace) -> dict[str, Any]:
+def _loop_reviewer_harness(current: str, cfg: Any, inspection: OverrideInspection, arguments: argparse.Namespace) -> str | None:
+    """The reviewer the derived failover chain places last: an active reviewer override, else the resolved critic."""
+    if (
+        not getattr(arguments, "ignore_override", False)
+        and inspection.load_state == "valid"
+        and inspection.override is not None
+        and inspection.override.reviewer
+    ):
+        return inspection.override.reviewer
+    if not (current or "").strip():
+        return None
+    try:
+        from .critic import resolve_critic_target
+        return resolve_critic_target(current, custom_harnesses=cfg.harnesses)[0]
+    except ValueError:
+        return None
+
+
+def _derived_failover_preview(envelope: Any, cfg: Any, arguments: argparse.Namespace) -> dict[str, list[str]]:
+    """Read-only preview of the derived failover chain each task would get (no state is written)."""
+    registry = build_registry(cfg.harnesses)
+    inspection = _inspect_override_for(Path(envelope.repo_root), getattr(arguments, "config_path", None), cfg)
+    governing = (
+        inspection.override
+        if inspection.load_state == "valid" and not getattr(arguments, "ignore_override", False)
+        else None
+    )
+    preview: dict[str, list[str]] = {}
+    for spec in envelope.tasks:
+        start = (governing.executor if governing is not None and governing.executor else "") or ""
+        if not start:
+            explicit = str(spec.executor or "").strip()
+            start = "" if explicit.lower() in ("", "auto") else explicit
+        preview[spec.task_id] = list(derive_failover_chain(
+            start, reviewer_harness=_loop_reviewer_harness(start, cfg, inspection, arguments), registry=registry,
+        ))
+    return preview
+
+
+def _build_loop_callbacks(
+    machine: Any, envelope: Any, arguments: argparse.Namespace, *, failover_mode: str | None = None,
+) -> dict[str, Any]:
     """Build the worker, verify, critic, and merge callbacks for run_unattended_loop.
 
     Each callback works on the task's own worktree and branch. The merge callback
     only ever targets the envelope's wave/* branch, never main or master.
+
+    Also returns the failover options for run_unattended_loop: the cooldown store path and
+    TTL, the harness registry, the failover chain rule, and the per-task executor resolver
+    that applies an active executor override (a quota failover lifts it for the replacement).
     """
     cfg = load_config(getattr(arguments, "config_path", None))
+    registry = build_registry(cfg.harnesses)
     repo_root = resolve_repo_root(Path(envelope.repo_root))
+    configured_chain = tuple(cfg.default_failover_executors or ())
+    if failover_mode is not None:
+        effective_mode = failover_mode
+    elif getattr(arguments, "failover", None) is not None:
+        effective_mode = "cli"
+    elif getattr(envelope, "failover_executors", ()):
+        effective_mode = (
+            "config" if configured_chain and tuple(envelope.failover_executors) == configured_chain else "goal"
+        )
+    else:
+        effective_mode = "derived"
+    # Finding D: a bad override file is named once on stderr before any worker launches.
+    override_inspection = _inspect_override_for(repo_root, getattr(arguments, "config_path", None), cfg)
+    _warn_bad_override(override_inspection, arguments)
     project = envelope.project or repo_root.name
     base_prompts: dict[str, str] = {}
     # (harness, model) each loop worker was actually launched with; the review's author
@@ -8833,8 +8894,34 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
         verdict["last_heartbeat_epoch"] = time.time() - (time.monotonic() - last_heartbeat)
         return verdict
 
-    def worker_fn(spec: Any, round_num: int, feedback: str | None) -> dict[str, Any]:
-        executor = _resolve_executor(spec)
+    def _resolve_worker_target(spec: Any, *, failover_reason: str | None = None) -> tuple[str, str | None, Any]:
+        """(executor, pinned model, decision): an active executor override governs, a quota failover lifts it."""
+        base_executor = _resolve_executor(spec)
+        decision = resolve_role_override(
+            "executor",
+            requested_harness=base_executor,
+            override=override_inspection.override,
+            override_state=override_inspection.load_state,
+            override_detail=override_inspection.detail,
+            ignore_override=bool(getattr(arguments, "ignore_override", False)),
+            failover_reason=failover_reason,
+            registry=registry,
+        )
+        if decision.override_applied or decision.quota_failover_allowed:
+            return str(decision.harness or base_executor), decision.model, decision
+        # Nothing governs: the executor and its default model stay exactly as the task names them.
+        return base_executor, None, decision
+
+    def resolve_executor_fn(spec: Any) -> str:
+        return _resolve_worker_target(spec)[0]
+
+    def worker_fn(
+        spec: Any, round_num: int, feedback: str | None, *, failover_reason: str | None = None,
+    ) -> dict[str, Any]:
+        executor, resolved_model, override_decision = _resolve_worker_target(
+            spec, failover_reason=failover_reason,
+        )
+        _emit_override_report(override_decision, problem_reported=True)
         try:
             row = _cut_or_reuse(spec, executor)
         except _LoopContractMismatch as error:
@@ -8905,7 +8992,7 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 allowed_paths=row.allowed_paths,
                 tier=row.tier,
                 executor=adapter.kind,
-                model=adapter.default_model,
+                model=resolved_model or adapter.default_model,
                 custom_harnesses=cfg.harnesses,
             )
             loop_restricted = bool(getattr(arguments, "restricted", False) or re.search(
@@ -9484,9 +9571,31 @@ def _build_loop_callbacks(machine: Any, envelope: Any, arguments: argparse.Names
                 return f"<worktree_hook_changed:{task_id}:{drift[0]}>"
         return compute_hook_set_hash(watched_hooks)
 
+    def _reviewer_for(current: str) -> str | None:
+        return _loop_reviewer_harness(current, cfg, override_inspection, arguments)
+
+    # ONE chain rule: cli and goal chains run verbatim from the envelope (no chain function);
+    # a config chain keeps its order but drops uninstalled names; an unset chain is derived.
+    failover_chain_fn: Callable[[str], Sequence[str]] | None
+    if effective_mode in ("cli", "goal"):
+        failover_chain_fn = None
+    elif effective_mode == "config":
+        def failover_chain_fn(current: str) -> Sequence[str]:
+            return derive_failover_chain(current, configured_chain=configured_chain, registry=registry)
+    else:
+        def failover_chain_fn(current: str) -> Sequence[str]:
+            return derive_failover_chain(current, reviewer_harness=_reviewer_for(current), registry=registry)
+
     return {
         "worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn,
         "hook_hash_fn": hook_hash_fn,
+        "cooldown_path": default_cooldown_path(),
+        "cooldown_ttl_sec": cfg.default_failover_cooldown_sec,
+        "custom_harnesses": cfg.harnesses,
+        "failover_registry": registry,
+        "failover_chain_fn": failover_chain_fn,
+        "failover_mode": effective_mode,
+        "resolve_executor_fn": resolve_executor_fn,
     }
 
 
@@ -9581,15 +9690,27 @@ def _loop(arguments: argparse.Namespace) -> int:
         overrides: dict[str, Any] = {
             "repo_root": str(repo_root), "hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline,
         }
+        loop_cfg = load_config(getattr(arguments, "config_path", None))
         if getattr(arguments, "failover", None) is not None:
+            failover_mode = "cli"
             overrides["failover_executors"] = tuple(
                 item.strip() for item in arguments.failover.split(",")
             )
+        elif envelope.failover_executors:
+            failover_mode = "goal"
+        elif loop_cfg.default_failover_executors:
+            failover_mode = "config"
+            overrides["failover_executors"] = tuple(loop_cfg.default_failover_executors)
+        else:
+            failover_mode = "derived"
         if getattr(arguments, "watchdog_sec", None) is not None:
             overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
         envelope = replace(envelope, **overrides)
         validate_goal_envelope(envelope)
         runtime = resolve_loop_runtime(envelope.isolation)
+        derived_failover_chains = (
+            _derived_failover_preview(envelope, loop_cfg, arguments) if failover_mode == "derived" else {}
+        )
         payload = {
             "validated": True,
             "dry_run": bool(arguments.dry_run),
@@ -9612,6 +9733,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             "runtime": runtime,
             "spend_cap_semantics": _SPEND_CAP_SEMANTICS,
             "failover_executors": list(envelope.failover_executors),
+            "failover_mode": failover_mode,
+            "derived_failover_chains": derived_failover_chains,
             "worker_watchdog_sec": envelope.worker_watchdog_sec,
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
@@ -9628,7 +9751,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                 flush=True,
             )
             with _open_machine(arguments.db, arguments.state_out) as machine:
-                callbacks = _build_loop_callbacks(machine, envelope, arguments)
+                callbacks = _build_loop_callbacks(machine, envelope, arguments, failover_mode=failover_mode)
                 loop_report = run_unattended_loop(machine.connection, envelope, **callbacks)
             summary = {
                 key: loop_report.get(key)
