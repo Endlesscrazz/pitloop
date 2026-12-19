@@ -37,6 +37,19 @@ QUOTA = "You have hit your usage limit. Try again later."
 REPLACED = "\N{REPLACEMENT CHARACTER}"
 
 
+def assert_flood_lines_real(case: unittest.TestCase, text: str, known: tuple) -> None:
+    """Every line after the first is a known line; a last line without a newline may be a cut prefix of one."""
+    parts = text.splitlines()[1:]
+    if not parts:
+        return
+    complete = parts if text.endswith("\n") else parts[:-1]
+    for line in complete:
+        case.assertIn(line, known)
+    if not text.endswith("\n"):
+        last = parts[-1]
+        case.assertTrue(bool(last) and any(word.startswith(last) for word in known), last)
+
+
 def plan_for(code: str, *args: str) -> LaunchPlan:
     return LaunchPlan(
         executor="custom", model="m", argv=(*PY, code, *args),
@@ -515,8 +528,7 @@ class I3HardBoundTests(CaptureTestCase):
         self.assertLessEqual(len(handle.stderr.encode("utf-8")), keep)
         self.assert_clean()
         # Contract: the flood may displace the marker (a safe miss). What remains is only real output.
-        for line in handle.stderr.splitlines()[1:]:
-            self.assertIn(line, ("noise line", "WORKER-MARKER"))
+        assert_flood_lines_real(self, handle.stderr, ("noise line", "WORKER-MARKER"))
 
     def test_i3_must_fire_trickling_descendant_cannot_reset_post_exit_drain_timer(self):
         pid_file = self.path("pid")
@@ -830,38 +842,86 @@ class F1PostExitByteBudgetTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
         self.assert_pipes_closed()
 
-    def test_real_pipe_drain_after_exit_stays_within_the_byte_cap(self):
+    def drain(self, payload: bytes, preseed: int = 0) -> tuple:
+        """Run _drain_after_exit on a real pipe fed by a writer thread; return (queue, tail)."""
         read_fd, write_fd = os.pipe()
         os.set_blocking(read_fd, False)
         selector = selectors.DefaultSelector()
         selector.register(read_fd, selectors.EVENT_READ)
         pending, tail, cancel_read = backends._ForwardQueue(1), bytearray(), threading.Event()
-        poll = CAPTURE_TIMERS["poll_interval_sec"]
+        for _ in range(preseed):  # chunks already queued or in hand when the worker exited
+            pending.put_post_exit(b"q" * READ, cancel_read)
 
         def push() -> None:
             try:
-                for _ in range(34):  # more than the cap
-                    data = b"d" * READ
-                    while data:
-                        data = data[os.write(write_fd, data):]
+                rest = payload
+                while rest:
+                    rest = rest[os.write(write_fd, rest):]
             except OSError:
                 pass
+            finally:
+                os.close(write_fd)
 
         writer = threading.Thread(target=push, daemon=True)
         writer.start()
         try:
             backends._drain_after_exit(
                 read_fd, selector, pending, tail, self.KEEP, CAPTURE_TIMERS["forward_flush_timeout_sec"],
-                cancel_read, poll)
+                cancel_read, CAPTURE_TIMERS["poll_interval_sec"])
         finally:
             selector.close()
             os.close(read_fd)  # frees a writer still blocked on the full pipe
             writer.join(timeout=15.0)
-            os.close(write_fd)
-        self.assertLessEqual(pending.buffered_bytes(), self.BYTE_CAP)
-        # Draining stops once less than one whole chunk fits the cap, so it ends within one chunk of it.
-        self.assertGreater(pending.buffered_bytes(), self.BYTE_CAP - READ)
         self.assertFalse(writer.is_alive())
+        return pending, tail
+
+    def test_real_pipe_drain_after_exit_stays_within_the_byte_cap(self):
+        flood = b"d" * (34 * READ)  # more than the cap
+        pending, _tail = self.drain(flood)
+        self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+        pending, _tail = self.drain(flood, preseed=2)  # one queued chunk and one in hand
+        self.assertEqual(pending.buffered_bytes(), self.BOUND)
+
+    def test_real_pipe_drain_reads_a_final_marker_inside_the_budget(self):
+        payload = b"p" * (self.BYTE_CAP - 4) + b"END\n"
+        pending, tail = self.drain(payload)
+        self.assertEqual(len(payload), self.BYTE_CAP)
+        self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+        self.assertTrue(bytes(tail).endswith(b"END\n"))
+
+    def test_r2_launch_captures_and_forwards_every_byte_including_the_final_marker(self):
+        payload = b"p" * (self.BYTE_CAP - 4) + b"END\n"
+        sink = PipeSink(self)
+        created = self.record_queues()
+        code = WRITE_ALL + f"put(2, b'p' * {self.BYTE_CAP - 4} + b'END\\n')\n"
+        handle = self.run_capture(
+            code, forward_stderr=sink.sink, max_capture_bytes=self.KEEP, max_forward_queue_bytes=READ)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertTrue(handle.stderr.endswith("END\n"))
+        self.assertEqual(handle.stderr.encode(), payload[-self.KEEP:])
+        self.assertTrue(wait_for(lambda: len(sink.forwarded()) >= len(payload)))
+        self.assertEqual(sink.forwarded(), payload)
+        self.assertTrue(sink.forwarded().endswith(b"END\n"))
+        self.assertLessEqual(created[0].peak_bytes, self.BOUND)
+        self.assert_clean()
+
+    def test_flood_line_checker_must_fire_on_corrupted_or_unprefixed_lines(self):
+        known = ("noise line", "WORKER-MARKER")
+        for label, text in (
+            ("corrupted middle line", "ise line\nnoise line\nnoise lXne\nnoise line\n"),
+            ("newline-terminated cut line", "ise line\nnoise line\nnoi\n"),
+            ("non-prefix cut last line", "ise line\nnoise line\nzzz"),
+            ("blank lines in the middle", "ise line\nnoise line\n \n \nnoise line\nx"),
+        ):
+            with self.subTest(case=label), self.assertRaises(AssertionError):
+                assert_flood_lines_real(self, text, known)
+
+    def test_flood_line_checker_permitted_twin_accepts_a_cut_first_or_last_line(self):
+        known = ("noise line", "WORKER-MARKER")
+        for text in ("ise line\nnoise line\nnoise line\nnoi", "ise line\nnoise line\nWORKER-MARKER\n",
+                     "ise line\nnoise line\nnoise line", "cut", ""):
+            with self.subTest(text=text):
+                assert_flood_lines_real(self, text, known)
 
     def test_synthetic_post_exit_reads_never_pass_the_byte_cap(self):
         for label, make in (("bytes", lambda: io.BytesIO(b"x" * 400000)),
