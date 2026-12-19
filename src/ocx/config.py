@@ -48,7 +48,7 @@ def default_config_path() -> Path:
 # OCX_ACTIVE_OVERRIDE_PATH OCX_LOG_DIR OCX_PLANNER_PANE OCX_PLANNER_SESSION OCX_ACTOR OCX_PROJECT OCX_TASK_ID
 # OCX_ROLE OCX_TIER OCX_ATTEMPT_ID OCX_DISABLE_PLANNER_NOTIFY OCX_DISABLE_AUTO_SYNC OCX_DISABLE_HERDR_LABEL_LOOKUP
 # OCX_DISABLE_VERIFY_SLOT OCX_SHUNT_MIN_LINES OCX_CLAUDE_PROJECTS_DIR OCX_CODEX_SESSIONS_DIR OCX_CODEX_SESSIONS_DIRS
-# OCX_GEMINI_DIRS OCX_POOL_TAB OCX_ROLLOVER_STATE_DIR OCX_PORT_OFFSET (the migration inventory tracks these names; keep the list).
+# OCX_GEMINI_DIRS OCX_POOL_TAB OCX_ROLLOVER_STATE_DIR OCX_PORT_OFFSET OCX_FAILOVER_COOLDOWN_PATH (the migration inventory tracks these names; keep the list).
 # Every OCX_* environment setting read anywhere in src/ is registered here. Other OCX-looking tokens in src/ are
 # not environment settings: the "OCX_PLANNER_*" prefix glob in docstrings, profile_migration._OCX_OWNED (a dict),
 # profile_migration._PITLOOP_COMMAND (a regex) and cli._PRIMARY_PITLOOP_COMMANDS (a frozenset).
@@ -64,6 +64,7 @@ SETTINGS: dict[str, str] = {
     **{name: "path" for name in (
         "CONFIG_PATH", "MODELS_PATH", "DB_PATH", "STATE_PATH", "LOGS_DIR", "DIAGNOSTICS_PATH",
         "ACTIVE_OVERRIDE_PATH", "LOG_DIR", "CLAUDE_PROJECTS_DIR", "CODEX_SESSIONS_DIR", "ROLLOVER_STATE_DIR",
+        "FAILOVER_COOLDOWN_PATH",
     )},
     **{name: "path_list" for name in ("CODEX_SESSIONS_DIRS", "GEMINI_DIRS")},
     **{name: "identity" for name in (
@@ -406,6 +407,19 @@ def _executor(value: Any, label: str, custom_harnesses: dict[str, Any] | None = 
         )
 
 
+def _failover_executors(value: Any, custom_harnesses: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Validate defaults.failover_executors: a list of registered harness names; drop repeats, keep order."""
+    label = "defaults.failover_executors"
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list of registered harness names")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label} must be a list of non-empty strings")
+        if not is_canonical_harness(item, custom=custom_harnesses):
+            raise ValueError(f"{label} entry {item!r} is not a registered harness")
+    return tuple(dict.fromkeys(value))
+
+
 def _review_overrides(value: Any, label: str) -> dict[str, Any]:
     """Validate a (possibly partial) review object; return normalized overrides."""
     values = _object(value, label)
@@ -528,6 +542,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged["defaults"].setdefault("browser_mcp_server", "")
     merged["defaults"].setdefault("require_acceptance", None)
     merged["defaults"].setdefault("acceptance_cmd", None)
+    merged["defaults"].setdefault("failover_executors", [])
+    merged["defaults"].setdefault("failover_cooldown_sec", 1800)
     merged.setdefault("override", {"exclude_paths": []})
     merged.setdefault("hooks", HooksSpec().to_dict())
     merged.setdefault("mcp", McpSpec().to_dict())
@@ -598,6 +614,8 @@ def _parse_config(payload: Any) -> OcxConfig:
         if not isinstance(defaults[pool_key], str):
             raise ValueError(f"defaults.{pool_key} must be a string")
         defaults[pool_key] = defaults[pool_key].strip()
+    failover_executors = _failover_executors(defaults["failover_executors"], merged["harnesses"])
+    _integer(defaults["failover_cooldown_sec"], "defaults.failover_cooldown_sec", 1)
     default_mcp_allowlist = _mcp_allowlist(defaults["executor_mcp_allowlist"], "defaults.executor_mcp_allowlist")
     default_browser = _browser_mcp_server(defaults["browser_mcp_server"], "defaults.browser_mcp_server")
     for setting in ("image", "memory", "cpus", "network"):
@@ -699,6 +717,8 @@ def _parse_config(payload: Any) -> OcxConfig:
         default_browser_mcp_server=default_browser,
         default_require_acceptance=defaults.get("require_acceptance"),
         default_acceptance_cmd=defaults.get("acceptance_cmd"),
+        default_failover_executors=failover_executors,
+        default_failover_cooldown_sec=defaults["failover_cooldown_sec"],
         projects=merged["projects"],
         container=ContainerSpec(**container), budgets=BudgetSpec(**budgets), harnesses=merged["harnesses"],
         allowed_subagent_families=allowed_families,

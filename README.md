@@ -47,6 +47,31 @@ v1.6 adds a durable background job store and a pull/lease planner inbox (`pitloo
 Offline tests exercise both, including an MCP stdio client. No live planner trial has run, so live delivery to a planner stays unverified.
 See [capabilities](docs/CAPABILITIES.md#v16-offline-proof) for what each test covers.
 
+### Quota failover settings (foundation only)
+
+This release adds the settings and the cooldown store that reactive quota failover will use. Nothing reads them yet. They are read by the loop and run commands in the next packets (`2c` and `2b`). They do not trigger automatic switching on their own yet.
+
+```json
+{
+  "defaults": {
+    "failover_executors": ["tool-a", "tool-b", "tool-c"],
+    "failover_cooldown_sec": 1800
+  }
+}
+```
+
+- `defaults.failover_executors` (optional): the executors to try, in your order. Each name must be a registered harness. Repeats are dropped. If you leave it out, the default chain uses your registered, installed harnesses in your configuration order, minus the failing provider family, with the resolved reviewer placed last. Pitloop has no built-in vendor preference.
+- `defaults.failover_cooldown_sec` (optional, default `1800`, 30 minutes): how long a provider family stays skipped after a quota error. It must be a positive integer.
+- `PITLOOP_FAILOVER_COOLDOWN_PATH` (optional; `OCX_FAILOVER_COOLDOWN_PATH` still works): the cooldown file. By default it sits in the active workspace profile, next to the active override file.
+
+Boundaries:
+
+- One cooldown per provider family, not per account. Switching between accounts of one provider is a separate follow-up.
+- Cooldowns steer executors only. They never pick or block a reviewer.
+- `autofix` is out of scope for quota failover.
+- Nothing here switches an interactive `inplace` launch or a `--pool` launch.
+- No new command or flag ships with these settings.
+
 ---
 
 <p align="center">
