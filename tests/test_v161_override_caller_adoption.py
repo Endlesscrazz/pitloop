@@ -22,6 +22,649 @@ import tempfile
 import unittest
 from unittest import mock
 
+from concurrent.futures import ThreadPoolExecutor
+import shutil
+
+BASE_SHA = "372cdda8f5ebb583f25c9895f623030150dc505b"
+OVERRIDE_PIN_SHA = "23394d062eb9cc502fedfe40317e2d3e3c94fc02"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "v161_no_override_characterization_372cdda.json"
+GENERATOR_COMMAND = (
+    "PYTHONPATH=. python3 tests/test_v161_override_caller_adoption.py "
+    "--generate-no-override-fixture <out>"
+)
+
+# The widened probe: the exact reference probe verified row for row by Pitloop-audit. Only the scratch
+# directory root honours PROBE_TMP, so the caller can clean up after it.
+PROBE_RUNNER = r'''
+import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+src_dir = Path(sys.argv[1])
+mode = sys.argv[2]  # "no_override" or "head_override_alias"
+SECTIONS = set((os.environ.get("PROBE_SECTIONS") or "all").split(","))
+
+
+def want(name):
+    return "all" in SECTIONS or name in SECTIONS
+
+sys.path.insert(0, str(src_dir / "src"))
+
+from ocx import cli, critic as ocx_critic, mcp_server
+from ocx.active_override import ActiveOverride, save_active_override
+from ocx.schema import BackendHandle
+
+APPROVE_JSON = json.dumps({
+    "verdict": "approve",
+    "summary": "ok",
+    "blockers": [],
+    "notes": [],
+    "reviewed_files": ["src/app.py"],
+})
+
+HARNESS_CONFIG = {
+    "harnesses": {
+        "mycustom": {
+            "family": "mycustom-labs",
+            "executable": sys.executable,
+            "default_model": "mycustom-1",
+            "model_provider": "google",
+            "argv_template": ["-B", "-c", "pass"],
+            "critic_argv_template": ["-B", "-c", "pass"],
+            "profile_models": {"cheap": "mycustom-1", "standard": "mycustom-1", "frontier": "mycustom-2"},
+        },
+        "aider": {"bundled": True},
+    },
+}
+
+root = Path(tempfile.mkdtemp(prefix="pitloop-wide-probe-", dir=os.environ.get("PROBE_TMP") or "/tmp"))
+cfg_dir = root / "cfg"
+data_dir = root / "data"
+home_dir = root / "home"
+bin_dir = root / "bin"
+for d in (cfg_dir, data_dir, home_dir, bin_dir):
+    d.mkdir()
+for tool_name in ("aider", "pitloop", "claude", "codex", "agy", "gemini"):
+    stub = bin_dir / tool_name
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+cfg_path = cfg_dir / "config.json"
+cfg_path.write_text(json.dumps(HARNESS_CONFIG), encoding="utf-8")
+models_path = cfg_dir / "models.toml"
+models_path.write_text("", encoding="utf-8")
+override_path = cfg_dir / "active-override.json"
+db_path = data_dir / "ocx.db"
+state_path = data_dir / "state.json"
+
+repo = root / "repo"
+repo.mkdir()
+env_git = {
+    "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+    "HOME": str(home_dir),
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Probe",
+    "GIT_AUTHOR_EMAIL": "probe@example.com",
+    "GIT_COMMITTER_NAME": "Probe",
+    "GIT_COMMITTER_EMAIL": "probe@example.com",
+}
+subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, env=env_git)
+(repo / "src").mkdir()
+(repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True, env=env_git)
+subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=env_git)
+
+os.environ.clear()
+os.environ.update({
+    "PATH": f"{bin_dir}:/opt/homebrew/bin:/usr/bin:/bin",
+    "HOME": str(home_dir),
+    "CODEX_HOME": str(home_dir / ".codex"),
+    "XDG_CONFIG_HOME": str(cfg_dir),
+    "XDG_DATA_HOME": str(data_dir),
+    "OCX_CONFIG_PATH": str(cfg_path),
+    "OCX_MODELS_PATH": str(models_path),
+    "OCX_ACTIVE_OVERRIDE_PATH": str(override_path),
+    "OCX_DISABLE_PLANNER_NOTIFY": "1",
+    "PITLOOP_PROFILES_PATH": str(root / "no-profiles.toml"),
+    "PITLOOP_AUTO_MW": "0",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Probe",
+    "GIT_AUTHOR_EMAIL": "probe@example.com",
+    "GIT_COMMITTER_NAME": "Probe",
+    "GIT_COMMITTER_EMAIL": "probe@example.com",
+})
+
+
+def fake_route(*args, **kwargs):
+    return SimpleNamespace(
+        recommended="codex",
+        confidence="high",
+        reason="probe-route",
+        metrics={
+            "model": "gpt-6.1-sol",
+            "profile": kwargs.get("profile") or "standard",
+            "effort": "medium",
+            "critic_harness": "claude",
+            "critic_model": "claude-sonnet-5-5",
+            "critic_effort": "high",
+        },
+    )
+
+
+class FakeInPlace:
+    name = "inplace"
+    plans = []
+    def __init__(self, *a, **kw):
+        pass
+    def launch(self, plan, **kw):
+        FakeInPlace.plans.append((plan.executor, plan.model))
+        on_launch = kw.get("on_launch")
+        if on_launch is not None:
+            on_launch(None)
+        return BackendHandle(backend="inplace", pid=123, exit_code=0, message="ok")
+
+
+class FakePool:
+    name = "pool"
+    plans = []
+    argvs = []
+    def __init__(self, **kw):
+        self.builder = kw["ocx_argv_builder"]
+    def launch(self, plan, **kw):
+        FakePool.plans.append((plan.executor, plan.model))
+        FakePool.argvs.append(self.builder("p-9"))
+        return BackendHandle(backend="pool", pane_id="p-9")
+
+
+def extract_flag(argv, flag):
+    if flag in argv:
+        idx = argv.index(flag)
+        if idx + 1 < len(argv):
+            return argv[idx + 1]
+    return None
+
+
+def norm_err(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1][:140] if lines else ""
+
+
+exec_forms = [
+    ("omitted", []),
+    ("auto", ["--executor", "auto"]),
+    ("claude", ["--executor", "claude"]),
+    ("codex", ["--executor", "codex"]),
+    ("alias-opus", ["--executor", "opus"]),
+    ("alias-sonnet", ["--executor", "sonnet"]),
+    ("alias-hydrogen", ["--executor", "hydrogen"]),
+    ("custom", ["--executor", "mycustom"]),
+    ("multi-provider", ["--executor", "aider"]),
+]
+
+model_forms = [
+    ("omitted", []),
+    ("mapped-claude", ["--model", "claude-opus-5-5"]),
+    ("mapped-codex", ["--model", "gpt-6.1-sol"]),
+    ("token-cheap", ["--model", "cheap"]),
+    ("unmapped-id", ["--model", "custom-model-v9"]),
+]
+
+profile_forms = [
+    ("no-prof", []),
+    ("prof-cheap", ["--profile", "cheap"]),
+]
+
+if mode == "no_override":
+    results = {}
+    counter = 0
+
+    with mock.patch.object(cli, "suggest_route", side_effect=fake_route), \
+         mock.patch.object(cli, "InPlaceBackend", FakeInPlace), \
+         mock.patch.object(cli, "ExecutorPoolBackend", FakePool), \
+         mock.patch.object(cli, "select_backend", return_value=FakeInPlace()), \
+         mock.patch.object(cli, "resolve_pool_session", return_value=""), \
+         mock.patch.object(cli, "resolve_pool_tab", return_value=""):
+
+        # 1. CUT
+        for ef, eargs in (exec_forms if want("cut") else []):
+            for mf, margs in model_forms:
+                for pf, pargs in profile_forms:
+                    counter += 1
+                    tid = f"cut-{counter}"
+                    out, err = io.StringIO(), io.StringIO()
+                    argv = [
+                        "cut", tid, "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                        "--config-path", str(cfg_path), "--goal", "probe", "--no-acceptance", "--json",
+                        *eargs, *margs, *pargs,
+                    ]
+                    try:
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main(argv)
+                        if rc == 0:
+                            data = json.loads(out.getvalue())
+                            results[f"cut|{ef}|{mf}|{pf}"] = [data["task"]["executor"], data["task"]["model"]]
+                        else:
+                            results[f"cut|{ef}|{mf}|{pf}"] = ["ERR", f"rc={rc}: {norm_err(err.getvalue())}"]
+                    except Exception as exc:
+                        results[f"cut|{ef}|{mf}|{pf}"] = ["EXC", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+        # 2 & 3. RUN (direct + --pool)
+        stored_specs = [
+            ("stored=claude/opus", ["--executor", "claude", "--model", "claude-opus-5-5"]),
+            ("stored=claude/none", ["--executor", "claude"]),
+            ("stored=codex/sol", ["--executor", "codex", "--model", "gpt-6.1-sol"]),
+            ("stored=agy/flash", ["--executor", "agy", "--model", "gemini-4-flash"]),
+            ("stored=aider/gpt", ["--executor", "aider", "--model", "gpt-6.1-sol"]),
+        ]
+        for s_idx, (s_label, s_args) in enumerate(stored_specs):
+            if not want(f"stored{s_idx}"):
+                continue
+            base_tid = f"stored-{s_idx}"
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main([
+                    "cut", base_tid, "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                    "--config-path", str(cfg_path), "--goal", "probe", "--no-acceptance", "--json", *s_args,
+                ])
+            assert rc == 0, err.getvalue()
+
+            for ef, eargs in exec_forms:
+                for mf, margs in model_forms:
+                    for pf, pargs in profile_forms:
+                        # direct
+                        FakeInPlace.plans.clear()
+                        out, err = io.StringIO(), io.StringIO()
+                        argv = [
+                            "run", base_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path),
+                            "--config-path", str(cfg_path), "--backend", "inplace", "--json",
+                            *eargs, *margs, *pargs,
+                        ]
+                        try:
+                            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                                rc = cli.main(argv)
+                            if rc == 0 and FakeInPlace.plans:
+                                results[f"run({s_label})|{ef}|{mf}|{pf}"] = list(FakeInPlace.plans[-1])
+                            else:
+                                results[f"run({s_label})|{ef}|{mf}|{pf}"] = ["ERR", f"rc={rc}: {norm_err(err.getvalue())}"]
+                        except Exception as exc:
+                            results[f"run({s_label})|{ef}|{mf}|{pf}"] = ["EXC", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+                        # --pool
+                        FakePool.plans.clear()
+                        FakePool.argvs.clear()
+                        out, err = io.StringIO(), io.StringIO()
+                        argv = [
+                            "run", base_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path),
+                            "--config-path", str(cfg_path), "--pool", "--json",
+                            *eargs, *margs, *pargs,
+                        ]
+                        try:
+                            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                                rc = cli.main(argv)
+                            if rc == 0 and FakePool.argvs:
+                                child = FakePool.argvs[-1]
+                                results[f"run-pool({s_label})|{ef}|{mf}|{pf}"] = [
+                                    extract_flag(child, "--executor"),
+                                    extract_flag(child, "--model"),
+                                ]
+                            else:
+                                results[f"run-pool({s_label})|{ef}|{mf}|{pf}"] = ["ERR", f"rc={rc}: {norm_err(err.getvalue())}"]
+                        except Exception as exc:
+                            results[f"run-pool({s_label})|{ef}|{mf}|{pf}"] = ["EXC", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+        # 4. REVIEW (real run_critic_review; only critic subprocess is faked!)
+        rev_tid = "rev-base"
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main([
+                "cut", rev_tid, "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                "--config-path", str(cfg_path), "--goal", "probe review", "--tier", "2",
+                "--executor", "codex", "--acceptance", f"{sys.executable} -c 'import sys; sys.exit(0)'", "--json",
+            ])
+        assert rc == 0, err.getvalue()
+        rev_wt = Path(json.loads(out.getvalue())["task"]["worktree"])
+        (rev_wt / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/app.py"], cwd=rev_wt, check=True, env=env_git)
+        subprocess.run(["git", "commit", "-q", "-m", "change"], cwd=rev_wt, check=True, env=env_git)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["verify", rev_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path), "--config-path", str(cfg_path)])
+        assert rc == 0, err.getvalue()
+
+        rev_forms = [
+            ("omitted", []),
+            ("auto", ["--reviewer", "auto"]),
+            ("claude", ["--reviewer", "claude"]),
+            ("codex", ["--reviewer", "codex"]),
+            ("alias-opus", ["--reviewer", "opus"]),
+            ("alias-sonnet", ["--reviewer", "sonnet"]),
+            ("alias-hydrogen", ["--reviewer", "hydrogen"]),
+            ("custom", ["--reviewer", "mycustom"]),
+            ("multi-provider", ["--reviewer", "aider"]),
+        ]
+        real_run = subprocess.run
+        def fake_critic_subproc(command, *args, **kwargs):
+            if command and command[0] == "git":
+                return real_run(command, *args, **kwargs)
+            return subprocess.CompletedProcess(command, 0, APPROVE_JSON, "")
+
+        with mock.patch.object(ocx_critic.subprocess, "run", side_effect=fake_critic_subproc):
+            for rf, rargs in (rev_forms if want("review") else []):
+                for mf, margs in model_forms:
+                    out, err = io.StringIO(), io.StringIO()
+                    with sqlite3.connect(db_path) as conn:
+                        conn.execute("DELETE FROM critic_reviews WHERE task_id = ?", (rev_tid,))
+                        conn.execute("UPDATE tasks SET state = 'verifying', review_rounds = 0 WHERE task_id = ?", (rev_tid,))
+                        conn.commit()
+                    argv = [
+                        "review", rev_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path),
+                        "--config-path", str(cfg_path), "--allow-same-vendor", "--json",
+                        *rargs, *margs,
+                    ]
+                    try:
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main(argv)
+                        if rc == 0 and out.getvalue().strip():
+                            data = json.loads(out.getvalue())
+                            rev = data.get("review") or {}
+                            results[f"review|{rf}|{mf}"] = [rev.get("reviewer"), rev.get("model")]
+                        else:
+                            results[f"review|{rf}|{mf}"] = ["ERR", f"rc={rc}: {norm_err(err.getvalue())}"]
+                    except Exception as exc:
+                        results[f"review|{rf}|{mf}"] = ["EXC", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+    # 5. ROUTE (REAL suggest_route, no mock!)
+    for tier in ((1, 2, 3) if want("route") else ()):
+        for pf, pargs in (("no-prof", []), ("prof-cheap", ["--profile", "cheap"]), ("prof-standard", ["--profile", "standard"]), ("prof-frontier", ["--profile", "frontier"])):
+            out, err = io.StringIO(), io.StringIO()
+            argv = [
+                "route", "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                "--config-path", str(cfg_path), "--tier", str(tier), "--json", *pargs,
+            ]
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(argv)
+                if rc == 0:
+                    data = json.loads(out.getvalue())
+                    m = data.get("metrics") or {}
+                    results[f"route|tier={tier}|{pf}"] = [
+                        data.get("recommended"),
+                        m.get("model"),
+                        m.get("critic_harness"),
+                        m.get("critic_model"),
+                    ]
+                else:
+                    results[f"route|tier={tier}|{pf}"] = ["ERR", f"rc={rc}: {norm_err(err.getvalue())}"]
+            except Exception as exc:
+                results[f"route|tier={tier}|{pf}"] = ["EXC", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+    # 6. MCP pitloop_dispatch(launch=True)
+    mcp_db = data_dir / "mcp.db"
+    mcp_state = data_dir / "mcp-state.json"
+    launched_argvs = []
+    def fake_mcp_runner(argv, **kw):
+        launched_argvs.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='{"pane_id": "p-7", "backend": "pool"}\n', stderr="")
+
+    server = mcp_server.PitloopMcpServer(
+        db_path=mcp_db, state_path=mcp_state, config_path=cfg_path,
+        skills_dir=root / "no-skills",
+        runner=fake_mcp_runner,
+        pool_runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="name status\n", stderr=""),
+    )
+    mcp_exec_forms = [
+        ("omitted", None),
+        ("auto", "auto"),
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("alias-opus", "opus"),
+        ("alias-sonnet", "sonnet"),
+        ("alias-hydrogen", "hydrogen"),
+        ("custom", "mycustom"),
+        ("multi-provider", "aider"),
+    ]
+    mcp_model_forms = [
+        ("omitted", None),
+        ("mapped-claude", "claude-opus-5-5"),
+        ("mapped-codex", "gpt-6.1-sol"),
+        ("token-cheap", "cheap"),
+        ("unmapped-id", "custom-model-v9"),
+    ]
+    with mock.patch.object(mcp_server, "suggest_route", side_effect=fake_route):
+        d_counter = 0
+        for ef, eval_ in (mcp_exec_forms if want("dispatch") else []):
+            for mf, mval in mcp_model_forms:
+                d_counter += 1
+                launched_argvs.clear()
+                args = {
+                    "task_id": f"disp-{d_counter}",
+                    "repo": str(repo),
+                    "goal": "probe dispatch",
+                    "allowed_paths": ["src/"],
+                    "acceptance_cmd": f"{sys.executable} -c 'import sys; sys.exit(0)'",
+                    "tier": 2,
+                    "launch": True,
+                }
+                if eval_ is not None:
+                    args["executor"] = eval_
+                if mval is not None:
+                    args["model"] = mval
+                try:
+                    res = server._tool_dispatch(args)
+                    child = launched_argvs[-1] if launched_argvs else []
+                    results[f"dispatch(launch=true)|{ef}|{mf}"] = [
+                        res["task"]["executor"],
+                        res["task"]["model"],
+                        extract_flag(child, "--executor"),
+                        extract_flag(child, "--model"),
+                    ]
+                except Exception as exc:
+                    results[f"dispatch(launch=true)|{ef}|{mf}"] = ["ERR", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+    # 7. MCP pitloop_gate (real run_critic_review; only critic_runner faked!)
+    gate_tid = "gate-base"
+    res = server._tool_dispatch({
+        "task_id": gate_tid,
+        "repo": str(repo),
+        "goal": "probe gate",
+        "allowed_paths": ["src/"],
+        "acceptance_cmd": f"{sys.executable} -c 'import sys; sys.exit(0)'",
+        "tier": 2,
+        "executor": "codex",
+        "launch": False,
+    })
+    gate_wt = Path(res["task"]["worktree"])
+    (gate_wt / "src" / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/app.py"], cwd=gate_wt, check=True, env=env_git)
+    subprocess.run(["git", "commit", "-q", "-m", "gate change"], cwd=gate_wt, check=True, env=env_git)
+
+    server.critic_runner = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, APPROVE_JSON, "")
+    server.critic_available_fn = lambda name: True
+    for rf, rval in (mcp_exec_forms if want("gate") else []):
+        for mf, mval in mcp_model_forms:
+            with sqlite3.connect(mcp_db) as conn:
+                conn.execute("DELETE FROM critic_reviews WHERE task_id = ?", (gate_tid,))
+                conn.execute("UPDATE tasks SET state = 'running', review_rounds = 0 WHERE task_id = ?", (gate_tid,))
+                conn.commit()
+            gargs = {"task_id": gate_tid, "project": "repo", "run_review": True, "allow_same_vendor": True}
+            if rval is not None:
+                gargs["reviewer"] = rval
+            if mval is not None:
+                gargs["model"] = mval
+            try:
+                out = server._tool_gate(gargs)
+                s2 = out.get("stage2") or {}
+                results[f"gate|{rf}|{mf}"] = [s2.get("reviewer"), s2.get("model")]
+            except Exception as exc:
+                results[f"gate|{rf}|{mf}"] = ["ERR", f"{type(exc).__name__}: {str(exc)[:140]}"]
+
+    print(json.dumps(results))
+
+elif mode == "head_override_alias":
+    results = {}
+    override_specs = [
+        ("ov=claude/none", ActiveOverride(executor="claude", updated_at=datetime.now(timezone.utc).isoformat())),
+        ("ov=claude/sonnet", ActiveOverride(executor="claude", executor_model="claude-sonnet-5-5", updated_at=datetime.now(timezone.utc).isoformat())),
+        ("ov=agy/none", ActiveOverride(executor="agy", updated_at=datetime.now(timezone.utc).isoformat())),
+        ("ov=agy/flash", ActiveOverride(executor="agy", executor_model="gemini-4-flash", updated_at=datetime.now(timezone.utc).isoformat())),
+        ("ov=codex/sol", ActiveOverride(executor="codex", executor_model="gpt-6.1-sol", updated_at=datetime.now(timezone.utc).isoformat())),
+        ("ov=aider/gpt", ActiveOverride(executor="aider", executor_model="gpt-6.1-sol", updated_at=datetime.now(timezone.utc).isoformat())),
+    ]
+    alias_specs = [
+        ("alias-opus", ["--executor", "opus"]),
+        ("alias-sonnet", ["--executor", "sonnet"]),
+        ("alias-haiku", ["--executor", "haiku"]),
+        ("alias-hydrogen", ["--executor", "hydrogen"]),
+    ]
+    with mock.patch.object(cli, "suggest_route", side_effect=fake_route), \
+         mock.patch.object(cli, "InPlaceBackend", FakeInPlace), \
+         mock.patch.object(cli, "ExecutorPoolBackend", FakePool), \
+         mock.patch.object(cli, "select_backend", return_value=FakeInPlace()), \
+         mock.patch.object(cli, "resolve_pool_session", return_value=""), \
+         mock.patch.object(cli, "resolve_pool_tab", return_value=""):
+        override_path.unlink(missing_ok=True)
+        for tid, s_args in (("ov-stored-claude", ["--executor", "claude", "--model", "claude-opus-5-5"]),
+                            ("ov-stored-codex", ["--executor", "codex", "--model", "gpt-6.1-sol"])):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["cut", tid, "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                               "--config-path", str(cfg_path), "--goal", "probe", "--no-acceptance", "--json", *s_args])
+            assert rc == 0, err.getvalue()
+
+        c = 0
+        for ov_label, ov in override_specs:
+            save_active_override(ov, override_path)
+            for af, aargs in alias_specs:
+                for pf, pargs in profile_forms:
+                    c += 1
+                    tid = f"ovcut-{c}"
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = cli.main([
+                            "cut", tid, "--repo", str(repo), "--db", str(db_path), "--state-out", str(state_path),
+                            "--config-path", str(cfg_path), "--goal", "probe", "--no-acceptance", "--json",
+                            *aargs, *pargs,
+                        ])
+                    data = json.loads(out.getvalue()) if rc == 0 else None
+                    results[f"cut|{ov_label}|{af}|{pf}"] = [data["task"]["executor"], data["task"]["model"]] if data else ["ERR", norm_err(err.getvalue())]
+
+                    for st_label, st_tid in (("stored=claude/opus", "ov-stored-claude"), ("stored=codex/sol", "ov-stored-codex")):
+                        FakeInPlace.plans.clear()
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main([
+                                "run", st_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path),
+                                "--config-path", str(cfg_path), "--backend", "inplace", "--json",
+                                *aargs, *pargs,
+                            ])
+                        results[f"run({st_label})|{ov_label}|{af}|{pf}"] = list(FakeInPlace.plans[-1]) if (rc == 0 and FakeInPlace.plans) else ["ERR", norm_err(err.getvalue())]
+
+                        FakePool.argvs.clear()
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main([
+                                "run", st_tid, "--project", "repo", "--db", str(db_path), "--state-out", str(state_path),
+                                "--config-path", str(cfg_path), "--pool", "--json",
+                                *aargs, *pargs,
+                            ])
+                        if rc == 0 and FakePool.argvs:
+                            child = FakePool.argvs[-1]
+                            results[f"run-pool({st_label})|{ov_label}|{af}|{pf}"] = [
+                                extract_flag(child, "--executor"), extract_flag(child, "--model"),
+                            ]
+                        else:
+                            results[f"run-pool({st_label})|{ov_label}|{af}|{pf}"] = ["ERR", norm_err(err.getvalue())]
+
+    print(json.dumps(results))
+'''
+
+
+def _git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    return {**(os.environ if base_env is None else base_env), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def extract_archive(sha: str, dst: Path, base_env: dict[str, str] | None = None) -> None:
+    """Extract a commit with git archive into dst (no worktree, no checkout, no gitconfig)."""
+    tar_bytes = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "archive", sha], capture_output=True, check=True, env=_git_env(base_env),
+    ).stdout
+    subprocess.run(["tar", "-x", "-C", str(dst)], input=tar_bytes, check=True)
+
+
+PROBE_SHARDS = {
+    "no_override": ("cut,stored0,review", "stored1,stored2", "stored3,stored4", "route,dispatch,gate"),
+    "head_override_alias": ("all",),
+}
+
+
+def _run_probe_shard(src_dir: Path, mode: str, sections: str, base_env: dict[str, str] | None) -> dict:
+    scratch = Path(tempfile.mkdtemp(prefix="v161-probe-scratch-"))
+    try:
+        drop = ("PYTHONPATH", "PITLOOP_PROFILE", "PITLOOP_ROLE", "OCX_ROLE")
+        env = {k: v for k, v in (os.environ if base_env is None else base_env).items() if k not in drop}
+        env["PROBE_TMP"] = str(scratch)
+        env["PROBE_SECTIONS"] = sections
+        proc = subprocess.run(
+            [sys.executable, "-c", PROBE_RUNNER, str(src_dir), mode],
+            capture_output=True, text=True, cwd=scratch, env=env,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"probe ({mode}:{sections}) failed rc={proc.returncode}\n{proc.stderr}\n{proc.stdout[-2000:]}")
+        return json.loads(proc.stdout)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def run_probe(src_dir: Path, mode: str, base_env: dict[str, str] | None = None) -> dict:
+    """Run the probe against the tree at src_dir in clean child processes; return all its rows.
+
+    The probe's sections are independent, so they run as parallel shards whose rows are merged.
+    """
+    shards = PROBE_SHARDS[mode]
+    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+        parts = list(pool.map(lambda s: _run_probe_shard(src_dir, mode, s, base_env), shards))
+    rows: dict = {}
+    for part in parts:
+        overlap = rows.keys() & part.keys()
+        if overlap:
+            raise RuntimeError(f"probe shards overlap: {sorted(overlap)[:3]}")
+        rows.update(part)
+    return dict(sorted(rows.items()))
+
+
+def generate_base_rows(base_env: dict[str, str] | None = None) -> dict:
+    """The no-override table of base 372cdda, regenerated fresh from git archive."""
+    scratch = Path(tempfile.mkdtemp(prefix="v161-base-archive-"))
+    try:
+        extract_archive(BASE_SHA, scratch, base_env)
+        return run_probe(scratch, "no_override", base_env)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def write_fixture(out_path: Path) -> None:
+    rows = generate_base_rows()
+    payload = {
+        "base_sha": BASE_SHA,
+        "generator_command": GENERATOR_COMMAND,
+        "row_count": len(rows),
+        "rows": rows,
+    }
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__" and "--generate-no-override-fixture" in sys.argv:
+    _target = sys.argv[sys.argv.index("--generate-no-override-fixture") + 1]
+    write_fixture(Path(_target))
+    print(f"wrote {_target}")
+    raise SystemExit(0)
+
+
 from ocx import cli, mcp_server
 from ocx.active_override import ActiveOverride, save_active_override
 from ocx.backends import InPlaceBackend
@@ -39,8 +682,26 @@ APPROVE = json.dumps(response_payload(reviewed_files=["src/app.py"]))
 BAD_STATES = ("expired", "corrupt", "unreadable")
 
 
+_PROBE_POOL: ThreadPoolExecutor | None = None
+_PROBES: dict = {}
+
+
 def setUpModule() -> None:
     install_pitloop_shim_for_module()
+    # The three characterization probes are subprocess-bound and slow (about two minutes). Start them
+    # now, with a snapshot of the environment taken before any test patches it, so they overlap with
+    # the rest of the suite instead of adding to it.
+    global _PROBE_POOL
+    snapshot = dict(os.environ)
+    _PROBE_POOL = ThreadPoolExecutor(max_workers=3)
+    _PROBES["fresh"] = _PROBE_POOL.submit(generate_base_rows, snapshot)
+    _PROBES["head"] = _PROBE_POOL.submit(run_probe, REPO_ROOT, "no_override", snapshot)
+    _PROBES["overrides"] = _PROBE_POOL.submit(run_probe, REPO_ROOT, "head_override_alias", snapshot)
+
+
+def tearDownModule() -> None:
+    if _PROBE_POOL is not None:
+        _PROBE_POOL.shutdown(wait=True)
 
 
 @dataclass(frozen=True)
@@ -1280,6 +1941,376 @@ class SourceHygieneTests(unittest.TestCase):
         for name in ("test_v161_override_caller_adoption.py", "test_use_override_and_receipts.py"):
             text = (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
             self.assertNotIn("skip" + "Test", text, name)
+
+
+# ---- Round 3: code-generated base characterization (no-override scope) --------------------------
+
+D1_REASON = "the stored model stays on the same tool only (merged 1a rule 3): a cross-tool harness switch drops it"
+D2_REASON = "head honours every registered alias uniformly, not base's three hardcoded names"
+
+# The 32 MP-approved deliberate differences from base 372cdda (dda42cd3 + fa419384), each with its
+# exact expected head value. Every other no-override row must equal the base fixture.
+DELIBERATE_EXCEPTIONS = {
+    "run(stored=agy/flash)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run(stored=agy/flash)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run(stored=agy/flash)|codex|omitted|no-prof": ["codex","gpt-6.1-sol"],
+    "run(stored=agy/flash)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run(stored=agy/flash)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+    "run(stored=aider/gpt)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run(stored=aider/gpt)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run(stored=aider/gpt)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run(stored=claude/opus)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run(stored=claude/opus)|codex|omitted|no-prof": ["codex","gpt-6.1-sol"],
+    "run(stored=claude/opus)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run(stored=claude/opus)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+    "run(stored=codex/sol)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run(stored=codex/sol)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run(stored=codex/sol)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run(stored=codex/sol)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+    "run-pool(stored=agy/flash)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run-pool(stored=agy/flash)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run-pool(stored=agy/flash)|codex|omitted|no-prof": ["codex","gpt-6.1-sol"],
+    "run-pool(stored=agy/flash)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run-pool(stored=agy/flash)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run-pool(stored=aider/gpt)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run-pool(stored=aider/gpt)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run-pool(stored=claude/opus)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run-pool(stored=claude/opus)|codex|omitted|no-prof": ["codex","gpt-6.1-sol"],
+    "run-pool(stored=claude/opus)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run-pool(stored=claude/opus)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+    "run-pool(stored=codex/sol)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],
+    "run-pool(stored=codex/sol)|claude|omitted|no-prof": ["claude","claude-sonnet-5-5"],
+    "run-pool(stored=codex/sol)|custom|omitted|no-prof": ["mycustom","mycustom-1"],
+    "run-pool(stored=codex/sol)|multi-provider|omitted|no-prof": ["aider","sonnet"],
+}
+
+
+def _spec_exception_keys() -> tuple[set[str], set[str]]:
+    d1: set[str] = set()
+    switches = {
+        "claude/opus": ("codex", "custom", "multi-provider", "alias-hydrogen"),
+        "codex/sol": ("claude", "custom", "multi-provider", "alias-hydrogen"),
+        "agy/flash": ("claude", "codex", "custom", "multi-provider"),
+        "aider/gpt": ("claude", "custom", "alias-hydrogen"),
+    }
+    for stored, targets in switches.items():
+        for entry in ("run", "run-pool"):
+            for target in targets:
+                d1.add(f"{entry}(stored={stored})|{target}|omitted|no-prof")
+    d2 = {f"{entry}(stored=agy/flash)|alias-hydrogen|omitted|no-prof" for entry in ("run", "run-pool")}
+    return d1, d2
+
+
+class NoOverrideCharacterizationTests(unittest.TestCase):
+    """1,137 no-override rows across six entry points: head equals base except 32 annotated rows."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        cls.fresh_rows = _PROBES["fresh"].result()
+        cls.head_rows = _PROBES["head"].result()
+        cls.override_rows = _PROBES["overrides"].result()
+
+    def test_fixture_integrity(self) -> None:
+        self.assertEqual(self.fixture["base_sha"], BASE_SHA)
+        self.assertEqual(self.fixture["row_count"], 1137)
+        self.assertEqual(len(self.fixture["rows"]), 1137)
+        self.assertEqual(list(self.fixture["rows"]), sorted(self.fixture["rows"]))
+        self.assertEqual(self.fixture["generator_command"], GENERATOR_COMMAND)
+        entries: dict[str, int] = {}
+        for key in self.fixture["rows"]:
+            entry = key.split("|", 1)[0]
+            entries[entry] = entries.get(entry, 0) + 1
+        self.assertEqual(entries["cut"], 90)
+        self.assertEqual(entries["review"], 45)
+        self.assertEqual(entries["route"], 12)
+        self.assertEqual(entries["dispatch(launch=true)"], 45)
+        self.assertEqual(entries["gate"], 45)
+        self.assertEqual(sum(v for k, v in entries.items() if k.startswith("run(")), 450)
+        self.assertEqual(sum(v for k, v in entries.items() if k.startswith("run-pool(")), 450)
+
+    def test_fixture_matches_a_fresh_git_archive_of_base(self) -> None:
+        stale = sorted(k for k in set(self.fresh_rows) | set(self.fixture["rows"])
+                       if self.fresh_rows.get(k) != self.fixture["rows"].get(k))
+        self.assertEqual(stale, [], f"fixture is stale against git archive {BASE_SHA[:12]}")
+
+    def test_exception_table_matches_the_approved_spec(self) -> None:
+        d1, d2 = _spec_exception_keys()
+        self.assertEqual((len(d1), len(d2)), (30, 2))
+        self.assertEqual(set(DELIBERATE_EXCEPTIONS), d1 | d2)
+        self.assertEqual(len(DELIBERATE_EXCEPTIONS), 32)
+
+    def test_no_override_head_equals_base_except_32_annotated_rows(self) -> None:
+        base = self.fixture["rows"]
+        self.assertEqual(set(self.head_rows), set(base))
+        self.assertEqual(len(self.head_rows), 1137)
+        d1, _d2 = _spec_exception_keys()
+        unexpected = sorted(
+            f"{k}: base={base[k]} head={self.head_rows[k]}"
+            for k in base if base[k] != self.head_rows[k] and k not in DELIBERATE_EXCEPTIONS
+        )
+        self.assertEqual(unexpected, [], f"{len(unexpected)} unexpected no-override differences from base")
+        for key, expected in DELIBERATE_EXCEPTIONS.items():
+            reason = D1_REASON if key in d1 else D2_REASON
+            self.assertNotEqual(base[key], self.head_rows[key], f"{key} should differ ({reason})")
+            self.assertEqual(self.head_rows[key], expected, f"{key}: {reason}")
+
+    def test_override_x_alias_x_profile_rows_are_pinned(self) -> None:
+        self.assertEqual(len(OVERRIDE_ALIAS_PROFILE_PINS), 240)
+        self.assertEqual(set(self.override_rows), set(OVERRIDE_ALIAS_PROFILE_PINS))
+        regressions = sorted(
+            f"{k}: pinned={OVERRIDE_ALIAS_PROFILE_PINS[k]} now={self.override_rows[k]}"
+            for k in OVERRIDE_ALIAS_PROFILE_PINS if OVERRIDE_ALIAS_PROFILE_PINS[k] != self.override_rows[k]
+        )
+        self.assertEqual(regressions, [], f"{len(regressions)} / 240 override rows regressed vs {OVERRIDE_PIN_SHA[:8]}")
+
+
+# 6 overrides x 4 aliases {opus, sonnet, haiku, hydrogen} x 2 profiles {no-prof, prof-cheap} across
+# cut, run(claude/opus), run(codex/sol), run-pool(claude/opus), run-pool(codex/sol): 240 rows. They
+# were generated by the probe's head_override_alias mode against 23394d06 (merged 1a rule 4 holds).
+OVERRIDE_ALIAS_PROFILE_PINS = json.loads("""{
+"cut|ov=agy/flash|alias-haiku|no-prof": ["agy","gemini-4-flash"],
+"cut|ov=agy/flash|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=agy/flash|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"cut|ov=agy/flash|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"cut|ov=agy/flash|alias-opus|no-prof": ["agy","gemini-4-flash"],
+"cut|ov=agy/flash|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=agy/flash|alias-sonnet|no-prof": ["agy","gemini-4-flash"],
+"cut|ov=agy/flash|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=agy/none|alias-haiku|no-prof": ["agy",""],
+"cut|ov=agy/none|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=agy/none|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"cut|ov=agy/none|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"cut|ov=agy/none|alias-opus|no-prof": ["agy",""],
+"cut|ov=agy/none|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=agy/none|alias-sonnet|no-prof": ["agy",""],
+"cut|ov=agy/none|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"cut|ov=aider/gpt|alias-haiku|no-prof": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-haiku|prof-cheap": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-hydrogen|no-prof": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-hydrogen|prof-cheap": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-opus|no-prof": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-opus|prof-cheap": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-sonnet|no-prof": ["aider","gpt-6.1-sol"],
+"cut|ov=aider/gpt|alias-sonnet|prof-cheap": ["aider","gpt-6.1-sol"],
+"cut|ov=claude/none|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"cut|ov=claude/none|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"cut|ov=claude/none|alias-hydrogen|no-prof": ["claude",""],
+"cut|ov=claude/none|alias-hydrogen|prof-cheap": ["claude","claude-haiku-5-5"],
+"cut|ov=claude/none|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"cut|ov=claude/none|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"cut|ov=claude/none|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"cut|ov=claude/none|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"cut|ov=claude/sonnet|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"cut|ov=claude/sonnet|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"cut|ov=claude/sonnet|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"cut|ov=claude/sonnet|alias-hydrogen|prof-cheap": ["claude","claude-sonnet-5-5"],
+"cut|ov=claude/sonnet|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"cut|ov=claude/sonnet|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"cut|ov=claude/sonnet|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"cut|ov=claude/sonnet|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"cut|ov=codex/sol|alias-haiku|no-prof": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-haiku|prof-cheap": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-hydrogen|no-prof": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-hydrogen|prof-cheap": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-opus|no-prof": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-opus|prof-cheap": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-sonnet|no-prof": ["codex","gpt-6.1-sol"],
+"cut|ov=codex/sol|alias-sonnet|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=agy/flash|alias-haiku|no-prof": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/flash|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/flash|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/flash|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/flash|alias-opus|no-prof": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/flash|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/flash|alias-sonnet|no-prof": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/flash|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/none|alias-haiku|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/none|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/none|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/none|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/none|alias-opus|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/none|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=agy/none|alias-sonnet|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=claude/opus)|ov=agy/none|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-haiku|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-haiku|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-hydrogen|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-hydrogen|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-opus|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-opus|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-sonnet|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=aider/gpt|alias-sonnet|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=claude/none|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-hydrogen|no-prof": ["claude","claude-opus-5-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-hydrogen|prof-cheap": ["claude","claude-haiku-5-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=claude/none|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-hydrogen|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=claude/sonnet|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=claude/opus)|ov=codex/sol|alias-haiku|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-haiku|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-hydrogen|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-hydrogen|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-opus|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-opus|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-sonnet|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=claude/opus)|ov=codex/sol|alias-sonnet|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=agy/flash|alias-haiku|no-prof": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/flash|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/flash|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/flash|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/flash|alias-opus|no-prof": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/flash|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/flash|alias-sonnet|no-prof": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/flash|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/none|alias-haiku|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/none|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/none|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/none|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/none|alias-opus|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/none|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=agy/none|alias-sonnet|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run(stored=codex/sol)|ov=agy/none|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-haiku|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-haiku|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-hydrogen|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-hydrogen|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-opus|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-opus|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-sonnet|no-prof": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=aider/gpt|alias-sonnet|prof-cheap": ["aider","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=claude/none|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-hydrogen|prof-cheap": ["claude","claude-haiku-5-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/none|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-hydrogen|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=claude/sonnet|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run(stored=codex/sol)|ov=codex/sol|alias-haiku|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-haiku|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-hydrogen|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-hydrogen|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-opus|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-opus|prof-cheap": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-sonnet|no-prof": ["codex","gpt-6.1-sol"],
+"run(stored=codex/sol)|ov=codex/sol|alias-sonnet|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-haiku|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-opus|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-sonnet|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/flash|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-haiku|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-opus|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-sonnet|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=claude/opus)|ov=agy/none|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-haiku|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-haiku|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-hydrogen|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-hydrogen|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-opus|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-opus|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-sonnet|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=aider/gpt|alias-sonnet|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-hydrogen|no-prof": ["claude","claude-opus-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-hydrogen|prof-cheap": ["claude","claude-haiku-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/none|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-hydrogen|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=claude/sonnet|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-haiku|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-haiku|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-hydrogen|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-hydrogen|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-opus|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-opus|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-sonnet|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=claude/opus)|ov=codex/sol|alias-sonnet|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-haiku|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-opus|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-sonnet|no-prof": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/flash|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-haiku|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-haiku|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-hydrogen|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-hydrogen|prof-cheap": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-opus|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-opus|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-sonnet|no-prof": ["agy","gemini-4-hydrogen-high"],
+"run-pool(stored=codex/sol)|ov=agy/none|alias-sonnet|prof-cheap": ["agy","gemini-4-flash"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-haiku|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-haiku|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-hydrogen|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-hydrogen|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-opus|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-opus|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-sonnet|no-prof": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=aider/gpt|alias-sonnet|prof-cheap": ["aider","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-hydrogen|prof-cheap": ["claude","claude-haiku-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/none|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-haiku|no-prof": ["claude","claude-haiku-4-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-haiku|prof-cheap": ["claude","claude-haiku-4-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-hydrogen|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-hydrogen|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-opus|no-prof": ["claude","claude-opus-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-opus|prof-cheap": ["claude","claude-opus-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-sonnet|no-prof": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=claude/sonnet|alias-sonnet|prof-cheap": ["claude","claude-sonnet-5-5"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-haiku|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-haiku|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-hydrogen|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-hydrogen|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-opus|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-opus|prof-cheap": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-sonnet|no-prof": ["codex","gpt-6.1-sol"],
+"run-pool(stored=codex/sol)|ov=codex/sol|alias-sonnet|prof-cheap": ["codex","gpt-6.1-sol"]
+}""")
 
 
 if __name__ == "__main__":

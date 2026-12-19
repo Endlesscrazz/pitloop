@@ -2292,7 +2292,14 @@ def _cut(arguments: argparse.Namespace) -> int:
             chosen_executor = route_rec.recommended
 
     cut_model = cut_decision.model
-    if cut_model:
+    if (
+        not cut_decision.override_applied
+        and not (arguments.model or "").strip()
+        and getattr(arguments, "profile", None)
+    ):
+        # No override governs: --profile outranks an executor alias's default model.
+        cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
+    elif cut_model:
         cut_model = resolve_model_for_harness(chosen_executor, cut_model, custom=cut_cfg.harnesses)
     elif getattr(arguments, "profile", None):
         cut_model = resolve_profile_model(chosen_executor, arguments.profile, custom=cut_cfg.harnesses)
@@ -3072,8 +3079,14 @@ def _run(arguments: argparse.Namespace) -> int:
         )
         _emit_override_report(run_decision, as_json=bool(arguments.json), problem_reported=True)
         # "--executor auto" re-routes as in v1.6.0 unless an override governs the executor
-        # (then "auto" is unspecified) or a model was given.
-        reroute_auto = explicit_auto and not run_decision.override_applied and not arguments.model
+        # (then "auto" is unspecified) or --model infers a harness.
+        model_infers_harness = bool(
+            (arguments.model or "").strip()
+            and resolve_role_override(
+                "executor", requested_model=arguments.model, override=None, registry=run_registry,
+            ).harness is not None
+        )
+        reroute_auto = explicit_auto and not run_decision.override_applied and not model_infers_harness
         selected_executor = "auto" if reroute_auto else (run_decision.harness or "auto")
         contract_model = None if run_decision.clear_stored_model else contract.model
         run_route_rec = None
@@ -3149,11 +3162,22 @@ def _run(arguments: argparse.Namespace) -> int:
         # (daily -> sonnet -> gpt-6.1-sol). Only raw sources (the routed model and the harness
         # default) are expanded here, once.
         stored_model_source = contract_model if (decision_is_stored or decision_model is None) else None
-        model_sources = (
-            (validated_decision_model, True), (profile_model, True),
-            (routed_model, False), (stored_model_source, True),
-            (adapter.default_model, False),
+        no_override_alias_only = bool(
+            not run_decision.override_applied and not explicit_arg_model and explicit_alias_model
         )
+        if no_override_alias_only:
+            # No override governs: --profile outranks an executor alias's default model.
+            model_sources = (
+                (profile_model, True), (validated_decision_model, True),
+                (routed_model, False), (stored_model_source, True),
+                (adapter.default_model, False),
+            )
+        else:
+            model_sources = (
+                (validated_decision_model, True), (profile_model, True),
+                (routed_model, False), (stored_model_source, True),
+                (adapter.default_model, False),
+            )
         effective_model, model_resolved = next(
             ((value, resolved) for value, resolved in model_sources if value), (None, True),
         )

@@ -1,0 +1,4639 @@
+{
+  "base_sha": "372cdda8f5ebb583f25c9895f623030150dc505b",
+  "generator_command": "PYTHONPATH=. python3 tests/test_v161_override_caller_adoption.py --generate-no-override-fixture <out>",
+  "row_count": 1137,
+  "rows": {
+    "cut|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gemini-4-hydrogen-high"
+    ],
+    "cut|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "cut|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "cut|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "cut|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "cut|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "cut|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "cut|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "cut|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "cut|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "cut|claude|omitted|no-prof": [
+      "claude",
+      ""
+    ],
+    "cut|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "cut|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "cut|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "cut|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "cut|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|codex|omitted|no-prof": [
+      "codex",
+      ""
+    ],
+    "cut|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "cut|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "cut|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "cut|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "cut|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "cut|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "cut|custom|omitted|no-prof": [
+      "mycustom",
+      ""
+    ],
+    "cut|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "cut|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "cut|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "cut|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "cut|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "cut|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "cut|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "cut|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "cut|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "cut|multi-provider|omitted|no-prof": [
+      "aider",
+      ""
+    ],
+    "cut|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "cut|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "cut|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "cut|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "cut|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "cut|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "cut|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|omitted|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "cut|omitted|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|omitted|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|omitted|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "cut|omitted|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "cut|omitted|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|alias-hydrogen|mapped-claude": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'hydrogen'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesse"
+    ],
+    "dispatch(launch=true)|alias-hydrogen|mapped-codex": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'hydrogen'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesse"
+    ],
+    "dispatch(launch=true)|alias-hydrogen|omitted": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'hydrogen'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesse"
+    ],
+    "dispatch(launch=true)|alias-hydrogen|token-cheap": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'hydrogen'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesse"
+    ],
+    "dispatch(launch=true)|alias-hydrogen|unmapped-id": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'hydrogen'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesse"
+    ],
+    "dispatch(launch=true)|alias-opus|mapped-claude": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'opus'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses.<n"
+    ],
+    "dispatch(launch=true)|alias-opus|mapped-codex": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'opus'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses.<n"
+    ],
+    "dispatch(launch=true)|alias-opus|omitted": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'opus'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses.<n"
+    ],
+    "dispatch(launch=true)|alias-opus|token-cheap": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'opus'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses.<n"
+    ],
+    "dispatch(launch=true)|alias-opus|unmapped-id": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'opus'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses.<n"
+    ],
+    "dispatch(launch=true)|alias-sonnet|mapped-claude": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'sonnet'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses."
+    ],
+    "dispatch(launch=true)|alias-sonnet|mapped-codex": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'sonnet'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses."
+    ],
+    "dispatch(launch=true)|alias-sonnet|omitted": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'sonnet'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses."
+    ],
+    "dispatch(launch=true)|alias-sonnet|token-cheap": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'sonnet'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses."
+    ],
+    "dispatch(launch=true)|alias-sonnet|unmapped-id": [
+      "ERR",
+      "ToolFailure: Unknown or disabled executor 'sonnet'; enabled: auto, agy, aider, claude, codex, gemini, mycustom. Enable a bundled manifest with harnesses."
+    ],
+    "dispatch(launch=true)|auto|mapped-claude": [
+      "claude",
+      "claude-opus-5-5",
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|auto|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|auto|omitted": [
+      "codex",
+      "gpt-6.1-sol",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|auto|token-cheap": [
+      "codex",
+      "gpt-6.1-mini",
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "dispatch(launch=true)|auto|unmapped-id": [
+      "codex",
+      "custom-model-v9",
+      "codex",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|claude|mapped-claude": [
+      "claude",
+      "claude-opus-5-5",
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|claude|mapped-codex": [
+      "claude",
+      "gpt-6.1-sol",
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|claude|omitted": [
+      "claude",
+      "",
+      "claude",
+      null
+    ],
+    "dispatch(launch=true)|claude|token-cheap": [
+      "claude",
+      "claude-haiku-5-5",
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "dispatch(launch=true)|claude|unmapped-id": [
+      "claude",
+      "custom-model-v9",
+      "claude",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|codex|mapped-claude": [
+      "codex",
+      "claude-opus-5-5",
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|codex|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|codex|omitted": [
+      "codex",
+      "",
+      "codex",
+      null
+    ],
+    "dispatch(launch=true)|codex|token-cheap": [
+      "codex",
+      "gpt-6.1-mini",
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "dispatch(launch=true)|codex|unmapped-id": [
+      "codex",
+      "custom-model-v9",
+      "codex",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|custom|mapped-claude": [
+      "mycustom",
+      "claude-opus-5-5",
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|custom|mapped-codex": [
+      "mycustom",
+      "gpt-6.1-sol",
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|custom|omitted": [
+      "mycustom",
+      "",
+      "mycustom",
+      null
+    ],
+    "dispatch(launch=true)|custom|token-cheap": [
+      "mycustom",
+      "mycustom-1",
+      "mycustom",
+      "mycustom-1"
+    ],
+    "dispatch(launch=true)|custom|unmapped-id": [
+      "mycustom",
+      "custom-model-v9",
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|multi-provider|mapped-claude": [
+      "aider",
+      "claude-opus-5-5",
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|multi-provider|mapped-codex": [
+      "aider",
+      "gpt-6.1-sol",
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|multi-provider|omitted": [
+      "aider",
+      "",
+      "aider",
+      null
+    ],
+    "dispatch(launch=true)|multi-provider|token-cheap": [
+      "aider",
+      "sonnet",
+      "aider",
+      "sonnet"
+    ],
+    "dispatch(launch=true)|multi-provider|unmapped-id": [
+      "aider",
+      "custom-model-v9",
+      "aider",
+      "custom-model-v9"
+    ],
+    "dispatch(launch=true)|omitted|mapped-claude": [
+      "claude",
+      "claude-opus-5-5",
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "dispatch(launch=true)|omitted|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|omitted|omitted": [
+      "codex",
+      "gpt-6.1-sol",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "dispatch(launch=true)|omitted|token-cheap": [
+      "codex",
+      "gpt-6.1-mini",
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "dispatch(launch=true)|omitted|unmapped-id": [
+      "codex",
+      "custom-model-v9",
+      "codex",
+      "custom-model-v9"
+    ],
+    "gate|alias-hydrogen|mapped-claude": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "gate|alias-hydrogen|mapped-codex": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "gate|alias-hydrogen|omitted": [
+      "agy",
+      "gemini-4-hydrogen-high"
+    ],
+    "gate|alias-hydrogen|token-cheap": [
+      "agy",
+      "cheap"
+    ],
+    "gate|alias-hydrogen|unmapped-id": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "gate|alias-opus|mapped-claude": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|alias-opus|mapped-codex": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "gate|alias-opus|omitted": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|alias-opus|token-cheap": [
+      "claude",
+      "cheap"
+    ],
+    "gate|alias-opus|unmapped-id": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "gate|alias-sonnet|mapped-claude": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|alias-sonnet|mapped-codex": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "gate|alias-sonnet|omitted": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "gate|alias-sonnet|token-cheap": [
+      "claude",
+      "cheap"
+    ],
+    "gate|alias-sonnet|unmapped-id": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "gate|auto|mapped-claude": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|auto|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "gate|auto|omitted": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "gate|auto|token-cheap": [
+      "claude",
+      "cheap"
+    ],
+    "gate|auto|unmapped-id": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "gate|claude|mapped-claude": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|claude|mapped-codex": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "gate|claude|omitted": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "gate|claude|token-cheap": [
+      "claude",
+      "cheap"
+    ],
+    "gate|claude|unmapped-id": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "gate|codex|mapped-claude": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "gate|codex|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "gate|codex|omitted": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "gate|codex|token-cheap": [
+      "codex",
+      "cheap"
+    ],
+    "gate|codex|unmapped-id": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "gate|custom|mapped-claude": [
+      "mycustom",
+      "auto"
+    ],
+    "gate|custom|mapped-codex": [
+      "mycustom",
+      "auto"
+    ],
+    "gate|custom|omitted": [
+      "mycustom",
+      "auto"
+    ],
+    "gate|custom|token-cheap": [
+      "mycustom",
+      "auto"
+    ],
+    "gate|custom|unmapped-id": [
+      "mycustom",
+      "auto"
+    ],
+    "gate|multi-provider|mapped-claude": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "gate|multi-provider|mapped-codex": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "gate|multi-provider|omitted": [
+      "aider",
+      "sonnet"
+    ],
+    "gate|multi-provider|token-cheap": [
+      "aider",
+      "cheap"
+    ],
+    "gate|multi-provider|unmapped-id": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "gate|omitted|mapped-claude": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "gate|omitted|mapped-codex": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "gate|omitted|omitted": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "gate|omitted|token-cheap": [
+      "claude",
+      "cheap"
+    ],
+    "gate|omitted|unmapped-id": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "review|alias-hydrogen|mapped-claude": [
+      null,
+      null
+    ],
+    "review|alias-hydrogen|mapped-codex": [
+      null,
+      null
+    ],
+    "review|alias-hydrogen|omitted": [
+      null,
+      null
+    ],
+    "review|alias-hydrogen|token-cheap": [
+      null,
+      null
+    ],
+    "review|alias-hydrogen|unmapped-id": [
+      null,
+      null
+    ],
+    "review|alias-opus|mapped-claude": [
+      null,
+      null
+    ],
+    "review|alias-opus|mapped-codex": [
+      null,
+      null
+    ],
+    "review|alias-opus|omitted": [
+      null,
+      null
+    ],
+    "review|alias-opus|token-cheap": [
+      null,
+      null
+    ],
+    "review|alias-opus|unmapped-id": [
+      null,
+      null
+    ],
+    "review|alias-sonnet|mapped-claude": [
+      null,
+      null
+    ],
+    "review|alias-sonnet|mapped-codex": [
+      null,
+      null
+    ],
+    "review|alias-sonnet|omitted": [
+      null,
+      null
+    ],
+    "review|alias-sonnet|token-cheap": [
+      null,
+      null
+    ],
+    "review|alias-sonnet|unmapped-id": [
+      null,
+      null
+    ],
+    "review|auto|mapped-claude": [
+      null,
+      null
+    ],
+    "review|auto|mapped-codex": [
+      null,
+      null
+    ],
+    "review|auto|omitted": [
+      null,
+      null
+    ],
+    "review|auto|token-cheap": [
+      null,
+      null
+    ],
+    "review|auto|unmapped-id": [
+      null,
+      null
+    ],
+    "review|claude|mapped-claude": [
+      null,
+      null
+    ],
+    "review|claude|mapped-codex": [
+      null,
+      null
+    ],
+    "review|claude|omitted": [
+      null,
+      null
+    ],
+    "review|claude|token-cheap": [
+      null,
+      null
+    ],
+    "review|claude|unmapped-id": [
+      null,
+      null
+    ],
+    "review|codex|mapped-claude": [
+      null,
+      null
+    ],
+    "review|codex|mapped-codex": [
+      null,
+      null
+    ],
+    "review|codex|omitted": [
+      null,
+      null
+    ],
+    "review|codex|token-cheap": [
+      null,
+      null
+    ],
+    "review|codex|unmapped-id": [
+      null,
+      null
+    ],
+    "review|custom|mapped-claude": [
+      null,
+      null
+    ],
+    "review|custom|mapped-codex": [
+      null,
+      null
+    ],
+    "review|custom|omitted": [
+      null,
+      null
+    ],
+    "review|custom|token-cheap": [
+      null,
+      null
+    ],
+    "review|custom|unmapped-id": [
+      null,
+      null
+    ],
+    "review|multi-provider|mapped-claude": [
+      null,
+      null
+    ],
+    "review|multi-provider|mapped-codex": [
+      null,
+      null
+    ],
+    "review|multi-provider|omitted": [
+      null,
+      null
+    ],
+    "review|multi-provider|token-cheap": [
+      null,
+      null
+    ],
+    "review|multi-provider|unmapped-id": [
+      null,
+      null
+    ],
+    "review|omitted|mapped-claude": [
+      null,
+      null
+    ],
+    "review|omitted|mapped-codex": [
+      null,
+      null
+    ],
+    "review|omitted|omitted": [
+      null,
+      null
+    ],
+    "review|omitted|token-cheap": [
+      null,
+      null
+    ],
+    "review|omitted|unmapped-id": [
+      null,
+      null
+    ],
+    "route|tier=1|no-prof": [
+      "claude",
+      "claude-haiku-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=1|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=1|prof-frontier": [
+      "claude",
+      "claude-opus-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=1|prof-standard": [
+      "claude",
+      "claude-sonnet-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=2|no-prof": [
+      "claude",
+      "claude-sonnet-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=2|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=2|prof-frontier": [
+      "claude",
+      "claude-opus-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=2|prof-standard": [
+      "claude",
+      "claude-sonnet-5-5",
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "route|tier=3|no-prof": [
+      "claude",
+      "claude-opus-5-5",
+      "codex",
+      "gpt-6.2-astra"
+    ],
+    "route|tier=3|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5",
+      "codex",
+      "gpt-6.2-astra"
+    ],
+    "route|tier=3|prof-frontier": [
+      "claude",
+      "claude-opus-5-5",
+      "codex",
+      "gpt-6.2-astra"
+    ],
+    "route|tier=3|prof-standard": [
+      "claude",
+      "claude-sonnet-5-5",
+      "codex",
+      "gpt-6.2-astra"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|claude|omitted|no-prof": [
+      "claude",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=agy/flash)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|codex|omitted|no-prof": [
+      "codex",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=agy/flash)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|custom|omitted|no-prof": [
+      "mycustom",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=agy/flash)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=agy/flash)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=agy/flash)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=agy/flash)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=agy/flash)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=agy/flash)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=agy/flash)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=agy/flash)|omitted|omitted|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|omitted|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|omitted|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|omitted|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=agy/flash)|omitted|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=agy/flash)|omitted|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|claude|omitted|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=aider/gpt)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=aider/gpt)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|custom|omitted|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=aider/gpt)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=aider/gpt)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=aider/gpt)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=aider/gpt)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|omitted|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=aider/gpt)|omitted|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|omitted|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|omitted|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=aider/gpt)|omitted|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=aider/gpt)|omitted|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gemini-4-hydrogen-high"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|claude|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=claude/none)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/none)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|custom|omitted|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/none)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/none)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/none)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/none)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|multi-provider|omitted|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/none)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/none)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/none)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/none)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/none)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/none)|omitted|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=claude/none)|omitted|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|omitted|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|omitted|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/none)|omitted|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/none)|omitted|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|claude|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|codex|omitted|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=claude/opus)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|custom|omitted|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/opus)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/opus)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=claude/opus)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|multi-provider|omitted|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/opus)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/opus)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=claude/opus)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=claude/opus)|omitted|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=claude/opus)|omitted|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=claude/opus)|omitted|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|claude|omitted|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run(stored=codex/sol)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|custom|omitted|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=codex/sol)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=codex/sol)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run(stored=codex/sol)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=codex/sol)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=codex/sol)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run(stored=codex/sol)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run(stored=codex/sol)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|omitted|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run(stored=codex/sol)|omitted|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|omitted|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|omitted|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run(stored=codex/sol)|omitted|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run(stored=codex/sol)|omitted|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|claude|omitted|no-prof": [
+      "claude",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=agy/flash)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|codex|omitted|no-prof": [
+      "codex",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=agy/flash)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|custom|omitted|no-prof": [
+      "mycustom",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=agy/flash)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=agy/flash)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=agy/flash)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=agy/flash)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=agy/flash)|omitted|omitted|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|omitted|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|omitted|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|omitted|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=agy/flash)|omitted|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=agy/flash)|omitted|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|claude|omitted|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=aider/gpt)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|custom|omitted|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=aider/gpt)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=aider/gpt)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=aider/gpt)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=aider/gpt)|omitted|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gemini-4-hydrogen-high"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|claude|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/none)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|custom|omitted|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/none)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/none)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/none)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/none)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|omitted|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/none)|omitted|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/none)|omitted|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/none)|omitted|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|claude|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|codex|omitted|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=claude/opus)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|custom|omitted|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/opus)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/opus)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=claude/opus)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|omitted|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=claude/opus)|omitted|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=claude/opus)|omitted|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=claude/opus)|omitted|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|mapped-claude|no-prof": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|mapped-claude|prof-cheap": [
+      "agy",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|mapped-codex|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|mapped-codex|prof-cheap": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|omitted|no-prof": [
+      "agy",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|omitted|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|token-cheap|no-prof": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|token-cheap|prof-cheap": [
+      "agy",
+      "gemini-4-flash"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|unmapped-id|no-prof": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-hydrogen|unmapped-id|prof-cheap": [
+      "agy",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|omitted|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-opus|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|omitted|no-prof": [
+      "claude",
+      "claude-sonnet-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|alias-sonnet|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|auto|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|auto|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|auto|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|auto|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|auto|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|auto|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|auto|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|auto|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|auto|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|auto|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|claude|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|claude|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|claude|mapped-codex|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|claude|mapped-codex|prof-cheap": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|claude|omitted|no-prof": [
+      "claude",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|claude|omitted|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|claude|token-cheap|no-prof": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|claude|token-cheap|prof-cheap": [
+      "claude",
+      "claude-haiku-5-5"
+    ],
+    "run-pool(stored=codex/sol)|claude|unmapped-id|no-prof": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|claude|unmapped-id|prof-cheap": [
+      "claude",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|codex|mapped-claude|no-prof": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|codex|mapped-claude|prof-cheap": [
+      "codex",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|codex|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|codex|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|codex|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|codex|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|codex|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|codex|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|codex|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|codex|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|custom|mapped-claude|no-prof": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|custom|mapped-claude|prof-cheap": [
+      "mycustom",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|custom|mapped-codex|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|custom|mapped-codex|prof-cheap": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|custom|omitted|no-prof": [
+      "mycustom",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|custom|omitted|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=codex/sol)|custom|token-cheap|no-prof": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=codex/sol)|custom|token-cheap|prof-cheap": [
+      "mycustom",
+      "mycustom-1"
+    ],
+    "run-pool(stored=codex/sol)|custom|unmapped-id|no-prof": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|custom|unmapped-id|prof-cheap": [
+      "mycustom",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|mapped-claude|no-prof": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|mapped-claude|prof-cheap": [
+      "aider",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|mapped-codex|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|mapped-codex|prof-cheap": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|omitted|no-prof": [
+      "aider",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|omitted|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|token-cheap|no-prof": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|token-cheap|prof-cheap": [
+      "aider",
+      "sonnet"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|unmapped-id|no-prof": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|multi-provider|unmapped-id|prof-cheap": [
+      "aider",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|omitted|mapped-claude|no-prof": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|omitted|mapped-claude|prof-cheap": [
+      "claude",
+      "claude-opus-5-5"
+    ],
+    "run-pool(stored=codex/sol)|omitted|mapped-codex|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|omitted|mapped-codex|prof-cheap": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|omitted|omitted|no-prof": [
+      "codex",
+      "gpt-6.1-sol"
+    ],
+    "run-pool(stored=codex/sol)|omitted|omitted|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|omitted|token-cheap|no-prof": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|omitted|token-cheap|prof-cheap": [
+      "codex",
+      "gpt-6.1-mini"
+    ],
+    "run-pool(stored=codex/sol)|omitted|unmapped-id|no-prof": [
+      "codex",
+      "custom-model-v9"
+    ],
+    "run-pool(stored=codex/sol)|omitted|unmapped-id|prof-cheap": [
+      "codex",
+      "custom-model-v9"
+    ]
+  }
+}
