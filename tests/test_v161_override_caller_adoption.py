@@ -588,6 +588,23 @@ def _git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return {**(os.environ if base_env is None else base_env), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
+def _base_commit_available(sha: str = BASE_SHA, base_env: dict[str, str] | None = None) -> bool:
+    """True when the commit object exists in REPO_ROOT's git history (false in a depth-1 CI clone)."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True, check=False, env=_git_env(base_env),
+        )
+    except OSError:
+        return False
+    return res.returncode == 0
+
+
+def _stale_keys(fresh_rows: dict, fixture_rows: dict) -> list[str]:
+    """Keys whose fresh value differs from the committed fixture value, or that exist on one side only."""
+    return sorted(k for k in set(fresh_rows) | set(fixture_rows) if fresh_rows.get(k) != fixture_rows.get(k))
+
+
 def extract_archive(sha: str, dst: Path, base_env: dict[str, str] | None = None) -> None:
     """Extract a commit with git archive into dst (no worktree, no checkout, no gitconfig)."""
     tar_bytes = subprocess.run(
@@ -694,7 +711,12 @@ def setUpModule() -> None:
     global _PROBE_POOL
     snapshot = dict(os.environ)
     _PROBE_POOL = ThreadPoolExecutor(max_workers=3)
-    _PROBES["fresh"] = _PROBE_POOL.submit(generate_base_rows, snapshot)
+    # The fresh git-archive probe needs BASE_SHA in git history. A depth-1 CI clone lacks it, so the probe
+    # runs only when the commit exists, or when PITLOOP_REQUIRE_BASE_ARCHIVE=1 demands it (fails closed).
+    if _base_commit_available(BASE_SHA, snapshot) or os.environ.get("PITLOOP_REQUIRE_BASE_ARCHIVE") == "1":
+        _PROBES["fresh"] = _PROBE_POOL.submit(generate_base_rows, snapshot)
+    else:
+        _PROBES["fresh"] = None
     _PROBES["head"] = _PROBE_POOL.submit(run_probe, REPO_ROOT, "no_override", snapshot)
     _PROBES["overrides"] = _PROBE_POOL.submit(run_probe, REPO_ROOT, "head_override_alias", snapshot)
 
@@ -2008,7 +2030,7 @@ class NoOverrideCharacterizationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-        cls.fresh_rows = _PROBES["fresh"].result()
+        cls.fresh_rows = _PROBES["fresh"].result() if _PROBES["fresh"] is not None else None
         cls.head_rows = _PROBES["head"].result()
         cls.override_rows = _PROBES["overrides"].result()
 
@@ -2031,9 +2053,31 @@ class NoOverrideCharacterizationTests(unittest.TestCase):
         self.assertEqual(sum(v for k, v in entries.items() if k.startswith("run-pool(")), 450)
 
     def test_fixture_matches_a_fresh_git_archive_of_base(self) -> None:
-        stale = sorted(k for k in set(self.fresh_rows) | set(self.fixture["rows"])
-                       if self.fresh_rows.get(k) != self.fixture["rows"].get(k))
-        self.assertEqual(stale, [], f"fixture is stale against git archive {BASE_SHA[:12]}")
+        if self.fresh_rows is not None:
+            stale = _stale_keys(self.fresh_rows, self.fixture["rows"])
+            self.assertEqual(stale, [], f"fixture is stale against git archive {BASE_SHA[:12]}")
+            return
+        # Depth-1 clone: BASE_SHA is absent, so git archive cannot run. Fail closed if it is in fact present.
+        self.assertFalse(
+            _base_commit_available(BASE_SHA),
+            "BASE_SHA is present in git history but the fresh archive probe did not run",
+        )
+        self.assertEqual(self.fixture["base_sha"], BASE_SHA)
+        self.assertEqual(self.fixture["row_count"], 1137)
+        self.assertEqual(len(self.fixture["rows"]), 1137)
+
+    def test_base_commit_available_detects_absent_and_present_commits(self) -> None:
+        self.assertFalse(_base_commit_available("0" * 40))
+        self.assertTrue(_base_commit_available("HEAD"))
+
+    def test_freshness_comparison_reports_a_mutated_fixture_row_as_stale(self) -> None:
+        rows = dict(self.fixture["rows"])
+        self.assertEqual(_stale_keys(dict(rows), rows), [])
+        key = sorted(rows)[len(rows) // 2]
+        mutated = {**rows, key: f"{rows[key]}-mutated"}
+        self.assertEqual(_stale_keys(rows, mutated), [key])
+        dropped = {k: v for k, v in rows.items() if k != key}
+        self.assertEqual(_stale_keys(rows, dropped), [key])
 
     def test_exception_table_matches_the_approved_spec(self) -> None:
         d1, d2 = _spec_exception_keys()
