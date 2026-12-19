@@ -6,7 +6,9 @@ user blocklist is never read.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -265,33 +267,54 @@ class ConfigValidationTests(HygieneTestCase):
         with self.real_stat_except("lstat", self.config_path, FileNotFoundError(2, "No such file")):
             self.assertIsNone(hygiene.load_hygiene_config(self.config_path, self.env))
 
+    def run_main_in_process(self, *args: str) -> tuple[int, str]:
+        """Run main() here, so a mock can stand in for permission bits that root ignores."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = hygiene.main(list(args))
+        return code, stderr.getvalue()
+
     def test_unreadable_parent_directory_fails_closed(self) -> None:
-        if os.geteuid() == 0:
-            self.skipTest("permission bits do not apply to root")
         locked = self.tmp / "locked"
         locked.mkdir()
         config = self.write_config({"blocked_words": [WORD]}, locked / "blocklist.json")
-        locked.chmod(0)
-        self.addCleanup(locked.chmod, 0o700)
-        with self.assertRaises(ValueError):
-            hygiene.load_hygiene_config(config, self.env)
         message = self.tmp / "msg.txt"
         message.write_text(f"{WORD}\n", encoding="utf-8")
-        result = self.run_cli(str(message), config=config)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("config error", result.stderr)
+        if os.geteuid() != 0:
+            locked.chmod(0)
+            self.addCleanup(locked.chmod, 0o700)
+            with self.assertRaises(ValueError):
+                hygiene.load_hygiene_config(config, self.env)
+            result = self.run_cli(str(message), config=config)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("config error", result.stderr)
+        else:
+            denied = PermissionError(13, "Permission denied")
+            with self.real_stat_except("lstat", config, denied):
+                with self.assertRaises(ValueError):
+                    hygiene.load_hygiene_config(config, self.env)
+                code, stderr = self.run_main_in_process("--config", str(config), str(message))
+            self.assertEqual(code, 1)
+            self.assertIn("config error", stderr)
 
     def test_unreadable_config_file_fails_closed(self) -> None:
-        if os.geteuid() == 0:
-            self.skipTest("permission bits do not apply to root")
         self.write_config({"blocked_words": [WORD]})
-        self.config_path.chmod(0)
-        self.addCleanup(self.config_path.chmod, 0o600)
-        with self.assertRaises(ValueError):
-            self.load()
         message = self.tmp / "msg.txt"
         message.write_text("plain message\n", encoding="utf-8")
-        self.assertEqual(self.run_cli(str(message)).returncode, 1)
+        if os.geteuid() != 0:
+            self.config_path.chmod(0)
+            self.addCleanup(self.config_path.chmod, 0o600)
+            with self.assertRaises(ValueError):
+                self.load()
+            self.assertEqual(self.run_cli(str(message)).returncode, 1)
+        else:
+            denied = PermissionError(13, "Permission denied")
+            with mock.patch.object(hygiene.Path, "read_bytes", side_effect=denied):
+                with self.assertRaises(ValueError):
+                    self.load()
+                code, stderr = self.run_main_in_process("--config", str(self.config_path), str(message))
+            self.assertEqual(code, 1)
+            self.assertIn("config error", stderr)
 
     def test_validation_errors_never_echo_config_text(self) -> None:
         cases = {
