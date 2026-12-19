@@ -852,6 +852,87 @@ class OverrideCliTests(LoopFailoverCliBase):
         self.assertEqual(saved["reviewer"], "tool-c")
 
 
+class InitialOverrideDecisionCliTests(LoopFailoverCliBase):
+    """The initial override decision (harness, model, notice) survives into the launch and fix rounds.
+
+    Built-in harness names carry model aliases, so these tests launch through the real adapters but
+    swap the spawned process for the fixture worker script (the argv the adapter built is not run).
+    """
+
+    CRASH = {"nowrite": True, "exit": 1, "stderr": "boom: ordinary crash"}
+    ALIAS_MODEL = "claude-opus-5-5"  # what the built-in alias "opus" carries
+    OVERRIDE_MODEL = "claude-haiku-4-5"
+
+    def setUp(self) -> None:
+        super().setUp()
+        worker = self.fixture / "worker.py"
+
+        class FixtureBackend(cli.SubprocessBackend):
+            def launch(self, plan: Any, *, task_id: str, wait: bool = False, on_launch: Any = None) -> Any:
+                real_popen = self._popen
+
+                def redirect(argv: Any, **kwargs: Any) -> Any:
+                    cwd = Path(kwargs["cwd"])
+                    return real_popen(
+                        [sys.executable, "-B", str(worker), str(cwd), str(cwd.parent / f"{task_id}.prompt.md"),
+                         "--name", plan.executor, "--model", plan.model], **kwargs,
+                    )
+
+                self._popen = redirect
+                return super().launch(plan, task_id=task_id, wait=wait, on_launch=on_launch)
+
+        patcher = patch.object(cli, "SubprocessBackend", FixtureBackend)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def models(self) -> list[tuple[str, str]]:
+        return [(row["name"], row["model"]) for row in self.calls()]
+
+    def test_compatible_alias_model_survives_the_launch_and_an_ordinary_fix_round(self) -> None:
+        self.write_goal([("t1", "opus")])
+        self.use_executor("claude", "--model", self.OVERRIDE_MODEL)
+        self.scenario({"claude": [self.CRASH, {}]})
+        code, payload, err = self.start()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.models(), [("claude", self.ALIAS_MODEL), ("claude", self.ALIAS_MODEL)])
+        self.assertNotIn("override forces", err)  # a compatible request is not an enforcement
+
+    def test_conflicting_task_executor_reports_the_enforcement_notice_once(self) -> None:
+        self.write_goal([("t1", "codex")])
+        self.use_executor("claude", "--model", self.OVERRIDE_MODEL)
+        self.scenario({"claude": [self.CRASH, {}]})
+        code, payload, err = self.start()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.models(), [("claude", self.OVERRIDE_MODEL), ("claude", self.OVERRIDE_MODEL)])
+        self.assertEqual(err.count("active override forces executor=claude (ignoring explicit --executor codex"), 1, err)
+
+    def test_quota_failover_after_an_alias_decision_drops_the_original_model(self) -> None:
+        self.write_goal([("t1", "opus")])
+        self.use_executor("claude", "--model", self.OVERRIDE_MODEL)
+        self.scenario({"claude": [{"nowrite": True, "exit": 1, "stderr": QUOTA_STDERR}]})
+        code, payload, err = self.start("--failover", "codex")
+        self.assertEqual(code, 0, err)
+        replacement_model = build_registry(None)["codex"].default_model
+        self.assertEqual(self.models(), [("claude", self.ALIAS_MODEL), ("codex", replacement_model)])
+        self.assertIn("quota failover: executor override claude replaced by codex", err)
+
+    def test_worker_without_a_prior_executor_resolution_still_resolves_cleanly(self) -> None:
+        self.write_goal([("t1", "codex")])
+        self.use_executor("claude", "--model", self.OVERRIDE_MODEL)
+        self.scenario({"claude": [self.CRASH, {}]})
+        real = cli.run_unattended_loop
+
+        def without_resolver(conn: Any, envelope: Any, **kwargs: Any) -> Any:
+            kwargs.pop("resolve_executor_fn")
+            return real(conn, envelope, **kwargs)
+
+        with patch.object(cli, "run_unattended_loop", without_resolver):
+            code, payload, err = self.start()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.models(), [("claude", self.OVERRIDE_MODEL), ("claude", self.OVERRIDE_MODEL)])
+        self.assertIn("active override forces executor=claude (ignoring explicit --executor codex", err)
+
+
 class CriticAlignmentCliTests(LoopFailoverCliBase):
     def setUp(self) -> None:
         super().setUp()

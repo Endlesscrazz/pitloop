@@ -8912,16 +8912,30 @@ def _build_loop_callbacks(
         # Nothing governs: the executor and its default model stay exactly as the task names them.
         return base_executor, None, decision
 
+    # The complete initial decision per task (harness, model, notice). The loop engine rewrites
+    # spec.executor to the harness, so the launch must reuse this instead of resolving a bare name again.
+    initial_targets: dict[str, tuple[str, str | None, Any]] = {}
+
     def resolve_executor_fn(spec: Any) -> str:
-        return _resolve_worker_target(spec)[0]
+        target = _resolve_worker_target(spec)
+        initial_targets[spec.task_id] = target
+        _emit_override_report(target[2], problem_reported=True)  # the enforcement notice, once
+        return target[0]
 
     def worker_fn(
         spec: Any, round_num: int, feedback: str | None, *, failover_reason: str | None = None,
     ) -> dict[str, Any]:
-        executor, resolved_model, override_decision = _resolve_worker_target(
-            spec, failover_reason=failover_reason,
-        )
-        _emit_override_report(override_decision, problem_reported=True)
+        initial = initial_targets.get(spec.task_id)
+        if failover_reason is None and initial is not None and str(spec.executor) == initial[0]:
+            # Initial launch and ordinary fix rounds keep the initial model; its notice was already shown.
+            executor, resolved_model, _override_decision = initial
+        else:
+            # A quota failover (or a task that was never resolved up front) resolves afresh and
+            # never carries the original model over to the replacement harness.
+            executor, resolved_model, override_decision = _resolve_worker_target(
+                spec, failover_reason=failover_reason,
+            )
+            _emit_override_report(override_decision, problem_reported=True)
         try:
             row = _cut_or_reuse(spec, executor)
         except _LoopContractMismatch as error:
