@@ -233,6 +233,100 @@ class ConfigValidationTests(HygieneTestCase):
             self.load()
         self.assertNotIn(WORD, str(caught.exception))
 
+    def real_stat_except(self, func_name: str, target: Path, error: Exception):
+        real = getattr(os, func_name)
+
+        def fake(path, *args, **kwargs):
+            if str(path) == str(target):
+                raise error
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(hygiene.os, func_name, side_effect=fake)
+
+    def test_denied_lstat_or_stat_fails_closed_not_absent(self) -> None:
+        self.write_config({"blocked_words": [WORD]})
+        link = self.tmp / "link.json"
+        link.symlink_to(self.config_path)
+        cases = (
+            ("lstat", self.config_path, self.config_path, PermissionError(13, "Permission denied")),
+            ("lstat", self.config_path, self.config_path, NotADirectoryError(20, "Not a directory")),
+            ("lstat", self.config_path, self.config_path, OSError(5, "Input/output error")),
+            ("stat", link, link, PermissionError(13, "Permission denied")),
+            ("stat", link, link, OSError(5, "Input/output error")),
+        )
+        for func_name, target, config, error in cases:
+            with self.subTest(func=func_name, error=type(error).__name__):
+                with self.real_stat_except(func_name, target, error):
+                    with self.assertRaises(ValueError):
+                        hygiene.load_hygiene_config(config, self.env)
+
+    def test_missing_file_is_the_only_absent_state(self) -> None:
+        self.assertIsNone(hygiene.load_hygiene_config(self.tmp / "nope.json", self.env))
+        with self.real_stat_except("lstat", self.config_path, FileNotFoundError(2, "No such file")):
+            self.assertIsNone(hygiene.load_hygiene_config(self.config_path, self.env))
+
+    def test_unreadable_parent_directory_fails_closed(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("permission bits do not apply to root")
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        config = self.write_config({"blocked_words": [WORD]}, locked / "blocklist.json")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        with self.assertRaises(ValueError):
+            hygiene.load_hygiene_config(config, self.env)
+        message = self.tmp / "msg.txt"
+        message.write_text(f"{WORD}\n", encoding="utf-8")
+        result = self.run_cli(str(message), config=config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("config error", result.stderr)
+
+    def test_unreadable_config_file_fails_closed(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("permission bits do not apply to root")
+        self.write_config({"blocked_words": [WORD]})
+        self.config_path.chmod(0)
+        self.addCleanup(self.config_path.chmod, 0o600)
+        with self.assertRaises(ValueError):
+            self.load()
+        message = self.tmp / "msg.txt"
+        message.write_text("plain message\n", encoding="utf-8")
+        self.assertEqual(self.run_cli(str(message)).returncode, 1)
+
+    def test_validation_errors_never_echo_config_text(self) -> None:
+        cases = {
+            "bad regex": {"blocked_regexes": [f"(?P={WORD})"]},
+            "unknown key": {WORD: []},
+            "malformed json": f'{{"blocked_words": ["{WORD}", ]}}',
+            "malformed json with token key": f'{{{WORD}: 1}}',
+            "bad word type": {"blocked_words": [WORD, 5]},
+            "wrong container": [WORD],
+        }
+        message = self.tmp / "msg.txt"
+        message.write_text("plain message\n", encoding="utf-8")
+        for label, data in cases.items():
+            self.write_config(data)
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError) as caught:
+                    self.load()
+                self.assertNotIn(WORD, str(caught.exception))
+                for args in ((str(message),), ("--scan", str(message))):
+                    result = self.run_cli(*args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn(WORD, result.stdout + result.stderr)
+        self.write_config({"blocked_regexes": [f"(?P={WORD})"]})
+        with self.assertRaises(ValueError) as caught:
+            self.load()
+        self.assertEqual(str(caught.exception), "blocked_regexes[0] is not a valid regex")
+        self.write_config({WORD: []})
+        with self.assertRaises(ValueError) as caught:
+            self.load()
+        self.assertEqual(str(caught.exception), "hygiene config has unknown top-level key(s)")
+        self.write_config("{broken")
+        with self.assertRaises(ValueError) as caught:
+            self.load()
+        self.assertEqual(str(caught.exception), "hygiene config is not valid JSON")
+
     def test_absent_config_returns_none_and_cli_passes(self) -> None:
         self.assertIsNone(self.load())
         self.assertIsNone(hygiene.load_hygiene_config(self.tmp / "absent.json", self.env))

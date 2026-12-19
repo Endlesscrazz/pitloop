@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,38 +96,44 @@ def load_hygiene_config(config_path: str | os.PathLike[str] | None = None,
     """Load the blocklist. Returns None when the file is absent; raises ValueError when invalid."""
     path = resolve_config_path(config_path, env)
     try:
-        absent = not path.exists() and not path.is_symlink()
-    except OSError as exc:
-        raise ValueError(f"cannot inspect hygiene config: {exc.strerror or exc}") from exc
-    if absent:
+        info = os.lstat(path)
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise ValueError(f"cannot inspect hygiene config: {exc.strerror or 'access error'}") from None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            raise ValueError("hygiene config is a broken symbolic link") from None
+        except OSError as exc:
+            raise ValueError(f"cannot inspect hygiene config: {exc.strerror or 'access error'}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("hygiene config is not a regular file")
     try:
-        if not path.is_file():
-            raise ValueError("hygiene config is not a readable regular file (broken link, directory or special file)")
         raw = path.read_bytes()
     except OSError as exc:
-        raise ValueError(f"cannot read hygiene config: {exc.strerror or exc}") from exc
+        raise ValueError(f"cannot read hygiene config: {exc.strerror or 'access error'}") from None
     try:
         text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("hygiene config is not valid UTF-8") from exc
+    except UnicodeDecodeError:
+        raise ValueError("hygiene config is not valid UTF-8") from None
     try:
         data = json.loads(text)
-    except ValueError as exc:
-        raise ValueError(f"hygiene config is not valid JSON: {exc}") from exc
+    except ValueError:
+        raise ValueError("hygiene config is not valid JSON") from None
     if not isinstance(data, dict):
         raise ValueError("hygiene config must be a JSON object")
-    unknown = sorted(str(key) for key in data if key not in ALLOWED_KEYS)
-    if unknown:
-        raise ValueError(f"hygiene config has unknown keys: {', '.join(unknown)}")
+    if any(key not in ALLOWED_KEYS for key in data):
+        raise ValueError("hygiene config has unknown top-level key(s)")
     words = _string_list(data, "blocked_words")
     regexes = _string_list(data, "blocked_regexes")
     exempt = _string_list(data, "exempt_paths")
     for index, pattern in enumerate(regexes):
         try:
             re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"blocked_regexes[{index}] is not a valid regex: {exc.msg}") from exc
+        except re.error:
+            raise ValueError(f"blocked_regexes[{index}] is not a valid regex") from None
     return HygieneConfig(words, regexes, tuple(_normalize_rel(entry.strip()) for entry in exempt))
 
 
