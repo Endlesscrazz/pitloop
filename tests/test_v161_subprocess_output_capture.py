@@ -421,7 +421,8 @@ class I2BoundedMemoryTests(CaptureTestCase):
             max_capture_bytes=keep, max_forward_queue_bytes=queue_bytes,
         )
         data = lines(total_lines) + b"FINAL-MARKER\n"
-        true_bound = (queue_bytes // READ + 2) * READ + max(keep * 4, 262144)
+        true_bound = (queue_bytes // READ + 1) * READ + max(keep * 4, 262144)
+        self.assertEqual(backends._forward_queue_memory_bound(queue_bytes // READ, keep), true_bound)
         self.assertEqual(len(created), 1)
         self.assertLessEqual(created[0].peak_bytes, true_bound)
         self.assertFalse(seen["done_at_release"], "worker finished while the screen was stalled")
@@ -760,7 +761,8 @@ class F1PostExitForwardTests(CaptureTestCase):
                 self.assertEqual(handle.exit_code, 0)
                 self.assertTrue(handle.stdout.endswith("FINAL-ERROR-LINE\n"))
                 self.assertGreater(len(expected), forward_bytes)
-                true_bound = (forward_bytes // READ + 2) * READ + max(65536 * 4, 262144)
+                true_bound = (forward_bytes // READ + 1) * READ + max(65536 * 4, 262144)
+                self.assertEqual(backends._forward_queue_memory_bound(forward_bytes // READ, 65536), true_bound)
                 self.assertEqual(len(created), 1)
                 self.assertLessEqual(created[0].peak_bytes, true_bound)
                 self.assert_clean()
@@ -772,7 +774,7 @@ class F1PostExitForwardTests(CaptureTestCase):
         os.close(probe_w)
         pre_exit_queue_bound = READ  # max_forward_queue_bytes=READ is one chunk
         payload = b"p" * (2 * READ + max(1024, pipe_capacity // 2)) + b"OVERFLOW-STALL-MARKER\n"
-        true_bound = (1 + 2) * READ + max(65536 * 4, 262144)
+        true_bound = (1 + 1) * READ + max(65536 * 4, 262144)
         sink = PipeSink(self, stalled=True)
         created = self.record_queues()
         code = WRITE_ALL + f"put(2, b'p' * {len(payload) - 22} + b'OVERFLOW-STALL-MARKER\\n')\nsys.exit(1)\n"
@@ -791,6 +793,43 @@ class F1PostExitForwardTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
         self.assert_pipes_closed()
         self.assertTrue(0 < len(forward_threads()) <= 1)
+
+
+class F1PostExitByteBudgetTests(CaptureTestCase):
+    KEEP = 65537  # post-exit byte cap 262148 is not a multiple of the 8192-byte read size
+    BYTE_CAP = 4 * KEEP
+    BOUND = (1 + 1) * READ + BYTE_CAP  # max_chunks=1: one queued chunk, one in hand, the post-exit cap
+
+    def test_real_pipe_post_exit_flood_never_passes_the_byte_cap_bound(self):
+        self.assertEqual(backends._forward_queue_memory_bound(1, self.KEEP), self.BOUND)
+        pid_file = self.path("pid")
+        sink = PipeSink(self, stalled=True)
+        created = self.record_queues()
+        code = WRITE_ALL + DESCENDANT.format(code=FLOOD)  # the worker exits at once; the descendant floods on
+        handle = self.run_capture(
+            code, pid_file, forward_stderr=sink.sink, max_capture_bytes=self.KEEP,
+            max_forward_queue_bytes=READ, forward_flush_timeout=0.3,
+        )
+        self.track_descendant(pid_file)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual(len(created), 1)
+        self.assertGreater(created[0].peak_bytes, READ)  # post-exit overflow was used
+        self.assertLessEqual(created[0].peak_bytes, self.BOUND)
+        self.assert_queues_empty(created)
+        self.assertEqual(capture_threads(), [])
+        self.assert_pipes_closed()
+
+    def test_synthetic_post_exit_reads_never_pass_the_byte_cap(self):
+        for label, make in (("bytes", lambda: io.BytesIO(b"x" * 400000)),
+                            ("text", lambda: io.StringIO("\N{LATIN SMALL LETTER E WITH ACUTE}" * 200000))):
+            with self.subTest(stream=label):
+                exited, cancel_read = threading.Event(), threading.Event()
+                exited.set()
+                pending, tail = backends._ForwardQueue(1), bytearray()
+                backends._read_synthetic(make(), pending, tail, self.KEEP, exited, cancel_read, 0.05)
+                self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+                self.assertLessEqual(pending.buffered_bytes(), self.BOUND)
+                self.assertLessEqual(len(tail), 2 * self.KEEP)
 
 
 class UnitContractTests(CaptureTestCase):

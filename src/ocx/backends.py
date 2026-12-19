@@ -835,9 +835,8 @@ def _post_exit_byte_cap(keep: int) -> int:
 
 def _forward_queue_memory_bound(max_chunks: int, keep: int) -> int:
     """Most bytes one forwarding queue can hold: `max_chunks` pre-exit chunks, one chunk in the reader's
-    hand at exit, and the post-exit drained bytes. Reads are whole chunks, so the read that crosses the byte
-    cap adds less than one more chunk."""
-    return (max_chunks + 2) * _CAPTURE_READ_SIZE + _post_exit_byte_cap(keep)
+    hand at exit, and at most the post-exit byte cap of drained bytes (post-exit reads never pass the cap)."""
+    return (max_chunks + 1) * _CAPTURE_READ_SIZE + _post_exit_byte_cap(keep)
 
 
 class _ForwardQueue:
@@ -922,10 +921,15 @@ def _drain_after_exit(
     drain_sec: float, cancel_read: threading.Event, poll: float,
 ) -> None:
     """After the worker exited: read what is already buffered, then wait at most `drain_sec` in total
-    (a fixed wall-clock deadline that incoming writes never reset) for descendants still holding the pipe."""
+    (a fixed wall-clock deadline that incoming writes never reset) for descendants still holding the pipe.
+    A read of one whole chunk is issued only while a whole chunk still fits the byte cap, so the bytes read
+    never exceed the cap and reads keep their normal size (a short read would cut a line in half)."""
     byte_cap = _post_exit_byte_cap(keep)
     total = 0
     at_end = False
+
+    def room() -> bool:
+        return byte_cap - total >= _CAPTURE_READ_SIZE
 
     def take() -> bool:
         """Read one chunk. Return False when there is nothing more to read now (EOF or empty pipe)."""
@@ -946,12 +950,12 @@ def _drain_after_exit(
             pending.put_post_exit(chunk, cancel_read)
         return True
 
-    while total < byte_cap and not cancel_read.is_set() and take():
+    while room() and not cancel_read.is_set() and take():
         pass
-    if at_end or total >= byte_cap or drain_sec <= 0:
+    if at_end or not room() or drain_sec <= 0:
         return
     deadline = time.monotonic() + drain_sec
-    while total < byte_cap and not at_end and not cancel_read.is_set():
+    while room() and not at_end and not cancel_read.is_set():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
@@ -1011,7 +1015,7 @@ def _read_synthetic(
         if after_exit and post_total >= byte_cap:
             return
         try:
-            chunk = pipe.read(_CAPTURE_READ_SIZE)
+            chunk = pipe.read(min(_CAPTURE_READ_SIZE, byte_cap - post_total) if after_exit else _CAPTURE_READ_SIZE)
         except (OSError, ValueError):
             return
         if not chunk:
@@ -1019,6 +1023,7 @@ def _read_synthetic(
         if isinstance(chunk, str):
             chunk = chunk.encode("utf-8", errors="replace")
         if after_exit:
+            chunk = chunk[:byte_cap - post_total]  # a text read can encode to more bytes than it asked for
             post_total += len(chunk)
         _trim_tail(tail, chunk, keep)
         _offer_chunk(pending, chunk, exited, cancel_read, poll)
@@ -1083,9 +1088,9 @@ class SubprocessBackend(RuntimeBackend):
         a full queue pauses the reader, so OS pipe back-pressure slows the worker and memory stays bounded.
         The pause starts once `max_forward_queue_bytes` (rounded up to 8192-byte chunks) is queued, and the
         OS pipe buffer fills after that. After the worker exits, every chunk is queued in order and none is
-        dropped. The queue then holds fewer than `(max_chunks + 2) * 8192 + max(4 * max_capture_bytes, 262144)`
-        bytes per stream: the rounded forward queue, one chunk in the reader's hand at exit, the post-exit
-        byte cap, and the one whole chunk that crosses that cap.
+        dropped. The queue then holds at most `(max_chunks + 1) * 8192 + max(4 * max_capture_bytes, 262144)`
+        bytes per stream: the rounded forward queue, one chunk in the reader's hand at exit, and the
+        post-exit byte cap. Post-exit reads never pass that cap.
 
         Permanent stall contract: capture completes independently of screen forwarding. Past
         `forward_flush_timeout`, `launch()` cancels further forwarding, clears unforwarded queued chunks,
