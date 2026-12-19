@@ -1486,6 +1486,8 @@ class PitloopMcpServer:
                 )
             )
             payload["launch"] = launch
+            if isinstance(launch.get("failover"), dict):
+                payload["failover"] = launch["failover"]  # a pre-launch cooldown skip, surfaced to the caller
             payload["launched"] = bool(launch.get("ok"))
             dispatch_ok = payload["launched"]
             # The launcher ('pitloop run') records the dispatched stage itself, with the prompt
@@ -1648,6 +1650,8 @@ class PitloopMcpServer:
                 if isinstance(parsed, dict):
                     out["pane_id"] = parsed.get("pane_id")
                     out["backend"] = parsed.get("backend")
+                    if isinstance(parsed.get("failover"), dict):
+                        out["failover"] = parsed["failover"]
                     if parsed.get("handoff"):
                         # Pool handoff only: the nested run claims this launch and marks it running.
                         out["handoff"] = True

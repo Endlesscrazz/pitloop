@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any
 
 try:  # receipt ownership lock (POSIX); other hosts rely on the database writer lock alone
@@ -211,6 +212,8 @@ from .loop_engine import (
     LoopBreakerTripped,
     compute_hook_set_hash,
     attempt_cost_refusal,
+    _quota_signal_in_stderr_or_tail,
+    _stdout_tail,
     goal_hook_paths,
     harness_usage_cost,
     resolve_loop_hook_paths,
@@ -601,7 +604,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("logs", "Read recent terminal output from a task's live Herdr pane"),
         ("diagnostics", "Inspect recent OCX CLI/hook/reconcile error and friction events"),
         ("container-reap", "Stop and remove stale or finished ocx.managed=true containers"),
-        ("cooldown", "Mark, clear, or list provider families that are out of quota. Only 'pitloop loop start' switches tools automatically; every other launch (--pool, inplace, herdr, tmux, container, and headless 'pitloop run --backend subprocess --wait') is manual (not automatic yet), while 'pitloop run' honors active cooldown marks before launch"),
+        ("cooldown", "Mark, clear, or list provider families that are out of quota. 'pitloop loop start' and headless 'pitloop run --backend subprocess --wait' switch tools automatically, but only when a non-zero exit prints one of 429, rate limit, quota exceeded, too many requests or usage limit (case-insensitive) in its last 5 non-empty lines (at most 500 characters); no tool's live limit output has been verified. Interactive, pane, container and detached launches (--pool, inplace, herdr, tmux, container, detached --backend subprocess) are manual: run 'pitloop cooldown mark <tool>'. Every 'pitloop run' honors active cooldown marks before launch"),
         ("budget-check", "Inspect per-task token and API-equivalent USD budget status"),
         ("trace", "Render ASCII span waterfall or export OTLP v1 JSON trace for a task"),
         ("decision", "Record autonomous Tier A/B rulings with undo commands or Tier C human escalations"),
@@ -741,7 +744,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
             command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
-            command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "tmux", "subprocess", "container"), default="auto")
+            command.add_argument("--backend", choices=("auto", "inplace", "pool", "herdr", "tmux", "subprocess", "container"), default="auto", help="Launch backend; see --wait for what '--backend subprocess' captures")
             command.add_argument("--pool", action="store_true", help="Launch into a free pre-split pane in the configured executor pool tab")
             command.add_argument("--pool-tab", default=None, help="Tab label substring for executor pool (default: $PITLOOP_POOL_TAB or executor-sessions)")
             command.add_argument("--pool-session", default=None, help="Herdr session name(s) to scope the executor pool (comma-separated; default: defaults.pool_session or $PITLOOP_POOL_SESSION)")
@@ -753,7 +756,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--herdr-session", help="Optional named Herdr session (e.g. work)")
             command.add_argument("--tmux-session", help="Optional running tmux session for --backend tmux (default: the current session)")
             command.add_argument("--tmux-mode", choices=("split", "window"), default="split", help="Open the tmux worker as a split pane or a new window")
-            command.add_argument("--wait", action="store_true", help="Wait for subprocess exit")
+            command.add_argument("--wait", action="store_true", help="Wait for subprocess exit. --backend subprocess --wait captures worker stdout and stderr over pipes, so the worker does not see a terminal/TTY, even when no fallback tool is available; a quota failure then switches tools automatically. Detached --backend subprocess without --wait does not capture and inherits caller streams directly")
             command.add_argument("--dry-run", action="store_true", help="Print launch plan without starting")
             command.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "pool":
@@ -1819,6 +1822,22 @@ def _record_failover_event(connection: sqlite3.Connection, task: Any, info: Mapp
         )
 
 
+def _record_reactive_failover_event(connection: sqlite3.Connection, task: Any, info: Mapping[str, Any]) -> None:
+    """Append one audit row (task_events) for a post-exit reactive quota switch of a running task."""
+    reason = (
+        f"reactive post-exit quota switch: {info['from_executor']} -> {info['to_executor']} "
+        f"(family={info['family']} reason={info['reason']} source={info['source']} "
+        f"mode={info['mode']} expires_at={info['expires_at']})"
+    )
+    with connection:
+        connection.execute(
+            "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task.project, task.task_id, "running", "running", "run:failover", reason,
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+
 def _record_override_bypass_event(
     connection: sqlite3.Connection, task: Any, source: str, inspection: OverrideInspection,
 ) -> None:
@@ -2146,9 +2165,13 @@ def _status(arguments: argparse.Namespace) -> int:
             print(_format_goal_line(g))
     if active_cooldowns:
         print("Cooldowns:")
+        # Fail-open: a broken config never blocks the status view.
+        cooldown_custom = _cooldown_config_for_read(arguments)
+        cooldown_registry = build_registry(cooldown_custom)
         for family, entry in sorted(active_cooldowns.items()):
+            benched = ", ".join(_affected_tools_for_family(family, cooldown_registry, cooldown_custom)) or entry.executor
             print(
-                f"  family={family} executor={entry.executor} source={entry.source} "
+                f"  family={family} tools={benched} executor={entry.executor} source={entry.source} "
                 f"reason={entry.reason} expires_at={entry.expires_at}"
             )
     if not tasks:
@@ -3069,6 +3092,7 @@ def _goal_stop_fence(machine: Any) -> Callable[[Any], None]:
 
 def _authorize_direct_worker(
     machine: Any, task: Any, cfg: Any, plan: Any, *, actor: str, live_worker_check: bool = True,
+    issued_task_state: str | None = None,
 ) -> Any:
     """CP04 final launch authorization of a direct worker (inplace, subprocess, container, herdr,
     tmux or any generic backend), called immediately before its process can start.
@@ -3082,7 +3106,8 @@ def _authorize_direct_worker(
     return authorize_direct_launch(
         machine.connection, project=task.project, task_id=task.task_id,
         attempt_id=int(task.attempt_id or 1), contract_fingerprint=contract_fingerprint_for_task(task, cfg),
-        role="worker", executor=plan.executor, claimed_by=actor, issued_task_state=task.state,
+        role="worker", executor=plan.executor, claimed_by=actor,
+        issued_task_state=issued_task_state if issued_task_state is not None else task.state,
         contract_fingerprint_fn=lambda: _live_contract_fingerprint(machine, task, cfg),
         live_worker_check=live_worker_check,
     )
@@ -3137,6 +3162,66 @@ def _confirm_direct_claim(
 
 class _ReplacementOwnsTask(Exception):
     """A failing launch's recovery found another worker owning the attempt (skip the failure)."""
+
+
+# Claim refusals that mean the task is no longer the one this run launched (another owner, a new
+# attempt, an amended contract, a missing or non-launchable task): refused, never parked.
+_REPLACEMENT_NOT_OURS_CODES = frozenset({
+    "worker_already_live", "attempt_changed", "stale_attempt", "contract_changed", "task_missing",
+    "task_not_found", "task_not_launchable",
+})
+
+
+class _ContractChangedInFlight(Exception):
+    """The task's contract no longer matches the one a waited run launched under (refused in the write)."""
+
+
+class _SettleSatisfied(Exception):
+    """The task already holds the state a settle would write, set by this launch's own worker hook."""
+
+
+def _is_worker_hook_source(source: str) -> bool:
+    """The hook-source convention of the state machine: a worker's own Stop/SessionEnd/notify hook."""
+    return source.startswith("hook") or source.endswith("_hook") or source.endswith("_notify")
+
+
+def _task_event_watermark(connection: sqlite3.Connection, project: str, task_id: str) -> int:
+    """The newest task_events id of the task (0 when none): taken just before a worker launch."""
+    row = connection.execute(
+        "SELECT COALESCE(MAX(event_id), 0) FROM task_events WHERE project = ? AND task_id = ?", (project, task_id),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def _worker_hook_owns_state(connection: sqlite3.Connection, current: Any, *, watermark: int) -> bool:
+    """True when a ready_to_merge/failed task got there only through this launch's worker hooks.
+
+    Reads the task_events written after `watermark` (the launch). Allowed: this run's own launch
+    bookkeeping (`run:*` rows into running, or metadata-only rows that keep the state) and worker-hook
+    rows that end in running, needs_you, ready_to_merge or failed. A worker's own Notification hook
+    moves a running task to needs_you for a moment (a permission prompt) and its Stop or SessionEnd
+    hook then moves it on, so those intermediate needs_you rows are allowed; the state the task holds
+    now must still be ready_to_merge or failed. Any other row, such as a planner, user or CLI change,
+    means the task is no longer this launch's to settle. The last hook row must be the state the task
+    holds now.
+    """
+    if current.state not in ("ready_to_merge", "failed"):
+        return False
+    rows = connection.execute(
+        "SELECT from_state, to_state, source FROM task_events WHERE project = ? AND task_id = ? "
+        "AND event_id > ? ORDER BY event_id",
+        (current.project, current.task_id, int(watermark)),
+    ).fetchall()
+    last_hook_state: str | None = None
+    for from_state, to_state, source in rows:
+        source = str(source or "")
+        if source.startswith("run:") and (to_state == "running" or from_state == to_state):
+            continue
+        if _is_worker_hook_source(source) and to_state in ("running", "needs_you", "ready_to_merge", "failed"):
+            last_hook_state = to_state
+            continue
+        return False
+    return last_hook_state == current.state
 
 
 def _recover_failed_launch(
@@ -3434,6 +3519,9 @@ def _run(arguments: argparse.Namespace) -> int:
         # replacement is resolved for its own harness only: the original model, any override model and
         # the stored contract model never carry over. The active override file is not touched.
         failover_info: dict[str, Any] | None = None
+        failover_events: list[dict[str, Any]] = []
+        parked_reason: str | None = None
+        refused_reason: str | None = None
         if raw_launch_id is None:
             active_cooldowns = load_active_cooldowns()
             current_family = cooldown_family_for_harness(
@@ -3442,21 +3530,8 @@ def _run(arguments: argparse.Namespace) -> int:
             cd_entry = active_cooldowns.get(current_family)
             if cd_entry is not None:
                 orig_exec = adapter.kind
-                if run_cfg.default_failover_executors:
-                    failover_mode = "config"
-                    failover_chain = derive_failover_chain(
-                        orig_exec, configured_chain=run_cfg.default_failover_executors, registry=run_registry,
-                    )
-                else:
-                    failover_mode = "derived"
-                    failover_chain = derive_failover_chain(
-                        orig_exec,
-                        reviewer_harness=_loop_reviewer_harness(orig_exec, run_cfg, run_inspection, arguments),
-                        registry=run_registry,
-                    )
-                next_exec = select_healthy_failover(
-                    orig_exec, failover_chain, cooling_down=tuple(active_cooldowns),
-                    custom=run_cfg.harnesses, registry=run_registry,
+                next_exec, failover_mode = _select_run_failover_replacement(
+                    orig_exec, active_cooldowns, run_cfg, run_inspection, arguments, registry=run_registry,
                 )
                 if next_exec is None:
                     # Fail closed before any dry-run output, claim or worker: no cooldown is written
@@ -3508,22 +3583,99 @@ def _run(arguments: argparse.Namespace) -> int:
             or task.effort
             or "high"
         )
-        effective_contract = build_contract(
-            task_id=contract.task_id,
-            project=contract.project,
-            repo_root=contract.repo_root,
-            goal=contract.goal,
-            base_ref=contract.base_ref,
-            base_sha=contract.base_sha,
-            branch=contract.branch,
-            worktree=str(worktree_path),
-            acceptance_cmd=contract.acceptance_cmd,
-            allowed_paths=contract.allowed_paths,
-            tier=contract.tier,
-            executor=adapter.kind,
-            model=effective_model,
-            custom_harnesses=run_cfg.harnesses,
-        )
+        def _prepare_run_plan(plan_adapter: Any, plan_model: Any, *, takeover_notice: str | None = None) -> Any:
+            """Build the contract, delivered prompt, launch plan and author model for one executor.
+
+            The first launch and every reactive replacement go through here, so a replacement
+            never drifts from the initial build. A takeover notice is prepended to the delivered
+            prompt (inline or pointer) and never written to the on-disk prompt file.
+            """
+            built_contract = build_contract(
+                task_id=contract.task_id,
+                project=contract.project,
+                repo_root=contract.repo_root,
+                goal=contract.goal,
+                base_ref=contract.base_ref,
+                base_sha=contract.base_sha,
+                branch=contract.branch,
+                worktree=str(worktree_path),
+                acceptance_cmd=contract.acceptance_cmd,
+                allowed_paths=contract.allowed_paths,
+                tier=contract.tier,
+                executor=plan_adapter.kind,
+                model=plan_model,
+                custom_harnesses=run_cfg.harnesses,
+            )
+            built_full_prompt = (
+                chosen_prompt_path.read_text(encoding="utf-8")
+                if chosen_prompt_path.is_file()
+                else render_prompt(built_contract)
+            )
+            built_restricted = bool(
+                arguments.restricted
+                or re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", built_full_prompt)
+            )
+            built_prompt_text, built_pointer = select_launch_prompt(
+                built_contract,
+                chosen_prompt_path if chosen_prompt_path.is_file() else None,
+                built_full_prompt,
+                max_inline_bytes=run_cfg.shunt_max_inline_prompt_bytes,
+                inline_prompt=bool(getattr(arguments, "inline_prompt", False)),
+            )
+            if takeover_notice:
+                built_prompt_text = f"{takeover_notice}\n\n{built_prompt_text}"
+            built_plan = plan_adapter.build_launch_plan(
+                built_contract,
+                prompt_text=built_prompt_text,
+                prompt_path=chosen_prompt_path if chosen_prompt_path.is_file() else None,
+                db_path=arguments.db,
+                state_path=arguments.state_out,
+                effort=effective_effort,
+                restricted=built_restricted,
+                attempt_id=_attempt_value(task),
+                **_executor_browser_kwargs(plan_adapter, run_cfg, task.project),
+            )
+            # The saved return address reaches the executor even when this run starts from a plain shell
+            # or inside an executor pane (where build_worker_env would fall back to that pane itself).
+            # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
+            explicit_pane = (resolve_setting("PLANNER_PANE") or "").strip()
+            if saved_owner[0] and not explicit_pane:
+                for prefix in ("OCX_", "PITLOOP_"):  # one value under both names, never two
+                    built_plan.env[prefix + "PLANNER_PANE"] = saved_owner[0]
+                    if saved_owner[1]:
+                        built_plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+                    else:
+                        built_plan.env.pop(prefix + "PLANNER_SESSION", None)
+            elif (
+                explicit_pane.startswith("%") and saved_owner[0] == explicit_pane and saved_owner[1]
+                and not (resolve_setting("PLANNER_SESSION") or "").strip()
+            ):
+                # An explicit tmux pane without a server: the planner's own socket completes it.
+                for prefix in ("OCX_", "PITLOOP_"):
+                    built_plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
+
+            # The worker gets every setting under both names with one value (never a conflicting pair);
+            # a conflict was already refused at startup, before any claim or launch.
+            built_plan.env.update(worker_setting_env(built_plan.env))
+            # The model the task records as its author model: a template the launch selects that
+            # never sends {model} (e.g. a restricted_argv_template without it) ran an unknown
+            # model, so the label is not claimed.
+            sends_for = getattr(plan_adapter, "sends_model_for", None)
+            built_author_model = built_plan.model if (
+                sends_for is None or sends_for(restricted=built_restricted)
+            ) else "auto"
+            return SimpleNamespace(
+                contract=built_contract, full_prompt_text=built_full_prompt, restricted=built_restricted,
+                prompt_text=built_prompt_text, used_pointer=built_pointer, plan=built_plan,
+                author_model_record=built_author_model,
+            )
+
+        prepared = _prepare_run_plan(adapter, effective_model)
+        effective_contract = prepared.contract
+        full_prompt_text = prepared.full_prompt_text
+        effective_restricted = prepared.restricted
+        prompt_text, used_pointer_prompt = prepared.prompt_text, prepared.used_pointer
+        plan = prepared.plan
         if run_route_rec is not None:
             machine.update_task_routing(
                 task.project,
@@ -3534,55 +3686,6 @@ def _run(arguments: argparse.Namespace) -> int:
                 effort=effective_effort,
                 routing_reason=run_route_rec.reason,
             )
-        full_prompt_text = (
-            chosen_prompt_path.read_text(encoding="utf-8")
-            if chosen_prompt_path.is_file()
-            else render_prompt(effective_contract)
-        )
-        auto_restricted = bool(
-            re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", full_prompt_text)
-        )
-        effective_restricted = bool(arguments.restricted or auto_restricted)
-        prompt_text, used_pointer_prompt = select_launch_prompt(
-            effective_contract,
-            chosen_prompt_path if chosen_prompt_path.is_file() else None,
-            full_prompt_text,
-            max_inline_bytes=run_cfg.shunt_max_inline_prompt_bytes,
-            inline_prompt=bool(getattr(arguments, "inline_prompt", False)),
-        )
-        plan = adapter.build_launch_plan(
-            effective_contract,
-            prompt_text=prompt_text,
-            prompt_path=chosen_prompt_path if chosen_prompt_path.is_file() else None,
-            db_path=arguments.db,
-            state_path=arguments.state_out,
-            effort=effective_effort,
-            restricted=effective_restricted,
-            attempt_id=_attempt_value(task),
-            **_executor_browser_kwargs(adapter, run_cfg, task.project),
-        )
-        # The saved return address reaches the executor even when this run starts from a plain shell
-        # or inside an executor pane (where build_worker_env would fall back to that pane itself).
-        # Only an explicit OCX_PLANNER_PANE in the launching environment overrides it.
-        explicit_pane = (resolve_setting("PLANNER_PANE") or "").strip()
-        if saved_owner[0] and not explicit_pane:
-            for prefix in ("OCX_", "PITLOOP_"):  # one value under both names, never two
-                plan.env[prefix + "PLANNER_PANE"] = saved_owner[0]
-                if saved_owner[1]:
-                    plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
-                else:
-                    plan.env.pop(prefix + "PLANNER_SESSION", None)
-        elif (
-            explicit_pane.startswith("%") and saved_owner[0] == explicit_pane and saved_owner[1]
-            and not (resolve_setting("PLANNER_SESSION") or "").strip()
-        ):
-            # An explicit tmux pane without a server: the planner's own socket completes it.
-            for prefix in ("OCX_", "PITLOOP_"):
-                plan.env[prefix + "PLANNER_SESSION"] = saved_owner[1]
-
-        # The worker gets every setting under both names with one value (never a conflicting pair);
-        # a conflict was already refused at startup, before any claim or launch.
-        plan.env.update(worker_setting_env(plan.env))
 
         if run_override_note and not arguments.json:
             print(f"override active: {run_override_note}")
@@ -3638,24 +3741,21 @@ def _run(arguments: argparse.Namespace) -> int:
         # delivered prompt, including any restricted browser note. The dispatched stage is
         # recorded only after a backend actually accepted the launch (a pane was acquired, a
         # process started), so any failure before that leaves dispatched=false.
-        # The model the task records as its author model: a template the launch selects that
-        # never sends {model} (e.g. a restricted_argv_template without it) ran an unknown
-        # model, so the label is not claimed.
-        sends_for = getattr(adapter, "sends_model_for", None)
-        author_model_record = plan.model if (
-            sends_for is None or sends_for(restricted=effective_restricted)
-        ) else "auto"
+        author_model_record = prepared.author_model_record
         launch_prompt = chosen_prompt_path if chosen_prompt_path.is_file() else None
-        launch_prompt_sha = (
-            hashlib.sha256((plan.prompt_text or "").encode("utf-8")).hexdigest()
-            if plan.executor in _BROWSER_EXECUTOR_KINDS and not used_pointer_prompt
-            else middleware.prompt_sha256(launch_prompt)
-        )
+        def _launch_prompt_sha_for(for_plan: Any, pointer: bool) -> Any:
+            return (
+                hashlib.sha256((for_plan.prompt_text or "").encode("utf-8")).hexdigest()
+                if for_plan.executor in _BROWSER_EXECUTOR_KINDS and not pointer
+                else middleware.prompt_sha256(launch_prompt)
+            )
+
+        launch_prompt_sha_holder = [_launch_prompt_sha_for(plan, used_pointer_prompt)]
 
         def _mark_dispatched(launcher: str, *, preserve_existing: bool = False) -> None:
             middleware.mark_dispatched(
                 prompt_path, dispatched_prompt=launch_prompt, launcher=launcher,
-                prompt_sha256=launch_prompt_sha, diagnostic=record_diagnostic,
+                prompt_sha256=launch_prompt_sha_holder[0], diagnostic=record_diagnostic,
                 preserve_existing=preserve_existing,
             )
 
@@ -3686,14 +3786,30 @@ def _run(arguments: argparse.Namespace) -> int:
                     _mark_dispatched(claim_actor)
 
             try:
-                accepts = "on_launch" in inspect.signature(launch_backend.launch).parameters
+                launch_params = inspect.signature(launch_backend.launch).parameters
+                accepts = "on_launch" in launch_params
+                accepts_capture = "capture_output" in launch_params
             except (TypeError, ValueError):
                 accepts = False
+                accepts_capture = False
+            capture_kwargs: dict[str, Any] = {}
+            if wait and accepts_capture and getattr(launch_backend, "name", None) == "subprocess":
+                # A blocking headless worker's output is captured so its final lines can be read for
+                # a quota failure. Deliberate --json difference: a headless child normally inherits
+                # stdout, so with --json its output would land on stdout; here it goes to stderr
+                # instead, so stdout stays one clean JSON object and no child output is lost.
+                capture_kwargs = {
+                    "capture_output": True,
+                    "forward_stdout": sys.stderr if arguments.json else sys.stdout,
+                    "forward_stderr": sys.stderr,
+                }
             try:
                 if accepts:
                     # The backend owns whether and when the launch is confirmed: one that withholds
                     # on_launch (e.g. docker rejected the startup with 125) is never marked here.
-                    launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait, on_launch=on_launch)
+                    launched = launch_backend.launch(
+                        plan, task_id=launch_task_id, wait=wait, on_launch=on_launch, **capture_kwargs,
+                    )
                 else:
                     launched = launch_backend.launch(plan, task_id=launch_task_id, wait=wait)
                     on_launch()  # no launch hook: confirmed when launch() returns
@@ -3991,27 +4107,37 @@ def _run(arguments: argparse.Namespace) -> int:
                 executor=plan.executor, model=author_model_record, expected_from_states=(task.state,),
                 expected_attempt_id=int(task.attempt_id or 1), rebind=True,
             ) if effective_wait else None
+            # Taken just before the worker can start: a hook of THIS launch may move the task while it runs.
+            launch_event_watermark = [_task_event_watermark(machine.connection, task.project, task.task_id)]
             handle = _launch_marked(backend, wait=effective_wait, launch_task_id=task.task_id, claim=direct_claim,
                                     running=early_running)
-            updated = machine.transition_task(
-                task.project,
-                task.task_id,
-                "running",
-                source=f"run:{handle.backend}",
-                reason=f"launched on {plan.executor} ({handle.backend})",
-                herdr_pane_id=handle.pane_id,
-                herdr_session=getattr(handle, "session", None) if handle.pane_id else None,
-                herdr_agent=plan.herdr_kind if handle.pane_id else None,
-                herdr_state="working" if handle.pane_id else None,
-                backend=handle.backend,
-                executor=plan.executor,
-                model=author_model_record,
-                rebind=True,
-                # A detached worker's pane binding names its launch claim (CP03/CP04): when
-                # `observe_runtime` proves the pane closed, that claim is settled atomically.
-                launch_id=getattr(direct_claim, "launch_id", None) if handle.pane_id else None,
+            headless_reactive = bool(
+                effective_wait and handle.exit_code is not None and backend.name == "subprocess"
             )
-            if effective_wait and handle.exit_code is not None:
+            if headless_reactive:
+                # Adopted below under the ownership fence: a worker hook or a planner may already have
+                # moved the task, and neither is overwritten blindly.
+                updated = machine.get_task(task.project, task.task_id) or task
+            else:
+                updated = machine.transition_task(
+                    task.project,
+                    task.task_id,
+                    "running",
+                    source=f"run:{handle.backend}",
+                    reason=f"launched on {plan.executor} ({handle.backend})",
+                    herdr_pane_id=handle.pane_id,
+                    herdr_session=getattr(handle, "session", None) if handle.pane_id else None,
+                    herdr_agent=plan.herdr_kind if handle.pane_id else None,
+                    herdr_state="working" if handle.pane_id else None,
+                    backend=handle.backend,
+                    executor=plan.executor,
+                    model=author_model_record,
+                    rebind=True,
+                    # A detached worker's pane binding names its launch claim (CP03/CP04): when
+                    # `observe_runtime` proves the pane closed, that claim is settled atomically.
+                    launch_id=getattr(direct_claim, "launch_id", None) if handle.pane_id else None,
+                )
+            if effective_wait and handle.exit_code is not None and backend.name != "subprocess":
                 final_state = "ready_to_merge" if handle.exit_code == 0 else "failed"
                 final_reason = (
                     "worker exited cleanly"
@@ -4031,6 +4157,339 @@ def _run(arguments: argparse.Namespace) -> int:
                     reason=final_reason,
                     expected_from_states=("running",),
                 )
+            elif effective_wait and handle.exit_code is not None:
+                # Headless blocking worker: a non-zero exit whose final output lines carry a quota
+                # phrase records an automatic cooldown and hands the same attempt to the next healthy
+                # tool. Exit 0 and Ctrl-C (130/-2) never switch. Every re-launch re-checks the goal
+                # stop and the task budget, and consumes no review round.
+                tried_executors: list[str] = (
+                    [failover_info["from_executor"], plan.executor] if failover_info is not None else [plan.executor]
+                )
+                if failover_info is not None:
+                    failover_events.append(failover_info)
+
+                # The identity this run launched under, captured once and never refreshed: a failover
+                # only ever continues THIS attempt of THIS contract. A recut or an amendment made while
+                # the worker ran is another owner's task, so nothing is prepared or launched for it.
+                original_task = task
+                expected_attempt = int(original_task.attempt_id or 1)
+                expected_contract_fp = contract_fingerprint_for_task(original_task, cfg)
+                current_launch_id = getattr(direct_claim, "launch_id", "") or ""
+
+                def _refuse(reason: str) -> Any:
+                    """Report a refused state change; the task stays exactly as its live owner left it."""
+                    nonlocal refused_reason
+                    refused_reason = reason
+                    print(f"pitloop: {reason}", file=sys.stderr)
+                    return machine.get_task(original_task.project, original_task.task_id) or updated
+
+                def _contract_changed_detail() -> str:
+                    """The one refusal wording for an amended contract, whichever step noticed it."""
+                    return (
+                        f"the contract of {original_task.project}/{original_task.task_id} changed while this "
+                        f"run was in flight; worker exited with code {handle.exit_code}; the amended task was "
+                        "left untouched; to hand it back, run: "
+                        f"pitloop event {original_task.task_id} needs_you --project {original_task.project}"
+                    )
+
+                def owned_by_this_launch_now(current: Any) -> bool:
+                    """Running, or a ready_to_merge/failed state that only this launch's worker hook wrote."""
+                    return current.state == "running" or _worker_hook_owns_state(
+                        machine.connection, current, watermark=launch_event_watermark[0],
+                    )
+
+                def _settle_task(
+                    to_state: str, *, source: str, reason: str, context: str, keep_hook_state: bool = False,
+                    **fields: Any,
+                ) -> tuple[Any, bool]:
+                    """Move the task to `to_state` only while this run's launch still owns it.
+
+                    One BEGIN IMMEDIATE write requires this attempt and refuses when another unresolved
+                    worker claim or active binding of the attempt exists (a concurrent run owns the task);
+                    that task is never parked, failed or rebound from here. The task is this launch's to
+                    settle while it is running, or while it holds a ready_to_merge/failed state that only
+                    this launch's own worker hook wrote (the real Stop/SessionEnd hooks run before the
+                    launch returns). A planner, user or CLI change is never overwritten. A task already
+                    in the target state through its own hook is settled as it is. `keep_hook_state`
+                    records the launch fields without leaving a hook-written state.
+                    """
+                    settle_project, settle_task = original_task.project, original_task.task_id
+
+                    def fence_for(target: str, *, settle_in_place: bool) -> Callable[[Any], None]:
+                        def fence(current: Any) -> None:
+                            # First, inside the write transaction itself: an amendment that lands after any
+                            # earlier read still refuses, even over a state this launch's own hook wrote.
+                            if contract_fingerprint_for_task(current, cfg) != expected_contract_fp:
+                                raise _ContractChangedInFlight()
+                            problem = worker_replacement_problem(
+                                machine.connection, project=current.project, task_id=current.task_id,
+                                attempt_id=int(current.attempt_id or 1), launch_id=current_launch_id,
+                            )
+                            if problem is not None:
+                                raise _ReplacementOwnsTask(problem)
+                            if not owned_by_this_launch_now(current):
+                                raise _ReplacementOwnsTask(
+                                    f"the task is {current.state}, changed by something other than this run's worker"
+                                )
+                            if settle_in_place and current.state == target and current.state != "running":
+                                raise _SettleSatisfied()
+                        return fence
+
+                    try:
+                        pre = machine.get_task(settle_project, settle_task)
+                        target = to_state
+                        if pre is not None and pre.state in ("ready_to_merge", "failed"):
+                            if keep_hook_state:
+                                target = pre.state
+                            elif target != pre.state and target not in ALLOWED_TRANSITIONS[pre.state]:
+                                # A hook-written state cannot reach the target in one step: re-open it first.
+                                machine.transition_task(
+                                    settle_project, settle_task, "running", source=f"run:{backend.name}",
+                                    reason="applying this run's outcome to its own worker's hook state",
+                                    expected_from_states=(pre.state,), expected_attempt_id=expected_attempt,
+                                    before_commit=fence_for("running", settle_in_place=False),
+                                )
+                        settle_fields = dict(fields)
+                        if keep_hook_state and target != "running":
+                            reason, source = None, f"run:{backend.name}"
+                            settle_fields.pop("rebind", None)
+                        return machine.transition_task(
+                            settle_project, settle_task, target, source=source, reason=reason,
+                            expected_from_states=("running", "ready_to_merge", "failed"),
+                            expected_attempt_id=expected_attempt,
+                            before_commit=fence_for(target, settle_in_place=not keep_hook_state),
+                            **settle_fields,
+                        ), True
+                    except _SettleSatisfied:
+                        return machine.get_task(settle_project, settle_task) or updated, True
+                    except _ContractChangedInFlight:
+                        return _refuse(
+                            f"the task was not moved to {to_state}: {_contract_changed_detail()}"
+                        ), False
+                    except (_ReplacementOwnsTask, StaleAttemptError, InvalidTransitionError) as owned:
+                        return _refuse(
+                            f"{context}; the task was not moved to {to_state} because it is no longer this "
+                            f"run's to change ({owned})"
+                        ), False
+
+                def _park_task(reason: str) -> Any:
+                    nonlocal parked_reason
+                    result, moved = _settle_task(
+                        "needs_you", source="exit:subprocess", reason=reason[:500], context=reason,
+                    )
+                    if moved:
+                        parked_reason = reason
+                        print(f"pitloop: {reason}", file=sys.stderr)
+                    return result
+
+                # The first worker may already have been moved by its own hook, or by a planner: adopt its
+                # launch fields under the same fence instead of overwriting the task.
+                updated, adopted = _settle_task(
+                    "running", source=f"run:{handle.backend}",
+                    reason=f"launched on {plan.executor} ({handle.backend})",
+                    context=f"worker exited with code {handle.exit_code}", keep_hook_state=True,
+                    backend=handle.backend, executor=plan.executor, model=author_model_record, rebind=True,
+                )
+
+                while adopted:
+                    exit_code = handle.exit_code
+                    ref_problem = _finish_turn_ref_check(
+                        task, worktree_path, require_snapshot=launch_snapshot is not None,
+                    )
+                    if ref_problem:
+                        updated, _moved = _settle_task(
+                            "failed", source=f"exit:{handle.backend}",
+                            reason=ref_problem[:500] if exit_code == 0 else f"worker exited with code {exit_code}",
+                            context=f"worker exited with code {exit_code}",
+                        )
+                        break
+                    is_quota_failure = exit_code not in (None, 0, 130, -2) and _quota_signal_in_stderr_or_tail(
+                        exit_code, getattr(handle, "stderr", "") or "", getattr(handle, "stdout", "") or "",
+                    )
+                    if not is_quota_failure:
+                        updated, _moved = _settle_task(
+                            "ready_to_merge" if exit_code == 0 else "failed",
+                            source=f"exit:{handle.backend}",
+                            reason="worker exited cleanly" if exit_code == 0 else f"worker exited with code {exit_code}",
+                            context=f"worker exited with code {exit_code}",
+                        )
+                        break
+                    orig_exec = plan.executor
+                    excerpt = (
+                        _stdout_tail(getattr(handle, "stderr", "") or "")
+                        or _stdout_tail(getattr(handle, "stdout", "") or "")
+                    )[:500]
+                    cd_entry = record_quota_cooldown(
+                        orig_exec, reason="quota_exceeded", ttl_sec=cfg.default_failover_cooldown_sec,
+                        source="automatic", error_excerpt=excerpt, custom=cfg.harnesses, registry=run_registry,
+                    )
+                    next_exec, failover_mode = _select_run_failover_replacement(
+                        orig_exec, load_active_cooldowns(), cfg, run_inspection, arguments,
+                        registry=run_registry, tried_executors=tried_executors,
+                    )
+                    if next_exec is None:
+                        soonest = earliest_cooldown_expiry() or cd_entry.expires_at
+                        updated = _park_task(
+                            f"quota_exceeded: {orig_exec} (family {cd_entry.family}) hit quota and no healthy "
+                            f"replacement is available; earliest cooldown ends at {soonest}. "
+                            f"Clear with: pitloop cooldown clear {orig_exec} (or pitloop cooldown clear --all)"
+                        )
+                        break
+                    # The live task must still be the attempt and the contract this run launched under, and
+                    # still be this run's to continue, BEFORE anything is prepared or authorized.
+                    live_task = machine.get_task(original_task.project, original_task.task_id)
+                    if live_task is None or int(live_task.attempt_id or 1) != expected_attempt:
+                        updated = _refuse(
+                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because "
+                            f"{original_task.project}/{original_task.task_id} is no longer attempt "
+                            f"{expected_attempt}; the new attempt was left untouched"
+                        )
+                        break
+                    if contract_fingerprint_for_task(live_task, cfg) != expected_contract_fp:
+                        updated = _refuse(
+                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because "
+                            f"{_contract_changed_detail()}"
+                        )
+                        break
+                    if not owned_by_this_launch_now(live_task):
+                        updated = _refuse(
+                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because the task "
+                            f"is {live_task.state}, changed by something other than this run's worker"
+                        )
+                        break
+                    # Budget and goal stop are re-checked before EVERY re-launch.
+                    try:
+                        _raise_if_goal_stopped(machine, live_task)
+                        enforce_task_budget(machine, original_task.project, original_task.task_id, spec=cfg.budgets)
+                    except (GovernanceError, BudgetExceededError) as refused:
+                        updated = _park_task(
+                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because the "
+                            f"re-launch was refused: {refused}"
+                        )
+                        break
+                    next_adapter = get_adapter(next_exec, custom_harnesses=run_cfg.harnesses)
+                    if getattr(arguments, "profile", None):
+                        next_model = resolve_profile_model(
+                            next_adapter.kind, arguments.profile, custom=run_cfg.harnesses,
+                        )
+                    else:
+                        next_model = next_adapter.default_model
+                        if isinstance(next_model, str) and next_model.strip():
+                            try:
+                                next_model = resolve_model_for_harness(
+                                    next_adapter.kind, next_model, custom=run_cfg.harnesses,
+                                )
+                            except ValueError:
+                                pass
+                    takeover_notice = (
+                        f"The previous harness '{orig_exec}' hit a rate or quota limit and exited. "
+                        f"You are '{next_adapter.kind}' taking over: resume cleanly from the existing "
+                        "worktree state and do not redo completed work."
+                    )
+                    prepared = _prepare_run_plan(next_adapter, next_model, takeover_notice=takeover_notice)
+                    # The previous worker's claim is already settled; a fresh CP04 claim on the same
+                    # attempt authorizes the replacement BEFORE anything is recorded or switched, so a
+                    # refusal leaves no phantom switch (a goal stop or a concurrent live worker refuses here).
+                    # The claim is bound to the identity captured before the loop, never to a refreshed row,
+                    # so a recut or an amendment that lands right here is refused in the claim's own write.
+                    try:
+                        new_claim = _authorize_direct_worker(
+                            machine, original_task, cfg, prepared.plan, actor=f"cli:run:{backend.name}",
+                            issued_task_state=live_task.state,
+                        )
+                    except GovernanceError as refused:
+                        refused_code = getattr(refused, "code", None)
+                        if refused_code == "worker_already_live":
+                            # Another run now owns this task: touch nothing it owns.
+                            updated = _refuse(
+                                f"quota_exceeded: {orig_exec} hit quota; no replacement launched because another "
+                                f"worker is already live on {original_task.project}/{original_task.task_id}: "
+                                f"{refused}; the task was left running for that worker"
+                            )
+                        elif refused_code == "contract_changed":
+                            updated = _refuse(
+                                f"quota_exceeded: {orig_exec} hit quota; no replacement launched because "
+                                f"{_contract_changed_detail()}"
+                            )
+                        elif refused_code in _REPLACEMENT_NOT_OURS_CODES:
+                            # A new attempt, an amended contract or a task that is gone: never park it.
+                            updated = _refuse(
+                                f"quota_exceeded: {orig_exec} hit quota; no replacement launched because the "
+                                f"task is no longer what this run launched: {refused}; it was left untouched"
+                            )
+                        else:
+                            updated = _park_task(
+                                f"quota_exceeded: {orig_exec} hit quota; no replacement launched because the "
+                                f"re-launch was refused: {refused}"
+                            )
+                        break
+                    direct_claim = new_claim
+                    current_launch_id = direct_claim.launch_id
+                    tried_executors.append(next_exec)
+                    run_decision = _role_decision(
+                        "executor", run_inspection, run_cfg, arguments,
+                        requested_harness=next_exec, requested_model=None,
+                        stored_executor=None, stored_model=None, failover_reason="quota_exceeded",
+                    )
+                    run_override_note = None  # the override file stays as it is; its model never leaks
+                    adapter, effective_model = next_adapter, next_model
+                    effective_contract = prepared.contract
+                    effective_restricted = prepared.restricted
+                    prompt_text, used_pointer_prompt = prepared.prompt_text, prepared.used_pointer
+                    plan = prepared.plan
+                    author_model_record = prepared.author_model_record
+                    launch_prompt_sha_holder[0] = _launch_prompt_sha_for(plan, used_pointer_prompt)
+                    failover_info = {
+                        "from_executor": orig_exec, "to_executor": adapter.kind, "family": cd_entry.family,
+                        "reason": "quota_exceeded", "source": "automatic", "mode": failover_mode,
+                        "expires_at": cd_entry.expires_at,
+                    }
+                    failover_events.append(failover_info)
+                    _record_reactive_failover_event(machine.connection, original_task, failover_info)
+                    print(
+                        f"pitloop: executor switch {orig_exec} -> {adapter.kind} (reason=quota_exceeded "
+                        f"source=automatic mode={failover_mode} expires_at={cd_entry.expires_at}); "
+                        f"clear with: pitloop cooldown clear {orig_exec}",
+                        file=sys.stderr,
+                    )
+                    early_running = dict(
+                        project=task.project, task_id=task.task_id, source=f"run:{backend.name}",
+                        reason=f"launched on {plan.executor} ({backend.name})", backend=backend.name,
+                        executor=plan.executor, model=author_model_record,
+                        # Running, or the ready_to_merge/failed state this launch's own worker hook wrote
+                        # (already verified above); a planner-set state was refused before this point.
+                        expected_from_states=(live_task.state,),
+                        expected_attempt_id=expected_attempt, rebind=True,
+                    )
+                    launch_event_watermark[0] = _task_event_watermark(
+                        machine.connection, original_task.project, original_task.task_id,
+                    )
+                    try:
+                        handle = _launch_marked(
+                            backend, wait=True, launch_task_id=task.task_id, claim=direct_claim,
+                            running=early_running,
+                        )
+                    except BaseException as relaunch_error:
+                        # _launch_marked already settled this launch's claim; the task is failed only
+                        # while no other worker owns the attempt.
+                        _settle_task(
+                            "failed", source="exit:subprocess",
+                            reason=f"replacement launch failed: {relaunch_error}"[:500],
+                            context=f"replacement launch failed: {relaunch_error}",
+                        )
+                        raise
+                    # The replacement's own worker hook may already have moved the task (a Stop or
+                    # SessionEnd before launch() returned): keep that state, record the launch fields, and
+                    # let the loop judge the exit. Anything else that moved the task is refused here.
+                    updated, moved = _settle_task(
+                        "running", source=f"run:{handle.backend}",
+                        reason=f"launched on {plan.executor} ({handle.backend})",
+                        context=f"replacement {plan.executor} exited with code {handle.exit_code}",
+                        keep_hook_state=True,
+                        backend=handle.backend, executor=plan.executor, model=author_model_record, rebind=True,
+                    )
+                    if not moved:
+                        break
 
     if blocking_foreground_container:
         try:
@@ -4156,6 +4615,9 @@ def _run(arguments: argparse.Namespace) -> int:
         **_override_fields(run_decision),
         **_profile_json(),
         **({"failover": failover_info} if failover_info is not None else {}),
+        **({"failovers": failover_events} if len(failover_events) > 1 else {}),
+        **({"parked_reason": parked_reason} if parked_reason is not None else {}),
+        **({"refused_reason": refused_reason} if refused_reason is not None else {}),
         "task": updated.to_dict(),
         "backend": handle.backend,
         "pane_id": handle.pane_id,
@@ -4176,7 +4638,7 @@ def _run(arguments: argparse.Namespace) -> int:
             f"({location}) · executor={updated.executor} model={updated.model} state={updated.state}"
             f"{_profile_suffix()}"
         )
-    return 0
+    return 1 if (parked_reason is not None or refused_reason is not None) else 0
 
 
 def _event(arguments: argparse.Namespace) -> int:
@@ -8965,6 +9427,43 @@ def _derived_failover_preview(envelope: Any, cfg: Any, arguments: argparse.Names
     return preview
 
 
+def _resolve_failover_chain(
+    current_executor: str, cfg: Any, override_inspection: Any, arguments: argparse.Namespace, *,
+    registry: Mapping[str, Any], mode: str | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """The ONE failover chain rule: (mode, chain) for `current_executor`.
+
+    A configured chain keeps its order and drops uninstalled names ("config"); an unset chain is
+    derived with the resolved reviewer placed last ("derived"). `mode` pins the rule when the
+    caller already decided it (the loop does); otherwise the configuration decides.
+    """
+    chosen = mode or ("config" if cfg.default_failover_executors else "derived")
+    if chosen == "config":
+        return "config", tuple(derive_failover_chain(
+            current_executor, configured_chain=cfg.default_failover_executors, registry=registry,
+        ))
+    return "derived", tuple(derive_failover_chain(
+        current_executor,
+        reviewer_harness=_loop_reviewer_harness(current_executor, cfg, override_inspection, arguments),
+        registry=registry,
+    ))
+
+
+def _select_run_failover_replacement(
+    current_executor: str, active_cooldowns: Mapping[str, Any], cfg: Any, override_inspection: Any,
+    arguments: argparse.Namespace, *, registry: Mapping[str, Any], tried_executors: Sequence[str] = (),
+) -> tuple[str | None, str]:
+    """(next healthy executor or None, chain mode) for a pre-launch skip or a post-exit switch."""
+    mode, chain = _resolve_failover_chain(
+        current_executor, cfg, override_inspection, arguments, registry=registry,
+    )
+    next_exec = select_healthy_failover(
+        current_executor, chain, tried_executors=tried_executors,
+        cooling_down=tuple(active_cooldowns), custom=cfg.harnesses, registry=registry,
+    )
+    return next_exec, mode
+
+
 def _build_loop_callbacks(
     machine: Any, envelope: Any, arguments: argparse.Namespace, *, failover_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -9901,20 +10400,17 @@ def _build_loop_callbacks(
                 return f"<worktree_hook_changed:{task_id}:{drift[0]}>"
         return compute_hook_set_hash(watched_hooks)
 
-    def _reviewer_for(current: str) -> str | None:
-        return _loop_reviewer_harness(current, cfg, override_inspection, arguments)
-
     # ONE chain rule: cli and goal chains run verbatim from the envelope (no chain function);
     # a config chain keeps its order but drops uninstalled names; an unset chain is derived.
     failover_chain_fn: Callable[[str], Sequence[str]] | None
     if effective_mode in ("cli", "goal"):
         failover_chain_fn = None
-    elif effective_mode == "config":
-        def failover_chain_fn(current: str) -> Sequence[str]:
-            return derive_failover_chain(current, configured_chain=configured_chain, registry=registry)
     else:
         def failover_chain_fn(current: str) -> Sequence[str]:
-            return derive_failover_chain(current, reviewer_harness=_reviewer_for(current), registry=registry)
+            return _resolve_failover_chain(
+                current, cfg, override_inspection, arguments, registry=registry,
+                mode="config" if effective_mode == "config" else "derived",
+            )[1]
 
     return {
         "worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn,
