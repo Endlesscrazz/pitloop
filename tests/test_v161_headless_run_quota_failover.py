@@ -87,10 +87,6 @@ if run.get("commit"):
     subprocess.run(["git", "commit", "-q", "-m", "work " + model], check=True)
 for cmd in run.get("git", []):
     subprocess.run(["git"] + cmd, check=True)
-if run.get("hook"):
-    # A real Claude-style hook, classified and applied by the real hook code against the real database.
-    from ocx.hooks import process_hook_stdin
-    process_hook_stdin(json.dumps(run["hook"]), env=dict(os.environ))
 if run.get("transition"):
     # A planner or user state change made through the real state machine while the worker runs.
     from ocx.state_machine import TaskStateMachine
@@ -99,6 +95,13 @@ if run.get("transition"):
     spec = run["transition"]
     TaskStateMachine(db_path=_setting("DB_PATH"), state_path=_setting("STATE_PATH")).transition_task(
         _setting("PROJECT"), _setting("TASK_ID"), spec["to"], source=spec["source"], reason="planner change")
+if run.get("hook"):
+    # Real hook events (one, or a list in order), classified and applied by the real hook code against
+    # the real database.
+    from ocx.hooks import process_hook_stdin
+    events = run["hook"] if isinstance(run["hook"], list) else [run["hook"]]
+    for event in events:
+        process_hook_stdin(json.dumps(event), env=dict(os.environ))
 if run.get("background_child"):
     bg = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(__BG_HOLD_SEC__)"])
     open(os.path.join(d, model + ".bgpid." + str(n)), "w").write(str(bg.pid))
@@ -1346,6 +1349,109 @@ class WorkerHookTests(HeadlessCase):
         self.assertIn("refused_reason", data)
         self.assertEqual(data["task"]["state"], "failed")
         self.assertEqual(self.count("tool-c"), 0)  # no third worker was started for a planner-owned task
+
+    @staticmethod
+    def notification() -> dict[str, Any]:
+        return {"hook_event_name": "Notification", "notification_type": "permission_prompt"}
+
+    def run_hooked_replacement(self, task_id: str, hooks: list[dict[str, Any]], **extra: Any) -> tuple[int, dict[str, Any], str]:
+        self.reset("tool-a", "tool-b", "tool-c")
+        run = {"commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n", "hook": hooks, **extra}
+        self.two_worker_task(task_id, second=run)
+        code, out, err = self.run_wait(task_id)
+        return code, json.loads(out), err
+
+    def test_a_notification_then_a_stop_hook_is_adopted(self) -> None:
+        self.two_worker_task("note-stop", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n", "hook": [self.notification(), self.stop()]})
+        code, out, err = self.run_wait("note-stop")
+        self.assert_clean_replacement("note-stop", code, out, err)
+        hook_rows = [r for r in self.rows(
+            "SELECT from_state, to_state FROM task_events WHERE task_id = ? AND source = 'claude_hook' ORDER BY event_id",
+            ("note-stop",))]
+        self.assertEqual(hook_rows, [("running", "needs_you"), ("needs_you", "ready_to_merge")])  # the real hooks ran
+
+    def test_a_notification_then_an_error_hook_on_a_quota_exit_still_switches(self) -> None:
+        self.two_worker_task("note-err")
+        self.behave("tool-b", {"commit": ["src/second.py", "VALUE = 2\n"], "stderr": QUOTA + "\n", "exit": 1,
+                               "hook": [self.notification(), self.session_end("error")]})
+        self.behave("tool-c", {"commit": ["src/third.py", "VALUE = 3\n"], "stdout": "third done\n"})
+        code, out, err = self.run_wait("note-err")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual((data["task"]["state"], data["task"]["executor"]), ("ready_to_merge", "tool-c"))
+        self.assertNotIn("refused_reason", data)
+        self.assertEqual([f["to_executor"] for f in data["failovers"]], ["tool-b", "tool-c"])
+        hook_rows = [r for r in self.rows(
+            "SELECT from_state, to_state FROM task_events WHERE task_id = ? AND source = 'claude_hook' ORDER BY event_id",
+            ("note-err",))]
+        self.assertEqual(hook_rows, [("running", "needs_you"), ("needs_you", "failed")])
+
+    def test_a_notification_then_an_error_hook_with_no_replacement_left_parks(self) -> None:
+        self.defaults = {"failover_executors": ["tool-b"], "failover_cooldown_sec": 900}
+        self.server = self.new_server()
+        self.two_worker_task("note-park")
+        self.behave("tool-b", {"commit": ["src/second.py", "VALUE = 2\n"], "stderr": QUOTA + "\n", "exit": 1,
+                               "hook": [self.notification(), self.session_end("error")]})
+        code, out, err = self.run_wait("note-park")
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertEqual(data["task"]["state"], "needs_you")
+        self.assertIn("parked_reason", data)
+        self.assertNotIn("refused_reason", data)
+
+    def assert_refused_and_untouched(self, task_id: str, code: int, out: str, err: str, state: str) -> None:
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertIn("refused_reason", data)
+        self.assertNotIn("parked_reason", data)
+        self.assertEqual(data["task"]["state"], state)
+        self.assertEqual(self.task_row(task_id)["state"], state)
+        self.assertEqual(self.count("tool-c"), 0)
+
+    def test_twin_a_a_non_hook_needs_you_change_followed_by_a_stop_hook_is_refused(self) -> None:
+        self.two_worker_task("twin-a", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n",
+            "transition": {"to": "needs_you", "source": "cli"}, "hook": [self.stop()]})
+        code, out, err = self.run_wait("twin-a")
+        self.assert_refused_and_untouched("twin-a", code, out, err, "needs_you")
+
+    def test_twin_b_a_notification_alone_leaves_needs_you_and_is_refused(self) -> None:
+        self.two_worker_task("twin-b", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n", "hook": [self.notification()]})
+        code, out, err = self.run_wait("twin-b")
+        self.assert_refused_and_untouched("twin-b", code, out, err, "needs_you")
+
+    def test_twin_c_a_planner_hold_followed_by_a_worker_hook_stays_held_and_is_refused(self) -> None:
+        self.two_worker_task("twin-c", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n",
+            "transition": {"to": "held", "source": "cli"}, "hook": [self.stop()]})
+        code, out, err = self.run_wait("twin-c")
+        self.assert_refused_and_untouched("twin-c", code, out, err, "held")
+
+    def test_every_hook_event_type_is_adopted_alone_or_after_a_notification_except_a_notification_alone(self) -> None:
+        terminals = {
+            "stop": self.stop(), "session end ok": self.session_end("other"),
+            "session end error": self.session_end("error"), "session end crash": self.session_end("crash"),
+        }
+        cases: list[tuple[str, list[dict[str, Any]], bool]] = []
+        for label, event in terminals.items():
+            cases.append((f"{label} alone", [event], True))
+            cases.append((f"notification then {label}", [self.notification(), event], True))
+        cases.append(("notification alone", [self.notification()], False))
+        for index, (label, hooks, adopted) in enumerate(cases):
+            with self.subTest(case=label):
+                task_id = f"matrix-{index}"
+                code, data, err = self.run_hooked_replacement(task_id, hooks)
+                if adopted:
+                    self.assertEqual(code, 0, (label, err))
+                    self.assertNotIn("refused_reason", data, label)
+                    self.assertEqual(data["task"]["executor"], "tool-b", label)
+                    self.assertEqual(self.author(task_id), ("tool-b", "tool-b-model"), label)
+                else:
+                    self.assertEqual(code, 1, (label, err))
+                    self.assertIn("refused_reason", data, label)
+                    self.assertEqual(self.task_row(task_id)["state"], "needs_you", label)
 
 
 class ReplacementIdentityTests(HeadlessCase):

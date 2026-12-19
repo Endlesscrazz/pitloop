@@ -3194,9 +3194,12 @@ def _worker_hook_owns_state(connection: sqlite3.Connection, current: Any, *, wat
 
     Reads the task_events written after `watermark` (the launch). Allowed: this run's own launch
     bookkeeping (`run:*` rows into running, or metadata-only rows that keep the state) and worker-hook
-    rows that end in running, ready_to_merge or failed. Any other row, such as a planner, user or CLI
-    change, means the task is no longer this launch's to settle. The last hook row must be the state
-    the task holds now.
+    rows that end in running, needs_you, ready_to_merge or failed. A worker's own Notification hook
+    moves a running task to needs_you for a moment (a permission prompt) and its Stop or SessionEnd
+    hook then moves it on, so those intermediate needs_you rows are allowed; the state the task holds
+    now must still be ready_to_merge or failed. Any other row, such as a planner, user or CLI change,
+    means the task is no longer this launch's to settle. The last hook row must be the state the task
+    holds now.
     """
     if current.state not in ("ready_to_merge", "failed"):
         return False
@@ -3210,7 +3213,7 @@ def _worker_hook_owns_state(connection: sqlite3.Connection, current: Any, *, wat
         source = str(source or "")
         if source.startswith("run:") and (to_state == "running" or from_state == to_state):
             continue
-        if _is_worker_hook_source(source) and to_state in ("running", "ready_to_merge", "failed"):
+        if _is_worker_hook_source(source) and to_state in ("running", "needs_you", "ready_to_merge", "failed"):
             last_hook_state = to_state
             continue
         return False
