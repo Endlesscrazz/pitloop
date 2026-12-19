@@ -923,7 +923,8 @@ def _drain_after_exit(
     """After the worker exited: read what is already buffered, then wait at most `drain_sec` in total
     (a fixed wall-clock deadline that incoming writes never reset) for descendants still holding the pipe.
     A read of one whole chunk is issued only while a whole chunk still fits the byte cap, so the bytes read
-    never exceed the cap and reads keep their normal size (a short read would cut a line in half)."""
+    never exceed the cap and reads keep their normal size (real-pipe draining stops once less than one chunk
+    remains in the cap, avoiding sub-chunk boundary splits while keeping post-exit bytes at or below the cap)."""
     byte_cap = _post_exit_byte_cap(keep)
     total = 0
     at_end = False
@@ -1090,7 +1091,8 @@ class SubprocessBackend(RuntimeBackend):
         OS pipe buffer fills after that. After the worker exits, every chunk is queued in order and none is
         dropped. The queue then holds at most `(max_chunks + 1) * 8192 + max(4 * max_capture_bytes, 262144)`
         bytes per stream: the rounded forward queue, one chunk in the reader's hand at exit, and the
-        post-exit byte cap. Post-exit reads never pass that cap.
+        post-exit byte cap. Post-exit reads never pass that cap (real-pipe draining stops once less than one
+        8192-byte chunk remains in the cap).
 
         Permanent stall contract: capture completes independently of screen forwarding. Past
         `forward_flush_timeout`, `launch()` cancels further forwarding, clears unforwarded queued chunks,

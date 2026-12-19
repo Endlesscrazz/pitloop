@@ -14,6 +14,7 @@ import inspect
 import io
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -726,6 +727,15 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
 
 
+BLOCK_FLOOD = ("import os, time\n"
+               "block = b'f' * 8192\n"
+               "while True:\n"
+               "    try:\n"
+               "        os.write(2, block)\n"
+               "    except OSError:\n"
+               "        time.sleep(0.05)\n")
+
+
 class SlowSink:
     """A live sink with a fixed per-write delay and no stall race: it writes into a buffer."""
 
@@ -805,7 +815,8 @@ class F1PostExitByteBudgetTests(CaptureTestCase):
         pid_file = self.path("pid")
         sink = PipeSink(self, stalled=True)
         created = self.record_queues()
-        code = WRITE_ALL + DESCENDANT.format(code=FLOOD)  # the worker exits at once; the descendant floods on
+        # The worker fills the queue and holds one chunk in hand, then starts a fast descendant and exits.
+        code = WRITE_ALL + "put(2, b'w' * 16384)\n" + DESCENDANT.format(code=BLOCK_FLOOD)
         handle = self.run_capture(
             code, pid_file, forward_stderr=sink.sink, max_capture_bytes=self.KEEP,
             max_forward_queue_bytes=READ, forward_flush_timeout=0.3,
@@ -813,11 +824,44 @@ class F1PostExitByteBudgetTests(CaptureTestCase):
         self.track_descendant(pid_file)
         self.assertEqual(handle.exit_code, 0)
         self.assertEqual(len(created), 1)
-        self.assertGreater(created[0].peak_bytes, READ)  # post-exit overflow was used
+        self.assertGreaterEqual(created[0].peak_bytes, 2 * READ)  # pre-exit queue and post-exit overflow
         self.assertLessEqual(created[0].peak_bytes, self.BOUND)
         self.assert_queues_empty(created)
         self.assertEqual(capture_threads(), [])
         self.assert_pipes_closed()
+
+    def test_real_pipe_drain_after_exit_stays_within_the_byte_cap(self):
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(read_fd, selectors.EVENT_READ)
+        pending, tail, cancel_read = backends._ForwardQueue(1), bytearray(), threading.Event()
+        poll = CAPTURE_TIMERS["poll_interval_sec"]
+
+        def push() -> None:
+            try:
+                for _ in range(34):  # more than the cap
+                    data = b"d" * READ
+                    while data:
+                        data = data[os.write(write_fd, data):]
+            except OSError:
+                pass
+
+        writer = threading.Thread(target=push, daemon=True)
+        writer.start()
+        try:
+            backends._drain_after_exit(
+                read_fd, selector, pending, tail, self.KEEP, CAPTURE_TIMERS["forward_flush_timeout_sec"],
+                cancel_read, poll)
+        finally:
+            selector.close()
+            os.close(read_fd)  # frees a writer still blocked on the full pipe
+            writer.join(timeout=15.0)
+            os.close(write_fd)
+        self.assertLessEqual(pending.buffered_bytes(), self.BYTE_CAP)
+        # Draining stops once less than one whole chunk fits the cap, so it ends within one chunk of it.
+        self.assertGreater(pending.buffered_bytes(), self.BYTE_CAP - READ)
+        self.assertFalse(writer.is_alive())
 
     def test_synthetic_post_exit_reads_never_pass_the_byte_cap(self):
         for label, make in (("bytes", lambda: io.BytesIO(b"x" * 400000)),
