@@ -3178,9 +3178,7 @@ class _SettleSatisfied(Exception):
 
 def _is_worker_hook_source(source: str) -> bool:
     """The hook-source convention of the state machine: a worker's own Stop/SessionEnd/notify hook."""
-    return (
-        source == "claude_hook" or source == "codex_notify" or source.startswith("hook") or source.endswith("_hook")
-    )
+    return source.startswith("hook") or source.endswith("_hook") or source.endswith("_notify")
 
 
 def _task_event_watermark(connection: sqlite3.Connection, project: str, task_id: str) -> int:
