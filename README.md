@@ -49,7 +49,9 @@ See [capabilities](docs/CAPABILITIES.md#v16-offline-proof) for what each test co
 
 ### Quota failover settings
 
-`pitloop loop start` reads `defaults.failover_executors`, `defaults.failover_cooldown_sec` and `PITLOOP_FAILOVER_COOLDOWN_PATH`. When a worker hits a quota error, it records a cooldown for that provider family and skips cooling-down families before it launches workers. If `--failover`, `goal.toml` and `defaults.failover_executors` are all unset, `pitloop loop start` now switches to another installed registered tool where it used to park. `pitloop run` and the manual cooldown commands are not wired yet.
+`pitloop loop start` reads `defaults.failover_executors`, `defaults.failover_cooldown_sec` and `PITLOOP_FAILOVER_COOLDOWN_PATH`. When a worker hits a quota error, it records a cooldown for that provider family and skips cooling-down families before it launches workers. If `--failover`, `goal.toml` and `defaults.failover_executors` are all unset, `pitloop loop start` switches to another installed registered tool where it used to park.
+
+Only `pitloop loop start` detects quota errors and switches automatically. Every other launch is manual and not automatic yet: `--pool`, `inplace`, `herdr`, `tmux`, `container`, and headless `pitloop run --backend subprocess --wait`. For those launches, mark the tool yourself with `pitloop cooldown mark <tool>`. Each later `pitloop run` then skips that tool before it launches.
 
 ```json
 {
@@ -60,18 +62,26 @@ See [capabilities](docs/CAPABILITIES.md#v16-offline-proof) for what each test co
 }
 ```
 
-- `defaults.failover_executors` (optional): the executors to try, in your order. Each name must be a registered harness. Repeats are dropped. If you leave it out, the default chain uses your registered, installed harnesses in your configuration order, minus the failing provider family, with the resolved reviewer placed last. Pitloop has no built-in vendor preference.
-- `defaults.failover_cooldown_sec` (optional, default `1800`, 30 minutes): how long a provider family stays skipped after a quota error. It must be a positive integer.
+- `defaults.failover_executors` (optional): the executors to try, in your order. Each name must be a registered harness. Spaces around a name are trimmed. Repeats are dropped. If you leave it out, the default chain uses your registered, installed harnesses in your configuration order, minus the failing provider family, with the resolved reviewer placed last. Pitloop has no built-in vendor preference.
+- `defaults.failover_cooldown_sec` (optional, default `1800`, 30 minutes): how long a provider family stays skipped after a quota error or a manual mark without `--ttl`. It must be a positive integer.
 - `PITLOOP_FAILOVER_COOLDOWN_PATH` (optional; `OCX_FAILOVER_COOLDOWN_PATH` still works): the cooldown file. By default it sits in the active workspace profile, next to the active override file.
+
+Cooldown commands:
+
+- `pitloop cooldown mark <tool> [--ttl 45m|2h|1d|seconds] [--reason text]` marks the provider family of `<tool>` as out of quota. Every registered tool that shares that provider is benched with it, and the command lists them all. A mark always expires: `0` and `never` are refused.
+- `pitloop cooldown clear <tool>` clears that family. `pitloop cooldown clear --all` clears every mark. Both list the families and tools they cleared.
+- `pitloop cooldown status` lists each active mark with its tools, executor, source (`manual` or `automatic`), reason and expiry. `pitloop status` and the MCP `pitloop_status` tool show the same marks, also when no task is active.
+- `pitloop run` honors active marks before it launches, on every backend, with `--pool` and with `--dry-run`. It picks the replacement with the same chain rules as the loop and prints one line on stderr that names the clear command. `--json` output gains a `failover` block. The replacement tool and its model are saved on the task, so `pitloop review` and `pitloop_gate` pick a reviewer from another provider than the tool that really ran. An active `pitloop use` override is not changed on disk, and its model never moves to the replacement. When every candidate is cooling down, `pitloop run` stops before any launch and names the earliest expiry and the clear command.
+
+Detection limit: automatic detection checks only the final tail of the output. That is the last 5 non-empty lines (at most 500 characters) of `stderr`, and of `stdout` when the worker exits with a non-zero exit code. An early rate-limit warning followed by an ordinary crash never switches tools. A real quota error followed by more than five lines of later traceback is also missed: the task parks as before and does not switch.
 
 Boundaries:
 
-- One cooldown per provider family, not per account. Switching between accounts of one provider is a separate follow-up.
+- One cooldown per provider family, not per account. Marking one tool benches every tool that shares its provider. Switching between accounts of one provider is a separate follow-up.
 - Cooldowns steer executors only. They never pick or block a reviewer.
 - `autofix` is out of scope for quota failover.
-- Nothing here switches an interactive `inplace` launch or a `--pool` launch.
+- A `pitloop run` launch never detects a quota error by itself, so a launch that fails on quota stays failed until you mark the tool and run again.
 - `--failover` and `goal.toml` `failover_executors` keep your exact order. `defaults.failover_executors` keeps your order but drops tools that are not installed. `pitloop loop start --dry-run --json` shows `failover_mode` and, for an unset chain, `derived_failover_chains`.
-- No new command or flag ships with these settings.
 
 ---
 

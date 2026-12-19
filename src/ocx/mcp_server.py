@@ -39,6 +39,7 @@ from .adapters import ensure_worktree_trusted, prune_worktree_trust
 from .admission import contract_fingerprint_for_task, resolve_contract_policy, resolve_review_policy
 from .budgets import enforce_task_budget
 from .config import default_config_path, load_config, resolve_project_defaults, resolve_project_review_spec
+from .failover_cooldown import load_active_cooldowns
 from .gate_policy import build_gate_execution_plan
 from .contracts import build_contract, save_contract, write_prompt_file
 from .critic import (
@@ -2743,6 +2744,11 @@ class PitloopMcpServer:
             payload["override_status"] = status_inspection.status
             payload["override_problem"] = status_problem
             payload["warnings"] = [status_problem]
+        active_cooldowns = load_active_cooldowns()  # fail-open: a bad file reads as no cooldowns
+        if active_cooldowns:
+            payload["failover_cooldowns"] = {
+                family: entry.to_dict() for family, entry in sorted(active_cooldowns.items())
+            }
         status_profile = get_active_workspace_profile()
         if status_profile is not None:
             payload["profile"] = status_profile.name

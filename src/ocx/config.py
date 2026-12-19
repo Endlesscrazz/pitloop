@@ -412,12 +412,15 @@ def _failover_executors(value: Any, custom_harnesses: dict[str, Any] | None = No
     label = "defaults.failover_executors"
     if not isinstance(value, list):
         raise ValueError(f"{label} must be a list of registered harness names")
+    cleaned_items: list[str] = []
     for item in value:
         if not isinstance(item, str) or not item.strip():
             raise ValueError(f"{label} must be a list of non-empty strings")
-        if not is_canonical_harness(item, custom=custom_harnesses):
+        cleaned = item.strip()
+        if not is_canonical_harness(cleaned, custom=custom_harnesses):
             raise ValueError(f"{label} entry {item!r} is not a registered harness")
-    return tuple(dict.fromkeys(value))
+        cleaned_items.append(cleaned)
+    return tuple(dict.fromkeys(cleaned_items))
 
 
 def _review_overrides(value: Any, label: str) -> dict[str, Any]:
