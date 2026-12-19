@@ -1970,7 +1970,7 @@ class SourceHygieneTests(unittest.TestCase):
 D1_REASON = "the stored model stays on the same tool only (merged 1a rule 3): a cross-tool harness switch drops it"
 D2_REASON = "head honours every registered alias uniformly, not base's three hardcoded names"
 
-# The 32 MP-approved deliberate differences from base 372cdda (dda42cd3 + fa419384), each with its
+# The 32 deliberate behavior differences from base 372cdda, each with its
 # exact expected head value. Every other no-override row must equal the base fixture.
 DELIBERATE_EXCEPTIONS = {
     "run(stored=agy/flash)|alias-hydrogen|omitted|no-prof": ["agy","gemini-4-hydrogen-high"],

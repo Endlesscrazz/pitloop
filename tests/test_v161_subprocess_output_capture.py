@@ -1114,7 +1114,6 @@ class UnitContractTests(CaptureTestCase):
     def test_added_source_carries_no_vendor_names_or_private_labels(self):
         vendors = ("clau" + "de", "co" + "dex", "anthro" + "pic", "open" + "ai", "goo" + "gle", "gem" + "ini",
                    "ag" + "y")
-        labels = ("2b-2", "2b-2a", "2b-2b", "1a", "1b", "2a", "2c")
         module_text = inspect.getsource(backends)
         added = [
             inspect.getsource(SubprocessBackend.launch), inspect.getsource(SubprocessBackend._launch_captured),
@@ -1125,8 +1124,24 @@ class UnitContractTests(CaptureTestCase):
             lowered = text.lower()
             for word in vendors:
                 self.assertNotIn(word, lowered)
-            for label in labels:
-                self.assertIsNone(re.search(rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])", text), label)
+        import importlib.util as _ilu
+        import json as _json
+        import tempfile as _tempfile
+        spec = _ilu.spec_from_file_location(
+            "commit_msg_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "commit_msg_hygiene.py")
+        hygiene = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(hygiene)
+        with _tempfile.TemporaryDirectory() as hygiene_tmp:
+            env = {"HOME": hygiene_tmp}
+            self.assertIsNone(hygiene.load_hygiene_config(Path(hygiene_tmp) / "absent.json", env))
+            config_file = Path(hygiene_tmp) / "synthetic.json"
+            config_file.write_text(_json.dumps({"blocked_words": ["acme-corp"], "blocked_regexes": [r"\bpacket-label-\d+\b"]}), encoding="utf-8")
+            config = hygiene.load_hygiene_config(config_file, env)
+            for subject in added:
+                self.assertEqual(hygiene.scan_text(subject, None), [])
+                self.assertEqual(hygiene.scan_text(subject, config), [])
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\nacme-corp\n", config)), 1)
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\npacket-label-7\n", config)), 1)
 
 
 if __name__ == "__main__":

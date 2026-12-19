@@ -949,8 +949,8 @@ class PlannerInbox(_Store):
         `acted` means an action is stored for the row's `logical_request_key`. `receipted` means
         some durable record (see `_receipted`) shows an earlier confirmed receipt, whatever the
         current status is. A lease never outlives the deadline. Rules, in order (CP07, amended by
-        the owner ruling "receipt evidence wins", Shreyas 2026-12-17T19:37Z, which replaces Codex
-        review #212 blocker 4 and the deadline clause of review #215 blocker 1):
+        the rule "receipt evidence wins": a confirmed receipt settles a lapsed claim as
+        `ambiguous`, before and after the deadline alike):
         - a final status stays; a live lease belongs to its claimant;
         - a lapsed claim with a stored action: `acted`, and the action is never repeated;
         - a lapsed claim after a confirmed receipt (in this or any earlier attempt), or a pending

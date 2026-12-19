@@ -1222,7 +1222,24 @@ class PublicHygieneTests(unittest.TestCase):
     def test_readme_section_has_no_vendor_names_or_internal_labels(self) -> None:
         text = self.readme_section()
         self.assert_no_vendor_words(text, "README failover section")
-        self.assertIsNone(re.search(r"\b(?:2a|2b|2c|2b-1|2b-2|1a|1b)\b", text))
+        import importlib.util as _ilu
+        import json as _json
+        import tempfile as _tempfile
+        spec = _ilu.spec_from_file_location(
+            "commit_msg_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "commit_msg_hygiene.py")
+        hygiene = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(hygiene)
+        with _tempfile.TemporaryDirectory() as hygiene_tmp:
+            env = {"HOME": hygiene_tmp}
+            self.assertIsNone(hygiene.load_hygiene_config(Path(hygiene_tmp) / "absent.json", env))
+            config_file = Path(hygiene_tmp) / "synthetic.json"
+            config_file.write_text(_json.dumps({"blocked_words": ["acme-corp"], "blocked_regexes": [r"\bpacket-label-\d+\b"]}), encoding="utf-8")
+            config = hygiene.load_hygiene_config(config_file, env)
+            for subject in (text,):
+                self.assertEqual(hygiene.scan_text(subject, None), [])
+                self.assertEqual(hygiene.scan_text(subject, config), [])
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\nacme-corp\n", config)), 1)
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\npacket-label-7\n", config)), 1)
         self.assertNotIn("RULE-", text)
 
     def test_readme_documents_the_verbs_and_the_automatic_versus_manual_boundary(self) -> None:
@@ -1263,8 +1280,24 @@ class PublicHygieneTests(unittest.TestCase):
             self.assertNotIn("RULE-", item)
             self.assertIsNone(re.search(r"\b[0-9a-f]{8}\b", item), label)  # no ruling hashes
             self.assertIsNone(re.search(r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}", item), label)  # no timestamps
-            for name in ("Shreyas", "Harry", "Patil"):
-                self.assertNotIn(name, item)
+            import importlib.util as _ilu
+            import json as _json
+            import tempfile as _tempfile
+            spec = _ilu.spec_from_file_location(
+                "commit_msg_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "commit_msg_hygiene.py")
+            hygiene = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(hygiene)
+            with _tempfile.TemporaryDirectory() as hygiene_tmp:
+                env = {"HOME": hygiene_tmp}
+                self.assertIsNone(hygiene.load_hygiene_config(Path(hygiene_tmp) / "absent.json", env))
+                config_file = Path(hygiene_tmp) / "synthetic.json"
+                config_file.write_text(_json.dumps({"blocked_words": ["acme-corp"], "blocked_regexes": [r"\bpacket-label-\d+\b"]}), encoding="utf-8")
+                config = hygiene.load_hygiene_config(config_file, env)
+                for subject in (item,):
+                    self.assertEqual(hygiene.scan_text(subject, None), [])
+                    self.assertEqual(hygiene.scan_text(subject, config), [])
+                    self.assertGreaterEqual(len(hygiene.scan_text(subject + "\nacme-corp\n", config)), 1)
+                    self.assertGreaterEqual(len(hygiene.scan_text(subject + "\npacket-label-7\n", config)), 1)
         self.assertIn("probe", self.backlog_item("BL-07").lower())
         self.assertIn("pane", self.backlog_item("BL-07").lower())
         self.assertIn("same-vendor", self.backlog_item("BL-08").lower())
