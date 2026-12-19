@@ -5,13 +5,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
+import io
 import json
 import os
+import queue
 import re
+import selectors
 import shlex
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -785,6 +789,202 @@ class TmuxBackend(RuntimeBackend):
         )
 
 
+# Every time constant used by the opt-in output capture lives here; nothing else in the capture code
+# carries a numeric time literal. Callers may override the two that `launch` exposes as parameters.
+CAPTURE_TIMERS: dict[str, float] = {
+    "poll_interval_sec": 0.05,          # reader select/put and forwarder get granularity
+    "post_exit_drain_sec": 0.25,        # cumulative wait for descendants after the worker exits
+    "forward_flush_timeout_sec": 2.0,   # cumulative wait for screen forwarding after capture is done
+    "reader_join_timeout_sec": 2.0,     # floor for joining the capture readers
+    "interrupt_forward_join_sec": 0.2,  # brief forwarder join on the error path
+    "reader_join_slack_sec": 1.0,       # added to the drain bound when joining the capture readers
+}
+_CAPTURE_READ_SIZE = 8192
+
+
+def _trim_tail(tail: bytearray, chunk: bytes, keep: int) -> None:
+    """Append `chunk` to the rolling tail, keeping memory near `keep` bytes (empty when keep is 0)."""
+    if keep <= 0:
+        tail.clear()
+        return
+    tail.extend(chunk)
+    if len(tail) > keep * 2:
+        del tail[:len(tail) - keep]
+
+
+def _write_chunk(sink: Any, chunk: bytes) -> None:
+    """Write one chunk to a forwarding sink; a broken or closed sink never raises."""
+    if sink is None:
+        return
+    try:
+        raw = getattr(sink, "buffer", None)
+        if raw is not None:
+            raw.write(chunk)
+            raw.flush()
+        else:
+            sink.write(chunk.decode("utf-8", errors="replace"))
+            sink.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
+def _clear_queue(pending: queue.Queue) -> None:
+    while True:
+        try:
+            pending.get_nowait()
+        except queue.Empty:
+            return
+
+
+def _offer_chunk(
+    pending: queue.Queue | None, chunk: bytes, exited: threading.Event, cancel_read: threading.Event, poll: float,
+) -> None:
+    """Hand a chunk to the forwarder. Before exit a full queue pauses the reader (OS back-pressure on the
+    worker); after exit the offer is one best-effort put that never blocks."""
+    if pending is None:
+        return
+    while not cancel_read.is_set():
+        if exited.is_set():
+            try:
+                pending.put_nowait(chunk)
+            except queue.Full:
+                pass
+            return
+        try:
+            pending.put(chunk, timeout=poll)
+            return
+        except queue.Full:
+            continue
+
+
+def _drain_after_exit(
+    fd: int, selector: selectors.BaseSelector, pending: queue.Queue | None, tail: bytearray, keep: int,
+    drain_sec: float, cancel_read: threading.Event, poll: float,
+) -> None:
+    """After the worker exited: read what is already buffered, then wait at most `drain_sec` in total
+    (a fixed wall-clock deadline that incoming writes never reset) for descendants still holding the pipe."""
+    byte_cap = max(keep * 4, 262144)
+    total = 0
+    at_end = False
+
+    def take() -> bool:
+        """Read one chunk. Return False when there is nothing more to read now (EOF or empty pipe)."""
+        nonlocal total, at_end
+        try:
+            chunk = os.read(fd, _CAPTURE_READ_SIZE)
+        except BlockingIOError:
+            return False
+        except OSError:
+            at_end = True
+            return False
+        if not chunk:
+            at_end = True
+            return False
+        total += len(chunk)
+        _trim_tail(tail, chunk, keep)
+        if pending is not None:
+            try:
+                pending.put_nowait(chunk)
+            except queue.Full:
+                pass
+        return True
+
+    while total < byte_cap and not cancel_read.is_set() and take():
+        pass
+    if at_end or total >= byte_cap or drain_sec <= 0:
+        return
+    deadline = time.monotonic() + drain_sec
+    while total < byte_cap and not at_end and not cancel_read.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if selector.select(timeout=min(poll, remaining)):
+            take()
+
+
+def _capture_reader(
+    pipe: Any, pending: queue.Queue | None, tail: bytearray, keep: int, exited: threading.Event,
+    cancel_read: threading.Event, done: threading.Event, drain_sec: float,
+) -> None:
+    """Own one worker pipe: keep its rolling tail current on every read, then offer chunks to the forwarder.
+    Never touches a forwarding sink."""
+    poll = CAPTURE_TIMERS["poll_interval_sec"]
+    try:
+        try:
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+        except (io.UnsupportedOperation, OSError, AttributeError, ValueError, TypeError):
+            _read_synthetic(pipe, pending, tail, keep, exited, cancel_read, poll)
+            return
+        selector = selectors.DefaultSelector()
+        try:
+            selector.register(fd, selectors.EVENT_READ)
+            while not cancel_read.is_set():
+                if exited.is_set():
+                    _drain_after_exit(fd, selector, pending, tail, keep, drain_sec, cancel_read, poll)
+                    return
+                if not selector.select(timeout=poll):
+                    continue
+                try:
+                    chunk = os.read(fd, _CAPTURE_READ_SIZE)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                _trim_tail(tail, chunk, keep)
+                _offer_chunk(pending, chunk, exited, cancel_read, poll)
+        finally:
+            selector.close()
+    finally:
+        done.set()
+
+
+def _read_synthetic(
+    pipe: Any, pending: queue.Queue | None, tail: bytearray, keep: int, exited: threading.Event,
+    cancel_read: threading.Event, poll: float,
+) -> None:
+    """Read a stream that has no OS file descriptor, until end of stream or cancel."""
+    while not cancel_read.is_set():
+        try:
+            chunk = pipe.read(_CAPTURE_READ_SIZE)
+        except (OSError, ValueError):
+            return
+        if not chunk:
+            return
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        _trim_tail(tail, chunk, keep)
+        _offer_chunk(pending, chunk, exited, cancel_read, poll)
+
+
+def _forward_worker(
+    sink: Any, pending: queue.Queue, lock: threading.Lock, reader_done: threading.Event,
+    cancel_forward: threading.Event,
+) -> None:
+    """Write queued chunks to one sink until cancelled, or until the reader is done and the queue is empty."""
+    poll = CAPTURE_TIMERS["poll_interval_sec"]
+    while not cancel_forward.is_set():
+        try:
+            chunk = pending.get(timeout=poll)
+        except queue.Empty:
+            if reader_done.is_set() and pending.empty():
+                return
+            continue
+        if cancel_forward.is_set():
+            return
+        with lock:
+            _write_chunk(sink, chunk)
+
+
+def _join_until(threads: Sequence[threading.Thread], budget: float) -> None:
+    """Join `threads` within one cumulative wall-clock budget."""
+    deadline = time.monotonic() + max(0, budget)
+    for thread in threads:
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+
+
 class SubprocessBackend(RuntimeBackend):
     """Start a harness process directly when no terminal runtime is needed."""
 
@@ -799,9 +999,49 @@ class SubprocessBackend(RuntimeBackend):
     def launch(
         self, plan: LaunchPlan, *, task_id: str, wait: bool = False,
         on_launch: Callable[[int | None], None] | None = None,
+        capture_output: bool = False,
+        forward_stdout: Any = None,
+        forward_stderr: Any = None,
+        max_capture_bytes: int = 65536,
+        max_forward_queue_bytes: int = 262144,
+        post_exit_drain_sec: float = CAPTURE_TIMERS["post_exit_drain_sec"],
+        forward_flush_timeout: float = CAPTURE_TIMERS["forward_flush_timeout_sec"],
     ) -> BackendHandle:
-        """Start the worker; on_launch(pid) runs once it has started, before any wait."""
+        """Start the worker; on_launch(pid) runs once it has started, before any wait.
+
+        Output capture is opt-in and applies only when `wait and capture_output`; every other call takes
+        the plain path unchanged. A captured launch returns the last `max_capture_bytes` of each stream in
+        `handle.stdout` / `handle.stderr` (decoded with replacement) and optionally forwards the live bytes
+        to `forward_stdout` / `forward_stderr` (file-like sinks).
+
+        Capture is decoupled from forwarding. One reader thread per worker pipe owns that pipe and never
+        touches a sink; a separate forwarder thread per sink drains a bounded queue. Before the worker exits
+        a full queue pauses the reader, so OS pipe back-pressure slows the worker and memory stays bounded
+        (about `max_forward_queue_bytes` per stream). After it exits, forwarding offers never block.
+
+        Permanent stall contract: capture completes independently of screen forwarding. Past
+        `forward_flush_timeout`, `launch()` cancels further forwarding, clears unforwarded queued chunks,
+        closes the worker pipes and returns the complete capture and the exit code. The caller's own later
+        writes to a stalled sink still block; the backend only guarantees that the capture and the exit code
+        are returned first. At most two daemon forwarder threads per launch can stay blocked on a wedged
+        sink; they hold no lock that a later launch needs (the per-sink locks are local to each launch).
+        A worker that floods more than `max_capture_bytes` before a stalled sink is released is held by
+        back-pressure, not buffered, so a sink that never drains can keep a heavy writer from exiting.
+
+        Descendant flood and tail contract: a worker and its descendants share the same pipe, so a
+        descendant that writes more than `max_capture_bytes` can displace earlier worker lines from the
+        rolling tail. Capture still ends inside the hard time bound (`post_exit_drain_sec`, counted as one
+        wall-clock deadline) and byte bound (`max(4 * max_capture_bytes, 262144)` read after exit) with
+        bounded memory. A displaced line is a safe miss: never a hang, never a wrong signal.
+        """
         _checked_setting_env(plan.env)  # first: a conflicting pair refuses before the process starts
+        if wait and capture_output:
+            return self._launch_captured(
+                plan, task_id=task_id, on_launch=on_launch,
+                forward_stdout=forward_stdout, forward_stderr=forward_stderr,
+                max_capture_bytes=max_capture_bytes, max_forward_queue_bytes=max_forward_queue_bytes,
+                post_exit_drain_sec=post_exit_drain_sec, forward_flush_timeout=forward_flush_timeout,
+            )
         try:
             process = self._popen(
                 build_headless_argv(plan), cwd=plan.cwd, env=plan.env,
@@ -821,6 +1061,117 @@ class SubprocessBackend(RuntimeBackend):
             pid=process.pid,
             exit_code=process.returncode if wait else None,
             message=f"{'Finished' if wait else 'Started'} task {task_id} as PID {process.pid}.",
+        )
+
+    def _launch_captured(
+        self, plan: LaunchPlan, *, task_id: str, on_launch: Callable[[int | None], None] | None,
+        forward_stdout: Any, forward_stderr: Any, max_capture_bytes: int, max_forward_queue_bytes: int,
+        post_exit_drain_sec: float, forward_flush_timeout: float,
+    ) -> BackendHandle:
+        """Run the worker to completion while capturing (and optionally forwarding) its output."""
+        try:
+            process = self._popen(
+                build_headless_argv(plan), cwd=plan.cwd, env=plan.env,
+                start_new_session=False, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except OSError as error:
+            raise BackendError(f"Subprocess launch failed: {error}") from error
+        keep = max(0, int(max_capture_bytes))
+        max_chunks = max(1, (max(1, int(max_forward_queue_bytes)) + _CAPTURE_READ_SIZE - 1) // _CAPTURE_READ_SIZE)
+        pipes = {"stdout": getattr(process, "stdout", None), "stderr": getattr(process, "stderr", None)}
+        sinks = {"stdout": forward_stdout, "stderr": forward_stderr}
+        tails = {name: bytearray() for name in pipes}
+        exited, cancel_read, cancel_forward = threading.Event(), threading.Event(), threading.Event()
+        reader_done = {name: threading.Event() for name in pipes}
+        queues: dict[str, queue.Queue] = {}
+        sink_locks = {id(sink): threading.Lock() for sink in sinks.values() if sink is not None}  # launch-local
+        readers: list[threading.Thread] = []
+        forwarders: list[threading.Thread] = []
+
+        def close_pipes() -> None:
+            # Close a pipe only once its reader is gone, so a closed fd is never read or reused under it.
+            for name, pipe in pipes.items():
+                if pipe is None:
+                    continue
+                if any(t.name == f"pitloop-capture-{name}" and t.is_alive() for t in readers):
+                    continue
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+
+        def abort() -> None:
+            cancel_read.set()
+            cancel_forward.set()
+            for pending in queues.values():
+                _clear_queue(pending)
+            try:
+                if process.poll() is None:
+                    _stop_and_reap(process)
+            finally:
+                _join_until(readers, CAPTURE_TIMERS["reader_join_timeout_sec"])
+                close_pipes()
+                _join_until(forwarders, CAPTURE_TIMERS["interrupt_forward_join_sec"])
+
+        if on_launch is not None:
+            try:
+                on_launch(getattr(process, "pid", None))
+            except BaseException:
+                abort()
+                raise
+        try:
+            for name, pipe in pipes.items():
+                if pipe is None:
+                    continue
+                sink = sinks[name]
+                if sink is not None:
+                    queues[name] = queue.Queue(maxsize=max_chunks)
+                reader = threading.Thread(
+                    target=_capture_reader, name=f"pitloop-capture-{name}", daemon=True,
+                    args=(pipe, queues.get(name), tails[name], keep, exited, cancel_read,
+                          reader_done[name], post_exit_drain_sec),
+                )
+                readers.append(reader)
+                reader.start()
+                if sink is not None:
+                    forwarder = threading.Thread(
+                        target=_forward_worker, name=f"pitloop-forward-{name}", daemon=True,
+                        args=(sink, queues[name], sink_locks[id(sink)], reader_done[name], cancel_forward),
+                    )
+                    forwarders.append(forwarder)
+                    forwarder.start()
+            process.wait()
+            exited.set()
+            _join_until(
+                readers,
+                max(CAPTURE_TIMERS["reader_join_timeout_sec"],
+                    max(0, post_exit_drain_sec) + CAPTURE_TIMERS["reader_join_slack_sec"]),
+            )
+            cancel_read.set()  # a reader that outlived its bound stops at its next poll
+            close_pipes()
+            _join_until(forwarders, forward_flush_timeout)
+            if any(t.is_alive() for t in forwarders):
+                cancel_forward.set()
+                for pending in queues.values():
+                    _clear_queue(pending)
+        except OSError as error:
+            abort()
+            raise BackendError(f"Subprocess launch failed: {error}") from error
+        except BaseException:
+            abort()
+            raise
+
+        def decoded(name: str) -> str:
+            return bytes(tails[name][-keep:]).decode("utf-8", errors="replace") if keep > 0 else ""
+
+        return BackendHandle(
+            backend=self.name,
+            pid=process.pid,
+            exit_code=process.returncode,
+            message=f"Finished task {task_id} as PID {process.pid}.",
+            stdout=decoded("stdout"),
+            stderr=decoded("stderr"),
         )
 
 

@@ -264,6 +264,9 @@ class BackendHandle:
     message: str = ""
     # The Herdr session that owns pane_id, when the backend knows it (never guessed).
     session: str | None = None
+    # Decoded tail of the worker's output; filled only by an opt-in captured subprocess launch.
+    stdout: str = ""
+    stderr: str = ""
 
 
 
