@@ -479,6 +479,51 @@ class CooldownVerbTests(CooldownCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(list(json.loads(out)["cooldowns"]), ["fam-a"])
 
+    def test_status_survives_a_malformed_explicit_config_file_in_text_and_json(self) -> None:
+        self.mark("tool-a", "--reason", "cap reached")
+        broken = self.tmp / "broken-config.json"
+        broken.write_text("{not json", encoding="utf-8")
+        for path in (broken, ROOT / "README.md"):
+            with self.subTest(path=path.name):
+                code, out, err = self.cli("cooldown", "status", "--config-path", str(path), "--json")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(list(json.loads(out)["cooldowns"]), ["fam-a"])
+                code, out, err = self.cli("cooldown", "status", "--config-path", str(path))
+                self.assertEqual(code, 0, err)
+                for expected in ("fam-a", "manual", "cap reached"):
+                    self.assertIn(expected, out)
+        # A broken config is still fatal for the verbs that write.
+        code, _, _ = self.cli("cooldown", "mark", "tool-b", "--config-path", str(broken))
+        self.assertNotEqual(code, 0)
+
+    def test_status_with_a_valid_explicit_config_still_names_custom_tools(self) -> None:
+        self.mark("tool-a")
+        code, out, err = self.cli("cooldown", "status", "--config-path", str(self.config), "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["cooldowns"]["fam-a"]["affected_tools"], ["tool-a", "tool-a-alt"])
+
+    def test_status_survives_a_malformed_active_profile_config(self) -> None:
+        record_quota_cooldown(
+            "tool-a", ttl_sec=600, source="manual", reason="cap reached", custom=self.cfg.harnesses,
+            path=self.cooldown_path,
+        )
+        workspace = self.tmp / "profile-workspace"
+        workspace.mkdir()
+        code, out, err = self.cli("profile", "add", "alpha", "--match", str(workspace), "--json")
+        self.assertEqual(code, 0, err)
+        profile_config = Path(json.loads(out)["profile"]["config_path"])
+        profile_config.write_text("{not json", encoding="utf-8")
+        os.environ.pop("OCX_CONFIG_PATH")  # the profile's own config.json now decides
+        for argv in (("-P", "alpha", "cooldown", "status", "--json"), ("-P", "alpha", "cooldown", "status")):
+            with self.subTest(argv=argv):
+                code, out, err = self.cli(*argv)
+                self.assertEqual(code, 0, err)
+                self.assertIn("fam-a", out)
+        os.environ["PITLOOP_PROFILE"] = "alpha"  # the environment selects the same profile
+        code, out, err = self.cli("cooldown", "status", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(json.loads(out)["cooldowns"]), ["fam-a"])
+
     def test_help_states_the_automatic_and_manual_boundary_without_vendor_names(self) -> None:
         for argv in (("cooldown", "--help"), ("cooldown", "mark", "--help"), ("cooldown", "clear", "--help"),
                      ("cooldown", "status", "--help")):
@@ -1225,6 +1270,26 @@ class PublicHygieneTests(unittest.TestCase):
         self.assertIn("same-vendor", self.backlog_item("BL-08").lower())
         self.assertIn("failover_reviewers", self.backlog_item("BL-08"))
 
+    @staticmethod
+    def pre_launch_gate_source() -> str:
+        """The pre-launch skip block of _run, found by its shape (an `if raw_launch_id is None` statement)."""
+        import ast
+        import inspect
+        import textwrap
+        source = textwrap.dedent(inspect.getsource(cli._run))
+        tree = ast.parse(source)
+        found = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name) and node.test.left.id == "raw_launch_id"
+            and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Is)
+            and isinstance(node.test.comparators[0], ast.Constant) and node.test.comparators[0].value is None
+        ]
+        assert len(found) == 1, "the pre-launch skip block must be a single 'if raw_launch_id is None' statement"
+        segment = ast.get_source_segment(source, found[0])
+        assert segment, "could not read the pre-launch skip block"
+        return segment
+
     def test_new_source_code_adds_no_vendor_names(self) -> None:
         import inspect
         from ocx import config as ocx_config, loop_engine
@@ -1248,9 +1313,7 @@ class PublicHygieneTests(unittest.TestCase):
             pieces.append("\n".join(
                 line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
             ))
-        run_source = inspect.getsource(cli._run)
-        gate = run_source[run_source.index("Pre-launch cooldown skip"):run_source.index("run_override_note = (")]
-        pieces.append(gate)
+        pieces.append(self.pre_launch_gate_source())
         self.assert_no_vendor_words("\n".join(pieces), "added source")
 
 

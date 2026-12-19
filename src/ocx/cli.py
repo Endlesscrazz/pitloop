@@ -11085,8 +11085,18 @@ def _main_after_compat(argv: list[str] | None, prog: str | None, legacy_alias: A
                 and getattr(arguments, "init", False)
                 and getattr(arguments, "overwrite", False)
             )
-            if not skip_preload and cfg_override is not None and Path(cfg_override).is_file():
-                active_custom = load_config(cfg_override).harnesses
+            if not skip_preload and cfg_override is not None:
+                try:
+                    if Path(cfg_override).is_file():
+                        active_custom = load_config(cfg_override).harnesses
+                except (ValueError, OSError):
+                    # `cooldown status` is a read-only view: a broken config never hides the marks.
+                    if not (
+                        arguments.command == "cooldown"
+                        and getattr(arguments, "cooldown_action", None) == "status"
+                    ):
+                        raise
+                    active_custom = None
             with use_custom_harnesses(active_custom):
                 return _dispatch_command(arguments)
     except (
