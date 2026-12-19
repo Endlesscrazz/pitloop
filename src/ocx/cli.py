@@ -3172,6 +3172,10 @@ _REPLACEMENT_NOT_OURS_CODES = frozenset({
 })
 
 
+class _ContractChangedInFlight(Exception):
+    """The task's contract no longer matches the one a waited run launched under (refused in the write)."""
+
+
 class _SettleSatisfied(Exception):
     """The task already holds the state a settle would write, set by this launch's own worker hook."""
 
@@ -4179,6 +4183,15 @@ def _run(arguments: argparse.Namespace) -> int:
                     print(f"pitloop: {reason}", file=sys.stderr)
                     return machine.get_task(original_task.project, original_task.task_id) or updated
 
+                def _contract_changed_detail() -> str:
+                    """The one refusal wording for an amended contract, whichever step noticed it."""
+                    return (
+                        f"the contract of {original_task.project}/{original_task.task_id} changed while this "
+                        f"run was in flight; worker exited with code {handle.exit_code}; the amended task was "
+                        "left untouched; to hand it back, run: "
+                        f"pitloop event {original_task.task_id} needs_you --project {original_task.project}"
+                    )
+
                 def owned_by_this_launch_now(current: Any) -> bool:
                     """Running, or a ready_to_merge/failed state that only this launch's worker hook wrote."""
                     return current.state == "running" or _worker_hook_owns_state(
@@ -4204,6 +4217,10 @@ def _run(arguments: argparse.Namespace) -> int:
 
                     def fence_for(target: str, *, settle_in_place: bool) -> Callable[[Any], None]:
                         def fence(current: Any) -> None:
+                            # First, inside the write transaction itself: an amendment that lands after any
+                            # earlier read still refuses, even over a state this launch's own hook wrote.
+                            if contract_fingerprint_for_task(current, cfg) != expected_contract_fp:
+                                raise _ContractChangedInFlight()
                             problem = worker_replacement_problem(
                                 machine.connection, project=current.project, task_id=current.task_id,
                                 attempt_id=int(current.attempt_id or 1), launch_id=current_launch_id,
@@ -4245,6 +4262,10 @@ def _run(arguments: argparse.Namespace) -> int:
                         ), True
                     except _SettleSatisfied:
                         return machine.get_task(settle_project, settle_task) or updated, True
+                    except _ContractChangedInFlight:
+                        return _refuse(
+                            f"the task was not moved to {to_state}: {_contract_changed_detail()}"
+                        ), False
                     except (_ReplacementOwnsTask, StaleAttemptError, InvalidTransitionError) as owned:
                         return _refuse(
                             f"{context}; the task was not moved to {to_state} because it is no longer this "
@@ -4326,9 +4347,8 @@ def _run(arguments: argparse.Namespace) -> int:
                         break
                     if contract_fingerprint_for_task(live_task, cfg) != expected_contract_fp:
                         updated = _refuse(
-                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because the "
-                            f"contract of {original_task.project}/{original_task.task_id} changed while "
-                            "this run was in flight; the amended task was left untouched"
+                            f"quota_exceeded: {orig_exec} hit quota; no replacement launched because "
+                            f"{_contract_changed_detail()}"
                         )
                         break
                     if not owned_by_this_launch_now(live_task):
@@ -4385,6 +4405,11 @@ def _run(arguments: argparse.Namespace) -> int:
                                 f"quota_exceeded: {orig_exec} hit quota; no replacement launched because another "
                                 f"worker is already live on {original_task.project}/{original_task.task_id}: "
                                 f"{refused}; the task was left running for that worker"
+                            )
+                        elif refused_code == "contract_changed":
+                            updated = _refuse(
+                                f"quota_exceeded: {orig_exec} hit quota; no replacement launched because "
+                                f"{_contract_changed_detail()}"
                             )
                         elif refused_code in _REPLACEMENT_NOT_OURS_CODES:
                             # A new attempt, an amended contract or a task that is gone: never park it.

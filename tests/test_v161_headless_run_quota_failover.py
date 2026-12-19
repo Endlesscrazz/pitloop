@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ from ocx.contracts import build_contract
 from ocx.failover_cooldown import derive_failover_chain, load_active_cooldowns
 from ocx.governance import confirm_launch_claim
 from ocx.loop_engine import _QUOTA_RE
+from ocx.state_machine import TaskStateMachine
 from datetime import datetime, timezone
 from tests import test_v161_cooldown_cli_and_prelaunch_skip as base
 
@@ -95,6 +97,14 @@ if run.get("transition"):
     spec = run["transition"]
     TaskStateMachine(db_path=_setting("DB_PATH"), state_path=_setting("STATE_PATH")).transition_task(
         _setting("PROJECT"), _setting("TASK_ID"), spec["to"], source=spec["source"], reason="planner change")
+if run.get("amend"):
+    # A contract amendment made through the real state machine while the worker runs.
+    from ocx.state_machine import TaskStateMachine
+    def _amend_setting(name):
+        return os.environ.get("PITLOOP_" + name) or os.environ.get("OCX_" + name)
+    TaskStateMachine(db_path=_amend_setting("DB_PATH"), state_path=_amend_setting("STATE_PATH")).update_task_contract(
+        _amend_setting("PROJECT"), _amend_setting("TASK_ID"), allowed_paths=("src/", "docs/"),
+        source="test:amend", audit_note="widen the scope")
 if run.get("hook"):
     # Real hook events (one, or a list in order), classified and applied by the real hook code against
     # the real database.
@@ -1570,6 +1580,284 @@ class ReplacementIdentityTests(HeadlessCase):
         row = self.task_row("amend-claim")
         self.assertEqual(json.loads(row["allowed_paths_json"]), ["src/", "docs/"])
         self.assertEqual(row["state"], seen["state"])  # not parked, not failed: the amended task is left alone
+
+
+class ContractFenceTests(HeadlessCase):
+    """A contract amended while a waited run is in flight is refused inside the settle write itself."""
+
+    SETTLE_FROM = ("running", "ready_to_merge", "failed")
+    PATHS = ("park", "switch", "switch_claim", "clean", "failed", "hook_adopt", "hook_settled", "refs", "worker_amend")
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT / "src")})  # the worker imports the real hooks
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # ---- the moves
+    def amend(self, task_id: str, *, quiet: bool = False) -> None:
+        """Widen the scope. Quiet leaves the lifecycle state and the event log alone (the bare contract edit)."""
+        project = self.task_row(task_id)["project"]
+        if quiet:
+            with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute(
+                    "UPDATE tasks SET allowed_paths_json = ? WHERE task_id = ?",
+                    (json.dumps(["src/", "docs/"]), task_id),
+                )
+            return
+        with cli._open_machine(self.db, self.state) as machine:
+            machine.update_task_contract(
+                project, task_id, allowed_paths=("src/", "docs/"), source="test:amend", audit_note="widen the scope",
+            )
+
+    def snapshot(self, task_id: str) -> dict[str, Any]:
+        return {"row": self.task_row(task_id), "events": len(self.events(task_id))}
+
+    def around(self, target: str, action: Any, *, after: bool) -> Any:
+        """Run action() once, just before (or just after) the first call of cli.<target>."""
+        real = getattr(cli, target)
+        done: list[int] = []
+
+        def wrapper(*args, **kwargs):
+            if after:
+                result = real(*args, **kwargs)
+            if not done:
+                done.append(1)
+                action()
+            return result if after else real(*args, **kwargs)
+
+        return mock.patch.object(cli, target, side_effect=wrapper)
+
+    def at_settle(self, action: Any, nth: int = 1) -> Any:
+        """Run action() after the settle's pre-read and before its BEGIN IMMEDIATE write (nth settle call)."""
+        real = TaskStateMachine.transition_task
+        calls: list[int] = []
+
+        def wrapper(machine, *args, **kwargs):
+            if tuple(kwargs.get("expected_from_states") or ()) == self.SETTLE_FROM:
+                calls.append(1)
+                if len(calls) == nth:
+                    action()
+            return real(machine, *args, **kwargs)
+
+        return mock.patch.object(TaskStateMachine, "transition_task", wrapper)
+
+    def at_second_claim(self, action: Any) -> Any:
+        real = cli.authorize_direct_launch
+        calls: list[int] = []
+
+        def wrapper(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # the replacement's claim; the first worker's was call one
+                action()
+            return real(*args, **kwargs)
+
+        return mock.patch.object(cli, "authorize_direct_launch", side_effect=wrapper)
+
+    # ---- the six paths: (task id, the patch that makes the move, the first worker's exit code)
+    def prepare(self, path: str) -> tuple[str, Any, int]:
+        task_id = f"fence-{path.replace('_', '-')}"
+        done_run = {"commit": ["src/app.py", "VALUE = 1\n"], "stdout": "done\n"}
+        if path == "park":
+            self.defaults = {"failover_executors": ["tool-a"], "failover_cooldown_sec": 900}
+            self.server = self.new_server()
+            self.cut(task_id, "tool-a")
+            self.behave("tool-a", {"stderr": QUOTA + "\n", "exit": 1})
+            return task_id, lambda act: self.around("_select_run_failover_replacement", act, after=False), 1
+        if path in ("switch", "switch_claim"):
+            self.two_worker_task(task_id)
+            if path == "switch":
+                return task_id, lambda act: self.around("_select_run_failover_replacement", act, after=False), 1
+            return task_id, self.at_second_claim, 1
+        if path == "clean":
+            self.cut(task_id, "tool-a")
+            self.behave("tool-a", done_run)
+            return task_id, lambda act: self.around("_finish_turn_ref_check", act, after=True), 0
+        if path == "failed":
+            self.cut(task_id, "tool-a")
+            self.behave("tool-a", {"stderr": "Traceback: KeyError 'x'\n", "exit": 1})
+            return task_id, lambda act: self.around("_finish_turn_ref_check", act, after=True), 1
+        if path in ("hook_adopt", "hook_settled"):
+            self.cut(task_id, "tool-a")
+            self.behave("tool-a", {**done_run, "hook": {"hook_event_name": "Stop"}})
+            return task_id, lambda act: self.at_settle(act, nth=1 if path == "hook_adopt" else 2), 0
+        if path == "refs":
+            self.two_worker_task(task_id, first=self.stray_ref_run())
+            return task_id, lambda act: self.around("_finish_turn_ref_check", act, after=True), 1
+        self.cut(task_id, "tool-a")  # worker_amend: the worker itself amends the contract, then exits cleanly
+        self.behave("tool-a", {**done_run, "amend": True})
+        return task_id, lambda act: self.at_settle(act, nth=1), 0
+
+    def amended_run(self, path: str) -> tuple[str, dict[str, Any], int, str, str, int]:
+        task_id, make_patch, worker_exit = self.prepare(path)
+        snap: dict[str, Any] = {}
+
+        def move() -> None:
+            if path != "worker_amend":  # the worker already made its own amendment
+                self.amend(task_id, quiet=path.startswith("hook"))  # a hook's own state stays in place
+            snap.update(self.snapshot(task_id))
+
+        with make_patch(move):
+            code, out, err = self.run_wait(task_id)
+        self.assertTrue(snap, "the move never happened")
+        return task_id, snap, code, out, err, worker_exit
+
+    def recovery(self, task_id: str, project: str) -> str:
+        return f"pitloop event {task_id} needs_you --project {project}"
+
+    def assert_refused(self, path: str) -> tuple[str, str]:
+        task_id, snap, code, out, err, worker_exit = self.amended_run(path)
+        project = snap["row"]["project"]
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertNotIn("parked_reason", data)
+        self.assertIn("refused_reason", data)
+        for where, text in (("stderr", err), ("json refused_reason", data["refused_reason"])):
+            for needle in (
+                f"{project}/{task_id}", "changed while this run was in flight",
+                f"worker exited with code {worker_exit}", self.recovery(task_id, project),
+            ):
+                self.assertIn(needle, text, f"{path}: {where} lacks {needle!r}")
+        self.assertEqual(self.task_row(task_id), snap["row"])  # state, reason, contract, attempt, updated_at
+        self.assertEqual(len(self.events(task_id)), snap["events"])  # the refused settle recorded nothing
+        self.assertEqual(json.loads(self.task_row(task_id)["allowed_paths_json"]), ["src/", "docs/"])
+        self.assertEqual(self.count("tool-c"), 0)
+        return task_id, project
+
+    def test_park_with_no_replacement_is_refused_and_leaves_the_amended_task_alone(self) -> None:
+        self.assert_refused("park")
+
+    def test_a_switch_is_refused_before_the_replacement_is_prepared(self) -> None:
+        task_id, _project = self.assert_refused("switch")
+        self.assertEqual((self.count("tool-a"), self.count("tool-b")), (1, 0))
+        self.assertEqual(len(self.claim_rows(task_id)), 1)
+
+    def test_a_switch_is_refused_at_the_claim_boundary_with_the_same_message(self) -> None:
+        task_id, _project = self.assert_refused("switch_claim")
+        self.assertEqual((self.count("tool-a"), self.count("tool-b")), (1, 0))
+        self.assertEqual(self.task_row(task_id)["state"], "running")
+
+    def test_a_clean_exit_is_refused(self) -> None:
+        self.assert_refused("clean")
+
+    def test_a_failed_exit_is_refused(self) -> None:
+        self.assert_refused("failed")
+
+    def test_adopting_a_worker_hook_state_is_refused(self) -> None:
+        task_id, _project = self.assert_refused("hook_adopt")
+        self.assertEqual(self.task_row(task_id)["state"], "ready_to_merge")  # the hook's own state, not ours
+
+    def test_a_hook_state_that_would_settle_in_place_is_still_refused(self) -> None:
+        task_id, _project = self.assert_refused("hook_settled")
+        self.assertEqual(self.task_row(task_id)["state"], "ready_to_merge")
+
+    def test_a_ref_problem_settle_is_refused(self) -> None:
+        self.assert_refused("refs")
+
+    def test_an_amendment_made_by_the_worker_itself_is_refused(self) -> None:
+        task_id, _project = self.assert_refused("worker_amend")
+        self.assertEqual(self.task_row(task_id)["state"], "running")
+
+    def test_the_named_recovery_command_hands_the_task_back_and_keeps_the_amended_contract(self) -> None:
+        task_id, project = self.assert_refused("clean")
+        self.assertEqual(self.task_row(task_id)["state"], "running")
+        code, out, err = self.cli("event", task_id, "needs_you", "--project", project)
+        self.assertEqual(code, 0, err)
+        row = self.task_row(task_id)
+        self.assertEqual(row["state"], "needs_you")
+        self.assertEqual(json.loads(row["allowed_paths_json"]), ["src/", "docs/"])
+
+    # ---- the commit boundary: the amendment lands after the pre-read, before the write transaction
+    def test_an_amendment_between_the_pre_read_and_the_write_is_refused_on_a_clean_exit(self) -> None:
+        task_id = "race-clean"
+        self.cut(task_id, "tool-a")
+        self.behave("tool-a", {"commit": ["src/app.py", "VALUE = 1\n"], "stdout": "done\n"})
+        snap: dict[str, Any] = {}
+
+        def move() -> None:
+            self.amend(task_id)
+            snap.update(self.snapshot(task_id))
+
+        with self.at_settle(move, nth=2):  # call one adopts the launch, call two settles the clean exit
+            code, out, err = self.run_wait(task_id)
+        self.assertTrue(snap)
+        project = snap["row"]["project"]
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        for text in (err, data["refused_reason"]):
+            for needle in (
+                f"{project}/{task_id}", "changed while this run was in flight",
+                "worker exited with code 0", self.recovery(task_id, project),
+            ):
+                self.assertIn(needle, text)
+        self.assertEqual(self.task_row(task_id), snap["row"])
+        self.assertEqual(len(self.events(task_id)), snap["events"])
+        self.assertEqual(snap["row"]["state"], "running")
+
+    def test_an_amendment_between_the_pre_read_and_the_write_is_refused_at_adoption(self) -> None:
+        task_id = "race-adopt"
+        self.cut(task_id, "tool-a")
+        self.behave("tool-a", {"commit": ["src/app.py", "VALUE = 1\n"], "stdout": "done\n"})
+        snap: dict[str, Any] = {}
+
+        def move() -> None:
+            self.amend(task_id)
+            snap.update(self.snapshot(task_id))
+
+        with self.at_settle(move, nth=1):
+            code, out, err = self.run_wait(task_id)
+        project = snap["row"]["project"]
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        for text in (err, data["refused_reason"]):
+            for needle in (f"{project}/{task_id}", "changed while this run was in flight", self.recovery(task_id, project)):
+                self.assertIn(needle, text)
+        self.assertEqual(self.task_row(task_id), snap["row"])
+        self.assertEqual(len(self.events(task_id)), snap["events"])
+
+    # ---- the unamended twin of every path settles exactly as before
+    def assert_twin(self, path: str) -> None:
+        task_id, make_patch, _worker_exit = self.prepare(path)
+        with make_patch(lambda: None):
+            code, out, err = self.run_wait(task_id)
+        data = json.loads(out)
+        self.assertNotIn("refused_reason", data)
+        self.assertNotIn("changed while this run was in flight", err)
+        state = data["task"]["state"]
+        if path == "park":
+            self.assertEqual((code, state), (1, "needs_you"))
+            self.assertIn("parked_reason", data)
+        elif path in ("switch", "switch_claim"):
+            self.assertEqual((code, state, data["task"]["executor"]), (0, "ready_to_merge", "tool-b"))
+        elif path in ("failed", "refs"):
+            self.assertEqual((code, state), (0, "failed"))
+        else:
+            self.assertEqual((code, state), (0, "ready_to_merge"))
+        self.assertEqual(self.task_row(task_id)["state"], state)
+
+    def test_twin_park_unamended_settles_as_before(self) -> None:
+        self.assert_twin("park")
+
+    def test_twin_switch_unamended_settles_as_before(self) -> None:
+        self.assert_twin("switch")
+
+    def test_twin_switch_claim_unamended_settles_as_before(self) -> None:
+        self.assert_twin("switch_claim")
+
+    def test_twin_clean_unamended_settles_as_before(self) -> None:
+        self.assert_twin("clean")
+
+    def test_twin_failed_unamended_settles_as_before(self) -> None:
+        self.assert_twin("failed")
+
+    def test_twin_hook_adopt_unamended_settles_as_before(self) -> None:
+        self.assert_twin("hook_adopt")
+
+    def test_twin_hook_settled_unamended_settles_as_before(self) -> None:
+        self.assert_twin("hook_settled")
+
+    def test_twin_refs_unamended_settles_as_before(self) -> None:
+        self.assert_twin("refs")
 
 
 class PublicHygieneTests(unittest.TestCase):

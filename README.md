@@ -64,6 +64,7 @@ When headless `pitloop run --backend subprocess --wait` switches tools after a w
 - If every candidate fails on quota, the task parks cleanly in `needs_you`, the command prints the earliest expiry and the clear command, and it exits with code `1`.
 - It never switches when the worker exits with code `0`, even if the last lines mention a limit, and never after Ctrl-C (exit code `130`).
 - With `--json`, the worker's own stdout goes to stderr so that stdout stays one JSON object and no worker output is dropped. The JSON gains a `failover` block (and `failovers` when more than one switch happened).
+- If the task contract is amended while the run is in flight, the run writes nothing to the task, exits with code `1`, reports the worker exit code, and names `pitloop event <task> needs_you --project <project>` to recover the row.
 
 Capture is on for every `--backend subprocess --wait` run. `--backend subprocess --wait` captures worker stdout and stderr over pipes, so the worker does not see a terminal/TTY, even when no fallback tool is available. The run still detects quota, records the automatic cooldown and parks the task in `needs_you`. Detached `--backend subprocess` without `--wait` does not capture and inherits caller streams directly. Every interactive backend (`--pool`, `inplace`, `herdr`, `tmux`, `container`) leaves capture off.
 
