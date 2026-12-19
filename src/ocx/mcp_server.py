@@ -89,9 +89,10 @@ from .delegate_runner import (
     submit_background_delegation,
     worker_group_alive,
 )
-from .active_override import load_active_override, override_role_model
+from .active_override import PROBLEM_LOAD_STATES, inspect_active_override, resolve_role_override
 from .harnesses import (
-    enabled_harness_names, infer_harness_from_model, resolve_model_for_harness, use_custom_harnesses,
+    build_registry, enabled_harness_names, infer_harness_from_model, resolve_model_for_harness,
+    use_custom_harnesses,
 )
 from .herdr import inspect_executor_pool, resolve_pool_tab
 from .lessons import match_lessons, record_task_lessons, reset_task_lessons
@@ -261,6 +262,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "When false, cut and route only. When true, also launch into a free pool pane.",
                 },
                 "dry_run": {"type": "boolean", "default": False, "description": "Plan only; create nothing."},
+                "ignore_override": {
+                    "type": "boolean", "default": False,
+                    "description": "Bypass the active 'pitloop use' override for this dispatch (recorded as an audit event).",
+                },
             },
             "required": ["task_id", "repo", "goal"],
             "additionalProperties": False,
@@ -280,6 +285,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "run_review": {"type": "boolean", "default": False, "description": "Run Stage 2 critic review if Stage 1 passes."},
                 "reviewer": {**_STR, "description": "Critic harness override."},
                 "model": {**_STR, "description": "Explicit model override (passes through verbatim; infers harness when omitted)."},
+                "ignore_override": {
+                    "type": "boolean", "default": False,
+                    "description": "Bypass the active 'pitloop use' override for this review.",
+                },
                 "allow_dirty": {"type": "boolean", "default": False, "description": "Allow uncommitted changes in the worktree."},
                 "allow_no_acceptance": {"type": "boolean", "default": False, "description": "Explicitly allow missing acceptance."},
                 "allow_zero_tests": {"type": "boolean", "default": False, "description": "Explicitly allow a runner reporting zero tests."},
@@ -630,6 +639,8 @@ class PitloopMcpServer:
         self._pinned_state_path = Path(state_path) if state_path is not None else None
         self.config_path = Path(config_path) if config_path is not None else None
         self.runner = runner or subprocess.run
+        # Finding D / enforcement report of the gate's reviewer resolution, keyed by (project, task).
+        self._override_reports: dict[tuple[str, str], dict[str, Any]] = {}
         self.pool_runner = pool_runner or subprocess.run
         self.critic_runner = critic_runner
         self.critic_available_fn = critic_available_fn
@@ -1156,9 +1167,22 @@ class PitloopMcpServer:
     def _tool_dispatch_in_registry(self, a: dict[str, Any], cfg: Any) -> dict[str, Any]:
         profile = get_active_workspace_profile()
         where = f" for profile '{profile.name}'" if profile is not None else ""
-        if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
-            raise ToolFailure(f"pitloop_dispatch requires allowed_paths{where} (mcp.require_allowed_paths).")
+        # Finding D first: the override file is inspected at entry, before any refusal, dry-run or
+        # routing, so every outcome (including a refusal) names a bad file.
+        ignore_override = bool(a.get("ignore_override", False))
         repo_root = resolve_repo_root(Path(a["repo"]).expanduser())
+        inspection = inspect_active_override(for_path=repo_root, exclude_paths=cfg.override.exclude_paths)
+        entry_problem = inspection.problem_text() if (
+            inspection.load_state in PROBLEM_LOAD_STATES and not ignore_override
+        ) else None
+        entry_payload: dict[str, Any] = (
+            {"override_status": inspection.load_state, "override_problem": entry_problem, "warnings": [entry_problem]}
+            if entry_problem else {}
+        )
+        if cfg.mcp.require_allowed_paths and not a.get("allowed_paths"):
+            raise ToolFailure(
+                f"pitloop_dispatch requires allowed_paths{where} (mcp.require_allowed_paths).", dict(entry_payload),
+            )
         project = repo_root.name
         task_id = a["task_id"]
         goal = a["goal"].strip()
@@ -1168,7 +1192,10 @@ class PitloopMcpServer:
         tier = a.get("tier") if a.get("tier") is not None else int(defaults["tier"])
         acceptance = (a.get("acceptance_cmd") or "").strip() or plan.default_acceptance_cmd
         if plan.require_acceptance and not (acceptance or "").strip():
-            raise ToolFailure(f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.")
+            raise ToolFailure(
+                f"pitloop_dispatch requires acceptance_cmd{where}; pass acceptance_cmd or configure a default acceptance_cmd.",
+                dict(entry_payload),
+            )
         # Only an omitted executor means "auto"; an explicit empty or blank name is validated
         # against the registry like any other name (and refused), never silently routed.
         raw_executor = a.get("executor")
@@ -1179,20 +1206,28 @@ class PitloopMcpServer:
             try:
                 enabled = enabled_harness_names(cfg)
             except ValueError as exc:
-                raise ToolFailure(f"pitloop_dispatch cannot resolve the enabled harness registry: {exc}") from exc
+                raise ToolFailure(
+                    f"pitloop_dispatch cannot resolve the enabled harness registry: {exc}", dict(entry_payload),
+                ) from exc
             if requested not in enabled:
                 raise ToolFailure(
                     f"Unknown or disabled executor {requested!r}; enabled: {', '.join(('auto', *enabled))}. "
-                    "Enable a bundled manifest with harnesses.<name> = {\"bundled\": true} in config.json."
+                    "Enable a bundled manifest with harnesses.<name> = {\"bundled\": true} in config.json.",
+                    dict(entry_payload),
                 )
 
         route_rec = None
-        executor = (infer_harness_from_model(a.get("model")) or requested) if requested == "auto" else requested
-        active_override = load_active_override(
-            for_path=repo_root, exclude_paths=cfg.override.exclude_paths,
+        decision = resolve_role_override(
+            "executor",
+            requested_harness=requested,
+            requested_model=a.get("model"),
+            override=inspection.override,
+            override_state=inspection.load_state,
+            override_detail=inspection.detail,
+            ignore_override=ignore_override,
+            registry=build_registry(cfg.harnesses),
         )
-        if executor == "auto" and active_override is not None and active_override.executor:
-            executor = active_override.executor
+        executor = decision.harness or "auto"
         if executor == "auto":
             if dry_run:
                 conn = self._routing_connection()
@@ -1206,15 +1241,23 @@ class PitloopMcpServer:
                     route_rec = suggest_route(machine.connection, project=project, tier=tier,
                                               config=cfg, packet_text=goal, repo_root=repo_root)
             executor = route_rec.recommended
-        model = a.get("model")
+        model = decision.model
         if model:
             model = resolve_model_for_harness(executor, model, custom=cfg.harnesses)
-        elif override_model := override_role_model(active_override, "executor", executor, custom=cfg.harnesses):
-            model = resolve_model_for_harness(executor, override_model, custom=cfg.harnesses)
         elif route_rec is not None and route_rec.metrics.get("model"):
             model = str(route_rec.metrics["model"])
 
         warnings: list[str] = []
+        override_fields: dict[str, Any] = {}
+        if decision.override_problem:
+            warnings.append(decision.override_problem)
+            override_fields = {"override_status": decision.override_state, "override_problem": decision.override_problem}
+        elif decision.notice:
+            warnings.append(decision.notice)
+        bypassed_override = bool(
+            ignore_override and inspection.load_state == "valid"
+            and inspection.override is not None and inspection.override.executor
+        )
         matched_skills: list[Any] = []
         domain = route_rec.metrics.get("domain") if route_rec is not None else None
         try:
@@ -1243,19 +1286,25 @@ class PitloopMcpServer:
                 "route": route_payload,
                 "skills": [_skill_name(s) for s in matched_skills],
                 "warnings": warnings,
+                **override_fields,
             }
 
         with self._task_lock(project, task_id):
             return self._dispatch_cut(
                 a, cfg, repo_root, project, task_id, goal, allowed_paths, tier, acceptance,
                 executor, model, route_rec, route_payload, domain, matched_skills, warnings,
+                override_fields=override_fields,
+                bypassed_override=inspection if bypassed_override else None,
+                ignore_override=ignore_override,
             )
 
     def _dispatch_cut(
         self, a: dict[str, Any], cfg: Any, repo_root: Path, project: str, task_id: str, goal: str,
         allowed_paths: tuple[str, ...], tier: int, acceptance: str | None, executor: str,
         model: str | None, route_rec: Any, route_payload: dict[str, Any], domain: str | None,
-        matched_skills: list[Any], warnings: list[str],
+        matched_skills: list[Any], warnings: list[str], *,
+        override_fields: dict[str, Any] | None = None, bypassed_override: Any = None,
+        ignore_override: bool = False,
     ) -> dict[str, Any]:
         matched_lessons: list[dict[str, Any]] = []
         contract = build_contract(
@@ -1297,6 +1346,10 @@ class PitloopMcpServer:
                     port_lease_report = ocx_cli._write_port_env_file(worktree_path, port_lease.env_exports)
                 task = machine.create_task(contract, publish=False, custom_harnesses=cfg.harnesses)
                 task_created = True
+                if bypassed_override is not None:
+                    ocx_cli._record_override_bypass_event(
+                        machine.connection, task, "cut:ignore-override", bypassed_override,
+                    )
                 try:
                     owner_pane, owner_session = planner_owner_from_env()
                     explicit_planner = bool(os.environ.get("OCX_PLANNER_PANE", "").strip())
@@ -1415,6 +1468,7 @@ class PitloopMcpServer:
             "lesson_delivery": delivery,
             "launched": False,
             "warnings": warnings,
+            **(override_fields or {}),
         }
         middleware.write_delivery_record(prompt_path, delivery)
         if port_lease is not None:
@@ -1426,7 +1480,9 @@ class PitloopMcpServer:
             stopped = self._goal_stop_problem(project, task_id)
             launch = (
                 {"ok": False, "error": f"[{stopped[0]}] {stopped[1]}", "goal_stopped": True}
-                if stopped is not None else self._launch(project, task_id, executor, model)
+                if stopped is not None else self._launch(
+                    project, task_id, executor, model, ignore_override=ignore_override,
+                )
             )
             payload["launch"] = launch
             payload["launched"] = bool(launch.get("ok"))
@@ -1559,7 +1615,9 @@ class PitloopMcpServer:
         except (sqlite3.Error, GovernanceError) as exc:
             return ("goal_control_unreadable", f"{type(exc).__name__}: {exc}")
 
-    def _launch(self, project: str, task_id: str, executor: str, model: str | None) -> dict[str, Any]:
+    def _launch(
+        self, project: str, task_id: str, executor: str, model: str | None, *, ignore_override: bool = False,
+    ) -> dict[str, Any]:
         """Launch through the existing 'run --pool' path (backends.py / herdr.py)."""
         argv = [
             sys.executable, "-m", "ocx.cli",
@@ -1568,6 +1626,8 @@ class PitloopMcpServer:
         ]
         if model:
             argv += ["--model", model]
+        if ignore_override:
+            argv += ["--ignore-override"]
         if self.config_path is not None:
             argv += ["--config-path", str(self.config_path)]
         env = dict(os.environ)
@@ -1643,27 +1703,62 @@ class PitloopMcpServer:
         with self._machine() as probe:  # identity only; task state is read after the lock is held
             identity = probe.find_task(a["task_id"], project=a.get("project"))
         # Verify-only and full gates share one lock, so neither can mutate a task mid-review.
-        with self._task_lock(identity.project, identity.task_id):
-            with self._machine() as machine:
-                task = machine.find_task(identity.task_id, project=identity.project)
-                result = self._gate_locked(machine, task, a, cfg, ocx_cli)
+        report_key = (identity.project, identity.task_id)
+        self._override_reports.pop(report_key, None)
+        try:
+            with self._task_lock(identity.project, identity.task_id):
+                with self._machine() as machine:
+                    task = machine.find_task(identity.task_id, project=identity.project)
+                    result = self._gate_locked(machine, task, a, cfg, ocx_cli)
+        except ToolFailure as failure:
+            fields = self._override_report_fields(report_key)
+            if fields.get("warnings"):
+                fields["warnings"] = list(dict.fromkeys([*(failure.payload.get("warnings") or []), *fields["warnings"]]))
+            failure.payload = {**failure.payload, **fields}
+            raise
+        finally:
+            report_fields = self._override_report_fields(report_key)
+            self._override_reports.pop(report_key, None)
+        if report_fields:
+            merged_warnings = list(dict.fromkeys([*(result.get("warnings") or []), *report_fields.get("warnings", [])]))
+            result = {**result, **report_fields}
+            if merged_warnings:
+                result["warnings"] = merged_warnings
         gate_profile = get_active_workspace_profile()
         if gate_profile is not None:
             result["profile"] = gate_profile.name
         return result
 
-    def _resolve_reviewer(self, a: dict[str, Any], task: Any, cfg: Any) -> tuple[str | None, str | None]:
-        reviewer = normalize_reviewer_choice(a.get("reviewer")) or infer_harness_from_model(a.get("model"))
-        review_model = a.get("model")
-        gate_override = load_active_override(
-            for_path=task.repo_root, exclude_paths=cfg.override.exclude_paths,
+    def _override_report_fields(self, key: tuple[str, str]) -> dict[str, Any]:
+        """The recorded override report (Finding D fields plus warnings) for one gate call."""
+        return dict(self._override_reports.get(key) or {})
+
+    def _resolve_reviewer(
+        self, a: dict[str, Any], task: Any, cfg: Any, inspection: Any = None,
+    ) -> tuple[str | None, str | None]:
+        if inspection is None:  # direct callers; the gate passes the one it already read
+            inspection = inspect_active_override(for_path=task.repo_root, exclude_paths=cfg.override.exclude_paths)
+        decision = resolve_role_override(
+            "reviewer",
+            requested_harness=normalize_reviewer_choice(a.get("reviewer")),
+            requested_model=a.get("model"),
+            override=inspection.override,
+            override_state=inspection.load_state,
+            override_detail=inspection.detail,
+            ignore_override=bool(a.get("ignore_override", False)),
+            registry=build_registry(cfg.harnesses),
         )
-        if not reviewer and gate_override is not None and gate_override.reviewer:
-            reviewer = gate_override.reviewer
-        if not review_model:
-            gate_model = override_role_model(gate_override, "reviewer", reviewer, custom=cfg.harnesses)
-            if gate_model:
-                review_model = resolve_model_for_harness(reviewer, gate_model, custom=cfg.harnesses)
+        report: dict[str, Any] = dict(self._override_reports.get((task.project, task.task_id)) or {})
+        message = decision.override_problem or decision.notice
+        if decision.override_problem:
+            report.setdefault("override_status", decision.override_state)
+            report.setdefault("override_problem", decision.override_problem)
+        if message and message not in report.get("warnings", []):
+            report["warnings"] = [*report.get("warnings", []), message]
+        self._override_reports[(task.project, task.task_id)] = report
+        reviewer, review_model = decision.harness, decision.model
+        if review_model and review_model != a.get("model") and reviewer:
+            review_model = resolve_model_for_harness(reviewer, review_model, custom=cfg.harnesses)
         return reviewer, review_model
 
     @staticmethod
@@ -1740,6 +1835,18 @@ class PitloopMcpServer:
     def _gate_locked(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
                      cfg: Any, ocx_cli: Any) -> dict[str, Any]:
         run_review = bool(a.get("run_review", False))
+        # Finding D: the override file is read once at the gate boundary, so a bad file is reported
+        # on every gate call (verification-only, Stage 1 failure, or a full review).
+        override_inspection = inspect_active_override(
+            for_path=task.repo_root, exclude_paths=cfg.override.exclude_paths,
+        )
+        if override_inspection.load_state in PROBLEM_LOAD_STATES and not bool(a.get("ignore_override", False)):
+            problem = override_inspection.problem_text()
+            self._override_reports[(task.project, task.task_id)] = {
+                "override_status": override_inspection.load_state,
+                "override_problem": problem,
+                "warnings": [problem],
+            }
         # Parallel review applies to critic-gated tiers only and always includes the critic.
         parallel = bool(a.get("parallel_review", False)) and task.tier in (2, 3)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
@@ -1750,7 +1857,9 @@ class PitloopMcpServer:
         captured_attempt = int(task.attempt_id or 1)
         if parallel:
             run_review = True
-            staged = self._parallel_stage(machine, task, a, cfg, ocx_cli, contract_fp=contract_fp)
+            staged = self._parallel_stage(
+                machine, task, a, cfg, ocx_cli, contract_fp=contract_fp, override_inspection=override_inspection,
+            )
             if staged.get("payload") is not None:
                 return staged["payload"]
             report = staged["report"]
@@ -1824,7 +1933,7 @@ class PitloopMcpServer:
                 payload["stage2"] = {"skipped": True, "reason": "Stage 1 failed"}
             else:
                 try:
-                    reviewer, review_model = self._resolve_reviewer(a, task, cfg)
+                    reviewer, review_model = self._resolve_reviewer(a, task, cfg, inspection=override_inspection)
                     payload["stage2"] = self._run_review(
                         machine, task, reviewer, report, cfg, ocx_cli, model=review_model,
                         review_auth_id=a.get("review_auth_id"), requested_max_rounds=a.get("max_rounds"),
@@ -1853,7 +1962,8 @@ class PitloopMcpServer:
         return payload
 
     def _parallel_stage(self, machine: TaskStateMachine, task: Any, a: dict[str, Any],
-                        cfg: Any, ocx_cli: Any, contract_fp: str | None = None) -> dict[str, Any]:
+                        cfg: Any, ocx_cli: Any, contract_fp: str | None = None,
+                        override_inspection: Any = None) -> dict[str, Any]:
         """Run fast Stage 1 checks, then acceptance and the critic concurrently.
 
         Returns {"payload": ...} when the gate finished here, or {"report": ...} when the
@@ -1880,7 +1990,7 @@ class PitloopMcpServer:
         if not fast.passed:
             return {"report": fast}
         try:
-            reviewer, review_model = self._resolve_reviewer(a, task, cfg)
+            reviewer, review_model = self._resolve_reviewer(a, task, cfg, inspection=override_inspection)
             ctx = self._review_prepare(
                 machine, task, reviewer, fast, cfg, model=review_model,
                 review_auth_id=a.get("review_auth_id"), requested_max_rounds=a.get("max_rounds"),
@@ -2625,9 +2735,14 @@ class PitloopMcpServer:
             status_excludes = load_config(self.config_path).override.exclude_paths
         except (ValueError, OSError):
             status_excludes = ()
-        status_override = load_active_override(for_path=Path.cwd(), exclude_paths=status_excludes)
-        if status_override is not None:
-            payload["active_override"] = status_override.to_dict()
+        status_inspection = inspect_active_override(for_path=Path.cwd(), exclude_paths=status_excludes)
+        if status_inspection.override is not None:
+            payload["active_override"] = status_inspection.override.to_dict()
+        status_problem = status_inspection.problem_text()
+        if status_inspection.load_state in PROBLEM_LOAD_STATES and status_problem:
+            payload["override_status"] = status_inspection.status
+            payload["override_problem"] = status_problem
+            payload["warnings"] = [status_problem]
         status_profile = get_active_workspace_profile()
         if status_profile is not None:
             payload["profile"] = status_profile.name

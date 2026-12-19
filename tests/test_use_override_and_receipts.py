@@ -263,8 +263,10 @@ class OverrideSafetyTests(HermeticCase):
         data = json.loads(self.override_path.read_text(encoding="utf-8"))
         data["expires_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
         self.override_path.write_text(json.dumps(data), encoding="utf-8")
-        code, out, _ = self.run_cli(["use", "--status", "--override-path", path])
-        self.assertIn("No active override", out)
+        code, out, err = self.run_cli(["use", "--status", "--override-path", path])
+        self.assertNotIn("Active override (status)", out)
+        self.assertIn("No usable override", out)
+        self.assertIn("expired", err)
 
 
 class ResolveExecutedModelTests(HermeticCase):
@@ -445,10 +447,14 @@ class OverrideVisibilityTests(CliFlowCase):
         self.assertIn("override active: executor=agy reviewer=agy", out)
         code, out, _ = self.cli("run", "t-vis", "--dry-run", "--json")
         self.assertIn("executor=agy", json.loads(out)["active_override"])
-        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--executor", "codex")
-        self.assertNotIn("override active", out)
-        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--json", "--executor", "codex")
+        # An active override forces the role: a conflicting --executor is ignored (with a notice).
+        code, out, err = self.cli("run", "t-vis", "--dry-run", "--executor", "codex")
+        self.assertIn("override active", out)
+        self.assertIn("executor=agy", out)
+        self.assertIn("pass --ignore-override to bypass", err)
+        code, out, _ = self.cli("run", "t-vis", "--dry-run", "--json", "--executor", "codex", "--ignore-override")
         self.assertNotIn("active_override", json.loads(out))
+        self.assertEqual(json.loads(out)["executor"], "codex")
 
     def test_review_prints_and_records_override_summary(self) -> None:
         self.verified_task()
@@ -501,9 +507,11 @@ class PriorityOrderTests(CliFlowCase):
         from_override = self.cut("t-override")
         self.assertEqual(from_override["task"]["executor"], "codex")
         self.assertEqual(from_override["task"]["model"], "gpt-6.1-sol")
-        explicit = self.cut("t-explicit", "--executor", "claude")
+        forced = self.cut("t-forced", "--executor", "claude")
+        self.assertEqual(forced["task"]["executor"], "codex")
+        explicit = self.cut("t-explicit", "--executor", "claude", "--ignore-override")
         self.assertEqual(explicit["task"]["executor"], "claude")
-        explicit_model = self.cut("t-model", "--model", "opus")
+        explicit_model = self.cut("t-model", "--model", "opus", "--ignore-override")
         self.assertEqual(explicit_model["task"]["executor"], "claude")
         clear_active_override()
         plain = self.cut("t-plain", "--executor", "codex")
@@ -517,8 +525,11 @@ class PriorityOrderTests(CliFlowCase):
         self.assertEqual(json.loads(out)["executor"], "agy")
         code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex")
         self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["executor"], "agy")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex", "--ignore-override")
+        self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["executor"], "codex")
-        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--model", "claude-sonnet-5-5")
+        code, out, err = self.cli("run", "t-run", "--dry-run", "--json", "--model", "claude-sonnet-5-5", "--ignore-override")
         self.assertEqual(json.loads(out)["executor"], "claude")
 
     def test_review_dry_run_prefers_flag_over_override(self) -> None:
@@ -532,6 +543,8 @@ class PriorityOrderTests(CliFlowCase):
         plan = json.loads(out)
         self.assertEqual((plan["reviewer"], plan["model"]), ("codex", "gpt-explicit"))
         code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy")
+        self.assertEqual(json.loads(out)["reviewer"], "codex")
+        code, out, err = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy", "--ignore-override")
         self.assertEqual(json.loads(out)["reviewer"], "agy")
 
     def test_status_reports_active_override(self) -> None:
@@ -611,7 +624,7 @@ class ExplicitHarnessKeepsOverrideModelTests(CliFlowCase):
     def test_cut_applies_override_model_to_matching_explicit_executor(self) -> None:
         matching = self.cut("t-match", "--executor", "codex")
         self.assertEqual((matching["task"]["executor"], matching["task"]["model"]), ("codex", "gpt-6.1-sol"))
-        other = self.cut("t-other", "--executor", "claude")
+        other = self.cut("t-other", "--executor", "claude", "--ignore-override")
         self.assertNotEqual(other["task"]["model"], "gpt-6.1-sol")
         explicit = self.cut("t-explicit", "--executor", "codex", "--model", "gpt-explicit")
         self.assertEqual(explicit["task"]["model"], "gpt-explicit")
@@ -624,7 +637,7 @@ class ExplicitHarnessKeepsOverrideModelTests(CliFlowCase):
         self.assertEqual((plan["executor"], plan["model"]), ("codex", "gpt-6.1-sol"))
         code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "codex", "--model", "gpt-explicit")
         self.assertEqual(json.loads(out)["model"], "gpt-explicit")
-        code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "claude")
+        code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "claude", "--ignore-override")
         self.assertNotEqual(json.loads(out)["model"], "gpt-6.1-sol")
 
     def test_review_applies_override_model_to_matching_explicit_reviewer(self) -> None:
@@ -633,7 +646,7 @@ class ExplicitHarnessKeepsOverrideModelTests(CliFlowCase):
         self.assertEqual(code, 0, err)
         plan = json.loads(out)
         self.assertEqual((plan["reviewer"], plan["model"]), ("codex", "gpt-6.1-sol"))
-        code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy")
+        code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "agy", "--ignore-override")
         self.assertNotEqual(json.loads(out)["model"], "gpt-6.1-sol")
         code, out, _ = self.cli("review", "feat-x", "--dry-run", "--json", "--reviewer", "codex", "--model", "gpt-explicit")
         self.assertEqual(json.loads(out)["model"], "gpt-explicit")
@@ -671,7 +684,6 @@ class AliasBeatsOverrideTests(CliFlowCase):
         self.assertEqual(code, 0, err)
         plan = json.loads(out)
         self.assertNotIn("opus", plan["model"])
-        self.assertNotIn("active_override", plan)
         code, out, _ = self.cli("run", "t-run", "--dry-run", "--json", "--executor", "claude")
         self.assertEqual(json.loads(out)["model"], self.OPUS)
 
@@ -701,9 +713,13 @@ class McpOverrideTests(McpTestCase):
         payload = self.dispatch_task(repo, "mcp-override", executor="auto", dry_run=True)
         self.assertEqual(payload["route"]["executor"], "codex")
         self.assertEqual(payload["route"]["model"], "gpt-6.1-sol")
-        explicit = self.dispatch_task(repo, "mcp-explicit", executor="claude", dry_run=True)
+        forced = self.dispatch_task(repo, "mcp-forced", executor="claude", dry_run=True)
+        self.assertEqual(forced["route"]["executor"], "codex")
+        explicit = self.dispatch_task(repo, "mcp-explicit", executor="claude", dry_run=True, ignore_override=True)
         self.assertEqual(explicit["route"]["executor"], "claude")
-        by_model = self.dispatch_task(repo, "mcp-model", executor="auto", model="opus", dry_run=True)
+        by_model = self.dispatch_task(
+            repo, "mcp-model", executor="auto", model="opus", dry_run=True, ignore_override=True,
+        )
         self.assertEqual(by_model["route"]["executor"], "claude")
 
     def test_gate_review_uses_override_reviewer_unless_arg_given(self) -> None:
@@ -744,7 +760,7 @@ class McpOverrideTests(McpTestCase):
             )
 
         with mock.patch.object(mcp_server, "run_critic_review", side_effect=fake_critic) as critic:
-            self.call("pitloop_gate", {"task_id": "task-one", "run_review": True,
+            self.call("pitloop_gate", {"task_id": "task-one", "run_review": True, "ignore_override": True,
                                        "reviewer": "agy", "model": "gemini-explicit"})
         self.assertEqual(critic.call_args.kwargs["reviewer"], "agy")
         self.assertEqual(critic.call_args.kwargs["model"], "gemini-explicit")
@@ -754,7 +770,7 @@ class McpOverrideTests(McpTestCase):
         repo = self.make_repo()
         real = self.dispatch_task(repo, "mcp-real", executor="codex")
         self.assertEqual(real["task"]["model"], "gpt-6.1-sol")
-        other = self.dispatch_task(repo, "mcp-other", executor="claude")
+        other = self.dispatch_task(repo, "mcp-other", executor="claude", ignore_override=True)
         self.assertNotEqual(other["task"]["model"], "gpt-6.1-sol")
         explicit = self.dispatch_task(repo, "mcp-explicit", executor="codex", model="gpt-explicit")
         self.assertEqual(explicit["task"]["model"], "gpt-explicit")
