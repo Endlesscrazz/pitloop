@@ -415,11 +415,11 @@ class CP04ControlTests(MachineTestCase):
         self.machine.create_goal("g1", "Goal", now_iso=NOW)
 
     def test_stop_resume_versions_are_event_ids_and_idempotent(self):
-        stop = self.machine.stop_goal("g1", actor="shreyas", reason="pause intake")
+        stop = self.machine.stop_goal("g1", actor="operator", reason="pause intake")
         self.assertEqual((stop["changed"], stop["prev_version"]), (True, 0))
-        again = self.machine.stop_goal("g1", actor="shreyas")
+        again = self.machine.stop_goal("g1", actor="operator")
         self.assertEqual((again["changed"], again["control_version"]), (False, stop["control_version"]))
-        resume = self.machine.resume_goal("g1", actor="shreyas")
+        resume = self.machine.resume_goal("g1", actor="operator")
         self.assertTrue(resume["changed"])
         self.assertGreater(resume["control_version"], stop["control_version"])
         self.assertFalse(self.machine.resume_goal("g1")["changed"])

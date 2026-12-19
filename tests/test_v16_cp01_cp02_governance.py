@@ -99,7 +99,7 @@ class CP02AuthorizationTests(GovernanceTestCase):
     def record(self, **changes):
         arguments = dict(
             project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="one more review round approved",
+            extra_rounds=1, base_cap=2, actor="operator", reason="one more review round approved",
             expires_at="2026-12-16T00:00:00Z", decision_id="dec-9", auth_id="rra-1", now_utc=NOW,
         )
         arguments.update(changes)
@@ -181,12 +181,12 @@ class CP02CriticTests(GovernanceTestCase):
         ))
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="one more review round approved",
+            extra_rounds=1, base_cap=2, actor="operator", reason="one more review round approved",
             expires_at="2026-12-16T00:00:00Z", auth_id="rra-1", now_utc=NOW,
         )
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="time_extension",
-            extra_rounds=0, base_cap=2, actor="shreyas", reason="extra wall-clock time only",
+            extra_rounds=0, base_cap=2, actor="operator", reason="extra wall-clock time only",
             expires_at="2026-12-16T00:00:00Z", auth_id="time-1", now_utc=NOW,
         )
 
@@ -323,7 +323,7 @@ class _CliReviewCase(IsolatedTestCase):
     def authorize(self, **changes):
         arguments = dict(
             project="sample", task_id="candidate", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=1, actor="shreyas", reason="one more review round approved",
+            extra_rounds=1, base_cap=1, actor="operator", reason="one more review round approved",
             expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
             auth_id="rra-cli", decision_id="dec-cli",
         )
@@ -458,13 +458,13 @@ class CP02PreFlagDecisionTests(GovernanceTestCase):
         for auth_id, kind, extra in (("rra-1", "review_round_extension", 1), ("time-1", "time_extension", 0)):
             record_review_round_authorization(
                 self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind=kind, extra_rounds=extra,
-                base_cap=2, actor="shreyas", reason="recorded human decision", expires_at="2026-12-16T00:00:00Z",
+                base_cap=2, actor="operator", reason="recorded human decision", expires_at="2026-12-16T00:00:00Z",
                 auth_id=auth_id, now_utc=NOW,
             )
         self.conn.execute(
             "INSERT INTO review_round_authorizations (auth_id, project, task_id, attempt_id, scope_kind, extra_rounds, "
             "base_cap, actor, reason, expires_at, created_at) VALUES ('expired-1', 'pitloop', 't1', 1, "
-            "'review_round_extension', 1, 2, 'shreyas', 'old', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')"
+            "'review_round_extension', 1, 2, 'operator', 'old', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')"
         )
         self.conn.commit()
 
@@ -528,7 +528,7 @@ class CP02CriticPreFlagAndAttemptTests(GovernanceTestCase):
         ):
             record_review_round_authorization(
                 self.conn, project="pitloop", task_id="t1", attempt_id=attempt, scope_kind=kind,
-                extra_rounds=extra, base_cap=2, actor="shreyas", reason="recorded human decision",
+                extra_rounds=extra, base_cap=2, actor="operator", reason="recorded human decision",
                 expires_at="2026-12-16T00:00:00Z", auth_id=auth_id, now_utc=NOW,
             )
 
@@ -1505,7 +1505,7 @@ class McpGateGovernanceTests(_McpGateCase):
         try:
             record_review_round_authorization(
                 conn, project="demo-repo", task_id="task-one", attempt_id=1, scope_kind="review_round_extension",
-                extra_rounds=1, base_cap=1, actor="shreyas", reason="one more review round approved",
+                extra_rounds=1, base_cap=1, actor="operator", reason="one more review round approved",
                 expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), auth_id="rra-mcp",
             )
         finally:
@@ -1577,7 +1577,7 @@ def changes_for(files):
 def grant(db, **changes):
     arguments = dict(
         project="sample", task_id="candidate", attempt_id=1, scope_kind="review_round_extension", extra_rounds=1,
-        base_cap=2, actor="shreyas", reason="recorded human decision",
+        base_cap=2, actor="operator", reason="recorded human decision",
         expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
     )
     arguments.update(changes)
@@ -1623,7 +1623,7 @@ class R2DecisionTests(GovernanceTestCase):
         for auth_id, extra, base in (("rra-2", 2, 2), ("rra-zero", 1, 0)):
             record_review_round_authorization(
                 self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-                extra_rounds=extra, base_cap=base, actor="shreyas", reason="recorded human decision",
+                extra_rounds=extra, base_cap=base, actor="operator", reason="recorded human decision",
                 expires_at="2026-12-16T00:00:00Z", auth_id=auth_id, now_utc=NOW,
             )
 
@@ -1690,7 +1690,7 @@ class R2CriticTests(GovernanceTestCase):
         for auth_id, extra, base in (("rra-1", 1, 2), ("rra-zero", 1, 0)):
             record_review_round_authorization(
                 self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-                extra_rounds=extra, base_cap=base, actor="shreyas", reason="recorded human decision",
+                extra_rounds=extra, base_cap=base, actor="operator", reason="recorded human decision",
                 expires_at="2026-12-16T00:00:00Z", auth_id=auth_id, now_utc=NOW,
             )
 
@@ -2307,7 +2307,7 @@ class R1DirectCriticAuthorityTests(_R1HomeMixin, GovernanceTestCase):
         self.isolate_home()
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            extra_rounds=1, base_cap=2, actor="operator", reason="recorded human decision",
             expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
         )
 
@@ -2827,7 +2827,7 @@ class R3PublicFallbackAuthorityTests(_R1HomeMixin, GovernanceTestCase):
         self.isolate_home()
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            extra_rounds=1, base_cap=2, actor="operator", reason="recorded human decision",
             expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
         )
 
@@ -3453,7 +3453,7 @@ class R4PublicFallbackLiveTaskTests(_R1HomeMixin, GovernanceTestCase):
         self.isolate_home()
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            extra_rounds=1, base_cap=2, actor="operator", reason="recorded human decision",
             expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
         )
 
@@ -3999,7 +3999,7 @@ class R5ConsumeClaimExpiryTests(_R1HomeMixin, IsolatedTestCase):
         self.conn.executescript(SQLITE_DDL)
         record_review_round_authorization(
             self.conn, project="pitloop", task_id="t1", attempt_id=1, scope_kind="review_round_extension",
-            extra_rounds=1, base_cap=2, actor="shreyas", reason="recorded human decision",
+            extra_rounds=1, base_cap=2, actor="operator", reason="recorded human decision",
             expires_at="2026-12-15T13:00:00Z", auth_id="rra-1", now_utc=NOW,
         )
 

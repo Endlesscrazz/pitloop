@@ -973,7 +973,24 @@ class ReadmeHygieneTests(unittest.TestCase):
         text = self.section()
         for stale in ("Nothing reads them yet", "foundation only", "next packets", "do not trigger automatic"):
             self.assertNotIn(stale, text)
-        self.assertIsNone(re.search(r"\b(?:2a|2b|2c|1a|1b)\b", text))
+        import importlib.util as _ilu
+        import json as _json
+        import tempfile as _tempfile
+        spec = _ilu.spec_from_file_location(
+            "commit_msg_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "commit_msg_hygiene.py")
+        hygiene = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(hygiene)
+        with _tempfile.TemporaryDirectory() as hygiene_tmp:
+            env = {"HOME": hygiene_tmp}
+            self.assertIsNone(hygiene.load_hygiene_config(Path(hygiene_tmp) / "absent.json", env))
+            config_file = Path(hygiene_tmp) / "synthetic.json"
+            config_file.write_text(_json.dumps({"blocked_words": ["acme-corp"], "blocked_regexes": [r"\bpacket-label-\d+\b"]}), encoding="utf-8")
+            config = hygiene.load_hygiene_config(config_file, env)
+            for subject in (text,):
+                self.assertEqual(hygiene.scan_text(subject, None), [])
+                self.assertEqual(hygiene.scan_text(subject, config), [])
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\nacme-corp\n", config)), 1)
+                self.assertGreaterEqual(len(hygiene.scan_text(subject + "\npacket-label-7\n", config)), 1)
 
     def test_section_states_the_new_behavior_and_the_remaining_gaps(self) -> None:
         text = self.section()

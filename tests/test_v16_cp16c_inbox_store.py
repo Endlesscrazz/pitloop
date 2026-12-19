@@ -511,8 +511,8 @@ class FencedWriteTests(InboxTestCase):
                          [{"n": 1}])
 
     def test_outcome_after_the_deadline_matches_the_evidence(self):
-        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins" (replaces review #212 blocker 4
-        # and the deadline clause of review #215 blocker 1). Without an action, a passed deadline is
+        # Rule "receipt evidence wins" (replaces the earlier deadline handling).
+        # Without an action, a passed deadline is
         # `expired` only without a receipt; a receipted or acknowledged item is `ambiguous`. Evidence stays.
         for event, steps in (("a", 0), ("b", 1), ("c", 2)):
             self.put(event, ttl_sec=50)

@@ -1239,9 +1239,6 @@ class RequestedAtStateTests(unittest.TestCase):
             self.assertEqual((decision.action, decision.requested_at), ("trigger_clear", 500.0))
 
 
-_PERSONAL_TOKENS = ("shreyas", "harry", "energy4life", "e4l", "patil")
-
-
 class ZeroBloatHandoffTests(unittest.TestCase):
     CLAUSE = "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors"
 
@@ -1278,8 +1275,19 @@ class ZeroBloatHandoffTests(unittest.TestCase):
         ):
             self.assertIn(expected, reason)
         self.assertIn(".md", reason)  # target path present
-        for token in _PERSONAL_TOKENS:
-            self.assertNotIn(token, reason.lower())
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location(
+            "commit_msg_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "commit_msg_hygiene.py")
+        hygiene = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(hygiene)
+        env = {"HOME": str(self.root)}
+        self.assertIsNone(hygiene.load_hygiene_config(self.root / "absent.json", env))
+        self.assertEqual(hygiene.scan_text(reason, None), [])
+        config_file = self.root / "synthetic.json"
+        config_file.write_text(json.dumps({"blocked_words": ["acme-corp", "internal-tag-99"]}), encoding="utf-8")
+        config = hygiene.load_hygiene_config(config_file, env)
+        self.assertEqual(hygiene.scan_text(reason, config), [])
+        self.assertGreaterEqual(len(hygiene.scan_text(reason + "\nacme-corp\n", config)), 1)
 
     def test_nudge_and_banner_carry_wait_or_reattach_clause_with_zero_extras(self):
         prompts: list[str] = []

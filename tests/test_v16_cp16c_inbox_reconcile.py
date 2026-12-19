@@ -278,8 +278,8 @@ class CrashRecoveryTests(ReconcileTestCase):
         self.assertEqual(len(self.query("SELECT * FROM planner_delivery_actions")), 1)
 
     def test_deadline_after_receipt_or_ack_expires_and_keeps_the_evidence(self):
-        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It replaces review #212
-        # blocker 4: at the deadline a receipted or acknowledged claim without an action settles
+        # Rule "receipt evidence wins" (it replaces the earlier deadline handling): at the deadline a receipted or
+        # acknowledged claim without an action settles
         # `ambiguous`; only an unreceipted claim expires; a recorded action stays `acted`.
         unreceipted = self.put("unreceipted", ttl_sec=50)
         self.claimed()
@@ -455,8 +455,8 @@ class InheritedReceiptHistoryTests(ReconcileTestCase):
                          {released: "pending", failed: "failed"})
 
     def test_case_c_deadline_and_recorded_action_still_win(self):
-        # Owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It replaces the deadline
-        # clause of review #215 blocker 1: an inherited receipted row at its deadline is `ambiguous`;
+        # Rule "receipt evidence wins" (it replaces the earlier deadline handling):
+        # an inherited receipted row at its deadline is `ambiguous`;
         # only a row without receipt evidence expires; a recorded action still wins.
         receipted = self.inherit("c-receipted", max_attempts=2)
         expired = self.inherit("c-expired", max_attempts=2, source=None)
@@ -481,8 +481,8 @@ class InheritedReceiptHistoryTests(ReconcileTestCase):
         self.assertEqual(self.item(expired), ("expired", "deadline_expired", False))
         self.assertIsNone(self.inbox.claim(**SERVER_A))
 
-    # F2 owner ruling, Shreyas 2026-12-17T19:37Z: "receipt evidence wins". It deliberately replaces
-    # Codex review #212 blocker 4 and the deadline clause of review #215 blocker 1: a receipted
+    # Rule "receipt evidence wins". It deliberately replaces the earlier deadline handling:
+    # a receipted
     # lapsed claim without a recorded action settles `ambiguous` the same way before and after
     # `expires_at`; only an unreceipted item settles `expired` at the deadline.
     RECEIPTED = ("received", "acked", "inherited")
