@@ -121,6 +121,18 @@ class StandaloneTests(HygieneTestCase):
         self.assertEqual(hygiene.resolve_config_path(None, {"HOME": str(self.home)}),
                          self.home / ".config" / "pitloop" / "hygiene-blocklist.json")
 
+    def test_empty_explicit_config_fails_closed(self) -> None:
+        self.write_config({"blocked_words": [WORD]})
+        for blank in ("", "   "):
+            with self.subTest(blank=repr(blank)):
+                with self.assertRaises(ValueError):
+                    hygiene.load_hygiene_config(blank, self.env)
+                message = self.tmp / "msg.txt"
+                message.write_text("plain message\n", encoding="utf-8")
+                result = self.run_cli("--config", blank, str(message))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("config error", result.stderr)
+
     def test_default_home_path_is_used_when_no_override(self) -> None:
         default = self.home / ".config" / "pitloop" / "hygiene-blocklist.json"
         default.parent.mkdir(parents=True)

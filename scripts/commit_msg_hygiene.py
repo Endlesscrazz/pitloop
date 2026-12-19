@@ -63,7 +63,9 @@ def _normalize_rel(path_text: str) -> str:
 def resolve_config_path(config_path: str | os.PathLike[str] | None = None,
                         env: Mapping[str, str] | None = None) -> Path:
     """Explicit path, then PITLOOP_HYGIENE_CONFIG, then the default under the home directory."""
-    if config_path is not None and str(config_path) != "":
+    if config_path is not None:
+        if not os.fspath(config_path).strip():
+            raise ValueError("explicit config path must not be empty or whitespace")
         return Path(config_path)
     environment = os.environ if env is None else env
     from_env = (environment.get(CONFIG_ENV_VAR) or "").strip()
