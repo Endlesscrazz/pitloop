@@ -37,6 +37,7 @@ from ocx import backends, cli
 from ocx.active_override import ActiveOverride
 from ocx.backends import BackendError, SubprocessBackend
 from ocx.budgets import BudgetExceededError
+from ocx.contracts import build_contract
 from ocx.failover_cooldown import derive_failover_chain, load_active_cooldowns
 from ocx.governance import confirm_launch_claim
 from ocx.loop_engine import _QUOTA_RE
@@ -86,8 +87,20 @@ if run.get("commit"):
     subprocess.run(["git", "commit", "-q", "-m", "work " + model], check=True)
 for cmd in run.get("git", []):
     subprocess.run(["git"] + cmd, check=True)
+if run.get("hook"):
+    # A real Claude-style hook, classified and applied by the real hook code against the real database.
+    from ocx.hooks import process_hook_stdin
+    process_hook_stdin(json.dumps(run["hook"]), env=dict(os.environ))
+if run.get("transition"):
+    # A planner or user state change made through the real state machine while the worker runs.
+    from ocx.state_machine import TaskStateMachine
+    def _setting(name):
+        return os.environ.get("PITLOOP_" + name) or os.environ.get("OCX_" + name)
+    spec = run["transition"]
+    TaskStateMachine(db_path=_setting("DB_PATH"), state_path=_setting("STATE_PATH")).transition_task(
+        _setting("PROJECT"), _setting("TASK_ID"), spec["to"], source=spec["source"], reason="planner change")
 if run.get("background_child"):
-    bg = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    bg = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(__BG_HOLD_SEC__)"])
     open(os.path.join(d, model + ".bgpid." + str(n)), "w").write(str(bg.pid))
 if run.get("bulk_kb"):
     line = "x" * 99 + "\n"
@@ -107,9 +120,19 @@ if run.get("sigint"):
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGINT)
     import time
-    time.sleep(30)
+    time.sleep(__SIGINT_HOLD_SEC__)
 sys.exit(run.get("exit", 0))
 """
+
+def render_driver(behav: Any) -> str:
+    """The worker driver with its behaviour directory and its hold times filled in from the capture timers."""
+    longest = max(CAPTURE_TIMERS.values())
+    return (
+        DRIVER.replace("__BEHAV__", repr(str(behav)))
+        .replace("__BG_HOLD_SEC__", repr(longest * 30.0))
+        .replace("__SIGINT_HOLD_SEC__", repr(longest * 15.0))
+    )
+
 
 def setUpModule() -> None:
     base.setUpModule()
@@ -129,7 +152,7 @@ class HeadlessCase(base.CooldownCase):
     def new_server(self):
         self.behav = self.tmp / "behav"
         self.behav.mkdir(exist_ok=True)
-        driver = DRIVER.replace("__BEHAV__", repr(str(self.behav)))
+        driver = render_driver(self.behav)
         self.config_payload = {
             "harnesses": {name: _driver_tool(spec, driver) for name, spec in base.HARNESSES.items()
                           if self.tools is None or name in self.tools},
@@ -397,11 +420,12 @@ class RelaunchGuardTests(HeadlessCase):
         real = cli._authorize_direct_worker
         calls: list[int] = []
 
-        def refuse_second(machine, task, cfg, plan, *, actor, live_worker_check=True):
+        def refuse_second(machine, task, cfg, plan, *, actor, live_worker_check=True, issued_task_state=None):
             calls.append(1)
             if len(calls) >= 2:
                 raise cli.GovernanceError("goal_stopped", "the goal was stopped before the replacement")
-            return real(machine, task, cfg, plan, actor=actor, live_worker_check=live_worker_check)
+            return real(machine, task, cfg, plan, actor=actor, live_worker_check=live_worker_check,
+                        issued_task_state=issued_task_state)
 
         with mock.patch.object(cli, "_authorize_direct_worker", side_effect=refuse_second):
             code, out, err = self.run_wait("claimstop")
@@ -739,7 +763,7 @@ class RealChildProcessTests(HeadlessCase):
         self.bin_dir = bin_dir
         driver_file = bin_dir / "driver.py"
         driver_file.write_text(
-            DRIVER.replace("__BEHAV__", repr(str(self.tmp / "behav"))),
+            render_driver(self.tmp / "behav"),
             encoding="utf-8",
         )
         for name in base.HARNESSES:
@@ -1120,11 +1144,12 @@ class ConcurrentOwnerTests(HeadlessCase):
         real = cli._authorize_direct_worker
         calls: list[int] = []
 
-        def refuse_second(machine, task, cfg, plan, *, actor, live_worker_check=True):
+        def refuse_second(machine, task, cfg, plan, *, actor, live_worker_check=True, issued_task_state=None):
             calls.append(1)
             if len(calls) >= 2:
                 raise cli.GovernanceError("goal_stopped", "the goal was stopped before the replacement")
-            return real(machine, task, cfg, plan, actor=actor, live_worker_check=live_worker_check)
+            return real(machine, task, cfg, plan, actor=actor, live_worker_check=live_worker_check,
+                        issued_task_state=issued_task_state)
 
         with mock.patch.object(cli, "_authorize_direct_worker", side_effect=refuse_second):
             code, out, err = self.run_wait("not-owned")
@@ -1192,6 +1217,253 @@ class PostExitDrainTests(HeadlessCase):
         self.assertNotIn("failover", data)
         self.assertEqual(self.families(), {})
         self.assertEqual(self.count("tool-b"), 0)
+
+
+class WorkerHookTests(HeadlessCase):
+    """A real worker hook may move the task before launch() returns; the run reconciles it, never refuses it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT / "src")})  # the worker imports the real hooks
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def stop() -> dict[str, Any]:
+        return {"hook_event_name": "Stop"}
+
+    @staticmethod
+    def session_end(reason: str) -> dict[str, Any]:
+        return {"hook_event_name": "SessionEnd", "reason": reason}
+
+    def reset(self, *tools: str) -> None:
+        for tool in tools:
+            (self.behav / f"{base.MODELS[tool]}.count").unlink(missing_ok=True)
+        self.cooldown_path.unlink(missing_ok=True)
+
+    def sources(self, task_id: str) -> list[str]:
+        return self.events(task_id)
+
+    def assert_clean_replacement(self, task_id: str, code: int, out: str, err: str) -> dict[str, Any]:
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["task"]["state"], "ready_to_merge")
+        self.assertEqual((data["task"]["executor"], data["task"]["model"]), ("tool-b", "tool-b-model"))
+        self.assertEqual(data["exit_code"], 0)
+        self.assertNotIn("refused_reason", data)
+        self.assertNotIn("parked_reason", data)
+        self.assertEqual(data["failover"]["to_executor"], "tool-b")
+        self.assertIn("claude_hook", self.sources(task_id))  # the real hook really ran
+        self.assertEqual(self.author(task_id), ("tool-b", "tool-b-model"))
+        self.assertEqual(self.task_row(task_id)["review_rounds"], 0)
+        return data
+
+    def test_a_replacements_real_stop_hook_before_launch_returns_keeps_the_clean_exit(self) -> None:
+        self.two_worker_task("hook-stop", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "hook": self.stop(), "stdout": "done\n"})
+        code, out, err = self.run_wait("hook-stop")
+        self.assert_clean_replacement("hook-stop", code, out, err)
+
+    def test_a_replacements_real_session_end_hook_keeps_the_clean_exit(self) -> None:
+        self.two_worker_task("hook-end", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "hook": self.session_end("other"), "stdout": "done\n"})
+        code, out, err = self.run_wait("hook-end")
+        self.assert_clean_replacement("hook-end", code, out, err)
+
+    def test_a_first_workers_real_stop_hook_keeps_the_clean_exit(self) -> None:
+        self.cut("hook-first", "tool-a")
+        self.behave("tool-a", {"commit": ["src/app.py", "VALUE = 1\n"], "hook": self.stop()})
+        code, out, err = self.run_wait("hook-first")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual((data["task"]["state"], data["task"]["executor"]), ("ready_to_merge", "tool-a"))
+        self.assertNotIn("refused_reason", data)
+        self.assertIn("claude_hook", self.sources("hook-first"))
+
+    def test_an_error_hook_on_a_quota_exit_still_switches_to_a_third_tool(self) -> None:
+        for reason in ("error", "crash"):
+            with self.subTest(reason=reason):
+                task_id = f"hook-{reason}"
+                self.reset("tool-a", "tool-b", "tool-c")
+                self.two_worker_task(task_id)
+                self.behave("tool-b", {"commit": ["src/second.py", "VALUE = 2\n"], "stderr": QUOTA + "\n", "exit": 1,
+                                       "hook": self.session_end(reason)})
+                self.behave("tool-c", {"commit": ["src/third.py", "VALUE = 3\n"], "stdout": "third done\n"})
+                code, out, err = self.run_wait(task_id)
+                self.assertEqual(code, 0, err)
+                data = json.loads(out)
+                self.assertEqual(data["task"]["state"], "ready_to_merge")
+                self.assertEqual((data["task"]["executor"], data["task"]["model"]), ("tool-c", "tool-c-model"))
+                self.assertNotIn("refused_reason", data)
+                self.assertEqual([f["to_executor"] for f in data["failovers"]], ["tool-b", "tool-c"])
+                self.assertEqual({"fam-a", "fam-b"}, set(self.families()))
+                self.assertTrue(all(entry.source == "automatic" for entry in self.families().values()))
+                self.assertEqual((self.count("tool-a"), self.count("tool-b"), self.count("tool-c")), (1, 1, 1))
+                self.assertIn("claude_hook", self.sources(task_id))
+                self.assertEqual(self.author(task_id), ("tool-c", "tool-c-model"))
+
+    def test_an_error_hook_on_a_quota_exit_with_no_replacement_left_parks_cleanly(self) -> None:
+        self.defaults = {"failover_executors": ["tool-b"], "failover_cooldown_sec": 900}
+        self.server = self.new_server()
+        self.two_worker_task("hook-park")
+        self.behave("tool-b", {"commit": ["src/second.py", "VALUE = 2\n"], "stderr": QUOTA + "\n", "exit": 1,
+                               "hook": self.session_end("error")})
+        code, out, err = self.run_wait("hook-park")
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertEqual(data["task"]["state"], "needs_you")
+        self.assertIn("parked_reason", data)
+        self.assertNotIn("refused_reason", data)
+        self.assertIn("pitloop cooldown clear", err)
+        self.assertEqual({"fam-a", "fam-b"}, set(self.families()))
+        self.assertEqual(self.task_row("hook-park")["state"], "needs_you")
+
+    def test_a_planner_or_cli_change_during_the_replacement_is_still_refused(self) -> None:
+        for planner_state in ("held", "needs_you", "failed", "ready_to_merge"):
+            with self.subTest(state=planner_state):
+                task_id = f"planner-{planner_state.replace('_', '-')}"
+                self.reset("tool-a", "tool-b", "tool-c")
+                self.two_worker_task(task_id, second={
+                    "commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n",
+                    "transition": {"to": planner_state, "source": "cli"}})
+                code, out, err = self.run_wait(task_id)
+                self.assertEqual(code, 1, err)
+                data = json.loads(out)
+                self.assertIn("refused_reason", data)
+                self.assertNotIn("parked_reason", data)
+                self.assertEqual(data["task"]["state"], planner_state)  # the planner's state stays exactly as set
+                self.assertEqual(self.task_row(task_id)["state"], planner_state)
+                self.assertEqual(self.count("tool-c"), 0)
+
+    def test_a_planner_failure_on_a_quota_exit_is_not_mistaken_for_a_hook(self) -> None:
+        self.two_worker_task("planner-quota", second={
+            "commit": ["src/second.py", "VALUE = 2\n"], "stderr": QUOTA + "\n", "exit": 1,
+            "transition": {"to": "failed", "source": "cli"}})
+        self.behave("tool-c", {"commit": ["src/third.py", "VALUE = 3\n"]})
+        code, out, err = self.run_wait("planner-quota")
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertIn("refused_reason", data)
+        self.assertEqual(data["task"]["state"], "failed")
+        self.assertEqual(self.count("tool-c"), 0)  # no third worker was started for a planner-owned task
+
+
+class ReplacementIdentityTests(HeadlessCase):
+    """The replacement belongs to the attempt and contract the first worker ran under; nothing else."""
+
+    def recut(self, task_id: str) -> None:
+        project = self.task_row(task_id)["project"]
+        with cli._open_machine(self.db, self.state) as machine:
+            task = machine.get_task(project, task_id)
+            machine.transition_task(project, task_id, "archived", source="test:recut")
+            machine.create_task(build_contract(
+                task_id=task_id, project=project, repo_root=task.repo_root, goal=task.goal, base_ref=task.base_ref,
+                base_sha=task.base_sha, branch=task.branch, worktree=task.worktree,
+                acceptance_cmd=task.acceptance_cmd, allowed_paths=task.allowed_paths, tier=task.tier,
+                executor="tool-a", model=task.model,
+            ))
+
+    def amend(self, task_id: str) -> None:
+        project = self.task_row(task_id)["project"]
+        with cli._open_machine(self.db, self.state) as machine:
+            machine.update_task_contract(
+                project, task_id, allowed_paths=("src/", "docs/"), source="test:amend", audit_note="widen the scope",
+            )
+
+    def change_once(self, action: Any, target: str) -> Any:
+        """Run action(task_id) once, right after the first worker exits and before the replacement is prepared."""
+        real = getattr(cli, target)
+        done: list[int] = []
+
+        def wrapper(*args, **kwargs):
+            if not done:
+                done.append(1)
+                action()
+            return real(*args, **kwargs)
+
+        return mock.patch.object(cli, target, side_effect=wrapper)
+
+    def claim_count(self, task_id: str, attempt: int | None = None) -> int:
+        query, params = "SELECT COUNT(*) FROM launch_claims WHERE task_id = ?", [task_id]
+        if attempt is not None:
+            query, params = query + " AND attempt_id = ?", [task_id, attempt]
+        return self.rows(query, tuple(params))[0][0]
+
+    def assert_refused_without_launch(self, task_id: str, code: int, out: str, err: str) -> dict[str, Any]:
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertIn("refused_reason", data)
+        self.assertNotIn("parked_reason", data)
+        self.assertNotIn("executor switch", err)
+        self.assertNotIn("failover", data)
+        self.assertEqual((self.count("tool-a"), self.count("tool-b")), (1, 0))  # no second worker process
+        return data
+
+    def test_a_recut_after_the_first_exit_launches_nothing_for_the_new_attempt(self) -> None:
+        self.two_worker_task("recut")
+        with self.change_once(lambda: self.recut("recut"), "_select_run_failover_replacement"):
+            code, out, err = self.run_wait("recut")
+        data = self.assert_refused_without_launch("recut", code, out, err)
+        row = self.task_row("recut")
+        self.assertEqual((row["attempt_id"], row["state"]), (2, "queued"))  # attempt 2 untouched
+        self.assertEqual(self.claim_count("recut", 2), 0)  # no launch claim for the new attempt
+        self.assertEqual(self.claim_count("recut", 1), 1)
+        self.assertEqual(data["task"]["attempt_id"], 2)
+        self.assertEqual(self.events("recut").count("run:failover"), 0)
+
+    def test_an_amended_contract_after_the_first_exit_launches_nothing(self) -> None:
+        self.two_worker_task("amend")
+        before: dict[str, Any] = {}
+
+        def amend_now() -> None:
+            self.amend("amend")
+            before.update(self.task_row("amend"))
+
+        with self.change_once(amend_now, "_select_run_failover_replacement"):
+            code, out, err = self.run_wait("amend")
+        self.assert_refused_without_launch("amend", code, out, err)
+        row = self.task_row("amend")
+        self.assertEqual(json.loads(row["allowed_paths_json"]), ["src/", "docs/"])  # the amendment stands
+        self.assertEqual((row["state"], row["attempt_id"]), (before["state"], before["attempt_id"]))
+        self.assertEqual(self.claim_count("amend"), 1)
+
+    def test_a_recut_right_at_the_claim_boundary_starts_no_process(self) -> None:
+        self.two_worker_task("recut-claim")
+        calls: list[int] = []
+        real = cli.authorize_direct_launch
+
+        def recut_at_second_claim(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # the replacement's claim; the first worker's was call one
+                self.recut("recut-claim")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(cli, "authorize_direct_launch", side_effect=recut_at_second_claim):
+            code, out, err = self.run_wait("recut-claim")
+        self.assert_refused_without_launch("recut-claim", code, out, err)
+        row = self.task_row("recut-claim")
+        self.assertEqual((row["attempt_id"], row["state"]), (2, "queued"))
+        self.assertEqual(self.claim_count("recut-claim", 2), 0)
+
+    def test_an_amendment_right_at_the_claim_boundary_starts_no_process_and_parks_nothing(self) -> None:
+        self.two_worker_task("amend-claim")
+        calls: list[int] = []
+        real = cli.authorize_direct_launch
+        seen: dict[str, Any] = {}
+
+        def amend_at_second_claim(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                self.amend("amend-claim")
+                seen.update(self.task_row("amend-claim"))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(cli, "authorize_direct_launch", side_effect=amend_at_second_claim):
+            code, out, err = self.run_wait("amend-claim")
+        self.assert_refused_without_launch("amend-claim", code, out, err)
+        row = self.task_row("amend-claim")
+        self.assertEqual(json.loads(row["allowed_paths_json"]), ["src/", "docs/"])
+        self.assertEqual(row["state"], seen["state"])  # not parked, not failed: the amended task is left alone
 
 
 class PublicHygieneTests(unittest.TestCase):
@@ -1366,6 +1638,59 @@ class NoHardcodedStallTimeTests(unittest.TestCase):
                         if re.search(r"delay|stall|sleep|timeout|sec", arg.arg):
                             self.assertFalse(self.numeric_literal(default), (klass.name, arg.arg, node.lineno))
         self.assertGreaterEqual(checked, 3)  # the sink's sleep, its construction, and the poll/hold sleeps
+
+
+    @staticmethod
+    def sleep_literals(code: str) -> list[int]:
+        """Line numbers of sleep(<number literal>) calls in a script (itself, or a script it passes to -c)."""
+        found: list[int] = []
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if name == "sleep" and any(
+                isinstance(a, ast.Constant) and isinstance(a.value, (int, float)) for a in node.args
+            ):
+                found.append(node.lineno)
+            if name in ("Popen", "run"):
+                for arg in node.args:
+                    if isinstance(arg, (ast.List, ast.Tuple)):
+                        items = arg.elts
+                        for flag, script in zip(items, items[1:]):
+                            if (isinstance(flag, ast.Constant) and flag.value == "-c"
+                                    and isinstance(script, ast.Constant) and isinstance(script.value, str)):
+                                found.extend(NoHardcodedStallTimeTests.sleep_literals(script.value))
+        return found
+
+    def test_the_embedded_worker_driver_and_its_descendant_scripts_use_no_number_literal_sleep(self) -> None:
+        rendered = render_driver(self.tmp_dir())
+        self.assertEqual(self.sleep_literals(DRIVER.replace("__BEHAV__", "''")), [], "DRIVER source")
+        self.assertNotIn("__", rendered.replace("__BEHAV__", "").replace("__name__", ""))  # every placeholder was filled
+        # The hold times come from the capture timers, never from a number in the script.
+        self.assertIn("__BG_HOLD_SEC__", DRIVER)
+        self.assertIn("__SIGINT_HOLD_SEC__", DRIVER)
+        self.assertNotRegex(DRIVER, r"sleep\(\s*\d")
+        longest = max(CAPTURE_TIMERS.values())
+        self.assertIn(f"sleep({longest * 30.0!r})", rendered)
+        self.assertIn(f"sleep({longest * 15.0!r})", rendered)
+
+    def test_every_script_string_in_this_file_that_sleeps_uses_no_number_literal(self) -> None:
+        tree = self.tree()
+        checked = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and "sleep(" in node.value:
+                try:
+                    ast.parse(node.value.replace("__BEHAV__", "''"))
+                except SyntaxError:
+                    continue  # a message or a template, not a script
+                checked += 1
+                self.assertEqual(self.sleep_literals(node.value.replace("__BEHAV__", "''")), [], node.lineno)
+        self.assertGreaterEqual(checked, 1)
+
+    @staticmethod
+    def tmp_dir() -> str:
+        return "/nonexistent"
 
     def test_the_delayed_consumer_stall_is_derived_from_the_capture_timers(self) -> None:
         source = Path(__file__).read_text(encoding="utf-8")
