@@ -1096,8 +1096,9 @@ class SubprocessBackend(RuntimeBackend):
         A live sink that is too slow to drain the post-exit backlog inside `forward_flush_timeout` loses the
         rest of the unforwarded screen output when that timeout expires, as a stalled sink does; the
         capture and the exit code stay complete.
-        A worker that floods more than `max_capture_bytes` before a stalled sink is released is held by
-        back-pressure, not buffered, so a sink that never drains can keep a heavy writer from exiting.
+        A worker that floods more than `max_forward_queue_bytes` (rounded up to 8192-byte chunks) plus the OS
+        pipe buffer before a stalled sink is released is held by back-pressure, not buffered, so a sink that
+        never drains can keep a heavy writer from exiting.
 
         Descendant flood and tail contract: a worker and its descendants share the same pipe, so a
         descendant that writes more than `max_capture_bytes` can displace earlier worker lines from the
