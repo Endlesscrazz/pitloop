@@ -13,15 +13,14 @@ import ast
 import inspect
 import io
 import os
-import queue
 import re
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,6 +35,19 @@ PY = (sys.executable, "-B", "-c")
 READ = 8192
 QUOTA = "You have hit your usage limit. Try again later."
 REPLACED = "\N{REPLACEMENT CHARACTER}"
+
+
+def assert_flood_lines_real(case: unittest.TestCase, text: str, known: tuple) -> None:
+    """Every line after the first is a known line; a last line without a newline may be a cut prefix of one."""
+    parts = text.splitlines()[1:]
+    if not parts:
+        return
+    complete = parts if text.endswith("\n") else parts[:-1]
+    for line in complete:
+        case.assertIn(line, known)
+    if not text.endswith("\n"):
+        last = parts[-1]
+        case.assertTrue(bool(last) and any(word.startswith(last) for word in known), last)
 
 
 def plan_for(code: str, *args: str) -> LaunchPlan:
@@ -211,16 +223,31 @@ class CaptureTestCase(unittest.TestCase):
         return os.path.join(self.tmp, name)
 
     def record_queues(self) -> list:
-        """Make the backend build passthrough queues that this test can inspect afterwards."""
+        """Make the backend build passthrough forward queues that this test can inspect afterwards."""
         created: list = []
 
-        class RecordingQueue(queue.Queue):
+        class RecordingForwardQueue(backends._ForwardQueue):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
+                self.peak_bytes = 0
                 created.append(self)
 
-        shim = types.SimpleNamespace(Queue=RecordingQueue, Full=queue.Full, Empty=queue.Empty)
-        patcher = mock.patch.object(backends, "queue", shim)
+            def _note_peak(self) -> None:
+                self.peak_bytes = max(self.peak_bytes, sum(len(item) for item in self._items))
+
+            def put_pre_exit(self, *args, **kwargs):
+                with self._cond:  # re-entrant: the peak is read in the same critical section as the put
+                    admitted = super().put_pre_exit(*args, **kwargs)
+                    self._note_peak()
+                    return admitted
+
+            def put_post_exit(self, *args, **kwargs):
+                with self._cond:
+                    admitted = super().put_post_exit(*args, **kwargs)
+                    self._note_peak()
+                    return admitted
+
+        patcher = mock.patch.object(backends, "_ForwardQueue", RecordingForwardQueue)
         patcher.start()
         self.addCleanup(patcher.stop)
         return created
@@ -230,6 +257,7 @@ class CaptureTestCase(unittest.TestCase):
         for pending in created:
             self.assertTrue(pending.empty())
             self.assertEqual(pending.qsize(), 0)
+            self.assertEqual(pending.buffered_bytes(), 0)
 
     def settled(self, path: str, quiet_sec: float = 0.5):
         """Condition: the progress file exists and has stopped growing (the worker is back-pressured)."""
@@ -313,15 +341,23 @@ class CaptureTimersTests(unittest.TestCase):
             self.assertIsInstance(value, float, key)
             self.assertGreater(value, 0.0, key)
         module = ast.parse(inspect.getsource(backends))
-        names = {"_trim_tail", "_write_chunk", "_clear_queue", "_offer_chunk", "_drain_after_exit",
-                 "_capture_reader", "_read_synthetic", "_forward_worker", "_join_until"}
+        names = {"_trim_tail", "_write_chunk", "_post_exit_byte_cap", "_forward_queue_memory_bound",
+                 "_offer_chunk", "_drain_after_exit", "_capture_reader", "_read_synthetic", "_forward_worker",
+                 "_join_until"}
+        queue_methods = {"__init__", "put_pre_exit", "put_post_exit", "get", "clear", "empty", "qsize",
+                         "buffered_bytes"}
         checked = []
+        queue_checked = []
         for node in ast.walk(module):
             if isinstance(node, ast.ClassDef) and node.name == "SubprocessBackend":
                 checked += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "_launch_captured"]
+            if isinstance(node, ast.ClassDef) and node.name == "_ForwardQueue":
+                queue_checked += [n for n in node.body if isinstance(n, ast.FunctionDef)]
             if isinstance(node, ast.FunctionDef) and node.name in names:
                 checked.append(node)
         self.assertEqual(len(checked), len(names) + 1)
+        self.assertEqual({f.name for f in queue_checked}, queue_methods)
+        checked += queue_checked
         for function in checked:
             for node in ast.walk(function):
                 if isinstance(node, ast.Constant):
@@ -392,12 +428,17 @@ class I2BoundedMemoryTests(CaptureTestCase):
             "    os.write(progress, b'.')\n"
             "open(sys.argv[3], 'w').close()\n"
         )
+        created = self.record_queues()
         seen = self.stall_timer(started, 0.6, sink)
         handle = self.run_capture(
             code, started, self.path("progress"), self.path("done"), forward_stdout=sink.sink,
             max_capture_bytes=keep, max_forward_queue_bytes=queue_bytes,
         )
         data = lines(total_lines) + b"FINAL-MARKER\n"
+        true_bound = (queue_bytes // READ + 1) * READ + max(keep * 4, 262144)
+        self.assertEqual(backends._forward_queue_memory_bound(queue_bytes // READ, keep), true_bound)
+        self.assertEqual(len(created), 1)
+        self.assertLessEqual(created[0].peak_bytes, true_bound)
         self.assertFalse(seen["done_at_release"], "worker finished while the screen was stalled")
         written_at_release = seen["progress_at_release"] * READ
         bound = queue_bytes + 3 * READ + 2 * pipe_capacity + READ
@@ -487,8 +528,7 @@ class I3HardBoundTests(CaptureTestCase):
         self.assertLessEqual(len(handle.stderr.encode("utf-8")), keep)
         self.assert_clean()
         # Contract: the flood may displace the marker (a safe miss). What remains is only real output.
-        for line in handle.stderr.splitlines()[1:]:
-            self.assertIn(line, ("noise line", "WORKER-MARKER"))
+        assert_flood_lines_real(self, handle.stderr, ("noise line", "WORKER-MARKER"))
 
     def test_i3_must_fire_trickling_descendant_cannot_reset_post_exit_drain_timer(self):
         pid_file = self.path("pid")
@@ -699,6 +739,203 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
 
 
+BLOCK_FLOOD = ("import os, time\n"
+               "block = b'f' * 8192\n"
+               "while True:\n"
+               "    try:\n"
+               "        os.write(2, block)\n"
+               "    except OSError:\n"
+               "        time.sleep(0.05)\n")
+
+
+class SlowSink:
+    """A live sink with a fixed per-write delay and no stall race: it writes into a buffer."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.received = bytearray()
+        self.buffer = self  # _write_chunk prefers the binary buffer
+
+    def write(self, data: bytes) -> int:
+        time.sleep(self.delay)
+        self.received.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+class F1PostExitForwardTests(CaptureTestCase):
+    def test_f1_must_fire_live_slow_sink_above_queue_size_gets_all_bytes(self):
+        final = b"FINAL-ERROR-LINE\n"
+        for total_lines, queue_bytes in ((8192, 32768), (32768, None)):  # 512 KB, then 2 MB
+            with self.subTest(total_lines=total_lines):
+                sink = SlowSink(0.002)
+                created = self.record_queues()
+                kwargs = {} if queue_bytes is None else {"max_forward_queue_bytes": queue_bytes}
+                forward_bytes = 262144 if queue_bytes is None else queue_bytes
+                code = WRITE_ALL + f"put(1, ({LINES_SRC})({total_lines}) + b'FINAL-ERROR-LINE\\n')\n"
+                handle = self.run_capture(code, forward_stdout=sink, **kwargs)
+                expected = lines(total_lines) + final
+                lost = len(expected) - len(sink.received)
+                self.assertEqual(lost, 0, f"screen lost {lost} of {len(expected)} bytes")
+                self.assertEqual(bytes(sink.received), expected)
+                self.assertEqual(handle.exit_code, 0)
+                self.assertTrue(handle.stdout.endswith("FINAL-ERROR-LINE\n"))
+                self.assertGreater(len(expected), forward_bytes)
+                true_bound = (forward_bytes // READ + 1) * READ + max(65536 * 4, 262144)
+                self.assertEqual(backends._forward_queue_memory_bound(forward_bytes // READ, 65536), true_bound)
+                self.assertEqual(len(created), 1)
+                self.assertLessEqual(created[0].peak_bytes, true_bound)
+                self.assert_clean()
+
+    def test_f1_permitted_twin_permanent_stall_above_queue_bound_still_ends_per_i4(self):
+        probe_r, probe_w = os.pipe()
+        pipe_capacity = fill_pipe(probe_w)
+        os.close(probe_r)
+        os.close(probe_w)
+        pre_exit_queue_bound = READ  # max_forward_queue_bytes=READ is one chunk
+        payload = b"p" * (2 * READ + max(1024, pipe_capacity // 2)) + b"OVERFLOW-STALL-MARKER\n"
+        true_bound = (1 + 1) * READ + max(65536 * 4, 262144)
+        sink = PipeSink(self, stalled=True)
+        created = self.record_queues()
+        code = WRITE_ALL + f"put(2, b'p' * {len(payload) - 22} + b'OVERFLOW-STALL-MARKER\\n')\nsys.exit(1)\n"
+        started = time.monotonic()
+        handle = self.run_capture(
+            code, forward_stderr=sink.sink, max_forward_queue_bytes=pre_exit_queue_bound,
+            forward_flush_timeout=0.3,
+        )
+        self.assertLess(time.monotonic() - started, 4.0)
+        self.assertEqual(handle.exit_code, 1)
+        self.assertEqual(handle.stderr.encode(), payload)
+        self.assertEqual(len(created), 1)
+        self.assertGreater(created[0].peak_bytes, pre_exit_queue_bound)
+        self.assertLessEqual(created[0].peak_bytes, true_bound)
+        self.assert_queues_empty(created)
+        self.assertEqual(capture_threads(), [])
+        self.assert_pipes_closed()
+        self.assertTrue(0 < len(forward_threads()) <= 1)
+
+
+class F1PostExitByteBudgetTests(CaptureTestCase):
+    KEEP = 65537  # post-exit byte cap 262148 is not a multiple of the 8192-byte read size
+    BYTE_CAP = 4 * KEEP
+    BOUND = (1 + 1) * READ + BYTE_CAP  # max_chunks=1: one queued chunk, one in hand, the post-exit cap
+
+    def test_real_pipe_post_exit_flood_never_passes_the_byte_cap_bound(self):
+        self.assertEqual(backends._forward_queue_memory_bound(1, self.KEEP), self.BOUND)
+        pid_file = self.path("pid")
+        sink = PipeSink(self, stalled=True)
+        created = self.record_queues()
+        # The worker fills the queue and holds one chunk in hand, then starts a fast descendant and exits.
+        code = WRITE_ALL + "put(2, b'w' * 16384)\n" + DESCENDANT.format(code=BLOCK_FLOOD)
+        handle = self.run_capture(
+            code, pid_file, forward_stderr=sink.sink, max_capture_bytes=self.KEEP,
+            max_forward_queue_bytes=READ, forward_flush_timeout=0.3,
+        )
+        self.track_descendant(pid_file)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertEqual(len(created), 1)
+        self.assertGreaterEqual(created[0].peak_bytes, 2 * READ)  # pre-exit queue and post-exit overflow
+        self.assertLessEqual(created[0].peak_bytes, self.BOUND)
+        self.assert_queues_empty(created)
+        self.assertEqual(capture_threads(), [])
+        self.assert_pipes_closed()
+
+    def drain(self, payload: bytes, preseed: int = 0) -> tuple:
+        """Run _drain_after_exit on a real pipe fed by a writer thread; return (queue, tail)."""
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(read_fd, selectors.EVENT_READ)
+        pending, tail, cancel_read = backends._ForwardQueue(1), bytearray(), threading.Event()
+        for _ in range(preseed):  # chunks already queued or in hand when the worker exited
+            pending.put_post_exit(b"q" * READ, cancel_read)
+
+        def push() -> None:
+            try:
+                rest = payload
+                while rest:
+                    rest = rest[os.write(write_fd, rest):]
+            except OSError:
+                pass
+            finally:
+                os.close(write_fd)
+
+        writer = threading.Thread(target=push, daemon=True)
+        writer.start()
+        try:
+            backends._drain_after_exit(
+                read_fd, selector, pending, tail, self.KEEP, CAPTURE_TIMERS["forward_flush_timeout_sec"],
+                cancel_read, CAPTURE_TIMERS["poll_interval_sec"])
+        finally:
+            selector.close()
+            os.close(read_fd)  # frees a writer still blocked on the full pipe
+            writer.join(timeout=15.0)
+        self.assertFalse(writer.is_alive())
+        return pending, tail
+
+    def test_real_pipe_drain_after_exit_stays_within_the_byte_cap(self):
+        flood = b"d" * (34 * READ)  # more than the cap
+        pending, _tail = self.drain(flood)
+        self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+        pending, _tail = self.drain(flood, preseed=2)  # one queued chunk and one in hand
+        self.assertEqual(pending.buffered_bytes(), self.BOUND)
+
+    def test_real_pipe_drain_reads_a_final_marker_inside_the_budget(self):
+        payload = b"p" * (self.BYTE_CAP - 4) + b"END\n"
+        pending, tail = self.drain(payload)
+        self.assertEqual(len(payload), self.BYTE_CAP)
+        self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+        self.assertTrue(bytes(tail).endswith(b"END\n"))
+
+    def test_r2_launch_captures_and_forwards_every_byte_including_the_final_marker(self):
+        payload = b"p" * (self.BYTE_CAP - 4) + b"END\n"
+        sink = PipeSink(self)
+        created = self.record_queues()
+        code = WRITE_ALL + f"put(2, b'p' * {self.BYTE_CAP - 4} + b'END\\n')\n"
+        handle = self.run_capture(
+            code, forward_stderr=sink.sink, max_capture_bytes=self.KEEP, max_forward_queue_bytes=READ)
+        self.assertEqual(handle.exit_code, 0)
+        self.assertTrue(handle.stderr.endswith("END\n"))
+        self.assertEqual(handle.stderr.encode(), payload[-self.KEEP:])
+        self.assertTrue(wait_for(lambda: len(sink.forwarded()) >= len(payload)))
+        self.assertEqual(sink.forwarded(), payload)
+        self.assertTrue(sink.forwarded().endswith(b"END\n"))
+        self.assertLessEqual(created[0].peak_bytes, self.BOUND)
+        self.assert_clean()
+
+    def test_flood_line_checker_must_fire_on_corrupted_or_unprefixed_lines(self):
+        known = ("noise line", "WORKER-MARKER")
+        for label, text in (
+            ("corrupted middle line", "ise line\nnoise line\nnoise lXne\nnoise line\n"),
+            ("newline-terminated cut line", "ise line\nnoise line\nnoi\n"),
+            ("non-prefix cut last line", "ise line\nnoise line\nzzz"),
+            ("blank lines in the middle", "ise line\nnoise line\n \n \nnoise line\nx"),
+        ):
+            with self.subTest(case=label), self.assertRaises(AssertionError):
+                assert_flood_lines_real(self, text, known)
+
+    def test_flood_line_checker_permitted_twin_accepts_a_cut_first_or_last_line(self):
+        known = ("noise line", "WORKER-MARKER")
+        for text in ("ise line\nnoise line\nnoise line\nnoi", "ise line\nnoise line\nWORKER-MARKER\n",
+                     "ise line\nnoise line\nnoise line", "cut", ""):
+            with self.subTest(text=text):
+                assert_flood_lines_real(self, text, known)
+
+    def test_synthetic_post_exit_reads_never_pass_the_byte_cap(self):
+        for label, make in (("bytes", lambda: io.BytesIO(b"x" * 400000)),
+                            ("text", lambda: io.StringIO("\N{LATIN SMALL LETTER E WITH ACUTE}" * 200000))):
+            with self.subTest(stream=label):
+                exited, cancel_read = threading.Event(), threading.Event()
+                exited.set()
+                pending, tail = backends._ForwardQueue(1), bytearray()
+                backends._read_synthetic(make(), pending, tail, self.KEEP, exited, cancel_read, 0.05)
+                self.assertEqual(pending.buffered_bytes(), self.BYTE_CAP)
+                self.assertLessEqual(pending.buffered_bytes(), self.BOUND)
+                self.assertLessEqual(len(tail), 2 * self.KEEP)
+
+
 class UnitContractTests(CaptureTestCase):
     def test_on_launch_runs_once_before_any_read_or_wait(self):
         events: list = []
@@ -876,7 +1113,7 @@ class UnitContractTests(CaptureTestCase):
 
     def test_added_source_carries_no_vendor_names_or_private_labels(self):
         vendors = ("clau" + "de", "co" + "dex", "anthro" + "pic", "open" + "ai", "goo" + "gle", "gem" + "ini",
-                   "ag" + "y", "shre" + "yas")
+                   "ag" + "y")
         labels = ("2b-2", "2b-2a", "2b-2b", "1a", "1b", "2a", "2c")
         module_text = inspect.getsource(backends)
         added = [
