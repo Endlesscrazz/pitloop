@@ -977,13 +977,21 @@ class ReadmeHygieneTests(unittest.TestCase):
 
     def test_section_states_the_new_behavior_and_the_remaining_gaps(self) -> None:
         text = self.section()
-        self.assertIn("now switches to another installed registered tool where it used to park", text)
+        flat = " ".join(text.replace("`", "").split()).lower()
         for setting in ("defaults.failover_executors", "defaults.failover_cooldown_sec", "PITLOOP_FAILOVER_COOLDOWN_PATH"):
             self.assertIn(setting, text)
-        self.assertIn("pitloop run", text)
-        self.assertIn("manual cooldown commands are not wired yet", text)
+        for command in ("pitloop loop start", "pitloop run", "pitloop cooldown"):
+            self.assertIn(command, text)
         for boundary in ("not per account", "never pick or block a reviewer", "autofix", "inplace"):
             self.assertIn(boundary, text)
+        # Automatic switching belongs to the loop alone; every other launch is manual; the tail bound is stated.
+        self.assertIn("only pitloop loop start detects quota errors and switches automatically", flat)
+        self.assertIn("not automatic yet", flat)
+        self.assertIn("last 5 non-empty lines", flat)
+        for stale in ("not wired yet", "manual cooldown commands are not"):
+            self.assertNotIn(stale, flat)
+        for word in FORBIDDEN_VENDOR_WORDS:
+            self.assertIsNone(re.search(rf"\b{re.escape(word)}\b", flat), word)
 
     def test_demo_line_is_preserved_verbatim(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

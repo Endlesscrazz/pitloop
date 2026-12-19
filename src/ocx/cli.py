@@ -37,6 +37,7 @@ from .active_override import (
     default_override_path,
     inspect_active_override,
     override_role_model,
+    parse_ttl,
     resolve_role_override,
     save_active_override,
     warn_override_problem,
@@ -50,6 +51,7 @@ from .evals import apply_routing_calibration, calibrate_critic, calibrate_routin
 from .harness_sync import sync_harnesses
 from .harnesses import (
     VALID_MODEL_PROFILES,
+    HarnessSpec,
     build_registry,
     is_canonical_harness,
     model_compatible_with_harness,
@@ -169,7 +171,16 @@ from .governance import (
     worker_replacement_problem,
 )
 from .delegate_runner import DelegationRunError, run_delegation
-from .failover_cooldown import default_cooldown_path, derive_failover_chain
+from .failover_cooldown import (
+    clear_cooldown,
+    cooldown_family_for_harness,
+    default_cooldown_path,
+    derive_failover_chain,
+    earliest_cooldown_expiry,
+    load_active_cooldowns,
+    record_quota_cooldown,
+    select_healthy_failover,
+)
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
 from .insights import build_insights_report, record_measurement, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, observe_herdr_sessions, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
@@ -590,6 +601,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("logs", "Read recent terminal output from a task's live Herdr pane"),
         ("diagnostics", "Inspect recent OCX CLI/hook/reconcile error and friction events"),
         ("container-reap", "Stop and remove stale or finished ocx.managed=true containers"),
+        ("cooldown", "Mark, clear, or list provider families that are out of quota. Only 'pitloop loop start' switches tools automatically; every other launch (--pool, inplace, herdr, tmux, container, and headless 'pitloop run --backend subprocess --wait') is manual (not automatic yet), while 'pitloop run' honors active cooldown marks before launch"),
         ("budget-check", "Inspect per-task token and API-equivalent USD budget status"),
         ("trace", "Render ASCII span waterfall or export OTLP v1 JSON trace for a task"),
         ("decision", "Record autonomous Tier A/B rulings with undo commands or Tier C human escalations"),
@@ -724,6 +736,8 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("--model-resolved", action="store_true", help=argparse.SUPPRESS)
             # Internal: the pool parent's single-use launch claim, claimed by the nested in-place run.
             command.add_argument("--launch-id", dest="launch_id", default=None, help=argparse.SUPPRESS)
+            # Internal: the pool parent's pre-launch cooldown skip tells its nested child why the executor changed.
+            command.add_argument("--failover-reason", dest="failover_reason", default=None, help=argparse.SUPPRESS)
             command.add_argument("--profile", choices=VALID_MODEL_PROFILES, help="Portable model tier (cheap, standard, frontier)")
             command.add_argument("--inline-prompt", action="store_true", help="Send full prompt text inline even when larger than max_inline_prompt_bytes")
             command.add_argument("--effort", default=None, help="Reasoning effort override (low, medium, high; defaults to routed effort or high)")
@@ -986,6 +1000,28 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         elif name == "container-reap":
             command.add_argument("--dry-run", action="store_true", help="Inspect stale OCX containers without removing")
             command.add_argument("--json", action="store_true", help="Print JSON")
+        elif name == "cooldown":
+            cooldown_sub = command.add_subparsers(dest="cooldown_action", required=True)
+
+            c_mark = cooldown_sub.add_parser("mark", help="Mark a tool's provider family as out of quota (benches every tool sharing it)")
+            _add_paths(c_mark, inherited=True)
+            c_mark.add_argument("tool", help="Registered tool (harness) name")
+            c_mark.add_argument("--ttl", default=None, help="How long the mark lasts: Nm, Nh, Nd, or positive seconds (default: defaults.failover_cooldown_sec)")
+            c_mark.add_argument("--reason", default=None, help="Reason recorded with the mark (default: manual_mark)")
+            c_mark.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            c_mark.add_argument("--json", action="store_true", help="Print JSON")
+
+            c_clear = cooldown_sub.add_parser("clear", help="Clear the mark for a tool's provider family, or every mark with --all")
+            _add_paths(c_clear, inherited=True)
+            c_clear.add_argument("tool", nargs="?", default=None, help="Registered tool (harness) name or an active family key")
+            c_clear.add_argument("--all", action="store_true", help="Clear every active cooldown")
+            c_clear.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            c_clear.add_argument("--json", action="store_true", help="Print JSON")
+
+            c_status = cooldown_sub.add_parser("status", help="List active cooldowns and the tools each one benches")
+            _add_paths(c_status, inherited=True)
+            c_status.add_argument("--config-path", type=lambda value: Path(value).expanduser(), help="Config file override")
+            c_status.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "budget-check":
             command.add_argument("task_id", help="Task identifier")
             command.add_argument("--project", help="Project name when needed to disambiguate")
@@ -1727,6 +1763,62 @@ def _ignored_executor_override(inspection: OverrideInspection, arguments: argpar
     )
 
 
+def _validate_failover_reason(
+    machine: Any, task: Any, arguments: argparse.Namespace, registry: Mapping[str, HarnessSpec],
+    *, launch_id: str | None, failover_reason: str,
+) -> None:
+    """Fail closed on the internal --failover-reason flag before any role decision.
+
+    Only the nested in-place child of a pool launch may carry it: it needs a live pending worker
+    launch claim for this very task, attempt and executor.
+    """
+    if failover_reason != "quota_exceeded":
+        raise ValueError("--failover-reason only accepts quota_exceeded")
+    if launch_id is None:
+        raise ValueError("--failover-reason is only valid together with --launch-id (the nested pool child)")
+    if getattr(arguments, "dry_run", False):
+        raise ValueError("--failover-reason cannot be combined with --dry-run")
+    if getattr(arguments, "pool", False) or arguments.backend != "inplace":
+        raise ValueError("--failover-reason is only valid for the nested in-place run (--backend inplace)")
+    claim = get_launch_claim(machine.connection, launch_id)
+    problem: str | None = None
+    if claim is None:
+        problem = "no such launch claim"
+    elif claim.claim_status != "pending":
+        problem = f"launch claim is {claim.claim_status}, not pending"
+    elif claim.role != "worker":
+        problem = "launch claim is not a worker claim"
+    elif claim.project != task.project or claim.task_id != task.task_id:
+        problem = "launch claim belongs to a different task"
+    elif int(claim.attempt_id) != int(task.attempt_id or 1):
+        problem = "launch claim belongs to a different attempt"
+    else:
+        try:
+            requested = resolve_harness_spec(arguments.executor or "", registry=registry)[0].name
+        except ValueError:
+            requested = None
+        if requested is None or requested != claim.executor:
+            problem = "launch claim executor does not match --executor"
+    if problem is not None:
+        raise ValueError(f"--failover-reason refused: {problem}")
+
+
+def _record_failover_event(connection: sqlite3.Connection, task: Any, info: Mapping[str, Any]) -> None:
+    """Append one audit row (task_events) for a pre-launch cooldown skip."""
+    reason = (
+        f"pre-launch cooldown skip: {info['from_executor']} -> {info['to_executor']} "
+        f"(family={info['family']} reason={info['reason']} source={info['source']} "
+        f"mode={info['mode']} expires_at={info['expires_at']})"
+    )
+    with connection:
+        connection.execute(
+            "INSERT INTO task_events (project, task_id, from_state, to_state, source, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task.project, task.task_id, task.state, task.state, "run:failover", reason,
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+
 def _record_override_bypass_event(
     connection: sqlite3.Connection, task: Any, source: str, inspection: OverrideInspection,
 ) -> None:
@@ -1766,6 +1858,139 @@ def _print_override(
         print(f"Active override ({action}): {override.summary()}{_profile_suffix()}")
         print(f"  expires: {override.expiry_text()}")
         print("  clear with: pitloop use --reset")
+
+
+def _parse_cooldown_ttl_sec(raw: str | None, default_sec: int) -> int:
+    """Seconds for a manual cooldown mark: Nm/Nh/Nd or positive seconds; a mark must always expire."""
+    if raw is None:
+        return default_sec
+    token = str(raw).strip()
+    if not token:
+        raise ValueError("Cooldown --ttl must not be empty (use Nm, Nh, Nd, or positive seconds).")
+    if token.isdigit():
+        seconds = int(token)
+        if seconds <= 0:
+            raise ValueError("Cooldown --ttl must be a positive duration (e.g. 30m, 2h, 1d, or positive seconds).")
+        return seconds
+    delta = parse_ttl(token)
+    if delta is None or int(delta.total_seconds()) <= 0:
+        raise ValueError("Cooldown --ttl must expire (use positive seconds or Nm, Nh, Nd; 0/never is not allowed).")
+    return int(delta.total_seconds())
+
+
+def _affected_tools_for_family(
+    family: str, registry: Mapping[str, HarnessSpec], custom: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Sorted names of every registered tool that shares the cooldown family (one mark benches them all)."""
+    return sorted(
+        spec.name for spec in registry.values()
+        if cooldown_family_for_harness(spec.name, custom=custom, registry=registry) == family
+    )
+
+
+def _cooldown_config_for_read(arguments: argparse.Namespace) -> Any:
+    """The custom harness map for a read-only cooldown view; a broken config never blocks the view."""
+    try:
+        return load_config(getattr(arguments, "config_path", None)).harnesses
+    except ValueError:
+        return {}
+
+
+def _cooldown(arguments: argparse.Namespace) -> int:
+    action = arguments.cooldown_action
+    as_json = bool(getattr(arguments, "json", False))
+    if action == "status":
+        custom = _cooldown_config_for_read(arguments)
+        registry = build_registry(custom)
+        active = load_active_cooldowns()
+        payload = {"cooldowns": {
+            family: {**entry.to_dict(), "family": family,
+                     "affected_tools": _affected_tools_for_family(family, registry, custom)}
+            for family, entry in sorted(active.items())
+        }}
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif not active:
+            print("No active cooldowns.")
+        else:
+            print("Active cooldowns:")
+            for family, info in payload["cooldowns"].items():
+                print(f"  family: {family}")
+                print(f"    tools: {', '.join(info['affected_tools']) or info['executor']}")
+                print(f"    executor: {info['executor']}")
+                print(f"    source: {info['source']}")
+                print(f"    reason: {info['reason']}")
+                print(f"    expires_at: {info['expires_at']}")
+            print("  clear with: pitloop cooldown clear <tool> (or --all)")
+        return 0
+    cfg = load_config(getattr(arguments, "config_path", None))
+    registry = build_registry(cfg.harnesses)
+    if action == "mark":
+        spec = resolve_harness_spec(arguments.tool, registry=registry)[0]
+        ttl_sec = _parse_cooldown_ttl_sec(arguments.ttl, cfg.default_failover_cooldown_sec)
+        entry = record_quota_cooldown(
+            spec.name, reason=(arguments.reason or "").strip() or "manual_mark", ttl_sec=ttl_sec,
+            source="manual", custom=cfg.harnesses, registry=registry,
+        )
+        affected = _affected_tools_for_family(entry.family, registry, cfg.harnesses)
+        payload = {
+            "family": entry.family, "executor": entry.executor, "affected_tools": affected,
+            "source": entry.source, "reason": entry.reason, "recorded_at": entry.recorded_at,
+            "expires_at": entry.expires_at,
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"Marked family {entry.family} as out of quota; every tool sharing it is skipped before launch.")
+            print(f"  family: {entry.family}")
+            print(f"  tools: {', '.join(affected)}")
+            print(f"  source: {entry.source}")
+            print(f"  reason: {entry.reason}")
+            print(f"  expires_at: {entry.expires_at}")
+            print(f"  clear with: pitloop cooldown clear {spec.name}")
+        return 0
+    if action == "clear":
+        tool = (arguments.tool or "").strip() or None
+        if (tool is None) == (not arguments.all):
+            raise ValueError("Give exactly one of a tool name or --all to 'pitloop cooldown clear'.")
+        if arguments.all:
+            before = load_active_cooldowns()
+            cleared = clear_cooldown(None)
+            cleared_families = [
+                {"family": family, "affected_tools": _affected_tools_for_family(family, registry, cfg.harnesses)}
+                for family in sorted(before)
+            ]
+            if as_json:
+                print(json.dumps({"cleared": cleared, "cleared_families": cleared_families}, ensure_ascii=False))
+            elif not cleared_families:
+                print("No active cooldowns.")
+            else:
+                print("Cleared every active cooldown:")
+                for item in cleared_families:
+                    print(f"  family: {item['family']} (tools: {', '.join(item['affected_tools'])})")
+            return 0
+        assert tool is not None
+        try:
+            family = cooldown_family_for_harness(
+                resolve_harness_spec(tool, registry=registry)[0].name, custom=cfg.harnesses, registry=registry,
+            )
+        except ValueError:
+            family = tool.lower()
+            if family not in load_active_cooldowns():
+                raise ValueError(
+                    f"Unknown tool or cooldown family {tool!r}: name a registered tool or an active family "
+                    "(see 'pitloop cooldown status')."
+                ) from None
+        affected = _affected_tools_for_family(family, registry, cfg.harnesses)
+        cleared = clear_cooldown(family, custom=cfg.harnesses, registry=registry)
+        if as_json:
+            print(json.dumps({"family": family, "affected_tools": affected, "cleared": cleared}, ensure_ascii=False))
+        elif cleared:
+            print(f"Cleared cooldown for family {family} (tools: {', '.join(affected)}).")
+        else:
+            print(f"No active cooldown for family {family} (tools: {', '.join(affected)}).")
+        return 0
+    raise ValueError(f"Unknown cooldown action: {action}")
 
 
 def _use(arguments: argparse.Namespace) -> int:
@@ -1862,6 +2087,7 @@ def _status(arguments: argparse.Namespace) -> int:
     status_problem = _inspection_fields(status_inspection)
     if status_problem:
         warn_override_problem(status_problem["override_problem"])
+    active_cooldowns = load_active_cooldowns()  # fail-open: a bad file reads as no cooldowns
     state = _state(arguments)
     tasks = [
         task for task in _tasks(state)
@@ -1903,6 +2129,8 @@ def _status(arguments: argparse.Namespace) -> int:
                "awaiting_review_count": sum(task.get("display_state") == "awaiting_review" for task in tasks)}
         if active_override is not None:
             out["active_override"] = active_override.to_dict()
+        if active_cooldowns:
+            out["failover_cooldowns"] = {family: entry.to_dict() for family, entry in sorted(active_cooldowns.items())}
         out.update(status_problem)
         if goals:
             out["goals"] = goals
@@ -1916,6 +2144,13 @@ def _status(arguments: argparse.Namespace) -> int:
         print("Goals:")
         for g in goals:
             print(_format_goal_line(g))
+    if active_cooldowns:
+        print("Cooldowns:")
+        for family, entry in sorted(active_cooldowns.items()):
+            print(
+                f"  family={family} executor={entry.executor} source={entry.source} "
+                f"reason={entry.reason} expires_at={entry.expires_at}"
+            )
     if not tasks:
         print("No active tasks" + (f" for {arguments.project}." if arguments.project else "."))
         return 0
@@ -3071,12 +3306,20 @@ def _run(arguments: argparse.Namespace) -> int:
         run_override = run_inspection.override
         run_registry = build_registry(run_cfg.harnesses)
         explicit_auto = (arguments.executor or "").strip().lower() == "auto"
+        raw_launch_id = (getattr(arguments, "launch_id", None) or "").strip() or None
+        raw_failover_reason = (getattr(arguments, "failover_reason", None) or "").strip() or None
+        if raw_failover_reason is not None:
+            _validate_failover_reason(
+                machine, task, arguments, run_registry,
+                launch_id=raw_launch_id, failover_reason=raw_failover_reason,
+            )
         # The resolver always sees the stored executor and model, so it alone decides what a
         # governing override drops; nothing is withheld from it.
         run_decision = _role_decision(
             "executor", run_inspection, run_cfg, arguments,
             requested_harness=arguments.executor, requested_model=arguments.model,
             stored_executor=contract.executor, stored_model=contract.model,
+            failover_reason=raw_failover_reason,
         )
         _emit_override_report(run_decision, as_json=bool(arguments.json), problem_reported=True)
         # "--executor auto" re-routes as in v1.6.0 unless an override governs the executor
@@ -3187,6 +3430,73 @@ def _run(arguments: argparse.Namespace) -> int:
                 effective_model = resolve_model_for_harness(adapter.kind, effective_model, custom=run_cfg.harnesses)
             except ValueError:
                 pass
+        # Pre-launch cooldown skip (every entry point; a nested claimed child never repeats it). The
+        # replacement is resolved for its own harness only: the original model, any override model and
+        # the stored contract model never carry over. The active override file is not touched.
+        failover_info: dict[str, Any] | None = None
+        if raw_launch_id is None:
+            active_cooldowns = load_active_cooldowns()
+            current_family = cooldown_family_for_harness(
+                adapter.kind, custom=run_cfg.harnesses, registry=run_registry,
+            )
+            cd_entry = active_cooldowns.get(current_family)
+            if cd_entry is not None:
+                orig_exec = adapter.kind
+                if run_cfg.default_failover_executors:
+                    failover_mode = "config"
+                    failover_chain = derive_failover_chain(
+                        orig_exec, configured_chain=run_cfg.default_failover_executors, registry=run_registry,
+                    )
+                else:
+                    failover_mode = "derived"
+                    failover_chain = derive_failover_chain(
+                        orig_exec,
+                        reviewer_harness=_loop_reviewer_harness(orig_exec, run_cfg, run_inspection, arguments),
+                        registry=run_registry,
+                    )
+                next_exec = select_healthy_failover(
+                    orig_exec, failover_chain, cooling_down=tuple(active_cooldowns),
+                    custom=run_cfg.harnesses, registry=run_registry,
+                )
+                if next_exec is None:
+                    # Fail closed before any dry-run output, claim or worker: no cooldown is written
+                    # and no existing expiry is extended.
+                    soonest = earliest_cooldown_expiry() or cd_entry.expires_at
+                    raise ValueError(
+                        f"every candidate executor is cooling down: {orig_exec} (family {current_family}) "
+                        f"has no healthy replacement; the earliest cooldown ends at {soonest}. "
+                        f"Clear it with: pitloop cooldown clear {orig_exec} (or pitloop cooldown clear --all)"
+                    )
+                run_decision = _role_decision(
+                    "executor", run_inspection, run_cfg, arguments,
+                    requested_harness=next_exec, requested_model=None,
+                    stored_executor=None, stored_model=None, failover_reason="quota_exceeded",
+                )
+                adapter = get_adapter(next_exec, custom_harnesses=run_cfg.harnesses)
+                if getattr(arguments, "profile", None):
+                    effective_model = resolve_profile_model(
+                        adapter.kind, arguments.profile, custom=run_cfg.harnesses,
+                    )
+                else:
+                    effective_model = adapter.default_model
+                    if isinstance(effective_model, str) and effective_model.strip():
+                        try:
+                            effective_model = resolve_model_for_harness(
+                                adapter.kind, effective_model, custom=run_cfg.harnesses,
+                            )
+                        except ValueError:
+                            pass
+                failover_info = {
+                    "from_executor": orig_exec, "to_executor": adapter.kind, "family": current_family,
+                    "reason": "cooldown_active", "source": cd_entry.source, "mode": failover_mode,
+                    "expires_at": cd_entry.expires_at,
+                }
+                print(
+                    f"pitloop: executor switch {orig_exec} -> {adapter.kind} (reason=cooldown_active "
+                    f"source={cd_entry.source} mode={failover_mode} expires_at={cd_entry.expires_at}); "
+                    f"clear with: pitloop cooldown clear {orig_exec}",
+                    file=sys.stderr,
+                )
         run_override_note = (
             run_override.summary()
             if run_override is not None and run_decision.override_applied
@@ -3294,6 +3604,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 "herdr_kind": plan.herdr_kind,
                 "herdr_args": list(plan.herdr_args),
                 "attempt_id": plan.env.get("OCX_ATTEMPT_ID"),
+                **({"failover": failover_info} if failover_info is not None else {}),
             }
             if arguments.json:
                 print(json.dumps(preview, ensure_ascii=False))
@@ -3314,6 +3625,8 @@ def _run(arguments: argparse.Namespace) -> int:
             # (an audited `refused` claim); a nested claimed run is fenced by its claim.
             _raise_if_goal_stopped(machine, task)
         enforce_task_budget(machine, task.project, task.task_id, spec=cfg.budgets)
+        if failover_info is not None:
+            _record_failover_event(machine.connection, task, failover_info)
         if _ignored_executor_override(run_inspection, arguments) and not (
             (getattr(arguments, "launch_id", None) or "").strip()
         ):
@@ -3442,6 +3755,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     "--model", plan.model, "--model-resolved",
                     "--effort", effective_effort,
                     "--launch-id", pool_claim.launch_id,
+                    *(["--failover-reason", "quota_exceeded"] if failover_info is not None else []),
                     *(["--config-path", str(effective_config_path)] if effective_config_path is not None else []),
                 ]
                 if effective_restricted:
@@ -3510,6 +3824,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 **({"active_override": run_override_note} if run_override_note else {}),
                 **_override_fields(run_decision),
                 **_profile_json(),
+                **({"failover": failover_info} if failover_info is not None else {}),
                 "task": current.to_dict(),
                 "backend": "pool",
                 "handoff": True,
@@ -3840,6 +4155,7 @@ def _run(arguments: argparse.Namespace) -> int:
         **({"active_override": run_override_note} if run_override_note else {}),
         **_override_fields(run_decision),
         **_profile_json(),
+        **({"failover": failover_info} if failover_info is not None else {}),
         "task": updated.to_dict(),
         "backend": handle.backend,
         "pane_id": handle.pane_id,
@@ -10462,6 +10778,8 @@ def _dispatch_command(arguments: argparse.Namespace) -> int:
         return _outcomes(arguments)
     if arguments.command == "use":
         return _use(arguments)
+    if arguments.command == "cooldown":
+        return _cooldown(arguments)
     if arguments.command == "stats":
         return _stats(arguments)
     if arguments.command == "jump":

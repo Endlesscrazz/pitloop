@@ -1199,12 +1199,14 @@ def _stdout_tail(stdout: str, *, max_lines: int = 5, max_chars: int = 500) -> st
 
 
 def _quota_signal_in_stderr_or_tail(exit_code: int | None, stderr: str, stdout: str) -> bool:
-    """True when a quota phrase sits in stderr, or in the final output tail of a failed run.
+    """True when a quota phrase sits in the final tail of stderr, or in the final tail of a failed run's stdout.
 
-    A quota phrase earlier in normal stdout (for example a log line about rate limits) followed
-    by an ordinary crash is not a quota failure, so it never writes a cooldown or switches tools.
+    Both streams are bounded to their last 5 non-empty lines (500 characters). A quota phrase earlier
+    in the output (for example a warning about rate limits) followed by an ordinary crash is not a
+    quota failure, so it never writes a cooldown or switches tools. A real quota error followed by
+    more than five lines of later output also misses the switch and parks as before.
     """
-    if _QUOTA_RE.search(stderr or ""):
+    if _QUOTA_RE.search(_stdout_tail(stderr or "")):
         return True
     return exit_code != 0 and bool(_QUOTA_RE.search(_stdout_tail(stdout or "")))
 
