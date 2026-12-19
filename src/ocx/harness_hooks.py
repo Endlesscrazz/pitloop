@@ -502,7 +502,14 @@ def _find_recent_handoff(
     return ranked[0][1]
 
 
-_TRANSCRIPT_SKIP_PREFIXES = ("<command-", "<local-command-", "<task-notification", "<system-reminder")
+_TRANSCRIPT_SKIP_PREFIXES = (
+    "<command-", "<local-command-", "<task-notification", "<system-reminder",
+    "Stop hook feedback:", "<agent-message", "[Image:",
+)
+# Tag-style blocks are dropped whole; the rest are stripped line by line so real text survives.
+_TRANSCRIPT_BLOCK_PREFIXES = _TRANSCRIPT_SKIP_PREFIXES[:4]
+# Closed agent-message blocks are cut out first, so user text before or after them survives.
+_AGENT_MESSAGE_BLOCK_RE = re.compile(r"<agent-message\b[^>]*>.*?</agent-message>", re.DOTALL | re.IGNORECASE)
 
 
 def _user_record_text(obj: Any) -> str:
@@ -538,12 +545,33 @@ def _recent_user_messages(transcript_path: str, limit: int = 6) -> list[str]:
                 except ValueError:
                     continue
                 text = _user_record_text(obj).strip()
-                if not text or text.startswith(_TRANSCRIPT_SKIP_PREFIXES):
+                if not text or text.startswith(_TRANSCRIPT_BLOCK_PREFIXES):
                     continue
-                messages.append(" ".join(text.split())[:200])
+                text = _AGENT_MESSAGE_BLOCK_RE.sub("\n", text)
+                kept = [
+                    ln.strip() for ln in text.splitlines()
+                    if ln.strip() and not ln.strip().startswith(_TRANSCRIPT_SKIP_PREFIXES)
+                ]
+                if not kept:
+                    continue
+                messages.append(" ".join(" ".join(kept).split())[:200])
     except OSError:
         return []
     return messages[-limit:]
+
+
+def _detect_git_branch(cwd: str) -> str:
+    """Current git branch of `cwd`; "" outside a repo, detached HEAD, or on any error."""
+    if not cwd:
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, "branch", "--show-current"],
+            capture_output=True, text=True, check=False, timeout=3.0,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def _write_fallback_handoff(
@@ -552,10 +580,22 @@ def _write_fallback_handoff(
     cwd: str,
     *,
     transcript_path: str = "",
+    role_hint: str = "",
+    pane_id: str = "",
+    git_branch: str | None = None,
 ) -> None:
+    if git_branch is None:
+        git_branch = _detect_git_branch(cwd)
     lines = [
-        f"# HANDOFF (auto-fallback) - {harness} - {_utc_now_iso()}",
-        f"- CWD: `{cwd}`",
+        f"# HANDOFF (auto-fallback) - {role_hint.strip() or harness} - {_utc_now_iso()}",
+        f"- Harness: {harness}",
+    ]
+    if pane_id.strip():
+        lines.append(f"- Pane: `{pane_id.strip()}`")
+    lines.append(f"- CWD: `{cwd}`")
+    if git_branch:
+        lines.append(f"- Git branch: `{git_branch}`")
+    lines += [
         "",
         "## Next three actions",
         "1. Check `git status` and active tasks via `pitloop status`.",
@@ -905,8 +945,9 @@ def run_pane_clear(
     )
     nudge = (
         f"Context rollover complete ({norm_harness}). Handoff saved at {handoff_path}; "
-        "Resume the in-progress task now: start from the \"Next three actions\" section of the "
-        f"handoff. If anything looks truncated or missing, read {handoff_path} in full first."
+        "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors "
+        "and start from the \"Next three actions\" section of the handoff. "
+        f"If anything looks truncated or missing, read {handoff_path} in full first."
     )
     prompt_res = runner(
         [*prefix, "agent", "prompt", pane_id, nudge],
@@ -1015,8 +1056,9 @@ def handle_rollover_event(
                         "your handoff directory or STATUS.md before acting.\n\n"
                     )
                 prefix += (
-                    f"Pitloop auto-rollover handoff loaded from `{hpath}`. Resume the in-progress "
-                    "work immediately from `## Next three actions` below; "
+                    f"Pitloop auto-rollover handoff loaded from `{hpath}`. "
+                    "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach "
+                    "listed monitors and start from `## Next three actions` below; "
                     f"read `{hpath}` directly if any section was omitted.\n\n"
                 )
                 banner = _fit_handoff(prefix, handoff_text, hpath, budget)
@@ -1108,8 +1150,15 @@ def handle_rollover_event(
         target_path = decision.handoff_path or str(hpath_candidate)
         reason = (
             f"Context reached {pct}% ({threshold_pct}% rollover trigger). Write a concise <=400-word "
-            f"handoff to `{target_path}` with: (1) ## Intent & locked rulings, (2) ## Active work & monitors, "
-            "and (3) ## Next three actions. Do not start new work; finish writing the file and stop."
+            f"handoff to `{target_path}` with this exact structure. "
+            "Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. "
+            "Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. "
+            "(1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. "
+            "(2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, "
+            "and the monitor/status commands needed to re-attach. "
+            "(3) ## Next three actions: exact next steps; at most two on-demand file pointers, "
+            "no startup reading list. "
+            "Do not start new work; finish writing the file and stop."
         )
         if norm_harness == "agy":
             return {"decision": "continue", "reason": reason}
@@ -1130,7 +1179,10 @@ def handle_rollover_event(
         else:
             if target.is_file() and target.stat().st_size >= _MIN_HANDOFF_BYTES:
                 target = hpath_candidate  # never overwrite an existing stale handoff
-            _write_fallback_handoff(target, norm_harness, launch_cwd, transcript_path=transcript_path)
+            _write_fallback_handoff(
+                target, norm_harness, launch_cwd, transcript_path=transcript_path,
+                role_hint=role_hint, pane_id=pane_id,
+            )
         _stage_pending_handoff(
             pending_dir=eff_pending_dir,
             harness=norm_harness,
