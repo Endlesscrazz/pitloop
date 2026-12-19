@@ -13,6 +13,7 @@ import ast
 import inspect
 import io
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -20,8 +21,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import Mock
 
 from ocx import backends
@@ -187,7 +190,9 @@ class InterruptingProcess:
         if timeout is None and not self._raised:
             self._raised = True
             self._events.append("wait")
-            if self._ready:
+            if callable(self._ready):
+                wait_for(self._ready, 20.0)
+            elif self._ready:
                 wait_for(lambda: os.path.exists(self._ready), 20.0)
             raise self._error
         return self._real.wait(timeout=timeout)
@@ -204,6 +209,39 @@ class CaptureTestCase(unittest.TestCase):
 
     def path(self, name: str) -> str:
         return os.path.join(self.tmp, name)
+
+    def record_queues(self) -> list:
+        """Make the backend build passthrough queues that this test can inspect afterwards."""
+        created: list = []
+
+        class RecordingQueue(queue.Queue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        shim = types.SimpleNamespace(Queue=RecordingQueue, Full=queue.Full, Empty=queue.Empty)
+        patcher = mock.patch.object(backends, "queue", shim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return created
+
+    def assert_queues_empty(self, created: list) -> None:
+        self.assertTrue(created, "no forwarding queue was created")
+        for pending in created:
+            self.assertTrue(pending.empty())
+            self.assertEqual(pending.qsize(), 0)
+
+    def settled(self, path: str, quiet_sec: float = 0.5):
+        """Condition: the progress file exists and has stopped growing (the worker is back-pressured)."""
+        state = {"size": -1, "since": time.monotonic()}
+
+        def check() -> bool:
+            size = os.path.getsize(path) if os.path.exists(path) else 0
+            if size != state["size"]:
+                state["size"], state["since"] = size, time.monotonic()
+            return size > 0 and time.monotonic() - state["since"] >= quiet_sec
+
+        return check
 
     def _reap(self) -> None:
         for process in self.popen.processes:
@@ -483,6 +521,7 @@ class I4PermanentStallTests(CaptureTestCase):
 
     def test_i4_must_fire_permanent_screen_stall_returns_complete_capture_and_clears_queue(self):
         sink = PipeSink(self, stalled=True)
+        created = self.record_queues()
         started = time.monotonic()
         handle = self.run_capture(self.STALL_WORKER, forward_stderr=sink.sink, forward_flush_timeout=0.3)
         self.assertLess(time.monotonic() - started, 4.0)
@@ -491,6 +530,8 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertEqual(capture_threads(), [])
         self.assert_pipes_closed()
         self.assertLessEqual(len(forward_threads()), 1)
+        self.assertGreater(len(forward_threads()), 0)  # the sink is still stalled
+        self.assert_queues_empty(created)
 
     def test_i4_must_fire_child_interpreter_exits_zero_after_sys_stdout_stall_and_release(self):
         sentinel = self.path("sentinel")
@@ -618,6 +659,33 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertLess(elapsed, 8.0)
         self.assertTrue(pid_alive(pid))
         self.assert_clean()
+
+    def test_i4_must_fire_interrupt_while_reader_blocked_on_full_queue_leaves_queue_empty(self):
+        for error in (KeyboardInterrupt(), OSError("wait failed")):
+            with self.subTest(error=type(error).__name__):
+                self.popen.processes.clear()
+                sink = PipeSink(self, stalled=True)
+                created = self.record_queues()
+                progress = self.path(f"progress-{type(error).__name__}")
+                code = WRITE_ALL + (
+                    "progress = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)\n"
+                    "for _ in range(64):\n"  # 512 KB: far more than pipe + one queued chunk + two in flight
+                    "    put(2, b'r' * 8192)\n"
+                    "    os.write(progress, b'.')\n"
+                    "time.sleep(60)\n"
+                )
+                caught, _events, elapsed = self.launch_interrupted(
+                    error, code, progress, ready=self.settled(progress),
+                    forward_stderr=sink.sink, max_forward_queue_bytes=READ)
+                self.assertIsInstance(caught, BackendError if isinstance(error, OSError) else KeyboardInterrupt)
+                self.assertLess(elapsed, 8.0)
+                self.assertLess(os.path.getsize(progress), 64)  # the worker really was back-pressured
+                self.assertEqual(capture_threads(), [])
+                self.assertGreater(len(forward_threads()), 0)  # the sink is still stalled
+                self.assert_queues_empty(created)
+                created.clear()
+                sink.release()
+                self.assertTrue(wait_for(lambda: not forward_threads()))
 
     def test_i4_permitted_twin_keyboard_interrupt_under_stalled_sink_propagates_promptly(self):
         sink = PipeSink(self, stalled=True)

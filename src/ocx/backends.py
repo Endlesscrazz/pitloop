@@ -1111,6 +1111,10 @@ class SubprocessBackend(RuntimeBackend):
                     _stop_and_reap(process)
             finally:
                 _join_until(readers, CAPTURE_TIMERS["reader_join_timeout_sec"])
+                # The first clear woke any reader blocked on a full queue, and that reader may have
+                # published one more chunk. Clear again now that no reader is publishing.
+                for pending in queues.values():
+                    _clear_queue(pending)
                 close_pipes()
                 _join_until(forwarders, CAPTURE_TIMERS["interrupt_forward_join_sec"])
 
