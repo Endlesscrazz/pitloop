@@ -23,6 +23,41 @@ from ocx.harness_hooks import (
     run_pane_clear,
 )
 from ocx.rollover import list_active_subagents, load_session_identity, record_session_identity
+from ocx.schema import RolloverPolicySpec
+
+# Synthetic profile wording. The core texts are neutral, so tests of the richer handoff
+# structure pass it in explicitly, the way a profile's workflow.toml would.
+PROFILE_POLICY = RolloverPolicySpec(
+    request_handoff_template=(
+        "Context reached {pct}% ({threshold_pct}% rollover trigger). Write a concise <=400-word "
+        "handoff to `{target_path}` with this exact structure. "
+        "Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. "
+        "Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. "
+        "(1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. "
+        "(2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, "
+        "and the monitor/status commands needed to re-attach. "
+        "(3) ## Next three actions: exact next steps; at most two on-demand file pointers, "
+        "no startup reading list. "
+        "Do not start new work; finish writing the file and stop."
+    ),
+    resume_nudge_template=(
+        "Context rollover complete ({harness}). Handoff saved at {handoff_path}; "
+        "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors "
+        "and start from the \"Next three actions\" section of the handoff. "
+        "If anything looks truncated or missing, read {handoff_path} in full first."
+    ),
+    session_start_prefix_template=(
+        "Pitloop auto-rollover handoff loaded from `{handoff_path}`. "
+        "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach "
+        "listed monitors and start from `## Next three actions` below; "
+        "read `{handoff_path}` directly if any section was omitted.\n\n"
+    ),
+    fallback_warning_template=(
+        "WARNING: Pitloop auto-rollover fell back to an auto-generated stub "
+        "(no handoff file was found at `{handoff_path}`). Recover locked rulings from "
+        "your handoff directory or STATUS.md before acting.\n\n"
+    ),
+)
 
 
 class PendingHandoffOwnershipTests(unittest.TestCase):
@@ -838,10 +873,16 @@ class SessionStartInlineBudgetTests(unittest.TestCase):
                 text = self.TOP + ("filler\n" * 3000) + self.NEXT
                 self.stage(root, text, harness=harness)
                 (root / "a.md").write_text("A" * 9000, encoding="utf-8")
-                banner = self.start(root, ["a.md"], harness=harness)
+                banner = self.start(root, ["a.md"], harness=harness, rollover_policy=PROFILE_POLICY)
                 self.assertLessEqual(len(banner), self.CAP)
                 self.assertIn("report state and wait; otherwise re-attach listed monitors", banner)
                 self.assertIn(self.NEXT, banner)
+                self.stage(root, text, harness=harness)
+                core = self.start(root, ["a.md"], harness=harness, sid="newer")
+                self.assertLessEqual(len(core), self.CAP)
+                self.assertIn("start from `## Next three actions` below", core)
+                self.assertNotIn("Waiting on user", core)
+                self.assertIn(self.NEXT, core)
 
     def test_pane_clear_nudge_directs_resume_and_names_handoff(self):
         prompts: list[str] = []
@@ -855,15 +896,24 @@ class SessionStartInlineBudgetTests(unittest.TestCase):
             handoff = str(Path(tmp) / "h.md")
             res = run_pane_clear(
                 harness="codex", pane_id="w1:p1", handoff_path=handoff, pending_dir=Path(tmp),
+                runner=fake_runner, sleep_fn=lambda _: None, rollover_policy=PROFILE_POLICY,
+            )
+            core = run_pane_clear(
+                harness="codex", pane_id="w1:p1", handoff_path=handoff, pending_dir=Path(tmp),
                 runner=fake_runner, sleep_fn=lambda _: None,
             )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(len(prompts), 1)
+        self.assertTrue(core["ok"], core)
+        self.assertEqual(len(prompts), 2)
         self.assertIn("codex", prompts[0])
         self.assertIn(handoff, prompts[0])
         self.assertIn("If `Waiting on user` is `yes`, report state and wait", prompts[0])
         self.assertIn("re-attach listed monitors", prompts[0])
         self.assertIn("Next three actions", prompts[0])
+        self.assertIn("codex", prompts[1])
+        self.assertIn(handoff, prompts[1])
+        self.assertIn("Next three actions", prompts[1])
+        self.assertNotIn("Waiting on user", prompts[1])
 
 
 def _write_transcript(path: Path, *, model: str, tokens: int, users: tuple[str, ...] = ()) -> None:
@@ -1026,10 +1076,10 @@ class HandoffDiscoveryTests(unittest.TestCase):
             handoff_dirs=("docs/handoffs", "missing/dir"), **kwargs,
         )
 
-    def start(self, sid="s2"):
+    def start(self, sid="s2", **kwargs):
         return handle_rollover_event(
             "claude", "session-start", {"session_id": sid, "cwd": str(self.ws)},
-            env=self.env, state_dir=self.state, handoff_dirs=("docs/handoffs",),
+            env=self.env, state_dir=self.state, handoff_dirs=("docs/handoffs",), **kwargs,
         )
 
     def write(self, name, body=None, *, age=0.0, directory=None):
@@ -1147,7 +1197,7 @@ class HandoffDiscoveryTests(unittest.TestCase):
         for skipped in ("skip me", "<command-", "<local-command-", "<task-notification"):
             self.assertNotIn(skipped, text)
         self.assertLessEqual(max(len(l) for l in text.splitlines() if l.startswith("- block")), 202)
-        banner = self.start()["hookSpecificOutput"]["additionalContext"]
+        banner = self.start(rollover_policy=PROFILE_POLICY)["hookSpecificOutput"]["additionalContext"]
         self.assertTrue(banner.startswith(
             "WARNING: Pitloop auto-rollover fell back to an auto-generated stub (no handoff file was found at `"))
         self.assertIn("Recover locked rulings from your handoff directory or STATUS.md before acting.", banner)
@@ -1259,9 +1309,19 @@ class ZeroBloatHandoffTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.ws), *args], check=True, capture_output=True)
 
     def test_request_handoff_prompt_has_lean_structure_and_no_personal_names(self):
+        core = handle_rollover_event(
+            "claude", "stop", {"session_id": "s1", "cwd": str(self.ws), "pct": 55},
+            env={}, state_dir=self.root / "core-state", spawn_clear=False,
+        )
+        self.assertEqual(core["decision"], "block")
+        for expected in ("55%", "48% rollover trigger", "## Next three actions",
+                         "Do not start new work; finish writing the file and stop."):
+            self.assertIn(expected, core["reason"])
+        for profile_only in ("Waiting on user", "Playbook", "locked rulings"):
+            self.assertNotIn(profile_only, core["reason"])
         out = handle_rollover_event(
             "claude", "stop", {"session_id": "s1", "cwd": str(self.ws), "pct": 55},
-            env={}, state_dir=self.state, spawn_clear=False,
+            env={}, state_dir=self.state, spawn_clear=False, rollover_policy=PROFILE_POLICY,
         )
         self.assertEqual(out["decision"], "block")
         reason = out["reason"]
@@ -1283,6 +1343,7 @@ class ZeroBloatHandoffTests(unittest.TestCase):
         env = {"HOME": str(self.root)}
         self.assertIsNone(hygiene.load_hygiene_config(self.root / "absent.json", env))
         self.assertEqual(hygiene.scan_text(reason, None), [])
+        self.assertEqual(hygiene.scan_text(core["reason"], None), [])
         config_file = self.root / "synthetic.json"
         config_file.write_text(json.dumps({"blocked_words": ["acme-corp", "internal-tag-99"]}), encoding="utf-8")
         config = hygiene.load_hygiene_config(config_file, env)
@@ -1301,7 +1362,7 @@ class ZeroBloatHandoffTests(unittest.TestCase):
         handoff.write_text("# H\n## Next three actions\n1. go\n" * 5, encoding="utf-8")
         res = run_pane_clear(
             harness="claude", pane_id="w1:p1", handoff_path=str(handoff), pending_dir=self.state,
-            runner=fake_runner, sleep_fn=lambda _: None,
+            runner=fake_runner, sleep_fn=lambda _: None, rollover_policy=PROFILE_POLICY,
         )
         self.assertTrue(res["ok"], res)
         self.assertIn(self.CLAUSE, prompts[0])
@@ -1316,7 +1377,7 @@ class ZeroBloatHandoffTests(unittest.TestCase):
         extra.write_text("EXTRA-SENTINEL", encoding="utf-8")
         out = handle_rollover_event(
             "claude", "session-start", {"session_id": "new", "cwd": str(self.ws)}, env={},
-            state_dir=self.state, spawn_clear=False, extra_context_files=(),
+            state_dir=self.state, spawn_clear=False, extra_context_files=(), rollover_policy=PROFILE_POLICY,
         )
         banner = out["hookSpecificOutput"]["additionalContext"]
         self.assertTrue(banner.startswith("Pitloop auto-rollover handoff loaded"))

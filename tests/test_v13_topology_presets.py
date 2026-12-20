@@ -68,6 +68,8 @@ class TopologyRenderTests(unittest.TestCase):
         self.assertEqual(by["solo"]["default_runtime"], "tmux")
         self.assertEqual(by["team"]["default_runtime"], "tmux")
         self.assertEqual(by["fleet"]["default_runtime"], "herdr")
+        self.assertEqual(by["fleet"]["summary"],
+                         "Coordinator (master planner), four planners, and a large self-healing executor pool.")
         for item in items:
             self.assertEqual(item["supported_runtimes"], list(VALID_TOPOLOGY_RUNTIMES))
             for key in ("summary", "review_mode", "features"):

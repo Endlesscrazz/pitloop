@@ -30,7 +30,7 @@ _PRESET_META: dict[str, dict[str, Any]] = {
         "features": ["verify_slot", "opposite_vendor_review", "protect_pool_panes", "parallel_review"],
     },
     "fleet": {
-        "summary": "Master planner, four planners, and a large self-healing executor pool.",
+        "summary": "Coordinator (master planner), four planners, and a large self-healing executor pool.",
         "planners": 4,
         "max_executors": 8,
         "review_mode": "parallel",

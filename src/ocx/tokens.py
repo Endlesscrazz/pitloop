@@ -13,9 +13,9 @@ import zlib
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
-from ocx.config import resolve_setting
+from ocx.config import WORKFLOW_FILENAME, _policy_file, load_workflow_policy, resolve_setting
 from ocx.herdr import extract_worktree_identity
-from ocx.schema import TokenSummary, ddl_transaction, ensure_telemetry_v2_schema
+from ocx.schema import TokenSummary, TokensPolicySpec, ddl_transaction, ensure_telemetry_v2_schema
 
 def estimate_weighted_cost_usd(
     model: str | None, *, input_tokens: int = 0, cache_create_tokens: int = 0,
@@ -546,17 +546,34 @@ def default_claude_projects_dir() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".claude" / "projects"
 
 
+def _workflow_tokens_policy() -> TokensPolicySpec:
+    """The active profile's [tokens] table; any problem gives the neutral core defaults."""
+    try:
+        tokens = load_workflow_policy().tokens
+    except Exception:
+        return TokensPolicySpec()
+    return tokens if isinstance(tokens, TokensPolicySpec) else TokensPolicySpec()
+
+
 def default_codex_sessions_dirs() -> list[Path]:
-    """Return configured session roots, or the existing standard roots."""
+    """Return configured session roots, or the existing standard root plus profile extras.
+
+    The environment setting wins when set. Otherwise the scan covers ~/.codex/sessions and
+    every [tokens].codex_sessions_dirs entry of the active profile, once each, in order.
+    """
     configured = resolve_setting("CODEX_SESSIONS_DIRS")  # "" is an explicit empty list, None is unset
     if configured is not None:
         return [Path(part).expanduser() for part in configured.split(":") if part]
-    return [
-        candidate for candidate in (
-            Path.home() / ".codex" / "sessions",
-            Path.home() / ".codex-uni" / "sessions",
-        ) if candidate.is_dir()
-    ]
+    candidates: list[Path] = [Path.home() / ".codex" / "sessions"]
+    for raw in _workflow_tokens_policy().codex_sessions_dirs:
+        text = os.path.expandvars(str(raw).strip()) if isinstance(raw, str) else ""
+        if text:
+            candidates.append(Path(text).expanduser())
+    unique: list[Path] = []
+    for candidate in candidates:
+        if candidate not in unique:
+            unique.append(candidate)
+    return [candidate for candidate in unique if candidate.is_dir()]
 
 
 def default_gemini_dirs() -> list[Path]:
@@ -981,21 +998,53 @@ def _ingest_gemini_session_json(
     return accepted, errors
 
 
+_SUBROOTS_CACHE: dict[tuple[str, int | None, int | None], tuple[str, ...]] = {}
+
+
+def _configured_projects_subroots() -> tuple[str, ...]:
+    """The active profile's [tokens].projects_subroots, cached while workflow.toml is unchanged.
+
+    Ingestion attributes every turn, so the file is parsed again only when it changes.
+    """
+    try:
+        path = _policy_file(None, WORKFLOW_FILENAME)
+        try:
+            info = path.stat()
+            key = (str(path), info.st_mtime_ns, info.st_size)
+        except OSError:
+            key = (str(path), None, None)
+        cached = _SUBROOTS_CACHE.get(key)
+        if cached is None:
+            cached = tuple(load_workflow_policy(path).tokens.projects_subroots)
+            _SUBROOTS_CACHE.clear()
+            _SUBROOTS_CACHE[key] = cached
+        return cached
+    except Exception:
+        return ()
+
+
 def attribute_cwd(
-    cwd: str | None, *, is_sidechain: bool = False,
+    cwd: str | None, *, is_sidechain: bool = False, projects_subroots: Sequence[str] | None = None,
 ) -> tuple[str | None, str | None, str]:
-    """Attribute a working directory to a project, task, and agent role."""
+    """Attribute a working directory to a project, task, and agent role.
+
+    A path under projects/<subroot>/<repo> counts as <repo> only when <subroot> is listed in
+    projects_subroots; None reads the list from the active profile (empty by default).
+    """
     identity = extract_worktree_identity(cwd or "")
     if identity is not None:
         project, task_id = identity
         return project, task_id, "subagent" if is_sidechain else "executor"
     project = None
     if cwd:
+        if projects_subroots is None:
+            projects_subroots = _configured_projects_subroots()
+        subroots = {entry.strip() for entry in projects_subroots if isinstance(entry, str) and entry.strip()}
         parts = Path(os.path.normpath(cwd)).parts
         for index, part in enumerate(parts):
             if part == "projects" and index + 1 < len(parts):
                 project_index = index + 1
-                if parts[project_index] == "Clones":
+                if parts[project_index] in subroots:
                     project_index += 1
                 if project_index < len(parts):
                     project = parts[project_index]

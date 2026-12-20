@@ -30,6 +30,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
+from .schema import RolloverPolicySpec
 from .rollover import (
     DEFAULT_HARD_CAP_PCT,
     DEFAULT_MAX_LEEWAY_SEC,
@@ -391,10 +392,111 @@ def _read_context_pct(
     return 0, meta
 
 
-_GENERIC_ROLE_TOKENS = frozenset({"work", "side", "claude", "codex", "agy", "session"})
+_GENERIC_ROLE_TOKENS = frozenset({"claude", "codex", "agy", "session"})
 _MIN_HANDOFF_BYTES = 80
 _HANDOFF_MTIME_SLACK_SEC = 5.0
 _FALLBACK_MARKER = "(auto-fallback)"
+
+# Neutral core rollover texts. A profile's workflow.toml [rollover] table can replace each one.
+_CORE_REQUEST_HANDOFF = (
+    "Context reached {pct}% ({threshold_pct}% rollover trigger). Write a concise handoff to "
+    "`{target_path}` with the goal, the current state, the open work and blockers, and a "
+    "`## Next three actions` section with the exact next steps. "
+    "Do not start new work; finish writing the file and stop."
+)
+_CORE_RESUME_NUDGE = (
+    "Context rollover complete ({harness}). Handoff saved at {handoff_path}; "
+    "start from the \"Next three actions\" section of the handoff. "
+    "If anything looks truncated or missing, read {handoff_path} in full first."
+)
+_CORE_SESSION_START_PREFIX = (
+    "Pitloop auto-rollover handoff loaded from `{handoff_path}`. "
+    "Check the current state, then start from `## Next three actions` below; "
+    "read `{handoff_path}` directly if any section was omitted.\n\n"
+)
+_CORE_FALLBACK_WARNING = (
+    "WARNING: Pitloop auto-rollover fell back to an auto-generated stub "
+    "(no handoff file was found at `{handoff_path}`). Check the current state before acting.\n\n"
+)
+_CORE_FALLBACK_NEXT_ACTIONS: tuple[str, ...] = (
+    "Check `git status` and active tasks via `pitloop status`.",
+    "Re-attach any active background monitors or pending reviews.",
+    "Continue from the most recent decisions.",
+)
+
+
+def _rollover_diagnostic(detail: str) -> None:
+    """Record a rollover policy problem without ever raising into a hook."""
+    try:
+        from .schema import record_diagnostic
+
+        record_diagnostic("rollover_policy", detail, command="rollover")
+    except Exception:
+        pass
+
+
+def _resolve_rollover_policy(rollover_policy: RolloverPolicySpec | None = None) -> RolloverPolicySpec:
+    """Return the given policy, else the active profile's [rollover] table; never raises.
+
+    A missing workflow.toml is the normal zero-config case and gives the core texts silently.
+    A file that exists but cannot be used gives the core texts plus a diagnostic row.
+    """
+    if rollover_policy is not None:
+        return rollover_policy
+    try:
+        from .config import load_workflow_policy
+
+        policy = load_workflow_policy()
+        source_exists = bool(policy.source) and os.path.exists(policy.source)
+        if source_exists or not policy.source:
+            for note in policy.diagnostics:
+                _rollover_diagnostic(note)
+        rollover = policy.rollover
+        return rollover if isinstance(rollover, RolloverPolicySpec) else RolloverPolicySpec()
+    except Exception as error:
+        _rollover_diagnostic(f"cannot load the workflow policy ({type(error).__name__}: {error}); using core texts")
+        return RolloverPolicySpec()
+
+
+def _render_rollover_text(template: str, core: str, key: str, values: Mapping[str, Any]) -> str:
+    """Fill a configured template, or the core text when it is unset, malformed, or renders blank."""
+    if template:
+        try:
+            text = template.format(**values)
+        except Exception as error:  # KeyError, ValueError, IndexError and friends from str.format
+            _rollover_diagnostic(f"rollover.{key}: cannot fill the template ({type(error).__name__}: {error}); "
+                                 "using the core text")
+        else:
+            if text.strip():
+                return text
+            _rollover_diagnostic(f"rollover.{key}: the template renders blank; using the core text")
+    return core.format(**values)
+
+
+def _render_rollover_block(template: str, core: str, key: str, values: Mapping[str, Any]) -> str:
+    """Like _render_rollover_text, but always end with one blank line before the text that follows."""
+    text = _render_rollover_text(template, core, key, values)
+    return text if text.endswith("\n\n") else text.rstrip("\n") + "\n\n"
+
+
+def _fallback_next_actions(policy: RolloverPolicySpec) -> tuple[str, ...]:
+    configured = tuple(policy.fallback_next_actions or ())
+    actions = tuple(action for action in configured if isinstance(action, str) and action.strip())
+    if actions:
+        return actions
+    if configured:
+        _rollover_diagnostic("rollover.fallback_next_actions: every entry is blank; using the core actions")
+    return _CORE_FALLBACK_NEXT_ACTIONS
+
+
+def _generic_role_tokens(policy: RolloverPolicySpec | None) -> frozenset[str]:
+    if policy is None:
+        return _GENERIC_ROLE_TOKENS
+    extra = {
+        token.strip().lower() for token in (policy.generic_role_tokens or ())
+        if isinstance(token, str) and token.strip()
+    }
+    return _GENERIC_ROLE_TOKENS | extra
 
 
 def _handoff_root(cwd: str) -> Path:
@@ -454,10 +556,11 @@ def _is_real_handoff(path: Path, since_epoch: float | None) -> bool:
     return _FALLBACK_MARKER not in head.lower()
 
 
-def _role_tokens(role_hint: str) -> set[str]:
+def _role_tokens(role_hint: str, rollover_policy: RolloverPolicySpec | None = None) -> set[str]:
+    generic = _generic_role_tokens(rollover_policy)
     return {
         tok for tok in re.split(r"[^a-z0-9]+", role_hint.lower())
-        if len(tok) >= 3 and tok not in _GENERIC_ROLE_TOKENS
+        if len(tok) >= 3 and tok not in generic
     }
 
 
@@ -468,6 +571,7 @@ def _find_recent_handoff(
     handoff_dirs: Sequence[str] = (),
     since_epoch: float | None = None,
     role_hint: str = "",
+    rollover_policy: RolloverPolicySpec | None = None,
 ) -> Path | None:
     """Return the newest real handoff the session wrote, preferring the requested target path."""
     if _is_real_handoff(target_path, since_epoch):
@@ -477,7 +581,7 @@ def _find_recent_handoff(
     for d in (*_resolve_handoff_dirs(root, handoff_dirs), target_path.parent):
         if d.is_dir() and d not in dirs:
             dirs.append(d)
-    tokens = _role_tokens(role_hint)
+    tokens = _role_tokens(role_hint, _resolve_rollover_policy(rollover_policy))
     ranked: list[tuple[tuple[int, int, float], Path]] = []
     seen: set[Path] = set()
     for d in dirs:
@@ -583,7 +687,9 @@ def _write_fallback_handoff(
     role_hint: str = "",
     pane_id: str = "",
     git_branch: str | None = None,
+    rollover_policy: RolloverPolicySpec | None = None,
 ) -> None:
+    actions = _fallback_next_actions(_resolve_rollover_policy(rollover_policy))
     if git_branch is None:
         git_branch = _detect_git_branch(cwd)
     lines = [
@@ -595,13 +701,8 @@ def _write_fallback_handoff(
     lines.append(f"- CWD: `{cwd}`")
     if git_branch:
         lines.append(f"- Git branch: `{git_branch}`")
-    lines += [
-        "",
-        "## Next three actions",
-        "1. Check `git status` and active tasks via `pitloop status`.",
-        "2. Re-attach any active background monitors or pending reviews.",
-        "3. Continue from the most recent locked decisions.",
-    ]
+    lines += ["", "## Next three actions"]
+    lines.extend(f"{index}. {action}" for index, action in enumerate(actions, start=1))
     recent = _recent_user_messages(transcript_path)
     if recent:
         lines.extend(["", "## Recent user context (extracted from transcript)"])
@@ -877,6 +978,7 @@ def run_pane_clear(
     pending_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
+    rollover_policy: RolloverPolicySpec | None = None,
 ) -> dict[str, Any]:
     """Wait for pane idle across any supported harness and send its native reset command."""
     norm_harness = (harness or "").strip().lower()
@@ -943,11 +1045,9 @@ def run_pane_clear(
         [*prefix, "agent", "wait", pane_id, "--until", "idle", "--until", "done", "--until", "unknown", "--timeout", "15000"],
         capture_output=True, text=True, check=False, timeout=20.0,
     )
-    nudge = (
-        f"Context rollover complete ({norm_harness}). Handoff saved at {handoff_path}; "
-        "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors "
-        "and start from the \"Next three actions\" section of the handoff. "
-        f"If anything looks truncated or missing, read {handoff_path} in full first."
+    nudge = _render_rollover_text(
+        _resolve_rollover_policy(rollover_policy).resume_nudge_template, _CORE_RESUME_NUDGE,
+        "resume_nudge_template", {"harness": norm_harness, "handoff_path": handoff_path},
     )
     prompt_res = runner(
         [*prefix, "agent", "prompt", pane_id, nudge],
@@ -981,14 +1081,27 @@ def handle_rollover_event(
     context_window_tokens: int = 0,
     claude_settings_path: Path | None = None,
     max_session_start_chars: int = _SESSION_START_MAX_CHARS,
+    rollover_policy: RolloverPolicySpec | None = None,
 ) -> dict[str, Any]:
-    """Handle one native hook event for claude, agy, or codex and return native stdout JSON."""
+    """Handle one native hook event for claude, agy, or codex and return native stdout JSON.
+
+    Rollover texts come from rollover_policy when given, else from the active profile's
+    workflow.toml; any problem there falls back to the neutral core texts.
+    """
     norm_harness = (harness or "").strip().lower()
     norm_event = (event or "").strip().lower()
     if norm_harness not in SUPPORTED_ROLLOVER_HARNESSES:
         return {}
     if norm_event not in SUPPORTED_ROLLOVER_EVENTS:
         return {}
+
+    loaded_policy: list[RolloverPolicySpec] = []
+
+    def policy() -> RolloverPolicySpec:
+        # Load once, and only on the paths that render text or rank handoffs.
+        if not loaded_policy:
+            loaded_policy.append(_resolve_rollover_policy(rollover_policy))
+        return loaded_policy[0]
 
     eff_env = os.environ if env is None else env
     eff_state_dir = state_dir if state_dir is not None else default_rollover_state_dir()
@@ -1048,18 +1161,17 @@ def handle_rollover_event(
             except OSError:
                 handoff_text = ""
             if handoff_text:
+                active = policy()
+                values = {"handoff_path": str(hpath)}
                 prefix = ""
                 if pending.get("is_fallback") is True or _FALLBACK_MARKER in handoff_text[:200].lower():
-                    prefix = (
-                        "WARNING: Pitloop auto-rollover fell back to an auto-generated stub "
-                        f"(no handoff file was found at `{hpath}`). Recover locked rulings from "
-                        "your handoff directory or STATUS.md before acting.\n\n"
+                    prefix = _render_rollover_block(
+                        active.fallback_warning_template, _CORE_FALLBACK_WARNING,
+                        "fallback_warning_template", values,
                     )
-                prefix += (
-                    f"Pitloop auto-rollover handoff loaded from `{hpath}`. "
-                    "If `Waiting on user` is `yes`, report state and wait; otherwise re-attach "
-                    "listed monitors and start from `## Next three actions` below; "
-                    f"read `{hpath}` directly if any section was omitted.\n\n"
+                prefix += _render_rollover_block(
+                    active.session_start_prefix_template, _CORE_SESSION_START_PREFIX,
+                    "session_start_prefix_template", values,
                 )
                 banner = _fit_handoff(prefix, handoff_text, hpath, budget)
         if extra_context_files and _claim_extra_context(
@@ -1148,17 +1260,9 @@ def handle_rollover_event(
 
     if decision.action == "request_handoff":
         target_path = decision.handoff_path or str(hpath_candidate)
-        reason = (
-            f"Context reached {pct}% ({threshold_pct}% rollover trigger). Write a concise <=400-word "
-            f"handoff to `{target_path}` with this exact structure. "
-            "Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. "
-            "Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. "
-            "(1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. "
-            "(2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, "
-            "and the monitor/status commands needed to re-attach. "
-            "(3) ## Next three actions: exact next steps; at most two on-demand file pointers, "
-            "no startup reading list. "
-            "Do not start new work; finish writing the file and stop."
+        reason = _render_rollover_text(
+            policy().request_handoff_template, _CORE_REQUEST_HANDOFF, "request_handoff_template",
+            {"pct": pct, "threshold_pct": threshold_pct, "target_path": target_path},
         )
         if norm_harness == "agy":
             return {"decision": "continue", "reason": reason}
@@ -1171,7 +1275,7 @@ def handle_rollover_event(
         target = Path(decision.handoff_path or str(hpath_candidate))
         found = _find_recent_handoff(
             cwd=launch_cwd, target_path=target, handoff_dirs=handoff_dirs,
-            since_epoch=decision.requested_at, role_hint=role_hint,
+            since_epoch=decision.requested_at, role_hint=role_hint, rollover_policy=policy(),
         )
         is_fallback = found is None
         if found is not None:
@@ -1181,7 +1285,7 @@ def handle_rollover_event(
                 target = hpath_candidate  # never overwrite an existing stale handoff
             _write_fallback_handoff(
                 target, norm_harness, launch_cwd, transcript_path=transcript_path,
-                role_hint=role_hint, pane_id=pane_id,
+                role_hint=role_hint, pane_id=pane_id, rollover_policy=policy(),
             )
         _stage_pending_handoff(
             pending_dir=eff_pending_dir,
