@@ -11,6 +11,8 @@ from unittest.mock import patch
 from ocx.config import (
     default_config_path,
     load_config,
+    load_guardrail_rules,
+    load_workflow_policy,
     resolve_project_defaults,
     resolve_project_port_config,
     resolve_project_receipts_dir,
@@ -20,7 +22,7 @@ from ocx.config import (
 )
 from ocx.schema import (BudgetSpec, ContainerSpec, CriticReport, EscalationGateSpec,
                         GuardrailsSpec, HooksSpec, McpSpec, OcxConfig, OverrideSpec,
-                        ReviewSpec, RoleBoundariesSpec, RolloverSpec)
+                        ReviewSpec, RoleBoundariesSpec, RolloverSpec, TopologyPolicySpec, WorkflowPolicySpec)
 
 
 
@@ -369,19 +371,19 @@ class ConfigTests(unittest.TestCase):
     def test_pool_scope_roundtrip_default_and_rejects_non_strings(self):
         self.assertNotIn("pool_session", OcxConfig().to_dict()["defaults"])
         self.assertNotIn("pool_tab", OcxConfig().to_dict()["defaults"])
-        self.write_config({"defaults": {"pool_session": " side ", "pool_tab": "executor-sessions"}})
+        self.write_config({"defaults": {"pool_session": " demo-session ", "pool_tab": "executor-sessions"}})
         config = load_config(self.path)
-        self.assertEqual((config.default_pool_session, config.default_pool_tab), ("side", "executor-sessions"))
+        self.assertEqual((config.default_pool_session, config.default_pool_tab), ("demo-session", "executor-sessions"))
         save_config(config, self.path)
         reloaded = load_config(self.path)
-        self.assertEqual((reloaded.default_pool_session, reloaded.default_pool_tab), ("side", "executor-sessions"))
-        self.assertEqual(reloaded.to_dict()["defaults"]["pool_session"], "side")
+        self.assertEqual((reloaded.default_pool_session, reloaded.default_pool_tab), ("demo-session", "executor-sessions"))
+        self.assertEqual(reloaded.to_dict()["defaults"]["pool_session"], "demo-session")
         self.write_config({"defaults": {"pool_session": "  ", "pool_tab": ""}})
         cleared = load_config(self.path)
         self.assertEqual((cleared.default_pool_session, cleared.default_pool_tab), ("", ""))
         self.assertNotIn("pool_session", cleared.to_dict()["defaults"])
         for key in ("pool_session", "pool_tab"):
-            for value in (None, 3, True, ["side"]):
+            for value in (None, 3, True, ["demo-session"]):
                 with self.subTest(key=key, value=value):
                     self.write_config({"defaults": {key: value}})
                     with self.assertRaisesRegex(ValueError, f"defaults\\.{key}"):
@@ -732,6 +734,156 @@ class CriticReportDeltaTests(unittest.TestCase):
                          ("delta", "abc123", 2))
         self.assertEqual(list(self.make(downgraded_count=1).to_dict())[-1], "downgraded_count")
         self.assertNotIn("review_mode", self.make(downgraded_count=1).to_dict())
+
+
+WORKFLOW_TOML = """
+[rollover]
+generic_role_tokens = ["planner", "executor"]
+request_handoff_template = "Write a handoff for {role}."
+resume_nudge_template = "Resume from {path}."
+session_start_prefix_template = "Session {n}:"
+fallback_warning_template = "No handoff found for {role}."
+fallback_next_actions = ["Read the plan", "Run the tests"]
+
+[tokens]
+codex_sessions_dirs = ["~/sessions-a", "~/sessions-b"]
+projects_subroots = ["projects"]
+
+[topology]
+default_actor = "lead"
+recommendation_label = "Lead recommends"
+
+[skills]
+global_dir = "~/skills"
+canonical_dir = "~/skills/canonical"
+
+[arch_sync]
+status_filename = "STATUS.md"
+north_star_path = "docs/NORTH_STAR.md"
+project_dirs = ["projects"]
+extra_project_subdirs = ["apps", "libs"]
+"""
+
+
+class ProfilePolicyFileTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="profile-policy-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+
+    def test_guardrail_rules_load_beside_config_json_and_stay_out_of_config_json(self):
+        from tests.test_guardrails_profile_separation import PARITY_RULES_TOML
+
+        (self.root / "guardrail_rules.toml").write_text(PARITY_RULES_TOML, encoding="utf-8")
+        config = load_config(self.config)
+        rules = config.guardrails.rules
+        self.assertEqual(rules.source, str(self.root / "guardrail_rules.toml"))
+        self.assertEqual((rules.error, rules.diagnostics), ("", ()))
+        self.assertEqual(rules.subagent_tier.rules.claude_inheriting_types,
+                         ("", "general-purpose", "claude", "explore", "plan"))
+        self.assertIs(rules.subagent_tier.rules.invoke_subagent_require_explicit_model, True)
+        self.assertNotIn("rules", config.guardrails.to_dict())
+        self.assertEqual(config.guardrails, GuardrailsSpec())  # file contents never change config equality
+        for source in (self.root, self.config, self.root / "guardrail_rules.toml"):
+            with self.subTest(source=source):
+                self.assertEqual(load_guardrail_rules(source), rules)
+        self.config.write_text(json.dumps({"guardrails": {"rules": {}}}))
+        with self.assertRaisesRegex(ValueError, "Unknown guardrails setting: rules"):
+            load_config(self.config)
+
+    def test_guardrail_rules_default_location_and_missing_file(self):
+        with patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.config)}):
+            rules = load_guardrail_rules()
+        self.assertEqual(rules.source, str(self.root / "guardrail_rules.toml"))
+        self.assertIsNone(rules.subagent_tier)
+        self.assertIn("file not found", rules.error)
+        self.assertIn("Create the file", rules.error)
+        self.assertEqual(rules.pool_panes.deny_reason,
+                         "Do not close executor pool panes. Release the slot with 'pitloop clean <task_id>' instead.")
+
+    def test_unreadable_guardrail_rules_never_raise(self):
+        (self.root / "guardrail_rules.toml").mkdir()
+        rules = load_guardrail_rules(self.root)
+        self.assertIsNone(rules.subagent_tier)
+        self.assertIn("cannot read the file", rules.error)
+        (self.root / "guardrail_rules.toml").rmdir()
+        (self.root / "guardrail_rules.toml").write_bytes(b"\xff\xfe[")
+        self.assertIn("cannot read the file", load_guardrail_rules(self.root).error)
+        self.assertIn("cannot read the file", load_config(self.config).guardrails.rules.error)  # never raises
+
+    def test_guardrail_rules_pool_panes_override_and_bad_values(self):
+        path = self.root / "guardrail_rules.toml"
+        path.write_text('[pool_panes]\ndeny_reason = "Keep slots."\n', encoding="utf-8")
+        rules = load_guardrail_rules(self.root)
+        self.assertEqual(rules.pool_panes.deny_reason, "Keep slots.")
+        self.assertIn("missing table [subagent_tier]", rules.error)
+        path.write_text("pool_panes = 3\n", encoding="utf-8")
+        self.assertIn("[pool_panes] must be a table", "\n".join(load_guardrail_rules(self.root).diagnostics))
+        path.write_text('[pool_panes]\ndeny_reason = ""\n', encoding="utf-8")
+        rules = load_guardrail_rules(self.root)
+        self.assertIn("deny_reason must be a non-empty string", "\n".join(rules.diagnostics))
+        self.assertTrue(rules.pool_panes.deny_reason.startswith("Do not close executor pool panes."))
+
+    def test_workflow_policy_loads_every_section(self):
+        (self.root / "workflow.toml").write_text(WORKFLOW_TOML, encoding="utf-8")
+        policy = load_workflow_policy(self.config)
+        self.assertEqual(policy.diagnostics, ())
+        self.assertEqual(policy.source, str(self.root / "workflow.toml"))
+        self.assertEqual(policy.rollover.generic_role_tokens, ("planner", "executor"))
+        self.assertEqual(policy.rollover.fallback_next_actions, ("Read the plan", "Run the tests"))
+        self.assertEqual(policy.rollover.request_handoff_template, "Write a handoff for {role}.")
+        self.assertEqual(policy.rollover.resume_nudge_template, "Resume from {path}.")
+        self.assertEqual(policy.rollover.session_start_prefix_template, "Session {n}:")
+        self.assertEqual(policy.rollover.fallback_warning_template, "No handoff found for {role}.")
+        self.assertEqual(policy.tokens.codex_sessions_dirs, ("~/sessions-a", "~/sessions-b"))
+        self.assertEqual(policy.tokens.projects_subroots, ("projects",))
+        self.assertEqual(policy.topology, TopologyPolicySpec("lead", "Lead recommends"))
+        self.assertEqual((policy.skills.global_dir, policy.skills.canonical_dir), ("~/skills", "~/skills/canonical"))
+        self.assertEqual(policy.arch_sync.status_filename, "STATUS.md")
+        self.assertEqual(policy.arch_sync.north_star_path, "docs/NORTH_STAR.md")
+        self.assertEqual(policy.arch_sync.project_dirs, ("projects",))
+        self.assertEqual(policy.arch_sync.extra_project_subdirs, ("apps", "libs"))
+        self.assertEqual(load_workflow_policy(self.root), policy)
+        self.assertEqual(load_workflow_policy(self.root / "workflow.toml"), policy)
+
+    def test_workflow_policy_missing_or_malformed_returns_neutral_defaults(self):
+        neutral = WorkflowPolicySpec()
+        self.assertEqual((neutral.topology.default_actor, neutral.topology.recommendation_label),
+                         ("planner", "Planner recommends"))
+        self.assertEqual((neutral.tokens.projects_subroots, neutral.arch_sync.extra_project_subdirs), ((), ()))
+        self.assertEqual(neutral.rollover.request_handoff_template, "")
+        with patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.config)}):
+            missing = load_workflow_policy()
+        self.assertEqual(replace(missing, source="", diagnostics=()), neutral)
+        self.assertIn("file not found", missing.diagnostics[0])
+        for content in ("[rollover\n", "\xff", "[topology]\ndefault_actor = ["):
+            with self.subTest(content=content):
+                (self.root / "workflow.toml").write_text(content, encoding="utf-8", errors="surrogateescape")
+                policy = load_workflow_policy(self.root)
+                self.assertEqual(replace(policy, source="", diagnostics=()), neutral)
+                self.assertEqual(len(policy.diagnostics), 1)
+
+    def test_workflow_policy_unknown_handoff_dirs_and_bad_types_are_diagnostics(self):
+        (self.root / "workflow.toml").write_text(
+            'arch_sync = []\n[rollover]\nhandoff_dirs = ["x"]\ngeneric_role_tokens = "planner"\nresume_nudge_template = 4\n'
+            '[topology]\ndefault_actor = "lead"\nenabled = true\n[future]\nx = 1\n[skills]\nglobal_dir = "~/s"\n',
+            encoding="utf-8")
+        policy = load_workflow_policy(self.root)
+        self.assertFalse(hasattr(policy.rollover, "handoff_dirs"))
+        self.assertEqual(policy.rollover.generic_role_tokens, ())
+        self.assertEqual(policy.rollover.resume_nudge_template, "")
+        self.assertEqual(policy.topology.default_actor, "lead")
+        self.assertEqual(policy.skills.global_dir, "~/s")
+        notes = "\n".join(policy.diagnostics)
+        for text in ("key rollover.handoff_dirs", "rollover.handoff_dirs is the only handoff authority",
+                     "rollover.generic_role_tokens must be a list of strings",
+                     "rollover.resume_nudge_template must be a string", "key topology.enabled",
+                     "table [future]", "[arch_sync] must be a table; using defaults"):
+            self.assertIn(text, notes)
+        self.assertEqual(len(policy.diagnostics), 6)
+        self.assertEqual(policy.arch_sync, WorkflowPolicySpec().arch_sync)
 
 
 if __name__ == "__main__":

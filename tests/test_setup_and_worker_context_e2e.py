@@ -15,6 +15,7 @@ from unittest.mock import patch
 from ocx.delegate_runner import run_delegation
 from ocx.harness_contract import unified_pre_tool_matcher
 from ocx.universal_setup import setup_harnesses
+from tests.test_guardrails_profile_separation import PARITY_RULES_TOML
 
 
 class SetupAndWorkerContextE2E(unittest.TestCase):
@@ -30,6 +31,8 @@ class SetupAndWorkerContextE2E(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.config.write_text(json.dumps({"guardrails": {"secrets_enabled": True,
                                                           "subagent_tier_enabled": True}}))
+        # The subagent tier reads its rules from the profile file beside config.json.
+        (self.config.parent / "guardrail_rules.toml").write_text(PARITY_RULES_TOML, encoding="utf-8")
 
     def process(self, args, payload=None, *, code=False):
         command = [sys.executable, "-c"] if code else [sys.executable, "-m", "pitloop.cli"]

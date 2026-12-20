@@ -17,6 +17,7 @@ from ocx.schema import SQLITE_DDL
 from ocx.rollover import list_active_subagents, load_session_identity
 from ocx.shunt import evaluate_pre_tool_use
 from ocx.universal_hook import detect_harness_from_payload, handle_universal_hook
+from tests.test_guardrails_profile_separation import PARITY_RULES_TOML
 
 
 def setUpModule():
@@ -53,6 +54,9 @@ class SubagentTierHookTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.config = self.root / "config.json"
+        # The subagent tier reads its rules from the profile file beside config.json.
+        self.rules = self.root / "guardrail_rules.toml"
+        self.rules.write_text(PARITY_RULES_TOML, encoding="utf-8")
         self.configure(True)
 
     def configure(self, enabled):
@@ -111,6 +115,19 @@ class SubagentTierHookTests(unittest.TestCase):
             for args, denied in cases:
                 with self.subTest(name=name, args=args):
                     self.check_spawn({"tool_name": name, "tool_input": args}, denied)
+
+    def test_missing_rules_file_denies_subagents_only_through_hook(self):
+        self.rules.unlink()
+        for payload in ({"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "image-generator"}}},
+                        {"tool_name": "Agent", "tool_input": {"subagent_type": "reader-x"}},
+                        {"tool_name": "Task", "tool_input": {"subagent_type": "Explore", "model": "haiku"}}):
+            with self.subTest(payload=payload):
+                self.check_spawn(payload, True)
+        harness, response = handle_universal_hook(
+            "PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": str(self.rules), "content": "x"}},
+            env={"OCX_ROLE": "planner"}, cwd=self.root, config_path=self.config,
+            db_path=self.root / "absent.db", state_dir=self.root / "state")
+        self.assertEqual(response, {})
 
     def test_disabled_subagent_guardrail_preserves_opt_in(self):
         self.configure(False)
