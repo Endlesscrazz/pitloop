@@ -2,7 +2,9 @@
 
 **Current Release:** `v1.6.0` is the stable tag. CI covers Linux and macOS with Python 3.11–3.13 and Node 24.
 
-This file tracks what is shipped and the ordered milestones ahead. Deep design docs live in [SPEC.md](SPEC.md) and `docs/moonshot/01–05`.
+**Baseline (snapshot 2026-12-19):** `v1.6.0` plus quota failover work: cooldown commands, headless tool switching and plain-English docs ([docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md)). The next cycle is `v1.7.0`, which retires the old `ocx` names ([docs/MIGRATION.md](docs/MIGRATION.md)).
+
+This file tracks what is shipped and the ordered milestones ahead. The current specification is [SPEC.md](SPEC.md). Early design notes live in [docs/moonshot/](docs/moonshot/README.md) and are historical. Open items are in [BACKLOG.md](BACKLOG.md).
 
 ---
 
@@ -79,7 +81,7 @@ This file tracks what is shipped and the ordered milestones ahead. Deep design d
 - **Durable Background Delegation & Pull/Lease `PlannerInbox` (`16-C`, offline-tested):** Persistent `delegation_jobs` and `planner_delivery_*` tables with lease-based claim/ack/reconcile (`pitloop inbox`) and receipt-evidence-wins settlement (`F2`). Offline tests include an MCP stdio client; live planner trials (`CP11`) remain separately gated.
 - **Pitloop-First Commands, Settings & Reversible Synthetic Migration (`M01`–`M07`):** Public inventory guard (`docs/migrations/v16-ocx-inventory.md`), `pitloop/<task_id>` default branches, `PITLOOP_*` settings with `OCX_*` compatibility warnings, dual-disable and live recipient checks for planner notifications, WAL-aware `pitloop profile migrate` preview/apply/recovery with retired-ledger DDL guards (verified on synthetic homes), and an offline installed-wheel gate (`M07`).
 - **Honest Offline Evidence & Reconciliation (`16-D`):** Read-only `pitloop outcomes --evidence-report --json` (`src/ocx/outcomes.py`) covering request-ID overlap scoring with dependency checks, producer-receipt provider independence, Window 1 diagnosis replay across amendments, and explicit `"unknown"` / `None` reporting for unrecorded metrics.
-- **Verification:** `4,060` Python tests passing in clean `env -i` (`0` live-DB reads across `117` test modules) + `uv build` + offline wheel install gate.
+- **Verification:** Hermetic Python suite in a clean `env -i` environment with no live-DB reads, plus `uv build` and an offline wheel install gate. The count changes with each commit; the run command is in [README.md](README.md).
 
 ### C1a benchmark audit & disposable observer hold (`2026-12-13`)
 
@@ -98,10 +100,12 @@ See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility
 
 ## Next Milestones
 
-### `v1.7.0` — Retire OCX (`M08`–`M12`)
+### `v1.7.0` — Retire OCX and clean the core (`M08`–`M12`)
 
 - Move engine modules from `src/ocx/` to `src/pitloop/` (`M08`), switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
 - Strengthen runtime portability so workflows run identically across `herdr`, `tmux`, and headless modes.
+- Keep docs vendor-neutral and beginner-first: one front page ([README.md](README.md)), one page per topic ([docs/PROFILES.md](docs/PROFILES.md), [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md), [docs/MIGRATION.md](docs/MIGRATION.md)).
+- Work through the open rows in [BACKLOG.md](BACKLOG.md), including `verify` clearing an inherited `PYTHONPATH` (`BL-14`).
 - Confirm live PyPI publication and `Endlesscrazz/homebrew-tap` availability before recommending registry installs in `README.md`.
 
 ### Optional / Future

@@ -1,8 +1,8 @@
-# Pitloop Technical Specification (`v1.0.0`)
+# Pitloop Technical Specification (`v1.6.x`)
 
-**Status:** Canonical specification for the `pitloop` control plane (`pitloop` CLI, legacy aliases `ocx2` / `ocx`).
+**Status:** Canonical specification for the `pitloop` control plane at the `v1.6.x` baseline (snapshot 2026-12-19). `pitloop` is the primary command. The old `ocx` and `ocx2` aliases are temporary and go away in `v1.7.0` (see [docs/MIGRATION.md](docs/MIGRATION.md)).
 
-Pitloop is a zero-dependency local control plane for multi-harness coding agents (Claude Code, Codex CLI, Antigravity `agy`, Gemini CLI). It enforces task contracts, worktree isolation, deterministic verification, tamper-proof opposite-family code review, portable user profiles, bounded unattended wave loops, anti-bloat JIT lessons, and subagent-aware context rollover.
+Pitloop is a zero-dependency local control plane for multi-harness coding agents. Support varies by tool and operation; see [docs/CAPABILITIES.md](docs/CAPABILITIES.md). It enforces task contracts, worktree isolation, deterministic verification, tamper-proof opposite-family code review, portable user profiles, bounded unattended wave loops, anti-bloat JIT lessons, and subagent-aware context rollover.
 
 ---
 
@@ -12,6 +12,7 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
 - **Supported platforms:** macOS and Linux (Windows via WSL2). Pitloop uses POSIX process groups, `AF_UNIX` sockets, `fcntl` locks, `/bin/sh` acceptance runners, and symlinks.
 - **No hidden LLM calls in the control plane:** Routing, skill matching, verification, wave supervision, lesson retrieval, rollover decisions, and UI rendering execute deterministically in Python or TypeScript at zero token cost.
 - **Never merges to `main`:** Unattended waves merge only onto `wave/<name>` branches. Human approval owns promotion to `main`.
+- **Honest evidence:** Offline tests prove the behavior in this spec. No live model, account, billing plan or live planner trial backs it. A field the ledger never recorded is reported as `unknown`.
 - **Reversible profile adoption:** `pitloop profile init` and `sync` default to dry-run, write only inside fenced markers, store SHA-256 backups, and restore exact pre-apply bytes on `pitloop profile eject`.
 
 ---
@@ -21,13 +22,13 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
 1. **Private Portable Profile (user-owned repo):**
    - `profile.toml`, `models.toml`, `topology.toml`, `worktree.toml`, `guardrails.toml`, `contexts/*.toml`, and `skills/`.
    - Path tokens (`${HOME}`, `${WORKSPACE_ROOT}`, `${CACHE_DIR}`) expand strictly against target home, never host home.
-2. **Core Control Plane (`src/ocx/`, exposed via `src/pitloop/`):**
-   - **Ledger & State Machine (`store.py`, `state_machine.py`, `schema.py`):** SQLite WAL ledger (`~/.local/share/ocx/ocx.db`, override via `OCX_DB_PATH`) and atomic UI snapshot (`~/.local/share/ocx/state.json`, override via `OCX_STATE_PATH`).
+2. **Core Control Plane (`src/ocx/` engine package, exposed via `src/pitloop/`):** The engine package keeps its `src/ocx/` name in `v1.6.x`. It moves into `src/pitloop/` in `v1.7.0`.
+   - **Ledger & State Machine (`store.py`, `state_machine.py`, `schema.py`):** SQLite WAL ledger (override via `PITLOOP_DB_PATH`) and atomic UI snapshot (override via `PITLOOP_STATE_PATH`). With no profile and no path setting, state defaults to `~/.local/share/ocx`. A migrated profile uses `~/.local/share/pitloop/profiles/<name>`.
    - **Worktrees & Backends (`worktree.py`, `backends.py`, `containers.py`, `herdr.py`, `process_utils.py`):** Isolated git worktrees, `inplace`, `pool` (Herdr panes), `subprocess`, and opt-in `container` (Docker/OrbStack) backends with process-group cleanup.
    - **Routing & Delegation (`models_config.py`, `router.py`, `skill_match.py`, `delegate_runner.py`, `shunt.py`):** Hot-swappable `models.toml` tier map, `<15ms` deterministic skill matching with tree isolation, read-only cheap delegation (`delegate-run`), and large-read shunting (`bulk-read`, `exec`, `shunt-guard`).
    - **Two-Stage Merge Gate (`verifier.py`, `critic.py`):**
      - *Stage 1 (`verify`):* Clean worktree, diff-only secret scan, allowed-path scope, **deleted/skipped-test integrity guard**, fast/full acceptance checks, and `git patch-id --stable` verification receipts.
-     - *Stage 2 (`review`):* Opposite-vendor critic loading `REVIEW.md` strictly from `git show <base_commit>:REVIEW.md`, diff coverage check, strict JSON blockers/notes schema, and a hard 2-round review cap.
+     - *Stage 2 (`review`):* Opposite-vendor critic loading `REVIEW.md` strictly from `git show <base_commit>:REVIEW.md`, diff coverage check, strict JSON blockers/notes schema, and a hard review-round cap (Tier 2: two rounds, Tier 3: three, unless a lower cap is configured).
    - **Bounded Unattended Wave Loop (`loop_engine.py`, `dag.py`, `autofix.py`):** Zero-token DAG supervisor with 7 SQLite-persisted circuit breakers:
      1. Required `--spend` cap (fail-closed if omitted).
      2. Active wall-clock cap (default `6h`, excluding host sleep gaps `>= 120s`).
@@ -38,7 +39,9 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
      7. Frozen hook-set hash (trips if hook files mutate mid-run).
    - **Anti-Bloat Self-Learning (`lessons.py`):** Mines repeated review blockers (`>= 2` distinct tasks), ranks fixes along a strongest-first ladder (`code_invariant -> check -> review -> repo_rule -> global_rule`), injects at most 3 path/domain-matched JIT lessons per task (`<15ms`), and supports expiry/pruning.
    - **Subagent-Aware Rollover (`rollover.py`):** Tracks active subagent count per planner session under an `fcntl` lock. Defers `/clear` while subagents work (up to configurable leeway and hard context cap) and drains immediately once the last subagent exits.
-   - **Observability & Governance (`tokens.py`, `budgets.py`, `otel.py`, `autonomy.py`, `arch_sync.py`, `goals.py`, `doctor.py`, `calibrate.py`, `eval.py`):** Native JSONL token telemetry, spend budgets, OTLP traces, Tier A/B/C decision ledger + 90s `catchup`, goal rollups, and critic calibration.
+   - **Durable Delegation & Planner Inbox (`delegation_jobs`, `PlannerInbox`):** Background delegation jobs persist in the ledger. Planner delivery is pull/lease: claim, acknowledge, reconcile. Offline tests cover it, including an MCP stdio client. Live planner delivery is unverified.
+   - **Quota Failover (`cooldown`, `loop start --failover`):** Per-provider-family cooldowns steer executor choice, never reviewer choice. See [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md).
+   - **Observability & Governance (`outcomes.py`, `tokens.py`, `budgets.py`, `otel.py`, `autonomy.py`, `arch_sync.py`, `goals.py`, `doctor.py`, `calibrate.py`, `eval.py`):** Read-only `pitloop outcomes --evidence-report`, native JSONL token telemetry, spend budgets, OTLP traces, Tier A/B/C decision ledger + 90s `catchup`, goal rollups, and critic calibration.
 3. **Zero-Token Claude Code Mod (`mod/ocx-mod/`):**
    - TypeScript `AbovePrompt` plugin reading `state.json`. Never writes SQLite, never runs agents, and stays hidden in executor panes.
 
@@ -52,7 +55,8 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
 | **Verification & review** | `verify`, `review`, `autofix`, `graph`, `queue` |
 | **Routing & token hygiene** | `models`, `route`, `skill-match`, `delegate-route`, `delegate-run`, `bulk-read`, `exec`, `shunt-guard`, `tokens`, `budget-check` |
 | **Unattended loop & learning** | `loop` (`start`, `status`, `stop`), `learn` (`--mine`, `--match`, `--approve`, `--dismiss`, `--prune`), `rollover` |
-| **Goals & profiles** | `goal` (`create`, `list`, `status`, `update`), `profile` (`init`, `status`, `sync`, `eject`), `harness-sync`, `doctor` |
+| **Goals & profiles** | `goal` (`create`, `list`, `status`, `update`), `profile` (`presets`, `init`, `status`, `sync`, `eject`, `migrate`), `init`, `harnesses`, `harness-sync`, `doctor` |
+| **Quota failover & delegation** | `cooldown` (`mark`, `clear`, `status`), `inbox`, `outcomes` |
 | **Governance & telemetry** | `decision`, `catchup`, `arch-check`, `audit-rules`, `calibrate`, `eval`, `trace`, `stats`, `diagnostics`, `container-reap` |
 
 See `pitloop <command> --help` for exact flags and JSON schemas.
@@ -61,20 +65,23 @@ See `pitloop <command> --help` for exact flags and JSON schemas.
 
 ## 4. Storage & State Contracts
 
-- **SQLite ledger:** `$OCX_DB_PATH` (default `~/.local/share/ocx/ocx.db`), WAL mode, busy timeout enabled.
-- **Atomic UI snapshot:** `$OCX_STATE_PATH` (default `~/.local/share/ocx/state.json`), written via temp file + atomic `os.replace`. Schema details live in [docs/CONTRACTS.md](docs/CONTRACTS.md).
+- **SQLite ledger:** `$PITLOOP_DB_PATH`, WAL mode, busy timeout enabled. Without a profile or path setting, the default sits in `~/.local/share/ocx`.
+- **Atomic UI snapshot:** `$PITLOOP_STATE_PATH`, written via temp file + atomic `os.replace`. Schema details live in [docs/CONTRACTS.md](docs/CONTRACTS.md).
 - **Legal task states:** `queued`, `running`, `verifying`, `reviewing`, `ready_to_merge`, `held`, `needs_you`, `failed`, `archived`.
 - **Configuration:**
-  - Hot-swappable model map: `$OCX_MODELS_PATH` (default `~/.config/ocx/models.toml`).
-  - General config: `~/.config/ocx/config.json`.
+  - Hot-swappable model map: `$PITLOOP_MODELS_PATH`. See [docs/PROFILES.md](docs/PROFILES.md).
+  - General config: `~/.config/ocx/config.json` (holds `defaults.*` keys, including the failover keys).
   - Profile ownership manifest: `~/.config/ocx/profile-ownership.json`.
+  - Settings use `PITLOOP_*` names. The matching `OCX_*` names stay accepted during `v1.6.x`. A conflicting pair is refused before any store opens. Details: [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ---
 
 ## 5. Verification Bar
 
-Every release must pass hermetically without touching live user state:
-- **Python suite:** `822` `unittest` tests across Ubuntu and macOS on Python `3.11`, `3.12`, and `3.13`.
-- **Mod formatter suite:** `330` Node tests (`node --test mod/ocx-mod/hooks/format.test.mjs`) on Node `22.18+` / `24+`.
-- **Package build:** `uv build` wheel + sdist check.
-- **Leak check:** Zero hardcoded user paths, secrets, or private strings in tracked files.
+Every release must pass hermetically without touching live user state. The test count changes with each commit, so this spec names commands, not counts.
+- **Python suite:** run `python3 -B -m unittest discover -s tests -p 'test_*.py'` from the repository root with `PYTHONPATH=src` and a clean temporary home. The command is in [README.md](README.md). CI runs it on Ubuntu and macOS with Python `3.11`, `3.12` and `3.13`.
+- **Mod formatter suite:** `node --test mod/ocx-mod/hooks/format.test.mjs` on Node `22.18+` / `24+`.
+- **Package build:** `uv build` wheel + sdist check, then an offline installed-wheel gate.
+- **Leak check:** Zero hardcoded user paths, secrets, or private strings in tracked files. `scripts/commit_msg_hygiene.py` scans text against a private local blocklist.
+
+Snapshot: 2026-12-19 (`v1.6.x`). Re-run the commands to get current results.
