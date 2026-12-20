@@ -387,7 +387,7 @@ def _restore_worktree_to_sha(queue_wt: Path, target_sha: str) -> None:
         raise MergeQueueError(f"Failed restoring integration worktree {queue_wt} to {target_sha[:12]}")
 
     status = subprocess.run(
-        ["git", "-C", str(queue_wt), "status", "--porcelain", "-z", "--untracked-files=all"],
+        ["git", "-C", str(queue_wt), "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
         capture_output=True, text=True,
     )
     if status.returncode == 0 and status.stdout:
@@ -408,7 +408,7 @@ def _restore_worktree_to_sha(queue_wt: Path, target_sha: str) -> None:
                 target.unlink(missing_ok=True)
 
     verify_clean = subprocess.run(
-        ["git", "-C", str(queue_wt), "status", "--porcelain", "--untracked-files=all"],
+        ["git", "-C", str(queue_wt), "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"],
         capture_output=True, text=True,
     )
     if verify_clean.returncode != 0 or verify_clean.stdout.strip():
@@ -531,7 +531,7 @@ def run_wave_merge_queue(
         accumulated_checks: list[tuple[str, str]] = []
         _write_checks_atomic(checks_sidecar, accumulated_checks)
     elif queue_wt.exists():
-        dirty = _git(queue_wt, "status", "--porcelain", "--untracked-files=all")
+        dirty = _git(queue_wt, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
         if dirty:
             raise MergeQueueError(
                 f"Integration worktree {queue_wt} has uncommitted changes; inspect/clean it or pass --reset."
@@ -602,7 +602,7 @@ def run_wave_merge_queue(
                         f"Post-merge check for {owner_id!r} failed after merging {task_id!r} ({cand_sha[:8]}); "
                         f"rolling wave back to {prev_sha[:8]}:\n{excerpt}"
                     )
-                dirty_after = _git(queue_wt, "status", "--porcelain", "--untracked-files=all")
+                dirty_after = _git(queue_wt, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
                 if dirty_after:
                     _restore_worktree_to_sha(queue_wt, _git(queue_wt, "rev-parse", "HEAD"))
         except BaseException as exc:

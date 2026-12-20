@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
+import functools
 import hashlib
 import io
 import json
@@ -1901,39 +1902,152 @@ class NestedDispatchRecordTests(unittest.TestCase):
         self.assertNotIn("relaunches", record)
 
 
-class CliBlockingRunDispatchTests(_HomeCase):
-    """R2-6 end to end: 'pitloop run --backend subprocess --wait' marks dispatched while the worker runs."""
+class _FakeWorker:
+    """A worker process that is not a process: it reads the dispatch record when the backend waits on it."""
 
-    def test_worker_sees_dispatched_true_while_it_runs(self) -> None:
+    def __init__(self, prompt_path: Path, seen: list) -> None:
+        self.pid = 4242
+        self.returncode: int | None = None
+        self._prompt_path = prompt_path
+        self._seen = seen
+        # Real, readable pipes whose write ends are already closed: the capture readers see a clean EOF.
+        self.stdout = self._empty_pipe()
+        self.stderr = self._empty_pipe()
+
+    @staticmethod
+    def _empty_pipe():
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        return os.fdopen(read_fd, "rb")
+
+    def wait(self, timeout: float | None = None) -> int:
+        record = middleware.read_delivery_record(self._prompt_path) or {}
+        self._seen.append(record.get("dispatched"))
+        self.returncode = 0
+        return 0
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+class _FakeProcessFactory:
+    """The only fake: stands in for subprocess.Popen. started lists every worker it created."""
+
+    def __init__(self, prompt_path: Path, error: OSError | None = None) -> None:
+        self.prompt_path = prompt_path
+        self.error = error
+        self.started: list[_FakeWorker] = []
+        self.seen_in_wait: list = []
+
+    def close(self) -> None:
+        for worker in self.started:
+            worker.stdout.close()
+            worker.stderr.close()
+
+    def __call__(self, argv, **_kwargs):
+        if self.error is not None:
+            raise self.error
+        worker = _FakeWorker(self.prompt_path, self.seen_in_wait)
+        self.started.append(worker)
+        return worker
+
+
+class CliBlockingRunDispatchTests(_HomeCase):
+    """R2-6: 'pitloop run --backend subprocess --wait' records dispatched before the worker is waited on.
+
+    The record is read at the moment the backend waits on the worker, so there is no race with a real
+    process. Only the process factory (subprocess.Popen) is replaced; the CLI and backend wiring are real.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
         repo = self.tmp / "brepo"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         (repo / "a.py").write_text("A = 0\n", encoding="utf-8")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "init")
-        seen = self.tmp / "seen.json"
-        probe = self.tmp / "probe.py"
-        probe.write_text(
-            "import json, sys\n"
-            "prompt = sys.argv[1]\n"
-            "sidecar = prompt[: -len('.prompt.md')] + '.lesson-delivery.json'\n"
-            "rec = json.load(open(sidecar))\n"
-            f"json.dump(rec['dispatched'], open({str(seen)!r}, 'w'))\n", encoding="utf-8")
         config = self.tmp / "bcfg.json"
         config.write_text(json.dumps({"harnesses": {"probe": {
             "family": "pf", "executable": sys.executable, "default_model": "gpt-6.1-sol",
-            "argv_template": ["-B", str(probe), "{prompt_file}", "{model}"]}}}), encoding="utf-8")
-        db, st = self.tmp / "b.db", self.tmp / "b.json"
-        env = {"OCX_CONFIG_PATH": str(config), "PITLOOP_AUTO_MW": "0"}
-        code, _, err = run_cli(["--db", str(db), "--state-out", str(st), "cut", "t1", "--repo", str(repo),
-                                "--goal", "g", "--allow", "a.py", "--executor", "probe", "--json"], env)
+            "argv_template": ["-B", "-c", "pass", "{prompt_file}", "{model}"]}}}), encoding="utf-8")
+        self.db, self.st = self.tmp / "b.db", self.tmp / "b.json"
+        self.env = {"OCX_CONFIG_PATH": str(config), "PITLOOP_AUTO_MW": "0"}
+        code, out, err = run_cli(["--db", str(self.db), "--state-out", str(self.st), "cut", "t1", "--repo", str(repo),
+                                  "--goal", "g", "--allow", "a.py", "--executor", "probe", "--json"], self.env)
         self.assertEqual(code, 0, err)
-        code, out, err = run_cli(["--db", str(db), "--state-out", str(st), "run", "t1", "--project", "brepo",
-                                  "--backend", "subprocess", "--wait", "--json"], env)
+        self.prompt_path = Path(json.loads(out)["prompt_path"])
+
+    def factory(self, error: OSError | None = None) -> _FakeProcessFactory:
+        factory = _FakeProcessFactory(self.prompt_path, error=error)
+        self.addCleanup(factory.close)
+        return factory
+
+    def run_blocking(self) -> tuple[int, str, str]:
+        return run_cli(["--db", str(self.db), "--state-out", str(self.st), "run", "t1", "--project", "brepo",
+                        "--backend", "subprocess", "--wait", "--json"], self.env)
+
+    def record(self) -> dict:
+        return middleware.read_delivery_record(self.prompt_path)["dispatched"]
+
+    def plain_plan(self) -> LaunchPlan:
+        return LaunchPlan(executor="probe", model="m", argv=(sys.executable, "-c", "pass"), env={},
+                          cwd=str(self.tmp), prompt_path=str(self.prompt_path))
+
+    def plain_on_launch(self, _pid=None) -> None:
+        middleware.mark_dispatched(self.prompt_path, dispatched_prompt=self.prompt_path,
+                                   launcher="cli:run:subprocess")
+
+    def test_capture_path_marks_dispatched_before_the_wait_through_the_cli(self) -> None:
+        factory = self.factory()
+        with mock.patch.object(ocx_cli, "SubprocessBackend", functools.partial(SubprocessBackend, popen=factory)):
+            code, out, err = self.run_blocking()
         self.assertEqual(code, 0, err + out)
-        during = json.loads(seen.read_text(encoding="utf-8"))
-        self.assertTrue(during["dispatched"], "dispatched was recorded before the blocking wait")
+        self.assertEqual(len(factory.started), 1)
+        (during,) = factory.seen_in_wait
+        self.assertIsNotNone(during, "no dispatch record was readable while the backend waited")
+        self.assertIs(during["dispatched"], True)
         self.assertEqual(during["launcher"], "cli:run:subprocess")
+
+    def test_plain_path_marks_dispatched_before_the_wait_at_backend_level(self) -> None:
+        """Stays at backend level: 'pitloop run --backend subprocess --wait' always takes the capture path."""
+        factory = self.factory()
+        handle = SubprocessBackend(popen=factory).launch(
+            self.plain_plan(), task_id="t1", wait=True, capture_output=False, on_launch=self.plain_on_launch)
+        self.assertEqual(handle.exit_code, 0)
+        (during,) = factory.seen_in_wait
+        self.assertIsNotNone(during, "no dispatch record was readable while the backend waited")
+        self.assertIs(during["dispatched"], True)
+        self.assertEqual(during["launcher"], "cli:run:subprocess")
+
+    def test_failed_start_never_marks_dispatched_on_the_plain_path(self) -> None:
+        factory = self.factory(OSError("cannot exec"))
+        with self.assertRaises(BackendError):
+            SubprocessBackend(popen=factory).launch(
+                self.plain_plan(), task_id="t1", wait=True, capture_output=False, on_launch=self.plain_on_launch)
+        self.assertEqual(factory.started, [])
+        self.assertIs(self.record()["dispatched"], False)
+
+    def test_failed_start_never_marks_dispatched_on_the_capture_path_through_the_cli(self) -> None:
+        factory = self.factory(OSError("cannot exec"))
+        with mock.patch.object(ocx_cli, "SubprocessBackend", functools.partial(SubprocessBackend, popen=factory)):
+            code, out, err = self.run_blocking()
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(factory.started, [])
+        self.assertIs(self.record()["dispatched"], False)
+
+    def test_blocking_subprocess_run_marks_dispatched_after_return(self) -> None:
+        code, out, err = self.run_blocking()
+        self.assertEqual(code, 0, err + out)
+        record = self.record()
+        self.assertIs(record["dispatched"], True)
+        self.assertEqual(record["launcher"], "cli:run:subprocess")
 
 
 class PoolHarnessDirForwardingTests(_HomeCase):

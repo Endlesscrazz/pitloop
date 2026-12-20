@@ -1013,7 +1013,7 @@ def prepare_container_workspace(host_cwd: Path) -> tuple[Path, Path | None, str 
     dirty_preflight = subprocess.run(
         [
             "git", *SAFE_GIT_FLAGS, "-C", str(cwd),
-            "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
+            "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
         ],
         capture_output=True, env=_safe_host_git_env(), timeout=10.0,
     )
@@ -1096,7 +1096,7 @@ def _stage_initialized_submodules_recursive(
         sub_dirty = subprocess.run(
             [
                 "git", *SAFE_GIT_FLAGS, "-C", str(host_sub),
-                "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
+                "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
             ],
             capture_output=True, env=_safe_host_git_env(), timeout=10.0,
         )
@@ -1164,7 +1164,7 @@ def _is_git_tree_dirty(repo_dir: Path, trusted_config_bytes: bytes | None = None
     st = subprocess.run(
         [
             *_git_cmd_for_repo(repo_dir, pin_git_dir=True),
-            "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
+            "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
         ],
         capture_output=True, env=_safe_host_git_env(), timeout=10.0,
     )
@@ -1181,7 +1181,7 @@ def _is_git_tree_dirty(repo_dir: Path, trusted_config_bytes: bytes | None = None
             sub_st = subprocess.run(
                 [
                     "git", *SAFE_GIT_FLAGS, "-C", str(rp),
-                    "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
+                    "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
                 ],
                 capture_output=True, env=_safe_host_git_env(), timeout=10.0,
             )
