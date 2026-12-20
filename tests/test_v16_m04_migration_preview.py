@@ -346,11 +346,11 @@ class PreviewHomesTests(SyntheticHomeCase):
     def test_mixed_home(self) -> None:
         self.synthetic.ocx_v2()
         self.synthetic.add_profile("work", populated=True, default=True)
-        self.synthetic.add_profile("side", populated=False)
+        self.synthetic.add_profile("demo-session", populated=False)
         (self.synthetic.config / "pitloop" / "models.toml").write_text("# legacy fallback\n", encoding="utf-8")
         report = self.assert_read_only(target_profile="migrated")
         ids = [s["id"] for s in report["sources"]]
-        self.assertEqual(ids, ["ocx", "pitloop-shared", "profile:side", "profile:work"])
+        self.assertEqual(ids, ["ocx", "pitloop-shared", "profile:demo-session", "profile:work"])
         shared = next(s for s in report["sources"] if s["id"] == "pitloop-shared")
         self.assertEqual({f["category"] for f in shared["files"]}, {"profiles_registry", "models"})
         self.assertEqual(report["selected_source"], "ocx")
@@ -523,14 +523,14 @@ class PreviewNegativeControlTests(SyntheticHomeCase):
 
     def test_symlinked_profile_ledger_is_reported_and_not_opened(self) -> None:
         self.synthetic.ocx_v2()
-        paths = self.synthetic.add_profile("side", populated=True)
+        paths = self.synthetic.add_profile("demo-session", populated=True)
         real = self.synthetic.root / "side-real.db"
         shutil.move(str(paths["db_path"]), real)
         paths["db_path"].symlink_to(real)
         report = self.assert_read_only(target_profile="fresh")
-        side = next(s for s in report["sources"] if s["id"] == "profile:side")
+        side = next(s for s in report["sources"] if s["id"] == "profile:demo-session")
         self.assertIn("not_opened", side["database"])
-        self.assertEqual([(c["kind"], c["source"]) for c in report["conflicts"]], [("custom_path", "profile:side")])
+        self.assertEqual([(c["kind"], c["source"]) for c in report["conflicts"]], [("custom_path", "profile:demo-session")])
         self.assertTrue(report["ready"], report["blockers"])  # another profile never blocks this one
 
     def test_shared_ledger_is_a_conflict(self) -> None:

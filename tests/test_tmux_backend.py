@@ -365,17 +365,17 @@ class FakeTmuxCliTests(unittest.TestCase):
     def test_window_mode_named_session_without_tmux_env_learns_socket_from_tmux(self):
         self.cut()
         done = self.run_cli(
-            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "side",
+            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "demo-session",
             "--tmux-mode", "window", "--json",
-            extra_env={"FAKE_TMUX_SESSIONS": "side,other", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b},
+            extra_env={"FAKE_TMUX_SESSIONS": "demo-session,other", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b},
         )
         payload = json.loads(done.stdout)
         self.assertEqual(payload["backend"], "tmux")
         self.assertTrue(payload["pane_id"].endswith(f"@{self.sock_b}"), payload["pane_id"])
         calls = self.tmux_calls()
-        self.assertIn(["has-session", "-t", "side"], calls)
+        self.assertIn(["has-session", "-t", "demo-session"], calls)
         create = next(call for call in calls if call[0] == "new-window")
-        self.assertEqual(create[create.index("-t") + 1], "side:")
+        self.assertEqual(create[create.index("-t") + 1], "demo-session:")
         self.assertEqual(create[create.index("-n") + 1], "tmux-task")
 
     def test_split_direction_down_uses_vertical_flag(self):
@@ -451,7 +451,7 @@ class FakeTmuxCliTests(unittest.TestCase):
 
     # ---- worker identity -------------------------------------------------------------
     HERDR_CLIENT_ENV = {
-        "HERDR_PANE_ID": "w1:p2", "HERDR_SESSION": "side", "HERDR_ENV": "1",
+        "HERDR_PANE_ID": "w1:p2", "HERDR_SESSION": "demo-session", "HERDR_ENV": "1",
         "HERDR_SOCKET_PATH": "/run/herdr/side.sock",
     }
 
@@ -612,8 +612,8 @@ class FakeTmuxCliTests(unittest.TestCase):
         self.seed_pane(self.sock_a, "%10", "claude")
         self.seed_pane(self.sock_b, "%1", "claude", next_id=10)
         done = self.run_cli(
-            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "side", "--json",
-            extra_env={"FAKE_TMUX_SESSIONS": "side", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b,
+            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "demo-session", "--json",
+            extra_env={"FAKE_TMUX_SESSIONS": "demo-session", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b,
                        "FAKE_TMUX_FAIL": "display-message"})
         address = json.loads(done.stdout)["pane_id"]
         self.assertEqual(address, f"%10@{self.sock_b}")
@@ -629,8 +629,8 @@ class FakeTmuxCliTests(unittest.TestCase):
     def test_launch_is_cancelled_when_no_probe_can_name_the_server(self):
         self.cut()
         done = self.run_cli(
-            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "side", "--json",
-            extra_env={"FAKE_TMUX_SESSIONS": "side", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b,
+            "run", "tmux-task", "--backend", "tmux", "--tmux-session", "demo-session", "--json",
+            extra_env={"FAKE_TMUX_SESSIONS": "demo-session", "FAKE_TMUX_DEFAULT_SOCKET": self.sock_b,
                        "FAKE_TMUX_FAIL": "display-message", "FAKE_TMUX_NO_SOCKET_PATH": "1"},
             check=False)
         self.assertNotEqual(done.returncode, 0)

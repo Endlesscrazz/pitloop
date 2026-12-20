@@ -29,7 +29,7 @@ from ocx.mcp_server import PitloopMcpServer
 from ocx.schema import OcxConfig
 from tests._isolation import pane_get_body
 
-PANE, SESSION = "w1:p2H", "side"
+PANE, SESSION = "w9:p1", "demo-session"
 BOTH = ("PITLOOP_DISABLE_PLANNER_NOTIFY", "OCX_DISABLE_PLANNER_NOTIFY")
 
 

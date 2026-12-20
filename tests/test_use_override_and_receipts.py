@@ -815,18 +815,18 @@ class McpOverrideTests(McpTestCase):
 class PlannerReturnTests(HermeticCase):
     ENV = {
         "OCX_ROLE": "executor", "OCX_PROJECT": "repo-alpha", "OCX_TASK_ID": "task-001",
-        "HERDR_PANE_ID": "w1:p5", "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+        "HERDR_PANE_ID": "w1:p5", "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session",
     }
     STOP = json.dumps({"hook_event_name": "Stop"})
 
     def test_build_worker_env_propagates_return_address(self) -> None:
         contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
-        env = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side"})
-        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
-        scrubbed = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w1:p2H", "HOME": "/h"}, scrub=True)
+        env = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w9:p1", "HERDR_SESSION": "demo-session"})
+        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w9:p1", "demo-session"))
+        scrubbed = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w9:p1", "HOME": "/h"}, scrub=True)
         self.assertNotIn("OCX_PLANNER_PANE", scrubbed)
-        named = build_worker_env(contract, base_env={"HOME": "/h"}, scrub=True, planner_pane_id="w1:p2H")
-        self.assertEqual(named["OCX_PLANNER_PANE"], "w1:p2H")
+        named = build_worker_env(contract, base_env={"HOME": "/h"}, scrub=True, planner_pane_id="w9:p1")
+        self.assertEqual(named["OCX_PLANNER_PANE"], "w9:p1")
         explicit = build_worker_env(contract, base_env={}, planner_pane_id="w2:p1")
         self.assertEqual(explicit["OCX_PLANNER_PANE"], "w2:p1")
         self.assertNotIn("OCX_PLANNER_PANE", build_worker_env(contract, base_env={}))
@@ -834,27 +834,27 @@ class PlannerReturnTests(HermeticCase):
     def test_inherited_planner_address_beats_local_pane(self) -> None:
         contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
         pool_env = {
-            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+            "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session",
             "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session",
         }
         env = build_worker_env(contract, base_env=pool_env)
-        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
+        self.assertEqual((env["OCX_PLANNER_PANE"], env["OCX_PLANNER_SESSION"]), ("w9:p1", "demo-session"))
         # Without an inherited address the local pane and session are used.
         local = build_worker_env(contract, base_env={"HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session"})
         self.assertEqual((local["OCX_PLANNER_PANE"], local["OCX_PLANNER_SESSION"]), ("w2:p7", "pool-session"))
         # A pane without an inherited session never borrows the local session.
         no_session = build_worker_env(contract, base_env={
-            "OCX_PLANNER_PANE": "w1:p2H", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session"})
-        self.assertEqual(no_session["OCX_PLANNER_PANE"], "w1:p2H")
+            "OCX_PLANNER_PANE": "w9:p1", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session"})
+        self.assertEqual(no_session["OCX_PLANNER_PANE"], "w9:p1")
         self.assertNotIn("OCX_PLANNER_SESSION", no_session)
 
     def test_restricted_launch_plan_keeps_inherited_planner(self) -> None:
         contract = TaskContract(project="repo-alpha", task_id="t", repo_root="/r", goal="g", tier=2)
         plan = ClaudeAdapter().build_launch_plan(contract, prompt_text="", base_env={
-            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+            "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session",
             "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool-session", "HOME": "/h",
         }, restricted=True)
-        self.assertEqual((plan.env["OCX_PLANNER_PANE"], plan.env["OCX_PLANNER_SESSION"]), ("w1:p2H", "side"))
+        self.assertEqual((plan.env["OCX_PLANNER_PANE"], plan.env["OCX_PLANNER_SESSION"]), ("w9:p1", "demo-session"))
 
     def test_pool_launch_forwards_planner_address_into_pane_command(self) -> None:
         from types import SimpleNamespace
@@ -867,7 +867,7 @@ class PlannerReturnTests(HermeticCase):
         slot = {"session": "pool-session", "pane_id": "w2:p1", "tab_label": "6-executor-sessions"}
         plan = SimpleNamespace(
             executor="claude", model="m", herdr_kind="claude",
-            env={"OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side with space"},
+            env={"OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "side with space"},
         )
         # The pane also inherits the shared models/manifest paths when set; this test pins
         # the planner-address prefix only, so keep those unset here.
@@ -884,7 +884,7 @@ class PlannerReturnTests(HermeticCase):
         self.assertEqual(handle.pane_id, "w2:p1")
         command = runner.call_args_list[0][0][0]
         self.assertEqual(command[:6], ["herdr", "--session", "pool-session", "pane", "run", "w2:p1"])
-        self.assertTrue(command[6].startswith("HERDR_SESSION=pool-session OCX_PLANNER_PANE=w1:p2H OCX_PLANNER_SESSION='side with space' pitloop run"))
+        self.assertTrue(command[6].startswith("HERDR_SESSION=pool-session OCX_PLANNER_PANE=w9:p1 OCX_PLANNER_SESSION='side with space' pitloop run"))
         plain = SimpleNamespace(executor="claude", model="m", herdr_kind="claude", env={})
         runner.reset_mock()
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
@@ -898,7 +898,7 @@ class PlannerReturnTests(HermeticCase):
         self.assertEqual(action.to_state, "ready_to_merge")
         runner.assert_called_once()
         command = runner.call_args[0][0]
-        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertEqual(command[:6], ["herdr", "--session", "demo-session", "agent", "prompt", "w9:p1"])
         self.assertEqual(command[6], "[pitloop] repo-alpha/task-001 -> ready_to_merge (executor turn finished)")
         self.assertEqual(runner.call_args[1]["timeout"], 5)
 
@@ -906,7 +906,7 @@ class PlannerReturnTests(HermeticCase):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         env = {k: v for k, v in self.ENV.items() if k != "OCX_PLANNER_SESSION"}
         process_hook_stdin(self.STOP, env=env, apply_action=mock.Mock(), notify_runner=verified_runner(runner))
-        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
+        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w9:p1"])
 
     def test_never_self_pings(self) -> None:
         runner = mock.Mock()
@@ -956,7 +956,7 @@ class PlannerReturnTests(HermeticCase):
             apply_action=mock.Mock(), notify_runner=verified_runner(runner),
         )
         self.assertEqual(action.to_state, "ready_to_merge")
-        self.assertEqual(runner.call_args[0][0][5], "w1:p2H")
+        self.assertEqual(runner.call_args[0][0][5], "w9:p1")
         runner.reset_mock()
         process_codex_notify("{}", env={**self.ENV, "OCX_PLANNER_PANE": "w1:p5"},
                              apply_action=mock.Mock(), notify_runner=runner)
@@ -965,20 +965,20 @@ class PlannerReturnTests(HermeticCase):
 
 class CutPlannerPaneTests(CliFlowCase):
     def test_cut_appends_return_pane_once(self) -> None:
-        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H"}):
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p1"}):
             data = self.cut("t-pane", "--executor", "claude")
         prompt = Path(data["task"]["worktree"]).parent / "t-pane.prompt.md"
         text = prompt.read_text(encoding="utf-8")
-        self.assertEqual(text.count("w1:p2H"), 1)
-        self.assertIn("pitloop:planner-pane=w1:p2H", text)
+        self.assertEqual(text.count("w9:p1"), 1)
+        self.assertIn("pitloop:planner-pane=w9:p1", text)
 
     def test_cut_skips_line_when_prompt_already_names_pane(self) -> None:
         packet = self.root / "packet.md"
-        packet.write_text("# Packet\nOwning planner pane: w1:p2H\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H"}):
+        packet.write_text("# Packet\nOwning planner pane: w9:p1\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p1"}):
             data = self.cut("t-pane2", "--executor", "claude", "--prompt-file", str(packet))
         prompt = Path(data["task"]["worktree"]).parent / "t-pane2.prompt.md"
-        self.assertEqual(prompt.read_text(encoding="utf-8").count("w1:p2H"), 1)
+        self.assertEqual(prompt.read_text(encoding="utf-8").count("w9:p1"), 1)
 
     def test_cut_never_mutates_a_prompt_file_even_with_a_pane(self) -> None:
         packet = self.root / "packet.md"

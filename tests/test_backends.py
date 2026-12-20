@@ -547,8 +547,8 @@ class TmuxBackendTests(unittest.TestCase):
             ("/usr/bin/tmux", {"TMUX": "x"}, None, 0, True),
             ("/usr/bin/tmux", {"TMUX": " "}, None, 0, False),
             ("/usr/bin/tmux", {}, None, 0, False),
-            ("/usr/bin/tmux", {}, "side", 0, True),
-            ("/usr/bin/tmux", {}, "side", 1, False),
+            ("/usr/bin/tmux", {}, "demo-session", 0, True),
+            ("/usr/bin/tmux", {}, "demo-session", 1, False),
         ):
             with self.subTest(binary=binary, environment=environment, session=session, has=has_session):
                 runner = Mock(return_value=response(returncode=has_session))
@@ -576,23 +576,23 @@ class TmuxBackendTests(unittest.TestCase):
 
     def test_window_mode_session_and_direction_down(self):
         runner = FakeTmux()
-        self.backend(runner, mode="window", session_name="side").launch(
+        self.backend(runner, mode="window", session_name="demo-session").launch(
             launch_plan(), task_id="task 001/x")
         create = runner.calls[0]
         self.assertEqual(create[3], "new-window")
         self.assertEqual(create[create.index("-n") + 1], "task-001-x")
-        self.assertEqual(create[create.index("-t") + 1], "side:")
+        self.assertEqual(create[create.index("-t") + 1], "demo-session:")
         runner = FakeTmux()
-        self.backend(runner, direction="down", session_name="side").launch(launch_plan(), task_id="t")
+        self.backend(runner, direction="down", session_name="demo-session").launch(launch_plan(), task_id="t")
         create = runner.calls[0]
         self.assertEqual(create[3], "split-window")
         self.assertIn("-v", create)
-        self.assertEqual(create[create.index("-t") + 1], "side:")
+        self.assertEqual(create[create.index("-t") + 1], "demo-session:")
 
     def test_outside_tmux_the_socket_is_learned_from_tmux_itself(self):
         runner = FakeTmux(socket_path="/run/user/1/tmux-default")
         backend = self.backend(
-            runner, env={}, session_name="side",
+            runner, env={}, session_name="demo-session",
         )
         handle = backend.launch(launch_plan(), task_id="t")
         self.assertEqual(handle.pane_id, "%7@/run/user/1/tmux-default")
@@ -857,7 +857,7 @@ if __name__ == "__main__":
 
 def _pool_slot(pane, *, free=False):
     return {
-        "session": "side", "tab_id": "w1:t1", "tab_label": "6-executor-sessions", "pane_id": pane,
+        "session": "demo-session", "tab_id": "w1:t1", "tab_label": "6-executor-sessions", "pane_id": pane,
         "free": free, "agent": None if free else "claude", "agent_status": "idle",
         "reserved": False, "title": "",
     }
@@ -883,7 +883,7 @@ class ExecutorPoolAutoSplitTests(unittest.TestCase):
             handle = self._backend(sent).launch(launch_plan(), task_id="task-001")
         self.assertEqual(handle.pane_id, "w1:p4")
         self.assertEqual(split.call_args.kwargs["max_panes_per_tab"], 4)
-        self.assertTrue(any(c[:5] == ["herdr", "--session", "side", "pane", "run"] and c[5] == "w1:p4" for c in sent))
+        self.assertTrue(any(c[:5] == ["herdr", "--session", "demo-session", "pane", "run"] and c[5] == "w1:p4" for c in sent))
 
     def test_full_tabs_raise_updated_message(self):
         full = [_pool_slot(f"w1:p{i}") for i in (1, 2, 3, 4)]
