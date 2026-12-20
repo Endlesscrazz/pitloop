@@ -438,8 +438,8 @@ def _rollover_diagnostic(detail: str) -> None:
 def _resolve_rollover_policy(rollover_policy: RolloverPolicySpec | None = None) -> RolloverPolicySpec:
     """Return the given policy, else the active profile's [rollover] table; never raises.
 
-    A missing workflow.toml is the normal zero-config case and gives the core texts silently.
-    A file that exists but cannot be used gives the core texts plus a diagnostic row.
+    Every loader diagnostic, a missing workflow.toml included, is recorded. Callers load the
+    policy only on rollover paths, so ordinary turns below the trigger write no rows.
     """
     if rollover_policy is not None:
         return rollover_policy
@@ -447,10 +447,8 @@ def _resolve_rollover_policy(rollover_policy: RolloverPolicySpec | None = None) 
         from .config import load_workflow_policy
 
         policy = load_workflow_policy()
-        source_exists = bool(policy.source) and os.path.exists(policy.source)
-        if source_exists or not policy.source:
-            for note in policy.diagnostics:
-                _rollover_diagnostic(note)
+        for note in policy.diagnostics:
+            _rollover_diagnostic(note)
         rollover = policy.rollover
         return rollover if isinstance(rollover, RolloverPolicySpec) else RolloverPolicySpec()
     except Exception as error:

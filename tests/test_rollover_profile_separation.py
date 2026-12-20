@@ -242,7 +242,7 @@ class ZeroConfigTests(unittest.TestCase):
                                  (subroot, None, "planner"))
         self.assertEqual(attribute_cwd("/synthetic/projects/demo-repo/src"), ("demo-repo", None, "planner"))
 
-    def test_core_texts_are_neutral_and_no_diagnostic_is_written(self):
+    def test_core_texts_are_neutral(self):
         out, target = request_handoff(self.env.ws, self.env.root / "state", "claude")
         self.assertEqual(out["decision"], "block")
         self.assertIn(target, out["reason"])
@@ -254,7 +254,30 @@ class ZeroConfigTests(unittest.TestCase):
         for output in (out["reason"], text, banner):
             for profile_only in ("Waiting on user", "locked rulings", "Playbook", "STATUS.md"):
                 self.assertNotIn(profile_only, output)
-        self.assertEqual(self.env.rows(), [])
+
+    def test_missing_workflow_records_a_diagnostic_only_on_rollover_paths(self):
+        state = self.env.root / "missing-state"
+        payload = {"session_id": "s1", "cwd": str(self.env.ws)}
+        below = handle_rollover_event("claude", "stop", {**payload, "pct": 10}, env={}, state_dir=state,
+                                      spawn_clear=False)
+        self.assertEqual(below, {})
+        self.assertEqual(self.env.rows(), [])  # an ordinary turn below the trigger never loads the policy
+        out, target = request_handoff(self.env.ws, state, "claude")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("## Next three actions", out["reason"])
+        self.assertNotIn("Waiting on user", out["reason"])
+        rows = self.env.rows()
+        self.assertEqual({row["kind"] for row in rows}, {"rollover_policy"})
+        self.assertIn("file not found", "\n".join(row["detail"] for row in rows))
+        self.assertEqual(handle_rollover_event("claude", "stop", {**payload, "pct": 60}, env={}, state_dir=state,
+                                               spawn_clear=False), {})
+        self.assertTrue(Path(target).is_file())
+        start = handle_rollover_event("claude", "session-start", {"session_id": "s2", "cwd": str(self.env.ws)},
+                                      env={}, state_dir=state, spawn_clear=False)
+        banner = start["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(banner.startswith("WARNING: Pitloop auto-rollover fell back"))
+        self.assertNotIn("Waiting on user", banner)
+        self.assertEqual({row["kind"] for row in self.env.rows()}, {"rollover_policy"})
 
 
 class GracefulDegradeTests(unittest.TestCase):
