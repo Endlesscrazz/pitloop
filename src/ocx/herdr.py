@@ -481,7 +481,7 @@ def resolve_session_for_pane(
     timeout_sec: float = 1.5,
     runner: Runner = subprocess.run,
 ) -> str | None:
-    """Find which running Herdr session owns pane_id (e.g. 'w2:pH' -> 'work')."""
+    """Find which running Herdr session owns pane_id (e.g. 'ws1:p1' -> 'demo-session')."""
     if not isinstance(pane_id, str) or not pane_id.strip():
         return None
     clean_pane = pane_id.strip()

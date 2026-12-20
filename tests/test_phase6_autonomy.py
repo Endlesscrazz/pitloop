@@ -19,13 +19,14 @@ from ocx.adapters import build_worker_env
 from ocx.arch_sync import check_architecture_sync
 from ocx.autofix import run_autofix_loop
 from ocx.autonomy import (
-    build_catchup_brief, record_autonomous_decision, render_catchup_html, render_catchup_text,
+    build_catchup_brief, record_autonomous_decision, record_human_escalation, render_catchup_html,
+    render_catchup_text,
 )
 from ocx.contracts import build_contract
 from ocx.critic import CriticFinding, CriticReport, run_critic_review, save_critic_review
 from ocx.dag import DagTaskNode, DagValidationError, MergeQueueError, build_wave_plan, run_wave_merge_queue
 from ocx import schema
-from ocx.schema import BudgetSpec, CheckResult, VerificationReport
+from ocx.schema import ArchSyncPolicySpec, BudgetSpec, CheckResult, VerificationReport
 from ocx.state_machine import TaskStateMachine
 
 
@@ -162,7 +163,13 @@ class Phase6AutonomyTests(unittest.TestCase):
             r_bare = _init_repo(ws / "projects", "no-status-repo")
 
             # 1. Missing both North Star and STATUS.md MUST report explicit drift findings (never 0 drift!)
-            rep_missing = check_architecture_sync(ws)
+            # The layout this check used before it was configurable, now set explicitly.
+            layout = ArchSyncPolicySpec(
+                north_star_path="hub/ARCHITECTURE-NORTH-STAR.md",
+                project_dirs=("projects",),
+                extra_project_subdirs=("projects/Clones",),
+            )
+            rep_missing = check_architecture_sync(ws, arch_sync=layout)
             kinds_missing = {(f.kind, f.project) for f in rep_missing.findings}
             self.assertIn(("missing_north_star", "workspace"), kinds_missing)
             self.assertIn(("missing_status_file", "no-status-repo"), kinds_missing)
@@ -178,7 +185,7 @@ class Phase6AutonomyTests(unittest.TestCase):
                 "## 3. Cross-Project Interaction Graph\n- `no-status-repo` -> `core-hub`: live feed\n",
                 encoding="utf-8",
             )
-            rep2 = check_architecture_sync(ws, north_star_path=ns, max_git_lag_days=3)
+            rep2 = check_architecture_sync(ws, north_star_path=ns, max_git_lag_days=3, arch_sync=layout)
             kinds2 = {(f.kind, f.project) for f in rep2.findings}
             self.assertIn(("invalid_or_missing_updated", "no-status-repo"), kinds2)
             self.assertIn(("retired_active_edge", "no-status-repo"), kinds2)
@@ -814,6 +821,190 @@ class RetiredLedgerGuardTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM caller_scratch").fetchone(), (0,))
             self.assertIsNone(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name = 'decisions'").fetchone())
+
+
+class WorkflowPolicyNeutralDefaultsTests(unittest.TestCase):
+    """Default actor, recommendation label, and arch-sync layout come from workflow.toml."""
+
+    def setUp(self) -> None:
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        self.config_dir = Path(config_dir.name)
+        (self.config_dir / "config.json").write_text("{}", encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"OCX_CONFIG_PATH": str(self.config_dir / "config.json")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _workflow(self, text: str) -> None:
+        (self.config_dir / "workflow.toml").write_text(text, encoding="utf-8")
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _escalate(self, conn: sqlite3.Connection, **extra: str):
+        return record_human_escalation(
+            conn, summary="Pick a name", option_a="One", option_b="Two", recommended="A", **extra,
+        )
+
+    def test_escalation_actor_defaults_to_planner_then_follows_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with TaskStateMachine(Path(tmp) / "ocx.db", Path(tmp) / "state.json") as machine:
+                self.assertEqual(self._escalate(machine.connection).actor, "planner")
+                self._workflow('[topology]\ndefault_actor = "lead-agent"\n')
+                self.assertEqual(self._escalate(machine.connection).actor, "lead-agent")
+                self.assertEqual(self._escalate(machine.connection, actor="explicit").actor, "explicit")
+
+    def test_cli_decision_actor_defaults_to_planner_then_follows_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db, st = Path(tmp) / "ocx.db", Path(tmp) / "state.json"
+            base = ["--db", str(db), "--state-out", str(st), "decision", "record",
+                    "--summary", "Small fix", "--undo", "git revert HEAD", "--json"]
+            code, out, err = self._run_cli(base)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["actor"], "planner")
+            self._workflow('[topology]\ndefault_actor = "lead-agent"\n')
+            code, out, err = self._run_cli(base)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["actor"], "lead-agent")
+            code, out, err = self._run_cli(base + ["--actor", "someone"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["actor"], "someone")
+
+    def test_recommendation_label_default_configured_explicit_and_escaped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with TaskStateMachine(Path(tmp) / "ocx.db", Path(tmp) / "state.json") as machine:
+                self._escalate(machine.connection)
+                brief = build_catchup_brief(machine.connection)
+            html_default = render_catchup_html(brief)
+            self.assertIn("Planner recommends: <code>A</code>", html_default)
+            self.assertNotIn("Master Planner", html_default)
+            self._workflow('[topology]\nrecommendation_label = "Lead <b>suggests</b>"\n')
+            html_configured = render_catchup_html(brief)
+            self.assertIn("Lead &lt;b&gt;suggests&lt;/b&gt;: <code>A</code>", html_configured)
+            self.assertNotIn("<b>suggests", html_configured)
+            html_explicit = render_catchup_html(brief, recommendation_label="Team picks")
+            self.assertIn("Team picks: <code>A</code>", html_explicit)
+
+    def test_legacy_and_new_actor_rows_render_together(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with TaskStateMachine(Path(tmp) / "ocx.db", Path(tmp) / "state.json") as machine:
+                conn = machine.connection
+                record_autonomous_decision(conn, actor="master-planner", summary="Legacy ruling",
+                                           undo_cmd="git revert legacy")
+                record_autonomous_decision(conn, actor="planner", summary="New ruling",
+                                           undo_cmd="git revert new")
+                self._escalate(conn, actor="master-planner")
+                self._escalate(conn)
+                brief = build_catchup_brief(conn)
+            self.assertEqual({d.actor for d in brief.decided_while_away}, {"master-planner", "planner"})
+            self.assertEqual({d.actor for d in brief.needs_your_call}, {"master-planner", "planner"})
+            text = render_catchup_text(brief)
+            html_out = render_catchup_html(brief)
+            for rendered in (text, html_out):
+                self.assertIn("Legacy ruling", rendered)
+                self.assertIn("New ruling", rendered)
+                self.assertIn("master-planner", rendered)
+            self.assertEqual(html_out.count("Planner recommends:"), 2)
+
+    def test_wave_merge_decision_actor_follows_workflow(self) -> None:
+        for configured, expected in ((None, "planner"), ("lead-agent", "lead-agent")):
+            with self.subTest(configured=configured), tempfile.TemporaryDirectory() as tmp:
+                if configured:
+                    self._workflow(f'[topology]\ndefault_actor = "{configured}"\n')
+                else:
+                    (self.config_dir / "workflow.toml").unlink(missing_ok=True)
+                repo = _init_repo(Path(tmp))
+                _git(repo, "checkout", "-b", "feature")
+                (repo / "feature.py").write_text("X = 1\n", encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "feature")
+                cand = _git(repo, "rev-parse", "HEAD")
+                _git(repo, "checkout", "main")
+                with TaskStateMachine(Path(tmp) / "ocx.db", Path(tmp) / "state.json") as machine:
+                    run_wave_merge_queue(
+                        repo, wave_branch="wave/policy", base_ref="main",
+                        task_candidates=[("pkt-f", cand, None)], conn=machine.connection,
+                        project="alpha", admission_fn=lambda tid, sha: (True, "fixture"),
+                    )
+                    actors = [row[0] for row in machine.connection.execute(
+                        "SELECT actor FROM decisions WHERE category = 'wave_merge'")]
+                self.assertEqual(actors, [expected])
+
+    def _layout(self, ws: Path) -> tuple[Path, Path]:
+        (ws / "projects" / "Clones").mkdir(parents=True)
+        top = _init_repo(ws / "projects", "top-repo")
+        clone = _init_repo(ws / "projects" / "Clones", "clone-repo")
+        (ws / "hub").mkdir()
+        return top, clone
+
+    def test_arch_sync_neutral_defaults_skip_north_star_and_extra_subdirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            self._layout(ws)
+            report = check_architecture_sync(ws)
+            kinds = {(f.kind, f.project) for f in report.findings}
+            self.assertNotIn(("missing_north_star", "workspace"), kinds)
+            self.assertIsNone(report.north_star_path)
+            self.assertEqual([r.project for r in report.repos], ["top-repo"])
+            self.assertIn(("missing_status_file", "top-repo"), kinds)
+
+    def test_arch_sync_configured_layout_matches_prior_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            self._layout(ws)
+            self._workflow(
+                '[arch_sync]\nnorth_star_path = "hub/ARCHITECTURE-NORTH-STAR.md"\n'
+                'project_dirs = ["projects"]\nextra_project_subdirs = ["projects/Clones"]\n'
+            )
+            report = check_architecture_sync(ws)
+            self.assertEqual(
+                sorted((r.location, r.project) for r in report.repos),
+                [("projects", "top-repo"), ("projects/Clones", "clone-repo")],
+            )
+            kinds = {(f.kind, f.project) for f in report.findings}
+            self.assertIn(("missing_north_star", "workspace"), kinds)
+            ns = ws / "hub" / "ARCHITECTURE-NORTH-STAR.md"
+            ns.write_text("# North Star\n- top-repo\n", encoding="utf-8")
+            report = check_architecture_sync(ws)
+            self.assertEqual(report.north_star_path, str(ns.resolve()))
+            kinds = {(f.kind, f.project) for f in report.findings}
+            self.assertIn(("unlisted_in_north_star", "clone-repo"), kinds)
+            self.assertNotIn(("unlisted_in_north_star", "top-repo"), kinds)
+
+    def test_arch_sync_north_star_path_expands_environment_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            self._layout(ws)
+            ns = ws / "hub" / "NORTH-STAR.md"
+            ns.write_text("# North Star\n- top-repo\n", encoding="utf-8")
+            self._workflow('[arch_sync]\nnorth_star_path = "${WORKSPACE_ROOT}/hub/NORTH-STAR.md"\n')
+            with mock.patch.dict(os.environ, {"WORKSPACE_ROOT": str(ws)}):
+                report = check_architecture_sync(ws)
+            self.assertEqual(report.north_star_path, str(ns))
+            self.assertNotIn("missing_north_star", {f.kind for f in report.findings})
+
+    def test_arch_sync_custom_status_filename_and_cli_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            top, _ = self._layout(ws)
+            (top / "STATE.md").write_text("---\nstate: active\nupdated: 2099-01-01\n---\n", encoding="utf-8")
+            self._workflow('[arch_sync]\nstatus_filename = "STATE.md"\n')
+            code, out, err = self._run_cli(["arch-check", str(ws), "--json"])
+            payload = json.loads(out)
+            self.assertEqual(payload["repo_count"], 1, err)
+            self.assertEqual(payload["repos"][0]["state_or_milestone"], "active")
+            self.assertEqual(code, 0, payload["findings"])
+            self.assertIsNone(payload["north_star_path"])
+            db, st = ws / "ocx.db", ws / "state.json"
+            code, out, err = self._run_cli([
+                "--db", str(db), "--state-out", str(st), "catchup", "--workspace-root", str(ws), "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            drift = json.loads(out)["drift_summary"]
+            self.assertEqual((drift["repo_count"], drift["drift_count"]), (1, 0))
 
 
 if __name__ == "__main__":

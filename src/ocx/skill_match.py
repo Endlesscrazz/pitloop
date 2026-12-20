@@ -1,13 +1,16 @@
 """Deterministic, stdlib-only local skill discovery and task matcher.
 
-Scans SKILL.md frontmatter within the active workspace tree and global skill
-directory, then ranks relevant skills with zero LLM calls or external deps.
+Scans SKILL.md frontmatter within the active workspace tree and an optional
+global skill directory, then ranks relevant skills with zero LLM calls or
+external deps. The global directory is opt-in: pass it, or set
+`[skills].global_dir` in workflow.toml.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -511,7 +514,8 @@ def _scan_skills_dir(skills_dir: Path, scope: str) -> list[SkillEntry]:
 def _active_tree_ancestors(start: Path, home: Path) -> list[Path]:
     """Return active-tree directories from `start` upward without crossing boundaries.
 
-    - Never includes `home` itself (so `~/.agents/skills` remains `global` only).
+    - Never includes `home` itself, so a skills folder in the home directory is
+      never picked up as repo or tree scope.
     - When `start` is under `home`, walks upward strictly inside the active tree
       below `home` (never entering sibling trees).
     - When `start` is outside `home`, stops at the outermost `.git` ancestor if
@@ -558,17 +562,22 @@ def discover_skills(
     global_skills_dir: Path | None = None,
     extra_dirs: Sequence[Path] = (),
 ) -> list[SkillEntry]:
-    """Discover skills in the active tree and global directory with deduplication.
+    """Discover skills in the active tree and the optional global directory with deduplication.
 
     Priority order: `repo > tree > global`. Never crosses into sibling trees.
+    Without `global_skills_dir`, the global directory comes from workflow.toml
+    `[skills].global_dir`; when that is empty, no global directory is scanned.
     """
     home = Path.home().resolve()
     start = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
-    global_dir = (
-        Path(global_skills_dir).expanduser().resolve()
-        if global_skills_dir is not None
-        else (home / ".agents" / "skills")
-    )
+    global_dir: Path | None
+    if global_skills_dir is not None:
+        global_dir = Path(global_skills_dir).expanduser().resolve()
+    else:
+        from .config import load_workflow_policy
+
+        configured = load_workflow_policy().skills.global_dir.strip()
+        global_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
 
     ancestors = _active_tree_ancestors(start, home)
 
@@ -627,14 +636,15 @@ def discover_skills(
         except OSError:
             continue
 
-    # Scan global skills directory.
-    try:
-        resolved_global = global_dir.resolve()
-    except OSError:
-        resolved_global = global_dir
-    if resolved_global not in scanned_dirs:
-        scanned_dirs.add(resolved_global)
-        collected.extend(_scan_skills_dir(global_dir, "global"))
+    # Scan the global skills directory when one is set.
+    if global_dir is not None:
+        try:
+            resolved_global = global_dir.resolve()
+        except OSError:
+            resolved_global = global_dir
+        if resolved_global not in scanned_dirs:
+            scanned_dirs.add(resolved_global)
+            collected.extend(_scan_skills_dir(global_dir, "global"))
 
     # Deduplicate by skill name (case-insensitive) keeping highest-priority scope,
     # and nearest-to-cwd order within the same scope.

@@ -531,3 +531,85 @@ class HarnessSyncUpgradeTests(unittest.TestCase):
             self.assertEqual(len(shell_entries), 1)
             sync_harnesses(**options)
             self.assertEqual(hooks_path.read_bytes(), first)
+
+class HarnessSyncOptInTests(unittest.TestCase):
+    """The canonical agents directory is opt-in; sync never guesses a home-directory path."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="harness-sync-opt-in-")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.config_dir = self.base / "config"
+        self.config_dir.mkdir()
+        (self.config_dir / "config.json").write_text("{}", encoding="utf-8")
+        env = patch.dict(os.environ, {"HOME": str(self.home),
+                                      "PITLOOP_CONFIG_PATH": str(self.config_dir / "config.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        # A runner may set its own config or profile; clear them so only this config applies.
+        for key in ("OCX_CONFIG_PATH", "PITLOOP_PROFILE", "OCX_PROFILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(key, None)
+
+    def _canonical(self, path):
+        path.mkdir(parents=True)
+        (path / "AGENTS.md").write_text("Fixture instructions\n", encoding="utf-8")
+        return path
+
+    def _cli(self, *argv):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_unconfigured_sync_raises_a_clear_error_and_writes_nothing(self):
+        from ocx.harness_sync import sync_harnesses
+
+        self._canonical(self.home / ".agents")
+        before = sorted(str(p) for p in self.home.rglob("*"))
+        with self.assertRaises(ValueError) as caught:
+            sync_harnesses(home_dir=self.home, harnesses=("codex",), dry_run=True)
+        self.assertIn("--agents-dir", str(caught.exception))
+        self.assertIn("[skills].canonical_dir", str(caught.exception))
+        self.assertEqual(sorted(str(p) for p in self.home.rglob("*")), before)
+        code, _, err = self._cli("harness-sync", "--home-dir", str(self.home), "--harnesses", "codex", "--dry-run")
+        self.assertNotEqual(code, 0)
+        self.assertIn("[skills].canonical_dir", err)
+
+    def test_workflow_canonical_dir_is_used_when_configured(self):
+        from ocx.harness_sync import sync_harnesses
+
+        canonical = self._canonical(self.base / "rules")
+        (self.config_dir / "workflow.toml").write_text(
+            f'[skills]\ncanonical_dir = "{canonical}"\n', encoding="utf-8")
+        result = sync_harnesses(home_dir=self.home, harnesses=("codex",), dry_run=True)
+        self.assertEqual(result["agents_dir"], str(canonical))
+        code, out, err = self._cli("harness-sync", "--home-dir", str(self.home), "--harnesses", "codex",
+                                   "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["agents_dir"], str(canonical))
+
+    def test_workflow_canonical_dir_expands_environment_variables(self):
+        from ocx.harness_sync import sync_harnesses
+
+        canonical = self._canonical(self.home / "rules")
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\ncanonical_dir = "${HOME}/rules"\n', encoding="utf-8")
+        result = sync_harnesses(home_dir=self.home, harnesses=("codex",), dry_run=True)
+        self.assertEqual(result["agents_dir"], str(canonical))
+        code, out, err = self._cli("harness-sync", "--home-dir", str(self.home), "--harnesses", "codex",
+                                   "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["agents_dir"], str(canonical))
+
+    def test_explicit_agents_dir_wins_over_workflow_setting(self):
+        from ocx.harness_sync import sync_harnesses
+
+        (self.config_dir / "workflow.toml").write_text(
+            f'[skills]\ncanonical_dir = "{self.base / "missing"}"\n', encoding="utf-8")
+        explicit = self._canonical(self.base / "explicit")
+        result = sync_harnesses(home_dir=self.home, agents_dir=explicit, harnesses=("codex",), dry_run=True)
+        self.assertEqual(result["agents_dir"], str(explicit))

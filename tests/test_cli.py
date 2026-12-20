@@ -476,5 +476,34 @@ class InsightsCliTests(unittest.TestCase):
             self.assertTrue(output.startswith("profile=sandbox\n"))
 
 
+class NeutralHelpTextTests(unittest.TestCase):
+    """Top-level help names no specific harness brand, pane count, or home-directory layout."""
+
+    def setUp(self):
+        import argparse
+
+        parser = cli._parser(prog="pitloop")
+        sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        self.help = {name: " ".join(sub.choices[name].format_help().split())
+                     for name in ("run", "skill-match", "harness-sync")}
+        self.listing = {choice.dest: choice.help for choice in sub._choices_actions}
+
+    def test_run_help_is_neutral(self):
+        text = "Launch a coding agent in-place or into an executor pool (--pool)"
+        self.assertEqual(self.listing["run"], text)
+        self.assertIn(text, self.help["run"])
+
+    def test_skill_match_and_harness_sync_help_name_configured_directories(self):
+        self.assertIn("configured global skills directory", self.help["skill-match"])
+        self.assertIn("configured canonical agents directory", self.help["harness-sync"])
+        self.assertNotIn("~/.agents/skills and", self.help["skill-match"])
+        self.assertNotIn("Compile canonical ~/.agents/", self.help["harness-sync"])
+
+    def test_decision_actor_default_is_unset_until_resolved(self):
+        parser = cli._parser(prog="pitloop")
+        self.assertIsNone(parser.parse_args(["decision", "record"]).actor)
+        self.assertEqual(parser.parse_args(["decision", "record", "--actor", "x"]).actor, "x")
+
+
 if __name__ == "__main__":
     unittest.main()

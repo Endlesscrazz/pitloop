@@ -570,7 +570,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("cut", "Create an isolated git worktree, contract, prompt, and queued SQLite task"),
         ("update", "Update --allow, --acceptance, --tier, or --model on an existing task"),
         ("amend", "Amend a task's allowed paths, acceptance, or base with an audited reason (SQLite + .ocx.json)"),
-        ("run", "Launch Claude Code or Codex in-place or into the 8-pane executor pool (--pool)"),
+        ("run", "Launch a coding agent in-place or into an executor pool (--pool)"),
         ("pool", "Inspect free and busy slots in the configured executor pool tabs"),
         ("event", "Record an explicit task state transition and publish state.json immediately"),
         ("hook-event", "Read Claude/Codex hook JSON on stdin and transition OCX task state"),
@@ -595,7 +595,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("route", "Recommend executor, model profile, effort, and critic from packet complexity and SQLite history"),
         ("delegate-route", "Select canonical subagent harness, model, and effort for a planner task class"),
         ("delegate-run", "Run a read-only subagent delegation on the cheapest allowed model and save verbose output to disk"),
-        ("skill-match", "Deterministically match universal skills from ~/.agents/skills and active repo for a task"),
+        ("skill-match", "Deterministically match skills from the active repo and the configured global skills directory for a task"),
         ("models", "Inspect active resolved model tiers or initialize a hot-swappable models.toml"),
         ("harnesses", "List built-in and TOML-manifest harnesses with family, executable, model, aliases, and source"),
         ("audit-rules", "Audit verification gates, critic loops, and shunt efficiency"),
@@ -613,7 +613,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
         ("autofix", "Run bounded 2-round Stage 1 + Stage 2 auto-repair loop before escalating"),
         ("graph", "Validate or plan a multi-task wave dependency graph (DAG)"),
         ("queue", "Merge verified wave branches in topological order with automatic rollback"),
-        ("harness-sync", "Compile canonical ~/.agents/ rules, skills, hooks, and MCP servers across harnesses"),
+        ("harness-sync", "Compile rules, skills, hooks, and MCP servers from the configured canonical agents directory across harnesses"),
         ("doctor", "Audit cross-harness instruction, guardrail, Herdr, and live MCP parity"),
         ("calibrate", "Compute Stage 2 critic precision, false-block rate, and Cohen's kappa against outcomes"),
         ("eval", "Score candidate harnesses across pass rate, first-pass reviews, and token efficiency"),
@@ -1049,7 +1049,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             command.add_argument("action", choices=("record", "escalate", "resolve", "undo"), help="Decision action")
             command.add_argument("pos_id", nargs="?", type=int, help="Optional positional decision ID for resolve/undo")
             command.add_argument("--id", dest="decision_id", type=int, help="Decision ID for resolve/undo")
-            command.add_argument("--actor", default="master-planner", help="Actor recording the decision")
+            command.add_argument("--actor", default=None, help="Actor recording the decision")
             command.add_argument("--tier", choices=("tier_a", "tier_b"), default="tier_b", help="Tier for autonomous ruling")
             command.add_argument("--category", default="engineering", help="Decision category")
             command.add_argument("--project", help="Optional project name")
@@ -7629,10 +7629,16 @@ def _delegate_run(arguments: argparse.Namespace) -> int:
 
 
 def _skill_match(arguments: argparse.Namespace) -> int:
+    global_skills = arguments.global_skills
+    if global_skills is None:
+        from .config import load_workflow_policy
+
+        configured = load_workflow_policy().skills.global_dir.strip()
+        global_skills = Path(os.path.expandvars(configured)).expanduser() if configured else None
     matches = match_skills(
         arguments.task,
         cwd=arguments.cwd,
-        global_skills_dir=arguments.global_skills,
+        global_skills_dir=global_skills,
         top_k=arguments.top_k,
         min_score=arguments.min_score,
     )
@@ -8200,6 +8206,9 @@ def _trace(arguments: argparse.Namespace) -> int:
     return 0
 
 def _decision(arguments: argparse.Namespace) -> int:
+    from .config import load_workflow_policy
+
+    arguments.actor = arguments.actor or load_workflow_policy().topology.default_actor
     with _open_machine(arguments.db, arguments.state_out) as machine:
         conn = machine.connection
         if arguments.action == "record":
@@ -8249,7 +8258,13 @@ def _decision(arguments: argparse.Namespace) -> int:
 def _catchup(arguments: argparse.Namespace) -> int:
     drift_dict = None
     if arguments.workspace_root is not None:
-        drift = check_architecture_sync(arguments.workspace_root, north_star_path=arguments.north_star)
+        from .config import load_workflow_policy
+
+        drift = check_architecture_sync(
+            arguments.workspace_root,
+            north_star_path=arguments.north_star,
+            arch_sync=load_workflow_policy().arch_sync,
+        )
         drift_dict = drift.to_dict()
     with _open_machine(arguments.db, arguments.state_out) as machine:
         brief = build_catchup_brief(
@@ -8308,10 +8323,13 @@ def _catchup(arguments: argparse.Namespace) -> int:
 
 
 def _arch_check(arguments: argparse.Namespace) -> int:
+    from .config import load_workflow_policy
+
     report = check_architecture_sync(
         arguments.workspace_root,
         north_star_path=arguments.north_star,
         max_git_lag_days=arguments.max_lag_days,
+        arch_sync=load_workflow_policy().arch_sync,
     )
     if arguments.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False))
@@ -8702,10 +8720,16 @@ def _queue(arguments: argparse.Namespace) -> int:
 
 
 def _harness_sync(arguments: argparse.Namespace) -> int:
+    from .config import load_workflow_policy
+
     targets = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+    agents_dir = arguments.agents_dir
+    if agents_dir is None:
+        configured = load_workflow_policy().skills.canonical_dir.strip()
+        agents_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
     result = sync_harnesses(
         home_dir=arguments.home_dir,
-        agents_dir=arguments.agents_dir,
+        agents_dir=agents_dir,
         harnesses=targets,
         dry_run=arguments.dry_run,
     )
@@ -8754,10 +8778,16 @@ def _doctor_workspace(arguments: argparse.Namespace) -> int:
 def _doctor(arguments: argparse.Namespace) -> int:
     if arguments.check_workspace or arguments.fix:
         return _doctor_workspace(arguments)
+    from .config import load_workflow_policy
+
     targets = [h.strip() for h in arguments.harnesses.split(",") if h.strip()]
+    agents_dir = arguments.agents_dir
+    if agents_dir is None:
+        configured = load_workflow_policy().skills.canonical_dir.strip()
+        agents_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
     report = run_harness_doctor(
         home_dir=arguments.home_dir,
-        agents_dir=arguments.agents_dir,
+        agents_dir=agents_dir,
         harnesses=targets,
         live_mcp=arguments.live_mcp,
     )

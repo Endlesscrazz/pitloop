@@ -260,5 +260,77 @@ class DoctorSelfHealTests(unittest.TestCase):
         self.assertFalse(report["healthy"])
 
 
+class HarnessDoctorCanonicalOptInTests(unittest.TestCase):
+    """Canonical agents parity is opt-in; per-harness hook checks always run."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.config_dir = self.base / "config"
+        self.config_dir.mkdir()
+        (self.config_dir / "config.json").write_text("{}", encoding="utf-8")
+        env = patch.dict(os.environ, {"HOME": str(self.home),
+                                      "PITLOOP_CONFIG_PATH": str(self.config_dir / "config.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        # A runner may set its own config or profile; clear them so only this config applies.
+        for key in ("OCX_CONFIG_PATH", "PITLOOP_PROFILE", "OCX_PROFILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(key, None)
+
+    def doctor(self, **kwargs):
+        from ocx.doctor import run_harness_doctor
+
+        return run_harness_doctor(home_dir=self.home, harnesses=("codex", "claude"),
+                                  which_fn=lambda _: None, **kwargs)
+
+    def test_unconfigured_canonical_passes_as_opt_in_and_still_reports_hooks(self):
+        report = self.doctor()
+        canonical = [c for c in report["checks"] if c["harness"] == "canonical"]
+        self.assertEqual(len(canonical), 1)
+        self.assertTrue(canonical[0]["passed"])
+        self.assertIn("opt-in", canonical[0]["detail"])
+        for name in ("codex", "claude"):
+            info = report["harnesses"][name]
+            self.assertTrue(info["instructions_ok"], name)
+            self.assertTrue(info["skills_ok"], name)
+            self.assertFalse(info["hooks_ok"], name)
+            self.assertTrue(info["missing_shell_tools"], name)
+            self.assertTrue(info["missing_write_tools"], name)
+            self.assertTrue(info["mcp_parity_ok"], name)
+        self.assertIn("codex", report["capability_matrix"])
+        self.assertFalse(report["healthy"])
+        self.assertFalse((self.home / ".agents").exists())
+
+    def test_configured_canonical_dir_keeps_strict_checks(self):
+        canonical = self.base / "rules"
+        (self.config_dir / "workflow.toml").write_text(
+            f'[skills]\ncanonical_dir = "{canonical}"\n', encoding="utf-8")
+        report = self.doctor()
+        canonical_check = [c for c in report["checks"] if c["harness"] == "canonical"][0]
+        self.assertFalse(canonical_check["passed"])
+        self.assertIn(str(canonical / "AGENTS.md"), canonical_check["detail"])
+        self.assertFalse(report["harnesses"]["codex"]["instructions_ok"])
+        canonical.mkdir()
+        (canonical / "AGENTS.md").write_text("Fixture instructions\n", encoding="utf-8")
+        report = self.doctor()
+        self.assertTrue([c for c in report["checks"] if c["harness"] == "canonical"][0]["passed"])
+        self.assertFalse(report["harnesses"]["codex"]["instructions_ok"])
+
+    def test_workflow_canonical_dir_expands_environment_variables(self):
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\ncanonical_dir = "${HOME}/rules"\n', encoding="utf-8")
+        report = self.doctor()
+        canonical_check = [c for c in report["checks"] if c["harness"] == "canonical"][0]
+        self.assertIn(str(self.home / "rules" / "AGENTS.md"), canonical_check["detail"])
+        self.assertNotIn("${HOME}", canonical_check["detail"])
+
+    def test_explicit_agents_dir_keeps_strict_checks(self):
+        report = self.doctor(agents_dir=self.base / "explicit-missing")
+        self.assertFalse([c for c in report["checks"] if c["harness"] == "canonical"][0]["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date
+import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any
+
+from .schema import ArchSyncPolicySpec
+
+# Neutral core layout used when workflow.toml leaves a field empty.
+_CORE_STATUS_FILENAME = "STATUS.md"
+_CORE_PROJECT_DIRS: tuple[str, ...] = ("projects",)
 
 
 @dataclass(frozen=True)
@@ -125,25 +132,52 @@ def _parse_iso_date(raw: str | None) -> date | None:
         return None
 
 
-def _discover_project_dirs(workspace_root: Path) -> list[tuple[str, Path]]:
-    projects_dir = workspace_root / "projects"
-    if not projects_dir.is_dir():
-        return []
+def _clean_rel(value: str) -> str:
+    return value.strip().strip("/")
+
+
+def _discover_project_dirs(
+    workspace_root: Path,
+    *,
+    project_dirs: tuple[str, ...] = _CORE_PROJECT_DIRS,
+    extra_project_subdirs: tuple[str, ...] = (),
+    status_filename: str = _CORE_STATUS_FILENAME,
+) -> list[tuple[str, Path]]:
+    """Find repos under the configured project dirs, then under each extra subdir.
+
+    A direct child that is an extra subdir, or a parent of one, is not a repo itself.
+    """
+    extras = tuple(rel for rel in (_clean_rel(e) for e in extra_project_subdirs) if rel)
     discovered: list[tuple[str, Path]] = []
     seen: set[str] = set()
-    for child in sorted(projects_dir.iterdir()):
-        if not child.is_dir() or child.name in ("Clones", ".claude") or child.name.endswith("-worktrees"):
+
+    def is_repo(child: Path) -> bool:
+        return (child / status_filename).is_file() or (child / ".git").exists()
+
+    for rel_dir in (rel for rel in (_clean_rel(p) for p in project_dirs) if rel):
+        base = workspace_root / rel_dir
+        if not base.is_dir():
             continue
-        if (child / "STATUS.md").is_file() or (child / ".git").exists():
-            discovered.append(("projects", child))
-            seen.add(child.name)
-    clones_dir = projects_dir / "Clones"
-    if clones_dir.is_dir():
-        for child in sorted(clones_dir.iterdir()):
+        for child in sorted(base.iterdir()):
+            if not child.is_dir() or child.name == ".claude" or child.name.endswith("-worktrees"):
+                continue
+            child_rel = f"{rel_dir}/{child.name}"
+            if any(extra == child_rel or extra.startswith(child_rel + "/") for extra in extras):
+                continue
+            if child.name in seen:
+                continue
+            if is_repo(child):
+                discovered.append((rel_dir, child))
+                seen.add(child.name)
+    for rel_dir in extras:
+        base = workspace_root / rel_dir
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir()):
             if not child.is_dir() or child.name.startswith(".") or child.name in seen:
                 continue
-            if (child / "STATUS.md").is_file() or (child / ".git").exists():
-                discovered.append(("projects/Clones", child))
+            if is_repo(child):
+                discovered.append((rel_dir, child))
                 seen.add(child.name)
     return discovered
 
@@ -153,16 +187,33 @@ def check_architecture_sync(
     *,
     north_star_path: Path | None = None,
     max_git_lag_days: int = 3,
+    arch_sync: ArchSyncPolicySpec | None = None,
 ) -> ArchDriftReport:
+    """Check project status files against git; layout comes from workflow.toml [arch_sync].
+
+    Without a configured or passed North Star path, the North Star checks are skipped.
+    """
+    if arch_sync is None:
+        from .config import load_workflow_policy
+
+        arch_sync = load_workflow_policy().arch_sync
+    status_filename = arch_sync.status_filename.strip() or _CORE_STATUS_FILENAME
+    project_dirs = arch_sync.project_dirs or _CORE_PROJECT_DIRS
     root = Path(workspace_root).resolve()
     findings: list[DriftFinding] = []
-    expected_ns = (root / "hub" / "ARCHITECTURE-NORTH-STAR.md") if north_star_path is None else Path(north_star_path)
-    if expected_ns.is_file():
-        ns_path: Path | None = expected_ns
-        ns_text = expected_ns.read_text(encoding="utf-8", errors="replace")
+    expected_ns: Path | None
+    if north_star_path is not None:
+        expected_ns = Path(north_star_path)
+    elif arch_sync.north_star_path.strip():
+        expected_ns = root / Path(os.path.expandvars(arch_sync.north_star_path.strip())).expanduser()
     else:
-        ns_path = None
-        ns_text = ""
+        expected_ns = None
+    ns_path: Path | None = None
+    ns_text = ""
+    if expected_ns is not None and expected_ns.is_file():
+        ns_path = expected_ns
+        ns_text = expected_ns.read_text(encoding="utf-8", errors="replace")
+    elif expected_ns is not None:
         findings.append(DriftFinding(
             kind="missing_north_star",
             project="workspace",
@@ -177,9 +228,15 @@ def check_architecture_sync(
 
     repos_out: list[RepoStatusSummary] = []
 
-    for location, repo_dir in _discover_project_dirs(root):
+    discovered = _discover_project_dirs(
+        root,
+        project_dirs=project_dirs,
+        extra_project_subdirs=arch_sync.extra_project_subdirs,
+        status_filename=status_filename,
+    )
+    for location, repo_dir in discovered:
         name = repo_dir.name
-        status_file = repo_dir / "STATUS.md"
+        status_file = repo_dir / status_filename
         has_status = status_file.is_file()
         meta: dict[str, str] = {}
         if has_status:
@@ -213,7 +270,7 @@ def check_architecture_sync(
             findings.append(DriftFinding(
                 kind="missing_status_file",
                 project=name,
-                detail=f"Repository under {location}/{name} has no STATUS.md.",
+                detail=f"Repository under {location}/{name} has no {status_filename}.",
                 path=str(status_file),
             ))
             continue
@@ -222,7 +279,7 @@ def check_architecture_sync(
             findings.append(DriftFinding(
                 kind="missing_state_or_milestone",
                 project=name,
-                detail="STATUS.md front-matter has neither 'state:' nor 'milestone:' (causes 'none recorded' in rollups).",
+                detail=f"{status_filename} front-matter has neither 'state:' nor 'milestone:' (causes 'none recorded' in rollups).",
                 path=str(status_file),
             ))
 
@@ -231,7 +288,7 @@ def check_architecture_sync(
             findings.append(DriftFinding(
                 kind="invalid_or_missing_updated",
                 project=name,
-                detail=f"STATUS.md has missing or invalid 'updated:' date ({updated_val!r}).",
+                detail=f"{status_filename} has missing or invalid 'updated:' date ({updated_val!r}).",
                 path=str(status_file),
             ))
         else:
@@ -240,7 +297,7 @@ def check_architecture_sync(
                 findings.append(DriftFinding(
                     kind="status_behind_git",
                     project=name,
-                    detail=f"Latest git commit is {git_date} ({(d_git - d_status).days}d newer than STATUS.md updated={updated_val}).",
+                    detail=f"Latest git commit is {git_date} ({(d_git - d_status).days}d newer than {status_filename} updated={updated_val}).",
                     path=str(status_file),
                 ))
 

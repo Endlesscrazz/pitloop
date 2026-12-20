@@ -1281,7 +1281,7 @@ def _stop_and_reap(process: Any, *, grace_sec: float = 5.0) -> None:
 
 
 class InPlaceBackend(RuntimeBackend):
-    """Run the harness interactively inside the current terminal/Ghostty window (zero new windows)."""
+    """Run the harness interactively inside the current terminal window (zero new windows)."""
 
     name = "inplace"
 

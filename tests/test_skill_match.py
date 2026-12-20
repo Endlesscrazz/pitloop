@@ -495,6 +495,102 @@ class TreeIsolationTests(unittest.TestCase):
             self.assertEqual([m.name for m in matches], ["zeta-repo", "alpha-global"])
 
 
+class GlobalSkillsOptInTests(unittest.TestCase):
+    """The global skills directory is opt-in through an argument or workflow.toml."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.config_dir = self.base / "config"
+        self.config_dir.mkdir()
+        (self.config_dir / "config.json").write_text("{}", encoding="utf-8")
+        self.repo = self.base / "repo"
+        (self.repo / ".git").mkdir(parents=True)
+        _write_skill(
+            self.repo / ".agents" / "skills", "repo-skill",
+            '---\nname: repo-skill\ndescription: Repo tool. Triggers include "repo action".\n---\n',
+        )
+        env = patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "PITLOOP_CONFIG_PATH": str(self.config_dir / "config.json"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        # A runner may set its own config or profile; clear them so only this config applies.
+        for key in ("OCX_CONFIG_PATH", "PITLOOP_PROFILE", "OCX_PROFILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(key, None)
+
+    def _home_skill(self) -> None:
+        _write_skill(
+            self.home / ".agents" / "skills", "home-skill",
+            '---\nname: home-skill\ndescription: Home tool. Triggers include "home action".\n---\n',
+        )
+
+    def test_empty_home_scans_repo_and_extra_dirs_without_error(self) -> None:
+        extra = self.base / "extra"
+        _write_skill(extra, "extra-skill", "---\nname: extra-skill\ndescription: Extra tool.\n---\n")
+        entries = discover_skills(cwd=self.repo, extra_dirs=(extra,))
+        self.assertEqual(sorted((e.name, e.scope) for e in entries),
+                         [("extra-skill", "global"), ("repo-skill", "repo")])
+
+    def test_home_skills_dir_is_not_scanned_without_configuration(self) -> None:
+        self._home_skill()
+        entries = discover_skills(cwd=self.repo)
+        self.assertEqual([e.name for e in entries], ["repo-skill"])
+
+    def test_workflow_global_dir_is_scanned_when_configured(self) -> None:
+        self._home_skill()
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "~/.agents/skills"\n', encoding="utf-8")
+        entries = discover_skills(cwd=self.repo)
+        self.assertEqual(sorted((e.name, e.scope) for e in entries),
+                         [("home-skill", "global"), ("repo-skill", "repo")])
+
+    def test_workflow_global_dir_expands_environment_variables(self) -> None:
+        self._home_skill()
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "${HOME}/.agents/skills"\n', encoding="utf-8")
+        entries = discover_skills(cwd=self.repo)
+        self.assertEqual(sorted((e.name, e.scope) for e in entries),
+                         [("home-skill", "global"), ("repo-skill", "repo")])
+
+    def test_explicit_argument_wins_over_workflow_setting(self) -> None:
+        self._home_skill()
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "~/.agents/skills"\n', encoding="utf-8")
+        other = self.base / "other-global"
+        _write_skill(other, "other-skill", "---\nname: other-skill\ndescription: Other tool.\n---\n")
+        entries = discover_skills(cwd=self.repo, global_skills_dir=other)
+        self.assertEqual(sorted(e.name for e in entries), ["other-skill", "repo-skill"])
+
+    def test_cli_skill_match_uses_workflow_global_dir(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        from ocx import cli
+
+        def run() -> list[str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["skill-match", "--task", "please do the home action",
+                                 "--cwd", str(self.repo), "--json"])
+            self.assertEqual(code, 0)
+            return [m["name"] for m in json.loads(out.getvalue())["matches"]]
+
+        self._home_skill()
+        self.assertEqual(run(), [])
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "~/.agents/skills"\n', encoding="utf-8")
+        self.assertEqual(run(), ["home-skill"])
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "${HOME}/.agents/skills"\n', encoding="utf-8")
+        self.assertEqual(run(), ["home-skill"])
+
+
 class PerformanceTests(unittest.TestCase):
     def test_25_synthetic_skills_under_50ms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
