@@ -496,7 +496,19 @@ def _git(worktree: Path, *arguments: str) -> str:
         raise VerificationError(redact_secret(f"Git could not run: {error}")) from error
     if result.returncode != 0:
         detail = redact_secret(result.stderr or result.stdout).strip()
-        raise VerificationError(f"Git {arguments[0]} failed: {detail or 'command failed'}")
+        name, index = None, 0
+        while index < len(arguments):
+            token = arguments[index]
+            if token in ("-c", "-C"):
+                index += 2
+            elif token.startswith("-"):
+                index += 1
+            else:
+                name = token
+                break
+        if name is None:
+            name = arguments[0] if arguments else "command"
+        raise VerificationError(f"Git {name} failed: {detail or 'command failed'}")
     return result.stdout
 
 
