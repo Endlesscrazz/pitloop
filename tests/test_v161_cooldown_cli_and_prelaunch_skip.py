@@ -1,4 +1,4 @@
-"""Packet 2b-1: the cooldown CLI, the pre-launch skip on every run entry point, status visibility, tail bound.
+"""Tests for the cooldown CLI, the pre-launch skip on every run entry point, status visibility, and the tail bound.
 
 Hermetic: synthetic tools (tool-a, tool-a-alt, tool-b, tool-c) are custom harnesses that point at the
 current Python interpreter. No agent binary, no herdr, no network and no real home directory is used,
