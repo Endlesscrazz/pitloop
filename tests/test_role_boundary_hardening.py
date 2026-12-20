@@ -68,7 +68,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
                 result = self.write(cwd, self.target(name), env)
                 self.assertEqual((result.action, result.rule), ("deny", "role_boundary"))
 
-    # (d) cwd is the projects directory and no launch env is set.
+    # cwd is the projects directory and no launch env is set.
     def test_projects_root_without_launch_env_is_unscoped(self):
         self.assert_writes(self.projects, {}, allowed=("handoff",), denied=("a", "b", "state"))
 
@@ -77,13 +77,13 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         self.assert_writes(cwd, {}, allowed=("handoff",), denied=("a", "b", "state"))
         self.assert_writes(self.root, {}, allowed=("handoff", "state"), denied=("a", "b"))
 
-    # (e) cwd inside a project.
+    # cwd is inside a project.
     def test_project_cwd_keeps_its_own_project(self):
         for cwd in (self.projects / "proj-a", self.projects / "proj-a-worktrees/task",
                     self.projects / "proj-a/.claude/worktrees/task"):
             self.assert_writes(cwd, {}, allowed=("handoff", "a"), denied=("b", "state"))
 
-    # (f) the launch env names a project while cwd is the projects directory.
+    # The launch env names a project while cwd is the projects directory.
     def test_launch_env_project_scopes_projects_root(self):
         for env in ({"PITLOOP_PROJECT": "proj-a"}, {"OCX_PROJECT": "proj-a"},
                     {"PITLOOP_PROJECT": "proj-a", "OCX_PROJECT": "proj-a"}):
@@ -95,7 +95,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         # cwd names proj-b, so cwd alone decides and the launch-env project is not used.
         self.assert_writes(self.projects / "proj-b", None, allowed=("b", "handoff"), denied=("a", "state"))
 
-    # (c) a cwd that names a project decides alone: a launch env neither widens nor narrows it.
+    # A cwd that names a project decides alone: a launch env neither widens nor narrows it.
     def test_launch_env_master_inside_project_keeps_project_limits(self):
         for env in ({"PITLOOP_ROLE": "master"}, {"OCX_ROLE": "MASTER"}):
             self.assert_writes(self.projects / "proj-a", env, allowed=("a", "handoff"), denied=("b", "state"))
@@ -119,7 +119,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         self.assert_writes(self.projects / "proj-a", {"PITLOOP_ROLE": "executor"}, allowed=("a", "handoff"),
                            denied=("b", "state"))
 
-    # (a) the payload and command text cannot change role or project.
+    # The payload and command text cannot change role or project.
     def test_payload_fields_cannot_change_role_or_project(self):
         extra = {"PITLOOP_ROLE": "master", "OCX_ROLE": "master", "PITLOOP_PROJECT": "proj-b",
                  "env": {"PITLOOP_ROLE": "master", "PITLOOP_PROJECT": "proj-b"},
@@ -146,7 +146,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
                                      cwd=str(project), spec=self.gate, env={})
         self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
 
-    # (b) a conflicting launch-env pair fails closed and names the pair without its values.
+    # A conflicting launch-env pair fails closed and names the pair without its values.
     def test_conflicting_launch_pair_fails_closed_without_values(self):
         for suffix in ("ROLE", "PROJECT"):
             env = {"PITLOOP_" + suffix: "first-hidden-value", "OCX_" + suffix: "second-hidden-value"}
@@ -177,7 +177,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         same = {"PITLOOP_ROLE": "Master", "OCX_ROLE": "master"}
         self.assert_writes(self.root, same, allowed=("state", "handoff"), denied=("a", "b"))
 
-    # (g) a denial explains itself.
+    # A denial explains itself.
     def test_denial_names_role_cwd_and_target(self):
         cwd = self.projects / "proj-a"
         result = self.write(cwd, self.target("b"), {"PITLOOP_ROLE": "executor"})
@@ -195,7 +195,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         self.assertTrue(response["hookSpecificOutput"]["permissionDecisionReason"].startswith(
             "[pitloop:role_boundary] Role boundary:"))
 
-    # (h) both escalation-gate callers never treat the projects directory as master.
+    # Both escalation-gate callers never treat the projects directory as master.
     def test_sender_role_never_master_at_projects_root(self):
         rb = self.spec.role_boundaries
         cases = (
@@ -244,7 +244,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         self.assertEqual(_role_decision([], self.projects, rb, {"PITLOOP_ROLE": "x", "OCX_ROLE": "y"}).action,
                          "allow")
 
-    # B1 and M3: an executor's launch env never changes what its own project cwd may write.
+    # An executor's launch env never changes what its own project cwd may write.
     def assert_targets(self, cwd, env, allowed, denied):
         for target in allowed:
             with self.subTest(cwd=str(cwd), env=env, target=target):
@@ -282,13 +282,18 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
         self.assert_targets(self.projects / "proj-a", env, allowed=("projects/proj-a/f.py",),
                             denied=("projects/proj-b/f.py", "hub/STATE.md"))
 
-    def test_env_project_applies_only_when_cwd_names_no_project(self):
-        env = {"PITLOOP_PROJECT": "proj-a"}
-        self.assert_targets(self.projects, env, allowed=("projects/proj-a/f.py", "projects/.pitloop/h.md"),
-                            denied=("projects/proj-b/f.py", "hub/STATE.md"))
-        # The same launch env is not used when cwd names a project.
-        self.assert_targets(self.projects / "proj-b", env, allowed=("projects/proj-b/f.py",),
-                            denied=("projects/proj-a/f.py", "hub/STATE.md"))
+    # A launch-env project is the only thing that widens a projects-root session, and only to that project.
+    def test_projects_root_launch_env_project_widening_two_sided(self):
+        # Without a launch-env project, the projects-root session may write only shared state.
+        self.assert_targets(self.projects, {}, allowed=("projects/.pitloop/h.md",),
+                            denied=("projects/proj-a/f.py",))
+        for env in ({"PITLOOP_PROJECT": "proj-a"}, {"OCX_PROJECT": "proj-a"}):
+            # With a launch-env project, the session may also write that project, and nothing more.
+            self.assert_targets(self.projects, env, allowed=("projects/proj-a/f.py", "projects/.pitloop/h.md"),
+                                denied=("projects/proj-b/f.py", "hub/STATE.md"))
+            # The same launch env is not used when cwd names a project.
+            self.assert_targets(self.projects / "proj-b", env, allowed=("projects/proj-b/f.py",),
+                                denied=("projects/proj-a/f.py", "hub/STATE.md"))
 
     def test_conflicting_pair_fails_closed_inside_a_project(self):
         cwd = self.projects / "proj-a"
@@ -324,7 +329,7 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
                 with self.subTest(cwd=str(cwd), env=env):
                     self.assertEqual(_sender_role(cwd, rb, env), "project")
 
-    # M1: the projects directory loses master rights even when master_dirs holds the workspace root.
+    # The projects directory loses master rights even when master_dirs holds the workspace root.
     def test_projects_root_loses_master_rights_when_root_is_a_master_dir(self):
         rb = replace(self.spec.role_boundaries, master_dirs=(".",),
                      master_only_files=("hub/STATE.md", "hub/needs-you.md"))
@@ -367,7 +372,62 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
                 self.assertIn("master role may not message", result.reason)
                 self.assertEqual(gate(self.projects, payload).action, "allow")
 
-    # M2: shared Pitloop state under projects/.pitloop is writable by every session.
+    # A launch-env project lowers a master-dir session: it loses master rights but keeps master limits.
+    def test_master_dir_lowered_by_launch_env_project_two_sided(self):
+        rb = replace(self.spec.role_boundaries, master_dirs=(".",),
+                     master_only_files=("hub/STATE.md", "hub/needs-you.md"))
+        self.spec = replace(self.spec, role_boundaries=rb)
+        self.gate = replace(self.gate, role_boundaries=rb)
+        project_envs = ({"PITLOOP_PROJECT": "proj-a"}, {"OCX_PROJECT": "proj-a"})
+
+        # Write side, without a launch-env project: master files are writable, project files are not.
+        self.assert_targets(self.root, {}, allowed=("hub/STATE.md", "hub/needs-you.md"),
+                            denied=("projects/proj-a/f.py",))
+        # Write side, with a launch-env project: master files are lost, project files stay denied.
+        for env in project_envs:
+            self.assert_targets(self.root, env, allowed=("projects/.pitloop/h.md",),
+                                denied=("hub/STATE.md", "hub/needs-you.md",
+                                        "projects/proj-a/f.py", "projects/proj-b/f.py"))
+
+        def gate(env, payload):
+            return evaluate_guardrails(payload, harness="claude", cwd=str(self.root), spec=self.gate, env=env)
+
+        untagged = (self.payload("claude", "SendMessage", {"to": "master", "message": "need a decision"}),
+                    self.payload("claude", "Bash", {"command": 'herdr agent prompt w9:pA "need a decision"'}))
+        tagged = (self.payload("claude", "SendMessage", {"to": "master", "message": "[ESCALATION] decide"}),
+                  self.payload("claude", "Bash", {"command": 'herdr agent prompt w9:pA "[ESCALATION] decide"'}))
+        to_executor = (self.payload("claude", "SendMessage", {"to": "executor-1", "message": "do it"}),
+                       self.payload("claude", "Bash", {"command": 'herdr agent prompt w9:pE1 "do it"'}))
+
+        # Sender side, without a launch-env project: the session is master.
+        self.assertEqual(_sender_role(self.root, rb, {}), "master")
+        for payload in untagged:
+            with self.subTest(env={}, payload=payload):
+                self.assertEqual(gate({}, payload).action, "allow")
+        for payload in to_executor:
+            with self.subTest(env={}, payload=payload):
+                result = gate({}, payload)
+                self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                self.assertIn("master role may not message", result.reason)
+
+        # Sender side, with a launch-env project: the session is not master, but master limits still apply.
+        for env in project_envs:
+            self.assertEqual(_sender_role(self.root, rb, env), "other")
+            for payload in untagged:
+                with self.subTest(env=env, payload=payload):
+                    result = gate(env, payload)
+                    self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                    self.assertIn("required escalation tag", result.reason)
+            for payload in tagged:
+                with self.subTest(env=env, payload=payload):
+                    self.assertEqual(gate(env, payload).action, "allow")
+            for payload in to_executor:
+                with self.subTest(env=env, payload=payload):
+                    result = gate(env, payload)
+                    self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                    self.assertIn("master role may not message", result.reason)
+
+    # Shared Pitloop state under projects/.pitloop is writable by every session.
     def test_shared_state_is_writable_by_every_session(self):
         handoff = "projects/.pitloop/handoffs/h.md"
         sessions = (
