@@ -568,7 +568,7 @@ class RenderClaudeHookConfigTests(unittest.TestCase):
 class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
     """A rejected or held transition must never ping the planner."""
 
-    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session"}
 
     def setUp(self):
         import tempfile
@@ -607,7 +607,7 @@ class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
         runner = self.run_hook()
         self.assertEqual(self.task().state, "ready_to_merge")
         runner.assert_called_once()
-        self.assertEqual(runner.call_args[0][0][5], "w1:p2H")
+        self.assertEqual(runner.call_args[0][0][5], "w9:p1")
         self.assertIn("-> ready_to_merge", runner.call_args[0][0][6])
 
     def test_held_task_never_notifies(self):
@@ -654,7 +654,7 @@ class PlannerNotifyOnlyWhenAppliedTests(unittest.TestCase):
 class EmptyTurnGuardTests(unittest.TestCase):
     """A turn that ends with 0 commits and a clean tree must not become ready_to_merge."""
 
-    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side",
+    ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session",
            "PITLOOP_EXECUTOR_STOP_GRACE_SEC": "0"}
 
     def git(self, *args):
@@ -970,7 +970,7 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
                 self.runner.assert_not_called()
 
     # --- N1: Stop on an unchanged failed/needs_you task pings the planner once -------------------
-    PLANNER_ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side"}
+    PLANNER_ENV = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w9:p1", "OCX_PLANNER_SESSION": "demo-session"}
     NEEDS_YOU_CASES = (
         ("R2 hit round cap (7 blockers)", 2),
         ("R1 changes requested (3 blockers)", 1),
@@ -1009,7 +1009,7 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
     def assert_one_unchanged_ping(self, runner, state, reason):
         runner.sends.assert_called_once()
         argv = runner.sends.call_args[0][0]
-        self.assertEqual(argv[5], "w1:p2H")
+        self.assertEqual(argv[5], "w9:p1")
         self.assertIn(f"repo-alpha/task-001 -> {state}", argv[6])
         self.assertIn("executor turn finished", argv[6])
         self.assertIn("state unchanged", argv[6])
@@ -1082,7 +1082,7 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
                 self.assertEqual(len(entries), 1)
                 self.assertEqual(entries[0]["expected_state"], state)
                 self.assertEqual(entries[0]["task_id"], "task-001")
-                self.assertEqual(entries[0]["pane_id"], "w1:p2H")
+                self.assertEqual(entries[0]["pane_id"], "w9:p1")
                 self.assertIn(f"-> {state}", entries[0]["message"])
                 self.assertIn("state unchanged", entries[0]["message"])
 
@@ -1138,7 +1138,7 @@ class StopAndSessionEndPreserveReviewBlockedTests(unittest.TestCase):
 
     def test_executor_pane_as_planner_never_receives_the_ping(self):
         self.put("failed", reason="Stage 1 failed: acceptance")
-        env = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p5", "OCX_PLANNER_SESSION": "side"}
+        env = {**EXECUTOR_ENV, "OCX_PLANNER_PANE": "w1:p5", "OCX_PLANNER_SESSION": "demo-session"}
         runner = self.planner_runner()
         self.fire_planner(self.STOP, runner, env)
         runner.sends.assert_not_called()
@@ -1238,7 +1238,7 @@ class PendingPingFlusherTests(unittest.TestCase):
         from ocx.hooks import enqueue_pending_planner_ping
 
         self.assertTrue(enqueue_pending_planner_ping(
-            "planner", "side", f"verdict for {task_id}", queue_path=self.queue,
+            "planner", "demo-session", f"verdict for {task_id}", queue_path=self.queue,
             project="demo", task_id=task_id, expected_state=state))
 
     def test_purge_matches_both_identifiers_and_preserves_legacy(self):
@@ -1246,8 +1246,8 @@ class PendingPingFlusherTests(unittest.TestCase):
 
         self.queue_task()
         self.queue_task("other")
-        enqueue_pending_planner_ping("planner", "side", "legacy", queue_path=self.queue)
-        enqueue_pending_planner_ping("planner", "side", "other project", queue_path=self.queue,
+        enqueue_pending_planner_ping("planner", "demo-session", "legacy", queue_path=self.queue)
+        enqueue_pending_planner_ping("planner", "demo-session", "other project", queue_path=self.queue,
                                      project="elsewhere", task_id="task-1")
         self.assertEqual(purge_pending_planner_pings("demo", "task-1", queue_path=self.queue), 1)
         entries = json.loads(self.queue.read_text())
@@ -1312,17 +1312,17 @@ class PendingPingFlusherTests(unittest.TestCase):
     def test_busy_then_idle_delivers_only_target_session(self):
         from ocx.hooks import enqueue_pending_planner_ping, run_pending_ping_flusher
 
-        for session in ("side", "other"):
+        for session in ("demo-session", "other"):
             enqueue_pending_planner_ping("w1:p1", session, f"verdict for {session}", queue_path=self.queue)
         statuses = iter([False, True])
         prompts = Mock(return_value=subprocess.CompletedProcess([], 0))
         result = run_pending_ping_flusher(
-            "w1:p1", session="side", queue_path=self.queue, max_attempts=2, interval_sec=0,
+            "w1:p1", session="demo-session", queue_path=self.queue, max_attempts=2, interval_sec=0,
             runner=verified(prompts), is_pane_idle_fn=lambda *_: next(statuses), env={},
         )
         self.assertEqual(result, 0)
         prompts.assert_called_once()
-        self.assertEqual(prompts.call_args.args[0][-1], "verdict for side")
+        self.assertEqual(prompts.call_args.args[0][-1], "verdict for demo-session")
         remaining = json.loads(self.queue.read_text())
         self.assertEqual([entry["session"] for entry in remaining], ["other"])
 
@@ -1557,7 +1557,7 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
         for env in (
             {"OCX_PLANNER_PANE": "%1"},
-            {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "side"},  # a name, not a socket path
+            {"OCX_PLANNER_PANE": "%1", "OCX_PLANNER_SESSION": "demo-session"},  # a name, not a socket path
             {"OCX_PLANNER_PANE": "%1", "TMUX": f"{SOCK_A},1,0"},  # the executor's server is not the planner's
         ):
             with self.subTest(env=env):
@@ -1594,9 +1594,9 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
         runner = Mock(side_effect=_ok)
         self.assertTrue(notify_planner_message(
-            "hi", {"OCX_PLANNER_PANE": "w1:p2", "OCX_PLANNER_SESSION": "side"}, runner=verified(runner)))
+            "hi", {"OCX_PLANNER_PANE": "w1:p2", "OCX_PLANNER_SESSION": "demo-session"}, runner=verified(runner)))
         runner.assert_called_once()
-        self.assertEqual(runner.call_args.args[0], ["herdr", "--session", "side", "agent", "prompt", "w1:p2", "hi"])
+        self.assertEqual(runner.call_args.args[0], ["herdr", "--session", "demo-session", "agent", "prompt", "w1:p2", "hi"])
 
     def test_only_recognised_coding_agents_receive_text(self):
         from ocx.hooks import notify_planner_message, notify_planner_pane
@@ -1823,11 +1823,11 @@ class TmuxPlannerWakeTests(unittest.TestCase):
 
     def test_flush_mixed_herdr_and_tmux_entries_use_their_own_transport(self):
         self.queue_ping("%1", message="tmux one")
-        self.queue_ping("w1:p2", "side", "herdr one")
+        self.queue_ping("w1:p2", "demo-session", "herdr one")
         tmux = FakeTmux(live("%1"))
         self.assertEqual(self.flush(tmux, assume_idle=True), 2)
         self.assertIn(["tmux", "-S", SOCK_A, "send-keys", "-t", "%1", "-l", "tmux one"], tmux.calls)
-        self.assertIn(["herdr", "--session", "side", "agent", "prompt", "w1:p2", "herdr one"], tmux.calls)
+        self.assertIn(["herdr", "--session", "demo-session", "agent", "prompt", "w1:p2", "herdr one"], tmux.calls)
 
     # ---- review verdict ------------------------------------------------------------
     def verdict(self, **overrides):

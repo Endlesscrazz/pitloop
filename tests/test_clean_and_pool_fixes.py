@@ -342,10 +342,10 @@ class PoolPaneMappingTests(unittest.TestCase):
                 conn.close()
 
             fake_slots = [
-                {"session": "side", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3D", "free": False, "agent": "claude", "agent_status": "idle", "reserved": False, "title": "p3D"},
-                {"session": "side", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p31", "free": False, "agent": "claude", "agent_status": "working", "reserved": True, "title": "p31"},
-                {"session": "side", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3E", "free": True, "agent": None, "agent_status": "unknown", "reserved": False, "title": "zsh"},
-                {"session": "side", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3F", "free": False, "agent": "claude", "agent_status": "idle", "reserved": False, "title": "manual"},
+                {"session": "demo-session", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3D", "free": False, "agent": "claude", "agent_status": "idle", "reserved": False, "title": "p3D"},
+                {"session": "demo-session", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p31", "free": False, "agent": "claude", "agent_status": "working", "reserved": True, "title": "p31"},
+                {"session": "demo-session", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3E", "free": True, "agent": None, "agent_status": "unknown", "reserved": False, "title": "zsh"},
+                {"session": "demo-session", "tab_id": "t1", "tab_label": "6-executor-sessions", "pane_id": "w1:p3F", "free": False, "agent": "claude", "agent_status": "idle", "reserved": False, "title": "manual"},
             ]
 
             with patch("ocx.cli.inspect_executor_pool", return_value=fake_slots) as mock_inspect:

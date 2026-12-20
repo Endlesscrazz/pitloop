@@ -277,9 +277,9 @@ class PoolSessionScopeTests(unittest.TestCase):
         self.assertEqual((slot["session"], slot["pane_id"], total), ("beta", "b:p1", 1))
 
     def test_resolve_pool_session(self):
-        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": " side "}):
-            self.assertEqual(resolve_pool_session(None), "side")
-            self.assertEqual(resolve_pool_session("  "), "side")
+        with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": " demo-session "}):
+            self.assertEqual(resolve_pool_session(None), "demo-session")
+            self.assertEqual(resolve_pool_session("  "), "demo-session")
             self.assertEqual(resolve_pool_session(" work "), "work")
         with patch.dict(os.environ, {"PITLOOP_POOL_SESSION": ""}):
             self.assertEqual(resolve_pool_session(None), "")
@@ -330,7 +330,7 @@ class HerdrMessagingTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
-def _slot(pane, *, free=False, agent="claude", tab_id="w1:t1", label="6-executor-sessions", session="side"):
+def _slot(pane, *, free=False, agent="claude", tab_id="w1:t1", label="6-executor-sessions", session="demo-session"):
     return {
         "session": session, "tab_id": tab_id, "tab_label": label, "pane_id": pane,
         "free": free, "agent": agent, "agent_status": "idle", "reserved": False, "title": "",
@@ -354,7 +354,7 @@ class PoolPaneReleaseTests(unittest.TestCase):
         result, calls = self._run("w1:p2", [_slot("w1:p1"), _slot("w1:p2")])
         self.assertTrue(result["released"])
         self.assertFalse(result["already_free"])
-        self.assertEqual(calls, [["herdr", "--session", "side", "pane", "run", "w1:p2", "/exit"]])
+        self.assertEqual(calls, [["herdr", "--session", "demo-session", "pane", "run", "w1:p2", "/exit"]])
         self.assertFalse(any("close" in c for c in calls[0]))
 
     def test_already_free_pane_sends_nothing(self):
@@ -394,7 +394,7 @@ class PoolPaneSplitTests(unittest.TestCase):
         self.assertTrue(new["free"])
         self.assertTrue(new["auto_split"])
         self.assertEqual(calls, [[
-            "herdr", "--session", "side", "pane", "split", "w1:p3",
+            "herdr", "--session", "demo-session", "pane", "split", "w1:p3",
             "--direction", "down", "--no-focus", "--cwd", "/tmp/x",
         ]])
 

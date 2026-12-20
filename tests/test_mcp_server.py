@@ -620,7 +620,7 @@ class GateToolTests(McpTestCase):
 
         The default ledger (a sentinel here) must never be opened while the server has its own.
         """
-        pane, session = "w1:p2H", "side"
+        pane, session = "w9:p1", "demo-session"
         repo = self.make_repo()
         task = self.dispatch_task(repo)["task"]
         self.commit_change(Path(task["worktree"]), "src/helper.py")
@@ -660,7 +660,7 @@ class GateToolTests(McpTestCase):
     def test_notify_verdict_passes_the_given_ledger_and_stays_callable_without_it(self) -> None:
         task = mock.Mock(project="p", task_id="t", state="ready_to_merge")
         critic = mock.Mock(round_num=1, verdict="approve", blockers=(), notes=())
-        with mock.patch.object(mcp_server, "resolve_review_planner", return_value=("w1:p2H", "side")), \
+        with mock.patch.object(mcp_server, "resolve_review_planner", return_value=("w9:p1", "demo-session")), \
                 mock.patch.object(mcp_server, "notify_planner_review_verdict") as notify:
             PitloopMcpServer._notify_verdict(task, critic)
             self.assertIsNone(notify.call_args.kwargs.get("db_path"))

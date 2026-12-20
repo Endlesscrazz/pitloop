@@ -135,9 +135,9 @@ if args[:2] == ["pane", "run"]:
             self.assertEqual(owner["profile"], "work")
             self.assertEqual(owner["herdr_session"], "work")
         for profile, session, cwd, harness in (
-            ("personal", "side", self.workspace, "codex"),
+            ("personal", "demo-session", self.workspace, "codex"),
             ("personal", "work", self.workspace, "codex"),
-            ("work", "side", self.workspace, "codex"),
+            ("work", "demo-session", self.workspace, "codex"),
             ("work", "work", self.root, "codex"),
             ("work", "work", self.workspace, "claude"),
         ):
@@ -260,7 +260,7 @@ with activate_workspace_profile(resolve_workspace_profile(explicit="work")):
             "rollover", "pane-clear", "--harness", "codex", "--pane", "w1:p1",
             "--handoff", str(self.root / "handoff.md"), "--session-id", "old",
             "--state-dir", str(self.state), "--cwd", str(self.workspace),
-            "--herdr-session", "side", "--json", env=env,
+            "--herdr-session", "demo-session", "--json", env=env,
         )
         return result, json.loads(result.stdout)
 
@@ -303,11 +303,11 @@ with activate_workspace_profile(resolve_workspace_profile(explicit="work")):
     def test_spawned_flusher_delivers_exact_review_verdict(self):
         queue = self.root / "pings.json"
         message = "[pitloop] sample/task-1 R1 APPROVE (blockers=0 notes=2) -> ready_to_merge"
-        self.assertTrue(enqueue_pending_planner_ping("w1:p1", "side", message, queue_path=queue))
+        self.assertTrue(enqueue_pending_planner_ping("w1:p1", "demo-session", message, queue_path=queue))
         stderr_log = queue.with_suffix(".flusher.stderr.log")
         stderr_log.write_text("X" * 70_000)
         environment = {**self.env, "OCX_DISABLE_PLANNER_NOTIFY": "0"}
-        child = _spawn_pending_ping_flusher("w1:p1", "side", queue, environment)
+        child = _spawn_pending_ping_flusher("w1:p1", "demo-session", queue, environment)
         self.assertIsNotNone(child)
         try:
             self.assertEqual(child.wait(timeout=10), 0)
@@ -318,13 +318,13 @@ with activate_workspace_profile(resolve_workspace_profile(explicit="work")):
         self.assertEqual(json.loads(queue.read_text()), [])
         self.assertLess(stderr_log.stat().st_size, 64 * 1024)
         self.assertNotIn("X", stderr_log.read_text())
-        self.assertEqual(self.calls()[-1], ["--session", "side", "agent", "prompt", "w1:p1", message])
+        self.assertEqual(self.calls()[-1], ["--session", "demo-session", "agent", "prompt", "w1:p1", message])
 
     def test_flusher_reports_failed_delivery_and_keeps_queue(self):
         queue = self.root / "pings.json"
-        enqueue_pending_planner_ping("w1:p1", "side", "review failed", queue_path=queue)
+        enqueue_pending_planner_ping("w1:p1", "demo-session", "review failed", queue_path=queue)
         result = self.cli(
-            "--flush-pings", "--pane", "w1:p1", "--session", "side", "--queue-path", str(queue),
+            "--flush-pings", "--pane", "w1:p1", "--session", "demo-session", "--queue-path", str(queue),
             "--max-attempts", "1", "--interval-sec", "0", module="ocx.hooks",
             env={"OCX_DISABLE_PLANNER_NOTIFY": "0", "SHIM_PROMPT_RC": "9"},
         )
@@ -335,13 +335,13 @@ with activate_workspace_profile(resolve_workspace_profile(explicit="work")):
     def test_busy_background_flusher_does_not_hold_parent_capture_pipes(self):
         queue = self.root / "pings.json"
         pidfile = self.root / "flusher.pid"
-        enqueue_pending_planner_ping("w1:p1", "side", "review pending", queue_path=queue)
+        enqueue_pending_planner_ping("w1:p1", "demo-session", "review pending", queue_path=queue)
         parent_script = '''
 import os
 from pathlib import Path
 import sys
 from ocx.hooks import _spawn_pending_ping_flusher
-child = _spawn_pending_ping_flusher("w1:p1", "side", Path(sys.argv[1]), os.environ)
+child = _spawn_pending_ping_flusher("w1:p1", "demo-session", Path(sys.argv[1]), os.environ)
 assert child is not None
 Path(sys.argv[2]).write_text(str(child.pid))
 print("parent exited")
