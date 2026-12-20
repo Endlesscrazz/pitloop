@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from ocx.guardrails import GuardrailDecision, _herdr_pane_closes, evaluate_guardrails, format_guardrail_response
-from ocx.schema import EscalationGateSpec, GuardrailsSpec, RoleBoundariesSpec
+from ocx.schema import DEFAULT_POOL_PANE_REASON, EscalationGateSpec, GuardrailsSpec, RoleBoundariesSpec
+from tests.test_guardrails_profile_separation import parity_rules
 
 
 class GuardrailTests(unittest.TestCase):
@@ -62,7 +63,8 @@ class GuardrailTests(unittest.TestCase):
 
     def check_subagent(self, harness, name, args, action, enabled=True):
         result = evaluate_guardrails(self.payload(harness, name, args), harness=harness,
-                                     cwd=str(self.root), spec=GuardrailsSpec(subagent_tier_enabled=enabled))
+                                     cwd=str(self.root),
+                                     spec=GuardrailsSpec(subagent_tier_enabled=enabled, rules=parity_rules()))
         self.assertEqual(result.action, action)
         self.assertEqual(result.rule, "subagent_tier" if action == "deny" else "")
         return result
@@ -988,20 +990,20 @@ class GuardrailTests(unittest.TestCase):
             return evaluate_guardrails(self.payload("claude", "Bash", {"command": command}), harness="claude",
                                        cwd=str(self.root), spec=spec, pool_panes_fn=pool, **kw)
 
-        for command in ("herdr --session side pane close w1:p32", "herdr pane close --pane w1:p32",
-                        "herdr --session=side pane close w1:p32 2>&1", "echo ok && herdr pane close w1:p32",
-                        'sh -c "herdr pane close w1:p32"', "herdr -s side pane close w1:p32",
-                        "herdr -s=side pane close w1:p32", "herdr pane close --pane=w1:p33",
-                        "herdr pane close --session side w1:p32", "herdr --json pane close w1:p32 | cat"):
+        for command in ("herdr --session demo-session pane close w1:p32", "herdr pane close --pane w1:p32",
+                        "herdr --session=demo-session pane close w1:p32 2>&1", "echo ok && herdr pane close w1:p32",
+                        'sh -c "herdr pane close w1:p32"', "herdr -s demo-session pane close w1:p32",
+                        "herdr -s=demo-session pane close w1:p32", "herdr pane close --pane=w1:p33",
+                        "herdr pane close --session demo-session w1:p32", "herdr --json pane close w1:p32 | cat"):
             with self.subTest(command=command):
                 result = run(command)
                 self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
                 self.assertIn("pitloop clean", result.reason)
-                self.assertIn("/exit", result.reason)
+                self.assertEqual(result.reason, DEFAULT_POOL_PANE_REASON)
         seen.clear()
-        run("herdr --session side pane close w1:p32", pool_tab="pool", pool_session="cfg")
+        run("herdr --session demo-session pane close w1:p32", pool_tab="pool", pool_session="cfg")
         run("herdr pane close w1:p32", pool_tab="pool", pool_session="cfg")
-        self.assertEqual(seen, [("side", "pool"), ("cfg", "pool")])
+        self.assertEqual(seen, [("demo-session", "pool"), ("cfg", "pool")])
 
     def test_pool_pane_close_fails_closed_on_dynamic_targets_and_lookup_failure(self):
         spec = GuardrailsSpec(protect_pool_panes=True)
@@ -1038,7 +1040,7 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(run("herdr pane close w9:p99").action, "allow")
         self.assertEqual(calls, [(None, None)])
         calls.clear()
-        for command in ("herdr --session side pane run w1:p32 /exit", "git status", "herdr pane list",
+        for command in ("herdr --session demo-session pane run w1:p32 /exit", "git status", "herdr pane list",
                         "echo herdr pane close w1:p32", "herdr tab close w1:p32",
                         "echo `date` && herdr pane list"):
             with self.subTest(command=command):
@@ -1054,8 +1056,8 @@ class GuardrailTests(unittest.TestCase):
         for command in ('herdr --session "$SESSION" pane close w1:p32', "herdr -s `cat s` pane close w9:p99",
                         'herdr pane close --session "$(pick)" w9:p99', 'herdr --session=$S pane close w9:p99',
                         "herdr --session `cat s` pane close w9:p99", "herdr --session $(pick a) pane close w9:p99",
-                        "herdr --session `printf '%s' side | cat` pane close w1:p32",
-                        "herdr --session `echo a; echo side` pane close w9:p99",
+                        "herdr --session `printf '%s' demo-session | cat` pane close w1:p32",
+                        "herdr --session `echo a; echo demo-session` pane close w9:p99",
                         "herdr pane close `printf '%s' w9:p99 | cat`", 'herdr --session "`a | b`" pane close w9:p99'):
             with self.subTest(command=command):
                 calls = []
@@ -1084,7 +1086,7 @@ class GuardrailTests(unittest.TestCase):
                 self.assertEqual(run(command).action, "allow")
         self.assertEqual(calls, [(None, None)] * 2)  # only the two real non-pool closes were looked up
         self.assertEqual(run("echo `date` && herdr pane close w1:p32").rule, "pool_pane_protect")
-        self.assertEqual(run("herdr --session `printf side | cat` pane close w1:p32").rule, "pool_pane_protect")
+        self.assertEqual(run("herdr --session `printf demo-session | cat` pane close w1:p32").rule, "pool_pane_protect")
 
     def test_pool_pane_close_inside_backtick_bodies_is_inspected(self):
         spec = GuardrailsSpec(protect_pool_panes=True)
@@ -1094,7 +1096,7 @@ class GuardrailTests(unittest.TestCase):
                                        cwd=str(self.root), spec=spec, pool_panes_fn=lambda s, t: {"w1:p32"})
 
         for command in ("echo `herdr pane close w1:p32`", "result=`herdr pane close w1:p32`",
-                        'echo "`herdr --session side pane close w1:p32`"',
+                        'echo "`herdr --session demo-session pane close w1:p32`"',
                         "echo `herdr pane close w1:p32 | cat`", "echo `herdr pane close $PANE`"):
             with self.subTest(command=command):
                 result = run(command)
@@ -1135,7 +1137,7 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(run(nest(3)).action, "allow")
         self.assertEqual(run(nest(3).replace("w9:p99", "w1:p32")).rule, "pool_pane_protect")
 
-    def herdr_runner(self, sessions="name state\nside running\nold stopped\n", fail=None, tabs=None, panes=None):
+    def herdr_runner(self, sessions="name state\ndemo-session running\nold stopped\n", fail=None, tabs=None, panes=None):
         tabs = tabs if tabs is not None else {"result": {"tabs": [{"tab_id": "t1", "label": "Pool A"},
                                                                   {"tab_id": "t2", "label": "other"}]}}
         panes = panes if panes is not None else {"result": {"panes": [
@@ -1167,10 +1169,10 @@ class GuardrailTests(unittest.TestCase):
 
     def test_pool_pane_default_lookup_reads_herdr_and_scopes_session_and_tab(self):
         run, calls = self.herdr_runner()
-        self.assertEqual(self.pool_decision("herdr --session side pane close w1:p32", run).rule, "pool_pane_protect")
-        self.assertEqual(self.pool_decision("herdr --session side pane close w1:p40", run).action, "allow")
-        self.assertEqual(self.pool_decision("herdr --session side pane close w9:p99", run).action, "allow")
-        self.assertEqual(self.pool_decision("herdr pane close w1:p32", run, pool_session="side").rule,
+        self.assertEqual(self.pool_decision("herdr --session demo-session pane close w1:p32", run).rule, "pool_pane_protect")
+        self.assertEqual(self.pool_decision("herdr --session demo-session pane close w1:p40", run).action, "allow")
+        self.assertEqual(self.pool_decision("herdr --session demo-session pane close w9:p99", run).action, "allow")
+        self.assertEqual(self.pool_decision("herdr pane close w1:p32", run, pool_session="demo-session").rule,
                          "pool_pane_protect")
         calls.clear()
         self.assertEqual(self.pool_decision("herdr --session other pane close w1:p32", run).action, "allow")
@@ -1183,7 +1185,7 @@ class GuardrailTests(unittest.TestCase):
                     continue  # `session list` is a text table, not JSON
                 with self.subTest(step=step, mode=mode):
                     run, _ = self.herdr_runner(fail=(step, mode))
-                    for command in ("herdr --session side pane close w9:p99", "herdr pane close w9:p99"):
+                    for command in ("herdr --session demo-session pane close w9:p99", "herdr pane close w9:p99"):
                         result = self.pool_decision(command, run)
                         self.assertEqual((result.action, result.rule), ("deny", "pool_pane_protect"))
         with self.subTest(step="spawn"):

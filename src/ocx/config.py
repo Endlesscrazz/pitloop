@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
+from dataclasses import fields as dataclass_fields
 import json
 import math
 import os
@@ -15,8 +16,11 @@ from typing import Any
 
 from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
 from ocx.schema import (
-    BudgetSpec, ContainerSpec, EscalationGateSpec, GuardrailsSpec, HooksSpec,
-    McpSpec, OcxConfig, OverrideSpec, ProjectConfig, ReviewSpec, RoleBoundariesSpec, RolloverSpec,
+    ArchSyncPolicySpec, BudgetSpec, ContainerSpec, EscalationGateSpec, GuardrailRulesSpec, GuardrailsSpec,
+    HooksSpec, McpSpec, OcxConfig, OverrideSpec, PoolPanesRulesSpec, ProjectConfig, ReviewSpec,
+    RoleBoundariesSpec, RolloverPolicySpec, RolloverSpec, SkillsPolicySpec, SubagentTierMessagesSpec,
+    SubagentTierPatternsSpec, SubagentTierRulesSpec, SubagentTierSpec, TokensPolicySpec, TopologyPolicySpec,
+    WorkflowPolicySpec,
 )
 from ocx.workspace_profiles import get_active_workspace_profile
 
@@ -497,7 +501,8 @@ def _apply_review(base: ReviewSpec, overrides: dict[str, Any]) -> ReviewSpec:
 def _parse_policy(value: Any, default: Any, label: str) -> Any:
     """Validate policy objects recursively, preserving immutable tuple fields."""
     values = _object(value, label)
-    fields = vars(default)
+    fields = {key: item for key, item in vars(default).items()
+              if not (key == "rules" and isinstance(default, GuardrailsSpec))}  # rules come from TOML
     unknown = values.keys() - fields.keys()
     if unknown:
         raise ValueError(f"Unknown {label} setting: {sorted(unknown)[0]}")
@@ -751,6 +756,9 @@ def load_config(path: Path | None = None) -> OcxConfig:
         raise ValueError(f"Cannot read configuration {source}: {error}") from error
     else:
         cfg = _parse_config(payload)
+    from dataclasses import replace as _replace
+
+    cfg = _replace(cfg, guardrails=_replace(cfg.guardrails, rules=load_guardrail_rules(source.parent)))
     env_models = resolve_setting("MODELS_PATH") or ""
     models_path: Path | None = None
     if env_models:
@@ -792,6 +800,180 @@ def load_config(path: Path | None = None) -> OcxConfig:
                 routing_min_bucket_samples=min_samples,
             )
     return cfg
+
+
+# ---- Profile policy files beside config.json (guardrail_rules.toml, workflow.toml) -------------
+# Neither file holds on/off switches: config.json stays the only authority for enabling guards.
+# Unknown tables or keys produce diagnostics, never errors, so a newer profile never locks anyone out.
+GUARDRAIL_RULES_FILENAME = "guardrail_rules.toml"
+WORKFLOW_FILENAME = "workflow.toml"
+_TIER_FIX = "Fix the file, or set guardrails.subagent_tier_enabled to false in config.json."
+
+
+def _policy_file(path_or_dir: str | Path | None, filename: str) -> Path:
+    """Resolve a policy file: None means beside the active config.json; a directory or config.json means its sibling."""
+    if path_or_dir is None:
+        return default_config_path().parent / filename
+    path = Path(path_or_dir).expanduser()
+    if path.suffix == ".toml":
+        return path
+    if path.suffix == ".json" or path.is_file():
+        return path.parent / filename
+    return path / filename
+
+
+def _read_toml(path: Path) -> tuple[dict[str, Any] | None, str]:
+    """Return (document, problem); a missing file is (None, "")."""
+    import tomllib
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, UnicodeError) as error:
+        return None, f"cannot read the file ({type(error).__name__}: {error})"
+    try:
+        return tomllib.loads(text), ""
+    except tomllib.TOMLDecodeError as error:
+        return None, f"invalid TOML ({error})"
+
+
+def _unknown_keys(table: Mapping[str, Any], known: Any, label: str, path: Path, kind: str = "key") -> list[str]:
+    """Diagnostics for names a newer Pitloop may understand; the names are ignored, never fatal."""
+    notes = []
+    for key in sorted(set(table) - set(known)):
+        name = f"{label}.{key}" if label else key
+        where = f"table [{name}]" if kind == "table" else f"key {name}"
+        reason = ("config.json is the only on/off authority" if key == "enabled"
+                  else "config.json rollover.handoff_dirs is the only handoff authority" if key == "handoff_dirs"
+                  else "written for a newer Pitloop?")
+        notes.append(f"{path}: ignoring unknown {where} ({reason})")
+    return notes
+
+
+def _string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _tier_section(doc: Mapping[str, Any], name: str, spec_type: Any, path: Path,
+                  notes: list[str]) -> tuple[dict[str, Any] | None, str]:
+    """Validate one [subagent_tier.<name>] table; every declared key is required."""
+    label = f"subagent_tier.{name}"
+    table = doc.get(name)
+    if not isinstance(table, dict):
+        return None, f"missing table [{label}]"
+    notes.extend(_unknown_keys(table, {f.name for f in dataclass_fields(spec_type)}, label, path))
+    values: dict[str, Any] = {}
+    for item in dataclass_fields(spec_type):
+        key, kind = f"{label}.{item.name}", item.type
+        if item.name not in table:
+            return None, f"missing required key {key}"
+        value = table[item.name]
+        if kind == "bool":
+            if type(value) is not bool:
+                return None, f"{key} must be a boolean"
+        elif kind == "tuple[str, ...]":
+            if not _string_list(value):
+                return None, f"{key} must be a list of strings"
+            value = tuple(value)
+        elif not isinstance(value, str) or not value:
+            return None, f"{key} must be a non-empty string"
+        if name == "patterns":
+            try:
+                re.compile(value)
+            except re.error as error:
+                return None, f"{key} is an invalid regex ({error})"
+        values[item.name] = value
+    return values, ""
+
+
+def parse_guardrail_rules(doc: Mapping[str, Any], path: str | Path = GUARDRAIL_RULES_FILENAME) -> GuardrailRulesSpec:
+    """Validate a parsed guardrail_rules.toml document; never raises."""
+    path = Path(path)
+    notes = _unknown_keys(doc, {"pool_panes", "subagent_tier"}, "", path, "table")
+    pool = PoolPanesRulesSpec()
+    table = doc.get("pool_panes", {})
+    if not isinstance(table, dict):
+        notes.append(f"{path}: [pool_panes] must be a table; using the core pool-pane message")
+    else:
+        notes.extend(_unknown_keys(table, {"deny_reason"}, "pool_panes", path))
+        reason = table.get("deny_reason")
+        if isinstance(reason, str) and reason.strip():
+            pool = PoolPanesRulesSpec(deny_reason=reason)
+        elif reason is not None:
+            notes.append(f"{path}: pool_panes.deny_reason must be a non-empty string; using the core message")
+    tier = doc.get("subagent_tier")
+    if not isinstance(tier, dict):
+        error = "missing table [subagent_tier]"
+        return GuardrailRulesSpec(pool, None, str(path), f"{path}: {error}. {_TIER_FIX}", tuple(notes))
+    notes.extend(_unknown_keys(tier, {"patterns", "rules", "messages"}, "subagent_tier", path, "table"))
+    parts = {}
+    for name, spec_type in (("patterns", SubagentTierPatternsSpec), ("rules", SubagentTierRulesSpec),
+                            ("messages", SubagentTierMessagesSpec)):
+        values, error = _tier_section(tier, name, spec_type, path, notes)
+        if values is None:
+            return GuardrailRulesSpec(pool, None, str(path), f"{path}: {error}. {_TIER_FIX}", tuple(notes))
+        parts[name] = spec_type(**values)
+    return GuardrailRulesSpec(pool, SubagentTierSpec(**parts), str(path), "", tuple(notes))
+
+
+def load_guardrail_rules(path_or_dir: str | Path | None = None) -> GuardrailRulesSpec:
+    """Load guardrail_rules.toml beside the active (or given) config.json; never raises."""
+    path = _policy_file(path_or_dir, GUARDRAIL_RULES_FILENAME)
+    doc, problem = _read_toml(path)
+    if doc is None:
+        fix = _TIER_FIX if problem else _TIER_FIX.replace("Fix the file", "Create the file")
+        problem = problem or "file not found"
+        return GuardrailRulesSpec(source=str(path), error=f"{path}: {problem}. {fix}",
+                                  diagnostics=(f"{path}: {problem}",))
+    return parse_guardrail_rules(doc, path)
+
+
+def parse_workflow_policy(doc: Mapping[str, Any], path: str | Path = WORKFLOW_FILENAME) -> WorkflowPolicySpec:
+    """Validate a parsed workflow.toml document; bad values fall back to defaults with a diagnostic."""
+    path = Path(path)
+    sections = {"rollover": RolloverPolicySpec, "tokens": TokensPolicySpec, "topology": TopologyPolicySpec,
+                "skills": SkillsPolicySpec, "arch_sync": ArchSyncPolicySpec}
+    notes = _unknown_keys(doc, sections, "", path, "table")
+    parsed: dict[str, Any] = {}
+    for name, spec_type in sections.items():
+        table = doc.get(name, {})
+        if not isinstance(table, dict):
+            notes.append(f"{path}: [{name}] must be a table; using defaults")
+            table = {}
+        known = {f.name: f for f in dataclass_fields(spec_type)}
+        notes.extend(_unknown_keys(table, known, name, path))
+        values: dict[str, Any] = {}
+        for key, value in table.items():
+            if key not in known:
+                continue
+            if known[key].type == "tuple[str, ...]":
+                if _string_list(value):
+                    values[key] = tuple(value)
+                    continue
+                notes.append(f"{path}: {name}.{key} must be a list of strings; using the default")
+            elif isinstance(value, str):
+                values[key] = value
+            else:
+                notes.append(f"{path}: {name}.{key} must be a string; using the default")
+        parsed[name] = spec_type(**values)
+    return WorkflowPolicySpec(**parsed, source=str(path), diagnostics=tuple(notes))
+
+
+def load_workflow_policy(path_or_dir: str | Path | None = None) -> WorkflowPolicySpec:
+    """Load workflow.toml beside the active (or given) config.json; never raises.
+
+    A missing or malformed file returns the neutral core defaults plus diagnostics.
+    """
+    try:
+        path = _policy_file(path_or_dir, WORKFLOW_FILENAME)
+    except Exception as error:  # A broken settings environment must not break hook paths.
+        return WorkflowPolicySpec(diagnostics=(f"cannot locate {WORKFLOW_FILENAME} ({error}); using defaults",))
+    doc, problem = _read_toml(path)
+    if doc is None:
+        return WorkflowPolicySpec(source=str(path),
+                                  diagnostics=(f"{path}: {problem or 'file not found'}; using defaults",))
+    return parse_workflow_policy(doc, path)
 
 
 def save_config(config: OcxConfig, path: Path | None = None) -> Path:

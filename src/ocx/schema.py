@@ -685,6 +685,131 @@ class EscalationGateSpec:
                 "block_patterns": list(self.block_patterns), "exempt_tags": list(self.exempt_tags)}
 
 
+DEFAULT_POOL_PANE_REASON = ("Do not close executor pool panes. "
+                            "Release the slot with 'pitloop clean <task_id>' instead.")
+
+
+@dataclass(frozen=True)
+class PoolPanesRulesSpec:
+    """Profile text for the pool-pane guard; config.json still switches the guard on or off."""
+
+    deny_reason: str = DEFAULT_POOL_PANE_REASON
+
+
+@dataclass(frozen=True)
+class SubagentTierPatternsSpec:
+    """Regex sources; flags go inline, for example (?i)."""
+
+    frontier_reason: str
+    standard_reason: str
+    routine_description: str
+    judgment_description: str
+    malformed_model: str
+    frontier_model: str
+    cheap_model: str
+
+
+@dataclass(frozen=True)
+class SubagentTierRulesSpec:
+    invoke_subagent_exempt_types: tuple[str, ...]
+    invoke_subagent_require_explicit_model: bool
+    invoke_subagent_block_self_type: str
+    invoke_subagent_restricted_research_type: str
+    invoke_subagent_restricted_research_models: tuple[str, ...]
+    claude_frontier_exempt_prefixes: tuple[str, ...]
+    claude_fork_type: str
+    claude_inheriting_types: tuple[str, ...]
+    claude_explore_type: str
+    claude_general_types: tuple[str, ...]
+    claude_lens_prefix: str
+
+
+@dataclass(frozen=True)
+class SubagentTierMessagesSpec:
+    invoke_explicit_model: str
+    invoke_block_self: str
+    invoke_restricted_research: str
+    malformed_model: str
+    frontier_reason_required: str
+    routine_fork: str
+    explicit_model_required: str
+    routine_explore: str
+    routine_lens: str
+
+
+@dataclass(frozen=True)
+class SubagentTierSpec:
+    patterns: SubagentTierPatternsSpec
+    rules: SubagentTierRulesSpec
+    messages: SubagentTierMessagesSpec
+
+
+@dataclass(frozen=True)
+class GuardrailRulesSpec:
+    """Parsed guardrail_rules.toml; has no on/off switches (config.json owns those).
+
+    subagent_tier is None when the tier rules are unusable; error then says why, and an
+    enabled subagent tier guard denies subagent calls only.
+    """
+
+    pool_panes: PoolPanesRulesSpec = field(default_factory=PoolPanesRulesSpec)
+    subagent_tier: SubagentTierSpec | None = None
+    source: str = ""
+    error: str = ""
+    diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RolloverPolicySpec:
+    """Workflow text for rollover; config.json rollover.handoff_dirs stays the only handoff authority."""
+
+    generic_role_tokens: tuple[str, ...] = ()
+    request_handoff_template: str = ""
+    resume_nudge_template: str = ""
+    session_start_prefix_template: str = ""
+    fallback_warning_template: str = ""
+    fallback_next_actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TokensPolicySpec:
+    codex_sessions_dirs: tuple[str, ...] = ()
+    projects_subroots: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TopologyPolicySpec:
+    default_actor: str = "planner"
+    recommendation_label: str = "Planner recommends"
+
+
+@dataclass(frozen=True)
+class SkillsPolicySpec:
+    global_dir: str = ""
+    canonical_dir: str = ""
+
+
+@dataclass(frozen=True)
+class ArchSyncPolicySpec:
+    status_filename: str = ""
+    north_star_path: str = ""
+    project_dirs: tuple[str, ...] = ()
+    extra_project_subdirs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkflowPolicySpec:
+    """Parsed workflow.toml; every field has a neutral default so hook paths never fail."""
+
+    rollover: RolloverPolicySpec = field(default_factory=RolloverPolicySpec)
+    tokens: TokensPolicySpec = field(default_factory=TokensPolicySpec)
+    topology: TopologyPolicySpec = field(default_factory=TopologyPolicySpec)
+    skills: SkillsPolicySpec = field(default_factory=SkillsPolicySpec)
+    arch_sync: ArchSyncPolicySpec = field(default_factory=ArchSyncPolicySpec)
+    source: str = ""
+    diagnostics: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class GuardrailsSpec:
     secrets_enabled: bool = False
@@ -700,9 +825,13 @@ class GuardrailsSpec:
     rule_id_map: dict[str, str] = field(default_factory=dict)
     protect_pool_panes: bool = False
     subagent_tier_enabled: bool = False
+    # Loaded from guardrail_rules.toml beside config.json; never part of config.json itself.
+    rules: GuardrailRulesSpec | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "protected_branches": list(self.protected_branches),
+        payload = asdict(self)
+        payload.pop("rules", None)
+        return {**payload, "protected_branches": list(self.protected_branches),
                 "protected_remote_patterns": list(self.protected_remote_patterns),
                 "allow_push_main_repos": list(self.allow_push_main_repos),
                 "rule_id_map": dict(self.rule_id_map),

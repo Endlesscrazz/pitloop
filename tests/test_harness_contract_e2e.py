@@ -14,6 +14,7 @@ from ocx import guardrails, harness_sync, shunt, universal_setup
 from ocx.harness_contract import (HARNESS_CONTRACTS, harness_capability_matrix, normalize_tool_call,
                                   required_shell_tools_map, required_write_tools_map, unified_pre_tool_matcher)
 from ocx.universal_hook import detect_harness_from_payload
+from tests.test_guardrails_profile_separation import PARITY_RULES_TOML
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "harness_payloads"
@@ -37,6 +38,8 @@ class HarnessContractE2E(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.config.write_text(json.dumps({"guardrails": {"secrets_enabled": True, "git_enabled": True,
                                                           "subagent_tier_enabled": True}}))
+        # The subagent tier reads its rules from the profile file beside config.json.
+        (self.config.parent / "guardrail_rules.toml").write_text(PARITY_RULES_TOML, encoding="utf-8")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("PITLOOP_", "OCX_", "CLAUDE_", "HERDR_"))}
         self.env.update(HOME=str(self.home), PYTHONPATH=str(SOURCE),

@@ -316,14 +316,7 @@ def bump_profile(profile: str) -> str:
 
 
 def _native_delegation_hint(harness: str, tool: str, arguments: dict[str, str], *, note: str = "") -> str:
-    """Render native advice only when the same invocation passes the tier guardrail."""
-    from .guardrails import evaluate_guardrails
-    from .schema import GuardrailsSpec
-
-    decision = evaluate_guardrails({"tool_name": tool, "tool_input": arguments},
-                                  harness=harness, cwd="", spec=GuardrailsSpec(subagent_tier_enabled=True))
-    if decision.action != "allow":
-        raise ValueError(f"Delegation advice violates {decision.rule}: {decision.reason}")
+    """Render native advice; the PreToolUse hook, reading the profile rules, stays the only tier gate."""
     args = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
     return f"{tool}({args}){note}"
 

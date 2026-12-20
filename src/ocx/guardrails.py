@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import functools
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import shlex
 import subprocess
 from typing import Any, Literal
 
-from .schema import GuardrailsSpec, RoleBoundariesSpec
+from .schema import DEFAULT_POOL_PANE_REASON, GuardrailRulesSpec, GuardrailsSpec, RoleBoundariesSpec, SubagentTierSpec
 from .harness_contract import HARNESS_CONTRACTS, normalize_tool_call, unified_pre_tool_matcher
 
 
@@ -34,16 +35,6 @@ _SHELL = _tool_names("shell")
 _WRITE = _tool_names("write")
 _MESSAGE = _tool_names("message")
 _SUBAGENT = _tool_names("subagent")
-_FRONTIER_REASON = re.compile(r"(?:OPUS|FRONTIER)-REASON:[ \t]*\S")
-_STANDARD_REASON = re.compile(r"(?:SONNET|PRO)-REASON:[ \t]*\S")
-_ROUTINE = re.compile(r"\b(?:grep|read|search|inventory|extract|count|research|list|scan|find|locate|trace)\b", re.I)
-_JUDGMENT = re.compile(
-    r"\b(?:review|diff|draft|fold|checklist|simplify|write|rewrite|build|fix|adapt|merge|design|"
-    r"root[- ]cause|judge|frame|packet|runbook|script|harness|tests?|cross-review|cut|bisect|"
-    r"replay|amend|guard|audit|assertion|triage|mock|visual|verify)\b", re.I)
-_DOT_MODEL = re.compile(r"^(?:claude-)?(?:sonnet|opus|haiku|fable)-\d+\.\d+$", re.I)
-_FRONTIER_MODEL = re.compile(r"(?:^|-)(?:opus|fable)(?:-|$)", re.I)
-_HAIKU_MODEL = re.compile(r"(?:^|-)haiku(?:-|$)", re.I)
 _SECRET_VAR = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)|(API|SECRET|PRIVATE|ACCESS)KEY$"
                          r"|(AUTH|GH|ACCESS|API)TOKEN$", re.I)
 _SHELLS = {"sh", "bash", "zsh", "dash"}
@@ -808,8 +799,7 @@ def _herdr_pane_closes(command: str, _depth: int = 0) -> list[tuple[str | None, 
     return found
 
 
-_POOL_PANE_REASON = ("Do not close executor pool panes — closing removes a Ghostty slot permanently. "
-                     "Release it with 'pitloop clean <task_id>' or 'herdr pane run <pane_id> /exit' instead.")
+_POOL_PANE_REASON = DEFAULT_POOL_PANE_REASON  # Neutral core text; guardrail_rules.toml may override it.
 
 
 def _herdr_json(runner: Callable[..., Any], args: list[str], key: str, timeout: float) -> list[Any] | None:
@@ -864,9 +854,10 @@ def _default_pool_panes(session: str | None, tab: str | None, timeout: float = 1
 
 
 def _pool_pane_decision(command: str, pool_tab: str | None, pool_session: str | None,
-                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None) -> GuardrailDecision:
+                        pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None,
+                        reason: str = _POOL_PANE_REASON) -> GuardrailDecision:
     """Deny closing a pool pane; fail closed on dynamic targets and failed lookups."""
-    deny = GuardrailDecision("deny", "pool_pane_protect", _POOL_PANE_REASON)
+    deny = GuardrailDecision("deny", "pool_pane_protect", reason)
     closes = _herdr_pane_closes(command)
     if not closes:
         return _ALLOW
@@ -918,8 +909,17 @@ def _inbox_notice(gate: Any, spec: GuardrailsSpec, base: Path, body: str, fallba
                              "Use a required escalation tag only for genuine escalations." + _ask_hint(body))
 
 
-def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str) -> GuardrailDecision:
-    """Require cheap routine workers or a reason for a more expensive tier."""
+@functools.lru_cache(maxsize=64)
+def _rx(pattern: str) -> re.Pattern[str]:
+    """Compile a profile regex once; the loader has already proved it compiles."""
+    return re.compile(pattern)
+
+
+def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str,
+                            tier: SubagentTierSpec) -> GuardrailDecision:
+    """Require cheap routine workers or a reason for a more expensive tier; the branch order is fixed."""
+    pat, rule, msg = tier.patterns, tier.rules, tier.messages
+
     def deny(reason: str) -> GuardrailDecision:
         return GuardrailDecision("deny", "subagent_tier", reason)
 
@@ -927,50 +927,48 @@ def _subagent_tier_decision(name: str, data: Mapping[str, Any], harness: str) ->
         type_name = str(data.get("TypeName") or "").strip().lower()
         model = str(data.get("Model") or "").strip().lower()
         prompt = str(data.get("Prompt") or "").strip()
-        frontier = bool(_FRONTIER_REASON.search(prompt))
-        standard = bool(_STANDARD_REASON.search(prompt))
-        if type_name == "image-generator":
-            return _ALLOW  # Dedicated image models do not inherit the text planner tier.
-        if (not model or model == "inherit") and not frontier:
-            return deny("Explicit Model required on invoke_subagent (do not inherit the frontier planner model): "
-                        "use Model='flash_lite' for bulk reads/inventories, Model='flash' for simple research, "
-                        "or pass FRONTIER-REASON: <why> in Prompt.")
-        if type_name == "self" and not frontier:
-            return deny("Avoid cloning the frontier planner via TypeName='self': dispatch code/PR work with "
-                        "pitloop_dispatch (isolated worktree executor) or use TypeName='research' with "
-                        "Model='flash_lite'/'flash'; pass FRONTIER-REASON: <why> only when a self-clone "
-                        "is strictly required.")
-        if type_name == "research" and model == "pro" and not (frontier or standard):
-            return deny("Routine research subagents must use Model='flash_lite' or Model='flash', not 'pro' "
-                        "(unless PRO-REASON: <why> is given).")
+        frontier = bool(_rx(pat.frontier_reason).search(prompt))
+        standard = bool(_rx(pat.standard_reason).search(prompt))
+        if type_name in (t.strip().lower() for t in rule.invoke_subagent_exempt_types):
+            return _ALLOW
+        if rule.invoke_subagent_require_explicit_model and (not model or model == "inherit") and not frontier:
+            return deny(msg.invoke_explicit_model)
+        if type_name == rule.invoke_subagent_block_self_type.strip().lower() and not frontier:
+            return deny(msg.invoke_block_self)
+        if (type_name == rule.invoke_subagent_restricted_research_type.strip().lower()
+                and model in (m.strip().lower() for m in rule.invoke_subagent_restricted_research_models)
+                and not (frontier or standard)):
+            return deny(msg.invoke_restricted_research)
         return _ALLOW
 
-    atype = str(data.get("subagent_type") or "").strip()
-    atype = atype.casefold()
+    def kind(value: str) -> str:
+        return value.strip().casefold()
+
+    atype = kind(str(data.get("subagent_type") or ""))
     model = str(data.get("model") or "").strip().split("[", 1)[0]
     description = str(data.get("description") or "").strip()
     prompt = str(data.get("prompt") or "").strip()
-    frontier = bool(_FRONTIER_REASON.search(prompt))
-    standard = bool(_STANDARD_REASON.search(prompt)) or frontier
-    routine = bool(_ROUTINE.search(description))
-    if _DOT_MODEL.fullmatch(model):
-        return deny("Malformed Claude model ID: use a model alias or a hyphenated version, not a dot version.")
-    if _FRONTIER_MODEL.search(model) and not atype.startswith("designer") and not frontier:
-        return deny("Frontier subagents require OPUS-REASON: <why> or FRONTIER-REASON: <why> in prompt.")
-    if atype == "fork" and routine and not frontier:
-        return deny("Routine fork subagents inherit the frontier planner; use a cheap worker or "
-                    "pass FRONTIER-REASON: <why> in prompt.")
+    frontier = bool(_rx(pat.frontier_reason).search(prompt))
+    standard = bool(_rx(pat.standard_reason).search(prompt)) or frontier
+    routine = bool(_rx(pat.routine_description).search(description))
+    if _rx(pat.malformed_model).fullmatch(model):
+        return deny(msg.malformed_model)
+    if (_rx(pat.frontier_model).search(model)
+            and not atype.startswith(tuple(kind(p) for p in rule.claude_frontier_exempt_prefixes)) and not frontier):
+        return deny(msg.frontier_reason_required)
+    if atype == kind(rule.claude_fork_type) and routine and not frontier:
+        return deny(msg.routine_fork)
     if not model:
-        if atype in ("", "general-purpose", "claude", "explore", "plan"):
-            return deny("Explicit model required for inheriting Claude agents; use model='haiku' for routine work.")
+        if atype in {kind(t) for t in rule.claude_inheriting_types}:
+            return deny(msg.explicit_model_required)
         return _ALLOW  # Named tier agents obtain their model from the agent file.
-    if not _HAIKU_MODEL.search(model) and not standard:
-        if atype == "explore" or (atype in ("", "general-purpose") and routine):
-            return deny("Routine exploration must use model='haiku' unless SONNET-REASON: <why> "
-                        "or PRO-REASON: <why> is given in prompt.")
-        if atype.startswith("lens") and routine and not _JUDGMENT.search(description):
-            return deny("Routine lens reads must use model='haiku'; reserve higher tiers for judgment work "
-                        "or pass SONNET-REASON: <why> in prompt.")
+    if not _rx(pat.cheap_model).search(model) and not standard:
+        if atype == kind(rule.claude_explore_type) or (atype in {kind(t) for t in rule.claude_general_types}
+                                                       and routine):
+            return deny(msg.routine_explore)
+        if (atype.startswith(kind(rule.claude_lens_prefix)) and routine
+                and not _rx(pat.judgment_description).search(description)):
+            return deny(msg.routine_lens)
     return _ALLOW
 
 
@@ -1031,7 +1029,8 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             return GuardrailDecision("ask", "git_destructive", "Wrapped code contains destructive git operations.")
         if getattr(spec, "protect_pool_panes", False) and re.search(
                 r"\bherdr\b[^;\n]*\bpane\s+close\b", op.command):
-            decision = _pool_pane_decision(op.command, pool_tab, pool_session, pool_panes_fn)
+            decision = _pool_pane_decision(op.command, pool_tab, pool_session, pool_panes_fn,
+                                           _pool_pane_reason(spec))
             if decision.action != "allow":
                 return decision
             return GuardrailDecision("deny", "pool_pane", "Cannot safely resolve a wrapped pane close.")
@@ -1087,11 +1086,12 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
                 return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
     if getattr(spec, "protect_pool_panes", False) is True and command:
-        decision = _pool_pane_decision(str(command), pool_tab, pool_session, pool_panes_fn)
+        decision = _pool_pane_decision(str(command), pool_tab, pool_session, pool_panes_fn,
+                                       _pool_pane_reason(spec))
         if decision.action != "allow":
             return decision
     if getattr(spec, "subagent_tier_enabled", False) is True and name in _SUBAGENT:
-        return evaluate_subagent_tier(payload, harness=harness)
+        return evaluate_subagent_tier(payload, harness=harness, rules=getattr(spec, "rules", None))
     return _ALLOW
 
 
@@ -1109,9 +1109,21 @@ def format_guardrail_response(decision: GuardrailDecision, harness: str) -> dict
     raise ValueError(f"Unsupported guardrail harness: {harness}")
 
 
-def evaluate_subagent_tier(payload: Mapping[str, Any], *, harness: str) -> GuardrailDecision:
-    """Evaluate the shared subagent policy independently of other guardrails."""
+def _pool_pane_reason(spec: GuardrailsSpec) -> str:
+    rules = getattr(spec, "rules", None)
+    return rules.pool_panes.deny_reason if isinstance(rules, GuardrailRulesSpec) else _POOL_PANE_REASON
+
+
+def evaluate_subagent_tier(payload: Mapping[str, Any], *, harness: str,
+                           rules: GuardrailRulesSpec | None = None) -> GuardrailDecision:
+    """Evaluate the profile subagent policy; unusable rules deny subagent calls only."""
     op = normalize_tool_call(payload, harness=harness)
     if op.raw_name not in _SUBAGENT:
         return _ALLOW
-    return _subagent_tier_decision(op.raw_name, op.raw_args if isinstance(op.raw_args, Mapping) else {}, harness)
+    tier = rules.subagent_tier if isinstance(rules, GuardrailRulesSpec) else None
+    if tier is None:
+        reason = (rules.error if isinstance(rules, GuardrailRulesSpec) and rules.error else
+                  "No guardrail_rules.toml was loaded beside config.json. Create it, or set "
+                  "guardrails.subagent_tier_enabled to false in config.json.")
+        return GuardrailDecision("deny", "subagent_tier", "Subagent tier rules are unusable: " + reason)
+    return _subagent_tier_decision(op.raw_name, op.raw_args if isinstance(op.raw_args, Mapping) else {}, harness, tier)
