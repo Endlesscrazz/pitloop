@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +19,12 @@ class GuardrailTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        # Role and project come from the launch environment; keep the caller's out of these tests.
+        environ = patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in ("PITLOOP_ROLE", "OCX_ROLE", "PITLOOP_PROJECT", "OCX_PROJECT"):
+            os.environ.pop(name, None)
 
     def payload(self, harness, name, args):
         if harness == "agy":
@@ -350,6 +357,14 @@ class GuardrailTests(unittest.TestCase):
                 self.check_all({"file_path": str(self.root / target)}, spec, "role_boundary", kind="write", cwd=cwd)
             self.check_all({"file_path": str(self.root / "projects/alpha/new.txt")}, spec, kind="write", cwd=cwd)
         self.check_all({"file_path": "projects/alpha/new.txt"}, spec, kind="write", cwd=self.root.parent)
+        # The projects directory is an unscoped projects root, never a master session.
+        for cwd in (self.root / "projects", self.root / "projects/.pitloop"):
+            for target in ("projects/alpha/new.txt", "hub/STATE.md"):
+                self.check_all({"file_path": str(self.root / target)}, spec, "role_boundary", kind="write", cwd=cwd)
+        # Shared Pitloop state is not a project, so every session may write it.
+        for cwd in (self.root, self.root / "projects", self.root / "projects/alpha"):
+            self.check_all({"file_path": str(self.root / "projects/.pitloop/handoffs/h.md")}, spec,
+                           kind="write", cwd=cwd)
 
     def test_symlinks_traversal_and_multiple_targets(self):
         (self.root / "projects/alpha").mkdir(parents=True)

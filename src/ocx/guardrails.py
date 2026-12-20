@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import functools
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 from typing import Any, Literal
 
+from . import config
 from .schema import DEFAULT_POOL_PANE_REASON, GuardrailRulesSpec, GuardrailsSpec, RoleBoundariesSpec, SubagentTierSpec
 from .harness_contract import HARNESS_CONTRACTS, normalize_tool_call, unified_pre_tool_matcher
 
@@ -558,45 +560,143 @@ def _resolve(value: str, base: Path) -> Path:
     return (base / Path(value).expanduser()).resolve()
 
 
-def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec) -> GuardrailDecision:
-    if not spec.workspace_root:
+# Shared Pitloop state (handoffs, inboxes) lives here under the projects directory. It is not a
+# project, so it never names a project owner. This is a fixed name, not a profile setting.
+_PITLOOP_STATE_DIR_NAME = ".pitloop"
+
+
+def _launch_scope(env: Mapping[str, str] | None) -> tuple[str | None, str | None]:
+    """Return (role, project) from the hook process's own launch environment only.
+
+    Never read from tool-call payloads, command text, or shell `VAR=val` prefixes.
+    Raises config.SettingConflictError when a PITLOOP_<X> / OCX_<X> pair disagrees.
+    """
+    source = os.environ if env is None else env
+    role = config.resolve_setting("ROLE", env=source, warn=False)
+    project = config.resolve_setting("PROJECT", env=source, warn=False)
+    return ((role or "").strip().lower() or None,
+            (project or "").strip().removesuffix("-worktrees") or None)
+
+
+def _conflict_reason(exc: config.SettingConflictError, check: str) -> str:
+    first, second = exc.names
+    return (f"Launch environment conflict: {first} and {second} are both set and differ "
+            f"(values are not shown). Denying because the {check} fails closed; unset one of them.")
+
+
+def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec,
+                   env: Mapping[str, str] | None = None) -> GuardrailDecision:
+    """Allow a write only when its role boundary allows it.
+
+    A cwd that names a project governs alone: the launch environment can neither widen nor narrow
+    it. The launch-env role and project apply only when cwd names no project (the projects
+    directory, its shared state directory, or a cwd outside the projects directory). A conflicting
+    PITLOOP_<X> / OCX_<X> pair always fails closed.
+    """
+    if not spec.workspace_root or not paths:
         return _ALLOW
     root = Path(spec.workspace_root).expanduser().resolve()
-    if not cwd.is_relative_to(root):
-        return _ALLOW
     projects = _resolve(spec.projects_dir, root) if spec.projects_dir else None
+    master_only = [_resolve(f, root) for f in spec.master_only_files]
 
     def owner(path: Path) -> str | None:
         if projects is None or not path.is_relative_to(projects):
             return None
         parts = path.relative_to(projects).parts
-        return parts[0].removesuffix("-worktrees") if parts else None
+        if not parts or parts[0] == _PITLOOP_STATE_DIR_NAME:
+            return None
+        return parts[0].removesuffix("-worktrees")
 
-    project = owner(cwd)
-    master = not project and any(cwd.is_relative_to(_resolve(d, root)) for d in spec.master_dirs)
+    def scope(path: Path) -> tuple[str | None, bool, str]:
+        target = owner(path)
+        is_master_only = any(path == f or path.is_relative_to(f) for f in master_only)
+        text = (f"project {target}" if target is not None
+                else "a master-only file" if is_master_only else "shared workspace files")
+        return target, is_master_only, text
+
+    # The cwd boundary. A cwd outside the workspace adds no limit of its own.
+    in_root = cwd.is_relative_to(root)
+    project = owner(cwd) if in_root else None
+    # The projects directory itself (or its shared state directory) is a projects-root session. It
+    # never gets master rights. With no launch-env project it is unscoped and may write inside no
+    # project; a launch-env project scopes it to that one project.
+    projects_root = in_root and not project and projects is not None and cwd.is_relative_to(projects)
+    master = (in_root and not project and not projects_root
+              and any(cwd.is_relative_to(_resolve(d, root)) for d in spec.master_dirs))
+    if project:
+        cwd_role = f"project session for {project}"
+    elif projects_root:
+        cwd_role = "unscoped projects-root session"
+    elif master:
+        cwd_role = "master session"
+    else:
+        cwd_role = "no workspace role"
+
+    try:
+        env_role, env_project = _launch_scope(env)
+    except config.SettingConflictError as exc:
+        first = _resolve(paths[0], cwd)
+        return GuardrailDecision("deny", "role_boundary", _conflict_reason(exc, "role-boundary check")
+                                 + f" Detected role: {cwd_role} (from cwd). cwd: {cwd}. "
+                                 f"Target: {scope(first)[2]} ({first}).")
+    launch = ", ".join(part for part in (env_role and f"role {env_role}", env_project and f"project {env_project}")
+                       if part) or "not set"
+    if project and launch != "not set":
+        launch += " (not used: cwd names a project, so cwd alone decides)"
+        env_role = env_project = None
+    detected = f"{cwd_role} (from cwd); launch env: {launch}"
+
     for raw in paths:
         path = _resolve(raw, cwd)
-        forbidden = master and owner(path) is not None
-        if project:
-            forbidden = (owner(path) not in (None, project)
-                         or any(path == _resolve(f, root) or path.is_relative_to(_resolve(f, root))
-                                for f in spec.master_only_files))
-        if forbidden:
-            return GuardrailDecision("deny", "role_boundary", "The target belongs to another workspace role or project.")
+        target, is_master_only, target_scope = scope(path)
+        why = ""
+        if project and target not in (None, project):
+            why = f"a project session may write only to project {project}"
+        elif project and is_master_only:
+            why = "a project session may not write master-only files"
+        elif projects_root and target is not None and target != env_project:
+            why = ("an unscoped projects-root session may not write inside any project" if not env_project
+                   else f"a projects-root session may write only to its launch-env project {env_project}")
+        elif projects_root and is_master_only:
+            why = "an unscoped projects-root session may not write master-only files"
+        elif master and target is not None:
+            why = "the master session may not write inside a project"
+        elif env_project and target not in (None, env_project):
+            why = f"the launch environment limits writes to project {env_project}"
+        elif env_project and is_master_only:
+            why = f"the launch environment limits writes to project {env_project}"
+        elif env_role == "master" and target is not None:
+            why = "the launch-env master role may not write inside a project"
+        if why:
+            return GuardrailDecision("deny", "role_boundary",
+                f"Role boundary: {why}. Detected role: {detected}. cwd: {cwd}. "
+                f"Target: {target_scope} ({path}).")
     return _ALLOW
 
 
-def _sender_role(cwd: Path, spec: RoleBoundariesSpec) -> str:
-    """Return project, master or other; other also covers disabled or unmatched boundaries."""
+def _sender_role(cwd: Path, spec: RoleBoundariesSpec, env: Mapping[str, str] | None = None) -> str:
+    """Return project, master or other; other also covers disabled or unmatched boundaries.
+
+    A cwd that names a project is always project, whatever the launch environment says. Elsewhere
+    the role comes from cwd, and the launch environment can only lower it to other, never raise
+    it. The projects directory itself is never master. Raises config.SettingConflictError when a
+    PITLOOP_<X> / OCX_<X> pair disagrees, also when cwd names a project.
+    """
     if not spec.enabled or not spec.workspace_root:
         return "other"
+    env_role, env_project = _launch_scope(env)
     root = Path(spec.workspace_root).expanduser().resolve()
     if not cwd.is_relative_to(root):
         return "other"
     projects = _resolve(spec.projects_dir, root) if spec.projects_dir else None
-    if projects is not None and cwd.is_relative_to(projects) and cwd != projects:
-        return "project"
+    if projects is not None and cwd.is_relative_to(projects):
+        parts = cwd.relative_to(projects).parts
+        if not parts or parts[0] == _PITLOOP_STATE_DIR_NAME:
+            return "other"  # unscoped projects root or shared state: never master, never a project
+        return "project"  # cwd names a project, so cwd alone decides
     if any(cwd.is_relative_to(_resolve(d, root)) for d in spec.master_dirs):
+        if env_project or (env_role and env_role != "master"):
+            return "other"
         return "master"
     return "other"
 
@@ -985,10 +1085,15 @@ def _fire_log(spec: GuardrailsSpec, decision: GuardrailDecision) -> None:
 def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
                         spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
                         pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+                        env: Mapping[str, str] | None = None,
                         ) -> GuardrailDecision:
-    """Evaluate the rules, then append deny and ask decisions to the optional fire log."""
+    """Evaluate the rules, then append deny and ask decisions to the optional fire log.
+
+    `env` is the hook process's own launch environment (default os.environ). Role and project
+    come only from it and from cwd, never from the tool-call payload.
+    """
     decision = _evaluate(payload, harness=harness, cwd=cwd, spec=spec, pool_tab=pool_tab,
-                         pool_session=pool_session, pool_panes_fn=pool_panes_fn)
+                         pool_session=pool_session, pool_panes_fn=pool_panes_fn, env=env)
     if decision.action != "allow" and spec.fire_log_path:
         _fire_log(spec, decision)
     return decision
@@ -997,6 +1102,7 @@ def evaluate_guardrails(payload: Mapping[str, Any], *, harness: str, cwd: str,
 def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
               spec: GuardrailsSpec, pool_tab: str | None = None, pool_session: str | None = None,
               pool_panes_fn: Callable[[str | None, str | None], set[str] | None] | None = None,
+              env: Mapping[str, str] | None = None,
               ) -> GuardrailDecision:
     """Evaluate enabled secrets, git, role, escalation, pool-pane, and subagent rules."""
     op = normalize_tool_call(payload, harness=harness)
@@ -1010,7 +1116,7 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
         for nested in op.nested_commands:
             decision = _evaluate({"tool_name": "exec_command", "tool_input": {"cmd": nested}},
                 harness="codex", cwd=cwd, spec=spec, pool_tab=pool_tab, pool_session=pool_session,
-                pool_panes_fn=pool_panes_fn)
+                pool_panes_fn=pool_panes_fn, env=env)
             if decision.action == "deny":
                 return decision
             if decision.action == "ask":
@@ -1020,7 +1126,7 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
                 or (secret_vars and ("process.env" in op.command or "$" in op.command))):
             return GuardrailDecision("deny", "secrets", "Wrapped code may expose secret values.")
         if spec.role_boundaries.enabled:
-            decision = _role_decision(list(op.nested_paths), base, spec.role_boundaries)
+            decision = _role_decision(list(op.nested_paths), base, spec.role_boundaries, env)
             if decision.action != "allow":
                 return decision
         if spec.git_enabled and re.search(
@@ -1045,16 +1151,35 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
         if decision.action != "allow":
             return decision
     if spec.role_boundaries.enabled and name in _WRITE:
-        decision = _role_decision(paths, base, spec.role_boundaries)
+        decision = _role_decision(paths, base, spec.role_boundaries, env)
         if decision.action != "allow":
             return decision
     gate = spec.escalation_gate
+
+    def sender(targets: list[str]) -> tuple[str, bool] | GuardrailDecision:
+        """Return (role, master_blocked), or a deny when the launch-env pair conflicts."""
+        cwd_role = _sender_role(base, spec.role_boundaries, {})
+        try:
+            role = _sender_role(base, spec.role_boundaries, env)
+        except config.SettingConflictError as exc:
+            detected = {"project": "project session", "master": "master session"}.get(
+                cwd_role, "no master or project role")
+            recipients = ", ".join(targets) or "no recipient"
+            return GuardrailDecision("deny", "escalation_gate", _conflict_reason(exc, "escalation gate")
+                                     + f" Detected role: {detected} (from cwd). cwd: {base}. "
+                                     f"Target: recipient {recipients}.")
+        # A launch env can lower master to other, but the master-only recipient block still applies.
+        return role, "master" in (role, cwd_role)
+
     if gate.enabled and name in _MESSAGE:
         recipient = str(next((data[key] for key in ("to", "recipient", "Recipient", "target", "recipient_name")
                               if key in data), ""))
         body = str(next((data[key] for key in ("message", "Message", "content", "body") if key in data), ""))
-        role = _sender_role(base, spec.role_boundaries)
-        if (role == "master" and gate.master_blocked_target_pattern
+        found = sender([recipient])
+        if isinstance(found, GuardrailDecision):
+            return found
+        role, master_blocked = found
+        if (master_blocked and gate.master_blocked_target_pattern
                 and re.search(gate.master_blocked_target_pattern, recipient)):
             return GuardrailDecision("deny", "escalation_gate", "The master role may not message this recipient directly.")
         if any(tag.casefold() in body.casefold() for tag in gate.exempt_tags):
@@ -1069,9 +1194,13 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
         if role != "project" and any(re.search(pattern, body) for pattern in gate.block_patterns):
             return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
     if gate.enabled and command and (gate.shell_target_pattern or gate.master_blocked_target_pattern):
-        role = _sender_role(base, spec.role_boundaries)
-        for target, body in _herdr_messages(str(command)):
-            if (role == "master" and gate.master_blocked_target_pattern
+        messages = _herdr_messages(str(command))
+        found = sender([target for target, _ in messages]) if messages else ("other", False)
+        if isinstance(found, GuardrailDecision):
+            return found
+        role, master_blocked = found
+        for target, body in messages:
+            if (master_blocked and gate.master_blocked_target_pattern
                     and re.search(gate.master_blocked_target_pattern, target)):
                 return GuardrailDecision("deny", "escalation_gate", "The master role may not message this recipient directly.")
             if any(tag.casefold() in body.casefold() for tag in gate.exempt_tags):
