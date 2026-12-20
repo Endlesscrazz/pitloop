@@ -1,0 +1,16 @@
+[profile]
+name = "fleet"
+
+[workspace]
+root = "${HOME}/workspace"
+
+[runtime]
+default = "herdr"
+
+[hygiene]
+enabled = true
+
+[adoption]
+manage_claude_md = false
+manage_agents_md = false
+manage_gemini_md = false

@@ -1,0 +1,12 @@
+# Synthetic model tiers. Replace the tool and model names with your own.
+[tiers.tool-a]
+default = "model-medium"
+cheap = "model-small"
+standard = "model-medium"
+frontier = "model-large"
+
+[tiers.tool-b]
+default = "model-medium"
+cheap = "model-small"
+standard = "model-medium"
+frontier = "model-large"

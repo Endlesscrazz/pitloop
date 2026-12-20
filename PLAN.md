@@ -11,7 +11,7 @@ This file tracks what is shipped and the ordered milestones ahead. The current s
 ## Shipped (`v1.0.0`)
 
 - **Core Control Plane:** SQLite WAL task state machine, atomic `state.json`, isolated git worktrees, Herdr/pool/subprocess/container backends, and zero-token Claude Code `AbovePrompt` mod (`mod/ocx-mod`).
-- **Routing & Token Hygiene:** Hot-swappable `models.toml`, `<15ms` `skill-match`, cheap read-only `delegate-run`, `bulk-read`/`exec`/`shunt-guard`, and native Claude/Codex/Gemini JSONL token telemetry.
+- **Routing & Token Hygiene:** Hot-swappable `models.toml`, `<15ms` `skill-match`, cheap read-only `delegate-run`, `bulk-read`/`exec`/`shunt-guard`, and native JSONL token telemetry for each supported tool.
 - **Two-Stage Merge Gate:** Deterministic Stage 1 `verify` (clean tree, diff-only secret scan, path scope, deleted/skipped-test integrity guard, `git patch-id --stable` receipts) + opposite-vendor Stage 2 `review` loading `REVIEW.md` from `base_commit` with diff coverage enforcement and 2-round hard cap.
 - **Goals & Portable Profiles:** `goal` rollups in SQLite + `state.json` + Mod UI; dry-run-default `profile init`/`sync`/`eject` with fenced blocks and SHA-256 backups.
 - **Unattended Wave Loop & Learning:** Zero-token `loop` supervisor with 7 SQLite-persisted circuit breakers (merging only to `wave/*`), anti-bloat `learn` blocker miner + `<=3` JIT lesson injector, and subagent-aware `rollover` state machine.
@@ -23,11 +23,11 @@ This file tracks what is shipped and the ordered milestones ahead. The current s
 
 - **Workspace Profiles:** Named profiles (`-P <name>`) isolate config, ledger, and cache per workspace.
 - **Telemetry v2 & Insights:** Richer token/turn telemetry and `pitloop insights` reports.
-- **Unified Hooks & Guardrails:** One hook contract across Claude, Codex, and Antigravity, with the rollover inline cap. Codex `exec_command` is detected and matched; Antigravity `PreToolUse` now emits `{"decision": "allow"}`.
+- **Unified Hooks & Guardrails:** One hook contract across all supported harnesses, with the rollover inline cap. Shell-command tool calls from every harness are detected and matched, and every harness gets an explicit allow decision.
 - **Cleanup:** `clean --delete-remote` removes merged remote task branches.
 - **`worktree.toml` Provisioner:** `.env` linking, cache bootstrap, deterministic `PORT_OFFSET` per worktree, rollback on failed provisioning.
 - **Self-Healing `doctor --fix`:** `doctor --check-workspace` (dry run) and `--fix` clear stale `.git/index.lock`, prune orphaned worktrees, and repair drifted hooks.
-- **Quota Failover & Watchdog:** `loop start --failover codex,gemini --watchdog-sec 90` fails over to opposite-vendor executors on quota exits and flags stalled workers.
+- **Quota Failover & Watchdog:** `loop start --failover <tool-list> --watchdog-sec 90` fails over to other executors on quota exits and flags stalled workers.
 - **S0 → S4 Delta:** Anonymous aggregate record in `docs/benchmarks/s4-delta-2026-12-09.json` (R3+ review share 33.33% → 26.27%; non-Claude task share 12.70% → 18.64%).
 - **CI & Verification:** `1,639` Python tests + `330` Mod formatter tests + `uv build`.
 
@@ -35,7 +35,7 @@ This file tracks what is shipped and the ordered milestones ahead. The current s
 
 ## Shipped (`v1.1.1` – `v1.1.2`)
 
-- **Overnight Loop Execution:** `loop start --execute` runs headless subprocess argv per task, enforces CodexBar subscription quota caps, and frames the Master-planner Mod with `planner_waits` alerts (Option 4).
+- **Overnight Loop Execution:** `loop start --execute` runs headless subprocess argv per task, enforces subscription quota caps, and shows `planner_waits` alerts in the planner Mod.
 - **Wave 1 Verification Control Plane:**
   - `pitloop lock --slot <name> [--timeout SEC] -- <cmd>`: kernel `flock(2)` verify slot, no PID files; exits `124` on slot timeout.
   - Wall-vs-monotonic host sleep guard marks runs `INTERRUPTED_BY_SLEEP`, so a suspended run never certifies.

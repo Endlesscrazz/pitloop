@@ -1,0 +1,29 @@
+# Example workflow policy (fleet). Synthetic values only.
+# Every key is optional. A missing or bad value falls back to a neutral default.
+# This file has no "enabled" keys: config.json stays the only on/off authority.
+
+[rollover]
+generic_role_tokens = ["planner", "executor"]
+request_handoff_template = "Context is nearly full. Write a short handoff note with the decisions made, the work in progress and the next steps."
+resume_nudge_template = "Read the latest handoff note, then continue from its next steps."
+session_start_prefix_template = "Resuming from a saved handoff note."
+fallback_warning_template = "No handoff note was found. Start from the task description."
+fallback_next_actions = ["Read the task description.", "Check git status.", "Continue the next unfinished step."]
+
+[tokens]
+codex_sessions_dirs = ["${HOME}/.tool-a/sessions"]
+projects_subroots = ["${WORKSPACE_ROOT}/projects"]
+
+[topology]
+default_actor = "planner"
+recommendation_label = "Master planner recommends"
+
+[skills]
+global_dir = "${HOME}/.tool-a/skills"
+canonical_dir = "${WORKSPACE_ROOT}/skills"
+
+[arch_sync]
+status_filename = "STATUS.md"
+north_star_path = "${WORKSPACE_ROOT}/NORTH-STAR.md"
+project_dirs = ["${WORKSPACE_ROOT}/projects"]
+extra_project_subdirs = ["docs"]
