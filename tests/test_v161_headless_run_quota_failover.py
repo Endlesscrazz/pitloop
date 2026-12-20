@@ -1939,7 +1939,7 @@ class PublicHygieneTests(unittest.TestCase):
     PHRASES = ("429", "rate limit", "quota exceeded", "too many requests", "usage limit")
 
     def section(self) -> str:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "QUOTA-FAILOVER.md").read_text(encoding="utf-8")
         return readme.split("### Quota failover settings", 1)[1].split("\n---\n", 1)[0]
 
     def help_text(self, *argv: str) -> str:

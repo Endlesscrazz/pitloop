@@ -1207,7 +1207,7 @@ class ConfigTrimTests(unittest.TestCase):
 
 class PublicHygieneTests(unittest.TestCase):
     def readme_section(self) -> str:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "QUOTA-FAILOVER.md").read_text(encoding="utf-8")
         return readme.split("### Quota failover settings", 1)[1].split("\n---\n", 1)[0]
 
     def backlog_item(self, label: str) -> str:

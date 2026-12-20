@@ -229,7 +229,7 @@ class NoHardcodedVendorTests(_IsolatedUnitCase):
         sources["--failover help"] = help_line
         for name in ("_loop_reviewer_harness", "_derived_failover_preview"):
             sources[name] = inspect.getsource(getattr(cli, name))
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "QUOTA-FAILOVER.md").read_text(encoding="utf-8")
         section = readme.split("### Quota failover settings", 1)[1].split("\n---\n", 1)[0]
         sources["README section"] = section
         for name, text in sources.items():
@@ -966,7 +966,7 @@ class CriticAlignmentCliTests(LoopFailoverCliBase):
 
 class ReadmeHygieneTests(unittest.TestCase):
     def section(self) -> str:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "QUOTA-FAILOVER.md").read_text(encoding="utf-8")
         return readme.split("### Quota failover settings", 1)[1].split("\n---\n", 1)[0]
 
     def test_section_has_no_packet_labels_or_stale_claims(self) -> None:
