@@ -18,7 +18,7 @@ from ocx.schema import (
     SQLITE_DDL, CheckResult, ManagedTask, SecretFinding, VerificationReport,
 )
 from ocx.verifier import (
-    SECRET_RULES, VerificationError, check_allowed_paths, get_changed_files,
+    SECRET_RULES, VerificationError, _git, check_allowed_paths, get_changed_files,
     get_latest_verification, get_unified_diff, redact_secret, resolve_diff_range,
     run_shell_check, run_verification, save_verification, scan_diff_for_secrets,
     resolve_delta_diff_range, format_excluded_manifest,
@@ -706,6 +706,83 @@ class GitVerificationTests(unittest.TestCase):
                 )
                 self.assertTrue(report.passed)
                 self.assertEqual(self.check_named(report, "acceptance").command, "true")
+
+
+    def test_failed_status_in_run_verification_names_the_status_subcommand(self):
+        real_run = subprocess.run
+
+        def fail_status(command, *args, **kwargs):
+            if "status" in command:
+                return subprocess.CompletedProcess(command, 128, "", "fatal: synthetic status failure\n")
+            return real_run(command, *args, **kwargs)
+
+        with patch("ocx.verifier.subprocess.run", side_effect=fail_status):
+            with self.assertRaises(VerificationError) as caught:
+                run_verification(self.task)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("Git status failed: "), message)
+        self.assertIn("synthetic status failure", message)
+        self.assertNotIn("--no-optional-locks failed", message)
+
+
+class GitErrorPrefixTests(unittest.TestCase):
+    """The error prefix names the git subcommand, not a leading option."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        # A plain directory that is not a repository, so real git fails in it.
+        self.worktree = Path(self.directory.name).resolve()
+
+    def failure_message(self, *arguments):
+        with self.assertRaises(VerificationError) as caught:
+            _git(self.worktree, *arguments)
+        return str(caught.exception)
+
+    def test_leading_no_optional_locks_names_the_subcommand(self):
+        message = self.failure_message("--no-optional-locks", "status", "--porcelain")
+        self.assertTrue(message.startswith("Git status failed: "), message)
+
+    def test_leading_config_pair_is_skipped(self):
+        message = self.failure_message("-c", "core.quotepath=false", "status")
+        self.assertTrue(message.startswith("Git status failed: "), message)
+
+    def test_leading_directory_option_and_value_are_skipped(self):
+        message = self.failure_message("-C", str(self.worktree), "diff")
+        self.assertTrue(message.startswith("Git diff failed: "), message)
+
+    def test_option_with_equals_value_is_one_token(self):
+        message = self.failure_message("--git-dir=/nonexistent-synthetic", "status")
+        self.assertTrue(message.startswith("Git status failed: "), message)
+
+    def test_mixed_leading_options_are_skipped(self):
+        message = self.failure_message(
+            "--no-optional-locks", "-c", "core.quotepath=false", "-C", str(self.worktree), "status")
+        self.assertTrue(message.startswith("Git status failed: "), message)
+
+    def test_plain_subcommand_is_unchanged(self):
+        message = self.failure_message("rev-parse", "HEAD")
+        self.assertTrue(message.startswith("Git rev-parse failed: "), message)
+
+    def test_flags_only_keeps_the_first_argument(self):
+        failed = subprocess.CompletedProcess([], 1, "", "synthetic failure\n")
+        for arguments, expected in (
+            (("--version",), "Git --version failed: synthetic failure"),
+            (("--no-optional-locks",), "Git --no-optional-locks failed: synthetic failure"),
+            (("-c", "core.quotepath=false"), "Git -c failed: synthetic failure"),
+        ):
+            with self.subTest(arguments=arguments):
+                with patch("ocx.verifier.subprocess.run", return_value=failed):
+                    with self.assertRaises(VerificationError) as caught:
+                        _git(self.worktree, *arguments)
+                self.assertEqual(str(caught.exception), expected)
+
+    def test_empty_arguments_report_a_generic_command_name(self):
+        failed = subprocess.CompletedProcess([], 1, "", "synthetic failure\n")
+        with patch("ocx.verifier.subprocess.run", return_value=failed):
+            with self.assertRaises(VerificationError) as caught:
+                _git(self.worktree)
+        self.assertEqual(str(caught.exception), "Git command failed: synthetic failure")
 
 
 class VerificationPersistenceTests(unittest.TestCase):
