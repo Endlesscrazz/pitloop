@@ -189,7 +189,7 @@ def adopt_worktree(
     return target, branch, base_sha
 
 def is_worktree_dirty(worktree_path: Path) -> bool:
-    return bool(_git(worktree_path, "status", "--porcelain").stdout.strip())
+    return bool(_git(worktree_path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
 
 
 def is_branch_merged(repo_root: Path, branch: str, base_ref: str = "main") -> bool:

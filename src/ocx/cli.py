@@ -9380,7 +9380,7 @@ def _worktree_fingerprint(worktree: Path) -> str:
     for args in (("rev-parse", "HEAD"), ("status", "--porcelain")):
         try:
             res = subprocess.run(
-                ["git", "-C", str(worktree), *args], capture_output=True, text=True, timeout=5.0,
+                ["git", "--no-optional-locks", "-C", str(worktree), *args], capture_output=True, text=True, timeout=5.0,
             )
             parts.append(res.stdout)
         except (OSError, subprocess.SubprocessError):

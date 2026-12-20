@@ -1377,7 +1377,7 @@ def _worktree_has_no_changes(task: Any) -> bool:
         if not root.is_dir() or not (root / ".git").exists():
             return False
         head = _git_out(str(root), "rev-parse", "HEAD")
-        status = _git_out(str(root), "status", "--porcelain")
+        status = _git_out(str(root), "--no-optional-locks", "status", "--porcelain")
         if head is None or status is None:
             return False
         head_sha = head.strip()

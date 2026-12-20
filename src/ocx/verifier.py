@@ -1239,7 +1239,7 @@ def run_verification(
     checks: list[CheckResult] = []
 
     check_started = time.perf_counter()
-    status = _git(worktree, "status", "--porcelain", "--untracked-files=all",
+    status = _git(worktree, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
                   "--ignore-submodules=none")
     clean = allow_dirty or not status.strip()
     checks.append(CheckResult(

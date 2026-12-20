@@ -443,7 +443,7 @@ def _destructive_reason(cwd: Path, selectors: tuple[str, ...] = (), dynamic: boo
     unpushed = _git_try(cwd, "rev-list", "--count", "@{u}..HEAD", selectors=selectors)
     if unpushed is None:
         unpushed = _git_try(cwd, "rev-list", "--count", "HEAD", "--not", "--remotes", selectors=selectors)
-    status = _git_try(cwd, "status", "--porcelain", selectors=selectors)
+    status = _git_try(cwd, "--no-optional-locks", "status", "--porcelain", selectors=selectors)
     context = ([f"unpushed={unpushed}"] if unpushed is not None else []) + (
         [f"dirty={'yes' if status else 'no'}"] if status is not None else [])
     return f"{reason} Context: {' '.join(context)}." if context else reason
