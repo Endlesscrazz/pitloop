@@ -1,0 +1,39 @@
+# Example fleet guardrail rules. Synthetic and safe to copy.
+# These rules reproduce the recorded subagent tier behaviour for a multi-planner fleet.
+# config.json stays the only on/off authority: this file has no "enabled" keys.
+# If this file is missing or broken, subagent calls are denied; normal tools keep working.
+[pool_panes]
+deny_reason = "Do not close executor pool panes. Release the slot with 'pitloop clean <task_id>' instead."
+
+[subagent_tier.patterns]
+frontier_reason = '(?:OPUS|FRONTIER)-REASON:[ \t]*\S'
+standard_reason = '(?:SONNET|PRO)-REASON:[ \t]*\S'
+routine_description = '(?i)\b(?:grep|read|search|inventory|extract|count|research|list|scan|find|locate|trace)\b'
+judgment_description = '(?i)\b(?:review|diff|draft|fold|checklist|simplify|write|rewrite|build|fix|adapt|merge|design|root[- ]cause|judge|frame|packet|runbook|script|harness|tests?|cross-review|cut|bisect|replay|amend|guard|audit|assertion|triage|mock|visual|verify)\b'
+malformed_model = '(?i)^(?:claude-)?(?:sonnet|opus|haiku|fable)-\d+\.\d+$'
+frontier_model = '(?i)(?:^|-)(?:opus|fable)(?:-|$)'
+cheap_model = '(?i)(?:^|-)haiku(?:-|$)'
+
+[subagent_tier.rules]
+invoke_subagent_exempt_types = ["image-generator"]
+invoke_subagent_require_explicit_model = true
+invoke_subagent_block_self_type = "self"
+invoke_subagent_restricted_research_type = "research"
+invoke_subagent_restricted_research_models = ["pro"]
+claude_frontier_exempt_prefixes = ["designer"]
+claude_fork_type = "fork"
+claude_inheriting_types = ["", "general-purpose", "claude", "explore", "plan"]
+claude_explore_type = "explore"
+claude_general_types = ["", "general-purpose"]
+claude_lens_prefix = "lens"
+
+[subagent_tier.messages]
+invoke_explicit_model = "Explicit Model required on invoke_subagent (do not inherit the frontier planner model): use Model='flash_lite' for bulk reads/inventories, Model='flash' for simple research, or pass FRONTIER-REASON: <why> in Prompt."
+invoke_block_self = "Avoid cloning the frontier planner via TypeName='self': dispatch code/PR work with pitloop_dispatch (isolated worktree executor) or use TypeName='research' with Model='flash_lite'/'flash'; pass FRONTIER-REASON: <why> only when a self-clone is strictly required."
+invoke_restricted_research = "Routine research subagents must use Model='flash_lite' or Model='flash', not 'pro' (unless PRO-REASON: <why> is given)."
+malformed_model = "Malformed Claude model ID: use a model alias or a hyphenated version, not a dot version."
+frontier_reason_required = "Frontier subagents require OPUS-REASON: <why> or FRONTIER-REASON: <why> in prompt."
+routine_fork = "Routine fork subagents inherit the frontier planner; use a cheap worker or pass FRONTIER-REASON: <why> in prompt."
+explicit_model_required = "Explicit model required for inheriting Claude agents; use model='haiku' for routine work."
+routine_explore = "Routine exploration must use model='haiku' unless SONNET-REASON: <why> or PRO-REASON: <why> is given in prompt."
+routine_lens = "Routine lens reads must use model='haiku'; reserve higher tiers for judgment work or pass SONNET-REASON: <why> in prompt."

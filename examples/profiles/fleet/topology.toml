@@ -1,0 +1,31 @@
+# Example fleet topology. Synthetic and safe to copy.
+# Master planner, four planners, and a large executor pool.
+
+[topology]
+preset = "fleet"
+planners = 4
+max_executors = 8
+default_tier = 2
+master_planner_mod = true
+
+[runtime]
+kind = "herdr"
+backend = "pool"
+
+[pool]
+max_executors = 8
+protect_pool_panes = true
+auto_reclaim_pool = true
+watchdog_sec = 90
+quota_failover = true
+
+[review]
+mode = "parallel"
+enforce_opposite_vendor = true
+parallel_review = true
+max_review_rounds = 3
+
+[loop]
+verify_slot = true
+max_iterations = 8
+token_budget = 1000000
