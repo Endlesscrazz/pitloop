@@ -123,13 +123,21 @@ class TokenTests(unittest.TestCase):
                 self.assertEqual(default_claude_projects_dir(), Path("/tmp/logs/claude"))
 
     def test_default_codex_directories_include_only_existing_roots(self):
-        with patch.dict(os.environ, {}, clear=True), patch.object(
+        profile = self.root / "profile"
+        profile.mkdir()
+        env = {"HOME": str(self.root), "PITLOOP_CONFIG_PATH": str(profile / "config.json")}
+        with patch.dict(os.environ, env, clear=True), patch.object(
             Path, "home", return_value=self.root,
         ):
             primary = self.root / ".codex" / "sessions"
-            secondary = self.root / ".codex-uni" / "sessions"
+            secondary = self.root / "extra-codex" / "sessions"
             self.assertEqual(default_codex_sessions_dirs(), [])
             secondary.mkdir(parents=True)
+            self.assertEqual(default_codex_sessions_dirs(), [])  # not listed by the profile
+            (profile / "workflow.toml").write_text(
+                '[tokens]\ncodex_sessions_dirs = ["~/extra-codex/sessions", "~/extra-codex/sessions", '
+                '"~/missing/sessions", "~/.codex/sessions"]\n', encoding="utf-8",
+            )
             self.assertEqual(default_codex_sessions_dirs(), [secondary])
             primary.mkdir(parents=True)
             self.assertEqual(default_codex_sessions_dirs(), [primary, secondary])
@@ -150,9 +158,10 @@ class TokenTests(unittest.TestCase):
             ("/", False, (None, None, "planner")),
             ("/tmp/work", False, (None, None, "planner")),
             ("/tmp/work/projects", False, (None, None, "planner")),
-            ("/tmp/work/projects/Clones", False, (None, None, "planner")),
+            ("/tmp/work/projects/subroot", False, (None, None, "planner")),
             ("/tmp/work/projects/repo-alpha/src", False, ("repo-alpha", None, "planner")),
-            ("/tmp/work/projects/Clones/repo-alpha", False, ("repo-alpha", None, "planner")),
+            ("/tmp/work/projects/subroot/repo-alpha", False, ("repo-alpha", None, "planner")),
+            ("/tmp/work/projects/other/repo-alpha", False, ("other", None, "planner")),
             (WORKTREE, False, ("repo-alpha", "task-001", "executor")),
             (WORKTREE + "/src", False, ("repo-alpha", "task-001", "executor")),
             ("/tmp/work/repo-alpha-worktrees/task-001/src", False,
@@ -163,7 +172,12 @@ class TokenTests(unittest.TestCase):
         ]
         for cwd, sidechain, expected in cases:
             with self.subTest(cwd=cwd, sidechain=sidechain):
-                self.assertEqual(attribute_cwd(cwd, is_sidechain=sidechain), expected)
+                self.assertEqual(
+                    attribute_cwd(cwd, is_sidechain=sidechain, projects_subroots=("subroot",)), expected,
+                )
+        # With no subroots listed, the folder under projects/ is the project.
+        self.assertEqual(attribute_cwd("/tmp/work/projects/subroot/repo-alpha", projects_subroots=()),
+                         ("subroot", None, "planner"))
 
     def test_claude_streaming_three_chunks_count_one_message(self):
         self.write_rows(self.claude / "repo-alpha" / "session-001.jsonl", [

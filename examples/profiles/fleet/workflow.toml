@@ -12,7 +12,8 @@ fallback_next_actions = ["Read the task description.", "Check git status.", "Con
 
 [tokens]
 codex_sessions_dirs = ["${HOME}/.tool-a/sessions"]
-projects_subroots = ["${WORKSPACE_ROOT}/projects"]
+# Each entry names a folder directly under projects/ that holds more repositories.
+projects_subroots = ["clones"]
 
 [topology]
 default_actor = "planner"
