@@ -11045,6 +11045,9 @@ def _add_inbox_parsers(command: argparse.ArgumentParser) -> None:
     recipient(pull)
     pull.add_argument("--lease-ttl", type=float, default=300.0, help="Lease length in seconds (default: 300)")
     pull.add_argument("--confirm-receipt", action="store_true", help="Also confirm receipt under the new lease")
+    pull.add_argument("--mark-read", action="store_true",
+                      help="Confirm receipt and mark the item read ('acted') in one step "
+                           "(accepted risk: commits before printing stdout)")
     finish(pull)
 
     for action_name, action_help in (
@@ -11058,7 +11061,9 @@ def _add_inbox_parsers(command: argparse.ArgumentParser) -> None:
             sub.add_argument("--payload", required=True, help="Proposed action as a JSON object")
         finish(sub)
 
-    status = inbox_sub.add_parser("status", help="Show items with age and reason (never shows claim tokens)")
+    status_help = ("Show items with age and reason (never shows claim tokens). For named mail, 'acted' means "
+                   "the recipient read it, not that the task is done")
+    status = inbox_sub.add_parser("status", help=status_help, description=status_help)
     status.add_argument("--project", default=None, help="Filter to one project")
     status.add_argument("--delivery-id", type=int, default=None, help="Show one item")
     finish(status)
@@ -11067,10 +11072,70 @@ def _add_inbox_parsers(command: argparse.ArgumentParser) -> None:
     reconcile.add_argument("--project", default=None, help="Filter to one project")
     finish(reconcile)
 
+    send_help = ("Send named mail to a logical recipient (7-day TTL; never typed into a live pane). In 'inbox "
+                 "status', 'acted' for named mail means the recipient read it, not that the task is done")
+    send = inbox_sub.add_parser("send", help=send_help, description=send_help)
+    send.add_argument("--to", dest="recipient_name", required=True, help="Logical recipient name")
+    send.add_argument("--message", required=True, help="Message for the recipient")
+    send.add_argument("--priority", choices=PRIORITIES, default="routine", help="Delivery priority (default: routine)")
+    finish(send)
+
+    wait_help = ("Read-only wait until named mail is pending, then print count and pull command; "
+                 "exits clean with 'no mail' on timeout")
+    wait = inbox_sub.add_parser("wait", help=wait_help, description=wait_help)
+    wait.add_argument("--as", dest="recipient_name", required=True, help="Logical recipient name to wait for")
+    wait.add_argument("--timeout", type=float, default=600.0,
+                      help="Seconds to wait before exiting cleanly with 'no mail' (default: 600)")
+    finish(wait)
+
+
+def _inbox_wait(arguments: argparse.Namespace, as_json: bool) -> int:
+    """`pitloop inbox wait`: read-only; never opens a write transaction or creates the database."""
+    import shlex
+
+    from .delegate_jobs import (
+        NAMED_INBOX_ENDPOINT, NAMED_INBOX_GENERATION, NAMED_INBOX_PROJECT, NAMED_INBOX_SESSION, wait_named_inbox,
+    )
+
+    name = arguments.recipient_name
+    try:
+        pending = wait_named_inbox(arguments.db, recipient_name=name, timeout=arguments.timeout, poll_interval=1.0)
+    except KeyboardInterrupt:
+        print("inbox wait: interrupted", file=sys.stderr)
+        return 130
+    if pending == 0:
+        if as_json:
+            print(json.dumps({"ok": True, "operation": "wait", "timed_out": True, "pending": 0, "recipient": name,
+                              "message": "no mail"}, sort_keys=True))
+        else:
+            print("no mail")
+        return 0
+    command = ["pitloop"]
+    if getattr(arguments, "workspace_profile", None):
+        command.extend(["-P", arguments.workspace_profile])
+    command.extend(["inbox", "pull", "--project", NAMED_INBOX_PROJECT, "--endpoint", NAMED_INBOX_ENDPOINT,
+                    "--session", NAMED_INBOX_SESSION, "--pane", name, "--generation", str(NAMED_INBOX_GENERATION),
+                    "--mark-read"])
+    if getattr(arguments, "_db_explicit", False):
+        command.extend(["--db", str(arguments.db)])
+    pull_command = shlex.join(command)
+    if as_json:
+        print(json.dumps({"ok": True, "operation": "wait", "timed_out": False, "pending": pending, "recipient": name,
+                          "pull_command": pull_command,
+                          "instruction": 'Repeat pull_command until it prints "inbox: nothing to pull".'},
+                         sort_keys=True))
+    else:
+        print(f"{pending} pending message(s) for {name}")
+        print('Repeat this command until it prints "inbox: nothing to pull":')
+        print(pull_command)
+    return 0
+
 
 def _inbox(arguments: argparse.Namespace) -> int:
     """Run one `pitloop inbox` operation through the shared PlannerInbox service."""
-    from .delegate_jobs import DeliveryRefused, PlannerInbox
+    import uuid
+
+    from .delegate_jobs import NAMED_INBOX_TTL_SEC, DeliveryRefused, PlannerInbox, named_inbox_recipient
 
     action = arguments.inbox_action
     as_json = bool(getattr(arguments, "json", False))
@@ -11080,10 +11145,24 @@ def _inbox(arguments: argparse.Namespace) -> int:
     identity = {name: getattr(arguments, name) for name in ("task_id", "attempt_id", "contract_fingerprint")
                 if hasattr(arguments, name)}
     try:
+        if action == "wait":
+            return _inbox_wait(arguments, as_json)
+        if action == "send":
+            # Checked before PlannerInbox, so a refusal never creates or opens the database.
+            named = named_inbox_recipient(arguments.recipient_name)
+            if setting_disabled("DISABLE_PLANNER_NOTIFY"):
+                raise DeliveryRefused("planner_notify_disabled")
         inbox = PlannerInbox(arguments.db)
-        if action == "enqueue":
-            # External intake: never allow_drain_internal, so a disabled config refuses new requests.
+        if action == "send":
+            # The only caller of allow_named_inbox: named mail is pull-only, so it is exempt from intake.
             result: Any = inbox.enqueue(
+                **named, event_id=f"ev-{uuid.uuid4().hex}", request_id=f"req-{uuid.uuid4().hex}",
+                message=arguments.message, priority=arguments.priority, ttl_sec=NAMED_INBOX_TTL_SEC,
+                allow_named_inbox=True,
+            )
+        elif action == "enqueue":
+            # External intake: never allow_drain_internal, so a disabled config refuses new requests.
+            result = inbox.enqueue(
                 **recipient, **identity, event_id=arguments.event_id, request_id=arguments.request_id,
                 message=arguments.message, logical_request_key=arguments.logical_request_key,
                 priority=arguments.priority, ttl_sec=arguments.ttl_sec, max_attempts=arguments.max_attempts,
@@ -11091,10 +11170,14 @@ def _inbox(arguments: argparse.Namespace) -> int:
         elif action == "pull":
             result = {"item": inbox.claim(**recipient, lease_ttl=arguments.lease_ttl)}
             item = result["item"]
-            if item is not None and arguments.confirm_receipt:
+            if item is not None and (arguments.confirm_receipt or arguments.mark_read):
                 fence = {"claim_token": item["claim_token"], "request_id": item["request_id"], "task_id": item["task_id"],
                          "attempt_id": item["attempt_id"], "contract_fingerprint": item["contract_fingerprint"]}
                 result["receipt"] = inbox.confirm_receipt(item["delivery_id"], **recipient, **fence)
+                if arguments.mark_read:
+                    # Accepted risk: this commits before stdout is printed; a kill in between loses the text.
+                    result["action"] = inbox.submit_action(
+                        item["delivery_id"], action_payload={"read": True}, **recipient, **fence)
         elif action in ("confirm-receipt", "ack", "action"):
             fence = {**recipient, **identity, "claim_token": arguments.claim_token, "request_id": arguments.request_id}
             if action == "confirm-receipt":
@@ -11130,6 +11213,9 @@ def _inbox(arguments: argparse.Namespace) -> int:
             print(f"delivery {item['delivery_id']} ({item['priority']}) request {item['request_id']}; "
                   f"lease until {item['lease_expires_at']}; claim token {item['claim_token']}")
             print(item["message"])
+    elif action == "send":
+        print(f"delivery {result['delivery_id']} ({result['priority']}) to {arguments.recipient_name} "
+              f"request {result['request_id']}")
     elif action == "status":
         print(f"inbox: {result['outstanding']} outstanding of {len(result['items'])}")
         for item in result["items"]:
@@ -11584,6 +11670,7 @@ def _main_after_compat(argv: list[str] | None, prog: str | None, legacy_alias: A
         with activate_workspace_profile(active_wp):
             if arguments.command != "mcp":
                 # Explicit --db/--state-out win; otherwise follow the active profile (or legacy paths).
+                arguments._db_explicit = getattr(arguments, "db", None) is not None
                 if getattr(arguments, "db", None) is None:
                     arguments.db = default_db_path()
                 if getattr(arguments, "state_out", None) is None:

@@ -33,6 +33,13 @@ _FINAL_DELIVERY_REASONS = {
     "acted": "action_recorded", "ambiguous": "outcome_unverified", "expired": "deadline_expired",
     "failed": "attempts_exhausted", "unresolved": "binding_unresolved",
 }
+# Named-inbox address (Rev 5): a logical recipient name maps to one fixed pull-only address. The
+# endpoint "named" is no server address, so a push can never type a named row into a live pane.
+NAMED_INBOX_PROJECT = "inbox"
+NAMED_INBOX_ENDPOINT = "named"
+NAMED_INBOX_SESSION = "named"
+NAMED_INBOX_GENERATION = 1
+NAMED_INBOX_TTL_SEC = 7 * 24 * 3600.0
 # Lifecycle event kinds that prove the recipient held the message, including the kinds that the
 # legacy push queue wrote. `legacy_record:*` kinds are self-reported and are not receipt evidence.
 _RECEIPT_EVENT_KINDS = ("receipt_confirmed", "acknowledgement", "acknowledged", "proposed_action", "useful_action")
@@ -44,6 +51,30 @@ class DeliveryRefused(ValueError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+def named_inbox_recipient(name: str) -> dict[str, Any]:
+    """Return the full named-inbox address for one logical recipient name.
+
+    The name must be a non-empty string without leading or trailing whitespace, the same rule as
+    `PlannerInbox._binding`; else `ValueError("ambiguous_recipient_binding")`.
+    """
+    if not (isinstance(name, str) and name and name == name.strip()):
+        raise ValueError("ambiguous_recipient_binding")
+    return {"project": NAMED_INBOX_PROJECT, "recipient_endpoint": NAMED_INBOX_ENDPOINT,
+            "recipient_session": NAMED_INBOX_SESSION, "recipient_pane": name,
+            "recipient_generation": NAMED_INBOX_GENERATION}
+
+
+def _resolve_profile(profile: str | None) -> str:
+    """The given profile, or the active workspace profile ("" when none); reserved forms are refused."""
+    if profile is None:
+        active = get_active_workspace_profile()
+        profile = active.name if active is not None else ""
+    # ":" and "-" are reserved by the job handle format.
+    if not isinstance(profile, str) or profile == "-" or re.search(r"[:\s]", profile):
+        raise ValueError("invalid profile name")
+    return profile
 
 
 def job_handle_profile(job_id: str) -> str | None:
@@ -102,13 +133,7 @@ class _Store:
 
     def __init__(self, db: Path | str | sqlite3.Connection, *, profile: str | None = None,
                  config: OcxConfig | None = None, now_fn: Callable[[], float] = time.time):
-        if profile is None:
-            active = get_active_workspace_profile()
-            profile = active.name if active is not None else ""
-        # ":" and "-" are reserved by the job handle format.
-        if not isinstance(profile, str) or profile == "-" or re.search(r"[:\s]", profile):
-            raise ValueError("invalid profile name")
-        self.profile = profile
+        self.profile = _resolve_profile(profile)
         self.now_fn = now_fn
         self._config = config
         self._db = db if isinstance(db, sqlite3.Connection) else Path(db).expanduser()
@@ -580,7 +605,8 @@ class PlannerInbox(_Store):
                 logical_request_key: str | None = None, task_id: str = "", attempt_id: int = 1,
                 contract_fingerprint: str = "", role: str = "planner", priority: str = "routine",
                 ttl_sec: float = 3600, max_attempts: int = 3,
-                allow_drain_internal: bool = False, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+                allow_drain_internal: bool = False, allow_named_inbox: bool = False,
+                env: Mapping[str, str] | None = None) -> dict[str, Any]:
         """Store one request for one exact recipient; a repeated identical request is a no-op.
 
         Raises `DeliveryRefused("planner_notify_disabled")` before any database access when either
@@ -590,6 +616,8 @@ class PlannerInbox(_Store):
         `logical_request_key` (default: `request_id`) stays the same across re-sends of one request.
         `allow_drain_internal` is only for internal code that completes an already accepted job
         while intake is disabled; never expose it to an external caller.
+        `allow_named_inbox` is only for `pitloop inbox send`: it lifts the disabled-intake refusal
+        for a named-inbox address (see `named_inbox_recipient`) and for no other address.
         """
         if setting_disabled("DISABLE_PLANNER_NOTIFY", env):
             raise DeliveryRefused("planner_notify_disabled")
@@ -620,7 +648,11 @@ class PlannerInbox(_Store):
                 if any(row[name] != value for name, value in content.items()):
                     raise ValueError("delivery_event_payload_mismatch")
                 return self._public(row) | {"created": False}
-            if not enabled and allow_drain_internal is not True:
+            named = (allow_named_inbox is True and key["project"] == NAMED_INBOX_PROJECT
+                     and binding["recipient_endpoint"] == NAMED_INBOX_ENDPOINT
+                     and binding["recipient_session"] == NAMED_INBOX_SESSION
+                     and binding["recipient_generation"] == NAMED_INBOX_GENERATION)
+            if not enabled and allow_drain_internal is not True and not named:
                 raise ValueError("background_delegation_disabled")
             values = key | content | {"created_at": now, "expires_at": now + ttl_sec, "max_attempts": max_attempts}
             cursor.execute(
@@ -1039,3 +1071,84 @@ class PlannerInbox(_Store):
              row["recipient_pane"], row["recipient_generation"], kind, now,
              None if evidence is None else _json(evidence)),
         )
+
+
+def _read_only_exists(connection: sqlite3.Connection, sql: str, parameters: tuple) -> bool:
+    """Run one EXISTS-style query; a table that does not exist yet means no record."""
+    try:
+        return connection.execute(sql, parameters).fetchone() is not None
+    except sqlite3.OperationalError as error:
+        if "no such table" in str(error):
+            return False
+        raise
+
+
+def count_pending_named_read_only(db: Path | str, *, recipient_name: str, profile: str | None = None,
+                                  now_fn: Callable[[], float] = time.time) -> int:
+    """Count named mail that `claim` would hand to `recipient_name` now, without any write.
+
+    Never constructs `PlannerInbox` (no transaction, no DDL). A missing database counts 0 and is
+    not created; an existing one is opened with `mode=ro`. A missing queue table counts 0. Each
+    row is judged by `PlannerInbox._derive`, so the count matches what `status` calls pending.
+    """
+    binding = named_inbox_recipient(recipient_name)
+    profile = _resolve_profile(profile)
+    db_path = Path(db).expanduser()
+    if not db_path.exists():
+        return 0
+    connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        connection.row_factory = sqlite3.Row
+        try:
+            # A final status never derives to pending, so those rows are skipped in SQL.
+            rows = connection.execute(
+                "SELECT * FROM planner_delivery_queue WHERE profile=? AND project=? AND recipient_endpoint=? "
+                "AND recipient_session=? AND recipient_pane=? AND recipient_generation=? AND binding_unresolved=0 "
+                f"AND status NOT IN ({', '.join('?' for _ in _FINAL_DELIVERY_REASONS)}) ORDER BY delivery_id",
+                (profile, binding["project"], binding["recipient_endpoint"], binding["recipient_session"],
+                 binding["recipient_pane"], binding["recipient_generation"], *_FINAL_DELIVERY_REASONS),
+            ).fetchall()
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error):
+                return 0
+            raise
+        now = now_fn()
+        pending = 0
+        for row in rows:
+            acted = _read_only_exists(
+                connection, "SELECT 1 FROM planner_delivery_actions WHERE profile=? AND project=? "
+                "AND logical_request_key=? AND action_at IS NOT NULL", PlannerInbox._logical(row))
+            receipted = row["delivered_at"] is not None or _read_only_exists(
+                connection, "SELECT 1 FROM planner_delivery_claim_attempts WHERE delivery_id=? "
+                "AND receipt_confirmed_at IS NOT NULL", (row["delivery_id"],)) or _read_only_exists(
+                connection, "SELECT 1 FROM planner_delivery_events WHERE delivery_id=? "
+                f"AND kind IN ({', '.join('?' for _ in _RECEIPT_EVENT_KINDS)})",
+                (row["delivery_id"], *_RECEIPT_EVENT_KINDS))
+            if PlannerInbox._derive(row, now, acted, receipted)[0] == "pending":
+                pending += 1
+        return pending
+    finally:
+        connection.close()
+
+
+def wait_named_inbox(db: Path | str, *, recipient_name: str, timeout: float = 600.0, poll_interval: float = 1.0,
+                     profile: str | None = None, now_fn: Callable[[], float] = time.time,
+                     monotonic_fn: Callable[[], float] = time.monotonic,
+                     sleep_fn: Callable[[float], None] = time.sleep) -> int:
+    """Poll read-only until named mail is pending for `recipient_name`; return the count, or 0 on timeout.
+
+    Claims nothing and writes nothing (see `count_pending_named_read_only`).
+    """
+    named_inbox_recipient(recipient_name)
+    timeout = _number(timeout, "timeout", positive=True)
+    poll_interval = _number(poll_interval, "poll_interval", positive=True)
+    profile = _resolve_profile(profile)
+    deadline = monotonic_fn() + timeout
+    while True:
+        count = count_pending_named_read_only(db, recipient_name=recipient_name, profile=profile, now_fn=now_fn)
+        if count > 0:
+            return count
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            return 0
+        sleep_fn(min(poll_interval, remaining))
