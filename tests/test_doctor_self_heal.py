@@ -276,6 +276,9 @@ class HarnessDoctorCanonicalOptInTests(unittest.TestCase):
                                       "PITLOOP_CONFIG_PATH": str(self.config_dir / "config.json")})
         env.start()
         self.addCleanup(env.stop)
+        # A runner may set its own config or profile; clear them so only this config applies.
+        for key in ("OCX_CONFIG_PATH", "PITLOOP_PROFILE", "OCX_PROFILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(key, None)
 
     def doctor(self, **kwargs):
         from ocx.doctor import run_harness_doctor
