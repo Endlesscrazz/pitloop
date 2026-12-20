@@ -24,11 +24,11 @@ It also keeps the core free of anyone's private details.
 |---|---|
 | `profile.toml` | Names the profile and controls what Pitloop adopts. |
 | `models.toml` | Maps each tool to a model for each tier (`default`, `cheap`, `standard`, `frontier`). |
-| `guardrails.toml` | Shared safety fences, plus pinned plugins and protected files that `init`, `sync` and `eject` never change. |
+| `guardrails.toml` | Shared safety fences, plus pinned plugins and protected files that `init`, `sync` and `eject` never change. A template file today. |
 | `topology.toml` | How you run workers: `headless`, `tmux` or `herdr`. A template file today. |
 | `worktree.toml` | Per-worktree setup: linked `.env` files, cache bootstrap and a port offset. A template file today. |
 
-`topology.toml`, `worktree.toml` and the rollover hook JSON are `template_only`.
+`guardrails.toml`, `topology.toml`, `worktree.toml` and the rollover hook JSON are `template_only`.
 Pitloop does not compile them into runtime config yet. The runtime reports models, rules and skills separately when your source profile has them.
 
 ## A synthetic example
