@@ -1,0 +1,287 @@
+{
+  "about": "Recorded from the unmodified base with synthetic inputs only.",
+  "placeholders": {
+    "target_path": "/synthetic/ws/handoffs/demo-handoff.md",
+    "handoff_path": "/synthetic/ws/handoffs/demo-handoff.md",
+    "workspace": "/synthetic/ws"
+  },
+  "rollover": {
+    "request_handoff": {
+      "pct": 55,
+      "threshold_pct": 48,
+      "by_harness": {
+        "claude": {
+          "decision": "block",
+          "reason": "Context reached 55% (48% rollover trigger). Write a concise <=400-word handoff to `/synthetic/ws/handoffs/demo-handoff.md` with this exact structure. Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. (1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. (2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, and the monitor/status commands needed to re-attach. (3) ## Next three actions: exact next steps; at most two on-demand file pointers, no startup reading list. Do not start new work; finish writing the file and stop."
+        },
+        "codex": {
+          "decision": "block",
+          "reason": "Context reached 55% (48% rollover trigger). Write a concise <=400-word handoff to `/synthetic/ws/handoffs/demo-handoff.md` with this exact structure. Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. (1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. (2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, and the monitor/status commands needed to re-attach. (3) ## Next three actions: exact next steps; at most two on-demand file pointers, no startup reading list. Do not start new work; finish writing the file and stop."
+        },
+        "agy": {
+          "decision": "continue",
+          "reason": "Context reached 55% (48% rollover trigger). Write a concise <=400-word handoff to `/synthetic/ws/handoffs/demo-handoff.md` with this exact structure. Header (one line): <role> (<pane>) · Playbook: <path or none> · Waiting on user: yes (<what>) / no. Take the role from the role stamp, launcher/pane title, or prior handoff; never guess it from cwd. (1) ## Intent & locked rulings: goal, state, verbatim user rulings/approvals with IDs, SHAs, and blockers. (2) ## Active work & monitors: open packets/PRs, unpushed commits, pending doc/status sync, and the monitor/status commands needed to re-attach. (3) ## Next three actions: exact next steps; at most two on-demand file pointers, no startup reading list. Do not start new work; finish writing the file and stop."
+        }
+      }
+    },
+    "resume_nudge": {
+      "claude": "Context rollover complete (claude). Handoff saved at /synthetic/ws/handoffs/demo-handoff.md; If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors and start from the \"Next three actions\" section of the handoff. If anything looks truncated or missing, read /synthetic/ws/handoffs/demo-handoff.md in full first.",
+      "codex": "Context rollover complete (codex). Handoff saved at /synthetic/ws/handoffs/demo-handoff.md; If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors and start from the \"Next three actions\" section of the handoff. If anything looks truncated or missing, read /synthetic/ws/handoffs/demo-handoff.md in full first.",
+      "agy": "Context rollover complete (agy). Handoff saved at /synthetic/ws/handoffs/demo-handoff.md; If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors and start from the \"Next three actions\" section of the handoff. If anything looks truncated or missing, read /synthetic/ws/handoffs/demo-handoff.md in full first."
+    },
+    "session_start": {
+      "handoff_body": "# Handoff\n\n## Next three actions\n1. Run the tests.\n2. Fix the lint.\n3. Commit.",
+      "prefix_normal": "Pitloop auto-rollover handoff loaded from `/synthetic/ws/handoffs/demo-handoff.md`. If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors and start from `## Next three actions` below; read `/synthetic/ws/handoffs/demo-handoff.md` directly if any section was omitted.\n\n",
+      "prefix_fallback": "WARNING: Pitloop auto-rollover fell back to an auto-generated stub (no handoff file was found at `/synthetic/ws/handoffs/demo-handoff.md`). Recover locked rulings from your handoff directory or STATUS.md before acting.\n\nPitloop auto-rollover handoff loaded from `/synthetic/ws/handoffs/demo-handoff.md`. If `Waiting on user` is `yes`, report state and wait; otherwise re-attach listed monitors and start from `## Next three actions` below; read `/synthetic/ws/handoffs/demo-handoff.md` directly if any section was omitted.\n\n"
+    },
+    "fallback_handoff": "# HANDOFF (auto-fallback) - demo-planner - 2000-01-01T00:00:00Z\n- Harness: claude\n- Pane: `demo-pane`\n- CWD: `/synthetic/ws`\n- Git branch: `demo-branch`\n\n## Next three actions\n1. Check `git status` and active tasks via `pitloop status`.\n2. Re-attach any active background monitors or pending reviews.\n3. Continue from the most recent locked decisions.\n",
+    "role_tokens": {
+      "work-side-demo-planner": [
+        "demo",
+        "planner"
+      ],
+      "claude-session-alpha": [
+        "alpha"
+      ],
+      "codex agy lead": [
+        "lead"
+      ],
+      "side_work_reviewer": [
+        "reviewer"
+      ],
+      "ab-cd-efg": [
+        "efg"
+      ]
+    }
+  },
+  "tokens": {
+    "codex_sessions_dirs": {
+      "none": [],
+      "primary": [
+        "~/.codex/sessions"
+      ],
+      "both": [
+        "~/.codex/sessions",
+        "~/.codex-uni/sessions"
+      ]
+    },
+    "attribute_cwd": [
+      {
+        "cwd": null,
+        "is_sidechain": false,
+        "result": [
+          null,
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": null,
+        "is_sidechain": true,
+        "result": [
+          null,
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "",
+        "is_sidechain": false,
+        "result": [
+          null,
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "",
+        "is_sidechain": true,
+        "result": [
+          null,
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/src/pkg",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/src/pkg",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones/demo-repo",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones/demo-repo",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones/demo-repo/src",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones/demo-repo/src",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones",
+        "is_sidechain": false,
+        "result": [
+          null,
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/Clones",
+        "is_sidechain": true,
+        "result": [
+          null,
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/clones/demo-repo",
+        "is_sidechain": false,
+        "result": [
+          "clones",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/clones/demo-repo",
+        "is_sidechain": true,
+        "result": [
+          "clones",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects",
+        "is_sidechain": false,
+        "result": [
+          null,
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects",
+        "is_sidechain": true,
+        "result": [
+          null,
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/other/demo-repo",
+        "is_sidechain": false,
+        "result": [
+          null,
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/other/demo-repo",
+        "is_sidechain": true,
+        "result": [
+          null,
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/projects/inner",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          null,
+          "planner"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/projects/inner",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          null,
+          "subagent"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/.claude/worktrees/demo-task",
+        "is_sidechain": false,
+        "result": [
+          "demo-repo",
+          "demo-task",
+          "executor"
+        ]
+      },
+      {
+        "cwd": "/synthetic/projects/demo-repo/.claude/worktrees/demo-task",
+        "is_sidechain": true,
+        "result": [
+          "demo-repo",
+          "demo-task",
+          "subagent"
+        ]
+      }
+    ]
+  }
+}
