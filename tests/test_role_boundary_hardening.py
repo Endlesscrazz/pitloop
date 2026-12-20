@@ -447,6 +447,115 @@ class RoleBoundaryHardeningTests(unittest.TestCase):
             with self.subTest(session=label):
                 self.assertEqual(self.write(cwd, str(self.root / handoff), env).action, "allow")
 
+    # A launch-env master role stacked on a launch-env project still may not write inside that project.
+    def test_stacked_launch_role_and_project_at_projects_root_and_shared_state_dir(self):
+        project_envs = ({"PITLOOP_PROJECT": "proj-a"}, {"OCX_PROJECT": "proj-a"})
+        role_envs = ({"PITLOOP_ROLE": "master"}, {"OCX_ROLE": "master"})
+        for cwd in (self.projects, self.projects / ".pitloop/handoffs"):
+            for project_env in project_envs:
+                # The launch-env project alone opens that project.
+                self.assert_targets(cwd, project_env, allowed=("projects/proj-a/f.py", "projects/.pitloop/h.md"),
+                                    denied=())
+                for role_env in role_envs:
+                    # Adding the launch-env master role closes the project but keeps shared state open.
+                    self.assert_targets(cwd, {**project_env, **role_env}, allowed=("projects/.pitloop/h.md",),
+                                        denied=("projects/proj-a/f.py",))
+
+    # A launch-env master role limits a cwd that is neither a master directory nor under projects.
+    def test_launch_master_role_alone_outside_master_dirs_and_projects(self):
+        rb = replace(self.spec.role_boundaries, master_dirs=("hub",))
+        self.spec = replace(self.spec, role_boundaries=rb)
+        # The workspace root is not a master directory here, and its parent is outside the workspace.
+        for cwd in (self.root, self.root.parent):
+            for env in ({"PITLOOP_ROLE": "master"}, {"OCX_ROLE": "master"}):
+                self.assert_targets(cwd, env, allowed=(), denied=("projects/proj-a/f.py",))
+            for env in ({}, {"PITLOOP_ROLE": "executor"}, {"OCX_ROLE": "executor"}):
+                self.assert_targets(cwd, env, allowed=("projects/proj-a/f.py",), denied=())
+
+    def gate_payloads(self, tagged):
+        text = "[ESCALATION] decide" if tagged else "need a decision"
+        return {"SendMessage": self.payload("claude", "SendMessage", {"to": "master", "message": text}),
+                "herdr": self.payload("claude", "Bash", {"command": f'herdr agent prompt w9:pA "{text}"'})}
+
+    def assert_conflict_denial(self, result, suffix):
+        self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+        self.assertIn("Launch environment conflict", result.reason)
+        self.assertIn("PITLOOP_" + suffix, result.reason)
+        self.assertIn("OCX_" + suffix, result.reason)
+        self.assertNotIn("hidden-value", result.reason)
+        self.assertNotIn("hidden-value", str(format_guardrail_response(result, "claude")))
+
+    # A disagreeing launch pair matters to the escalation gate only when role boundaries are on.
+    def test_disagreeing_launch_pair_with_role_boundaries_off_and_on(self):
+        off = replace(self.gate, role_boundaries=replace(self.spec.role_boundaries, enabled=False))
+        for suffix in ("ROLE", "PROJECT"):
+            env = {"PITLOOP_" + suffix: "first-hidden-value", "OCX_" + suffix: "second-hidden-value"}
+            # Role boundaries off: the pair is not read, so no outcome changes.
+            for cwd in (self.root, self.projects / "proj-a"):
+                with self.subTest(suffix=suffix, boundaries="off", cwd=str(cwd)):
+                    self.assertEqual(_sender_role(cwd, off.role_boundaries, env), "other")
+            for kind, payload in self.gate_payloads(tagged=True).items():
+                with self.subTest(suffix=suffix, boundaries="off", kind=kind, tagged=True):
+                    plain = evaluate_guardrails(payload, harness="claude", cwd=str(self.root), spec=off, env={})
+                    result = evaluate_guardrails(payload, harness="claude", cwd=str(self.root), spec=off, env=env)
+                    self.assertEqual(plain.action, "allow")
+                    self.assertEqual(result.action, "allow")
+            for kind, payload in self.gate_payloads(tagged=False).items():
+                with self.subTest(suffix=suffix, boundaries="off", kind=kind, tagged=False):
+                    plain = evaluate_guardrails(payload, harness="claude", cwd=str(self.root), spec=off, env={})
+                    result = evaluate_guardrails(payload, harness="claude", cwd=str(self.root), spec=off, env=env)
+                    self.assertEqual((result.action, result.rule, result.reason),
+                                     (plain.action, plain.rule, plain.reason))
+                    self.assertEqual((result.action, result.rule), ("deny", "escalation_gate"))
+                    self.assertIn("required escalation tag", result.reason)
+                    self.assertNotIn("Launch environment conflict", result.reason)
+            # Role boundaries on: the same pair fails closed on both message paths.
+            for kind, payload in self.gate_payloads(tagged=True).items():
+                with self.subTest(suffix=suffix, boundaries="on", kind=kind):
+                    result = evaluate_guardrails(payload, harness="claude", cwd=str(self.root),
+                                                 spec=self.gate, env=env)
+                    self.assert_conflict_denial(result, suffix)
+
+    # With role boundaries on, a disagreeing launch pair fails closed only where the gate checks the sender.
+    def test_escalation_gate_scope_on_disagreeing_launch_pair(self):
+        gate = self.gate.escalation_gate
+        disabled = replace(self.gate, escalation_gate=replace(gate, enabled=False))
+        message_only = replace(self.gate, escalation_gate=replace(
+            gate, shell_target_pattern="", master_blocked_target_pattern=""))
+        shell_only = replace(self.gate, escalation_gate=replace(gate, master_blocked_target_pattern=""))
+        blocked_only = replace(self.gate, escalation_gate=replace(gate, shell_target_pattern=""))
+        payloads = self.gate_payloads(tagged=True)
+        for suffix in ("ROLE", "PROJECT"):
+            env = {"PITLOOP_" + suffix: "first-hidden-value", "OCX_" + suffix: "second-hidden-value"}
+
+            def check(spec, kind):
+                return evaluate_guardrails(payloads[kind], harness="claude", cwd=str(self.root), spec=spec, env=env)
+
+            # Whatever the gate setting, a file write fails closed on the role-boundary check.
+            for label, spec in (("disabled", disabled), ("message only", message_only),
+                                ("shell target pattern", shell_only), ("master blocked pattern", blocked_only)):
+                with self.subTest(suffix=suffix, gate=label, kind="write"):
+                    result = evaluate_guardrails(self.payload("claude", "Write", {"file_path": self.target("handoff")}),
+                                                 harness="claude", cwd=str(self.root), spec=spec, env=env)
+                    self.assertEqual((result.action, result.rule), ("deny", "role_boundary"))
+                    self.assertIn("PITLOOP_" + suffix, result.reason)
+                    self.assertNotIn("hidden-value", result.reason)
+
+            # Gate disabled: the sender is never checked, so neither path is denied.
+            for kind in ("SendMessage", "herdr"):
+                with self.subTest(suffix=suffix, gate="disabled", kind=kind):
+                    self.assertEqual(check(disabled, kind).action, "allow")
+            # Gate enabled with no shell patterns: messages fail closed, herdr is not checked.
+            with self.subTest(suffix=suffix, gate="message only", kind="SendMessage"):
+                self.assert_conflict_denial(check(message_only, "SendMessage"), suffix)
+            with self.subTest(suffix=suffix, gate="message only", kind="herdr"):
+                self.assertEqual(check(message_only, "herdr").action, "allow")
+            # Gate enabled with either shell pattern: both paths fail closed.
+            for label, spec in (("shell target pattern", shell_only), ("master blocked pattern", blocked_only)):
+                for kind in ("SendMessage", "herdr"):
+                    with self.subTest(suffix=suffix, gate=label, kind=kind):
+                        self.assert_conflict_denial(check(spec, kind), suffix)
+
 
 if __name__ == "__main__":
     unittest.main()
