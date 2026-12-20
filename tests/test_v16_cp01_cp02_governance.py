@@ -267,7 +267,7 @@ class _CliReviewCase(IsolatedTestCase):
         self.git("checkout", "-b", contract.branch)
         self.change("value = 1\n")
         self.responses, self.calls = [], []
-        env = patch.dict(os.environ, {"OCX_AUTO_MW": "0"})
+        env = patch.dict(os.environ, {"OCX_AUTO_MW": "0", "PITLOOP_AUTO_MW": "0"})
         env.start()
         self.addCleanup(env.stop)
         critic = patch("ocx.cli.run_critic_review", side_effect=self.critic)

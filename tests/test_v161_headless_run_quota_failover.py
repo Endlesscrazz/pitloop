@@ -16,7 +16,6 @@ from __future__ import annotations
 import ast
 import contextlib
 import importlib.util
-import inspect
 import io
 import json
 import os
@@ -217,6 +216,38 @@ class HeadlessCase(base.CooldownCase):
 
 
 class ReactiveSwitchTests(HeadlessCase):
+    def no_vendor_words(self, text: str, where: str) -> None:
+        for word in FORBIDDEN_VENDOR_WORDS:
+            self.assertIsNone(re.search(rf"\b{re.escape(word)}\b", text.lower()), (where, word))
+
+    def test_the_reactive_switch_writes_no_vendor_names_in_any_text_it_emits(self) -> None:
+        self.two_worker_task("novendor")
+        code, out, err = self.run_wait("novendor")
+        self.assertEqual(code, 0, err)
+        switch_lines = [line for line in err.splitlines() if "executor switch" in line]
+        self.assertEqual(len(switch_lines), 1, err)
+        audit = [reason for (reason,) in self.rows(
+            "SELECT reason FROM task_events WHERE task_id = ? AND source = 'run:failover'", ("novendor",))]
+        self.assertEqual(len(audit), 1, audit)
+        self.assertIn("reactive post-exit quota switch: tool-a -> tool-b", audit[0])
+        failover = json.loads(out)["failover"]
+        emitted = "\n".join([*switch_lines, *audit, json.dumps(failover)])
+        self.no_vendor_words(emitted, "reactive switch output")
+        # The audit-row writer itself, fed a synthetic switch, names only what it is given.
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            task = types.SimpleNamespace(project="repo", task_id="novendor")
+            cli._record_reactive_failover_event(conn, task, {
+                "from_executor": "tool-a", "to_executor": "tool-b", "family": "fam-a",
+                "reason": "quota_exceeded", "source": "automatic", "mode": "config", "expires_at": "2099-01-01",
+            })
+            reason = conn.execute(
+                "SELECT reason FROM task_events WHERE task_id = 'novendor' ORDER BY event_id DESC LIMIT 1",
+            ).fetchone()[0]
+        self.assertEqual(
+            reason, "reactive post-exit quota switch: tool-a -> tool-b "
+                    "(family=fam-a reason=quota_exceeded source=automatic mode=config expires_at=2099-01-01)")
+        self.no_vendor_words(reason, "audit row")
+
     def test_quota_tail_on_stderr_switches_to_the_next_tool_in_the_same_worktree(self) -> None:
         self.two_worker_task("sw-err")
         code, out, err = self.run_wait("sw-err")
@@ -868,9 +899,28 @@ class ChainHelperTests(HeadlessCase):
                 "tool-a", self.cfg, self.inspection(), self.args(), registry=self.registry, mode=pinned,
             )
             self.assertEqual(mode, pinned)
-        source = inspect.getsource(cli._build_loop_callbacks)
-        self.assertIn("_resolve_failover_chain(", source)
-        self.assertNotIn("derive_failover_chain(", source)
+
+    def test_the_loop_callbacks_resolve_their_chain_through_the_one_rule_with_the_pinned_mode(self) -> None:
+        envelope = types.SimpleNamespace(
+            repo_root=str(self.repo), project="repo", wave_branch="wave/loop", base_sha="0" * 40,
+            hook_set_hash="hooks-v1", isolation="auto", goal_id="g1", wall_clock_sec=600.0,
+            worker_watchdog_sec=0.0, failover_executors=(),
+        )
+        arguments = cli.argparse.Namespace(config_path=self.config, db=self.db, state_out=self.state)
+        for pinned in ("config", "derived"):
+            with self.subTest(pinned=pinned), TaskStateMachine(self.db, self.state) as machine:
+                callbacks = cli._build_loop_callbacks(machine, envelope, arguments, failover_mode=pinned)
+                self.assertEqual(callbacks["failover_mode"], pinned)
+                with mock.patch.object(cli, "_resolve_failover_chain", wraps=cli._resolve_failover_chain) as rule:
+                    chain = callbacks["failover_chain_fn"]("tool-a")
+                self.assertEqual(rule.call_count, 1)
+                self.assertEqual(rule.call_args.args[0], "tool-a")
+                self.assertEqual(rule.call_args.kwargs["mode"], pinned)
+                expected_mode, expected_chain = cli._resolve_failover_chain(
+                    "tool-a", self.cfg, self.inspection(), self.args(), registry=self.registry, mode=pinned,
+                )
+                self.assertEqual(expected_mode, pinned)
+                self.assertEqual(tuple(chain), expected_chain)
 
     def test_replacement_excludes_tried_and_cooling_families(self) -> None:
         cooling = {"fam-a": mock.Mock()}
@@ -889,11 +939,36 @@ class ChainHelperTests(HeadlessCase):
         )
         self.assertIsNone(chosen)
 
-    def test_the_pre_launch_skip_and_the_reactive_switch_share_the_one_helper(self) -> None:
-        run_source = inspect.getsource(cli._run)
-        self.assertGreaterEqual(run_source.count("_select_run_failover_replacement("), 2)
-        self.assertNotIn("derive_failover_chain(", run_source)
-        self.assertNotIn("select_healthy_failover(", run_source)
+    def spied_run(self, task_id: str) -> tuple[Any, Any, Any, dict[str, Any]]:
+        """Run the task headless; return the replacement helper, chain rule and picker spies plus the JSON."""
+        with mock.patch.object(cli, "_select_run_failover_replacement",
+                               wraps=cli._select_run_failover_replacement) as helper, \
+                mock.patch.object(cli, "_resolve_failover_chain", wraps=cli._resolve_failover_chain) as rule, \
+                mock.patch.object(cli, "select_healthy_failover", wraps=cli.select_healthy_failover) as picker:
+            code, out, err = self.run_wait(task_id)
+        self.assertEqual(code, 0, err)
+        return helper, rule, picker, json.loads(out)
+
+    def test_the_pre_launch_skip_goes_through_the_one_helper(self) -> None:
+        self.mark("tool-a")
+        self.cut("share-pre", "tool-a")
+        self.behave("tool-b", {"commit": ["src/second.py", "VALUE = 2\n"], "stdout": "done\n"})
+        helper, rule, picker, data = self.spied_run("share-pre")
+        self.assertEqual((self.count("tool-a"), self.count("tool-b")), (0, 1))
+        self.assertEqual(data["failover"]["source"], "manual")
+        self.assertEqual(data["failover"]["to_executor"], "tool-b")
+        # Every chain build and every healthy pick happened inside the one helper: one call each.
+        self.assertEqual((helper.call_count, rule.call_count, picker.call_count), (1, 1, 1))
+        self.assertEqual(helper.call_args.args[0], "tool-a")
+
+    def test_the_reactive_switch_goes_through_the_one_helper(self) -> None:
+        self.two_worker_task("share-react")
+        helper, rule, picker, data = self.spied_run("share-react")
+        self.assertEqual((self.count("tool-a"), self.count("tool-b")), (1, 1))
+        self.assertEqual(data["failover"]["source"], "automatic")
+        self.assertEqual(data["failover"]["to_executor"], "tool-b")
+        self.assertEqual((helper.call_count, rule.call_count, picker.call_count), (1, 1, 1))
+        self.assertEqual(helper.call_args.args[0], "tool-a")
 
 
 
@@ -1958,16 +2033,10 @@ class PublicHygieneTests(unittest.TestCase):
             ))
         return "\n".join(pieces)
 
-    def test_added_source_carries_no_vendor_names(self) -> None:
-        pieces = [
-            inspect.getsource(obj) for obj in (
-                cli._resolve_failover_chain, cli._select_run_failover_replacement, cli._record_reactive_failover_event,
-            )
-        ]
+    def test_added_lines_carry_no_vendor_names(self) -> None:
         added = self.added_lines()
         if added is not None:
-            pieces.append(added)
-        self.no_vendor_words("\n".join(pieces), "added source")
+            self.no_vendor_words(added, "added source")
 
     def test_added_lines_pass_the_commit_message_hygiene_script_with_an_isolated_config(self) -> None:
         added = self.added_lines()

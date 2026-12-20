@@ -473,6 +473,8 @@ class GitCliBase(unittest.TestCase):
             **GIT_ENV, **clean_env(),
             "OCX_AUTO_MW": "0", "OCX_DISABLE_AUTO_SYNC": "1",
             "OCX_CONFIG_PATH": str(self.root / "no-such-config.json"),  # implicit config has no scope settings
+            "PITLOOP_AUTO_MW": "0", "PITLOOP_DISABLE_AUTO_SYNC": "1",
+            "PITLOOP_CONFIG_PATH": str(self.root / "no-such-config.json"),
         })
         env.start()
         self.addCleanup(env.stop)
