@@ -84,7 +84,7 @@ Parallel coding agents fail in predictable ways. Pitloop blocks these in plain P
 | **Portable profiles** | Your tools, model tiers and rules live in a profile you can adopt, sync and fully undo. See [profiles](docs/PROFILES.md). |
 | **Zero runtime dependencies** | Python 3.11+ standard library and SQLite only. It runs on macOS and Linux, and on Windows through WSL2. |
 
-Pitloop works in any terminal. Ghostty and Herdr are optional. Backends include `subprocess` (headless), `inplace`, `tmux` and `container`.
+Pitloop works in any terminal. Terminal multiplexers and workspace managers are optional. Backends include `subprocess` (headless), `inplace`, `tmux` and `container`.
 
 ## Honest status and evidence boundary
 
