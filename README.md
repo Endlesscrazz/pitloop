@@ -60,7 +60,7 @@ Run `pitloop init` once per machine. After that, each task follows five commands
 
 | Step | Command | What happens |
 |---|---|---|
-| 1 | `pitloop cut <task> --repo . --project <name> --goal "..." --tier 2 --allow <path>` | Makes a worktree, a branch named `pitloop/<task>` and the task contract. |
+| 1 | `pitloop cut <task> --repo . --project <name> --goal "..." --tier 2 --allow <path> --acceptance "<test-command>"` | Makes a worktree, a branch named `pitloop/<task>` and the task contract. |
 | 2 | `pitloop run <task> --project <name>` | Starts your coding agent in that worktree. You can also work there by hand. |
 | 3 | `pitloop verify <task> --project <name>` | Stage 1. Runs deterministic checks on the committed diff. |
 | 4 | `pitloop review <task> --project <name>` | Stage 2. A reviewer from another provider reads the diff. |
@@ -97,10 +97,10 @@ Pitloop works in any terminal. Terminal multiplexers and workspace managers are 
 Run the hermetic Python suite in a clean temporary home. It never touches your live ledger. The test count changes with each commit, so run it to get the current number.
 
 ```bash
-TMPD=$(mktemp -d)
-PYTHONPATH=src HOME="$TMPD/home" XDG_DATA_HOME="$TMPD/xdg" XDG_CONFIG_HOME="$TMPD/cfg" \
-  PITLOOP_DB_PATH="$TMPD/pitloop.db" PITLOOP_STATE_PATH="$TMPD/state.json" \
-  PITLOOP_MODELS_PATH="$TMPD/models.toml" \
+TMPD=$(mktemp -d /tmp/pitloop-test.XXXXXX)
+mkdir -p "$TMPD/home" "$TMPD/tmp"
+env -i PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+  HOME="$TMPD/home" TMPDIR="$TMPD/tmp" PYTHONPATH=src PYTHONNOUSERSITE=1 \
   python3 -B -m unittest discover -s tests -p 'test_*.py'
 rm -rf "$TMPD"
 ```
