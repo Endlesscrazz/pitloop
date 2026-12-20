@@ -316,6 +316,14 @@ class HarnessDoctorCanonicalOptInTests(unittest.TestCase):
         self.assertTrue([c for c in report["checks"] if c["harness"] == "canonical"][0]["passed"])
         self.assertFalse(report["harnesses"]["codex"]["instructions_ok"])
 
+    def test_workflow_canonical_dir_expands_environment_variables(self):
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\ncanonical_dir = "${HOME}/rules"\n', encoding="utf-8")
+        report = self.doctor()
+        canonical_check = [c for c in report["checks"] if c["harness"] == "canonical"][0]
+        self.assertIn(str(self.home / "rules" / "AGENTS.md"), canonical_check["detail"])
+        self.assertNotIn("${HOME}", canonical_check["detail"])
+
     def test_explicit_agents_dir_keeps_strict_checks(self):
         report = self.doctor(agents_dir=self.base / "explicit-missing")
         self.assertFalse([c for c in report["checks"] if c["harness"] == "canonical"][0]["passed"])

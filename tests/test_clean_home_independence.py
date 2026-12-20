@@ -65,7 +65,7 @@ def scan_for_terms(base: Path, roots: tuple[str, ...], terms: list[str],
         if not top.is_dir():
             continue
         for current, dirs, files in os.walk(top):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info"))
             for name in sorted(files):
                 path = Path(current) / name
                 if path.relative_to(base).as_posix() in exempt:
@@ -151,7 +151,14 @@ class CouplingGuardLocal(unittest.TestCase):
     def test_src_and_mod_hold_no_denylisted_terms(self):
         configured = os.environ.get(DENYLIST_ENV, "").strip()
         if not configured:
-            self.skipTest(f"{DENYLIST_ENV} is not set; public CI runs the synthetic self-test only")
+            # Public CI: prove the real scan roots are walked, using a term that matches nothing.
+            sentinel = "synthetic-" + "sentinel-" + "q7zx"
+            scanned, hits = scan_for_terms(ROOT, SCAN_ROOTS, [sentinel])
+            print(f"coupling guard: {DENYLIST_ENV} is not set, so public CI runs the synthetic self-test only; "
+                  f"{scanned} file(s) under src/ and mod/ scanned against a synthetic sentinel", file=sys.stderr)
+            self.assertGreater(scanned, 0)
+            self.assertEqual(hits, [])
+            return
         denylist = Path(configured).expanduser()
         self.assertTrue(denylist.is_file(), f"{DENYLIST_ENV} does not name a readable file")
         count, scanned, hits = run_coupling_guard(ROOT, denylist)
@@ -173,8 +180,7 @@ class DayOneCleanHomeTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         git = shutil.which("git")
-        if git is None:
-            self.skipTest("git is not installed")
+        self.assertIsNotNone(git, "git must be installed")
         (self.bin / "git").symlink_to(git)
         (self.bin / "python3").symlink_to(sys.executable)
         path_dirs = [str(self.bin)] + [d for d in ("/usr/bin", "/bin") if not Path(d, "herdr").exists()]

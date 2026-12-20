@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -204,7 +205,7 @@ def check_architecture_sync(
     if north_star_path is not None:
         expected_ns = Path(north_star_path)
     elif arch_sync.north_star_path.strip():
-        expected_ns = root / Path(arch_sync.north_star_path.strip()).expanduser()
+        expected_ns = root / Path(os.path.expandvars(arch_sync.north_star_path.strip())).expanduser()
     else:
         expected_ns = None
     ns_path: Path | None = None

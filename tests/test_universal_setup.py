@@ -589,6 +589,19 @@ class HarnessSyncOptInTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["agents_dir"], str(canonical))
 
+    def test_workflow_canonical_dir_expands_environment_variables(self):
+        from ocx.harness_sync import sync_harnesses
+
+        canonical = self._canonical(self.home / "rules")
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\ncanonical_dir = "${HOME}/rules"\n', encoding="utf-8")
+        result = sync_harnesses(home_dir=self.home, harnesses=("codex",), dry_run=True)
+        self.assertEqual(result["agents_dir"], str(canonical))
+        code, out, err = self._cli("harness-sync", "--home-dir", str(self.home), "--harnesses", "codex",
+                                   "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["agents_dir"], str(canonical))
+
     def test_explicit_agents_dir_wins_over_workflow_setting(self):
         from ocx.harness_sync import sync_harnesses
 

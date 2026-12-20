@@ -974,6 +974,18 @@ class WorkflowPolicyNeutralDefaultsTests(unittest.TestCase):
             self.assertIn(("unlisted_in_north_star", "clone-repo"), kinds)
             self.assertNotIn(("unlisted_in_north_star", "top-repo"), kinds)
 
+    def test_arch_sync_north_star_path_expands_environment_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            self._layout(ws)
+            ns = ws / "hub" / "NORTH-STAR.md"
+            ns.write_text("# North Star\n- top-repo\n", encoding="utf-8")
+            self._workflow('[arch_sync]\nnorth_star_path = "${WORKSPACE_ROOT}/hub/NORTH-STAR.md"\n')
+            with mock.patch.dict(os.environ, {"WORKSPACE_ROOT": str(ws)}):
+                report = check_architecture_sync(ws)
+            self.assertEqual(report.north_star_path, str(ns))
+            self.assertNotIn("missing_north_star", {f.kind for f in report.findings})
+
     def test_arch_sync_custom_status_filename_and_cli_wiring(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)

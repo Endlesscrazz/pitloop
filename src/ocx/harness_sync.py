@@ -554,7 +554,7 @@ def sync_harnesses(
                 "No canonical agents directory is configured. Pass --agents-dir, "
                 "or set [skills].canonical_dir in workflow.toml."
             )
-        agents_dir = Path(configured)
+        agents_dir = Path(os.path.expandvars(configured))
     canonical_dir = Path(os.path.abspath(os.path.expanduser(str(agents_dir))))
     agents_md = canonical_dir / "AGENTS.md"
     if not agents_md.is_file():

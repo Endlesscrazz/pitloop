@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -576,7 +577,7 @@ def discover_skills(
         from .config import load_workflow_policy
 
         configured = load_workflow_policy().skills.global_dir.strip()
-        global_dir = Path(configured).expanduser() if configured else None
+        global_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
 
     ancestors = _active_tree_ancestors(start, home)
 

@@ -448,7 +448,7 @@ def run_harness_doctor(
         from .config import load_workflow_policy
 
         configured = load_workflow_policy().skills.canonical_dir.strip()
-        agents_dir = Path(configured) if configured else None
+        agents_dir = Path(os.path.expandvars(configured)) if configured else None
     canonical_configured = agents_dir is not None
     canonical_dir = (
         Path(os.path.abspath(os.path.expanduser(str(agents_dir))))

@@ -546,6 +546,14 @@ class GlobalSkillsOptInTests(unittest.TestCase):
         self.assertEqual(sorted((e.name, e.scope) for e in entries),
                          [("home-skill", "global"), ("repo-skill", "repo")])
 
+    def test_workflow_global_dir_expands_environment_variables(self) -> None:
+        self._home_skill()
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "${HOME}/.agents/skills"\n', encoding="utf-8")
+        entries = discover_skills(cwd=self.repo)
+        self.assertEqual(sorted((e.name, e.scope) for e in entries),
+                         [("home-skill", "global"), ("repo-skill", "repo")])
+
     def test_explicit_argument_wins_over_workflow_setting(self) -> None:
         self._home_skill()
         (self.config_dir / "workflow.toml").write_text(
@@ -574,6 +582,9 @@ class GlobalSkillsOptInTests(unittest.TestCase):
         self.assertEqual(run(), [])
         (self.config_dir / "workflow.toml").write_text(
             '[skills]\nglobal_dir = "~/.agents/skills"\n', encoding="utf-8")
+        self.assertEqual(run(), ["home-skill"])
+        (self.config_dir / "workflow.toml").write_text(
+            '[skills]\nglobal_dir = "${HOME}/.agents/skills"\n', encoding="utf-8")
         self.assertEqual(run(), ["home-skill"])
 
 

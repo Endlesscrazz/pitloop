@@ -7634,7 +7634,7 @@ def _skill_match(arguments: argparse.Namespace) -> int:
         from .config import load_workflow_policy
 
         configured = load_workflow_policy().skills.global_dir.strip()
-        global_skills = Path(configured).expanduser() if configured else None
+        global_skills = Path(os.path.expandvars(configured)).expanduser() if configured else None
     matches = match_skills(
         arguments.task,
         cwd=arguments.cwd,
@@ -8726,7 +8726,7 @@ def _harness_sync(arguments: argparse.Namespace) -> int:
     agents_dir = arguments.agents_dir
     if agents_dir is None:
         configured = load_workflow_policy().skills.canonical_dir.strip()
-        agents_dir = Path(configured).expanduser() if configured else None
+        agents_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
     result = sync_harnesses(
         home_dir=arguments.home_dir,
         agents_dir=agents_dir,
@@ -8784,7 +8784,7 @@ def _doctor(arguments: argparse.Namespace) -> int:
     agents_dir = arguments.agents_dir
     if agents_dir is None:
         configured = load_workflow_policy().skills.canonical_dir.strip()
-        agents_dir = Path(configured).expanduser() if configured else None
+        agents_dir = Path(os.path.expandvars(configured)).expanduser() if configured else None
     report = run_harness_doctor(
         home_dir=arguments.home_dir,
         agents_dir=agents_dir,
