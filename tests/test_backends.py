@@ -851,6 +851,17 @@ class TmuxBackendTests(unittest.TestCase):
         self.assertEqual(select_backend("tmux", tmux_backend=self.backend()).name, "tmux")
 
 
+
+class InPlaceBackendDocTests(unittest.TestCase):
+    def test_docstring_names_no_terminal_application(self):
+        from ocx.backends import InPlaceBackend
+
+        self.assertEqual(
+            InPlaceBackend.__doc__,
+            "Run the harness interactively inside the current terminal window (zero new windows).",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

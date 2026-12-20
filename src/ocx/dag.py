@@ -618,10 +618,12 @@ def run_wave_merge_queue(
         _write_checks_atomic(checks_sidecar, accumulated_checks)
         merged_ids.append(task_id)
         if conn is not None:
+            from .config import load_workflow_policy
+
             quoted_wt = shlex.quote(str(queue_wt))
             record_autonomous_decision(
                 conn,
-                actor="master-planner",
+                actor=load_workflow_policy().topology.default_actor,
                 tier="tier_b",
                 category="wave_merge",
                 project=project,

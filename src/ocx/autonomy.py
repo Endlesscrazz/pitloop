@@ -150,7 +150,7 @@ def record_autonomous_decision(
 def record_human_escalation(
     conn: sqlite3.Connection,
     *,
-    actor: str = "master-planner",
+    actor: str | None = None,
     category: str = "architecture",
     project: str | None = None,
     task_id: str | None = None,
@@ -167,6 +167,10 @@ def record_human_escalation(
         raise ValueError("Tier C escalations must supply both option_a and option_b")
     if not recommended.strip():
         raise ValueError("Tier C escalations must name a recommended option")
+    if actor is None:
+        from .config import load_workflow_policy
+
+        actor = load_workflow_policy().topology.default_actor
 
     _ensure_tables(conn)
     ts = now_iso or _now_iso()
@@ -368,8 +372,14 @@ def render_catchup_text(brief: CatchupBrief) -> str:
     return "\n".join(lines)
 
 
-def render_catchup_html(brief: CatchupBrief) -> str:
+def render_catchup_html(brief: CatchupBrief, *, recommendation_label: str | None = None) -> str:
+    """Render the catch-up brief as HTML; the label comes from workflow.toml when not given."""
     esc = html.escape
+    if recommendation_label is None:
+        from .config import load_workflow_policy
+
+        recommendation_label = load_workflow_policy().topology.recommendation_label
+    label = esc(recommendation_label)
     cards: list[str] = []
     for item in brief.needs_your_call:
         cards.append(
@@ -377,7 +387,7 @@ def render_catchup_html(brief: CatchupBrief) -> str:
             f"<div class=\"meta\">#{item.decision_id} · {esc(item.category.upper())} · {esc(item.project or 'portfolio')}{('/' + esc(item.task_id)) if item.task_id else ''}</div>"
             f"<div class=\"title\">{esc(item.summary)}</div>"
             f"<div class=\"opts\"><span><strong>A:</strong> {esc(item.option_a or '')}</span><span><strong>B:</strong> {esc(item.option_b or '')}</span></div>"
-            f"<div class=\"rec\">Master Planner recommends: <code>{esc(item.recommended or '')}</code> · Resolve: <code>pitloop decision resolve --id {item.decision_id} --choice A</code></div>"
+            f"<div class=\"rec\">{label}: <code>{esc(item.recommended or '')}</code> · Resolve: <code>pitloop decision resolve --id {item.decision_id} --choice A</code></div>"
             f"</div>"
         )
     for btask in brief.blocked_tasks:

@@ -1,4 +1,7 @@
-"""Idempotent compiler from canonical ~/.agents/ contract into harness configs."""
+"""Idempotent compiler from a canonical agents directory into harness configs.
+
+The canonical directory is opt-in: pass it, or set `[skills].canonical_dir` in workflow.toml.
+"""
 
 from __future__ import annotations
 
@@ -512,7 +515,7 @@ def _has_write_guard(entries: list[Any], tool: str, *, canonical_gd: Path, canon
 
 
 def discover_canonical_mcp_servers(agents_dir: Path, gemini_config_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load canonical MCP specs from ~/.agents/mcp.json or existing gemini mcp_config.json."""
+    """Load canonical MCP specs from <agents_dir>/mcp.json or existing gemini mcp_config.json."""
     agents_dir = Path(os.path.abspath(os.path.expanduser(str(agents_dir))))
     gemini_config_dir = Path(os.path.abspath(os.path.expanduser(str(gemini_config_dir))))
     if (agents_dir / "mcp.json").exists():
@@ -536,9 +539,23 @@ def sync_harnesses(
     python_bin: str = "/usr/bin/python3",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Compile canonical ~/.agents/ instructions, skills, guardrails, hooks, and MCP servers."""
+    """Compile canonical instructions, skills, guardrails, hooks, and MCP servers into each harness.
+
+    Without `agents_dir`, the canonical directory comes from workflow.toml `[skills].canonical_dir`;
+    when that is empty too, this raises ValueError instead of guessing a home-directory path.
+    """
     home = Path(os.path.abspath(os.path.expanduser(str(Path.home() if home_dir is None else home_dir))))
-    canonical_dir = Path(os.path.abspath(os.path.expanduser(str(home / ".agents" if agents_dir is None else agents_dir))))
+    if agents_dir is None:
+        from .config import load_workflow_policy
+
+        configured = load_workflow_policy().skills.canonical_dir.strip()
+        if not configured:
+            raise ValueError(
+                "No canonical agents directory is configured. Pass --agents-dir, "
+                "or set [skills].canonical_dir in workflow.toml."
+            )
+        agents_dir = Path(configured)
+    canonical_dir = Path(os.path.abspath(os.path.expanduser(str(agents_dir))))
     agents_md = canonical_dir / "AGENTS.md"
     if not agents_md.is_file():
         raise FileNotFoundError(f"Canonical AGENTS.md not found at {agents_md}")

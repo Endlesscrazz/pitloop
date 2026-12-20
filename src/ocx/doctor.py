@@ -437,17 +437,32 @@ def run_harness_doctor(
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
-    """Audit instruction links, executable tool/stop hooks, Herdr state, MCP drift, and live probes."""
+    """Audit instruction links, executable tool/stop hooks, Herdr state, MCP drift, and live probes.
+
+    Without `agents_dir`, the canonical directory comes from workflow.toml `[skills].canonical_dir`.
+    When neither is set, canonical sync is an unconfigured opt-in: the canonical, instruction, skill,
+    and MCP parity checks pass with a note, and the per-harness hook checks still run.
+    """
     home = Path(os.path.abspath(os.path.expanduser(str(Path.home() if home_dir is None else home_dir))))
-    canonical_dir = Path(os.path.abspath(os.path.expanduser(str(home / ".agents" if agents_dir is None else agents_dir))))
+    if agents_dir is None:
+        from .config import load_workflow_policy
+
+        configured = load_workflow_policy().skills.canonical_dir.strip()
+        agents_dir = Path(configured) if configured else None
+    canonical_configured = agents_dir is not None
+    canonical_dir = (
+        Path(os.path.abspath(os.path.expanduser(str(agents_dir))))
+        if agents_dir is not None
+        else home / ".pitloop-unconfigured-canonical"
+    )
     agents_md = canonical_dir / "AGENTS.md"
     guardrail_script = canonical_dir / "hooks" / "guardrail_dispatch.py"
-    canon_skills = list_canonical_skill_dirs(canonical_dir)
+    canon_skills = list_canonical_skill_dirs(canonical_dir) if canonical_configured else []
 
     canonical_mcp: dict[str, dict[str, Any]] = {}
     canon_mcp_file = canonical_dir / "mcp.json"
     canon_mcp_valid = True
-    if canon_mcp_file.is_file():
+    if canonical_configured and canon_mcp_file.is_file():
         cm_doc, canon_mcp_valid = _try_load_json_dict(canon_mcp_file)
         if canon_mcp_valid and isinstance(cm_doc.get("mcpServers"), dict):
             canonical_mcp = {k: dict(v) for k, v in cm_doc["mcpServers"].items() if isinstance(v, dict)}
@@ -456,16 +471,24 @@ def run_harness_doctor(
     per_harness: dict[str, dict[str, Any]] = {}
     herdr_installed = which_fn("herdr") is not None
 
-    canonical_ok = (
-        agents_md.is_file()
-        and bool(agents_md.read_text(encoding="utf-8", errors="replace").strip())
-        and canon_mcp_valid
-    )
+    if canonical_configured:
+        canonical_ok = (
+            agents_md.is_file()
+            and bool(agents_md.read_text(encoding="utf-8", errors="replace").strip())
+            and canon_mcp_valid
+        )
+        canonical_detail = str(agents_md) if canonical_ok else f"Missing/empty {agents_md} or invalid mcp.json"
+    else:
+        canonical_ok = True
+        canonical_detail = (
+            "Canonical agents sync is opt-in and not configured; pass --agents-dir "
+            "or set [skills].canonical_dir in workflow.toml to check it"
+        )
     checks.append({
         "harness": "canonical",
         "check": "agents_md",
         "passed": canonical_ok,
-        "detail": str(agents_md) if canonical_ok else f"Missing/empty {agents_md} or invalid mcp.json",
+        "detail": canonical_detail,
     })
 
     bad_git_cmd = "git " + "reset --" + "hard"
@@ -526,6 +549,8 @@ def run_harness_doctor(
             mcp_map = gmcp.get("mcpServers") if (gm_valid and isinstance(gmcp.get("mcpServers"), dict)) else {}
             mcp_cfg_valid = gm_valid
 
+        if not canonical_configured:
+            inst_ok = True
         if not canon_skills:
             skills_ok = True
         elif h in ("claude", "codex", "gemini"):
@@ -656,7 +681,8 @@ def run_harness_doctor(
         checks.extend([
             {"harness": h, "check": "instructions", "passed": inst_ok, "detail": str(md_path)},
             {"harness": h, "check": "skills", "passed": skills_ok,
-             "detail": f"{len(canon_skills)} canonical skill(s) required from {canonical_dir / 'skills'}"},
+             "detail": (f"{len(canon_skills)} canonical skill(s) required from {canonical_dir / 'skills'}"
+                        if canonical_configured else "canonical skills sync not configured (opt-in)")},
             {"harness": h, "check": "hooks", "passed": hooks_ok,
              "detail": "BeforeTool shell+write & AfterAgent" if h == "gemini" else "PreToolUse shell+write & Stop"},
             {"harness": h, "check": "herdr", "passed": herdr_ok, "detail": "herdr state integration"},
