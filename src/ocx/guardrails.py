@@ -586,14 +586,15 @@ def _conflict_reason(exc: config.SettingConflictError, check: str) -> str:
 
 def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec,
                    env: Mapping[str, str] | None = None) -> GuardrailDecision:
-    """Allow a write only when both the cwd boundary and the launch-env boundary allow it."""
+    """Allow a write only when its role boundary allows it.
+
+    A cwd that names a project governs alone: the launch environment can neither widen nor narrow
+    it. The launch-env role and project apply only when cwd names no project (the projects
+    directory, its shared state directory, or a cwd outside the projects directory). A conflicting
+    PITLOOP_<X> / OCX_<X> pair always fails closed.
+    """
     if not spec.workspace_root or not paths:
         return _ALLOW
-    try:
-        env_role, env_project = _launch_scope(env)
-    except config.SettingConflictError as exc:
-        return GuardrailDecision("deny", "role_boundary", _conflict_reason(exc, "role-boundary check")
-                                 + f" cwd: {cwd}.")
     root = Path(spec.workspace_root).expanduser().resolve()
     projects = _resolve(spec.projects_dir, root) if spec.projects_dir else None
     master_only = [_resolve(f, root) for f in spec.master_only_files]
@@ -605,6 +606,13 @@ def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec,
         if not parts or parts[0] == _PITLOOP_STATE_DIR_NAME:
             return None
         return parts[0].removesuffix("-worktrees")
+
+    def scope(path: Path) -> tuple[str | None, bool, str]:
+        target = owner(path)
+        is_master_only = any(path == f or path.is_relative_to(f) for f in master_only)
+        text = (f"project {target}" if target is not None
+                else "a master-only file" if is_master_only else "shared workspace files")
+        return target, is_master_only, text
 
     # The cwd boundary. A cwd outside the workspace adds no limit of its own.
     in_root = cwd.is_relative_to(root)
@@ -623,16 +631,24 @@ def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec,
         cwd_role = "master session"
     else:
         cwd_role = "no workspace role"
+
+    try:
+        env_role, env_project = _launch_scope(env)
+    except config.SettingConflictError as exc:
+        first = _resolve(paths[0], cwd)
+        return GuardrailDecision("deny", "role_boundary", _conflict_reason(exc, "role-boundary check")
+                                 + f" Detected role: {cwd_role} (from cwd). cwd: {cwd}. "
+                                 f"Target: {scope(first)[2]} ({first}).")
     launch = ", ".join(part for part in (env_role and f"role {env_role}", env_project and f"project {env_project}")
                        if part) or "not set"
+    if project and launch != "not set":
+        launch += " (not used: cwd names a project, so cwd alone decides)"
+        env_role = env_project = None
     detected = f"{cwd_role} (from cwd); launch env: {launch}"
 
     for raw in paths:
         path = _resolve(raw, cwd)
-        target = owner(path)
-        is_master_only = any(path == f or path.is_relative_to(f) for f in master_only)
-        scope = (f"project {target}" if target is not None
-                 else "a master-only file" if is_master_only else "shared workspace files")
+        target, is_master_only, target_scope = scope(path)
         why = ""
         if project and target not in (None, project):
             why = f"a project session may write only to project {project}"
@@ -654,16 +670,17 @@ def _role_decision(paths: list[str], cwd: Path, spec: RoleBoundariesSpec,
         if why:
             return GuardrailDecision("deny", "role_boundary",
                 f"Role boundary: {why}. Detected role: {detected}. cwd: {cwd}. "
-                f"Target: {scope} ({path}).")
+                f"Target: {target_scope} ({path}).")
     return _ALLOW
 
 
 def _sender_role(cwd: Path, spec: RoleBoundariesSpec, env: Mapping[str, str] | None = None) -> str:
     """Return project, master or other; other also covers disabled or unmatched boundaries.
 
-    The role comes from cwd. The launch environment can only lower it to other, never raise it:
-    a launch env that disagrees with cwd gives other. The projects directory itself is never
-    master. Raises config.SettingConflictError when a PITLOOP_<X> / OCX_<X> pair disagrees.
+    A cwd that names a project is always project, whatever the launch environment says. Elsewhere
+    the role comes from cwd, and the launch environment can only lower it to other, never raise
+    it. The projects directory itself is never master. Raises config.SettingConflictError when a
+    PITLOOP_<X> / OCX_<X> pair disagrees, also when cwd names a project.
     """
     if not spec.enabled or not spec.workspace_root:
         return "other"
@@ -676,10 +693,7 @@ def _sender_role(cwd: Path, spec: RoleBoundariesSpec, env: Mapping[str, str] | N
         parts = cwd.relative_to(projects).parts
         if not parts or parts[0] == _PITLOOP_STATE_DIR_NAME:
             return "other"  # unscoped projects root or shared state: never master, never a project
-        project = parts[0].removesuffix("-worktrees")
-        if env_role == "master" or (env_project and env_project != project):
-            return "other"
-        return "project"
+        return "project"  # cwd names a project, so cwd alone decides
     if any(cwd.is_relative_to(_resolve(d, root)) for d in spec.master_dirs):
         if env_project or (env_role and env_role != "master"):
             return "other"
@@ -1142,21 +1156,26 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             return decision
     gate = spec.escalation_gate
 
-    def sender() -> tuple[str, bool] | GuardrailDecision:
+    def sender(targets: list[str]) -> tuple[str, bool] | GuardrailDecision:
         """Return (role, master_blocked), or a deny when the launch-env pair conflicts."""
+        cwd_role = _sender_role(base, spec.role_boundaries, {})
         try:
             role = _sender_role(base, spec.role_boundaries, env)
         except config.SettingConflictError as exc:
+            detected = {"project": "project session", "master": "master session"}.get(
+                cwd_role, "no master or project role")
+            recipients = ", ".join(targets) or "no recipient"
             return GuardrailDecision("deny", "escalation_gate", _conflict_reason(exc, "escalation gate")
-                                     + f" cwd: {base}.")
+                                     + f" Detected role: {detected} (from cwd). cwd: {base}. "
+                                     f"Target: recipient {recipients}.")
         # A launch env can lower master to other, but the master-only recipient block still applies.
-        return role, "master" in (role, _sender_role(base, spec.role_boundaries, {}))
+        return role, "master" in (role, cwd_role)
 
     if gate.enabled and name in _MESSAGE:
         recipient = str(next((data[key] for key in ("to", "recipient", "Recipient", "target", "recipient_name")
                               if key in data), ""))
         body = str(next((data[key] for key in ("message", "Message", "content", "body") if key in data), ""))
-        found = sender()
+        found = sender([recipient])
         if isinstance(found, GuardrailDecision):
             return found
         role, master_blocked = found
@@ -1176,7 +1195,7 @@ def _evaluate(payload: Mapping[str, Any], *, harness: str, cwd: str,
             return GuardrailDecision("deny", "escalation_gate", "The message matches a blocked escalation pattern.")
     if gate.enabled and command and (gate.shell_target_pattern or gate.master_blocked_target_pattern):
         messages = _herdr_messages(str(command))
-        found = sender() if messages else ("other", False)
+        found = sender([target for target, _ in messages]) if messages else ("other", False)
         if isinstance(found, GuardrailDecision):
             return found
         role, master_blocked = found
