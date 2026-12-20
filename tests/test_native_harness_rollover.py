@@ -44,7 +44,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
 
     def test_foreign_owners_and_original_conversation_leave_markers_intact(self):
         original = {p: p.read_bytes() for p in self.paths}
-        for changes in ({"profile": "personal"}, {"herdr_session": "side"}, {"harness": "claude"},
+        for changes in ({"profile": "personal"}, {"herdr_session": "demo-session"}, {"harness": "claude"},
                         {"cwd": str(self.root / "other")}, {"profile": ""}):
             with self.subTest(changes=changes):
                 self.assertIsNone(self.consume(**changes))
@@ -59,7 +59,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
 
     def test_consuming_own_pane_marker_keeps_foreign_cwd_sibling(self):
         sibling = self.paths[1]
-        foreign = {**json.loads(sibling.read_text()), "herdr_session": "side"}
+        foreign = {**json.loads(sibling.read_text()), "herdr_session": "demo-session"}
         sibling.write_text(json.dumps(foreign))
         self.assertEqual(self.consume()["herdr_session"], "work")
         self.assertEqual(json.loads(sibling.read_text()), foreign)
@@ -138,7 +138,7 @@ class PaneClearBoundaryTests(unittest.TestCase):
     def test_retry_uses_scoped_marker_and_rechecks_subagents(self):
         from ocx.rollover import record_subagent_start
 
-        for marker_session, late_subagent, expected_clears in (("side", False, 2), ("other", False, 1), ("side", True, 1)):
+        for marker_session, late_subagent, expected_clears in (("demo-session", False, 2), ("other", False, 1), ("demo-session", True, 1)):
             with self.subTest(marker_session=marker_session, late_subagent=late_subagent), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 pending = root / "pending"
@@ -156,7 +156,7 @@ class PaneClearBoundaryTests(unittest.TestCase):
 
                 result = run_pane_clear(
                     harness="codex", pane_id="w1:p1", handoff_path=str(root / "h.md"),
-                    herdr_session="side", session_id="old", state_dir=root, profile="work", cwd=str(root),
+                    herdr_session="demo-session", session_id="old", state_dir=root, profile="work", cwd=str(root),
                     pending_dir=pending, runner=runner, sleep_fn=lambda _: None,
                 )
                 self.assertEqual(sum("run" in c for c in calls), expected_clears)
@@ -169,7 +169,7 @@ class PaneClearBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             options = dict(
-                env={"PITLOOP_PROFILE": "work", "HERDR_SESSION": "side", "HERDR_PANE_ID": "w1:p1"},
+                env={"PITLOOP_PROFILE": "work", "HERDR_SESSION": "demo-session", "HERDR_PANE_ID": "w1:p1"},
                 state_dir=root / "state",
             )
             payload = {"session_id": "old", "cwd": str(root), "pct": 60}
@@ -178,7 +178,7 @@ class PaneClearBoundaryTests(unittest.TestCase):
                 handle_rollover_event("codex", "stop", payload, **options)
             argv = spawn.call_args.args[0]
             for flag, value in (("--profile", "work"), ("--session-id", "old"), ("--cwd", str(root)),
-                                ("--herdr-session", "side"), ("--state-dir", str(root / "state"))):
+                                ("--herdr-session", "demo-session"), ("--state-dir", str(root / "state"))):
                 self.assertEqual(argv[argv.index(flag) + 1], value)
             self.assertLess(argv.index("--profile"), argv.index("rollover"))
 

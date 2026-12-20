@@ -145,19 +145,19 @@ class PlannerOwnerStorageTests(unittest.TestCase):
             make_task(machine)
             self.assertTrue(set_task_planner_owner(
                 machine.connection, "repo-alpha", "task-001",
-                planner_pane_id="w1:p2H", planner_session="side",
+                planner_pane_id="w9:p10", planner_session="demo-session",
             ))
             machine.transition_task("repo-alpha", "task-001", "running", source="run")
             task = machine.get_task("repo-alpha", "task-001")
-            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w9:p10", "demo-session"))
         rows = sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks")
-        self.assertEqual(rows, [("w1:p2H", "side")])
+        self.assertEqual(rows, [("w9:p10", "demo-session")])
 
     def test_blank_pane_never_erases_a_known_owner(self) -> None:
         with TaskStateMachine(self.db, self.state) as machine:
             make_task(machine)
             conn = machine.connection
-            set_task_planner_owner(conn, "repo-alpha", "task-001", planner_pane_id="w1:p2H", planner_session="side")
+            set_task_planner_owner(conn, "repo-alpha", "task-001", planner_pane_id="w9:p10", planner_session="demo-session")
             self.assertFalse(set_task_planner_owner(
                 conn, "repo-alpha", "task-001", planner_pane_id="  ", planner_session="other"))
             self.assertFalse(set_task_planner_owner(
@@ -165,7 +165,7 @@ class PlannerOwnerStorageTests(unittest.TestCase):
             self.assertFalse(set_task_planner_owner(
                 conn, "repo-alpha", "ghost", planner_pane_id="w1:p9", planner_session=None))
             task = machine.get_task("repo-alpha", "task-001")
-            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w9:p10", "demo-session"))
             set_task_planner_owner(conn, "repo-alpha", "task-001", planner_pane_id="w2:p1", planner_session="")
             task = machine.get_task("repo-alpha", "task-001")
             self.assertEqual((task.planner_pane_id, task.planner_session), ("w2:p1", None))
@@ -176,21 +176,21 @@ class PlannerOwnerStorageTests(unittest.TestCase):
             conn.executescript(legacy)
         with closing(sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)) as conn:
             self.assertFalse(set_task_planner_owner(
-                conn, "p", "t", planner_pane_id="w1:p2H", planner_session="side"))
+                conn, "p", "t", planner_pane_id="w9:p10", planner_session="demo-session"))
 
     def test_owner_from_env_prefers_explicit_planner_address(self) -> None:
-        env = {"OCX_PLANNER_PANE": "w1:p2H", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool"}
-        self.assertEqual(planner_owner_from_env(env), ("w1:p2H", ""))  # pool session is never mixed in
-        env["OCX_PLANNER_SESSION"] = "side"
-        self.assertEqual(planner_owner_from_env(env), ("w1:p2H", "side"))
+        env = {"OCX_PLANNER_PANE": "w9:p10", "HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "pool"}
+        self.assertEqual(planner_owner_from_env(env), ("w9:p10", ""))  # pool session is never mixed in
+        env["OCX_PLANNER_SESSION"] = "demo-session"
+        self.assertEqual(planner_owner_from_env(env), ("w9:p10", "demo-session"))
         self.assertEqual(
             planner_owner_from_env({"HERDR_PANE_ID": "w2:p7", "HERDR_SESSION": "main"}), ("w2:p7", "main"))
         self.assertEqual(planner_owner_from_env({}), ("", ""))
 
     def test_resolve_review_planner_order(self) -> None:
-        persisted = Mock(planner_pane_id="w1:p2H", planner_session="side")
+        persisted = Mock(planner_pane_id="w9:p10", planner_session="demo-session")
         env = {"OCX_PLANNER_PANE": "w3:p3", "OCX_PLANNER_SESSION": "e", "HERDR_PANE_ID": "w4:p4"}
-        self.assertEqual(resolve_review_planner(persisted, env), ("w1:p2H", "side"))
+        self.assertEqual(resolve_review_planner(persisted, env), ("w9:p10", "demo-session"))
         bare = Mock(planner_pane_id=None, planner_session=None)
         self.assertEqual(resolve_review_planner(bare, env), ("w3:p3", "e"))
         self.assertEqual(resolve_review_planner(bare, {"HERDR_PANE_ID": "w4:p4", "HERDR_SESSION": "h"}), ("w4:p4", "h"))
@@ -202,13 +202,13 @@ class PlannerOwnerStorageTests(unittest.TestCase):
             with patch.dict(os.environ, clean_env()):
                 cli._persist_planner_owner(machine, "repo-alpha", "task-001")  # no address: no-op
                 self.assertIsNone(machine.get_task("repo-alpha", "task-001").planner_pane_id)
-            with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w1:p2H", HERDR_SESSION="side")):
+            with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w9:p10", HERDR_SESSION="demo-session")):
                 cli._persist_planner_owner(machine, "repo-alpha", "task-001")
             task = machine.get_task("repo-alpha", "task-001")
-            self.assertEqual((task.planner_pane_id, task.planner_session), ("w1:p2H", "side"))
+            self.assertEqual((task.planner_pane_id, task.planner_session), ("w9:p10", "demo-session"))
             # An executor launched from a pool pane inherits OCX_PLANNER_PANE, which must win.
             with patch.dict(os.environ, clean_env(
-                    OCX_PLANNER_PANE="w1:p3H", OCX_PLANNER_SESSION="side", HERDR_PANE_ID="w2:pool")):
+                    OCX_PLANNER_PANE="w1:p3H", OCX_PLANNER_SESSION="demo-session", HERDR_PANE_ID="w2:pool")):
                 cli._persist_planner_owner(machine, "repo-alpha", "task-001")
             self.assertEqual(machine.get_task("repo-alpha", "task-001").planner_pane_id, "w1:p3H")
             with patch.dict(os.environ, clean_env(HERDR_PANE_ID="w9:p9")), \
@@ -245,20 +245,20 @@ class StopHookFallbackTests(unittest.TestCase):
         return runner
 
     def test_persisted_owner_is_used_when_env_address_is_absent(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         runner = self.stop(dict(self.EXECUTOR_ENV))
         runner.assert_called_once()
         command = runner.call_args[0][0]
-        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertEqual(command[:6], ["herdr", "--session", "demo-session", "agent", "prompt", "w9:p10"])
         self.assertIn("-> ready_to_merge", command[6])
 
     def test_env_address_wins_over_persisted_owner(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         runner = self.stop({**self.EXECUTOR_ENV, "OCX_PLANNER_PANE": "w3:p3", "OCX_PLANNER_SESSION": "env"})
         self.assertEqual(runner.call_args[0][0][:6], ["herdr", "--session", "env", "agent", "prompt", "w3:p3"])
 
     def test_persisted_owner_never_self_pings(self) -> None:
-        self.set_owner("w1:p5", "side")  # the executor's own pane
+        self.set_owner("w1:p5", "demo-session")  # the executor's own pane
         self.stop(dict(self.EXECUTOR_ENV)).assert_not_called()
 
     def test_no_owner_anywhere_does_not_ping(self) -> None:
@@ -268,8 +268,8 @@ class StopHookFallbackTests(unittest.TestCase):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         action = HookAction("p", "t", "ready_to_merge", "s", "done", None, None)
         self.assertTrue(notify_planner_pane(
-            action, {"HERDR_PANE_ID": "w1:p5"}, runner=verified(runner), fallback_owner=("w1:p2H", "")))
-        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w1:p2H"])
+            action, {"HERDR_PANE_ID": "w1:p5"}, runner=verified(runner), fallback_owner=("w9:p10", "")))
+        self.assertEqual(runner.call_args[0][0][:4], ["herdr", "agent", "prompt", "w9:p10"])
         self.assertFalse(notify_planner_pane(action, {"HERDR_PANE_ID": "w1:p5"}, runner=runner, fallback_owner=("", "")))
 
 
@@ -593,14 +593,14 @@ class CliReviewWakeupTests(GitCliBase):
         "title": "Missing check", "detail": "Handle it.", "suggested_fix": "Add it."}]}
 
     def test_approve_wakes_persisted_planner(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}), \
                 patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
             code, payload, error = self.review(self.APPROVE)
         self.assertEqual(code, 0, error)
         notify.assert_called_once()
         kwargs = notify.call_args.kwargs
-        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), ("w1:p2H", "side"))
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), ("w9:p10", "demo-session"))
         self.assertEqual(kwargs["current_pane"], "w1:p7")
         self.assertEqual((kwargs["project"], kwargs["task_id"], kwargs["round_num"]), ("sample", "candidate", 1))
         self.assertEqual((kwargs["verdict"], kwargs["blockers"], kwargs["to_state"]),
@@ -608,7 +608,7 @@ class CliReviewWakeupTests(GitCliBase):
         self.assertEqual(payload["task"]["state"], "ready_to_merge")
 
     def test_changes_requested_and_error_verdicts_also_notify(self) -> None:
-        self.set_owner("w1:p2H", "")
+        self.set_owner("w9:p10", "")
         with patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
             code, payload, _ = self.review(self.CHANGES)
             self.assertEqual(code, 1)
@@ -621,19 +621,19 @@ class CliReviewWakeupTests(GitCliBase):
         self.assertEqual(notify.call_count, 2)
 
     def test_env_fallback_catches_background_review_from_planner_pane(self) -> None:
-        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2H", "HERDR_SESSION": "side"}), \
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p10", "HERDR_SESSION": "demo-session"}), \
                 patch.object(cli, "notify_planner_review_verdict", return_value=True) as notify:
             self.review(self.APPROVE)
         kwargs = notify.call_args.kwargs
         self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"], kwargs["current_pane"]),
-                         ("w1:p2H", "side", "w1:p2H"))
+                         ("w9:p10", "demo-session", "w9:p10"))
 
     def test_review_succeeds_when_notify_raises_or_herdr_missing(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         with patch.object(cli, "notify_planner_review_verdict", side_effect=RuntimeError("boom")):
             code, _, error = self.review(self.APPROVE)
         self.assertEqual(code, 0, error)
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         with TaskStateMachine(self.db, self.state) as machine:
             machine.transition_task("sample", "candidate", "running", source="test")
         with patch("ocx.hooks.subprocess.run", herdr_only(Mock(side_effect=FileNotFoundError("herdr")))):
@@ -688,8 +688,8 @@ class CliReviewWakeupTests(GitCliBase):
             connection.commit()
 
     def test_review_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
-        self.set_owner("w1:p2H", "side")
-        self.bind_worker("w1:p2H", "side")  # the --db ledger says the planner pane is really a worker
+        self.set_owner("w9:p10", "demo-session")
+        self.bind_worker("w9:p10", "demo-session")  # the --db ledger says the planner pane is really a worker
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         with self.sentinel_default_ledger() as opened, \
                 patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
@@ -700,12 +700,12 @@ class CliReviewWakeupTests(GitCliBase):
         self.assertEqual(opened, [], "the default ledger must not be opened when --db is given")
 
     def test_hook_event_db_binding_refuses_delivery_and_never_opens_default_ledger(self) -> None:
-        self.bind_worker("w1:p2H", "side")
-        self.set_owner("w1:p2H", "side")
+        self.bind_worker("w9:p10", "demo-session")
+        self.set_owner("w9:p10", "demo-session")
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         env = {
             "OCX_ROLE": "executor", "OCX_PROJECT": "sample", "OCX_TASK_ID": "candidate",
-            "OCX_PLANNER_PANE": "w1:p2H", "OCX_PLANNER_SESSION": "side", "HERDR_PANE_ID": "w1:p7",
+            "OCX_PLANNER_PANE": "w9:p10", "OCX_PLANNER_SESSION": "demo-session", "HERDR_PANE_ID": "w1:p7",
         }
         with self.sentinel_default_ledger() as opened, \
                 patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), patch.dict(os.environ, env):
@@ -716,7 +716,7 @@ class CliReviewWakeupTests(GitCliBase):
         self.assertEqual(opened, [])
 
     def test_real_notify_sends_exactly_one_prompt_to_other_pane(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         sent = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         with self.sentinel_default_ledger() as opened, \
                 patch("ocx.hooks.subprocess.run", herdr_only(verified(sent))), \
@@ -726,11 +726,11 @@ class CliReviewWakeupTests(GitCliBase):
         self.assertEqual(code, 0, error)
         sent.assert_called_once()
         command = sent.call_args[0][0]
-        self.assertEqual(command[:6], ["herdr", "--session", "side", "agent", "prompt", "w1:p2H"])
+        self.assertEqual(command[:6], ["herdr", "--session", "demo-session", "agent", "prompt", "w9:p10"])
         self.assertIn("sample/candidate R1 APPROVE", command[6])
 
     def test_disable_env_suppresses_wakeup(self) -> None:
-        self.set_owner("w1:p2H", "side")
+        self.set_owner("w9:p10", "demo-session")
         sent = Mock()
         with patch("ocx.hooks.subprocess.run", herdr_only(sent)), \
                 patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "1", "HERDR_PANE_ID": "w1:p7"}):
@@ -762,10 +762,10 @@ class PoolRunOwnerRegressionTests(GitCliBase):
             return cli.main(argv)
 
     def cut_from_planner_pane(self) -> None:
-        with patch.dict(os.environ, clean_env(HERDR_PANE_ID=self.PLANNER, HERDR_SESSION="side")), \
+        with patch.dict(os.environ, clean_env(HERDR_PANE_ID=self.PLANNER, HERDR_SESSION="demo-session")), \
                 TaskStateMachine(self.db, self.state) as machine:
             cli._persist_planner_owner(machine, "sample", "candidate")
-        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+        self.assertEqual(self.owner(), (self.PLANNER, "demo-session"))
 
     def pool_run_from_plain_shell(self) -> Mock:
         from ocx.backends import ExecutorPoolBackend
@@ -796,15 +796,15 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         pool_launch = self.pool_run_from_plain_shell()
         plan = pool_launch.call_args[0][0]
         self.assertEqual((plan.env["OCX_PLANNER_PANE"], plan.env["OCX_PLANNER_SESSION"]),
-                         (self.PLANNER, "side"))
-        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+                         (self.PLANNER, "demo-session"))
+        self.assertEqual(self.owner(), (self.PLANNER, "demo-session"))
         # Pool pane: only HERDR_PANE_ID of the executor is visible, the prefix was lost.
         inplace_launch = self.nested_inplace_run()
-        self.assertEqual(self.owner(), (self.PLANNER, "side"))  # never the executor pane
+        self.assertEqual(self.owner(), (self.PLANNER, "demo-session"))  # never the executor pane
         self.assertEqual(inplace_launch.call_args[0][0].env["OCX_PLANNER_PANE"], self.PLANNER)
         # And with the prefix that ExecutorPoolBackend really sends.
-        self.nested_inplace_run(OCX_PLANNER_PANE=self.PLANNER, OCX_PLANNER_SESSION="side")
-        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+        self.nested_inplace_run(OCX_PLANNER_PANE=self.PLANNER, OCX_PLANNER_SESSION="demo-session")
+        self.assertEqual(self.owner(), (self.PLANNER, "demo-session"))
 
     def test_executor_pane_never_becomes_owner_even_when_nothing_is_saved(self) -> None:
         self.nested_inplace_run()
@@ -845,8 +845,8 @@ class PoolRunOwnerRegressionTests(GitCliBase):
         )
         sent.assert_called_once()
         self.assertEqual(sent.call_args[0][0][:6],
-                         ["herdr", "--session", "side", "agent", "prompt", self.PLANNER])
-        self.assertEqual(self.owner(), (self.PLANNER, "side"))
+                         ["herdr", "--session", "demo-session", "agent", "prompt", self.PLANNER])
+        self.assertEqual(self.owner(), (self.PLANNER, "demo-session"))
         # Review run from a background shell in some other pane still wakes the planner.
         report = lambda task, **kw: CriticReport(  # noqa: E731
             project=task.project, task_id=task.task_id, round_num=kw["round_num"], reviewer="codex",
@@ -860,7 +860,7 @@ class PoolRunOwnerRegressionTests(GitCliBase):
             code, _, error = self.invoke("review", self.plain_config)
         self.assertEqual(code, 0, error)
         kwargs = notify.call_args.kwargs
-        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), (self.PLANNER, "side"))
+        self.assertEqual((kwargs["planner_pane"], kwargs["planner_session"]), (self.PLANNER, "demo-session"))
 
 
 class McpWiringTests(unittest.TestCase):
@@ -938,13 +938,13 @@ class McpWiringTests(unittest.TestCase):
 
     def test_dispatch_from_executor_role_saves_only_explicit_planner(self) -> None:
         with patch.dict(os.environ, {
-                "OCX_ROLE": "executor", "OCX_PLANNER_PANE": "w2:p2", "OCX_PLANNER_SESSION": "side",
+                "OCX_ROLE": "executor", "OCX_PLANNER_PANE": "w2:p2", "OCX_PLANNER_SESSION": "demo-session",
                 "HERDR_PANE_ID": "w1:p3W"}):
             self.dispatch("task-explicit")
         self.assertEqual(
             sqlite_rows(self.db, "SELECT planner_pane_id, planner_session FROM tasks WHERE task_id = ?",
                         ("task-explicit",)),
-            [("w2:p2", "side")])
+            [("w2:p2", "demo-session")])
         with patch.dict(os.environ, {"OCX_ROLE": "executor", "HERDR_PANE_ID": "w1:p3W"}):
             self.dispatch("task-bare")
         self.assertEqual(

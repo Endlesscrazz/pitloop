@@ -276,7 +276,7 @@ class EnqueueTests(InboxTestCase):
 
     def test_same_pane_on_two_servers_is_two_deliveries(self):
         other_server = {"recipient_endpoint": "/tmp/herdr-b.sock"}
-        other_session = {"recipient_session": "side"}
+        other_session = {"recipient_session": "demo-session"}
         ids = {self.put(), self.put(**other_server), self.put(**other_session), self.put(project="other"),
                self.put(recipient_generation=2)}
         self.assertEqual(len(ids), 5)
@@ -680,8 +680,8 @@ class DelegationJobsTests(StoreTestCase):
         running = jobs.claim_job()
         self.assertEqual(self.submit(jobs, "a2")["reason"], "owner_capacity")
         self.assertIsNone(jobs.claim_job())
-        self.submit(jobs, "b1", task_id="t2", owner_session="side")
-        self.assertEqual(jobs.claim_job()["owner_session"], "side")
+        self.submit(jobs, "b1", task_id="t2", owner_session="demo-session")
+        self.assertEqual(jobs.claim_job()["owner_session"], "demo-session")
         third = self.submit(jobs, "c1", task_id="t3", owner_session="third")
         self.assertEqual(third["reason"], "global_capacity")
         self.assertIsNone(jobs.claim_job(job_id=third["job_id"]))
@@ -806,7 +806,7 @@ class DelegationJobsTests(StoreTestCase):
         jobs = self.open()
         self.submit(jobs, "lost")
         lost = jobs.claim_job(execution_ttl=10, worker_pid=4101)
-        self.submit(jobs, "cancelled", task_id="t2", owner_session="side")
+        self.submit(jobs, "cancelled", task_id="t2", owner_session="demo-session")
         cancelled = jobs.claim_job(execution_ttl=10, worker_pid=4102)
         jobs.cancel_job(cancelled["job_id"])
         stale = self.submit(jobs, "expires", expires_at=T0 + 5)

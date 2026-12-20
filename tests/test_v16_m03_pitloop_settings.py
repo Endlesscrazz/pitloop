@@ -34,7 +34,7 @@ SAMPLES = {  # one pair of distinct values per setting kind
     "identity": ("secret-id-a", "secret-id-b"),
     "policy": ("111", "222"),
 }
-PLANNER_PANE = "w1:p2H"
+PLANNER_PANE = "w9:p1"
 TOGGLES = ("DISABLE_AUTO_SYNC", "DISABLE_HERDR_LABEL_LOOKUP", "DISABLE_VERIFY_SLOT")
 TRUE_SPELLINGS = ("1", "true", "yes", "on", "TRUE", "On")
 FALSE_SPELLINGS = ("0", "false", "no", "off", "FALSE", "Off")
@@ -706,7 +706,7 @@ class LegacyWarningTests(IsolatedCase):
 class MirrorMarkerTests(IsolatedCase):
     """The mirror marker silences warnings only; an unequal pair always refuses."""
 
-    MIRRORED = {"PITLOOP_DB_PATH": SECRET_A, "PITLOOP_PLANNER_PANE": "w1:p2H", "PITLOOP_ROLE": "executor"}
+    MIRRORED = {"PITLOOP_DB_PATH": SECRET_A, "PITLOOP_PLANNER_PANE": "w9:p1", "PITLOOP_ROLE": "executor"}
 
     def mirrored(self) -> dict[str, str]:
         env = config.worker_setting_env(dict(self.MIRRORED))
@@ -727,7 +727,7 @@ class MirrorMarkerTests(IsolatedCase):
                         call()
                     self.assertIn("PITLOOP_" + suffix, str(caught.exception))
                     self.assertIn("OCX_" + suffix, str(caught.exception))
-                    for value in (SECRET_A, SECRET_B, "w1:p2H", "w9:p9", "critic"):
+                    for value in (SECRET_A, SECRET_B, "w9:p1", "w9:p9", "critic"):
                         self.assertNotIn(value, str(caught.exception))
 
     def test_a_mirrored_toggle_pair_that_disagrees_still_refuses(self) -> None:
@@ -1190,8 +1190,8 @@ class DelegateEnvTests(IsolatedCase):
     TASK_OWNED = ("TASK_ID", "PROJECT", "TIER", "ATTEMPT_ID", "PLANNER_PANE", "PLANNER_SESSION")
 
     def parent_worker_env(self) -> dict[str, str]:
-        base = {"HOME": str(self.root), "PITLOOP_PLANNER_PANE": PLANNER_PANE, "PITLOOP_PLANNER_SESSION": "side", "HERDR_PANE_ID": "w1:p7",
-                "HERDR_SESSION": "side", "PITLOOP_DB_PATH": str(self.root / "ocx.db"), "OCX_DISABLE_AUTO_SYNC": "true",
+        base = {"HOME": str(self.root), "PITLOOP_PLANNER_PANE": PLANNER_PANE, "PITLOOP_PLANNER_SESSION": "demo-session", "HERDR_PANE_ID": "w1:p7",
+                "HERDR_SESSION": "demo-session", "PITLOOP_DB_PATH": str(self.root / "ocx.db"), "OCX_DISABLE_AUTO_SYNC": "true",
                 "OCX_GEMINI_DIRS": "", "CLAUDE_PROJECT_DIR": "/parent"}
         plan = ClaudeAdapter().build_launch_plan(self.CONTRACT, prompt_text="", base_env=base, attempt_id=4)
         return config.worker_setting_env(plan.env)

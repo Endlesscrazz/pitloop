@@ -2060,7 +2060,7 @@ class PoolHarnessDirForwardingTests(_HomeCase):
             sent.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        slot = {"session": "side", "tab_id": "w1:t1", "tab_label": "executor-sessions", "pane_id": "w1:p1",
+        slot = {"session": "demo-session", "tab_id": "w1:t1", "tab_label": "executor-sessions", "pane_id": "w1:p1",
                 "free": True}
         with mock.patch("ocx.herdr.find_free_executor_pool_pane", return_value=(slot, 1)):
             ExecutorPoolBackend(tab_substr="executor-sessions", runner=runner,

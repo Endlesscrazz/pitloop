@@ -56,7 +56,7 @@ FAMILIES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-LIVE_PANE, OTHER_LIVE_PANE, LIVE_TMUX_PANE = "w1:p4F", "w1:p2H", "%7"
+LIVE_PANE, OTHER_LIVE_PANE, LIVE_TMUX_PANE = "w9:p2", "w9:p1", "%7"
 LIVE_BASE = {
     "HERDR_PANE_ID": LIVE_PANE, "HERDR_SESSION": "live-herdr", "OCX_PLANNER_SESSION": "live-herdr",
     "TMUX_PANE": LIVE_TMUX_PANE, "TMUX": "/tmp/tmux-live/default,11,0",

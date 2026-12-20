@@ -172,7 +172,7 @@ class PilotV101Tests(unittest.TestCase):
                 "--db", str(db_path), "--state-out", str(state_path),
                 "event", "pkt-upd", "running", "--pane-id", "w9:pDead",
             ])
-            with mock.patch("ocx.cli.list_all_live_pane_ids", return_value={"w2:pH"}), mock.patch("ocx.cli.list_herdr_agents", return_value=[]):
+            with mock.patch("ocx.cli.list_all_live_pane_ids", return_value={"w9:p3"}), mock.patch("ocx.cli.list_herdr_agents", return_value=[]):
                 code, out, err = self._run_cli([
                     "--db", str(db_path), "--state-out", str(state_path),
                     "list", "--json",
@@ -275,7 +275,7 @@ class PilotV101Tests(unittest.TestCase):
                 "--db", str(db_path), "--state-out", str(state_path),
                 "event", "pkt-clear", "failed", "--pane-id", "w1:pDead", "--reason", "dead pane",
             ])
-            with mock.patch("ocx.cli.list_all_live_pane_ids", return_value={"w2:pH"}), mock.patch("ocx.cli.list_herdr_agents", return_value=[]):
+            with mock.patch("ocx.cli.list_all_live_pane_ids", return_value={"w9:p3"}), mock.patch("ocx.cli.list_herdr_agents", return_value=[]):
                 code, out, err = self._run_cli([
                     "--db", str(db_path), "--state-out", str(state_path), "status", "--json",
                 ])

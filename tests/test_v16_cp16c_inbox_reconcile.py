@@ -24,7 +24,7 @@ T0 = 2_000_000.0
 ENABLED = OcxConfig(background_delegation_enabled=True)
 DISABLED = OcxConfig()
 SERVER_A = {"project": "demo", "recipient_endpoint": "herdr:server-a", "recipient_session": "main",
-            "recipient_pane": "w1:p2H", "recipient_generation": 1}
+            "recipient_pane": "w9:p1", "recipient_generation": 1}
 SERVER_B = {**SERVER_A, "recipient_endpoint": "herdr:server-b"}
 # Two Herdr servers addressed by socket path, sharing one session name and one pane ID.
 SOCKET_A = {**SERVER_A, "recipient_endpoint": "herdr:/tmp/herdr-a.sock"}
@@ -221,12 +221,12 @@ class CrashRecoveryTests(ReconcileTestCase):
                 connection.execute(
                     "INSERT INTO planner_delivery_queue (delivery_id, profile, project, event_id, request_id, "
                     "recipient_pane, recipient_generation, recipient_session, message, priority, created_at, "
-                    "expires_at, max_attempts, status, claim_token) VALUES (?,'','demo',?,?,'w1:p2H',1,?,'m',"
+                    "expires_at, max_attempts, status, claim_token) VALUES (?,'','demo',?,?,'w9:p1',1,?,'m',"
                     "'routine',?,?,3,?,'old')",
                     (delivery_id, f"e{delivery_id}", f"r{delivery_id}", session, T0, T0 + 900, status))
                 connection.execute(
                     "INSERT INTO planner_delivery_events (delivery_id, profile, project, event_id, request_id, "
-                    "recipient_pane, recipient_generation, kind, created_at) VALUES (?,'','demo',?,?,'w1:p2H',1,"
+                    "recipient_pane, recipient_generation, kind, created_at) VALUES (?,'','demo',?,?,'w9:p1',1,"
                     "'queued',?)", (delivery_id, f"e{delivery_id}", f"r{delivery_id}", T0))
             connection.commit()
         events = self.query("SELECT * FROM planner_delivery_events ORDER BY lifecycle_id")
@@ -652,7 +652,7 @@ class FencingTests(ReconcileTestCase):
         self.assertRefused("binding_mismatch", self.inbox.ack, delivery_id, **stale)
         self.assertRefused("binding_mismatch", self.inbox.submit_action, delivery_id, action_payload={"x": 1},
                            **stale)
-        for name, value in (("recipient_session", "side"), ("recipient_pane", "w1:p3H")):
+        for name, value in (("recipient_session", "demo-session"), ("recipient_pane", "w1:p3H")):
             with self.subTest(field=name):
                 self.assertRefused("binding_mismatch", self.inbox.ack, delivery_id, **{**fence, name: value})
         self.assertEqual(self.query("SELECT * FROM planner_delivery_actions"), [])
@@ -698,7 +698,7 @@ class PushGateTests(ReconcileTestCase):
             ("input_state_unknown", {}, {"draft": None}),
             ("recipient_busy", {}, {"draft": "", "agent_status": "working"}),
             ("recipient_mismatch", {"recipient_endpoint": "herdr:server-b"}, {"draft": ""}),
-            ("recipient_mismatch", {"recipient_session": "side"}, {"draft": ""}),
+            ("recipient_mismatch", {"recipient_session": "demo-session"}, {"draft": ""}),
             ("stale_generation", {"recipient_generation": 2}, {"draft": ""}),
             ("recipient_identity_unknown", {"recipient_endpoint": ""}, {"draft": ""}),
         ]
@@ -741,7 +741,7 @@ class PushGateTests(ReconcileTestCase):
         self.assertEqual((refused["sent"], refused["mode"], calls), (False, "pull_only", []))
         sent = self.push(SOCKET_A, runner)
         self.assertEqual((sent["sent"], sent["mode"]), (True, "push"))
-        self.assertEqual(calls, [(["herdr", "agent", "prompt", "w1:p2H", "hello"], "/tmp/herdr-a.sock", False)])
+        self.assertEqual(calls, [(["herdr", "agent", "prompt", "w9:p1", "hello"], "/tmp/herdr-a.sock", False)])
 
         class Failed:
             returncode = 1
@@ -750,7 +750,7 @@ class PushGateTests(ReconcileTestCase):
         self.assertEqual((failed["sent"], failed["reason"]), (False, "push_send_failed"))
 
     def test_push_routes_each_endpoint_to_its_own_server(self):
-        # Blocker 3: two servers share session "main" and pane "w1:p2H"; each send names its socket.
+        # Blocker 3: two servers share session "main" and pane "w9:p1"; each send names its socket.
         calls, runner = self.recorder()
         with mock.patch.dict("os.environ", {"HERDR_SOCKET_PATH": "/tmp/ambient.sock", "HERDR_SESSION": "main"}):
             for recipient in (SOCKET_A, SOCKET_B):
