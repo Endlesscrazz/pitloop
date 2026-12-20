@@ -501,10 +501,11 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
         self.assertIn("override active", steps[0]["systemMessage"]["systemMessage"])
         self.assertEqual(steps[1]["systemMessage"]["systemMessage"], "HANDOFF BODY")
 
-    def stage_handoff(self, text, harness):
+    def stage_handoff(self, text, harness, directory=None):
         from ocx import harness_hooks
 
-        handoff = self.root / "handoff.md"
+        handoff = (directory or self.root) / "handoff.md"
+        handoff.parent.mkdir(parents=True, exist_ok=True)
         handoff.write_text(text, encoding="utf-8")
         harness_hooks._stage_pending_handoff(
             pending_dir=harness_hooks.default_pending_rollover_dir(self.state), harness=harness,
@@ -517,6 +518,14 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
         if harness == "agy":
             return "\n\n".join(s["systemMessage"]["systemMessage"] for s in response["injectSteps"])
         return response["hookSpecificOutput"]["additionalContext"]
+
+    @staticmethod
+    def emitted_length(harness, response):
+        # The real character total the harness receives. The two agy steps are
+        # separate objects with nothing between them, so no separator is counted.
+        if harness == "agy":
+            return sum(len(s["systemMessage"]["systemMessage"]) for s in response["injectSteps"])
+        return len(response["hookSpecificOutput"]["additionalContext"])
 
     OVERSIZED = (
         "## Locked rulings\nRULING-ALPHA keep the schema stable.\n\n" + "filler line of detail\n" * 700
@@ -533,7 +542,7 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
                 self.stage_handoff(self.OVERSIZED, harness)
                 response = self.start(harness)
                 text = self.total_text(harness, response)
-                self.assertLessEqual(len(text), cap)
+                self.assertLessEqual(self.emitted_length(harness, response), cap)
                 self.assertIn("Pitloop override active", text)
                 self.assertIn("RULING-ALPHA", text)
                 self.assertIn("## Next three actions\n1. FIRST-ACTION run the suite\n2. SECOND-ACTION commit", text)
@@ -554,11 +563,36 @@ class SessionStartOverrideReminderTests(unittest.TestCase):
             with self.subTest(harness=harness):
                 self.stage_handoff(self.OVERSIZED, harness)
                 with patch("ocx.universal_hook.load_active_override", return_value=long_override):
-                    text = self.total_text(harness, self.start(harness))
-                self.assertLessEqual(len(text), cap)
+                    response = self.start(harness)
+                text = self.total_text(harness, response)
+                self.assertLessEqual(self.emitted_length(harness, response), cap)
                 self.assertIn("Pitloop override active", text)
                 self.assertIn("RULING-ALPHA", text)
                 self.assertIn("2. SECOND-ACTION commit", text)
+
+    def test_agy_total_hits_cap_exactly_for_some_handoff_path_length_and_stays_within_it(self):
+        from ocx import harness_hooks
+
+        cap = harness_hooks._SESSION_START_MAX_CHARS
+        self.save("codex")
+        hit_cap = []
+        # Pad the handoff directory name so the path length sweeps a full range.
+        # The exact-cap case occurs for some of these lengths whatever the
+        # temporary directory length is.
+        for padding in range(0, 64):
+            directory = self.root / ("d" * (padding + 1))
+            with self.subTest(padding=padding):
+                self.stage_handoff(self.OVERSIZED, "agy", directory=directory)
+                response = self.start("agy")
+                text = self.total_text("agy", response)
+                emitted = self.emitted_length("agy", response)
+                self.assertLessEqual(emitted, cap)
+                self.assertIn("override active", response["injectSteps"][0]["systemMessage"]["systemMessage"])
+                self.assertIn("RULING-ALPHA", text)
+                self.assertIn("2. SECOND-ACTION commit", text)
+                if emitted == cap:
+                    hit_cap.append(padding)
+        self.assertTrue(hit_cap, "no handoff path length produced an exactly full agy message")
 
     def test_override_with_empty_rollover_and_small_handoff_is_unchanged(self):
         self.save("codex")
