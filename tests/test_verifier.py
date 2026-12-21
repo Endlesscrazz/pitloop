@@ -725,6 +725,82 @@ class GitVerificationTests(unittest.TestCase):
         self.assertNotIn("--no-optional-locks failed", message)
 
 
+class InheritedPythonPathTests(unittest.TestCase):
+    """Real subprocess checks: declared commands never inherit the caller's PYTHONPATH.
+
+    Commands run under `/bin/sh -lc`, so a login profile script that re-exports PYTHONPATH is
+    outside the scope of this strip; these tests cover only the inherited environment.
+    """
+
+    PROBE = (
+        "import os, sys; print('HOME=' + os.environ.get('HOME', '')); "
+        "print('PYTHONPATH=' + repr(os.environ.get('PYTHONPATH'))); "
+        "sys.stdout.flush(); import decoy_mod; print('IMPORTED=' + decoy_mod.MARKER)"
+    )
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        base = Path(self.directory.name).resolve()
+        self.decoy = base / "decoy"
+        self.decoy.mkdir()
+        (self.decoy / "decoy_mod.py").write_text('MARKER = "decoy"\n', encoding="utf-8")
+        self.cwd = base / "work"
+        self.cwd.mkdir()
+        # An isolated HOME keeps the real login profile out of `/bin/sh -lc`; it stays patched
+        # through the Git fixture setup and every subprocess call in the test.
+        self.home = base / "home"
+        self.home.mkdir()
+        home_patch = patch.dict(os.environ, {"HOME": str(self.home)})
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+
+    def test_acceptance_and_lint_do_not_inherit_caller_pythonpath(self):
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(self.PROBE)}"
+        with patch.dict(os.environ, {"PYTHONPATH": str(self.decoy)}):
+            # The probe itself proves the caller environment is poisoned before the check runs.
+            control = subprocess.run([sys.executable, "-c", self.PROBE], cwd=self.cwd,
+                                     capture_output=True, text=True, check=False)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertIn("IMPORTED=decoy", control.stdout)
+            for name in ("acceptance", "lint"):
+                with self.subTest(name=name):
+                    result = run_shell_check(name, command, self.cwd, timeout_sec=60)
+                    self.assertFalse(result.passed, result.output_excerpt)
+                    self.assertIn(f"HOME={self.home}", result.output_excerpt)
+                    self.assertIn("PYTHONPATH=None", result.output_excerpt)
+                    self.assertIn("ModuleNotFoundError", result.output_excerpt)
+                    self.assertNotIn("IMPORTED=decoy", result.output_excerpt)
+
+    def test_worktree_code_wins_over_poisoned_caller_pythonpath(self):
+        fixture = GitVerificationTests("test_clean_no_changes_returns_frozen_successful_report")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        (self.decoy / "sample_pkg.py").write_text('VERSION = "decoy"\n', encoding="utf-8")
+        fixture.write("src/sample_pkg.py", 'VERSION = "worktree"\n')
+        fixture.commit("Add sample package")
+        self.assertEqual(os.environ["HOME"], str(self.home))
+        probe = "import os; print('HOME=' + os.environ['HOME']); import sample_pkg; print('VERSION=' + sample_pkg.VERSION)"
+        python = shlex.quote(sys.executable)
+        bare = f"{python} -c {shlex.quote(probe)}"
+        explicit = f"PYTHONPATH=src {python} -c {shlex.quote(probe)}"
+        with patch.dict(os.environ, {"PYTHONPATH": str(self.decoy)}):
+            report = run_verification(replace(fixture.task, acceptance_cmd=bare))
+            check = fixture.check_named(report, "acceptance")
+            self.assertFalse(report.passed)
+            self.assertFalse(check.passed, check.output_excerpt)
+            self.assertIn("ModuleNotFoundError", check.output_excerpt)
+            self.assertNotIn("VERSION=decoy", check.output_excerpt)
+
+            report = run_verification(replace(fixture.task, acceptance_cmd=explicit))
+            check = fixture.check_named(report, "acceptance")
+            self.assertTrue(check.passed, check.output_excerpt)
+            self.assertIn(f"HOME={self.home}", check.output_excerpt)
+            self.assertTrue(report.passed, [c.summary for c in report.checks if not c.passed])
+            self.assertIn("VERSION=worktree", check.output_excerpt)
+            self.assertNotIn("VERSION=decoy", check.output_excerpt)
+
+
 class GitErrorPrefixTests(unittest.TestCase):
     """The error prefix names the git subcommand, not a leading option."""
 

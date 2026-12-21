@@ -968,6 +968,12 @@ def run_shell_check(
                 else contextlib.nullcontext(None)
             )
             sub_env = dict(os.environ)
+            # Drop the caller's PYTHONPATH so a declared acceptance or lint command never silently
+            # imports stale code from the caller's environment (a launcher shim, for example). A
+            # command that needs an import path must declare it itself or use the worktree's own
+            # environment. Scope: the command runs under `/bin/sh -lc`, so a login profile script
+            # that re-exports PYTHONPATH is outside what stripping the inherited environment covers.
+            sub_env.pop("PYTHONPATH", None)
             if port_offset is not None:
                 # Resolve once, so both names always carry ONE value and a nested CLI never meets a
                 # PITLOOP_/OCX_ pair that differs. A caller-leased offset under either name wins; a
