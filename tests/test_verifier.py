@@ -733,7 +733,8 @@ class InheritedPythonPathTests(unittest.TestCase):
     """
 
     PROBE = (
-        "import os, sys; print('PYTHONPATH=' + repr(os.environ.get('PYTHONPATH'))); "
+        "import os, sys; print('HOME=' + os.environ.get('HOME', '')); "
+        "print('PYTHONPATH=' + repr(os.environ.get('PYTHONPATH'))); "
         "sys.stdout.flush(); import decoy_mod; print('IMPORTED=' + decoy_mod.MARKER)"
     )
 
@@ -746,6 +747,13 @@ class InheritedPythonPathTests(unittest.TestCase):
         (self.decoy / "decoy_mod.py").write_text('MARKER = "decoy"\n', encoding="utf-8")
         self.cwd = base / "work"
         self.cwd.mkdir()
+        # An isolated HOME keeps the real login profile out of `/bin/sh -lc`; it stays patched
+        # through the Git fixture setup and every subprocess call in the test.
+        self.home = base / "home"
+        self.home.mkdir()
+        home_patch = patch.dict(os.environ, {"HOME": str(self.home)})
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
 
     def test_acceptance_and_lint_do_not_inherit_caller_pythonpath(self):
         command = f"{shlex.quote(sys.executable)} -c {shlex.quote(self.PROBE)}"
@@ -759,6 +767,7 @@ class InheritedPythonPathTests(unittest.TestCase):
                 with self.subTest(name=name):
                     result = run_shell_check(name, command, self.cwd, timeout_sec=60)
                     self.assertFalse(result.passed, result.output_excerpt)
+                    self.assertIn(f"HOME={self.home}", result.output_excerpt)
                     self.assertIn("PYTHONPATH=None", result.output_excerpt)
                     self.assertIn("ModuleNotFoundError", result.output_excerpt)
                     self.assertNotIn("IMPORTED=decoy", result.output_excerpt)
@@ -770,7 +779,8 @@ class InheritedPythonPathTests(unittest.TestCase):
         (self.decoy / "sample_pkg.py").write_text('VERSION = "decoy"\n', encoding="utf-8")
         fixture.write("src/sample_pkg.py", 'VERSION = "worktree"\n')
         fixture.commit("Add sample package")
-        probe = "import sample_pkg; print('VERSION=' + sample_pkg.VERSION)"
+        self.assertEqual(os.environ["HOME"], str(self.home))
+        probe = "import os; print('HOME=' + os.environ['HOME']); import sample_pkg; print('VERSION=' + sample_pkg.VERSION)"
         python = shlex.quote(sys.executable)
         bare = f"{python} -c {shlex.quote(probe)}"
         explicit = f"PYTHONPATH=src {python} -c {shlex.quote(probe)}"
@@ -785,6 +795,7 @@ class InheritedPythonPathTests(unittest.TestCase):
             report = run_verification(replace(fixture.task, acceptance_cmd=explicit))
             check = fixture.check_named(report, "acceptance")
             self.assertTrue(check.passed, check.output_excerpt)
+            self.assertIn(f"HOME={self.home}", check.output_excerpt)
             self.assertTrue(report.passed, [c.summary for c in report.checks if not c.passed])
             self.assertIn("VERSION=worktree", check.output_excerpt)
             self.assertNotIn("VERSION=decoy", check.output_excerpt)
