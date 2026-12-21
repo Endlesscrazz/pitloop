@@ -5762,6 +5762,14 @@ def _run_cli_critic(
         return report
 
 
+def _diff_rename_fields(diff_meta: Mapping[str, Any]) -> dict[str, Any]:
+    """The rename disclosure (full pair list) shared by the critic call, previews and receipts."""
+    return {
+        "diff_rename_mode": diff_meta.get("diff_rename_mode", "no_renames"),
+        "diff_renames": list(diff_meta.get("diff_renames", ())),
+    }
+
+
 def _review_override_scope(arguments: argparse.Namespace) -> Path:
     """The repo a review's override scope is checked against: the task's, else the working directory."""
     try:
@@ -6061,9 +6069,12 @@ def _review(arguments: argparse.Namespace) -> int:
                 prior_blockers = extract_prior_blockers(prior_review)
         all_changed = get_changed_files(worktree_path, diff_start_sha, head_sha)
         excluded_paths = match_excluded_paths(all_changed, effective_excludes)
+        diff_meta: dict[str, Any] = {}
         diff_text = get_review_diff(
-            worktree_path, diff_start_sha, head_sha, context_lines=3, exclude_globs=effective_excludes
+            worktree_path, diff_start_sha, head_sha, context_lines=3, exclude_globs=effective_excludes,
+            max_diff_chars=arguments.max_diff_chars, metadata_out=diff_meta,
         )
+        diff_rename_fields = _diff_rename_fields(diff_meta)
         reviewable_files = [p for p in all_changed if p not in excluded_paths]
         product_files = [p for p in reviewable_files if not _is_test_or_doc_path(p)]
         evidence_bloat_warning = _evidence_bloat_warning(excluded_paths, product_files, review_spec)
@@ -6115,6 +6126,7 @@ def _review(arguments: argparse.Namespace) -> int:
                 "enforce_opposite_vendor": effective_enforce,
                 "policy_opt_outs": list(review_opt_outs),
                 "diff_chars": len(diff_text),
+                **diff_rename_fields,
                 "excluded_paths": excluded_paths,
             }
             if arguments.json:
@@ -6240,6 +6252,7 @@ def _review(arguments: argparse.Namespace) -> int:
             verification_summary=v_summary,
             override_reason=arguments.override_reason,
             max_diff_chars=arguments.max_diff_chars,
+            **diff_rename_fields,
             frame_text=frame_text,
             timeout_sec=review_timeout,
             custom_harnesses=cfg.harnesses,
@@ -6360,6 +6373,7 @@ def _review(arguments: argparse.Namespace) -> int:
                     "excluded_file_count": len(excluded_paths),
                     "excluded_paths": excluded_paths[:50],
                     "truncated": len(diff_text) > arguments.max_diff_chars,
+                    **diff_rename_fields,
                     "override_reason": report.override_reason,
                     **({"review_auth_id": report.review_auth_id} if getattr(report, "review_auth_id", None) else {}),
                     "created_at": report.created_at,
@@ -10119,9 +10133,12 @@ def _build_loop_callbacks(
             prior = list_critic_reviews(machine.connection, row.project, row.task_id)
             next_round = next_effective_round(prior, fallback_rounds=row.review_rounds)
             tier_cap = default_max_rounds_for_tier(row.tier)
+            diff_meta: dict[str, Any] = {}
             diff_text = get_review_diff(
                 worktree, base_sha, head_sha, context_lines=3, exclude_globs=list(DEFAULT_REVIEW_EXCLUDES),
+                max_diff_chars=DEFAULT_MAX_DIFF_CHARS, metadata_out=diff_meta,
             )
+            diff_rename_fields = _diff_rename_fields(diff_meta)
             changed = get_changed_files(worktree, base_sha, head_sha)
             excluded = match_excluded_paths(changed, list(DEFAULT_REVIEW_EXCLUDES))
             prompt_sidecar = worktree.parent / f"{row.task_id}.prompt.md"
@@ -10153,6 +10170,7 @@ def _build_loop_callbacks(
                 base_sha=base_sha,
                 head_sha=head_sha,
                 diff_text=diff_text,
+                **diff_rename_fields,
                 round_num=next_round,
                 max_rounds=tier_cap,
                 verification_summary=v_summary,
@@ -10207,6 +10225,7 @@ def _build_loop_callbacks(
                         "blocker_count": len(report.blockers), "note_count": len(report.notes),
                         "attempt_id": attempt_id, "contract_fingerprint": contract_fp, "source": "loop",
                         "runtime": LOOP_RUNTIME,
+                        **diff_rename_fields,
                         **review_identity_payload(
                             report, author_executor=review_task.executor, author_model=review_task.model or None,
                             custom_harnesses=cfg.harnesses, enforce_opposite_vendor=loop_strictness[1],

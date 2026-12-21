@@ -691,6 +691,32 @@ def match_excluded_paths(
     return matched
 
 
+# Pinned so repository or user config (diff.renames, diff.renameLimit) cannot change the result.
+# `-l0` lifts the rename limit. Copy detection stays off: a copy would hide added content.
+_REVIEW_RENAME_FLAGS = ("--find-renames=50%", "--break-rewrites", "-l0")
+
+
+def _parse_rename_pairs(name_status: str) -> list[dict[str, Any]]:
+    """Return every rename in `git diff --name-status -z` output, sorted by old then new path."""
+    tokens = name_status.split("\0")
+    if tokens and not tokens[-1]:
+        tokens.pop()
+    renames: list[dict[str, Any]] = []
+    index = 0
+    while index < len(tokens):
+        status = tokens[index]
+        width = 3 if status[:1] in ("R", "C") else 2
+        fields = tokens[index + 1:index + width]
+        if not status or len(fields) != width - 1:
+            raise VerificationError("Unexpected git diff --name-status output")
+        if status[0] == "R":
+            if not status[1:].isdecimal():
+                raise VerificationError(f"Unexpected git rename status: {status!r}")
+            renames.append({"old_path": fields[0], "new_path": fields[1], "similarity": int(status[1:])})
+        index += width
+    return sorted(renames, key=lambda item: (item["old_path"], item["new_path"]))
+
+
 def get_review_diff(
     worktree: Path,
     base_sha: str,
@@ -698,15 +724,52 @@ def get_review_diff(
     *,
     context_lines: int = 3,
     exclude_globs: Sequence[str] = (),
+    max_diff_chars: int | None = None,
+    metadata_out: dict[str, Any] | None = None,
 ) -> str:
-    """Read contextual candidate diff with optional pathspec exclusions."""
+    """Read contextual candidate diff with optional pathspec exclusions.
+
+    The `--no-renames` diff is always read first and returned as-is when it fits
+    `max_diff_chars` (or no cap is given). Only an over-cap diff is re-read with pinned
+    rename detection; that diff is returned only when git reports at least one rename, and it
+    may still exceed the cap (the critic then refuses it). `metadata_out` receives
+    `diff_rename_mode`, every rename pair in `diff_renames`, and the measured sizes.
+    """
+    if max_diff_chars is not None and (type(max_diff_chars) is not int or max_diff_chars < 0):
+        raise ValueError("max_diff_chars must be a non-negative integer")
     pathspecs = [f":(exclude,glob){pat.strip()}" for pat in exclude_globs if pat and pat.strip()]
-    return _git(
-        worktree, "diff", "--no-color", f"--unified={max(0, int(context_lines))}",
+    unified = f"--unified={max(0, int(context_lines))}"
+    raw_diff = _git(
+        worktree, "diff", "--no-color", unified,
         "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
         "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
         f"{base_sha}..{head_sha}", "--", *pathspecs,
     )
+    metadata: dict[str, Any] = {
+        "diff_rename_mode": "no_renames", "diff_renames": [], "no_renames_chars": len(raw_diff),
+    }
+    review_diff = raw_diff
+    if max_diff_chars is not None and len(raw_diff) > max_diff_chars:
+        renames = _parse_rename_pairs(_git(
+            worktree, "diff", "--no-color", "--no-ext-diff", "--no-textconv", *_REVIEW_RENAME_FLAGS,
+            "--name-status", "-z", "--no-relative", "--ignore-submodules=none",
+            f"{base_sha}..{head_sha}", "--", *pathspecs,
+        ))
+        if renames:
+            review_diff = _git(
+                worktree, "diff", "--no-color", unified,
+                "--no-ext-diff", "--no-textconv", *_REVIEW_RENAME_FLAGS, "--no-relative",
+                "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
+                f"{base_sha}..{head_sha}", "--", *pathspecs,
+            )
+            metadata.update(
+                diff_rename_mode="rename_fallback", diff_renames=renames,
+                rename_fallback_chars=len(review_diff),
+            )
+    if metadata_out is not None:
+        metadata_out.update(metadata)
+    return review_diff
+
 
 def _path_matches_rules(path: str, rules: Sequence[str]) -> bool:
     normalized_path = posixpath.normpath(path)
