@@ -1321,9 +1321,11 @@ class VerifierPortOffsetTests(IsolatedCase):
         script = self.root / "nested.py"
         script.write_text(self.SCRIPT, encoding="utf-8")
         src_dir = str(Path(config.__file__).resolve().parents[1])
-        environment = {"HOME": str(self.root), "PYTHONPATH": src_dir, **env}
-        command = f"{shlex.quote(__import__('sys').executable)} {shlex.quote(str(script))}"
-        with mock.patch.dict(os.environ, environment):
+        command = (
+            f"PYTHONPATH={shlex.quote(src_dir)} "
+            f"{shlex.quote(__import__('sys').executable)} {shlex.quote(str(script))}"
+        )
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), **env}):
             return verifier.run_shell_check("nested", command, self.root, port_offset=self.COMPUTED, timeout_sec=60)
 
     @staticmethod
