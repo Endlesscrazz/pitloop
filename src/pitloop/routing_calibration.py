@@ -27,20 +27,23 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
 def _collect(connection, project, tier, custom):
     """Return current outcomes with harness and executor token observations."""
     from . import evals  # lazy: evals re-exports this module
+    from .tokens import TelemetryReadFilter
 
     rows = collect_outcomes(connection)
 
     tok: dict[tuple[str, str, str], int] = defaultdict(int)
     if _table_exists(connection, "token_turns"):
         cols = {r[1] for r in connection.execute("PRAGMA table_info(token_turns)")}
-        active = " AND COALESCE(superseded, 0) = 0" if "superseded" in cols else ""
+        clauses = ["role = 'executor'", "project IS NOT NULL", "task_id IS NOT NULL"]
+        if "superseded" in cols:
+            clauses.append("COALESCE(superseded, 0) = 0")
+        where, parameters = TelemetryReadFilter(connection).where(clauses)
         try:
             cutoffs = {k: c[0] for k, c in evals._load_task_cuts(connection).items() if c[2] >= 2}
         except sqlite3.Error:
             cutoffs = {}
         for proj, tid, harness, model, ts, total in connection.execute(
-            "SELECT project, task_id, harness, model, ts, total_tokens FROM token_turns "
-            "WHERE role = 'executor' AND project IS NOT NULL AND task_id IS NOT NULL" + active
+            f"SELECT project, task_id, harness, model, ts, total_tokens FROM token_turns{where}", parameters,
         ):
             key = (str(proj), str(tid))
             lane = _lane(harness, custom=custom) or _lane(model, custom=custom)

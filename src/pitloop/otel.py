@@ -17,6 +17,8 @@ import urllib.parse
 import urllib.request
 
 from .schema import TraceSpan
+from .tokens import get_task_attribution_status, get_telemetry_freshness
+from .workspace_profiles import resolve_telemetry_scope
 
 _NANOSECONDS = 1_000_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -98,9 +100,16 @@ def _sort_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def build_task_spans(connection: sqlite3.Connection, project: str,
-                     task_id: str) -> list[TraceSpan]:
-    """Read managed or legacy history without changing the database."""
+                     task_id: str, *, now: datetime | str | None = None) -> list[TraceSpan]:
+    """Read managed or legacy history without changing the database.
+
+    Only the ledger owner's active token rows count; the root span says how far to trust them.
+    """
+    scope = resolve_telemetry_scope(connection)
     records = {table: _read_rows(connection, table, project, task_id) for table in _TABLES}
+    records["token_turns"] = [
+        row for row in records["token_turns"] if not row.get("superseded") and scope.owns(row.get("cwd"))
+    ]
     if not any(records.values()):
         return []
 
@@ -149,6 +158,10 @@ def build_task_spans(connection: sqlite3.Connection, project: str,
         ("ocx.tokens.output", "output_tokens"),
     ):
         attributes[attribute] = sum(int(row.get(column) or 0) for row in records["token_turns"])
+    freshness = get_telemetry_freshness(connection, now=now)
+    attributes["pitloop.telemetry.freshness"] = freshness["status"]
+    attributes["pitloop.telemetry.attribution"] = get_task_attribution_status(
+        connection, project, task_id, freshness=freshness)
     root = TraceSpan(trace_id, root_id, None, "ocx.task", "INTERNAL", start,
                      max(start, end), "ERROR" if state == "failed" else "OK", attributes)
     children = []

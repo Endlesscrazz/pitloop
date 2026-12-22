@@ -450,6 +450,10 @@ class TokenSummary:
     today_output_tokens: int = 0
     cache_hit_ratio: float = 0.0
     shunt_tokens_saved: int = 0
+    # None means the producer did not report freshness; it never means "fresh".
+    freshness_status: str | None = None
+    last_synced_at: str | None = None
+    excluded_foreign_rows: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -541,6 +545,7 @@ class BudgetStatus:
     estimated_cost_usd: float
     max_cost_usd: float
     reason: str
+    telemetry_status: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

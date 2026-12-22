@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
+import contextlib
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 import json
@@ -23,6 +24,7 @@ from .schema import (
     ddl_transaction, ensure_admission_schema, ensure_runtime_bindings_schema, execute_ddl_script,
     schema_is_current,
 )
+from .workspace_profiles import resolve_telemetry_scope
 
 
 class InvalidTransitionError(ValueError):
@@ -808,21 +810,30 @@ class TaskStateMachine:
                 )
                 if cutoff is not None:
                     cutoffs[task] = cutoff
+            owns = None
+            if cutoffs:
+                # A ledger with no provable owner keeps its token rows as they are.
+                with contextlib.suppress(ValueError):
+                    owns = resolve_telemetry_scope(self.connection).owns
             for table, key, timestamp in (
                 ("critic_reviews", "review_id", "created_at"),
                 ("verifications", "verification_id", "created_at"),
                 ("token_turns", "turn_key", "ts"),
             ):
+                is_turns = table == "token_turns"
+                if is_turns and owns is None:
+                    continue
                 for (project, task_id), cutoff in cutoffs.items():
                     rows = self.connection.execute(
-                        f"SELECT {key}, {timestamp} FROM {table} "
+                        f"SELECT {key}, {timestamp}{', cwd' if is_turns else ''} FROM {table} "
                         "WHERE project = ? AND task_id = ? AND COALESCE(superseded, 0) = 0",
                         (project, task_id),
                     ).fetchall()
                     self.connection.executemany(
                         f"UPDATE {table} SET superseded = 1 WHERE {key} = ?",
                         [(row[0],) for row in rows
-                         if (row_ts := _safe_ts(row[1])) is not None and row_ts < cutoff],
+                         if (row_ts := _safe_ts(row[1])) is not None and row_ts < cutoff
+                         and (not is_turns or owns(row[2]))],
                     )
 
     def __enter__(self) -> TaskStateMachine:
@@ -2307,15 +2318,15 @@ class TaskStateMachine:
         counts = {state: 0 for state in ("needs_you", "ready_to_merge", "running", "failed")}
         for task in tasks:
             counts[task.state] += 1
-        from .tokens import get_today_telemetry
+        from .tokens import get_today_telemetry, has_telemetry
 
         today_prefix = timestamp[:10] if len(timestamp) >= 10 else None
-        summary = get_today_telemetry(self.connection, today_prefix=today_prefix)
-        telemetry = (
-            summary
-            if (summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0)
-            else None
-        )
+        try:
+            summary = get_today_telemetry(self.connection, today_prefix=today_prefix, now=timestamp)
+        except ValueError:
+            # No provable owner: publish the task state without any usage claim.
+            summary = None
+        telemetry = summary if summary is not None and has_telemetry(summary) else None
         active_goals = self.list_goals(include_done=False)
         return StateSnapshot(
             version=STATE_VERSION,

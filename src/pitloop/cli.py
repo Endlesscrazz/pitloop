@@ -275,7 +275,8 @@ from .shunt import (
 )
 from .tokens import (
     default_claude_projects_dir, default_codex_sessions_dirs, default_gemini_dirs,
-    estimate_weighted_cost_usd, get_today_telemetry, get_token_report, sync_token_logs,
+    describe_telemetry, estimate_weighted_cost_usd, get_today_telemetry, get_token_report, has_telemetry,
+    sync_token_logs,
 )
 from .process_utils import terminate_process_group
 from .state_machine import (
@@ -1395,10 +1396,14 @@ def _sync(arguments: argparse.Namespace, *, emit: bool = True) -> dict[str, Any]
         records = store.get_task_records()
         connection = getattr(store, "connection", None)
         if isinstance(connection, sqlite3.Connection):
-            sync_token_logs(connection)
-            summary = get_today_telemetry(connection)
-            if summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0:
-                telemetry = summary
+            try:
+                sync_token_logs(connection)
+                summary = get_today_telemetry(connection)
+            except ValueError as error:
+                # The task state still syncs; usage with no provable owner is not published.
+                print(f"pitloop: warning: token telemetry skipped: {error}", file=sys.stderr)
+            else:
+                telemetry = summary if has_telemetry(summary) else None
     # Probe Herdr first; every SQLite fact (managed tasks, bindings, goals with their execution
     # controls, claims, review locks, planner waits) is re-read afterwards, inside the shared
     # snapshot lock, so a `goal stop` committed during the probe is never overwritten (CP04).
@@ -7239,7 +7244,7 @@ def _tokens(arguments: argparse.Namespace) -> int:
         )
         shunt_stats = get_shunt_stats(machine.connection, since=arguments.since)
         machine.publish_state()
-    payload = {"sync": sync_info, "report": report, "shunt": shunt_stats}
+    payload = {"sync": sync_info, "report": report, "shunt": shunt_stats, **_profile_json()}
     if arguments.json:
         print(json.dumps(payload, ensure_ascii=False))
         return 0
@@ -7252,6 +7257,10 @@ def _tokens(arguments: argparse.Namespace) -> int:
         f"cache_read={_format_tok(totals['cache_read_tokens'])} "
         f"out={_format_tok(totals['output_tokens'])}) · cache hit {cache_pct}%"
     )
+    print(describe_telemetry(
+        report["freshness"], report["excluded_foreign_rows"], report["task_attribution"]))
+    if sync_info["parse_errors"]:
+        print(f"Warning: {sync_info['parse_errors']} log entries could not be parsed in this sync")
     if totals.get("shunt_tokens_saved", 0) > 0:
         print(f"Shunt saved: {_format_tok(totals['shunt_tokens_saved'])} est. context tokens")
     if report.get("by_harness"):
@@ -8177,11 +8186,12 @@ def _budget_check(arguments: argparse.Namespace) -> int:
     else:
         mode_tag = "ENFORCED" if status.enabled else "ADVISORY (off)"
         verdict = "OK" if status.within_budget else "EXCEEDED"
-        print(
-            f"Budget [{mode_tag}] {verdict} · {status.project}/{status.task_id} · "
-            f"{status.total_tokens}/{status.max_total_tokens} tok · "
-            f"${status.estimated_cost_usd:.4f}/${status.max_cost_usd:.2f} est."
-        )
+        if status.total_tokens == 0 and status.telemetry_status != "matched_fresh":
+            usage = f"no verified usage (telemetry {status.telemetry_status})"
+        else:
+            usage = (f"{status.total_tokens}/{status.max_total_tokens} tok · "
+                     f"${status.estimated_cost_usd:.4f}/${status.max_cost_usd:.2f} est.")
+        print(f"Budget [{mode_tag}] {verdict} · {status.project}/{status.task_id} · {usage}")
         print(f"  {status.reason}")
     return 0 if status.within_budget else 1
 

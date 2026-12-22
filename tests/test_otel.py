@@ -144,6 +144,7 @@ class TaskSpanTests(unittest.TestCase):
         self.assertEqual(root.attributes, {
             "ocx.project": PROJECT, "ocx.task_id": TASK_ID, "ocx.executor": "codex", "ocx.tier": 3,
             "ocx.state": "failed", "ocx.tokens.total": 400, "ocx.tokens.cache_read": 70, "ocx.tokens.output": 70,
+            "pitloop.telemetry.freshness": "never_synced", "pitloop.telemetry.attribution": "matched_stale",
         })
         by_name = {span.name: span for span in spans}
         self.assertEqual(set(by_name), {"ocx.task", "ocx.verify", "ocx.event.running", "ocx.event.failed",

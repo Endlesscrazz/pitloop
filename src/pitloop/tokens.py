@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+import contextlib
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
+import stat
+import sys
 import zlib
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
@@ -16,6 +24,18 @@ from urllib.parse import quote, unquote, urlparse
 from pitloop.config import WORKFLOW_FILENAME, _policy_file, load_workflow_policy, resolve_setting
 from pitloop.herdr import extract_worktree_identity
 from pitloop.schema import TokenSummary, TokensPolicySpec, ddl_transaction, ensure_telemetry_v2_schema
+from pitloop.workspace_profiles import (
+    FOREIGN, OWNED, TelemetryScope, WorkspaceProfile, activate_workspace_profile, connection_db_file,
+    resolve_telemetry_scope,
+)
+
+# A caller that narrows this window sees only recent files, so it can never certify a full check.
+DEFAULT_SYNC_WINDOW_DAYS = 30.0
+FRESHNESS_STALE_AFTER_SEC = 900
+# Callers often pass a clock truncated to whole seconds, which can trail the last check slightly.
+_CLOCK_SKEW_TOLERANCE_SEC = 2.0
+# Key prefix for a session whose natural key is already taken by a legacy row of another owner.
+_SCOPED_PREFIX = "scoped:"
 
 def estimate_weighted_cost_usd(
     model: str | None, *, input_tokens: int = 0, cache_create_tokens: int = 0,
@@ -153,6 +173,10 @@ ON CONFLICT(turn_key) DO UPDATE SET
 """
 def _ensure_agy_stream_totals(connection: sqlite3.Connection) -> None:
     _ensure_session_totals(connection, "agy_stream_totals")
+    with ddl_transaction(connection):
+        if "foreign_baselines" not in _columns(connection, "agy_stream_totals"):
+            # On one owned row of a session: see _ProfileScan._save_agy_cursors.
+            connection.execute("ALTER TABLE agy_stream_totals ADD COLUMN foreign_baselines TEXT")
 
 
 def _ensure_codex_session_totals(connection: sqlite3.Connection) -> None:
@@ -173,6 +197,9 @@ def _ensure_session_totals(connection: sqlite3.Connection, table: str) -> None:
                 connection.execute(
                     f"ALTER TABLE {table} ADD COLUMN sup_{column} INTEGER NOT NULL DEFAULT 0"
                 )
+            # The session's raw cumulative reading. NULL marks a row that no scoped sync wrote.
+            if f"last_seen_{column}" not in columns:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN last_seen_{column} INTEGER")
 
 
 def _ensure_token_file_contexts(connection: sqlite3.Connection) -> None:
@@ -187,6 +214,32 @@ def _ensure_token_file_contexts(connection: sqlite3.Connection) -> None:
             "file_path TEXT PRIMARY KEY, session_id TEXT NOT NULL, cwd TEXT, "
             "model TEXT NOT NULL)"
         )
+        # Set only by a scoped sync, for a file that produced an owned turn. A legacy row has NULL,
+        # so its watermark and cwd are never trusted.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(token_file_contexts)")}
+        if "owner_profile" not in columns:
+            connection.execute("ALTER TABLE token_file_contexts ADD COLUMN owner_profile TEXT")
+
+
+def _ensure_token_sync_meta(connection: sqlite3.Connection) -> None:
+    """One row per ledger: when logs were last checked, separate from when data last arrived."""
+    with ddl_transaction(connection):
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS token_sync_meta ("
+            "singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1), "
+            "profile_name TEXT NOT NULL, last_checked_at TEXT, last_data_at TEXT, last_attempt_at TEXT, "
+            "last_subset_sync_at TEXT, last_status TEXT, last_error TEXT, "
+            "files_scanned INTEGER NOT NULL DEFAULT 0, turns_upserted INTEGER NOT NULL DEFAULT 0, "
+            "turns_skipped_foreign INTEGER NOT NULL DEFAULT 0, "
+            "turns_skipped_unmapped INTEGER NOT NULL DEFAULT 0, "
+            "parse_errors INTEGER NOT NULL DEFAULT 0, "
+            # The state to report until the first complete check: never_synced or legacy_unverified.
+            "initial_state TEXT NOT NULL DEFAULT 'never_synced', "
+            # Random key of this ledger's opaque model keys; set once, with the first cursor that uses it.
+            "ledger_salt TEXT)"
+        )
+        if "ledger_salt" not in _columns(connection, "token_sync_meta"):
+            connection.execute("ALTER TABLE token_sync_meta ADD COLUMN ledger_salt TEXT")
 
 
 def _seed_codex_session_totals(
@@ -732,8 +785,12 @@ def _ingest_agy_sqlite_db(
     connection: sqlite3.Connection,
     db_path: Path,
     observed_at: str,
+    scan: _ProfileScan | None = None,
 ) -> tuple[int, int]:
-    """Read-only idempotent ingestion of all completed generation steps in an Antigravity .db file."""
+    """Read-only idempotent ingestion of all completed generation steps in an Antigravity .db file.
+
+    With a profile scan, nothing is written unless the active profile owns the conversation's cwd.
+    """
     accepted = 0
     errors = 0
     if db_path.is_symlink() or not db_path.is_file():
@@ -761,6 +818,8 @@ def _ingest_agy_sqlite_db(
         rows = ext_conn.execute(
             "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx ASC"
         ).fetchall()
+        if scan is not None and not scan.admit(cwd, len(rows)):
+            return 0, 0
 
         for step_idx, raw_meta in rows:
             if not isinstance(raw_meta, (bytes, memoryview)):
@@ -808,7 +867,8 @@ def _ingest_agy_sqlite_db(
                 accepted += cursor.rowcount
             except (ValueError, TypeError, OverflowError):
                 errors += 1
-        _reconcile_agy_session(connection, session_id)
+        if scan is None or _agy_totals_owned(connection, scan.scope, session_id):
+            _reconcile_agy_session(connection, session_id)
     except sqlite3.Error:
         errors += 1
     finally:
@@ -817,9 +877,10 @@ def _ingest_agy_sqlite_db(
 
 
 def _build_gemini_project_hash_map(
-    connection: sqlite3.Connection, gemini_roots: Sequence[Path],
+    connection: sqlite3.Connection, gemini_roots: Sequence[Path], scope: TelemetryScope | None = None,
 ) -> dict[str, str]:
-    """Match Gemini project hashes to known repository and worktree paths."""
+    """Match Gemini project hashes to known repository and worktree paths the scope owns."""
+    owns = scope.owns if scope is not None else (lambda _path: True)
     candidates: dict[str, None] = {}
     repo_roots: list[str] = []
     project_hash_map: dict[str, str] = {}
@@ -832,9 +893,9 @@ def _build_gemini_project_hash_map(
         try:
             for row in connection.execute(query):
                 for raw_p in row:
-                    if isinstance(raw_p, str) and raw_p:
+                    if isinstance(raw_p, str) and raw_p and owns(raw_p):
                         candidates.setdefault(raw_p, None)
-                if query.endswith("FROM tasks") and row[0]:
+                if query.endswith("FROM tasks") and row[0] and owns(row[0]):
                     repo_roots.append(row[0])
         except sqlite3.OperationalError:
             continue
@@ -844,7 +905,7 @@ def _build_gemini_project_hash_map(
                 raw_p = p_file.read_text(encoding="utf-8").strip()
             except (OSError, UnicodeError):
                 continue
-            if raw_p:
+            if raw_p and owns(raw_p):
                 project_hash_map[p_file.parent.name] = raw_p
                 candidates.setdefault(raw_p, None)
                 repo_roots.append(raw_p)
@@ -857,7 +918,7 @@ def _build_gemini_project_hash_map(
             repo_root.parent / f"{repo_root.name}-worktrees",
         ):
             for child in worktrees_root.glob("*"):
-                if child.is_dir():
+                if child.is_dir() and owns(str(child)):
                     candidates.setdefault(str(child), None)
     for raw_p in candidates:
         variants = [raw_p, os.path.normpath(raw_p), str(Path(raw_p).expanduser())]
@@ -936,6 +997,7 @@ def _ingest_gemini_session_json(
     json_path: Path,
     observed_at: str,
     project_hash_map: dict[str, str] | None = None,
+    scan: _ProfileScan | None = None,
 ) -> tuple[int, int]:
     try:
         payload = json.loads(json_path.read_text(encoding="utf-8"))
@@ -954,6 +1016,11 @@ def _ingest_gemini_session_json(
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return 0, 0
+    if scan is not None:
+        turns = sum(isinstance(msg.get("tokens") or msg.get("usage"), dict)
+                    for msg in messages if isinstance(msg, dict))
+        if not scan.admit(cwd, turns):
+            return 0, 0
     accepted = 0
     errors = 0
     for idx, msg in enumerate(messages):
@@ -994,7 +1061,8 @@ def _ingest_gemini_session_json(
         except (ValueError, TypeError, AttributeError, OverflowError):
             errors += 1
             continue
-    _reconcile_agy_session(connection, session_id)
+    if scan is None or _agy_totals_owned(connection, scan.scope, session_id):
+        _reconcile_agy_session(connection, session_id)
     return accepted, errors
 
 
@@ -1133,6 +1201,19 @@ def _codex_context(
     return _stored_codex_context(connection, context["session_id"]) or context
 
 
+def _codex_usage_counts(usage: Mapping[str, Any]) -> tuple[int, ...]:
+    raw_input = int(usage.get("input_tokens") or 0)
+    cached_input = int(usage.get("cached_input_tokens") or 0)
+    cache_write = int(usage.get("cache_write_input_tokens") or 0)
+    uncached_input = max(0, raw_input - cached_input)
+    output_tokens = int(usage.get("output_tokens") or 0)
+    reasoning = int(usage.get("reasoning_output_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (
+        uncached_input + cache_write + cached_input + output_tokens
+    ))
+    return uncached_input, cache_write, cached_input, output_tokens, reasoning, total_tokens
+
+
 def _ingest_codex(
     connection: sqlite3.Connection, row: dict[str, Any],
     context: dict[str, Any], observed_at: str,
@@ -1170,25 +1251,14 @@ def _ingest_codex(
     info = payload.get("info")
     if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
         return 0
-    total = info["total_token_usage"]
-    raw_input = int(total.get("input_tokens") or 0)
-    cached_input = int(total.get("cached_input_tokens") or 0)
-    cache_write = int(total.get("cache_write_input_tokens") or 0)
-    uncached_input = max(0, raw_input - cached_input)
-    output_tokens = int(total.get("output_tokens") or 0)
-    reasoning = int(total.get("reasoning_output_tokens") or 0)
-    total_tokens = int(total.get("total_tokens") or (
-        uncached_input + cache_write + cached_input + output_tokens
-    ))
+    counts = _codex_usage_counts(info["total_token_usage"])
     session_id = context["session_id"]
     _upsert_codex_session_total(
         connection, session_id,
         str(row.get("timestamp") or observed_at), context["cwd"], context["model"],
-        (uncached_input, cache_write, cached_input, output_tokens, reasoning, total_tokens),
+        counts,
     )
     return _reconcile_codex_session(connection, session_id)
-
-
 
 
 def _ingest_agy_stream_jsonl(
@@ -1200,8 +1270,12 @@ def _ingest_agy_stream_jsonl(
     *,
     context: dict[str, Any] | None = None,
     project_hash_map: dict[str, str] | None = None,
+    sink: list[_AgyUsage] | None = None,
 ) -> int:
-    """Ingest an Antigravity / Gemini CLI stream-json NDJSON usage event."""
+    """Ingest an Antigravity / Gemini CLI stream-json NDJSON usage event.
+
+    With a sink, parsed usage goes to the sink and nothing is written.
+    """
     explicit_msg_id = row.get("message_id") or row.get("id") or row.get("turn_id")
     usage = (
         row.get("usage")
@@ -1220,6 +1294,9 @@ def _ingest_agy_stream_jsonl(
         row_cwd = project_hash_map.get(project_hash)
     context = {} if context is None else context
     if isinstance(project_hash, str) and project_hash:
+        if sink is not None and row_cwd is None and project_hash != context.get("project_hash"):
+            # The session moved to a project this profile cannot resolve; the old cwd is not its cwd.
+            context["cwd"] = None
         context["project_hash"] = project_hash
     for key, value in (("session_id", sid), ("model", mod), ("cwd", row_cwd)):
         if value:
@@ -1255,7 +1332,9 @@ def _ingest_agy_stream_jsonl(
                 model_row["message_id"] = f"{explicit_msg_id}:{model_name}"
             accepted += _ingest_agy_stream_jsonl(
                 connection, model_row, file_key, line_offset, observed_at,
-                context=context, project_hash_map=project_hash_map,
+                # With a sink, a model in the map is not the session's current model.
+                context=context if sink is None else dict(context),
+                project_hash_map=project_hash_map, sink=sink,
             )
         return accepted
     out_tok = max(0, int(
@@ -1285,6 +1364,15 @@ def _ingest_agy_stream_jsonl(
     cwd = row_cwd or context.get("cwd")
     model = str(mod or context.get("model") or "gemini-4-hydrogen")
     ts = str(row.get("timestamp") or row.get("created_at") or observed_at)
+    if sink is not None:
+        cumulative = bool(row.get("_stream_summary_key")) or explicit_msg_id is None
+        if not cumulative:
+            billed_out += max(0, total - (uncached + cached + billed_out))
+        sink.append(_AgyUsage(
+            session_id, None if cumulative else f"agy:{session_id}:{explicit_msg_id}", ts, cwd, model,
+            (uncached, 0, cached, billed_out, thoughts, total), per_model=bool(row.get("_stream_summary_key")),
+        ))
+        return 0
     if row.get("_stream_summary_key") or explicit_msg_id is None:
         _ensure_agy_stream_totals(connection)
         turn_key = str(row.get("_stream_summary_key") or f"agy-stream:{session_id}")
@@ -1325,34 +1413,684 @@ def _ingest_agy_stream_jsonl(
     return cursor.rowcount
 
 
-def sync_token_logs(
-    connection: sqlite3.Connection, *,
-    claude_projects_dir: Path | None = None,
-    codex_sessions_dirs: Sequence[Path] | None = None,
-    gemini_dirs: Sequence[Path] | None = None,
-    max_age_days: float | None = 30.0,
-) -> dict[str, int]:
-    """Commit complete JSONL lines and byte watermarks together.
+def _note_unreadable(error: OSError, unreadable: list[str]) -> None:
+    """Record a log location that exists but could not be read; a vanished file is not a problem."""
+    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        unreadable.append(type(error).__name__)
 
-    files_scanned counts files with unread bytes or a reset watermark.
-    turns_upserted counts accepted usage rows, including streaming updates.
+
+def _log_files(root: Path, pattern: str, unreadable: list[str]) -> list[Path]:
+    """Files below root that match pattern, in a stable order. An absent root has no files."""
+    try:
+        if not stat.S_ISDIR(os.stat(root).st_mode):
+            return []
+    except OSError as error:
+        _note_unreadable(error, unreadable)
+        return []
+    found: list[Path] = []
+    for directory, subdirectories, names in os.walk(
+        root, onerror=lambda error: _note_unreadable(error, unreadable),
+    ):
+        subdirectories.sort()
+        found.extend(Path(directory) / name for name in sorted(names) if fnmatchcase(name, pattern))
+    return found
+
+
+_ZERO_COUNTS = (0,) * len(_TOKEN_COLUMNS)
+_LAST_SEEN_COLUMNS = tuple(f"last_seen_{column}" for column in _TOKEN_COLUMNS)
+
+
+def _add_counts(left: Sequence[int], right: Sequence[int]) -> tuple[int, ...]:
+    return tuple(int(a) + int(b) for a, b in zip(left, right))
+
+
+def _sum_counts(readings: Iterable[Sequence[int]]) -> tuple[int, ...]:
+    total = _ZERO_COUNTS
+    for counts in readings:
+        total = _add_counts(total, counts)
+    return total
+
+
+def _counts_delta(current: Sequence[int], seen: Sequence[int]) -> tuple[int, ...]:
+    """Usage in a cumulative reading that an earlier reading of the same session did not cover."""
+    return _agy_stream_residuals({"": current}, {"": seen})[""]
+
+
+def _agy_totals_owned(connection: sqlite3.Connection, scope: TelemetryScope, session_key: str) -> bool:
+    """False when a legacy stream total of this session is not owned; it must stay untouched."""
+    return all(scope.owns(row[0]) for row in connection.execute(
+        "SELECT DISTINCT cwd FROM agy_stream_totals WHERE session_id = ?", (session_key,),
+    ))
+
+
+@dataclass(frozen=True)
+class _AgyUsage:
+    """One parsed stream event; turn_key is None for a session-cumulative summary."""
+    session_id: str
+    turn_key: str | None
+    ts: str
+    cwd: str | None
+    model: str
+    counts: tuple[int, ...]
+    # A summary covers either this one model or, when False, the whole session under its latest model.
+    per_model: bool = False
+
+
+@dataclass(frozen=True)
+class _TrackedFile:
+    inode: int
+    offset: int
+    session_id: str
+    cwd: str | None
+    model: str
+
+
+@dataclass
+class _LogContext:
+    """Running metadata of one JSONL file."""
+    values: dict[str, Any]
+    # False until any cwd was seen: usage before that belongs to nobody yet.
+    cwd_known: bool = False
+    foreign: bool = False
+    owned_model: str = ""
+    held: list[_AgyUsage] = field(default_factory=list)
+
+
+@dataclass
+class _CodexCursor:
+    """Last cumulative reading of one Codex session; written only once the session is owned."""
+    key: str
+    seen: tuple[int, ...] = _ZERO_COUNTS
+    credited: tuple[int, ...] = _ZERO_COUNTS
+    owned: bool = False
+    has_baseline: bool = False
+    ts: str = ""
+    cwd: str | None = None
+    model: str = "unknown"
+
+
+@dataclass
+class _AgyCursor:
+    """Last cumulative stream readings of one Antigravity session.
+
+    Every key is the opaque key of a model name. models holds one baseline for each model, so no
+    usage can move between models. unsplit holds the usage that only a total of the whole session
+    has covered so far, under the model that this total named. stored has the models with a row.
     """
-    claude_root = (
-        default_claude_projects_dir() if claude_projects_dir is None
-        else Path(claude_projects_dir).expanduser()
-    )
-    codex_roots = (
-        default_codex_sessions_dirs() if codex_sessions_dirs is None
-        else [Path(directory).expanduser() for directory in codex_sessions_dirs]
-    )
-    gemini_roots = (
-        default_gemini_dirs() if gemini_dirs is None
-        else [Path(directory).expanduser() for directory in gemini_dirs]
-    )
-    now = datetime.now(timezone.utc)
-    observed_at = now.isoformat().replace("+00:00", "Z")
-    cutoff = None if max_age_days is None else now.timestamp() - max_age_days * 86400
-    summary = {"files_scanned": 0, "turns_upserted": 0, "parse_errors": 0}
+    prefix: str = ""
+    models: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    unsplit: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    stored: set[str] = field(default_factory=set)
+    owned: bool = False
+
+    def advance(self, readings: Mapping[str, tuple[str, tuple[int, ...]]], per_model: bool) -> dict[str, tuple[int, ...]]:
+        """Move the baselines to new readings, given as model -> (key, counts); return the new usage by model."""
+        deltas: dict[str, tuple[int, ...]] = {}
+        if not per_model:
+            covered = _sum_counts([*self.models.values(), *self.unsplit.values()])
+            for model, (key, counts) in readings.items():
+                deltas[model] = _counts_delta(counts, covered)
+                self.unsplit[key] = _add_counts(self.unsplit.get(key, _ZERO_COUNTS), deltas[model])
+        else:
+            for model, (key, counts) in readings.items():
+                seen = self.models.get(key, _ZERO_COUNTS)
+                if counts[5] > seen[5]:
+                    self.models[key] = counts
+                delta, unsplit = _counts_delta(counts, seen), self.unsplit.pop(key, _ZERO_COUNTS)
+                deltas[model] = _counts_delta(delta, unsplit)
+                self.unsplit[key] = _counts_delta(unsplit, delta)
+            # A total can also cover models that it did not name. Spend what is left one model at a time.
+            # Models without a row come first, so it hides another profile's model before it hides usage
+            # of a model that this profile is known to run. Then the larger count comes first: neither
+            # a model name nor its random key may decide the order.
+            def rank(key: str, counts: tuple[int, ...]) -> tuple[Any, ...]:
+                return key in self.stored, -counts[5], counts
+
+            order = sorted(deltas, key=lambda model: rank(readings[model][0], deltas[model]))
+            for named in sorted(self.unsplit, key=lambda key: rank(key, self.unsplit[key])):
+                for model in order:
+                    delta, left = deltas[model], self.unsplit[named]
+                    deltas[model] = _counts_delta(delta, left)
+                    self.unsplit[named] = _counts_delta(left, delta)
+        self.unsplit = {key: counts for key, counts in self.unsplit.items() if counts[5] > 0}
+        return {model: delta for model, delta in deltas.items() if delta[5] > 0}
+
+
+class _ProfileScan:
+    """Scan shared log roots for one profile.
+
+    Only usage whose cwd the profile owns is written. A file or session with no owned turn leaves no
+    row at all, so it is read again from the start on the next sync. Cumulative readings (Codex, and
+    Antigravity stream summaries) are credited as deltas, so usage from another profile's part of a
+    session moves the cursor and is never credited.
+    """
+
+    def __init__(
+        self, connection: sqlite3.Connection, scope: TelemetryScope, observed_at: str,
+        cutoff: float | None, summary: dict[str, int], unreadable: list[str],
+    ) -> None:
+        self.connection = connection
+        self.scope = scope
+        self.observed_at = observed_at
+        self.cutoff = cutoff
+        self.summary = summary
+        self.unreadable = unreadable
+        self.hash_map: dict[str, str] = {}
+        self._visited: set[str] = set()
+        self._codex: dict[str, _CodexCursor] = {}
+        self._agy: dict[str, _AgyCursor] = {}
+        self._salt = ""
+        # The salt that stored cursors depend on; the caller saves it in the same transaction.
+        self.used_salt: str | None = None
+        self._tracked = {
+            row[0]: _TrackedFile(row[1], row[2], row[3], row[4] if scope.owns(row[4]) else None, row[5])
+            for row in connection.execute(
+                "SELECT w.file_path, w.inode, w.byte_offset, c.session_id, c.cwd, c.model "
+                "FROM token_watermarks w JOIN token_file_contexts c ON c.file_path = w.file_path "
+                "WHERE c.owner_profile = ?", (scope.name,),
+            )
+        }
+
+    # ---------------------------------------------------------------- shared steps
+
+    def run(self, claude_root: Path, codex_roots: Sequence[Path], gemini_roots: Sequence[Path]) -> None:
+        for path in _log_files(claude_root, "*.jsonl", self.unreadable):
+            self._scan_jsonl("claude", path)
+        # Rollout names start with their timestamp: name order replays a resumed session in order.
+        codex_files = [path for root in codex_roots for path in _log_files(root, "*.jsonl", self.unreadable)]
+        for path in sorted(codex_files, key=lambda path: (path.name, str(path))):
+            self._scan_jsonl("codex", path)
+        self._save_codex_cursors()
+        if gemini_roots:
+            self.hash_map = _build_gemini_project_hash_map(self.connection, gemini_roots, self.scope)
+        for root in gemini_roots:
+            for path in _log_files(root, "*.db", self.unreadable):
+                if (not path.is_symlink() and path.name != "conversation_summaries.db"
+                        and path.resolve().is_relative_to(root.resolve())):
+                    self._scan_agy_db(path)
+            for path in _log_files(root, "session-*.json", self.unreadable):
+                self._scan_gemini_json(path)
+            for path in _log_files(root, "*.jsonl", self.unreadable):
+                self._scan_jsonl("agy", path)
+        self._save_agy_cursors()
+
+    def admit(self, cwd: str | None, turns: int = 1) -> bool:
+        """True when the profile owns cwd; otherwise count the usage as skipped."""
+        status = self.scope.classify(cwd)
+        if status == OWNED:
+            return True
+        self.summary["turns_skipped_foreign" if status == FOREIGN else "turns_skipped_unmapped"] += turns
+        return False
+
+    def _first_visit(self, path: Path) -> str | None:
+        file_path = str(path.absolute())
+        if file_path in self._visited:
+            return None
+        self._visited.add(file_path)
+        return file_path
+
+    def _is_too_old(self, file_path: str, mtime: float) -> bool:
+        return file_path not in self._tracked and self.cutoff is not None and mtime < self.cutoff
+
+    def _track(
+        self, file_path: str, inode: int, offset: int, *,
+        session_id: str, cwd: str | None = None, model: str = "",
+    ) -> None:
+        """Save the watermark of a file with an owned turn; a cwd the profile does not own is dropped."""
+        self.connection.execute(
+            "INSERT INTO token_file_contexts (file_path, session_id, cwd, model, owner_profile) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(file_path) DO UPDATE SET "
+            "session_id = excluded.session_id, cwd = excluded.cwd, model = excluded.model, "
+            "owner_profile = excluded.owner_profile",
+            (file_path, session_id, cwd if self.scope.owns(cwd) else None, model, self.scope.name),
+        )
+        self.connection.execute(
+            "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+            "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+            (file_path, inode, offset, self.observed_at),
+        )
+
+    # ---------------------------------------------------------------- JSONL files
+
+    def _scan_jsonl(self, harness: str, path: Path) -> None:
+        file_path = self._first_visit(path)
+        if file_path is None:
+            return
+        try:
+            info = path.stat()
+            tracked = self._tracked.get(file_path)
+            if self._is_too_old(file_path, info.st_mtime):
+                return
+            if tracked is not None and (tracked.inode, tracked.offset) == (info.st_ino, info.st_size):
+                return
+            stream = path.open("rb")
+        except OSError as error:
+            _note_unreadable(error, self.unreadable)
+            return
+        ingest = {"claude": self._claude_row, "codex": self._codex_row, "agy": self._agy_row}[harness]
+        with stream:
+            info = os.fstat(stream.fileno())
+            if tracked is not None and (tracked.inode != info.st_ino or tracked.offset > info.st_size):
+                tracked = None  # rotated or truncated: this is a different file under the same name
+            context = self._start_context(harness, path, tracked)
+            offset = tracked.offset if tracked is not None else 0
+            has_owned = tracked is not None
+            errors = 0
+            self.summary["files_scanned"] += 1
+            stream.seek(offset)
+            while True:
+                line_offset = stream.tell()
+                raw_line = stream.readline()
+                if not raw_line.endswith(b"\n"):
+                    break
+                offset = stream.tell()
+                if not raw_line.strip():
+                    continue
+                try:
+                    row = json.loads(raw_line)
+                    if not isinstance(row, dict):
+                        raise ValueError("JSONL row must be an object")
+                    has_owned = ingest(row, path.stem, line_offset, context) or has_owned
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    errors += 1
+        self.summary["turns_skipped_unmapped"] += len(context.held)
+        if has_owned or not context.foreign:
+            # A damaged line in a log that only another profile uses is not this profile's gap.
+            self.summary["parse_errors"] += errors
+        if has_owned:
+            self._track(
+                file_path, info.st_ino, offset, session_id=str(context.values["session_id"] or path.stem),
+                cwd=context.values["cwd"], model=context.owned_model,
+            )
+
+    def _start_context(self, harness: str, path: Path, tracked: _TrackedFile | None) -> _LogContext:
+        if tracked is not None:
+            # A NULL cwd means the session was last seen outside this profile: never guess it again.
+            return _LogContext(
+                {"session_id": tracked.session_id, "cwd": tracked.cwd, "model": tracked.model or None},
+                cwd_known=True, owned_model=tracked.model,
+            )
+        cwd = _resolve_gemini_path_cwd(path, self.hash_map) if harness == "agy" else None
+        return _LogContext(
+            {"session_id": path.stem if harness == "codex" else None, "cwd": cwd, "model": None},
+            cwd_known=cwd is not None,
+        )
+
+    def _tools(self, row: dict[str, Any], harness: str, file_key: str, line_offset: int,
+               context: _LogContext) -> None:
+        try:
+            _ingest_tool_telemetry(
+                self.connection, row, harness, file_key, line_offset, self.observed_at,
+                context.values if harness == "codex" else None,
+            )
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            self.summary["parse_errors"] += 1
+
+    def _claude_row(self, row: dict[str, Any], file_key: str, line_offset: int, context: _LogContext) -> bool:
+        cwd = row.get("cwd")
+        context.foreign = context.foreign or self.scope.classify(cwd) == FOREIGN
+        if not self.scope.owns(cwd):
+            message = row.get("message")
+            if row.get("type") == "assistant" and isinstance(message, dict) and isinstance(message.get("usage"), dict):
+                self.admit(cwd)
+            return False
+        accepted = _ingest_claude(self.connection, row, file_key, line_offset, self.observed_at)
+        self.summary["turns_upserted"] += accepted
+        self._tools(row, "claude", file_key, line_offset, context)
+        return accepted > 0
+
+    # ---------------------------------------------------------------- Codex
+
+    def _codex_row(self, row: dict[str, Any], file_key: str, line_offset: int, context: _LogContext) -> bool:
+        values = context.values
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        kind = row.get("type")
+        if kind in ("session_meta", "turn_context"):
+            if kind == "session_meta":
+                values["session_id"] = str(payload.get("id") or payload.get("session_id") or values["session_id"])
+            values["cwd"] = payload.get("cwd") or values["cwd"]
+            values["model"] = str(payload.get("model") or values["model"] or "unknown")
+        status = self.scope.classify(values["cwd"])
+        context.foreign = context.foreign or status == FOREIGN
+        if status == OWNED:
+            context.owned_model = str(values["model"] or "unknown")
+        elif values["cwd"] is not None or context.cwd_known:
+            # The same rule as in _agy_row: never lend another profile's model to an owned turn.
+            values["model"] = context.owned_model or "unknown"
+        if self.scope.owns(row.get("cwd") or values["cwd"]):
+            self._tools(row, "codex", file_key, line_offset, context)
+        if kind != "event_msg" or payload.get("type") != "token_count":
+            return False
+        info = payload.get("info")
+        if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
+            return False
+        return self._credit_codex(row, info, values, status == OWNED)
+
+    def _credit_codex(
+        self, row: dict[str, Any], info: dict[str, Any], values: dict[str, Any], owned: bool,
+    ) -> bool:
+        counts = _codex_usage_counts(info["total_token_usage"])
+        session_id = str(values["session_id"])
+        cursor = self._codex_cursor(session_id)
+        if counts[5] <= cursor.seen[5]:
+            return owned and cursor.owned
+        if not cursor.has_baseline:
+            # A log can open in the middle of a session (its earlier file is gone). The part of the
+            # first reading that precedes its own turn has no known owner, so nobody is credited.
+            last = info.get("last_token_usage")
+            last_counts = _codex_usage_counts(last) if isinstance(last, dict) else _ZERO_COUNTS
+            if 0 < last_counts[5] < counts[5]:
+                cursor.seen = _counts_delta(counts, last_counts)
+            cursor.has_baseline = True
+        delta = _counts_delta(counts, cursor.seen)
+        cursor.seen = counts
+        if not owned:
+            self.admit(values["cwd"])
+            return False
+        ts = str(row.get("timestamp") or self.observed_at)
+        model = str(values["model"] or "unknown")
+        self.summary["turns_upserted"] += self.connection.execute(
+            _INSERT + "ON CONFLICT(turn_key) DO NOTHING",
+            _record_values("codex", session_id, f"{cursor.key}:{counts[5]}", ts, values["cwd"], model, delta),
+        ).rowcount
+        cursor.credited = _add_counts(cursor.credited, delta)
+        cursor.owned = True
+        cursor.ts, cursor.cwd, cursor.model = ts, values["cwd"], model
+        return True
+
+    def _lock_ledger(self) -> None:
+        """Take the write lock before reading a cursor, so two syncs cannot credit one delta twice."""
+        if not self.connection.in_transaction:
+            self.connection.execute("BEGIN IMMEDIATE")
+
+    def _codex_cursor(self, session_id: str) -> _CodexCursor:
+        if session_id not in self._codex:
+            self._lock_ledger()
+            self._codex[session_id] = self._load_codex_cursor(session_id)
+        return self._codex[session_id]
+
+    def _load_codex_cursor(self, session_id: str) -> _CodexCursor:
+        key = f"codex:{session_id}"
+        legacy: tuple[str | None, tuple[int, ...]] | None = None
+        for candidate in (key, _SCOPED_PREFIX + key):
+            row = self.connection.execute(
+                f"SELECT ts, cwd, model, {', '.join(_TOKEN_COLUMNS)}, {', '.join(_LAST_SEEN_COLUMNS)} "
+                "FROM codex_session_totals WHERE turn_key = ?", (candidate,),
+            ).fetchone()
+            if row is not None and row[-1] is not None:
+                return _CodexCursor(
+                    candidate, seen=tuple(row[9:15]), credited=tuple(row[3:9]), owned=True,
+                    has_baseline=True, ts=row[0], cwd=row[1], model=row[2],
+                )
+            if row is not None:
+                legacy = (row[1], tuple(row[3:9]))
+        if legacy is None:
+            rows = self.connection.execute(
+                f"SELECT cwd, {', '.join(_TOKEN_COLUMNS)} FROM token_turns WHERE turn_key IN (?, ?) "
+                "ORDER BY turn_key", (key, key + "#sup"),
+            ).fetchall()
+            if not rows:
+                return _CodexCursor(key)
+            legacy = (rows[0][0], tuple(sum(row[1 + index] for row in rows) for index in range(6)))
+        # A legacy row holds the whole session under one cwd. An owned one already counts its total;
+        # any other one is left as it is, and the owned parts are read again beside it.
+        cwd, counts = legacy
+        if not self.scope.owns(cwd):
+            return _CodexCursor(_SCOPED_PREFIX + key)
+        return _CodexCursor(
+            _SCOPED_PREFIX + key, seen=counts, owned=True, has_baseline=True, ts=self.observed_at, cwd=cwd,
+        )
+
+    def _save_codex_cursors(self) -> None:
+        columns = ("turn_key", "session_id", "ts", "cwd", "model", *_TOKEN_COLUMNS, *_LAST_SEEN_COLUMNS)
+        for session_id, cursor in self._codex.items():
+            if cursor.owned:
+                self.connection.execute(
+                    f"INSERT INTO codex_session_totals ({', '.join(columns)}) "
+                    f"VALUES ({', '.join('?' for _ in columns)}) ON CONFLICT(turn_key) DO UPDATE SET "
+                    + ", ".join(f"{column} = excluded.{column}" for column in columns[1:]),
+                    (cursor.key, session_id, cursor.ts, cursor.cwd, cursor.model, *cursor.credited, *cursor.seen),
+                )
+
+    # ---------------------------------------------------------------- Antigravity / Gemini
+
+    def _scan_agy_db(self, path: Path) -> None:
+        file_path = self._first_visit(path)
+        if file_path is None:
+            return
+        try:
+            inode, signature, mtime = _sqlite_db_change_signature(path, path.stat())
+        except OSError as error:
+            _note_unreadable(error, self.unreadable)
+            return
+        tracked = self._tracked.get(file_path)
+        if self._is_too_old(file_path, mtime) or (
+            tracked is not None and (tracked.inode, tracked.offset) == (inode, signature)
+        ):
+            return
+        self.summary["files_scanned"] += 1
+        accepted, errors = _ingest_agy_sqlite_db(self.connection, path, self.observed_at, self)
+        self.summary["turns_upserted"] += accepted
+        self.summary["parse_errors"] += errors
+        if accepted and not errors:
+            self._track(file_path, inode, signature, session_id=path.stem)
+
+    def _scan_gemini_json(self, path: Path) -> None:
+        file_path = self._first_visit(path)
+        if file_path is None:
+            return
+        try:
+            info = path.stat()
+            if self._is_too_old(file_path, info.st_mtime):
+                return
+            raw = path.read_bytes()
+        except OSError as error:
+            _note_unreadable(error, self.unreadable)
+            return
+        signature = _content_signature(info.st_size, raw)
+        tracked = self._tracked.get(file_path)
+        if tracked is not None and (tracked.inode, tracked.offset) == (info.st_ino, signature):
+            return
+        self.summary["files_scanned"] += 1
+        accepted, errors = _ingest_gemini_session_json(
+            self.connection, path, self.observed_at, self.hash_map, self,
+        )
+        self.summary["turns_upserted"] += accepted
+        if self.scope.classify(_resolve_gemini_path_cwd(path, self.hash_map)) != FOREIGN:
+            self.summary["parse_errors"] += errors
+        if accepted and not errors:
+            self._track(file_path, info.st_ino, signature, session_id=path.stem)
+
+    def _agy_row(self, row: dict[str, Any], file_key: str, line_offset: int, context: _LogContext) -> bool:
+        values = context.values
+        usage: list[_AgyUsage] = []
+        _ingest_agy_stream_jsonl(
+            self.connection, row, file_key, line_offset, self.observed_at,
+            context=values, project_hash_map=self.hash_map, sink=usage,
+        )
+        cwd = values["cwd"]
+        status = self.scope.classify(cwd)
+        context.foreign = context.foreign or status == FOREIGN
+        # A project hash that this profile cannot resolve is a place too, and not one of its own.
+        located = cwd is not None or bool(values.get("project_hash"))
+        if status == OWNED:
+            context.owned_model = str(values["model"] or "")
+        elif located or context.cwd_known:
+            # A model that another profile used must not label a later owned row that names none.
+            values["model"] = context.owned_model or None
+        has_owned = False
+        if located and not context.cwd_known:
+            # The first place of the session also names the owner of the turns that came before it.
+            context.cwd_known = True
+            held, context.held = context.held, []
+            for event in held:
+                has_owned = self._agy_turn(event, cwd) or has_owned
+        summaries = [event for event in usage if event.turn_key is None]
+        for event in usage:
+            if event.turn_key is None:
+                continue
+            if context.cwd_known:
+                has_owned = self._agy_turn(event, event.cwd) or has_owned
+            else:
+                context.held.append(event)
+        return (self._credit_agy_summary(summaries) if summaries else False) or has_owned
+
+    def _agy_turn(self, event: _AgyUsage, cwd: str | None) -> bool:
+        if not self.admit(cwd):
+            return False
+        self.summary["turns_upserted"] += self.connection.execute(_AGY_UPSERT, _record_values(
+            "agy", event.session_id, str(event.turn_key), event.ts, cwd, event.model, event.counts,
+        )).rowcount
+        if _agy_totals_owned(self.connection, self.scope, event.session_id):
+            _reconcile_agy_session(self.connection, event.session_id)
+        return True
+
+    def _credit_agy_summary(self, events: Sequence[_AgyUsage]) -> bool:
+        """Credit the part of one cumulative summary (one entry per model) that is new and owned."""
+        session_id, cwd, ts = events[0].session_id, events[0].cwd, events[0].ts
+        cursor = self._agy_cursor(session_id)
+        deltas = cursor.advance(
+            {event.model: (self._model_key(event.model), event.counts) for event in events}, events[0].per_model,
+        )
+        if not deltas:
+            return self.scope.owns(cwd) and cursor.owned
+        if not self.admit(cwd):
+            return False
+        flat_key = f"{cursor.prefix}agy-stream:{session_id}"
+        stored = dict(self.connection.execute(
+            "SELECT turn_key, model FROM agy_stream_totals WHERE session_id = ?", (cursor.prefix + session_id,),
+        ).fetchall())
+        for model, delta in deltas.items():
+            # A legacy flat total already spans every model, so new usage must grow that same row.
+            key = flat_key if flat_key in stored else next(
+                (key for key, known in stored.items() if known == model), f"{flat_key}:{model}")
+            self.connection.execute(
+                "INSERT INTO agy_stream_totals (turn_key, session_id, ts, cwd, model, "
+                + ", ".join(_TOKEN_COLUMNS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(turn_key) DO UPDATE SET ts = excluded.ts, cwd = excluded.cwd, "
+                + ", ".join(f"{column} = agy_stream_totals.{column} + excluded.{column}"
+                            for column in _TOKEN_COLUMNS),
+                (key, cursor.prefix + session_id, ts, cwd, model, *delta),
+            )
+            cursor.stored.add(self._model_key(model))
+        cursor.owned = True
+        self.summary["turns_upserted"] += _reconcile_agy_session(
+            self.connection, session_id, key_prefix=cursor.prefix,
+        )
+        return True
+
+    def _agy_cursor(self, session_id: str) -> _AgyCursor:
+        if session_id not in self._agy:
+            self._lock_ledger()
+            self._agy[session_id] = self._load_agy_cursor(session_id)
+        return self._agy[session_id]
+
+    def _model_key(self, model: str) -> str:
+        """An opaque key for a model name: a ledger must not name a model that only others used."""
+        if not self._salt:
+            row = None
+            if "ledger_salt" in _columns(self.connection, "token_sync_meta"):
+                row = self.connection.execute("SELECT ledger_salt FROM token_sync_meta").fetchone()
+            self._salt = (row[0] if row else None) or secrets.token_hex(32)
+        return hmac.new(self._salt.encode(), model.encode(errors="surrogatepass"), hashlib.sha256).hexdigest()
+
+    def _load_agy_cursor(self, session_id: str) -> _AgyCursor:
+        for prefix in ("", _SCOPED_PREFIX):
+            rows = self.connection.execute(
+                f"SELECT turn_key, cwd, model, foreign_baselines, {', '.join(_TOKEN_COLUMNS)}, "
+                f"{', '.join(_LAST_SEEN_COLUMNS)} FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key",
+                (prefix + session_id,),
+            ).fetchall()
+            if not rows:
+                return _AgyCursor(prefix)
+            cursor = _AgyCursor(prefix, owned=True)
+            scoped = any(row[-1] is not None for row in rows)
+            if not scoped and not all(self.scope.owns(row[1]) for row in rows):
+                continue
+            legacy_total: tuple[str, tuple[int, ...]] | None = None
+            for turn_key, _, model, baselines, *counts in rows:
+                key = self._model_key(model)
+                cursor.stored.add(key)
+                if not scoped and turn_key == f"{prefix}agy-stream:{session_id}":
+                    legacy_total = (key, tuple(counts[:6]))  # it spans every model
+                    continue
+                reading = [value or 0 for value in counts[6:]] if scoped else counts[:6]
+                cursor.models[key] = _add_counts(cursor.models.get(key, _ZERO_COUNTS), reading)
+                if baselines:
+                    stored = json.loads(baselines)
+                    cursor.unsplit = {key: tuple(value) for key, value in stored["unsplit"].items()}
+                    cursor.models.update({key: tuple(value) for key, value in stored["models"].items()})
+            if legacy_total is not None:
+                key, total = legacy_total
+                cursor.unsplit[key] = _counts_delta(total, _sum_counts(cursor.models.values()))
+            return cursor
+        return _AgyCursor(_SCOPED_PREFIX)
+
+    def _save_agy_cursors(self) -> None:
+        """Keep each owned model's baseline on its own row, and every other one under its opaque key."""
+        for session_id, cursor in self._agy.items():
+            if not cursor.owned:
+                continue
+            rows = self.connection.execute(
+                "SELECT turn_key, model FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key",
+                (cursor.prefix + session_id,),
+            ).fetchall()
+            foreign = dict(cursor.models)
+            readings = [foreign.pop(self._model_key(model), _ZERO_COUNTS) for _, model in rows]
+            baselines: str | None = json.dumps({"unsplit": cursor.unsplit, "models": foreign}, sort_keys=True)
+            for (key, _), reading in zip(rows, readings):
+                self.connection.execute(
+                    "UPDATE agy_stream_totals SET foreign_baselines = ?, "
+                    + ", ".join(f"{column} = ?" for column in _LAST_SEEN_COLUMNS)
+                    + " WHERE turn_key = ?", (baselines, *reading, key),
+                )
+                baselines = None  # the first row holds them for the whole session
+            self.used_salt = self._salt
+
+
+def _content_signature(size: int, raw: bytes) -> int:
+    return ((size & 0xFFFF_FFFF) << 30) ^ (zlib.crc32(raw) & 0x3FFF_FFFF)
+
+
+def _supersede_recut_turns(connection: sqlite3.Connection, scope: TelemetryScope) -> None:
+    """Retire owned turns that are older than their task's latest cut."""
+    from .evals import _load_task_cuts, _parse_iso_ts
+
+    if "superseded" not in _columns(connection, "token_turns"):
+        return
+    for (proj, tid), (cutoff, _, count) in _load_task_cuts(connection).items():
+        if count < 2:
+            continue
+        rows = connection.execute(
+            "SELECT turn_key, ts, harness, session_id, cwd FROM token_turns WHERE project = ? AND task_id = ? "
+            "AND COALESCE(superseded, 0) = 0", (proj, tid)).fetchall()
+        newly_superseded = [row for row in rows if _parse_iso_ts(row[1]) < cutoff and scope.owns(row[4])]
+        connection.executemany("UPDATE token_turns SET superseded = 1 WHERE turn_key = ?",
+                               [(row[0],) for row in newly_superseded])
+        for sid in {row[3] for row in newly_superseded if row[2] == "agy"}:
+            for prefix in ("", _SCOPED_PREFIX) if scope.is_scoped else ("",):
+                if _agy_totals_owned(connection, scope, prefix + sid):
+                    _reconcile_agy_session(connection, sid, key_prefix=prefix)
+    # Re-cuts can supersede rows between syncs, even when no file grew.
+    codex_cuts = connection.execute(
+        "SELECT turn_key, session_id, cwd FROM token_turns WHERE harness = 'codex' "
+        "AND COALESCE(superseded, 0) = 1"
+    ).fetchall()
+    for key, sid, cwd in codex_cuts:
+        suffix = f"codex:{sid}"
+        if key.endswith(suffix) and scope.owns(cwd):
+            _reconcile_codex_session(connection, sid, key_prefix=key[:-len(suffix)])
+
+
+def _scan_unscoped(
+    connection: sqlite3.Connection, claude_root: Path, codex_roots: Sequence[Path],
+    gemini_roots: Sequence[Path], observed_at: str, cutoff: float | None,
+    summary: dict[str, int], unreadable: list[str],
+) -> None:
+    """Scan for the legacy single-profile ledger: every session belongs to it."""
     watermarks = {
         stored[0]: (stored[1], stored[2])
         for stored in connection.execute(
@@ -1360,301 +2098,712 @@ def sync_token_logs(
         )
     }
     seen: set[str] = set()
-    with connection:
-        ensure_telemetry_v2_schema(connection)
-        _ensure_agy_stream_totals(connection)
-        _ensure_codex_session_totals(connection)
-        _ensure_token_file_contexts(connection)
-        for harness, root in [("claude", claude_root), *(
-            ("codex", directory) for directory in codex_roots
-        )]:
-            # Recursive discovery includes Claude's usual */*.jsonl layout and
-            # nested subagent logs, as well as Codex's date directories.
-            for path in root.rglob("*.jsonl"):
-                file_path = str(path.absolute())
-                if file_path in seen:
-                    continue
-                seen.add(file_path)
-                try:
-                    file_stat = path.stat()
-                except OSError:
-                    continue
-                watermark = watermarks.get(file_path)
-                if watermark is None and cutoff is not None and file_stat.st_mtime < cutoff:
-                    continue
-                if watermark == (file_stat.st_ino, file_stat.st_size):
-                    continue
-                try:
-                    stream = path.open("rb")
-                except OSError:
-                    continue
-                with stream:
-                    file_stat = os.fstat(stream.fileno())
-                    offset = 0
-                    if watermark is not None:
-                        previous_inode, previous_offset = watermark
-                        if previous_inode == file_stat.st_ino and previous_offset <= file_stat.st_size:
-                            offset = previous_offset
-                    summary["files_scanned"] += 1
-                    context = (
-                        _codex_context(connection, file_path, path.stem, offset)
-                        if harness == "codex" else None
-                    )
-                    stream.seek(offset)
-                    while True:
-                        line_offset = stream.tell()
-                        raw_line = stream.readline()
-                        if not raw_line or not raw_line.endswith(b"\n"):
-                            break
-                        offset = stream.tell()
-                        if not raw_line.strip():
-                            continue
-                        try:
-                            row = json.loads(raw_line)
-                            if not isinstance(row, dict):
-                                raise ValueError("JSONL row must be an object")
-                            if harness == "claude":
-                                accepted = _ingest_claude(
-                                    connection, row, path.stem, line_offset, observed_at,
-                                )
-                            else:
-                                accepted = _ingest_codex(connection, row, context, observed_at)
-                        except (ValueError, TypeError, AttributeError, OverflowError):
-                            summary["parse_errors"] += 1
-                            continue
-                        try:
-                            _ingest_tool_telemetry(
-                                connection, row, harness, path.stem, line_offset, observed_at, context,
-                            )
-                        except (ValueError, TypeError, AttributeError, OverflowError):
-                            summary["parse_errors"] += 1
-                        summary["turns_upserted"] += accepted
-                    if context is not None:
-                        connection.execute(
-                            "INSERT INTO token_file_contexts "
-                            "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(file_path) DO UPDATE SET "
-                            "session_id = excluded.session_id, cwd = excluded.cwd, "
-                            "model = excluded.model",
-                            (file_path, context["session_id"], context["cwd"], context["model"]),
-                        )
-                    connection.execute(
-                        "INSERT INTO token_watermarks "
-                        "(file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
-                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
-                        (file_path, file_stat.st_ino, offset, observed_at),
-                    )
-        project_hash_map = _build_gemini_project_hash_map(connection, gemini_roots) if gemini_roots else {}
-        unattributed_agy_sessions = {
-            str(r[0]) for r in connection.execute(
-                "SELECT DISTINCT session_id FROM token_turns WHERE harness = 'agy' "
-                "AND (cwd IS NULL OR cwd = '' OR project IS NULL OR task_id IS NULL)"
-            )
-        }
-        for gem_root in gemini_roots:
-            if not gem_root.is_dir():
+    for harness, root in [("claude", claude_root), *(
+        ("codex", directory) for directory in codex_roots
+    )]:
+        # Recursive discovery includes Claude's usual */*.jsonl layout and
+        # nested subagent logs, as well as Codex's date directories.
+        for path in _log_files(root, "*.jsonl", unreadable):
+            file_path = str(path.absolute())
+            if file_path in seen:
                 continue
-            for db_file in gem_root.rglob("*.db"):
-                if db_file.is_symlink():
-                    continue
-                if not db_file.resolve().is_relative_to(gem_root.resolve()):
-                    continue
-                if db_file.name == "conversation_summaries.db":
-                    continue
-                file_path = str(db_file.absolute())
-                if file_path in seen:
-                    continue
-                seen.add(file_path)
-                try:
-                    fstat = db_file.stat()
-                except OSError:
-                    continue
-                real_ino, change_sig, eff_mtime = _sqlite_db_change_signature(db_file, fstat)
-                wm = watermarks.get(file_path)
-                if wm is None and cutoff is not None and eff_mtime < cutoff:
-                    continue
-                if wm == (real_ino, change_sig):
-                    continue
+            seen.add(file_path)
+            try:
+                file_stat = path.stat()
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            watermark = watermarks.get(file_path)
+            if watermark is None and cutoff is not None and file_stat.st_mtime < cutoff:
+                continue
+            if watermark == (file_stat.st_ino, file_stat.st_size):
+                continue
+            try:
+                stream = path.open("rb")
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            with stream:
+                file_stat = os.fstat(stream.fileno())
+                offset = 0
+                if watermark is not None:
+                    previous_inode, previous_offset = watermark
+                    if previous_inode == file_stat.st_ino and previous_offset <= file_stat.st_size:
+                        offset = previous_offset
                 summary["files_scanned"] += 1
-                acc, errs = _ingest_agy_sqlite_db(connection, db_file, observed_at)
-                summary["turns_upserted"] += acc
-                summary["parse_errors"] += errs
-                if errs == 0:
-                    connection.execute(
-                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
-                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
-                        (file_path, real_ino, change_sig, observed_at),
-                    )
-            for sj_file in gem_root.rglob("session-*.json"):
-                file_path = str(sj_file.absolute())
-                if file_path in seen:
-                    continue
-                seen.add(file_path)
-                try:
-                    fstat = sj_file.stat()
-                    raw_sj = sj_file.read_bytes()
-                except OSError:
-                    continue
-                wm = watermarks.get(file_path)
-                if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
-                    continue
-                sj_sig = ((fstat.st_size & 0xFFFF_FFFF) << 30) ^ (zlib.crc32(raw_sj) & 0x3FFF_FFFF)
-                if wm == (fstat.st_ino, sj_sig):
-                    if not unattributed_agy_sessions:
+                context = (
+                    _codex_context(connection, file_path, path.stem, offset)
+                    if harness == "codex" else None
+                )
+                stream.seek(offset)
+                while True:
+                    line_offset = stream.tell()
+                    raw_line = stream.readline()
+                    if not raw_line or not raw_line.endswith(b"\n"):
+                        break
+                    offset = stream.tell()
+                    if not raw_line.strip():
                         continue
                     try:
-                        payload = json.loads(raw_sj)
-                    except (ValueError, UnicodeError):
+                        row = json.loads(raw_line)
+                        if not isinstance(row, dict):
+                            raise ValueError("JSONL row must be an object")
+                        if harness == "claude":
+                            accepted = _ingest_claude(
+                                connection, row, path.stem, line_offset, observed_at,
+                            )
+                        else:
+                            accepted = _ingest_codex(connection, row, context, observed_at)
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        summary["parse_errors"] += 1
                         continue
-                    if not isinstance(payload, dict):
-                        continue
-                    sid = str(payload.get("sessionId") or payload.get("conversationId") or sj_file.stem)
-                    cwd = payload.get("cwd")
-                    if not isinstance(cwd, str) or not cwd:
-                        project_hash = payload.get("projectHash")
-                        cwd = project_hash_map.get(project_hash) if isinstance(project_hash, str) else None
-                    cwd = cwd or _resolve_gemini_path_cwd(sj_file, project_hash_map)
-                    if sid not in unattributed_agy_sessions or not cwd:
-                        continue
-                summary["files_scanned"] += 1
-                acc, errs = _ingest_gemini_session_json(connection, sj_file, observed_at, project_hash_map)
-                summary["turns_upserted"] += acc
-                summary["parse_errors"] += errs
-                if errs == 0:
-                    connection.execute(
-                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
-                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
-                        (file_path, fstat.st_ino, sj_sig, observed_at),
-                    )
-            for gj_file in gem_root.rglob("*.jsonl"):
-                file_path = str(gj_file.absolute())
-                if file_path in seen:
-                    continue
-                seen.add(file_path)
-                try:
-                    fstat = gj_file.stat()
-                except OSError:
-                    continue
-                wm = watermarks.get(file_path)
-                if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
-                    continue
-                if wm == (fstat.st_ino, fstat.st_size):
-                    if unattributed_agy_sessions:
-                        stored = connection.execute(
-                            "SELECT session_id, cwd FROM token_file_contexts WHERE file_path = ?",
-                            (file_path,),
-                        ).fetchone()
-                        sid = str(stored[0] or gj_file.stem) if stored else gj_file.stem
-                        stored_cwd = stored[1] if stored else None
-                        resolved_cwd = (
-                            project_hash_map.get(stored_cwd[5:])
-                            if stored_cwd and stored_cwd.startswith("hash:") else stored_cwd
-                        ) or _resolve_gemini_path_cwd(gj_file, project_hash_map)
-                        if sid in unattributed_agy_sessions and resolved_cwd:
-                            proj, tid, role = attribute_cwd(resolved_cwd)
-                            cursor = connection.execute(
-                                "UPDATE token_turns SET cwd = ?, project = ?, task_id = ?, role = ? "
-                                "WHERE harness = 'agy' AND session_id = ? "
-                                "AND (cwd IS NULL OR cwd = '' OR task_id IS NULL)",
-                                (resolved_cwd, proj, tid, role, sid),
-                            )
-                            summary["turns_upserted"] += cursor.rowcount
-                            connection.execute(
-                                "UPDATE agy_stream_totals SET cwd = ? WHERE session_id = ?",
-                                (resolved_cwd, sid),
-                            )
-                            connection.execute(
-                                "UPDATE token_file_contexts SET cwd = ? WHERE file_path = ?",
-                                (resolved_cwd, file_path),
-                            )
-                    continue
-                try:
-                    stream = gj_file.open("rb")
-                except OSError:
-                    continue
-                with stream:
-                    fstat = os.fstat(stream.fileno())
-                    offset = 0
-                    if wm is not None and wm[0] == fstat.st_ino and wm[1] <= fstat.st_size:
-                        offset = wm[1]
-                    summary["files_scanned"] += 1
-                    context = {"session_id": None, "cwd": None, "model": None}
-                    if offset > 0:
-                        stored = connection.execute(
-                            "SELECT session_id, cwd, model FROM token_file_contexts WHERE file_path = ?",
-                            (file_path,),
-                        ).fetchone()
-                        if stored is not None:
-                            context.update(zip(("session_id", "cwd", "model"), stored))
-                            stored_cwd = context["cwd"]
-                            if stored_cwd and stored_cwd.startswith("hash:"):
-                                context["project_hash"] = stored_cwd[5:]
-                                context["cwd"] = project_hash_map.get(stored_cwd[5:])
-                    if context["cwd"] is None:
-                        context["cwd"] = _resolve_gemini_path_cwd(gj_file, project_hash_map)
-                    stream.seek(offset)
-                    while True:
-                        line_off = stream.tell()
-                        raw_ln = stream.readline()
-                        if not raw_ln or not raw_ln.endswith(b"\n"):
-                            break
-                        offset = stream.tell()
-                        if not raw_ln.strip():
-                            continue
-                        try:
-                            row = json.loads(raw_ln)
-                            if not isinstance(row, dict):
-                                raise ValueError("JSONL row must be an object")
-                            summary["turns_upserted"] += _ingest_agy_stream_jsonl(
-                                connection, row, gj_file.stem, line_off, observed_at,
-                                context=context, project_hash_map=project_hash_map,
-                            )
-                        except (ValueError, TypeError, AttributeError, OverflowError):
-                            summary["parse_errors"] += 1
-                            continue
-                    if any(context.values()):
-                        stored_cwd = context["cwd"]
-                        if stored_cwd is None and context.get("project_hash"):
-                            stored_cwd = f"hash:{context['project_hash']}"
-                        connection.execute(
-                            "INSERT INTO token_file_contexts "
-                            "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(file_path) DO UPDATE SET "
-                            "session_id = excluded.session_id, cwd = excluded.cwd, model = excluded.model",
-                            (file_path, context["session_id"] or gj_file.stem, stored_cwd, context["model"] or ""),
+                    try:
+                        _ingest_tool_telemetry(
+                            connection, row, harness, path.stem, line_offset, observed_at, context,
                         )
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        summary["parse_errors"] += 1
+                    summary["turns_upserted"] += accepted
+                if context is not None:
                     connection.execute(
-                        "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
-                        "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
-                        (file_path, fstat.st_ino, offset, observed_at),
+                        "INSERT INTO token_file_contexts "
+                        "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET "
+                        "session_id = excluded.session_id, cwd = excluded.cwd, "
+                        "model = excluded.model",
+                        (file_path, context["session_id"], context["cwd"], context["model"]),
                     )
-        from .evals import _load_task_cuts, _parse_iso_ts
-        if "superseded" in {row[1] for row in connection.execute("PRAGMA table_info(token_turns)")}:
-            for (proj, tid), (cutoff, _, count) in _load_task_cuts(connection).items():
-                if count < 2:
+                connection.execute(
+                    "INSERT INTO token_watermarks "
+                    "(file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                    "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                    (file_path, file_stat.st_ino, offset, observed_at),
+                )
+    project_hash_map = _build_gemini_project_hash_map(connection, gemini_roots) if gemini_roots else {}
+    unattributed_agy_sessions = {
+        str(r[0]) for r in connection.execute(
+            "SELECT DISTINCT session_id FROM token_turns WHERE harness = 'agy' "
+            "AND (cwd IS NULL OR cwd = '' OR project IS NULL OR task_id IS NULL)"
+        )
+    }
+    for gem_root in gemini_roots:
+        if not gem_root.is_dir():
+            continue
+        for db_file in _log_files(gem_root, "*.db", unreadable):
+            if db_file.is_symlink():
+                continue
+            if not db_file.resolve().is_relative_to(gem_root.resolve()):
+                continue
+            if db_file.name == "conversation_summaries.db":
+                continue
+            file_path = str(db_file.absolute())
+            if file_path in seen:
+                continue
+            seen.add(file_path)
+            try:
+                fstat = db_file.stat()
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            real_ino, change_sig, eff_mtime = _sqlite_db_change_signature(db_file, fstat)
+            wm = watermarks.get(file_path)
+            if wm is None and cutoff is not None and eff_mtime < cutoff:
+                continue
+            if wm == (real_ino, change_sig):
+                continue
+            summary["files_scanned"] += 1
+            acc, errs = _ingest_agy_sqlite_db(connection, db_file, observed_at)
+            summary["turns_upserted"] += acc
+            summary["parse_errors"] += errs
+            if errs == 0:
+                connection.execute(
+                    "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                    "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                    (file_path, real_ino, change_sig, observed_at),
+                )
+        for sj_file in _log_files(gem_root, "session-*.json", unreadable):
+            file_path = str(sj_file.absolute())
+            if file_path in seen:
+                continue
+            seen.add(file_path)
+            try:
+                fstat = sj_file.stat()
+                raw_sj = sj_file.read_bytes()
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            wm = watermarks.get(file_path)
+            if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
+                continue
+            sj_sig = _content_signature(fstat.st_size, raw_sj)
+            if wm == (fstat.st_ino, sj_sig):
+                if not unattributed_agy_sessions:
                     continue
-                rows = connection.execute(
-                    "SELECT turn_key, ts, harness, session_id FROM token_turns WHERE project = ? AND task_id = ? "
-                    "AND COALESCE(superseded, 0) = 0", (proj, tid)).fetchall()
-                newly_superseded = [row for row in rows if _parse_iso_ts(row[1]) < cutoff]
-                connection.executemany("UPDATE token_turns SET superseded = 1 WHERE turn_key = ?",
-                                       [(row[0],) for row in newly_superseded])
-                for sid in {row[3] for row in newly_superseded if row[2] == "agy"}:
-                    _reconcile_agy_session(connection, sid)
-            # Re-cuts can supersede rows between syncs, even when no file grew.
-            codex_cuts = connection.execute(
-                "SELECT turn_key, session_id FROM token_turns WHERE harness = 'codex' "
-                "AND COALESCE(superseded, 0) = 1"
-            ).fetchall()
-            for key, sid in codex_cuts:
-                suffix = f"codex:{sid}"
-                if key.endswith(suffix):
-                    _reconcile_codex_session(connection, sid, key_prefix=key[:-len(suffix)])
+                try:
+                    payload = json.loads(raw_sj)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                sid = str(payload.get("sessionId") or payload.get("conversationId") or sj_file.stem)
+                cwd = payload.get("cwd")
+                if not isinstance(cwd, str) or not cwd:
+                    project_hash = payload.get("projectHash")
+                    cwd = project_hash_map.get(project_hash) if isinstance(project_hash, str) else None
+                cwd = cwd or _resolve_gemini_path_cwd(sj_file, project_hash_map)
+                if sid not in unattributed_agy_sessions or not cwd:
+                    continue
+            summary["files_scanned"] += 1
+            acc, errs = _ingest_gemini_session_json(connection, sj_file, observed_at, project_hash_map)
+            summary["turns_upserted"] += acc
+            summary["parse_errors"] += errs
+            if errs == 0:
+                connection.execute(
+                    "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                    "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                    (file_path, fstat.st_ino, sj_sig, observed_at),
+                )
+        for gj_file in _log_files(gem_root, "*.jsonl", unreadable):
+            file_path = str(gj_file.absolute())
+            if file_path in seen:
+                continue
+            seen.add(file_path)
+            try:
+                fstat = gj_file.stat()
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            wm = watermarks.get(file_path)
+            if wm is None and cutoff is not None and fstat.st_mtime < cutoff:
+                continue
+            if wm == (fstat.st_ino, fstat.st_size):
+                if unattributed_agy_sessions:
+                    stored = connection.execute(
+                        "SELECT session_id, cwd FROM token_file_contexts WHERE file_path = ?",
+                        (file_path,),
+                    ).fetchone()
+                    sid = str(stored[0] or gj_file.stem) if stored else gj_file.stem
+                    stored_cwd = stored[1] if stored else None
+                    resolved_cwd = (
+                        project_hash_map.get(stored_cwd[5:])
+                        if stored_cwd and stored_cwd.startswith("hash:") else stored_cwd
+                    ) or _resolve_gemini_path_cwd(gj_file, project_hash_map)
+                    if sid in unattributed_agy_sessions and resolved_cwd:
+                        proj, tid, role = attribute_cwd(resolved_cwd)
+                        cursor = connection.execute(
+                            "UPDATE token_turns SET cwd = ?, project = ?, task_id = ?, role = ? "
+                            "WHERE harness = 'agy' AND session_id = ? "
+                            "AND (cwd IS NULL OR cwd = '' OR task_id IS NULL)",
+                            (resolved_cwd, proj, tid, role, sid),
+                        )
+                        summary["turns_upserted"] += cursor.rowcount
+                        connection.execute(
+                            "UPDATE agy_stream_totals SET cwd = ? WHERE session_id = ?",
+                            (resolved_cwd, sid),
+                        )
+                        connection.execute(
+                            "UPDATE token_file_contexts SET cwd = ? WHERE file_path = ?",
+                            (resolved_cwd, file_path),
+                        )
+                continue
+            try:
+                stream = gj_file.open("rb")
+            except OSError as error:
+                _note_unreadable(error, unreadable)
+                continue
+            with stream:
+                fstat = os.fstat(stream.fileno())
+                offset = 0
+                if wm is not None and wm[0] == fstat.st_ino and wm[1] <= fstat.st_size:
+                    offset = wm[1]
+                summary["files_scanned"] += 1
+                context = {"session_id": None, "cwd": None, "model": None}
+                if offset > 0:
+                    stored = connection.execute(
+                        "SELECT session_id, cwd, model FROM token_file_contexts WHERE file_path = ?",
+                        (file_path,),
+                    ).fetchone()
+                    if stored is not None:
+                        context.update(zip(("session_id", "cwd", "model"), stored))
+                        stored_cwd = context["cwd"]
+                        if stored_cwd and stored_cwd.startswith("hash:"):
+                            context["project_hash"] = stored_cwd[5:]
+                            context["cwd"] = project_hash_map.get(stored_cwd[5:])
+                if context["cwd"] is None:
+                    context["cwd"] = _resolve_gemini_path_cwd(gj_file, project_hash_map)
+                stream.seek(offset)
+                while True:
+                    line_off = stream.tell()
+                    raw_ln = stream.readline()
+                    if not raw_ln or not raw_ln.endswith(b"\n"):
+                        break
+                    offset = stream.tell()
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        row = json.loads(raw_ln)
+                        if not isinstance(row, dict):
+                            raise ValueError("JSONL row must be an object")
+                        summary["turns_upserted"] += _ingest_agy_stream_jsonl(
+                            connection, row, gj_file.stem, line_off, observed_at,
+                            context=context, project_hash_map=project_hash_map,
+                        )
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        summary["parse_errors"] += 1
+                        continue
+                if any(context.values()):
+                    stored_cwd = context["cwd"]
+                    if stored_cwd is None and context.get("project_hash"):
+                        stored_cwd = f"hash:{context['project_hash']}"
+                    connection.execute(
+                        "INSERT INTO token_file_contexts "
+                        "(file_path, session_id, cwd, model) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_path) DO UPDATE SET "
+                        "session_id = excluded.session_id, cwd = excluded.cwd, model = excluded.model",
+                        (file_path, context["session_id"] or gj_file.stem, stored_cwd, context["model"] or ""),
+                    )
+                connection.execute(
+                    "INSERT INTO token_watermarks (file_path, inode, byte_offset, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET inode = excluded.inode, "
+                    "byte_offset = excluded.byte_offset, updated_at = excluded.updated_at",
+                    (file_path, fstat.st_ino, offset, observed_at),
+                )
+
+
+def _is_subset_scan(
+    roots: Sequence[Any], max_age_days: float | None,
+) -> bool:
+    """True when a call looks at less than the default window or leaves a harness out.
+
+    No explicit root at all means the default roots of every harness. Otherwise every harness needs
+    a root: an empty list is a harness that this call does not look at.
+    """
+    if max_age_days is not None and max_age_days < DEFAULT_SYNC_WINDOW_DAYS:
+        return True
+    supplied = [root is not None and (isinstance(root, (str, Path)) or len(root) > 0) for root in roots]
+    return not all(supplied) and any(root is not None for root in roots)
+
+
+def _is_same_or_inside(path: Path, parent: Path) -> bool:
+    """True when path is parent or below it, also when another spelling names the same folder."""
+    fold = str.casefold if sys.platform == "darwin" else str
+    for candidate in (path, *path.parents):
+        if fold(str(candidate)) == fold(str(parent)):
+            return True
+        with contextlib.suppress(OSError):  # one of them does not exist
+            if os.path.samefile(candidate, parent):
+                return True
+    return False
+
+
+def _assert_scratch_parse(connection: sqlite3.Connection, roots: Sequence[Any]) -> None:
+    """An unscoped parse is only for a private in-memory ledger and explicitly named log roots."""
+    if connection_db_file(connection):
+        raise ValueError("An unscoped scratch parse needs an in-memory database")
+    if any(root is None for root in roots):
+        raise ValueError("An unscoped scratch parse needs explicit Claude, Codex and Gemini log roots")
+    home = Path.home()
+    shared = {Path(os.path.realpath(home / part)) for part in (
+        ".claude/projects", ".codex/sessions", ".gemini", ".gemini/tmp", ".gemini/antigravity-cli/conversations",
+    )}
+    claude_root, codex_roots, gemini_roots = roots
+    for root in (claude_root, *codex_roots, *gemini_roots):
+        resolved = Path(os.path.realpath(Path(root).expanduser()))
+        # The scan is recursive, so a parent of a shared root reads it too.
+        if any(_is_same_or_inside(resolved, path) or _is_same_or_inside(path, resolved) for path in shared):
+            raise ValueError("An unscoped scratch parse cannot read the shared log roots of the home directory")
+
+
+def _utc_iso(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _as_utc(now: datetime | str | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    parsed = datetime.fromisoformat(now.replace("Z", "+00:00")) if isinstance(now, str) else now
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _epoch(value: Any) -> float | None:
+    """Seconds for an ISO timestamp (a missing zone is UTC); None when it is not one."""
+    try:
+        return _as_utc(value).timestamp() if isinstance(value, str) and value.strip() else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _record_sync_meta(
+    connection: sqlite3.Connection, scope: TelemetryScope, observed_at: str, *,
+    subset: bool, had_watermarks: bool, summary: Mapping[str, int], unreadable: int = 0,
+    failure: str | None = None, ledger_salt: str | None = None,
+) -> None:
+    """Record one sync attempt. Only a complete full scan with no error moves last_checked_at."""
+    _ensure_token_sync_meta(connection)
+    connection.execute(
+        "INSERT INTO token_sync_meta (singleton_id, profile_name, initial_state) VALUES (1, ?, ?) "
+        "ON CONFLICT(singleton_id) DO NOTHING",
+        (scope.name, "legacy_unverified" if had_watermarks else "never_synced"),
+    )
+    problems = [failure] if failure else []
+    if summary.get("parse_errors"):
+        problems.append(f"{summary['parse_errors']} unparsable log entries")
+    if unreadable:
+        problems.append(f"{unreadable} unreadable log locations")
+    updates: dict[str, Any] = {"profile_name": scope.name, "last_attempt_at": observed_at}
+    if problems:
+        updates.update(last_status="failed" if failure else "partial", last_error="; ".join(problems))
+    elif not subset:
+        updates.update(last_status="ok", last_error=None, last_checked_at=observed_at)
+    if subset:
+        updates["last_subset_sync_at"] = observed_at
+    elif not failure:
+        updates.update({name: summary.get(name, 0) for name in (
+            "files_scanned", "turns_upserted", "turns_skipped_foreign", "turns_skipped_unmapped", "parse_errors",
+        )})
+    if summary.get("turns_upserted") and not failure:
+        updates["last_data_at"] = observed_at
+    if ledger_salt:
+        updates["ledger_salt"] = ledger_salt
+    connection.execute(
+        "UPDATE token_sync_meta SET " + ", ".join(f"{name} = ?" for name in updates) + " WHERE singleton_id = 1",
+        tuple(updates.values()),
+    )
+
+
+def sync_token_logs(
+    connection: sqlite3.Connection, *,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dirs: Sequence[Path] | None = None,
+    gemini_dirs: Sequence[Path] | None = None,
+    max_age_days: float | None = DEFAULT_SYNC_WINDOW_DAYS,
+    is_subset_sync: bool = False,
+    profile: WorkspaceProfile | str | None = None,
+    now: datetime | str | None = None,
+    _allow_unscoped_scratch: bool = False,
+) -> dict[str, int]:
+    """Commit complete JSONL lines and byte watermarks together.
+
+    files_scanned counts files with unread bytes or a reset watermark.
+    turns_upserted counts accepted usage rows, including streaming updates.
+    For a profile ledger only usage in the profile's own directories is stored, and the summary
+    also counts turns_skipped_foreign and turns_skipped_unmapped.
+    A subset scan never certifies the ledger as fresh; see _is_subset_scan and token_sync_meta.
+    """
+    explicit_roots = (claude_projects_dir, codex_sessions_dirs, gemini_dirs)
+    if _allow_unscoped_scratch:
+        _assert_scratch_parse(connection, explicit_roots)
+        scope = TelemetryScope()
+    else:
+        scope = resolve_telemetry_scope(connection, profile=profile)
+    subset = is_subset_sync or _is_subset_scan(explicit_roots, max_age_days)
+    started = _as_utc(now)
+    observed_at = _utc_iso(started)
+    cutoff = None if max_age_days is None else started.timestamp() - max_age_days * 86400
+    summary = {"files_scanned": 0, "turns_upserted": 0, "parse_errors": 0}
+    if scope.is_scoped:
+        summary.update(turns_skipped_foreign=0, turns_skipped_unmapped=0)
+    unreadable: list[str] = []
+    had_watermarks = connection.execute("SELECT 1 FROM token_watermarks LIMIT 1").fetchone() is not None
+    # A direct caller can omit the active profile; its log roots and policy still come from the owner.
+    with activate_workspace_profile(scope.profile) if scope.is_scoped else contextlib.nullcontext():
+        claude_root = (
+            default_claude_projects_dir() if claude_projects_dir is None
+            else Path(claude_projects_dir).expanduser()
+        )
+        codex_roots = (
+            default_codex_sessions_dirs() if codex_sessions_dirs is None
+            else [Path(directory).expanduser() for directory in codex_sessions_dirs]
+        )
+        gemini_roots = (
+            default_gemini_dirs() if gemini_dirs is None
+            else [Path(directory).expanduser() for directory in gemini_dirs]
+        )
+        ledger_salt: str | None = None
+        try:
+            with connection:
+                ensure_telemetry_v2_schema(connection)
+                _ensure_agy_stream_totals(connection)
+                _ensure_codex_session_totals(connection)
+                _ensure_token_file_contexts(connection)
+                if scope.is_scoped:
+                    scan = _ProfileScan(connection, scope, observed_at, cutoff, summary, unreadable)
+                    scan.run(claude_root, codex_roots, gemini_roots)
+                    ledger_salt = scan.used_salt
+                else:
+                    _scan_unscoped(
+                        connection, claude_root, codex_roots, gemini_roots, observed_at, cutoff,
+                        summary, unreadable,
+                    )
+                _supersede_recut_turns(connection, scope)
+                _record_sync_meta(
+                    connection, scope, observed_at, subset=subset, had_watermarks=had_watermarks,
+                    summary=summary, unreadable=len(unreadable), ledger_salt=ledger_salt,
+                )
+        except Exception as error:
+            # The scan was rolled back. Leave a note, but never hide the original error.
+            with contextlib.suppress(Exception), connection:
+                _record_sync_meta(
+                    connection, scope, observed_at, subset=subset, had_watermarks=had_watermarks,
+                    summary={}, failure=type(error).__name__,
+                )
+            raise
     return summary
+
+
+def get_telemetry_freshness(
+    connection: sqlite3.Connection, *, now: datetime | str | None = None,
+    stale_after_sec: float = FRESHNESS_STALE_AFTER_SEC,
+) -> dict[str, Any]:
+    """When the logs were last completely checked, as one of six states in "status".
+
+    fresh, partial, failed, stale, legacy_unverified (only old watermarks exist, which prove
+    nothing) and never_synced.
+    """
+    result: dict[str, Any] = {
+        "status": "never_synced", "last_checked_at": None, "last_data_at": None, "last_attempt_at": None,
+        "last_status": None, "last_error": None, "age_sec": None, "stale_after_sec": stale_after_sec,
+        "last_watermark_at": None,
+    }
+    if not _has_table(connection, "token_sync_meta"):
+        rows = []
+    else:
+        rows = _query_dicts(connection, "SELECT * FROM token_sync_meta WHERE singleton_id = 1", ())
+    if not rows:
+        if _has_table(connection, "token_watermarks"):
+            result["last_watermark_at"] = connection.execute(
+                "SELECT MAX(updated_at) FROM token_watermarks").fetchone()[0]
+        if result["last_watermark_at"] is not None:
+            result["status"] = "legacy_unverified"
+        return result
+    meta = rows[0]
+    result.update({name: meta[name] for name in (
+        "last_checked_at", "last_data_at", "last_attempt_at", "last_status", "last_error",
+    )})
+    checked = _epoch(meta["last_checked_at"])
+    if checked is not None:
+        result["age_sec"] = round(_as_utc(now).timestamp() - checked, 3)
+    if meta["last_status"] in ("partial", "failed"):
+        result["status"] = meta["last_status"]
+    elif meta["last_checked_at"] is None:
+        result["status"] = meta["initial_state"]  # only subset scans so far
+    elif checked is not None and -_CLOCK_SKEW_TOLERANCE_SEC <= result["age_sec"] <= stale_after_sec:
+        result["status"] = "fresh"
+    else:
+        result["status"] = "stale"
+    return result
+
+
+def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+    ).fetchone() is not None
+
+
+class TelemetryReadFilter:
+    """The one ownership predicate for every reader of token_turns and tool_telemetry.
+
+    A profile ledger can still hold rows of other profiles from before isolation. where() keeps only
+    the rows the profile owns; a legacy single-profile ledger is not filtered.
+    """
+
+    def __init__(
+        self, connection: sqlite3.Connection, *, profile: WorkspaceProfile | str | None = None,
+    ) -> None:
+        self.connection = connection
+        self.scope = resolve_telemetry_scope(connection, profile=profile)
+        self._owned_cwds: str | None = None
+        if self.scope.is_scoped:
+            cwds = (connection.execute("SELECT DISTINCT cwd FROM token_turns").fetchall()
+                    if "cwd" in _columns(connection, "token_turns") else [])
+            self._owned_cwds = json.dumps([row[0] for row in cwds if self.scope.owns(row[0])])
+
+    def where(
+        self, clauses: Sequence[str] = (), parameters: Sequence[Any] = (), *, tools: bool = False,
+    ) -> tuple[str, list[Any]]:
+        """A WHERE clause (or "") with its parameters. tools=True filters tool_telemetry."""
+        clauses, parameters = list(clauses), list(parameters)
+        if self._owned_cwds is not None:
+            owned = "cwd IN (SELECT value FROM json_each(?))"
+            # Tool rows have no cwd; they belong to the session and project of an owned turn.
+            clauses.append(
+                "(harness, session_id, COALESCE(project, '')) IN (SELECT harness, session_id, "
+                f"COALESCE(project, '') FROM token_turns WHERE {owned})" if tools else owned
+            )
+            parameters.append(self._owned_cwds)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), parameters
+
+    def excluded(self, clauses: Sequence[str] = (), parameters: Sequence[Any] = (), *, tools: bool = False) -> int:
+        """How many rows that match the clauses belong to another or no profile."""
+        if self._owned_cwds is None:
+            return 0
+        table = "tool_telemetry" if tools else "token_turns"
+        plain = " WHERE " + " AND ".join(clauses) if clauses else ""
+        where, owned_parameters = self.where(clauses, parameters, tools=tools)
+        total = self.connection.execute(f"SELECT COUNT(*) FROM {table}{plain}", tuple(parameters)).fetchone()[0]
+        return total - self.connection.execute(f"SELECT COUNT(*) FROM {table}{where}", owned_parameters).fetchone()[0]
+
+
+# ---------------------------------------------------------------- task attribution
+
+
+@dataclass(frozen=True)
+class _TaskActivity:
+    last_activity: float | None  # None when no time is known, or a recorded time cannot be read
+    attempt_cutoff: float        # turns before it belong to an earlier attempt
+    started: bool
+
+
+def _task_activity(
+    connection: sqlite3.Connection, project: str | None = None, task_id: str | None = None,
+) -> dict[tuple[str, str], _TaskActivity]:
+    clauses = [f"{name} = ?" for name, value in (("project", project), ("task_id", task_id)) if value is not None]
+    parameters = [value for value in (project, task_id) if value is not None]
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    tasks: dict[tuple[str, str], dict[str, Any]] = {}
+    times: dict[tuple[str, str], list[Any]] = {}
+    cuts: dict[tuple[str, str], list[float]] = {}
+    if {"project", "task_id"} <= _columns(connection, "tasks"):
+        for row in _query_dicts(connection, f"SELECT * FROM tasks{where}", parameters):
+            key = (str(row["project"]), str(row["task_id"]))
+            tasks[key] = row
+            times[key] = [row[name] for name in ("updated_at", "completed_at", "started_at") if row.get(name)]
+    if {"project", "task_id", "from_state", "created_at"} <= _columns(connection, "task_events"):
+        for row in _query_dicts(
+            connection, f"SELECT project, task_id, from_state, created_at FROM task_events{where}", parameters,
+        ):
+            key = (str(row["project"]), str(row["task_id"]))
+            times.setdefault(key, []).append(row["created_at"])
+            if row["from_state"] is None:
+                cuts.setdefault(key, []).append(_epoch(row["created_at"]) or float("-inf"))
+    result = {}
+    for key, recorded in times.items():
+        epochs = [_epoch(value) for value in recorded]
+        readable = bool(epochs) and None not in epochs
+        task = tasks.get(key, {})
+        creations = cuts.get(key, [])
+        cutoff = max(creations) if len(creations) >= 2 else float("-inf")
+        if cutoff == float("-inf") and (len(creations) >= 2 or int(task.get("attempt_id") or 1) >= 2):
+            fallback = _epoch(task.get("started_at")) or _epoch(task.get("created_at"))
+            cutoff = fallback if fallback is not None else cutoff
+        result[key] = _TaskActivity(
+            max(epoch for epoch in epochs if epoch is not None) if readable else None,
+            cutoff, bool(task.get("started_at")),
+        )
+    return result
+
+
+def current_attempt_cutoff(connection: sqlite3.Connection, project: str, task_id: str) -> float:
+    """Epoch seconds of the task's current attempt; -inf when it was cut only once."""
+    activity = _task_activity(connection, project, task_id).get((project, task_id))
+    return activity.attempt_cutoff if activity is not None else float("-inf")
+
+
+def _attribution_state(turns: int, activity: float | None, freshness: Mapping[str, Any]) -> str:
+    if activity is None:
+        return "unknown"
+    checked = _epoch(freshness.get("last_checked_at"))
+    # Strictly after: a check in the same instant may have read the logs before the task wrote them.
+    covered = freshness["status"] == "fresh" and checked is not None and checked > activity
+    if turns:
+        return "matched_fresh" if covered else "matched_stale"
+    if covered:
+        return "missing"
+    return "partial" if freshness["status"] in ("partial", "failed") else "stale"
+
+
+def _current_attempt_turns(
+    connection: sqlite3.Connection, reader: TelemetryReadFilter,
+    activities: Mapping[tuple[str, str], _TaskActivity],
+    project: str | None = None, task_id: str | None = None,
+) -> Counter[tuple[str, str]]:
+    clauses = ["project IS NOT NULL", "task_id IS NOT NULL"]
+    parameters: list[Any] = []
+    for name, value in (("project", project), ("task_id", task_id)):
+        if value is not None:
+            clauses.append(f"{name} = ?")
+            parameters.append(value)
+    if "superseded" in _columns(connection, "token_turns"):
+        clauses.append("COALESCE(superseded, 0) = 0")
+    where, parameters = reader.where(clauses, parameters)
+    counts: Counter[tuple[str, str]] = Counter()
+    for proj, tid, ts in connection.execute(f"SELECT project, task_id, ts FROM token_turns{where}", parameters):
+        key = (str(proj), str(tid))
+        cutoff = activities[key].attempt_cutoff if key in activities else float("-inf")
+        moment = _epoch(ts)
+        if cutoff == float("-inf") or (moment is not None and moment >= cutoff):
+            counts[key] += 1
+    return counts
+
+
+def get_task_attribution_status(
+    connection: sqlite3.Connection, project: str, task_id: str, *,
+    freshness: Mapping[str, Any] | None = None, now: datetime | str | None = None,
+    profile: WorkspaceProfile | str | None = None,
+) -> str:
+    """Say how far the recorded usage of a task's current attempt can be trusted.
+
+    matched_fresh, matched_stale (a lower bound), missing, stale, partial or unknown.
+    """
+    reader = TelemetryReadFilter(connection, profile=profile)
+    if freshness is None:
+        freshness = get_telemetry_freshness(connection, now=now)
+    activities = _task_activity(connection, project, task_id)
+    activity = activities.get((project, task_id))
+    try:
+        turns = _current_attempt_turns(connection, reader, activities, project, task_id)[(project, task_id)]
+    except sqlite3.Error:
+        return "unknown"
+    return _attribution_state(turns, activity.last_activity if activity is not None else None, freshness)
+
+
+def summarize_task_attribution(
+    connection: sqlite3.Connection, *, since: str | None = None, project: str | None = None,
+    freshness: Mapping[str, Any] | None = None, now: datetime | str | None = None,
+    profile: WorkspaceProfile | str | None = None,
+) -> dict[str, int]:
+    """Count started tasks by attribution state; since keeps tasks active at or after that time."""
+    reader = TelemetryReadFilter(connection, profile=profile)
+    if freshness is None:
+        freshness = get_telemetry_freshness(connection, now=now)
+    activities = _task_activity(connection, project)
+    floor = _epoch(since)
+    try:
+        turns: Counter[tuple[str, str]] | None = _current_attempt_turns(connection, reader, activities, project)
+    except sqlite3.Error:
+        turns = None
+    states: Counter[str] = Counter()
+    for key, activity in activities.items():
+        recent = floor is None or activity.last_activity is None or activity.last_activity >= floor
+        if activity.started and recent:
+            states["unknown" if turns is None else _attribution_state(
+                turns[key], activity.last_activity, freshness)] += 1
+    return dict(sorted(states.items()))
+
+
+def describe_telemetry(
+    freshness: Mapping[str, Any], excluded_rows: int = 0, attribution: Mapping[str, int] | None = None,
+) -> str:
+    """One plain line on how far a printed usage figure can be trusted."""
+    status = freshness["status"]
+    checked = freshness.get("last_checked_at")
+    line = f"telemetry {status}" + (f" (last full check {checked})" if checked else "")
+    if status != "fresh":
+        line += ": totals are an unverified lower bound"
+    if freshness.get("last_error"):
+        line += f" · {freshness['last_error']}"
+    if excluded_rows:
+        line += f" · {excluded_rows} rows outside this profile excluded"
+    if attribution:
+        line += " · tasks: " + ", ".join(f"{count} {state}" for state, count in sorted(attribution.items()))
+    return line
 
 
 def _cache_hit_ratio(values: dict[str, Any]) -> float:
@@ -1676,17 +2825,26 @@ def _query_dicts(
     return [dict(zip(names, row)) for row in cursor]
 
 
+def has_telemetry(summary: TokenSummary) -> bool:
+    """True when a summary is worth publishing. Excluded rows count: they explain a zero total."""
+    return (summary.today_total_tokens > 0 or summary.shunt_tokens_saved > 0
+            or summary.excluded_foreign_rows > 0)
+
+
 def get_today_telemetry(
     connection: sqlite3.Connection, *, today_prefix: str | None = None,
+    now: datetime | str | None = None, profile: WorkspaceProfile | str | None = None,
 ) -> TokenSummary:
-    """Summarize token usage and shunt savings for a UTC date."""
+    """Summarize the ledger owner's token usage and shunt savings for a UTC date."""
     if today_prefix is None:
-        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_prefix = _as_utc(now).strftime("%Y-%m-%d")
     parameters = (f"{today_prefix}%",)
+    reader = TelemetryReadFilter(connection, profile=profile)
+    where, turn_parameters = reader.where(["ts LIKE ?"], parameters)
     totals = _query_dicts(
-        connection, f"SELECT {_sum_expression()} FROM token_turns WHERE ts LIKE ?",
-        parameters,
+        connection, f"SELECT {_sum_expression()} FROM token_turns{where}", turn_parameters,
     )[0]
+    freshness = get_telemetry_freshness(connection, now=now)
     saved = connection.execute(
         "SELECT COALESCE(SUM(tokens_saved), 0) FROM shunt_events WHERE ts LIKE ?",
         parameters,
@@ -1698,14 +2856,23 @@ def get_today_telemetry(
         today_output_tokens=totals["output_tokens"],
         cache_hit_ratio=_cache_hit_ratio(totals),
         shunt_tokens_saved=saved,
+        freshness_status=freshness["status"],
+        last_synced_at=freshness["last_checked_at"],
+        excluded_foreign_rows=reader.excluded(["ts LIKE ?"], parameters),
     )
 
 
 def get_token_report(
     connection: sqlite3.Connection, *,
     since: str | None = None, project: str | None = None,
+    now: datetime | str | None = None, profile: WorkspaceProfile | str | None = None,
 ) -> dict[str, Any]:
-    """Return totals and ranked lists of grouped usage with the same filters."""
+    """Return totals and ranked lists of grouped usage with the same filters.
+
+    Rows of other profiles are only counted (excluded_foreign_rows). Read the totals together with
+    "freshness": without a fresh check they are a lower bound, not proven spend.
+    """
+    reader = TelemetryReadFilter(connection, profile=profile)
     clauses = []
     parameters = []
     if since is not None:
@@ -1715,14 +2882,23 @@ def get_token_report(
         clauses.append("project = ?")
         parameters.append(project)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    turn_where, turn_parameters = reader.where(clauses, parameters)
     totals = _query_dicts(
-        connection, f"SELECT {_sum_expression()} FROM token_turns{where}", parameters,
+        connection, f"SELECT {_sum_expression()} FROM token_turns{turn_where}", turn_parameters,
     )[0]
     totals["cache_hit_ratio"] = _cache_hit_ratio(totals)
     totals["shunt_tokens_saved"] = connection.execute(
         f"SELECT COALESCE(SUM(tokens_saved), 0) FROM shunt_events{where}", parameters,
     ).fetchone()[0]
-    report: dict[str, Any] = {"totals": totals}
+    freshness = get_telemetry_freshness(connection, now=now)
+    report: dict[str, Any] = {
+        "totals": totals,
+        "freshness": freshness,
+        "excluded_foreign_rows": reader.excluded(clauses, parameters),
+        "task_attribution": summarize_task_attribution(
+            connection, since=since, project=project, freshness=freshness, profile=profile,
+        ),
+    }
     for key, dimensions, limit in (
         ("by_harness", "harness", None),
         ("by_role", "role", None),
@@ -1730,17 +2906,16 @@ def get_token_report(
         ("by_project", "project", 15),
         ("top_tasks", "project, task_id", 10),
     ):
-        group_where = where
-        if key == "top_tasks":
-            group_where += " AND " if group_where else " WHERE "
-            group_where += "task_id IS NOT NULL"
+        group_where, group_parameters = reader.where(
+            [*clauses, "task_id IS NOT NULL"] if key == "top_tasks" else clauses, parameters,
+        )
         query = (
             f"SELECT {dimensions}, {_sum_expression()} FROM token_turns{group_where} "
             f"GROUP BY {dimensions} ORDER BY total_tokens DESC, {dimensions}"
         )
         if limit is not None:
             query += f" LIMIT {limit}"
-        groups = _query_dicts(connection, query, parameters)
+        groups = _query_dicts(connection, query, group_parameters)
         for group in groups:
             group["cache_hit_ratio"] = _cache_hit_ratio(group)
         report[key] = groups

@@ -613,17 +613,23 @@ def evaluate_harness_suite(
 
     task_rows = collect_outcomes(connection)
 
+    from .tokens import TelemetryReadFilter  # lazy: tokens imports this module's helpers
+
+    reader = TelemetryReadFilter(connection)
     has_tokens = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_turns'"
     ).fetchone()
     tok_by_task: dict[tuple[str, str, str], int] = defaultdict(int)
     if has_tokens is not None:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(token_turns)")}
-        active = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
+        clauses = ["role = 'executor'", "project IS NOT NULL", "task_id IS NOT NULL"]
+        if "superseded" in columns:
+            clauses.append("COALESCE(superseded, 0) = 0")
+        where, parameters = reader.where(clauses)
         cutoffs = {key: cut[0] for key, cut in _load_task_cuts(connection).items() if cut[2] >= 2}
         for proj_val, tid_val, harness, model, ts, tot_val in connection.execute(
             "SELECT project, task_id, harness, model, ts, total_tokens "
-            "FROM token_turns WHERE role = 'executor' AND project IS NOT NULL AND task_id IS NOT NULL" + active
+            f"FROM token_turns{where}", parameters,
         ):
             key = (str(proj_val), str(tid_val))
             tok_lane = _lane(harness, custom=custom_harnesses) or _lane(model, custom=custom_harnesses)
@@ -654,6 +660,8 @@ def evaluate_harness_suite(
             "n_runs": n,
             "pass_rate": round(counts["verified_passes"] / n, 4) if n else None,
             "mean_tokens": round(sum(toks) / len(toks), 1) if toks else None,
+            # Share of resolved runs that mean_tokens really covers.
+            "attribution_coverage": round(len(toks) / n, 4) if n else None,
         }
 
     known_means = [v["mean_tokens"] for v in raw_stats.values() if v["mean_tokens"]]
