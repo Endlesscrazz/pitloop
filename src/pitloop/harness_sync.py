@@ -5,10 +5,12 @@ The canonical directory is opt-in: pass it, or set `[skills].canonical_dir` in w
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -479,6 +481,148 @@ def _prune_stale_managed_hooks(
     return result
 
 
+_UNIVERSAL_HOOK_HARNESSES = ("claude", "codex", "agy")
+_UNIVERSAL_HOOK_EVENTS = {
+    "PreToolUse": "pre-tool", "Stop": "stop", "Notification": "notification", "SessionEnd": "session-end",
+}
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Expected a finite number, got {value!r}")
+    return number
+
+
+# Value-taking options of the `pitloop hook` subcommand (cli.py), with the type each value must parse as.
+_UNIVERSAL_HOOK_OPTIONS = {
+    "--event": str, "--harness": str, "--logs-dir": str, "--db": str, "--state-out": str, "--exclude-path": str,
+    "--min-lines": int, "--threshold": int, "--hard-cap": int, "--leeway": _finite_float,
+    "--bin": str, "--state-dir": str,
+}
+
+
+def _is_executable_path(token: str) -> bool:
+    """A path-qualified program must be an absolute (after ~ expansion), existing, executable file."""
+    path = os.path.expanduser(token)
+    return os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _universal_hook_arguments(tokens: list[str]) -> list[str] | None:
+    """Return the tokens after `hook` when the program prefix is a real Pitloop launch, else None."""
+    if not tokens:
+        return None
+    program = tokens[0]
+    if ("/" in program or program.startswith("~")) and not _is_executable_path(program):
+        return None
+    name = program.rsplit("/", 1)[-1]
+    if name in ("pitloop", "ocx2"):
+        arguments = tokens[1:]
+    elif (re.fullmatch(r"python(?:3(?:\.\d+)?)?", name) and tokens[1:2] == ["-m"]
+            and tokens[2:3] and tokens[2] in ("pitloop", "pitloop.cli", "ocx.cli")):
+        arguments = tokens[3:]
+    else:
+        return None
+    return arguments[1:] if arguments[:1] == ["hook"] else None
+
+
+def _is_universal_pitloop_hook(cmd: str, *, expected_event: str, expected_harness: str) -> bool:
+    """True only for a plain `pitloop hook` launch that the real CLI accepts for this event and harness.
+
+    Fails closed: anything the shell or the CLI parser could read differently is not a universal hook.
+    """
+    if expected_harness not in _UNIVERSAL_HOOK_HARNESSES or "\n" in cmd or "\r" in cmd:
+        return False
+    # Only the raw, unquoted suffix is the shell operator; a quoted '||' stays and is rejected below.
+    raw = re.sub(r"[ \t]+\|\|[ \t]+true[ \t]*$", "", cmd).strip(" \t")
+    if re.search(r"[;&|<>`]|\$\(", raw):
+        return False
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return False
+    # Unquoted globs, braces, comments and variables can change the arguments the CLI receives.
+    unquoted = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", "", raw)
+    if re.search(r"[()*?\[\]{}#$]", unquoted):
+        return False
+    if tokens and tokens[0].startswith("~") and not raw.startswith("~"):
+        return False  # the shell does not expand a quoted ~
+    arguments = _universal_hook_arguments(tokens)
+    if arguments is None:
+        return False
+    seen: dict[str, str] = {}
+    remaining = iter(arguments)
+    for token in remaining:
+        if token == "--no-clear":
+            continue
+        flag, has_value, value = token.partition("=")
+        if flag not in _UNIVERSAL_HOOK_OPTIONS:
+            return False
+        if not has_value:
+            value = next(remaining, "")
+            # argparse reads a separate dash-prefixed value as an option, unless it is a negative number.
+            if value.startswith("-") and not re.fullmatch(r"-(?:\d+|\d*\.\d+)", value):
+                return False
+        if not value:
+            return False
+        try:
+            _UNIVERSAL_HOOK_OPTIONS[flag](value)
+        except ValueError:
+            return False
+        if flag != "--exclude-path" and seen.setdefault(flag, value) != value:
+            return False
+    return seen.get("--event") == expected_event and seen.get("--harness") == expected_harness
+
+
+def _entry_commands(entry: Any) -> Iterator[str]:
+    """Yield the commands of a grouped ({"hooks": [...]}) or flat ({"command": ...}) hook entry."""
+    if not isinstance(entry, dict):
+        return
+    nested = entry.get("hooks")
+    for hook in (entry, *(nested if isinstance(nested, list) else ())):
+        if isinstance(hook, dict) and hook.get("command"):
+            yield str(hook["command"])
+
+
+def _has_universal_hook(entries: list[Any], event: str, harness: str, tool: str | None = None) -> bool:
+    return any(
+        _is_universal_pitloop_hook(cmd, expected_event=_UNIVERSAL_HOOK_EVENTS[event], expected_harness=harness)
+        for item in entries
+        if isinstance(item, dict) and (tool is None or _matcher_covers_tool(str(item.get("matcher", "")), tool))
+        for cmd in _entry_commands(item)
+    )
+
+
+def _agy_section_enabled(section: Any) -> bool:
+    return isinstance(section, dict) and section.get("enabled", True) is not False
+
+
+def _agy_repair_section(sections: Mapping[str, Any], path: Path) -> str:
+    """Pick the section that receives repairs. A disabled section is never picked."""
+    for key, section in sections.items():
+        if _agy_section_enabled(section) and ("guardrail_dispatch.py" in json.dumps(section) or any(
+            _has_universal_hook(section[event], event, "agy")
+            for event in _UNIVERSAL_HOOK_EVENTS if isinstance(section.get(event), list)
+        )):
+            return key
+    default = "ocx-universal-guardrails"
+    if default not in sections or _agy_section_enabled(sections[default]):
+        return default
+    if not isinstance(sections[default], dict):
+        raise ValueError(f"Expected section object at {default} in {path}")
+    key, suffix = f"{default}-active", 2
+    while key in sections and not _agy_section_enabled(sections[key]):
+        key, suffix = f"{default}-active-{suffix}", suffix + 1
+    return key
+
+
+def _render_hook_doc(path: Path, original: dict[str, Any], updated: dict[str, Any]) -> str:
+    """Keep the file's own text when no hook changed, so formatting alone is never drift."""
+    if updated == original and path.is_file():
+        return path.read_text(encoding="utf-8")
+    return json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
+
+
 def _has_guard_command(
     entries: list[Any], *, marker_substrings: tuple[str, ...], tool: str | None = None,
     excluded_substrings: tuple[str, ...] = (), canonical_gd: Path, canonical_ob: Path,
@@ -488,10 +632,7 @@ def _has_guard_command(
             continue
         if tool is not None and not _matcher_covers_tool(str(item.get("matcher", "")), tool):
             continue
-        for hk in (item.get("hooks") or []):
-            if not isinstance(hk, dict):
-                continue
-            cmd = str(hk.get("command") or "")
+        for cmd in _entry_commands(item):
             if (all(sub in cmd for sub in marker_substrings)
                     and not any(sub in cmd for sub in excluded_substrings)
                     and _hook_cmd_script_valid(cmd, canonical_gd=canonical_gd, canonical_ob=canonical_ob)):
@@ -659,6 +800,7 @@ def sync_harnesses(
 
         settings_path = claude_dir / "settings.json"
         settings = _load_json_dict_strict(settings_path)
+        original_settings = copy.deepcopy(settings)
         hooks_map = settings.setdefault("hooks", {})
         if not isinstance(hooks_map, dict):
             raise ValueError(f"Expected hooks object in {settings_path}")
@@ -667,35 +809,36 @@ def sync_harnesses(
             if event in hooks_map:
                 hooks_map[event] = _prune_stale_managed_hooks(hooks_map[event], **guard_paths)
         if guardrail_script.is_file():
-            cl_pre = hooks_map.setdefault("PreToolUse", [])
-            if not isinstance(cl_pre, list):
-                raise ValueError(f"Expected PreToolUse array in {settings_path}")
+            cl_pre = hooks_map.get("PreToolUse", [])
             has_shell_gd = _has_shell_guard(cl_pre, "Bash", **guard_paths) or (
                 _has_guard_command(cl_pre, marker_substrings=("git-guardrail",), tool="Bash", **guard_paths)
                 and _has_guard_command(cl_pre, marker_substrings=("secrets-guardrail",), tool="Bash", **guard_paths)
-            )
+            ) or all(_has_universal_hook(cl_pre, "PreToolUse", "claude", t) for t in REQUIRED_SHELL_TOOLS["claude"])
             if not has_shell_gd:
                 cl_pre.append({
                     "matcher": "|".join(REQUIRED_SHELL_TOOLS["claude"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness claude", "timeout": 10}],
                 })
-            has_write_gd = all(_has_write_guard(cl_pre, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["claude"])
+            has_write_gd = all(
+                _has_write_guard(cl_pre, t, **guard_paths) or _has_universal_hook(cl_pre, "PreToolUse", "claude", t)
+                for t in REQUIRED_WRITE_TOOLS["claude"]
+            )
             if not has_write_gd:
                 cl_pre.append({
                     "matcher": "|".join(REQUIRED_WRITE_TOOLS["claude"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness claude --only role-boundary", "timeout": 10}],
                 })
+            if cl_pre:
+                hooks_map["PreToolUse"] = cl_pre
         for ev in ("Stop", "Notification", "SessionEnd"):
-            ev_list = hooks_map.setdefault(ev, [])
-            if not isinstance(ev_list, list):
-                raise ValueError(f"Expected {ev} array in {settings_path}")
-            if not _has_guard_command(ev_list, marker_substrings=("hook-event",), **guard_paths):
-                ev_list.append({
+            ev_list = hooks_map.get(ev, [])
+            if not (_has_guard_command(ev_list, marker_substrings=("hook-event",), **guard_paths)
+                    or _has_universal_hook(ev_list, ev, "claude")):
+                hooks_map.setdefault(ev, []).append({
                     "matcher": "",
                     "hooks": [{"type": "command", "command": f"{q_ocx} hook-event", "timeout": 5}],
                 })
-        rendered_settings = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
-        plan_write("claude", settings_path, rendered_settings, "hooks")
+        plan_write("claude", settings_path, _render_hook_doc(settings_path, original_settings, settings), "hooks")
 
         if resolved_mcp:
             cjson_path = home / ".claude.json"
@@ -741,6 +884,7 @@ def sync_harnesses(
 
         c_hooks_path = codex_dir / "hooks.json"
         c_hooks_doc = _load_json_dict_strict(c_hooks_path)
+        original_chooks = copy.deepcopy(c_hooks_doc)
         c_hooks = c_hooks_doc.setdefault("hooks", {}) if ("hooks" in c_hooks_doc or not c_hooks_doc) else c_hooks_doc
         if not isinstance(c_hooks, dict):
             raise ValueError(f"Expected hooks object in {c_hooks_path}")
@@ -748,15 +892,18 @@ def sync_harnesses(
         for event in ("PreToolUse", "Stop"):
             if event in c_hooks:
                 c_hooks[event] = _prune_stale_managed_hooks(c_hooks[event], **guard_paths)
-        pre_list = c_hooks.setdefault("PreToolUse", [])
-        if not isinstance(pre_list, list):
-            raise ValueError(f"Expected PreToolUse array in {c_hooks_path}")
         if guardrail_script.is_file():
-            has_bash_gd = all(_has_shell_guard(pre_list, t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"])
+            pre_list = c_hooks.get("PreToolUse", [])
+            has_bash_gd = all(
+                _has_shell_guard(pre_list, t, **guard_paths) or _has_universal_hook(pre_list, "PreToolUse", "codex", t)
+                for t in REQUIRED_SHELL_TOOLS["codex"]
+            )
             if not has_bash_gd:
                 for entry in pre_list:
-                    if any(_has_shell_guard([entry], t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"]):
-                        matcher = str(entry.get("matcher", ""))
+                    if (isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
+                            and isinstance(entry.get("matcher"), str)
+                            and any(_has_shell_guard([entry], t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["codex"])):
+                        matcher = entry["matcher"]
                         missing = [t for t in REQUIRED_SHELL_TOOLS["codex"] if not _matcher_covers_tool(matcher, t)]
                         entry["matcher"] = "|".join((matcher, *missing))
                         break
@@ -765,22 +912,25 @@ def sync_harnesses(
                         "matcher": "|".join(REQUIRED_SHELL_TOOLS["codex"]),
                         "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex", "timeout": 10}],
                     })
-            has_patch_gd = all(_has_write_guard(pre_list, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["codex"])
+            has_patch_gd = all(
+                _has_write_guard(pre_list, t, **guard_paths) or _has_universal_hook(pre_list, "PreToolUse", "codex", t)
+                for t in REQUIRED_WRITE_TOOLS["codex"]
+            )
             if not has_patch_gd:
                 pre_list.append({
                     "matcher": "|".join(REQUIRED_WRITE_TOOLS["codex"]),
                     "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness codex --only role-boundary", "timeout": 10}],
                 })
-        stop_list = c_hooks.setdefault("Stop", [])
-        if not isinstance(stop_list, list):
-            raise ValueError(f"Expected Stop array in {c_hooks_path}")
-        if not _has_guard_command(stop_list, marker_substrings=("hook-event",), **guard_paths):
-            stop_list.append({
+            if pre_list:
+                c_hooks["PreToolUse"] = pre_list
+        stop_list = c_hooks.get("Stop", [])
+        if not (_has_guard_command(stop_list, marker_substrings=("hook-event",), **guard_paths)
+                or _has_universal_hook(stop_list, "Stop", "codex")):
+            c_hooks.setdefault("Stop", []).append({
                 "matcher": "",
                 "hooks": [{"type": "command", "command": f"{q_ocx} hook-event", "timeout": 5}],
             })
-        rendered_chooks = json.dumps(c_hooks_doc, indent=2, ensure_ascii=False) + "\n"
-        plan_write("codex", c_hooks_path, rendered_chooks, "hooks")
+        plan_write("codex", c_hooks_path, _render_hook_doc(c_hooks_path, original_chooks, c_hooks_doc), "hooks")
 
         if resolved_mcp:
             ctoml_path = codex_dir / "config.toml"
@@ -834,49 +984,44 @@ def sync_harnesses(
 
         g_hooks_path = gemini_cfg_dir / "hooks.json"
         g_hooks = _load_json_dict_strict(g_hooks_path)
-        target_guard_key = next(
-            (k for k, v in g_hooks.items() if isinstance(v, dict) and "guardrail_dispatch.py" in json.dumps(v)),
-            "ocx-universal-guardrails",
-        )
-        sec = g_hooks.setdefault(target_guard_key, {})
-        if not isinstance(sec, dict):
-            raise ValueError(f"Expected section object at {target_guard_key} in {g_hooks_path}")
+        original_ghooks = copy.deepcopy(g_hooks)
         all_pre: list[Any] = []
         all_stop: list[Any] = []
         for section_key, section in g_hooks.items():
-            if not isinstance(section, dict):
-                continue
+            if not _agy_section_enabled(section):
+                continue  # a disabled section never runs: it gives no coverage and stays untouched
             for event, collected in (("PreToolUse", all_pre), ("Stop", all_stop)):
                 if event in section:
                     if not isinstance(section[event], list):
                         raise ValueError(f"Expected {event} array at {section_key} in {g_hooks_path}")
                     section[event] = _prune_stale_managed_hooks(section[event], **guard_paths)
                     collected.extend(section[event])
-        if guardrail_script.is_file() and not (
-            all(_has_shell_guard(all_pre, t, **guard_paths) for t in REQUIRED_SHELL_TOOLS["agy"])
-            and all(_has_write_guard(all_pre, t, **guard_paths) for t in REQUIRED_WRITE_TOOLS["agy"])
+        repairs: dict[str, dict[str, Any]] = {}
+        if guardrail_script.is_file() and not all(
+            has_guard(all_pre, t, **guard_paths) or _has_universal_hook(all_pre, "PreToolUse", "agy", t)
+            for has_guard, tools in ((_has_shell_guard, REQUIRED_SHELL_TOOLS["agy"]), (_has_write_guard, REQUIRED_WRITE_TOOLS["agy"]))
+            for t in tools
         ):
-            ag_pre = sec.setdefault("PreToolUse", [])
-            if not isinstance(ag_pre, list):
-                raise ValueError(f"Expected PreToolUse array at {target_guard_key} in {g_hooks_path}")
-            ag_pre.append({
+            repairs["PreToolUse"] = {
                 "matcher": "|".join(REQUIRED_SHELL_TOOLS["agy"] + REQUIRED_WRITE_TOOLS["agy"]),
                 "hooks": [{"type": "command", "command": f"{q_py} {q_gd} --harness agy", "timeout": 10}],
-            })
+            }
         stop_cmd = (
             f"{q_py} {q_ob} --harness agy --event Stop"
             if ocx_bridge_script.is_file()
             else f"{q_ocx} hook-event"
         )
-        if not any(_has_guard_command(all_stop, marker_substrings=(marker,), **guard_paths) for marker in ("ocx_hook_bridge.py", "hook-event")):
-            ag_stop = sec.setdefault("Stop", [])
-            if not isinstance(ag_stop, list):
-                raise ValueError(f"Expected Stop array at {target_guard_key} in {g_hooks_path}")
-            ag_stop.append({
+        if not _has_universal_hook(all_stop, "Stop", "agy") and not any(
+            _has_guard_command(all_stop, marker_substrings=(marker,), **guard_paths) for marker in ("ocx_hook_bridge.py", "hook-event")
+        ):
+            repairs["Stop"] = {
                 "hooks": [{"type": "command", "command": stop_cmd, "timeout": 5}],
-            })
-        rendered_ghooks = json.dumps(g_hooks, indent=2, ensure_ascii=False) + "\n"
-        plan_write("agy", g_hooks_path, rendered_ghooks, "hooks")
+            }
+        if repairs:
+            section = g_hooks.setdefault(_agy_repair_section(original_ghooks, g_hooks_path), {})
+            for event, entry in repairs.items():
+                section.setdefault(event, []).append(entry)
+        plan_write("agy", g_hooks_path, _render_hook_doc(g_hooks_path, original_ghooks, g_hooks), "hooks")
 
         if resolved_mcp:
             gmcp_path = gemini_cfg_dir / "mcp_config.json"
