@@ -105,8 +105,9 @@ See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility
 - Move engine modules from `src/ocx/` to `src/pitloop/` (`M08`), switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
 - Strengthen runtime portability so workflows run identically across `herdr`, `tmux`, and headless modes.
 - Keep docs vendor-neutral and beginner-first: one front page ([README.md](README.md)), one page per topic ([docs/PROFILES.md](docs/PROFILES.md), [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md), [docs/MIGRATION.md](docs/MIGRATION.md)).
-- Work through the open rows in [BACKLOG.md](BACKLOG.md), including `verify` clearing an inherited `PYTHONPATH` (`BL-14`).
+- Work through the open rows in [BACKLOG.md](BACKLOG.md), prioritizing daily reliability (profile-isolated token telemetry, freshness vs. missing attribution, `harness_sync` hook-drift parity, explicit executor model resolution, and merge/cleanup state classification) on the clean `src/pitloop/` layout before `M10`.
 - Confirm live PyPI publication and `Endlesscrazz/homebrew-tap` availability before recommending registry installs in `README.md`.
+- Defer shared workflow service, identity, adapter, and guardrail-parity expansion (`v1.8.0`) until `v1.7.0` closes cleanly.
 
 ### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.
