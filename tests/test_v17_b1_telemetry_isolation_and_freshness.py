@@ -708,6 +708,57 @@ class LogLifecycleTests(ProfileCase):
                                       f"SELECT model FROM {table} WHERE session_id = ?", (session,))}
                         self.assertEqual(stored - {""}, set(expected[owner]))
 
+    def test_no_model_name_changes_how_a_session_total_is_spent(self):
+        # a runs only owned. b runs named and unnamed, but its session total names only the first.
+        default = "gemini-4-hydrogen"
+        names = {
+            "default is owned, others sort after": (default, "model-two", "model-three"),
+            "default is owned, others sort before": (default, "a-two", "a-three"),
+            "default is owned, others on both sides": (default, "a-two", "model-three"),
+            "every name is a default": ("unknown", default, "gemini-unknown"),
+            "another default is owned": ("gemini-unknown", "a-two", "model-three"),
+            "default is foreign and named, owned sorts after": ("model-one", default, "model-three"),
+            "default is foreign and named, owned sorts before": ("a-one", default, "model-three"),
+            "default is foreign and unnamed, owned sorts after": ("model-one", "model-two", default),
+            "default is foreign and unnamed, owned sorts before": ("a-one", "model-two", default),
+            "no default, owned sorts first": ("a-one", "model-two", "model-three"),
+            "no default, owned sorts last": ("z-one", "model-two", "model-three"),
+        }
+        for number, (case, (owned, named, unnamed)) in enumerate(names.items()):
+            # The owned model grows less, and then more, than the model that no total named.
+            for backwards, used in ((False, 12_000), (True, 12_000), (False, 30_000), (True, 30_000)):
+                for restarts in (True, False):
+                    with self.subTest(case, backwards=backwards, used=used, restarts=restarts):
+                        session = f"names-{number}-{backwards}-{used}-{restarts}"
+                        last = {owned: (used, 0), named: (5_000, 0), unnamed: (3_000, 0)}
+                        rows = [agy_models(session, {owned: (10_000, 0)}, cwd=self.cwd("a")),
+                                agy_summary(session, 18_000, cwd=self.cwd("b"), model=named),
+                                agy_models(session, dict(reversed(last.items())) if backwards else last,
+                                           cwd=self.cwd("a"))]
+                        connections = self.replay(session, rows, restarts=restarts)
+                        self.assertEqual({name: self.by_model(connections[name], session) for name in "abc"}, {
+                            "a": {owned: (used, 0, used)}, "b": {named: (8_000, 0, 8_000)}, "c": {}})
+                        self.assert_empty(connections["c"])
+                        for name, model in (("a", owned), ("b", named)):
+                            stored = {row[0] for table in ("token_turns", "agy_stream_totals", "token_file_contexts")
+                                      for row in connections[name].execute(
+                                          f"SELECT model FROM {table} WHERE session_id = ?", (session,))}
+                            self.assertEqual(stored - {""}, {model})
+
+    def test_a_session_total_is_spent_on_foreign_models_in_every_token_category(self):
+        rows = [agy_models("mix", {"gemini-4-hydrogen": (10_000, 1_000)}, cwd=self.cwd("a")),
+                {**agy_summary("mix", 0, cwd=self.cwd("b"), model="model-two"),
+                 "usage": {"input_tokens": 14_000, "output_tokens": 5_000, "total_tokens": 19_000}},
+                agy_models("mix", {"gemini-4-hydrogen": (11_000, 1_500), "model-two": (3_000, 1_000),
+                                   "model-three": (1_000, 3_000)}, cwd=self.cwd("a"))]
+        for restarts in (True, False):
+            with self.subTest(restarts=restarts):
+                session = f"mix-{restarts}"
+                connections = self.replay(session, [{**row, "session_id": session} for row in rows], restarts=restarts)
+                self.assertEqual(self.by_model(connections["a"], session), {"gemini-4-hydrogen": (11_000, 1_500, 12_500)})
+                self.assertEqual(self.by_model(connections["b"], session), {"model-two": (4_000, 4_000, 8_000)})
+                self.assert_no_model_leak(connections, {"a": ["model-two", "model-three"]})
+
     def test_agy_session_total_is_spent_only_once(self):
         # The first total also covers model-two, which it does not name.
         rows = [agy_summary("once", 10_000, cwd=self.cwd("a"), model="model-one"),

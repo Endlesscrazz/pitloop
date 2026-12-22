@@ -1532,21 +1532,26 @@ class _AgyCursor:
                 deltas[model] = _counts_delta(counts, covered)
                 self.unsplit[key] = _add_counts(self.unsplit.get(key, _ZERO_COUNTS), deltas[model])
         else:
-            # Models without a row come first: a total that is left over then hides another profile's
-            # model before it hides usage of a model that this profile is known to run.
-            for model, (key, counts) in sorted(readings.items(), key=lambda item: item[1][0] in self.stored):
+            for model, (key, counts) in readings.items():
                 seen = self.models.get(key, _ZERO_COUNTS)
                 if counts[5] > seen[5]:
                     self.models[key] = counts
                 delta, unsplit = _counts_delta(counts, seen), self.unsplit.pop(key, _ZERO_COUNTS)
                 deltas[model] = _counts_delta(delta, unsplit)
                 self.unsplit[key] = _counts_delta(unsplit, delta)
-            # A total can also cover models that it did not name.
-            left = _sum_counts(self.unsplit.values())
-            if left[5] > 0:
-                new = _sum_counts(deltas.values())
-                deltas = _agy_stream_residuals(deltas, {"": left})
-                self.unsplit = _agy_stream_residuals(self.unsplit, {"": new})
+            # A total can also cover models that it did not name. Spend what is left one model at a time.
+            # Models without a row come first, so it hides another profile's model before it hides usage
+            # of a model that this profile is known to run. Then the larger count comes first: neither
+            # a model name nor its random key may decide the order.
+            def rank(key: str, counts: tuple[int, ...]) -> tuple[Any, ...]:
+                return key in self.stored, -counts[5], counts
+
+            order = sorted(deltas, key=lambda model: rank(readings[model][0], deltas[model]))
+            for named in sorted(self.unsplit, key=lambda key: rank(key, self.unsplit[key])):
+                for model in order:
+                    delta, left = deltas[model], self.unsplit[named]
+                    deltas[model] = _counts_delta(delta, left)
+                    self.unsplit[named] = _counts_delta(left, delta)
         self.unsplit = {key: counts for key, counts in self.unsplit.items() if counts[5] > 0}
         return {model: delta for model, delta in deltas.items() if delta[5] > 0}
 
