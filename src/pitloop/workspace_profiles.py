@@ -379,7 +379,7 @@ class TelemetryScope:
         return self.profile.name if self.profile is not None else UNSCOPED
 
     def classify(self, raw_path: Any) -> str:
-        key = raw_path if isinstance(raw_path, str) else None
+        key = os.fspath(raw_path) if isinstance(raw_path, (str, os.PathLike)) else None
         if key not in self._cache:
             self._cache[key] = resolve_path_profile_ownership(key, self.profile, self.profiles)
         return self._cache[key][0]

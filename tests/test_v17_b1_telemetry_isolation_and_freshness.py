@@ -296,6 +296,8 @@ class OwnershipTests(ProfileCase):
         self.assertEqual(self.owner(str(outer / "nested" / "x")), ("foreign", "b"))
         self.assertEqual(self.owner(str(outer / "nested" / "x"), "b"), ("owned", "b"))
         self.assertEqual(self.owner(f"{outer}2"), ("unmapped", None))
+        self.assertEqual(self.owner(outer / "nested" / "x"), ("foreign", "b"))
+        self.assertEqual(self.owner(Path("projects/app")), ("unmapped", None))
 
     def test_equal_roots_are_ambiguous_but_a_deeper_unique_root_wins(self):
         shared = self.root / "shared"
@@ -341,6 +343,15 @@ class OwnershipTests(ProfileCase):
 class ScopeTests(ProfileCase):
     def test_database_binds_its_profile_and_direct_callers_cannot_bypass_it(self):
         self.assertEqual(resolve_telemetry_scope(self.open_db("a")).name, "a")
+
+    def test_scope_classifies_path_objects_like_strings(self):
+        scope = resolve_telemetry_scope(self.open_db("a"))
+        cases = ((self.dirs["a"] / "x", "owned"), (self.dirs["b"] / "x", "foreign"),
+                 (self.root / "elsewhere", "unmapped"), (Path("relative"), "unmapped"))
+        for path, expected in cases:
+            for value in (path, str(path)):
+                with self.subTest(value=value):
+                    self.assertEqual((scope.classify(value), scope.owns(value)), (expected, expected == "owned"))
 
     def test_conflicting_profile_and_database_are_refused_before_any_write(self):
         write_rows(self.claude / "a.jsonl", [claude_turn(self.cwd("a"))])
@@ -744,13 +755,22 @@ class FreshnessTests(ProfileCase):
         self.assertEqual(self.status(self.sync_fresh("a")), "fresh")
         self.assertEqual(self.status(self.sync_fresh("b")), "partial")
 
-    @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
     def test_unreadable_root_is_partial(self):
         locked = self.claude / "locked"
         locked.mkdir()
-        locked.chmod(0)
-        self.addCleanup(locked.chmod, 0o700)
-        connection = self.sync_fresh("a")
+        if os.geteuid() != 0:
+            locked.chmod(0)
+            self.addCleanup(locked.chmod, 0o700)
+            refusal = contextlib.nullcontext()
+        else:  # Root can read every directory, so the refusal is simulated.
+            def scandir(path, original=os.scandir):
+                if Path(path) == locked:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return original(path)
+
+            refusal = mock.patch("os.scandir", scandir)
+        with refusal:
+            connection = self.sync_fresh("a")
         fresh = get_telemetry_freshness(connection, now=NOW)
         self.assertEqual((fresh["status"], fresh["last_error"]), ("partial", "1 unreadable log locations"))
 
