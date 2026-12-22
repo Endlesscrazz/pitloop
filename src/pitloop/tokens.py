@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import sys
 import zlib
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
@@ -1443,6 +1444,13 @@ def _add_counts(left: Sequence[int], right: Sequence[int]) -> tuple[int, ...]:
     return tuple(int(a) + int(b) for a, b in zip(left, right))
 
 
+def _sum_counts(readings: Iterable[Sequence[int]]) -> tuple[int, ...]:
+    total = _ZERO_COUNTS
+    for counts in readings:
+        total = _add_counts(total, counts)
+    return total
+
+
 def _counts_delta(current: Sequence[int], seen: Sequence[int]) -> tuple[int, ...]:
     """Usage in a cumulative reading that an earlier reading of the same session did not cover."""
     return _agy_stream_residuals({"": current}, {"": seen})[""]
@@ -1505,34 +1513,41 @@ class _CodexCursor:
 class _AgyCursor:
     """Last cumulative stream readings of one Antigravity session.
 
-    models holds one baseline for each model, by opaque key, so no usage can move between models.
-    session is the last reading that covered the whole session without a split by model.
+    Every key is the opaque key of a model name. models holds one baseline for each model, so no
+    usage can move between models. unsplit holds the usage that only a total of the whole session
+    has covered so far, under the model that this total named. stored has the models with a row.
     """
     prefix: str = ""
     models: dict[str, tuple[int, ...]] = field(default_factory=dict)
-    session: tuple[int, ...] = _ZERO_COUNTS
+    unsplit: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    stored: set[str] = field(default_factory=set)
     owned: bool = False
 
     def advance(self, readings: Mapping[str, tuple[str, tuple[int, ...]]], per_model: bool) -> dict[str, tuple[int, ...]]:
         """Move the baselines to new readings, given as model -> (key, counts); return the new usage by model."""
-        by_model = _ZERO_COUNTS
-        for counts in self.models.values():
-            by_model = _add_counts(by_model, counts)
-        # Usage that only a session reading has covered so far: its model is not known.
-        unsplit = _counts_delta(self.session, by_model)
         deltas: dict[str, tuple[int, ...]] = {}
-        for model, (key, counts) in readings.items():
-            if per_model:
+        if not per_model:
+            covered = _sum_counts([*self.models.values(), *self.unsplit.values()])
+            for model, (key, counts) in readings.items():
+                deltas[model] = _counts_delta(counts, covered)
+                self.unsplit[key] = _add_counts(self.unsplit.get(key, _ZERO_COUNTS), deltas[model])
+        else:
+            # Models without a row come first: a total that is left over then hides another profile's
+            # model before it hides usage of a model that this profile is known to run.
+            for model, (key, counts) in sorted(readings.items(), key=lambda item: item[1][0] in self.stored):
                 seen = self.models.get(key, _ZERO_COUNTS)
                 if counts[5] > seen[5]:
                     self.models[key] = counts
-            else:
-                seen = _add_counts(by_model, unsplit)
-                if counts[5] > self.session[5]:
-                    self.session = counts
-            deltas[model] = _counts_delta(counts, seen)
-        if per_model and unsplit[5] > 0:
-            deltas = _agy_stream_residuals(deltas, {"": unsplit})
+                delta, unsplit = _counts_delta(counts, seen), self.unsplit.pop(key, _ZERO_COUNTS)
+                deltas[model] = _counts_delta(delta, unsplit)
+                self.unsplit[key] = _counts_delta(unsplit, delta)
+            # A total can also cover models that it did not name.
+            left = _sum_counts(self.unsplit.values())
+            if left[5] > 0:
+                new = _sum_counts(deltas.values())
+                deltas = _agy_stream_residuals(deltas, {"": left})
+                self.unsplit = _agy_stream_residuals(self.unsplit, {"": new})
+        self.unsplit = {key: counts for key, counts in self.unsplit.items() if counts[5] > 0}
         return {model: delta for model, delta in deltas.items() if delta[5] > 0}
 
 
@@ -1737,6 +1752,9 @@ class _ProfileScan:
         context.foreign = context.foreign or status == FOREIGN
         if status == OWNED:
             context.owned_model = str(values["model"] or "unknown")
+        elif values["cwd"] is not None or context.cwd_known:
+            # The same rule as in _agy_row: never lend another profile's model to an owned turn.
+            values["model"] = context.owned_model or "unknown"
         if self.scope.owns(row.get("cwd") or values["cwd"]):
             self._tools(row, "codex", file_key, line_offset, context)
         if kind != "event_msg" or payload.get("type") != "token_count":
@@ -1891,14 +1909,16 @@ class _ProfileScan:
         cwd = values["cwd"]
         status = self.scope.classify(cwd)
         context.foreign = context.foreign or status == FOREIGN
+        # A project hash that this profile cannot resolve is a place too, and not one of its own.
+        located = cwd is not None or bool(values.get("project_hash"))
         if status == OWNED:
             context.owned_model = str(values["model"] or "")
-        elif context.cwd_known:
+        elif located or context.cwd_known:
             # A model that another profile used must not label a later owned row that names none.
             values["model"] = context.owned_model or None
         has_owned = False
-        if cwd is not None and not context.cwd_known:
-            # The first cwd of the session also names the owner of the turns that came before it.
+        if located and not context.cwd_known:
+            # The first place of the session also names the owner of the turns that came before it.
             context.cwd_known = True
             held, context.held = context.held, []
             for event in held:
@@ -1950,6 +1970,7 @@ class _ProfileScan:
                             for column in _TOKEN_COLUMNS),
                 (key, cursor.prefix + session_id, ts, cwd, model, *delta),
             )
+            cursor.stored.add(self._model_key(model))
         cursor.owned = True
         self.summary["turns_upserted"] += _reconcile_agy_session(
             self.connection, session_id, key_prefix=cursor.prefix,
@@ -1984,17 +2005,22 @@ class _ProfileScan:
             scoped = any(row[-1] is not None for row in rows)
             if not scoped and not all(self.scope.owns(row[1]) for row in rows):
                 continue
+            legacy_total: tuple[str, tuple[int, ...]] | None = None
             for turn_key, _, model, baselines, *counts in rows:
-                if not scoped and turn_key == f"{prefix}agy-stream:{session_id}":
-                    cursor.session = tuple(counts[:6])  # a legacy flat total spans every model
-                    continue
                 key = self._model_key(model)
+                cursor.stored.add(key)
+                if not scoped and turn_key == f"{prefix}agy-stream:{session_id}":
+                    legacy_total = (key, tuple(counts[:6]))  # it spans every model
+                    continue
                 reading = [value or 0 for value in counts[6:]] if scoped else counts[:6]
                 cursor.models[key] = _add_counts(cursor.models.get(key, _ZERO_COUNTS), reading)
                 if baselines:
                     stored = json.loads(baselines)
-                    cursor.session = tuple(stored["session"])
+                    cursor.unsplit = {key: tuple(value) for key, value in stored["unsplit"].items()}
                     cursor.models.update({key: tuple(value) for key, value in stored["models"].items()})
+            if legacy_total is not None:
+                key, total = legacy_total
+                cursor.unsplit[key] = _counts_delta(total, _sum_counts(cursor.models.values()))
             return cursor
         return _AgyCursor(_SCOPED_PREFIX)
 
@@ -2009,7 +2035,7 @@ class _ProfileScan:
             ).fetchall()
             foreign = dict(cursor.models)
             readings = [foreign.pop(self._model_key(model), _ZERO_COUNTS) for _, model in rows]
-            baselines: str | None = json.dumps({"session": cursor.session, "models": foreign}, sort_keys=True)
+            baselines: str | None = json.dumps({"unsplit": cursor.unsplit, "models": foreign}, sort_keys=True)
             for (key, _), reading in zip(rows, readings):
                 self.connection.execute(
                     "UPDATE agy_stream_totals SET foreign_baselines = ?, "
@@ -2356,6 +2382,18 @@ def _is_subset_scan(
     return not all(supplied) and any(root is not None for root in roots)
 
 
+def _is_same_or_inside(path: Path, parent: Path) -> bool:
+    """True when path is parent or below it, also when another spelling names the same folder."""
+    fold = str.casefold if sys.platform == "darwin" else str
+    for candidate in (path, *path.parents):
+        if fold(str(candidate)) == fold(str(parent)):
+            return True
+        with contextlib.suppress(OSError):  # one of them does not exist
+            if os.path.samefile(candidate, parent):
+                return True
+    return False
+
+
 def _assert_scratch_parse(connection: sqlite3.Connection, roots: Sequence[Any]) -> None:
     """An unscoped parse is only for a private in-memory ledger and explicitly named log roots."""
     if connection_db_file(connection):
@@ -2370,7 +2408,7 @@ def _assert_scratch_parse(connection: sqlite3.Connection, roots: Sequence[Any]) 
     for root in (claude_root, *codex_roots, *gemini_roots):
         resolved = Path(os.path.realpath(Path(root).expanduser()))
         # The scan is recursive, so a parent of a shared root reads it too.
-        if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in shared):
+        if any(_is_same_or_inside(resolved, path) or _is_same_or_inside(path, resolved) for path in shared):
             raise ValueError("An unscoped scratch parse cannot read the shared log roots of the home directory")
 
 
