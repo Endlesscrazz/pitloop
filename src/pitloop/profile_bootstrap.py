@@ -18,7 +18,7 @@ import tempfile
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
-from ocx.profile_manager import (
+from pitloop.profile_manager import (
     MANIFEST_REL_PATH,
     ProfileError,
     _load_manifest,

@@ -15,7 +15,7 @@ import subprocess
 import time
 from typing import Any
 
-from ocx.schema import ShuntDecision
+from pitloop.schema import ShuntDecision
 from .harness_contract import normalize_tool_call
 
 
@@ -266,9 +266,9 @@ def run_quiet_command(
     """Run a noisy CLI/test command, write redacted full output to disk, and return a concise summary."""
     import contextlib as _contextlib
     import tempfile as _tempfile
-    from ocx.process_utils import terminate_process_group
-    from ocx.test_guard import TestSlotTimeoutError, acquire_test_slot
-    from ocx.verifier import redact_secret
+    from pitloop.process_utils import terminate_process_group
+    from pitloop.test_guard import TestSlotTimeoutError, acquire_test_slot
+    from pitloop.verifier import redact_secret
 
     if isinstance(command, str):
         if not command.strip():

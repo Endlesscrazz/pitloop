@@ -14,15 +14,15 @@ import sys
 import tempfile
 from typing import Any
 
-from ocx.harnesses import is_canonical_harness, parse_custom_harnesses
-from ocx.schema import (
+from pitloop.harnesses import is_canonical_harness, parse_custom_harnesses
+from pitloop.schema import (
     ArchSyncPolicySpec, BudgetSpec, ContainerSpec, EscalationGateSpec, GuardrailRulesSpec, GuardrailsSpec,
     HooksSpec, McpSpec, OcxConfig, OverrideSpec, PoolPanesRulesSpec, ProjectConfig, ReviewSpec,
     RoleBoundariesSpec, RolloverPolicySpec, RolloverSpec, SkillsPolicySpec, SubagentTierMessagesSpec,
     SubagentTierPatternsSpec, SubagentTierRulesSpec, SubagentTierSpec, TokensPolicySpec, TopologyPolicySpec,
     WorkflowPolicySpec,
 )
-from ocx.workspace_profiles import get_active_workspace_profile
+from pitloop.workspace_profiles import get_active_workspace_profile
 
 _REVIEW_KEYS = frozenset({
     "max_rounds_by_tier", "evidence_bloat_ratio", "evidence_bloat_min_files", "enforce_opposite_vendor",
@@ -764,7 +764,7 @@ def load_config(path: Path | None = None) -> OcxConfig:
     if env_models:
         models_path = Path(env_models).expanduser()
     elif path is None:
-        from ocx.profile_models import default_models_path
+        from pitloop.profile_models import default_models_path
 
         models_path = default_models_path()
     else:
@@ -772,7 +772,7 @@ def load_config(path: Path | None = None) -> OcxConfig:
         if sibling.is_file():
             models_path = sibling
     if models_path is not None and models_path.is_file():
-        from ocx.profile_models import load_model_overrides
+        from pitloop.profile_models import load_model_overrides
 
         overrides = load_model_overrides(models_path)
         allowed = cfg.allowed_subagent_families or (overrides.allowed_subagent_families or ())

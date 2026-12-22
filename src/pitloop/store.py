@@ -12,14 +12,14 @@ import sqlite3
 from types import TracebackType
 from typing import Any
 
-from ocx.parsers import (
+from pitloop.parsers import (
     parse_cut_line,
     parse_dispatch_line,
     parse_kv_tokens,
     parse_launch_line,
     parse_review_line,
 )
-from ocx.schema import (
+from pitloop.schema import (
     LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
     execute_ddl_script, schema_is_current,
 )

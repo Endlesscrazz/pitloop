@@ -1012,7 +1012,7 @@ class McpForwardingTests(HeadlessCase):
                     mock.patch.object(cli, "resolve_pool_session", return_value=""), \
                     mock.patch.object(cli, "resolve_pool_tab", return_value=""), \
                     contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                code = cli.main(list(argv[argv.index("ocx.cli") + 1:]))
+                code = cli.main(list(argv[argv.index("pitloop.cli") + 1:]))
             return subprocess.CompletedProcess(argv, code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
         self.server.runner = real_cli_runner
@@ -2023,9 +2023,11 @@ class PublicHygieneTests(unittest.TestCase):
         if not reachable:
             return None
         pieces = []
-        for rel in ("src/ocx/cli.py", "src/ocx/mcp_server.py", "README.md"):
+        # The engine moved from src/ocx to src/pitloop after the base, so compare each base blob with its current file.
+        for base_rel, rel in (("src/ocx/cli.py", "src/pitloop/cli.py"),
+                              ("src/ocx/mcp_server.py", "src/pitloop/mcp_server.py"), ("README.md", "README.md")):
             diff = subprocess.run(
-                [GIT, "-C", str(ROOT), "diff", "-U0", BASE_SHA, "--", rel],
+                [GIT, "-C", str(ROOT), "diff", "-U0", f"{BASE_SHA}:{base_rel}", "--", rel],
                 capture_output=True, text=True, check=True,
             ).stdout
             pieces.append("\n".join(

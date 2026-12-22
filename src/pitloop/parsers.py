@@ -7,7 +7,7 @@ import hashlib
 import math
 import re
 
-from ocx.schema import CutEvent, DispatchEvent, LaunchEvent, ReviewEvent
+from pitloop.schema import CutEvent, DispatchEvent, LaunchEvent, ReviewEvent
 
 _TOKEN_PATTERN = re.compile(r"(?<!\S)([^\s=]+)=(\[[^\]\r\n]*\]|[^\s]*)")
 _DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}(?:T|$)")

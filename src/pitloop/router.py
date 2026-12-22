@@ -9,15 +9,15 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from ocx.outcomes import RESOLVED, collect_outcomes, summarize_outcomes
-from ocx.harnesses import resolve_harness_spec, resolve_profile_effort, resolve_profile_model
-from ocx.routing_policy import (
+from pitloop.outcomes import RESOLVED, collect_outcomes, summarize_outcomes
+from pitloop.harnesses import resolve_harness_spec, resolve_profile_effort, resolve_profile_model
+from pitloop.routing_policy import (
     bump_profile,
     extract_packet_features,
     pair_opposite_critic,
     score_complexity,
 )
-from ocx.schema import OcxConfig, RouteRecommendation, RuleAuditItem
+from pitloop.schema import OcxConfig, RouteRecommendation, RuleAuditItem
 
 
 _LANES = {

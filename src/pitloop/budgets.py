@@ -7,9 +7,9 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from ocx.config import resolve_setting
-from ocx.schema import BudgetSpec, BudgetStatus
-from ocx.state_machine import TaskStateMachine
+from pitloop.config import resolve_setting
+from pitloop.schema import BudgetSpec, BudgetStatus
+from pitloop.state_machine import TaskStateMachine
 
 
 class BudgetExceededError(RuntimeError):

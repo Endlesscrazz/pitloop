@@ -5,7 +5,7 @@ read-only CLI argv for canonical harnesses, persists full output to disk,
 and compacts verbose outputs to preserve caller context budgets.
 
 Background mode (16-C, CP05-CP07): `submit_background_delegation` stores a durable job through
-`DelegationJobs` and starts a detached worker (`python -m ocx.delegate_runner`). The worker
+`DelegationJobs` and starts a detached worker (`python -m pitloop.delegate_runner`). The worker
 claims the job, runs the same read-only `run_delegation`, and publishes a fenced result. The
 synchronous `run_delegation` path is unchanged.
 """
@@ -436,7 +436,7 @@ def run_delegation(
 
 # --------------------------------------------------------------------------- background jobs
 
-BACKGROUND_WORKER_MODULE = "ocx.delegate_runner"
+BACKGROUND_WORKER_MODULE = "pitloop.delegate_runner"
 # The worker's claim outlives the harness timeout, so a live worker is never declared timed out.
 BACKGROUND_EXECUTION_TTL_SEC = 3600.0
 BACKGROUND_MAX_TIMEOUT_SEC = 3000.0
@@ -669,12 +669,12 @@ def spawn_background_worker(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Internal background worker entry point: `python -m ocx.delegate_runner --db PATH --profile NAME`."""
+    """Internal background worker entry point: `python -m pitloop.delegate_runner --db PATH --profile NAME`."""
     from .config import load_config
     from .delegate_jobs import DelegationJobs
     from .workspace_profiles import activate_workspace_profile, resolve_workspace_profile
 
-    parser = argparse.ArgumentParser(prog="python -m ocx.delegate_runner",
+    parser = argparse.ArgumentParser(prog="python -m pitloop.delegate_runner",
                                      description="Run ready background delegation jobs (internal worker).")
     parser.add_argument("--db", required=True, type=lambda value: Path(value).expanduser())
     parser.add_argument("--profile", required=True, help="Workspace profile name; empty for none")

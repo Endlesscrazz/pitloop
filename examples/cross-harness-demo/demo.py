@@ -11,7 +11,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from ocx import cli, critic
+from pitloop import cli, critic
 from pitloop.cli import main
 
 

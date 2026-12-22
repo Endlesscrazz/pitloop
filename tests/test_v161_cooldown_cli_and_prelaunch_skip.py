@@ -1040,7 +1040,7 @@ class Row10McpDispatchTests(RunSkipCase):
                 mock.patch.object(cli, "resolve_pool_session", return_value=""), \
                 mock.patch.object(cli, "resolve_pool_tab", return_value=""), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = cli.main(list(argv[argv.index("ocx.cli") + 1:]))
+            code = cli.main(list(argv[argv.index("pitloop.cli") + 1:]))
         self.assertEqual(code, 0, stderr.getvalue())
         self.assertIn("pitloop cooldown clear tool-a", stderr.getvalue())
         self.assert_plan(FakePool.plans[0])
@@ -1343,13 +1343,15 @@ class PublicHygieneTests(unittest.TestCase):
         reachable = subprocess.run([GIT, "-C", str(ROOT), "cat-file", "-e", f"{base}^{{commit}}"],
                                    capture_output=True, check=False).returncode == 0
         if reachable:
-            diff = subprocess.run(
-                [GIT, "-C", str(ROOT), "diff", "-U0", base, "--", "src/ocx/cli.py", "src/ocx/mcp_server.py"],
-                capture_output=True, text=True, check=True,
-            ).stdout
-            pieces.append("\n".join(
-                line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
-            ))
+            # The engine moved from src/ocx to src/pitloop after the base: compare each base blob with its current file.
+            for name in ("cli.py", "mcp_server.py"):
+                diff = subprocess.run(
+                    [GIT, "-C", str(ROOT), "diff", "-U0", f"{base}:src/ocx/{name}", "--", f"src/pitloop/{name}"],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+                pieces.append("\n".join(
+                    line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
+                ))
         pieces.append(self.pre_launch_gate_source())
         self.assert_no_vendor_words("\n".join(pieces), "added source")
 

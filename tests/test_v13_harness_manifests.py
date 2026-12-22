@@ -70,12 +70,12 @@ class BundledManifestTests(IsolatedEnvTestCase):
     def load(self, name: str) -> HarnessSpec:
         return load_harness_manifest(bundled_manifests_dir() / f"{name}.toml")
 
-    def test_bundled_dir_is_inside_the_ocx_package(self):
-        import ocx
+    def test_bundled_dir_is_inside_the_pitloop_package(self):
+        import pitloop
 
         bundled = bundled_manifests_dir().resolve()
         self.assertTrue(bundled.is_dir())
-        self.assertTrue(bundled.is_relative_to(Path(ocx.__file__).resolve().parent))
+        self.assertTrue(bundled.is_relative_to(Path(pitloop.__file__).resolve().parent))
 
     def test_each_starter_manifest_is_present_and_valid(self):
         present = {p.stem for p in bundled_manifests_dir().glob("*.toml")}

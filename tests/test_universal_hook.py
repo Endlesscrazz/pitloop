@@ -835,7 +835,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         import sys
         import types
         from types import SimpleNamespace as NS
-        module = types.ModuleType("ocx.guardrails")
+        module = types.ModuleType("pitloop.guardrails")
         calls = []
 
         def evaluate(payload, *, harness, cwd, spec):
@@ -845,7 +845,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         module.evaluate_guardrails = evaluate
         module.format_guardrail_response = lambda decision, harness: {"decision": "block", "reason": "guard"}
         cfg = self.guard_cfg(secrets_enabled=True)
-        with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+        with patch.dict(sys.modules, {"pitloop.guardrails": module}), patch(
             "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
         ), patch("ocx.universal_hook.evaluate_pre_tool_use") as shunt:
             result = self.call(self.read(), env={"OCX_ROLE": "executor"})
@@ -859,7 +859,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
     def test_guardrail_exception_fails_closed_only_for_security_checks(self):
         import sys
         import types
-        module = types.ModuleType("ocx.guardrails")
+        module = types.ModuleType("pitloop.guardrails")
 
         def explode(*args, **kwargs):
             raise RuntimeError("bad rule")
@@ -868,7 +868,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
         module.format_guardrail_response = lambda decision, harness: {}
         for harness, flag in (("claude", "secrets_enabled"), ("agy", "git_enabled")):
             cfg = self.guard_cfg(**{flag: True})
-            with self.subTest(flag=flag), patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+            with self.subTest(flag=flag), patch.dict(sys.modules, {"pitloop.guardrails": module}), patch(
                 "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
             ):
                 _, response = self.call(self.read(), harness=harness)
@@ -876,7 +876,7 @@ class UnifiedLifecycleAndGuardrailTests(UniversalHookTests):
                 self.assertEqual(response["decision"], "block" if harness == "claude" else "deny")
         from types import SimpleNamespace as NS
         cfg = self.guard_cfg(role_boundaries=NS(enabled=True))
-        with patch.dict(sys.modules, {"ocx.guardrails": module}), patch(
+        with patch.dict(sys.modules, {"pitloop.guardrails": module}), patch(
             "ocx.universal_hook._load_hook_config_checked", return_value=(cfg, None),
         ):
             self.assertEqual(self.call(self.small_read())[1], {})

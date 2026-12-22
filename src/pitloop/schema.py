@@ -58,7 +58,7 @@ DEFAULT_LOGS_DIR = Path.home() / ".claude" / "logs"
 
 def _setting(suffix: str) -> str | None:
     """Unified PITLOOP_<suffix> / OCX_<suffix> lookup (refuses a conflicting pair)."""
-    from ocx.config import resolve_setting
+    from pitloop.config import resolve_setting
 
     return resolve_setting(suffix)
 

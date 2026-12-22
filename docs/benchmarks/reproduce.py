@@ -27,7 +27,7 @@ def main():
             "OCX_DB_PATH": str(copy), "OCX_STATE_PATH": str(root / "state.json"),
         }
         command = ["learn", "--mine"] if args.mine else ["insights", "--no-sync"]
-        subprocess.run([sys.executable, "-B", "-m", "ocx.cli", "--db", str(copy), *command, "--json"],
+        subprocess.run([sys.executable, "-B", "-m", "pitloop.cli", "--db", str(copy), *command, "--json"],
                        check=True, env=env, cwd=tmp)
 
 

@@ -213,7 +213,7 @@ class _IsolatedUnitCase(unittest.TestCase):
 class NoHardcodedVendorTests(_IsolatedUnitCase):
     def test_vendor_table_is_gone_from_the_loop_engine(self) -> None:
         self.assertFalse(hasattr(loop_engine, "_VENDOR_FAMILIES"))
-        self.assertNotIn("_VENDOR_FAMILIES", (ROOT / "src/ocx/loop_engine.py").read_text(encoding="utf-8"))
+        self.assertNotIn("_VENDOR_FAMILIES", (ROOT / "src/pitloop/loop_engine.py").read_text(encoding="utf-8"))
 
     def test_helpers_cli_help_and_readme_section_hold_no_vendor_names(self) -> None:
         pattern = re.compile(r"\b(?:" + "|".join(FORBIDDEN_VENDOR_WORDS) + r")\b", re.IGNORECASE)
@@ -224,7 +224,7 @@ class NoHardcodedVendorTests(_IsolatedUnitCase):
                 "_quota_signal_in_stderr_or_tail", "_accepts_kwarg",
             )
         }
-        cli_text = (ROOT / "src/ocx/cli.py").read_text(encoding="utf-8")
+        cli_text = (ROOT / "src/pitloop/cli.py").read_text(encoding="utf-8")
         help_line = next(line for line in cli_text.splitlines() if 'l_start.add_argument("--failover"' in line)
         sources["--failover help"] = help_line
         for name in ("_loop_reviewer_harness", "_derived_failover_preview"):

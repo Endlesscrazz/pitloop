@@ -1624,7 +1624,7 @@ class PitloopMcpServer:
     ) -> dict[str, Any]:
         """Launch through the existing 'run --pool' path (backends.py / herdr.py)."""
         argv = [
-            sys.executable, "-m", "ocx.cli",
+            sys.executable, "-m", "pitloop.cli",
             "--db", str(self.db_path), "--state-out", str(self.state_path),
             "run", task_id, "--project", project, "--pool", "--executor", executor, "--json",
         ]
