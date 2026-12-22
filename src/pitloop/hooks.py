@@ -23,9 +23,9 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
-from ocx.backends import make_tmux_address, tmux_command, tmux_socket_from_env
-from ocx.config import SettingConflictError, check_settings, resolve_setting, setting_disabled, worker_setting_env
-from ocx.schema import LifecycleState, default_db_path, default_state_path
+from pitloop.backends import make_tmux_address, tmux_command, tmux_socket_from_env
+from pitloop.config import SettingConflictError, check_settings, resolve_setting, setting_disabled, worker_setting_env
+from pitloop.schema import LifecycleState, default_db_path, default_state_path
 
 
 _TRANSIENT_PROMPT_REASONS = frozenset({
@@ -487,7 +487,7 @@ def _report_recipient_problem(status: str, reason: str, pane: str, env: Mapping[
     if status != "unverified":
         return  # a proven mismatch writes nothing anywhere
     try:
-        from ocx.schema import record_diagnostic
+        from pitloop.schema import record_diagnostic
 
         record_diagnostic(
             "planner_recipient_unverified", reason, command="planner-notify",
@@ -1217,7 +1217,7 @@ def _spawn_pending_ping_flusher(
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
         with stderr_path.open("w", encoding="utf-8") as stderr_log:
             return subprocess.Popen(
-                [sys.executable, "-m", "ocx.hooks", "--flush-pings", "--pane", pane_id,
+                [sys.executable, "-m", "pitloop.hooks", "--flush-pings", "--pane", pane_id,
                  "--session", session, "--queue-path", str(queue_path)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_log,
                 start_new_session=True, env=child_env,
@@ -1471,7 +1471,7 @@ def process_hook_stdin(
             notify_action = action
         else:
             if transition_fn is None:
-                from ocx.state_machine import TaskStateMachine
+                from pitloop.state_machine import TaskStateMachine
 
                 resolved_db = db_path
                 if resolved_db is None:
@@ -1639,7 +1639,7 @@ def process_hook_stdin(
             return None
         # Hooks must never block Claude, but log transition failures for pilot observability.
         if db_path is None and apply_action is None:
-            from ocx.schema import record_diagnostic
+            from pitloop.schema import record_diagnostic
 
             record_diagnostic(
                 "hook_error",
@@ -1672,7 +1672,7 @@ def render_claude_hook_config(
 ) -> dict[str, Any]:
     """Return a settings.json snippet for command-only, zero-token hooks."""
     py = shlex.quote(python_bin)
-    command = f"{py} -m ocx.cli hook-event"
+    command = f"{py} -m pitloop.cli hook-event"
     hooks: dict[str, Any] = {
         event_name: [
             {"hooks": [{"type": "command", "command": command, "timeout": 5}]}

@@ -1919,7 +1919,7 @@ class McpNamedRegressionTests(McpAdoptionCase):
                 mock.patch.object(cli, "resolve_pool_session", return_value=""), \
                 mock.patch.object(cli, "resolve_pool_tab", return_value=""), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = cli.main(list(argv[argv.index("ocx.cli") + 1:]))
+            code = cli.main(list(argv[argv.index("pitloop.cli") + 1:]))
         self.assertEqual(code, 0, stderr.getvalue())
         child = CapturingPool.argvs[0]
         self.assertIn("--ignore-override", child)

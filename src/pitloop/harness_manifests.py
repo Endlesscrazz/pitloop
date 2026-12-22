@@ -252,7 +252,7 @@ def load_harness_manifests(directory: Path, *, strict: bool = True) -> dict[str,
 
 
 def bundled_manifests_dir() -> Path:
-    """Locate the bundled starter manifests (`ocx/harnesses_data`, packaged in the wheel).
+    """Locate the bundled starter manifests (`pitloop/harnesses_data`, packaged in the wheel).
 
     Falls back to a repo-root `harnesses/` directory when the packaged one is missing.
     """

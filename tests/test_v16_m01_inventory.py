@@ -227,14 +227,14 @@ def verify_inventory(root: Path, doc_text: str) -> list[str]:
     commands = discover_commands()
     command_items = _items(need("Commands"))
     for name in sorted(set(commands) - {"(global)"} - command_items):
-        findings.append(f"unmapped command {name} (owner: {owner_for('src/ocx/cli.py', owner_map)})")
+        findings.append(f"unmapped command {name} (owner: {owner_for('src/pitloop/cli.py', owner_map)})")
     for name in sorted(command_items - set(commands)):
         findings.append(f"stale command row {name}")
     flag_rows = {_plain(r["Item"]): r for r in need("Flags") if "Item" in r}
     for name, (flags, subs) in sorted(commands.items()):
         row = flag_rows.get(name)
         if row is None:
-            findings.append(f"unmapped flags row for {name} (owner: {owner_for('src/ocx/cli.py', owner_map)})")
+            findings.append(f"unmapped flags row for {name} (owner: {owner_for('src/pitloop/cli.py', owner_map)})")
             continue
         for label, expected, cell in (("flags", flags, row.get("Flags", "")), ("subcommands", subs, row.get("Subcommands", ""))):
             documented = _words(cell)
@@ -247,7 +247,7 @@ def verify_inventory(root: Path, doc_text: str) -> list[str]:
     documented_env = _items(need("Environment variables"))
     discovered_env = discover_env_vars(root)
     for var in sorted(discovered_env - documented_env):
-        findings.append(f"unmapped env var {var} (owner: {owner_for('src/ocx/', owner_map)})")
+        findings.append(f"unmapped env var {var} (owner: {owner_for('src/pitloop/', owner_map)})")
     for var in sorted(documented_env - discovered_env):
         findings.append(f"stale env var row {var}")
 
@@ -262,22 +262,22 @@ def verify_inventory(root: Path, doc_text: str) -> list[str]:
     # Data paths.
     documented_paths = _items(need("Data paths"))
     for path in sorted((discover_home_paths(root) | set(EXTRA_DATA_PATHS)) - documented_paths):
-        findings.append(f"unmapped data path {path} (owner: {owner_for('src/ocx/', owner_map)})")
+        findings.append(f"unmapped data path {path} (owner: {owner_for('src/pitloop/', owner_map)})")
 
     # Hooks.
     hook_items = _items(need("Hooks"))
     needed_hooks = {c for c in commands if HOOK_COMMAND.search(c)}
-    needed_hooks |= set(HOOK_SCRIPT.findall((root / "src/ocx/harness_sync.py").read_text(encoding="utf-8")))
+    needed_hooks |= set(HOOK_SCRIPT.findall((root / "src/pitloop/harness_sync.py").read_text(encoding="utf-8")))
     needed_hooks |= {p for p in _relative_files(root, "mod") if p.endswith("hooks.json")}
     for hook in sorted(needed_hooks - hook_items):
-        findings.append(f"unmapped hook {hook} (owner: {owner_for('src/ocx/', owner_map)})")
+        findings.append(f"unmapped hook {hook} (owner: {owner_for('src/pitloop/', owner_map)})")
 
     # Plugin, installers, and bundled templates.
     plugin_items = _items(need("Plugin"))
     for path in sorted(_relative_files(root, "mod") - plugin_items):
         findings.append(f"unmapped plugin file {path} (owner: {owner_for(path, owner_map)})")
     installer_items = _items(need("Installers and templates"))
-    for path in sorted(p for p in _relative_files(root, "src/ocx/harnesses_data") if p.endswith(".toml")):
+    for path in sorted(p for p in _relative_files(root, "src/pitloop/harnesses_data") if p.endswith(".toml")):
         if path not in installer_items:
             findings.append(f"unmapped template {path} (owner: {owner_for(path, owner_map)})")
     if not any(i.startswith("packaging/") for i in installer_items):

@@ -92,7 +92,7 @@ jobs:
           revision="$(git rev-parse HEAD)"
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           git archive "$revision" src pyproject.toml README.md LICENSE | tar -x -C "$scratch/source"
-          echo "$revision" > "$scratch/source/src/ocx/_revision.txt"
+          echo "$revision" > "$scratch/source/src/pitloop/_revision.txt"
           cp examples/cross-harness-demo/demo.py tests/test_cross_harness_demo.py "$scratch/"
           cd "$scratch"
           uv build --wheel source --out-dir dist
@@ -104,3 +104,10 @@ jobs:
           test "$(ocx --version)" = "ocx $version (wheel revision $revision)"
           python -B demo.py
           python -B -m unittest test_cross_harness_demo.SynchronousMcpTests
+          # Negative control: Pitloop must not need the ocx compatibility package.
+          site="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          test -f "$site/ocx/__init__.py"
+          rm -rf "$site/ocx"
+          if python -c 'import ocx' 2>/dev/null; then echo "ocx is still importable" >&2; exit 1; fi
+          test "$(pitloop --version)" = "pitloop $version (wheel revision $revision)"
+          pitloop --help >/dev/null

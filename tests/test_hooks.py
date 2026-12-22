@@ -256,7 +256,7 @@ class ProcessHookStdinTests(unittest.TestCase):
 
     def test_action_callback_runs_once_without_state_machine(self):
         callback = Mock()
-        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": None}):
             action = process_hook_stdin(
                 '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV, apply_action=callback
             )
@@ -264,7 +264,7 @@ class ProcessHookStdinTests(unittest.TestCase):
 
     def test_transition_callback_receives_identity_reason_and_pane(self):
         callback = Mock()
-        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": None}):
             action = process_hook_stdin(
                 '{"hook_event_name":"Notification","notification_type":"permission_prompt"}',
                 env=EXECUTOR_ENV,
@@ -299,12 +299,12 @@ class ProcessHookStdinTests(unittest.TestCase):
                     self.assertEqual(action.to_state, "ready_to_merge")
 
     def test_default_handler_lazily_uses_machine_and_paths(self):
-        module = ModuleType("ocx.state_machine")
+        module = ModuleType("pitloop.state_machine")
         factory = Mock()
         module.TaskStateMachine = factory
         database = Path("runtime/ocx.db")
         snapshot = Path("runtime/state.json")
-        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": module}):
             action = process_hook_stdin(
                 '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV,
                 db_path=database, state_path=snapshot,
@@ -318,7 +318,7 @@ class ProcessHookStdinTests(unittest.TestCase):
         )
 
     def test_default_handler_tolerates_missing_machine(self):
-        with patch.dict(sys.modules, {"ocx.state_machine": None}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": None}):
             action = process_hook_stdin('{"hook_event_name":"Stop"}', env=EXECUTOR_ENV)
         self.assertEqual(action.to_state, "ready_to_merge")
 
@@ -331,26 +331,26 @@ class ProcessHookStdinTests(unittest.TestCase):
 
         for error in (TaskNotFoundError("missing"), InvalidTransitionError("archived")):
             with self.subTest(error=error):
-                module = ModuleType("ocx.state_machine")
+                module = ModuleType("pitloop.state_machine")
                 factory = Mock()
                 factory.return_value.transition_task.side_effect = error
                 module.TaskStateMachine = factory
-                with patch.dict(sys.modules, {"ocx.state_machine": module}):
+                with patch.dict(sys.modules, {"pitloop.state_machine": module}):
                     action = process_hook_stdin(
                         '{"hook_event_name":"Stop"}', env=EXECUTOR_ENV
                     )
                 self.assertEqual(action.to_state, "ready_to_merge")
 
     def test_machine_open_failure_never_escapes(self):
-        module = ModuleType("ocx.state_machine")
+        module = ModuleType("pitloop.state_machine")
         module.TaskStateMachine = Mock(side_effect=sqlite3.OperationalError("locked"))
-        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": module}):
             action = process_hook_stdin('{"hook_event_name":"Stop"}', env=EXECUTOR_ENV)
         self.assertEqual(action.to_state, "ready_to_merge")
 
 
     def test_default_handler_resolves_environment_paths_and_closes_on_failure(self):
-        module = ModuleType("ocx.state_machine")
+        module = ModuleType("pitloop.state_machine")
         factory = Mock()
         factory.return_value.transition_task.side_effect = sqlite3.OperationalError("locked")
         module.TaskStateMachine = factory
@@ -358,7 +358,7 @@ class ProcessHookStdinTests(unittest.TestCase):
             **EXECUTOR_ENV, "OCX_DB_PATH": "runtime/tasks.db",
             "OCX_STATE_PATH": "runtime/tasks.json",
         }
-        with patch.dict(sys.modules, {"ocx.state_machine": module}):
+        with patch.dict(sys.modules, {"pitloop.state_machine": module}):
             process_hook_stdin('{"hook_event_name":"Stop"}', env=environment)
         factory.assert_called_once_with(
             db_path=Path("runtime/tasks.db"), state_path=Path("runtime/tasks.json")
@@ -366,11 +366,11 @@ class ProcessHookStdinTests(unittest.TestCase):
         factory.return_value.close.assert_called_once_with()
 
     def test_default_paths_are_resolved_before_opening_the_machine(self):
-        module = ModuleType("ocx.state_machine")
+        module = ModuleType("pitloop.state_machine")
         factory = Mock()
         module.TaskStateMachine = factory
         with (
-            patch.dict(sys.modules, {"ocx.state_machine": module}),
+            patch.dict(sys.modules, {"pitloop.state_machine": module}),
             patch("ocx.hooks.default_db_path", return_value=Path("runtime/default.db")),
             patch("ocx.hooks.default_state_path", return_value=Path("runtime/default.json")),
         ):
@@ -522,7 +522,7 @@ class RenderClaudeHookConfigTests(unittest.TestCase):
             self.assertEqual(entries, [{
                 "hooks": [{
                     "type": "command",
-                    "command": "python3 -m ocx.cli hook-event",
+                    "command": "python3 -m pitloop.cli hook-event",
                     "timeout": 5,
                 }],
             }])
@@ -531,7 +531,7 @@ class RenderClaudeHookConfigTests(unittest.TestCase):
         for executable in ("/opt/python tools/python3", "/opt/python's/python3"):
             with self.subTest(executable=executable):
                 command = render_claude_hook_config(executable)["hooks"]["Stop"][0]["hooks"][0]["command"]
-                self.assertEqual(shlex.split(command), [executable, "-m", "ocx.cli", "hook-event"])
+                self.assertEqual(shlex.split(command), [executable, "-m", "pitloop.cli", "hook-event"])
 
 
 

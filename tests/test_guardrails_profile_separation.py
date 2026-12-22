@@ -15,7 +15,7 @@ from ocx.schema import DEFAULT_POOL_PANE_REASON, GuardrailRulesSpec, GuardrailsS
 
 ROOT = Path(__file__).resolve().parents[1]
 ORACLE = ROOT / "tests" / "fixtures" / "subagent_tier_parity_oracle.json"
-GUARDRAILS_SOURCE = ROOT / "src" / "ocx" / "guardrails.py"
+GUARDRAILS_SOURCE = ROOT / "src" / "pitloop" / "guardrails.py"
 
 # Rules that reproduce the pre-profile subagent tier behaviour exactly.
 PARITY_RULES_TOML = r"""# Profile rules that reproduce the pre-profile subagent tier behaviour exactly (test fixture).

@@ -726,7 +726,7 @@ class FakePool:
 
 def in_process_cli_launcher(argv, **_kwargs):
     """Run MCP's 'pitloop run --pool' command line through the real CLI, in process."""
-    cli_argv = list(argv[argv.index("ocx.cli") + 1:])
+    cli_argv = list(argv[argv.index("pitloop.cli") + 1:])
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(ocx_cli, "ExecutorPoolBackend", FakePool), \
             mock.patch.object(ocx_cli, "resolve_pool_session", return_value=""), \

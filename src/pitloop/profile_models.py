@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 from typing import Any
 
-from ocx.harnesses import (
+from pitloop.harnesses import (
     HARNESS_NAME_RE,
     VALID_EFFORT_LEVELS,
     VALID_MODEL_PROFILES,

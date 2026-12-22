@@ -363,7 +363,7 @@ class CliTests(unittest.TestCase):
             "import importlib.abc, sys\n"
             "class RejectStore(importlib.abc.MetaPathFinder):\n"
             "    def find_spec(self, fullname, path, target=None):\n"
-            "        if fullname == 'ocx.store':\n"
+            "        if fullname in ('ocx.store', 'pitloop.store'):\n"
             "            raise ImportError('store is not ready')\n"
             "sys.meta_path.insert(0, RejectStore())\n"
             "from ocx.cli import main\n"
@@ -377,7 +377,7 @@ class CliTests(unittest.TestCase):
             env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).resolve().parents[1])},
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("usage: ocx", completed.stdout)
+        self.assertIn("usage: pitloop", completed.stdout)
 
 
 class InsightsCliTests(unittest.TestCase):

@@ -246,7 +246,7 @@ class WheelBuildTests(unittest.TestCase):
         self.assertEqual(set(config["project"]["scripts"]), {"pitloop", "ocx2", "ocx"})
         self.assertEqual(config["tool"]["setuptools"]["packages"]["find"]["where"], ["src"])
         self.assertEqual(config["tool"]["setuptools"]["package-data"],
-                         {"ocx": ["harnesses_data/*.toml", "_revision.txt"]})
+                         {"pitloop": ["harnesses_data/*.toml", "_revision.txt"]})
 
     def test_wheel_holds_both_packages_data_and_valid_metadata(self) -> None:
         assert _WHEEL is not None
@@ -256,10 +256,12 @@ class WheelBuildTests(unittest.TestCase):
             names = set(archive.namelist())
             dist_info = f"pitloop-{version}.dist-info"
             for required in ("pitloop/__init__.py", "pitloop/cli.py", "pitloop/__main__.py", "ocx/__init__.py",
-                             "ocx/cli.py", "ocx/outcomes.py", f"{dist_info}/METADATA", f"{dist_info}/WHEEL",
+                             "pitloop/outcomes.py", f"{dist_info}/METADATA", f"{dist_info}/WHEEL",
                              f"{dist_info}/entry_points.txt", f"{dist_info}/RECORD"):
                 self.assertIn(required, names)
-            bundled = {name for name in names if fnmatch.fnmatch(name, "ocx/harnesses_data/*.toml")}
+            # The old name ships as one compatibility file and nothing else.
+            self.assertEqual({name for name in names if name.startswith("ocx/")}, {"ocx/__init__.py"})
+            bundled = {name for name in names if fnmatch.fnmatch(name, "pitloop/harnesses_data/*.toml")}
             self.assertEqual({Path(name).stem for name in bundled}, {"aider", "goose", "ollama", "opencode"})
             self.assertFalse([name for name in names if "__pycache__" in name or name.startswith("tests/")])
             entry_points = archive.read(f"{dist_info}/entry_points.txt").decode()
@@ -280,7 +282,7 @@ class WheelBuildTests(unittest.TestCase):
     def test_builder_refuses_a_package_data_pattern_that_matches_nothing(self) -> None:
         config = read_pyproject()
         broken = {"tool": {"setuptools": {**config["tool"]["setuptools"],
-                                          "package-data": {"ocx": ["harnesses_missing/*.toml"]}}}}
+                                          "package-data": {"pitloop": ["harnesses_missing/*.toml"]}}}}
         with self.assertRaisesRegex(AssertionError, "matches no file"):
             collect_wheel_files(broken)
 
@@ -290,7 +292,7 @@ class WheelBuildTests(unittest.TestCase):
         for script in ("pitloop", "ocx", "ocx2"):
             self.assertTrue(os.access(_VENV / "bin" / script, os.X_OK), script)
         self.assertTrue((_site_packages() / f"pitloop-{version}.dist-info" / "RECORD").is_file())
-        self.assertTrue((_site_packages() / "ocx" / "harnesses_data" / "aider.toml").is_file())
+        self.assertTrue((_site_packages() / "pitloop" / "harnesses_data" / "aider.toml").is_file())
         self.assertTrue((_site_packages() / "pitloop" / "cli.py").is_file())
 
 
@@ -300,7 +302,7 @@ class WheelBuildTests(unittest.TestCase):
 class InstalledImportTests(unittest.TestCase):
     def test_pitloop_and_ocx_import_from_site_packages_never_the_checkout(self) -> None:
         home = Home(self, "import")
-        probe = ("import json, sys, importlib.metadata as m, pitloop, ocx, ocx.harnesses_data as d;"
+        probe = ("import json, sys, importlib.metadata as m, pitloop, ocx, pitloop.harnesses_data as d;"
                  "print(json.dumps({'pitloop': pitloop.__file__, 'ocx': ocx.__file__, 'data': list(d.__path__),"
                  " 'version': m.version('pitloop'), 'path': sys.path}))")
         done = home.run([_venv_exe("python"), "-c", probe], path=["/usr/bin", "/bin"])
