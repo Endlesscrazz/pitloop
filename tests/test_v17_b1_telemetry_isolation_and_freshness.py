@@ -87,6 +87,14 @@ def agy_summary(session, total, *, cwd=None, model="gemini-pro"):
     return {**row, "cwd": cwd} if cwd else row
 
 
+def agy_models(session, readings, *, cwd=None):
+    """A cumulative summary with one (input, output) reading for each model."""
+    row = {"session_id": session, "timestamp": iso(NOW - timedelta(hours=1)), "stats": {"models": {
+        model: {"tokens": {"input_tokens": used, "output_tokens": out, "total_tokens": used + out}}
+        for model, (used, out) in readings.items()}}}
+    return {**row, "cwd": cwd} if cwd else row
+
+
 def _varint(value):
     out = bytearray()
     while True:
@@ -405,6 +413,22 @@ class ScopeTests(ProfileCase):
             os.environ["PITLOOP_PROFILE"] = "a"
             self.assertEqual(self.sync(memory, _allow_unscoped_scratch=True)["turns_upserted"], 1)
 
+    def test_scratch_parse_refuses_every_path_that_overlaps_a_shared_root(self):
+        shared = self.home / ".claude" / "projects"
+        write_rows(shared / "sub" / "x.jsonl", [claude_turn("/workspace")])
+        link = self.root / "link"
+        link.symlink_to(self.home / ".claude")
+        paths = (self.root, self.home, self.home / ".claude", shared, shared / "sub", link, self.home / ".codex",
+                 self.home / ".codex" / "sessions" / "2026", self.home / ".gemini" / "tmp" / "x")
+        for path in paths:
+            for option in ("claude_projects_dir", "codex_sessions_dirs", "gemini_dirs"):
+                with self.subTest(path=path, option=option), contextlib.closing(sqlite3.connect(":memory:")) as memory:
+                    memory.executescript(SQLITE_DDL)
+                    with self.assertRaisesRegex(ValueError, "home directory"):
+                        self.sync(memory, _allow_unscoped_scratch=True,
+                                  **{option: path if option == "claude_projects_dir" else [path]})
+                    self.assertEqual(self.total(memory), 0)
+
 
 class ContainerTests(ProfileCase):
     TABLES = ("token_turns", "codex_session_totals", "agy_stream_totals")
@@ -515,6 +539,102 @@ class LogLifecycleTests(ProfileCase):
         self.assert_empty(connections["c"])
         self.assert_no_trace(self.dump(connections["a"]), self.dirs["b"], "gemini-b")
         self.assertEqual(self.sync(connections["a"])["turns_upserted"], 0)
+
+    def replay_agy(self, name, rows, *, restarts):
+        """Append rows to one stream; with restarts, every profile syncs again after each row."""
+        path = self.gemini / f"{name}.jsonl"
+        for index, row in enumerate(rows):
+            write_rows(path, [row], append=index > 0)
+            if restarts or index == len(rows) - 1:
+                connections = {profile: self.sync_fresh(profile) for profile in "abc"}
+        return connections
+
+    def by_model(self, connection, session):
+        return {row[0]: row[1:] for row in connection.execute(
+            "SELECT model, SUM(input_tokens), SUM(output_tokens), SUM(total_tokens) FROM token_turns "
+            "WHERE session_id = ? GROUP BY model", (session,))}
+
+    def test_agy_models_of_two_profiles_never_mix_across_restarts(self):
+        # Each profile runs its own model. A row can report every model so far, or only its own.
+        steps = (("a", {"model-one": (10_000, 0)}), ("b", {"model-two": (0, 5_000)}),
+                 ("a", {"model-one": (13_000, 0)}), ("b", {"model-two": (0, 9_000)}))
+        for restarts in (True, False):
+            for every_model in (True, False):
+                with self.subTest(restarts=restarts, every_model=every_model):
+                    session, rows, known = f"mm-{restarts}-{every_model}", [], {}
+                    for owner, reading in steps:
+                        known.update(reading)
+                        rows.append(agy_models(session, known if every_model else reading, cwd=self.cwd(owner)))
+                    connections = self.replay_agy(session, rows, restarts=restarts)
+                    self.assertEqual({name: self.by_model(connections[name], session) for name in "abc"}, {
+                        "a": {"model-one": (13_000, 0, 13_000)}, "b": {"model-two": (0, 9_000, 9_000)}, "c": {}})
+                    for name, foreign in (("a", "model-two"), ("b", "model-one")):
+                        self.assert_no_trace("\n".join(connections[name].iterdump()), foreign)
+                    self.assert_empty(connections["c"])
+                    before = self.dump(connections["a"])["token_turns"]
+                    self.assertEqual(self.sync(connections["a"])["turns_upserted"], 0)
+                    self.assertEqual(self.dump(connections["a"])["token_turns"], before)
+
+    def test_agy_model_first_used_by_another_profile_credits_only_its_new_part(self):
+        for restarts in (True, False):
+            with self.subTest(restarts=restarts):
+                session = f"later-{restarts}"
+                connections = self.replay_agy(session, [
+                    agy_models(session, {"model-one": (10_000, 0)}, cwd=self.cwd("a")),
+                    agy_models(session, {"model-one": (10_000, 0), "model-two": (0, 5_000)}, cwd=self.cwd("b")),
+                    agy_models(session, {"model-one": (10_000, 0), "model-two": (0, 7_000)}, cwd=self.cwd("a")),
+                    agy_models(session, {"model-one": (10_000, 0), "model-two": (0, 7_500)}, cwd=self.cwd("a")),
+                ], restarts=restarts)
+                self.assertEqual({name: self.by_model(connections[name], session) for name in "abc"}, {
+                    "a": {"model-one": (10_000, 0, 10_000), "model-two": (0, 2_500, 2_500)},
+                    "b": {"model-two": (0, 5_000, 5_000)}, "c": {}})
+
+    def test_agy_session_totals_and_model_totals_cover_each_other(self):
+        both = {"model-one": (10_000, 0), "model-two": (0, 5_000)}
+        rows = (
+            agy_summary("mix", 10_000, cwd=self.cwd("a"), model="model-one"),
+            agy_models("mix", both, cwd=self.cwd("b")),
+            agy_models("mix", {**both, "model-one": (13_000, 0)}, cwd=self.cwd("a")),
+            {**agy_summary("mix", 18_000, cwd=self.cwd("a"), model="model-one"),
+             "usage": {"input_tokens": 13_000, "output_tokens": 5_000, "total_tokens": 18_000}},
+            {**agy_summary("mix", 19_000, cwd=self.cwd("a"), model="model-one"),
+             "usage": {"input_tokens": 14_000, "output_tokens": 5_000, "total_tokens": 19_000}},
+        )
+        connections = self.replay_agy("mix", rows, restarts=True)
+        self.assertEqual(self.by_model(connections["a"], "mix"), {"model-one": (14_000, 0, 14_000)})
+        self.assertEqual(self.by_model(connections["b"], "mix"), {"model-two": (0, 5_000, 5_000)})
+
+    def test_foreign_model_baselines_are_opaque_and_differ_between_ledgers(self):
+        rows = [agy_models("ag", {"model-one": (10, 0)}, cwd=self.cwd("a")),
+                agy_models("ag", {"model-one": (10, 0), "model-three": (0, 5)}, cwd=self.cwd("c")),
+                agy_models("ag", {"model-one": (10, 0), "model-three": (0, 5), "model-two": (7, 0)}, cwd=self.cwd("b"))]
+        connections = self.replay_agy("ag", rows, restarts=True)
+
+        def baselines(name):
+            stored = [row[0] for row in connections[name].execute(
+                "SELECT foreign_baselines FROM agy_stream_totals WHERE foreign_baselines IS NOT NULL")]
+            self.assertEqual(len(stored), 1)
+            return json.loads(stored[0])["models"]
+
+        def salt(connection):
+            return connection.execute("SELECT ledger_salt FROM token_sync_meta").fetchone()[0]
+
+        salts = {name: salt(connections[name]) for name in "abc"}
+        self.assertEqual(len(set(salts.values()) - {None}), 3)
+        keys = [key for name in "abc" for key in baselines(name)]
+        self.assertEqual((len(keys), len(set(keys))), (6, 6))  # two foreign models in each ledger
+        write_rows(self.gemini / "ag.jsonl", [agy_models("ag", {"model-one": (12, 0)}, cwd=self.cwd("a"))], append=True)
+        self.sync(connections["a"])
+        self.assertEqual((salt(connections["a"]), self.total(connections["a"])), (salts["a"], 12))
+        self.write_registry({"a": [self.dirs["a"]], "d": [self.root / "d"]})
+        self.assertIsNone(salt(self.sync_fresh("d")))
+
+    def test_a_foreign_model_name_is_not_inherited_by_an_owned_row(self):
+        rows = [{**agy_summary("ag", 100, cwd=self.cwd("a"), model="model-one"), "message_id": "m1"},
+                {**agy_summary("ag", 100, cwd=self.cwd("b"), model="model-two"), "message_id": "m2"},
+                {"session_id": "ag", "cwd": self.cwd("a")}]
+        connections = self.replay_agy("ag", rows, restarts=False)
+        self.assert_no_trace("\n".join(connections["a"].iterdump()), "model-two")
 
     def test_agy_message_turns_are_gated_by_the_current_cwd_after_a_restart(self):
         def message(key, cwd=None):

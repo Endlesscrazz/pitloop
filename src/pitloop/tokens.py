@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import stat
 import zlib
@@ -170,6 +172,10 @@ ON CONFLICT(turn_key) DO UPDATE SET
 """
 def _ensure_agy_stream_totals(connection: sqlite3.Connection) -> None:
     _ensure_session_totals(connection, "agy_stream_totals")
+    with ddl_transaction(connection):
+        if "foreign_baselines" not in _columns(connection, "agy_stream_totals"):
+            # On one owned row of a session: see _ProfileScan._save_agy_cursors.
+            connection.execute("ALTER TABLE agy_stream_totals ADD COLUMN foreign_baselines TEXT")
 
 
 def _ensure_codex_session_totals(connection: sqlite3.Connection) -> None:
@@ -227,8 +233,12 @@ def _ensure_token_sync_meta(connection: sqlite3.Connection) -> None:
             "turns_skipped_unmapped INTEGER NOT NULL DEFAULT 0, "
             "parse_errors INTEGER NOT NULL DEFAULT 0, "
             # The state to report until the first complete check: never_synced or legacy_unverified.
-            "initial_state TEXT NOT NULL DEFAULT 'never_synced')"
+            "initial_state TEXT NOT NULL DEFAULT 'never_synced', "
+            # Random key of this ledger's opaque model keys; set once, with the first cursor that uses it.
+            "ledger_salt TEXT)"
         )
+        if "ledger_salt" not in _columns(connection, "token_sync_meta"):
+            connection.execute("ALTER TABLE token_sync_meta ADD COLUMN ledger_salt TEXT")
 
 
 def _seed_codex_session_totals(
@@ -1321,7 +1331,9 @@ def _ingest_agy_stream_jsonl(
                 model_row["message_id"] = f"{explicit_msg_id}:{model_name}"
             accepted += _ingest_agy_stream_jsonl(
                 connection, model_row, file_key, line_offset, observed_at,
-                context=context, project_hash_map=project_hash_map, sink=sink,
+                # With a sink, a model in the map is not the session's current model.
+                context=context if sink is None else dict(context),
+                project_hash_map=project_hash_map, sink=sink,
             )
         return accepted
     out_tok = max(0, int(
@@ -1357,7 +1369,7 @@ def _ingest_agy_stream_jsonl(
             billed_out += max(0, total - (uncached + cached + billed_out))
         sink.append(_AgyUsage(
             session_id, None if cumulative else f"agy:{session_id}:{explicit_msg_id}", ts, cwd, model,
-            (uncached, 0, cached, billed_out, thoughts, total),
+            (uncached, 0, cached, billed_out, thoughts, total), per_model=bool(row.get("_stream_summary_key")),
         ))
         return 0
     if row.get("_stream_summary_key") or explicit_msg_id is None:
@@ -1452,6 +1464,8 @@ class _AgyUsage:
     cwd: str | None
     model: str
     counts: tuple[int, ...]
+    # A summary covers either this one model or, when False, the whole session under its latest model.
+    per_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -1489,10 +1503,37 @@ class _CodexCursor:
 
 @dataclass
 class _AgyCursor:
-    """Last cumulative stream reading of one Antigravity session, by model."""
+    """Last cumulative stream readings of one Antigravity session.
+
+    models holds one baseline for each model, by opaque key, so no usage can move between models.
+    session is the last reading that covered the whole session without a split by model.
+    """
     prefix: str = ""
-    seen: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    models: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    session: tuple[int, ...] = _ZERO_COUNTS
     owned: bool = False
+
+    def advance(self, readings: Mapping[str, tuple[str, tuple[int, ...]]], per_model: bool) -> dict[str, tuple[int, ...]]:
+        """Move the baselines to new readings, given as model -> (key, counts); return the new usage by model."""
+        by_model = _ZERO_COUNTS
+        for counts in self.models.values():
+            by_model = _add_counts(by_model, counts)
+        # Usage that only a session reading has covered so far: its model is not known.
+        unsplit = _counts_delta(self.session, by_model)
+        deltas: dict[str, tuple[int, ...]] = {}
+        for model, (key, counts) in readings.items():
+            if per_model:
+                seen = self.models.get(key, _ZERO_COUNTS)
+                if counts[5] > seen[5]:
+                    self.models[key] = counts
+            else:
+                seen = _add_counts(by_model, unsplit)
+                if counts[5] > self.session[5]:
+                    self.session = counts
+            deltas[model] = _counts_delta(counts, seen)
+        if per_model and unsplit[5] > 0:
+            deltas = _agy_stream_residuals(deltas, {"": unsplit})
+        return {model: delta for model, delta in deltas.items() if delta[5] > 0}
 
 
 class _ProfileScan:
@@ -1518,6 +1559,9 @@ class _ProfileScan:
         self._visited: set[str] = set()
         self._codex: dict[str, _CodexCursor] = {}
         self._agy: dict[str, _AgyCursor] = {}
+        self._salt = ""
+        # The salt that stored cursors depend on; the caller saves it in the same transaction.
+        self.used_salt: str | None = None
         self._tracked = {
             row[0]: _TrackedFile(row[1], row[2], row[3], row[4] if scope.owns(row[4]) else None, row[5])
             for row in connection.execute(
@@ -1849,6 +1893,9 @@ class _ProfileScan:
         context.foreign = context.foreign or status == FOREIGN
         if status == OWNED:
             context.owned_model = str(values["model"] or "")
+        elif context.cwd_known:
+            # A model that another profile used must not label a later owned row that names none.
+            values["model"] = context.owned_model or None
         has_owned = False
         if cwd is not None and not context.cwd_known:
             # The first cwd of the session also names the owner of the turns that came before it.
@@ -1880,13 +1927,11 @@ class _ProfileScan:
         """Credit the part of one cumulative summary (one entry per model) that is new and owned."""
         session_id, cwd, ts = events[0].session_id, events[0].cwd, events[0].ts
         cursor = self._agy_cursor(session_id)
-        current: dict[str, tuple[int, ...]] = {}
-        for event in events:
-            current[event.model] = _add_counts(current.get(event.model, _ZERO_COUNTS), event.counts)
-        if sum(counts[5] for counts in current.values()) <= sum(counts[5] for counts in cursor.seen.values()):
+        deltas = cursor.advance(
+            {event.model: (self._model_key(event.model), event.counts) for event in events}, events[0].per_model,
+        )
+        if not deltas:
             return self.scope.owns(cwd) and cursor.owned
-        deltas = _agy_stream_residuals(current, cursor.seen)
-        cursor.seen = current
         if not self.admit(cwd):
             return False
         flat_key = f"{cursor.prefix}agy-stream:{session_id}"
@@ -1894,8 +1939,6 @@ class _ProfileScan:
             "SELECT turn_key, model FROM agy_stream_totals WHERE session_id = ?", (cursor.prefix + session_id,),
         ).fetchall())
         for model, delta in deltas.items():
-            if delta[5] <= 0:
-                continue
             # A legacy flat total already spans every model, so new usage must grow that same row.
             key = flat_key if flat_key in stored else next(
                 (key for key, known in stored.items() if known == model), f"{flat_key}:{model}")
@@ -1919,26 +1962,44 @@ class _ProfileScan:
             self._agy[session_id] = self._load_agy_cursor(session_id)
         return self._agy[session_id]
 
+    def _model_key(self, model: str) -> str:
+        """An opaque key for a model name: a ledger must not name a model that only others used."""
+        if not self._salt:
+            row = None
+            if "ledger_salt" in _columns(self.connection, "token_sync_meta"):
+                row = self.connection.execute("SELECT ledger_salt FROM token_sync_meta").fetchone()
+            self._salt = (row[0] if row else None) or secrets.token_hex(32)
+        return hmac.new(self._salt.encode(), model.encode(errors="surrogatepass"), hashlib.sha256).hexdigest()
+
     def _load_agy_cursor(self, session_id: str) -> _AgyCursor:
         for prefix in ("", _SCOPED_PREFIX):
             rows = self.connection.execute(
-                f"SELECT turn_key, ts, cwd, model, {', '.join(_TOKEN_COLUMNS)}, {', '.join(_LAST_SEEN_COLUMNS)} "
-                "FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key", (prefix + session_id,),
+                f"SELECT turn_key, cwd, model, foreign_baselines, {', '.join(_TOKEN_COLUMNS)}, "
+                f"{', '.join(_LAST_SEEN_COLUMNS)} FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key",
+                (prefix + session_id,),
             ).fetchall()
             if not rows:
                 return _AgyCursor(prefix)
-            seen: dict[str, tuple[int, ...]] = {}
-            for row in rows:
-                if row[-1] is not None:
-                    seen[row[3]] = _add_counts(seen.get(row[3], _ZERO_COUNTS), row[10:16])
-            if seen:
-                return _AgyCursor(prefix, seen, owned=True)
-            if all(self.scope.owns(row[2]) for row in rows):
-                legacy = _agy_stream_by_model([row[:10] for row in rows], f"{prefix}agy-stream:{session_id}")
-                return _AgyCursor(prefix, legacy, owned=True)
+            cursor = _AgyCursor(prefix, owned=True)
+            scoped = any(row[-1] is not None for row in rows)
+            if not scoped and not all(self.scope.owns(row[1]) for row in rows):
+                continue
+            for turn_key, _, model, baselines, *counts in rows:
+                if not scoped and turn_key == f"{prefix}agy-stream:{session_id}":
+                    cursor.session = tuple(counts[:6])  # a legacy flat total spans every model
+                    continue
+                key = self._model_key(model)
+                reading = [value or 0 for value in counts[6:]] if scoped else counts[:6]
+                cursor.models[key] = _add_counts(cursor.models.get(key, _ZERO_COUNTS), reading)
+                if baselines:
+                    stored = json.loads(baselines)
+                    cursor.session = tuple(stored["session"])
+                    cursor.models.update({key: tuple(value) for key, value in stored["models"].items()})
+            return cursor
         return _AgyCursor(_SCOPED_PREFIX)
 
     def _save_agy_cursors(self) -> None:
+        """Keep each owned model's baseline on its own row, and every other one under its opaque key."""
         for session_id, cursor in self._agy.items():
             if not cursor.owned:
                 continue
@@ -1946,16 +2007,17 @@ class _ProfileScan:
                 "SELECT turn_key, model FROM agy_stream_totals WHERE session_id = ? ORDER BY turn_key",
                 (cursor.prefix + session_id,),
             ).fetchall()
-            remaining = dict(cursor.seen)
-            readings = [remaining.pop(model, _ZERO_COUNTS) for _, model in rows]
-            # A model that only other profiles used is folded into the first row, never named.
-            for counts in remaining.values():
-                readings[0] = _add_counts(readings[0], counts)
+            foreign = dict(cursor.models)
+            readings = [foreign.pop(self._model_key(model), _ZERO_COUNTS) for _, model in rows]
+            baselines: str | None = json.dumps({"session": cursor.session, "models": foreign}, sort_keys=True)
             for (key, _), reading in zip(rows, readings):
                 self.connection.execute(
-                    "UPDATE agy_stream_totals SET " + ", ".join(f"{column} = ?" for column in _LAST_SEEN_COLUMNS)
-                    + " WHERE turn_key = ?", (*reading, key),
+                    "UPDATE agy_stream_totals SET foreign_baselines = ?, "
+                    + ", ".join(f"{column} = ?" for column in _LAST_SEEN_COLUMNS)
+                    + " WHERE turn_key = ?", (baselines, *reading, key),
                 )
+                baselines = None  # the first row holds them for the whole session
+            self.used_salt = self._salt
 
 
 def _content_signature(size: int, raw: bytes) -> int:
@@ -2301,13 +2363,15 @@ def _assert_scratch_parse(connection: sqlite3.Connection, roots: Sequence[Any]) 
     if any(root is None for root in roots):
         raise ValueError("An unscoped scratch parse needs explicit Claude, Codex and Gemini log roots")
     home = Path.home()
-    shared = {os.path.realpath(home / part) for part in (
+    shared = {Path(os.path.realpath(home / part)) for part in (
         ".claude/projects", ".codex/sessions", ".gemini", ".gemini/tmp", ".gemini/antigravity-cli/conversations",
     )}
     claude_root, codex_roots, gemini_roots = roots
-    if any(os.path.realpath(Path(root).expanduser()) in shared
-           for root in (claude_root, *codex_roots, *gemini_roots)):
-        raise ValueError("An unscoped scratch parse cannot read the shared log roots of the home directory")
+    for root in (claude_root, *codex_roots, *gemini_roots):
+        resolved = Path(os.path.realpath(Path(root).expanduser()))
+        # The scan is recursive, so a parent of a shared root reads it too.
+        if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in shared):
+            raise ValueError("An unscoped scratch parse cannot read the shared log roots of the home directory")
 
 
 def _utc_iso(moment: datetime) -> str:
@@ -2332,7 +2396,7 @@ def _epoch(value: Any) -> float | None:
 def _record_sync_meta(
     connection: sqlite3.Connection, scope: TelemetryScope, observed_at: str, *,
     subset: bool, had_watermarks: bool, summary: Mapping[str, int], unreadable: int = 0,
-    failure: str | None = None,
+    failure: str | None = None, ledger_salt: str | None = None,
 ) -> None:
     """Record one sync attempt. Only a complete full scan with no error moves last_checked_at."""
     _ensure_token_sync_meta(connection)
@@ -2359,6 +2423,8 @@ def _record_sync_meta(
         )})
     if summary.get("turns_upserted") and not failure:
         updates["last_data_at"] = observed_at
+    if ledger_salt:
+        updates["ledger_salt"] = ledger_salt
     connection.execute(
         "UPDATE token_sync_meta SET " + ", ".join(f"{name} = ?" for name in updates) + " WHERE singleton_id = 1",
         tuple(updates.values()),
@@ -2413,6 +2479,7 @@ def sync_token_logs(
             default_gemini_dirs() if gemini_dirs is None
             else [Path(directory).expanduser() for directory in gemini_dirs]
         )
+        ledger_salt: str | None = None
         try:
             with connection:
                 ensure_telemetry_v2_schema(connection)
@@ -2420,9 +2487,9 @@ def sync_token_logs(
                 _ensure_codex_session_totals(connection)
                 _ensure_token_file_contexts(connection)
                 if scope.is_scoped:
-                    _ProfileScan(connection, scope, observed_at, cutoff, summary, unreadable).run(
-                        claude_root, codex_roots, gemini_roots,
-                    )
+                    scan = _ProfileScan(connection, scope, observed_at, cutoff, summary, unreadable)
+                    scan.run(claude_root, codex_roots, gemini_roots)
+                    ledger_salt = scan.used_salt
                 else:
                     _scan_unscoped(
                         connection, claude_root, codex_roots, gemini_roots, observed_at, cutoff,
@@ -2431,7 +2498,7 @@ def sync_token_logs(
                 _supersede_recut_turns(connection, scope)
                 _record_sync_meta(
                     connection, scope, observed_at, subset=subset, had_watermarks=had_watermarks,
-                    summary=summary, unreadable=len(unreadable),
+                    summary=summary, unreadable=len(unreadable), ledger_salt=ledger_salt,
                 )
         except Exception as error:
             # The scan was rolled back. Leave a note, but never hide the original error.
