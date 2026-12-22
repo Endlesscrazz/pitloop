@@ -19,6 +19,7 @@ from .process_utils import (
     terminate_process_group,
 )
 from .critic import (
+    DEFAULT_MAX_DIFF_CHARS,
     CriticReport,
     RoundCapError,
     default_max_rounds_for_tier,
@@ -297,9 +298,12 @@ def run_autofix_loop(
             base_sha, head_sha = resolve_task_diff_range(
                 wt, base_ref=current.base_ref, base_sha=current.base_sha
             )
+            diff_meta: dict[str, Any] = {}
             diff_text = get_review_diff(
-                wt, base_sha, head_sha, context_lines=3, exclude_globs=DEFAULT_REVIEW_EXCLUDES
+                wt, base_sha, head_sha, context_lines=3, exclude_globs=DEFAULT_REVIEW_EXCLUDES,
+                max_diff_chars=DEFAULT_MAX_DIFF_CHARS, metadata_out=diff_meta,
             )
+            diff_rename_mode = diff_meta.get("diff_rename_mode", "no_renames")
             if not diff_text.strip():
                 diff_text = "# Excluded evidence/snapshot files only\n"
 
@@ -314,6 +318,10 @@ def run_autofix_loop(
                 }
                 if critic_fn is run_critic_review and custom_harnesses is not None:
                     cr_kwargs["custom_harnesses"] = custom_harnesses
+                # A wrapped critic (the CLI's governed one) must disclose a rename fallback too.
+                if critic_fn is run_critic_review or diff_rename_mode == "rename_fallback":
+                    cr_kwargs["diff_rename_mode"] = diff_rename_mode
+                    cr_kwargs["diff_renames"] = list(diff_meta.get("diff_renames", ()))
                 c_report = critic_fn(current, **cr_kwargs)
             except RoundCapError as exc:
                 return _escalate_autofix(

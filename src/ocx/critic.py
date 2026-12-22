@@ -358,6 +358,51 @@ def _compact_prior_blockers(prior_blockers: Sequence[Mapping[str, Any]]) -> str:
     return json.dumps(entries, separators=(",", ":"))
 
 
+@dataclass(frozen=True)
+class DiffRenamePair:
+    """One rename git detected in the rename-aware review diff."""
+
+    old_path: str
+    new_path: str
+    similarity: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"old_path": self.old_path, "new_path": self.new_path, "similarity": int(self.similarity)}
+
+
+def normalize_diff_renames(
+    diff_renames: Sequence[Mapping[str, Any] | DiffRenamePair],
+) -> tuple[DiffRenamePair, ...]:
+    """Accept rename pairs as mappings (get_review_diff metadata) or DiffRenamePair."""
+    return tuple(
+        item if isinstance(item, DiffRenamePair) else DiffRenamePair(
+            old_path=str(item["old_path"]), new_path=str(item["new_path"]), similarity=int(item["similarity"]),
+        )
+        for item in diff_renames
+    )
+
+
+def _one_line_path(path: str) -> str:
+    """Quote a path that holds control characters, so it can never forge another prompt line."""
+    return path if path.isprintable() else json.dumps(path)
+
+
+def _diff_rename_section(diff_rename_mode: str, renames: Sequence[DiffRenamePair]) -> str:
+    """Disclose the rename mode and every rename pair, never truncated; empty without renames."""
+    if diff_rename_mode != "rename_fallback" and not renames:
+        return ""
+    return (
+        "Diff rename mode: rename_fallback (git diff --find-renames=50% --break-rewrites -l0; "
+        "--no-renames exceeded max_diff_chars)\n"
+        f"Detected renames ({len(renames)}):\n"
+        + "".join(
+            f"- {_one_line_path(item.old_path)} -> {_one_line_path(item.new_path)} "
+            f"(similarity {item.similarity}%)\n"
+            for item in renames
+        )
+    )
+
+
 def build_critic_prompt(
     task: ManagedTask, *, base_sha: str, head_sha: str, diff_text: str,
     verification_summary: str = "", max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
@@ -369,6 +414,8 @@ def build_critic_prompt(
     review_mode: Literal["full", "delta"] = "full",
     prior_head_sha: str | None = None,
     excluded_count: int = 0,
+    diff_rename_mode: str = "no_renames",
+    diff_renames: Sequence[Mapping[str, Any] | DiffRenamePair] = (),
 ) -> str:
     """Describe a bounded, read-only review and its exact response contract."""
     if type(max_diff_chars) is not int or max_diff_chars < 0:
@@ -444,7 +491,8 @@ def build_critic_prompt(
         + (f"Task specification:\n{frame_text[:20_000]}\n" if frame_text.strip() else "")
         + f"Risk tier: {task.tier}\nBase SHA: {base_sha}\nHead SHA: {head_sha}\n"
         f"Verification summary:\n{verification_summary or '(not supplied)'}\n"
-        f"Candidate diff:\n{candidate_diff}\nEnd candidate diff.\n"
+        + _diff_rename_section(diff_rename_mode, normalize_diff_renames(diff_renames))
+        + f"Candidate diff:\n{candidate_diff}\nEnd candidate diff.\n"
     )
 
 
@@ -896,13 +944,18 @@ class MeteredCriticReport(CriticReport):
     # "failed" to start). Owners confirm a launch claim only when process_started is True.
     process_started: bool | None = None
     launch_outcome: str | None = None
+    # How the reviewed diff was read: "rename_fallback" when --no-renames exceeded the cap.
+    diff_rename_mode: str = "no_renames"
+    diff_renames: tuple[DiffRenamePair, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        """The base report plus its requested/executed identity (cost metering stays out)."""
+        """The base report plus its identity and diff rename mode (cost metering stays out)."""
         payload = super().to_dict()
         for name in REVIEW_IDENTITY_FIELDS:
             value = getattr(self, name)
             payload[name] = dict(value) if isinstance(value, Mapping) else value
+        payload["diff_rename_mode"] = self.diff_rename_mode
+        payload["diff_renames"] = [item.to_dict() for item in self.diff_renames]
         return payload
 
 
@@ -1627,6 +1680,8 @@ def _run_critic_review_unbound(
     defer_fallback: bool = False,
     critic_target: tuple[str, str | None] | None = None,
     critic_target_error: str | None = None,
+    diff_rename_mode: str = "no_renames",
+    diff_renames: Sequence[Mapping[str, Any] | DiffRenamePair] = (),
     _fallback_resume: CriticFallbackRequest | None = None,
     _fallback_decline: str | None = None,
     _fallback_authority_check: Callable[[], str | None] | None = None,
@@ -1648,6 +1703,7 @@ def _run_critic_review_unbound(
         name: value for name, value in locals().items()
         if name not in ("task", "_fallback_resume", "_fallback_decline", "_fallback_authority_check")
     }
+    rename_pairs = normalize_diff_renames(diff_renames)
     if not diff_text.strip():
         raise CriticError("Empty diff: nothing to review")
     if type(round_num) is not int or round_num < 1:
@@ -1704,7 +1760,8 @@ def _run_critic_review_unbound(
             created_at=now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat(),
             override_reason=override_reason,
             review_mode=review_mode, prior_head_sha=prior_head_sha, downgraded_count=0,
-            cost_usd=0.0, cost_status="zero_fixture", process_started=False, launch_outcome="refused", **ident,
+            cost_usd=0.0, cost_status="zero_fixture", process_started=False, launch_outcome="refused",
+            diff_rename_mode=diff_rename_mode, diff_renames=rename_pairs, **ident,
         )
 
     if resume is None:
@@ -1784,6 +1841,7 @@ def _run_critic_review_unbound(
             round_num=round_num, changed_files=expected_files,
             prior_blockers=prior_blockers, review_mode=review_mode,
             prior_head_sha=prior_head_sha, excluded_count=len(excluded_paths),
+            diff_rename_mode=diff_rename_mode, diff_renames=rename_pairs,
         )
         use_stdin = runner is None
         try:
@@ -1856,6 +1914,12 @@ def _run_critic_review_unbound(
     secondary_elapsed = 0.0
     try:
         if resume is None and len(effective_diff) > max_diff_chars:
+            if diff_rename_mode == "rename_fallback":
+                raise CriticError(
+                    f"Candidate diff ({len(effective_diff)} chars) still exceeds max_diff_chars "
+                    f"({max_diff_chars}) even after rename-aware fallback (rename_fallback); "
+                    "refusing truncated review."
+                )
             raise CriticError(
                 f"Candidate diff ({len(effective_diff)} chars) exceeds max_diff_chars "
                 f"({max_diff_chars}); refusing truncated review."
@@ -2109,6 +2173,7 @@ def _run_critic_review_unbound(
         cost_usd=cost_usd, cost_status=cost_status,
         process_started=process_started,
         launch_outcome=None if process_started else ("failed" if startup_failed else "refused"),
+        diff_rename_mode=diff_rename_mode, diff_renames=rename_pairs,
         **_identity(
             chosen_reviewer, chosen_model, recorded_model, executed_provider, executed_src, fallback_reason,
         ),

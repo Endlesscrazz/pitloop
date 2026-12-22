@@ -43,6 +43,7 @@ from .failover_cooldown import load_active_cooldowns
 from .gate_policy import build_gate_execution_plan
 from .contracts import build_contract, save_contract, write_prompt_file
 from .critic import (
+    DEFAULT_MAX_DIFF_CHARS,
     CriticError,
     CriticFallbackRequested,
     RoundCapError,
@@ -2291,7 +2292,11 @@ class PitloopMcpServer:
         excludes = list(DEFAULT_REVIEW_EXCLUDES)
         all_changed = get_changed_files(worktree, base_sha, head_sha)
         excluded = match_excluded_paths(all_changed, excludes)
-        diff_text = get_review_diff(worktree, base_sha, head_sha, context_lines=3, exclude_globs=excludes)
+        diff_meta: dict[str, Any] = {}
+        diff_text = get_review_diff(
+            worktree, base_sha, head_sha, context_lines=3, exclude_globs=excludes,
+            max_diff_chars=DEFAULT_MAX_DIFF_CHARS, metadata_out=diff_meta,
+        )
         if excluded:
             manifest = format_excluded_manifest(worktree, excluded)
             diff_text = manifest + "\n" + diff_text if diff_text.strip() else manifest
@@ -2340,6 +2345,8 @@ class PitloopMcpServer:
             # Captured before the critic starts; a contract change while it runs voids the review.
             "attempt_id": task.attempt_id, "contract_fingerprint": contract_fingerprint_for_task(task, cfg),
             "all_changed": all_changed, "excluded": excluded, "diff_text": diff_text,
+            "diff_rename_mode": diff_meta.get("diff_rename_mode", "no_renames"),
+            "diff_renames": list(diff_meta.get("diff_renames", ())),
             "round_num": round_num, "max_rounds": max_rounds, "frame_text": frame_text, "cfg": cfg,
             "chosen_reviewer": critic_target[0] if critic_target is not None else None,
             "critic_target": critic_target, "critic_target_error": critic_target_error,
@@ -2368,6 +2375,8 @@ class PitloopMcpServer:
             base_sha=ctx["base_sha"],
             head_sha=ctx["head_sha"],
             diff_text=ctx["diff_text"],
+            diff_rename_mode=ctx.get("diff_rename_mode", "no_renames"),
+            diff_renames=ctx.get("diff_renames", ()),
             round_num=ctx["round_num"],
             # The caller's own cap request; the critic decides from the same approved base cap.
             max_rounds=ctx.get("requested_max_rounds"),
@@ -2537,6 +2546,8 @@ class PitloopMcpServer:
                     "excluded_file_count": len(excluded),
                     "excluded_paths": excluded[:50],
                     "truncated": False,
+                    "diff_rename_mode": ctx.get("diff_rename_mode", "no_renames"),
+                    "diff_renames": list(ctx.get("diff_renames", ())),
                     "override_reason": critic.override_reason,
                     "created_at": critic.created_at,
                     "attempt_id": getattr(critic, "attempt_id", None),
