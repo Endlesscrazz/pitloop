@@ -46,6 +46,8 @@ class HarnessSyncPredicateTests(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         self.bin = self.executable("bin dir/pitloop")
+        for name in ("pitloop", "python3"):
+            self.executable(f"home/bin/{name}")
 
     def executable(self, name: str, mode: int = 0o755) -> str:
         path = self.root / name
@@ -69,6 +71,10 @@ class HarnessSyncPredicateTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(doc))
         return path
+
+    def legacy_command(self, harness: str, event: str = "PreToolUse") -> dict:
+        command = f"/usr/bin/python3 {self.guard} --harness {harness}" if event == "PreToolUse" else "pitloop hook-event"
+        return {"type": "command", "command": command}
 
     def universal_doc(self, harness: str, *, command_harness: str | None = None, matcher: str | None = None) -> dict:
         """A minimal fully covered config: grouped entries, except agy's flat Stop."""
@@ -105,12 +111,10 @@ class HarnessSyncPredicateTests(unittest.TestCase):
     # 2. Executable, prefix and flag matrix.
     def test_accepted_commands_also_parse_with_the_real_cli(self) -> None:
         python = self.executable("bin/python3.12")
-        home_bin = self.home / "bin/pitloop"
-        home_bin.parent.mkdir()
-        home_bin.symlink_to(self.bin)
         tail = "hook --event pre-tool --harness claude"
         commands = [f"{prefix} {tail}" for prefix in (
-            "pitloop", "ocx2", shlex.quote(self.bin), "~/bin/pitloop", "python -m pitloop", "python3 -m pitloop",
+            "pitloop", "ocx2", shlex.quote(self.bin), "~/bin/pitloop", "~/bin/\"pitloop\"",
+            "~/bin/python3 -m pitloop", "python -m pitloop", "python3 -m pitloop",
             "python3.12 -m pitloop.cli", "python3 -m ocx.cli", f"{shlex.quote(python)} -m pitloop")]
         commands += [f"{VALID} {flags}" for flags in (
             "|| true", "  ||  true  ", "--min-lines 400", "--min-lines=400 || true", "--exclude-path /a --exclude-path '/b c'",
@@ -138,6 +142,7 @@ class HarnessSyncPredicateTests(unittest.TestCase):
         directory.mkdir(parents=True)
         rejected = [f"{prefix} {tail}" for prefix in (
             plain, str(directory), "/missing/bin/pitloop", "relative/pitloop", "~nosuchuser0/pitloop", "'~/bin/pitloop'",
+            "~\"\"/bin/pitloop", "~''/bin/pitloop", "~\"/bin/pitloop\"", "~\\/bin/pitloop", "~\"\"/bin/python3 -m pitloop",
             f"{shlex.quote(self.bin)}/", "ocx", "pitloop-evil", "python3 -m ocx", "python3 -m pitloop.evil", "python3 pitloop",
             "python3 -I -m pitloop", "python-evil -m pitloop.cli", "pythonista -m pitloop", "python3-fake -m pitloop",
             "python3. -m pitloop", f"{plain_python} -m pitloop", "/missing/python3 -m pitloop", "echo pitloop",
@@ -239,6 +244,62 @@ class HarnessSyncPredicateTests(unittest.TestCase):
         self.assertEqual(entries[0], flat)
         self.assertEqual(entries[1]["matcher"], "|".join(REQUIRED_SHELL_TOOLS["codex"]))
         self.assertFalse(self.hooks_changed("codex"))
+
+    def test_flat_entries_count_only_for_agy_lifecycle_events(self) -> None:
+        for harness in HARNESSES:
+            for event in ("PreToolUse", *LIFECYCLE[harness]):
+                universal = {"type": "command", "command": f"pitloop hook --event {EVENTS[event]} --harness {harness}"}
+                for kind, command in (("universal", universal), ("legacy", self.legacy_command(harness, event))):
+                    for extra in ({}, {"matcher": full_matcher(harness)}):
+                        with self.subTest(harness=harness, event=event, kind=kind, extra=extra):
+                            flat = {**command, **extra}
+                            doc = self.universal_doc(harness)
+                            self.events(harness, doc)[event] = [flat]
+                            path = self.write_doc(harness, doc)
+                            runs_flat = harness == "agy" and event != "PreToolUse"
+                            self.assertEqual(self.hooks_changed(harness), not runs_flat)
+                            self.sync(harness, dry_run=False)
+                            entries = self.events(harness, json.loads(path.read_text()))[event]
+                            self.assertEqual(entries[0], flat)
+                            self.assertEqual(len(entries) > 1, not runs_flat)
+                            self.assertFalse(self.hooks_changed(harness))
+
+    def test_mixed_universal_and_legacy_coverage(self) -> None:
+        for harness in HARNESSES:
+            shell, write = "|".join(REQUIRED_SHELL_TOOLS[harness]), "|".join(REQUIRED_WRITE_TOOLS[harness])
+            for universal_tools, legacy_tools in ((shell, write), (write, shell)):
+                with self.subTest(harness=harness, universal=universal_tools):
+                    doc = self.universal_doc(harness, matcher=universal_tools)
+                    self.events(harness, doc)["PreToolUse"].append(
+                        {"matcher": legacy_tools, "hooks": [self.legacy_command(harness)]})
+                    self.write_doc(harness, doc)
+                    self.assertFalse(self.hooks_changed(harness))
+        doc = self.universal_doc("codex", matcher="Bash")
+        partial = copy.deepcopy(doc["hooks"]["PreToolUse"][0])
+        path = self.write_doc("codex", doc)
+        self.assertTrue(self.hooks_changed("codex"))
+        self.sync("codex", dry_run=False)
+        entries = json.loads(path.read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(entries[0], partial)
+        self.assertEqual([e["matcher"] for e in entries[1:]],
+                         ["|".join(REQUIRED_SHELL_TOOLS["codex"]), "|".join(REQUIRED_WRITE_TOOLS["codex"])])
+        self.assertFalse(self.hooks_changed("codex"))
+
+    def test_non_string_matchers_give_no_coverage(self) -> None:
+        for harness in HARNESSES:
+            for matcher in (None, 123):
+                for kind in ("universal", "legacy"):
+                    with self.subTest(harness=harness, matcher=matcher, kind=kind):
+                        doc = self.universal_doc(harness)
+                        entry = self.events(harness, doc)["PreToolUse"][0]
+                        entry["matcher"] = matcher
+                        if kind == "legacy":
+                            entry["hooks"] = [self.legacy_command(harness)]
+                        path = self.write_doc(harness, doc)
+                        self.assertTrue(self.hooks_changed(harness))
+                        self.sync(harness, dry_run=False)
+                        self.assertEqual(self.events(harness, json.loads(path.read_text()))["PreToolUse"][0], entry)
+                        self.assertFalse(self.hooks_changed(harness))
 
     # 5. Disabled agy sections.
     def disabled_section(self) -> dict:

@@ -545,8 +545,9 @@ def _is_universal_pitloop_hook(cmd: str, *, expected_event: str, expected_harnes
     unquoted = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", "", raw)
     if re.search(r"[()*?\[\]{}#$]", unquoted):
         return False
-    if tokens and tokens[0].startswith("~") and not raw.startswith("~"):
-        return False  # the shell does not expand a quoted ~
+    # The shell expands ~ only when nothing up to the first "/" is quoted.
+    if tokens and tokens[0].startswith("~") and not re.match(r"~[^/'\"\\\s]*(?:/|$)", raw):
+        return False
     arguments = _universal_hook_arguments(tokens)
     if arguments is None:
         return False
@@ -574,12 +575,15 @@ def _is_universal_pitloop_hook(cmd: str, *, expected_event: str, expected_harnes
     return seen.get("--event") == expected_event and seen.get("--harness") == expected_harness
 
 
-def _entry_commands(entry: Any) -> Iterator[str]:
-    """Yield the commands of a grouped ({"hooks": [...]}) or flat ({"command": ...}) hook entry."""
+def _entry_commands(entry: Any, *, allow_flat: bool) -> Iterator[str]:
+    """Yield the commands of a grouped ({"hooks": [...]}) entry, and of a flat ({"command": ...}) one if allowed.
+
+    Only agy events other than PreToolUse run flat entries; anywhere else a flat entry is no coverage.
+    """
     if not isinstance(entry, dict):
         return
     nested = entry.get("hooks")
-    for hook in (entry, *(nested if isinstance(nested, list) else ())):
+    for hook in (*((entry,) if allow_flat else ()), *(nested if isinstance(nested, list) else ())):
         if isinstance(hook, dict) and hook.get("command"):
             yield str(hook["command"])
 
@@ -589,7 +593,7 @@ def _has_universal_hook(entries: list[Any], event: str, harness: str, tool: str 
         _is_universal_pitloop_hook(cmd, expected_event=_UNIVERSAL_HOOK_EVENTS[event], expected_harness=harness)
         for item in entries
         if isinstance(item, dict) and (tool is None or _matcher_covers_tool(str(item.get("matcher", "")), tool))
-        for cmd in _entry_commands(item)
+        for cmd in _entry_commands(item, allow_flat=harness == "agy" and event != "PreToolUse")
     )
 
 
@@ -625,14 +629,14 @@ def _render_hook_doc(path: Path, original: dict[str, Any], updated: dict[str, An
 
 def _has_guard_command(
     entries: list[Any], *, marker_substrings: tuple[str, ...], tool: str | None = None,
-    excluded_substrings: tuple[str, ...] = (), canonical_gd: Path, canonical_ob: Path,
+    excluded_substrings: tuple[str, ...] = (), allow_flat: bool = False, canonical_gd: Path, canonical_ob: Path,
 ) -> bool:
     for item in entries:
         if not isinstance(item, dict):
             continue
         if tool is not None and not _matcher_covers_tool(str(item.get("matcher", "")), tool):
             continue
-        for cmd in _entry_commands(item):
+        for cmd in _entry_commands(item, allow_flat=allow_flat):
             if (all(sub in cmd for sub in marker_substrings)
                     and not any(sub in cmd for sub in excluded_substrings)
                     and _hook_cmd_script_valid(cmd, canonical_gd=canonical_gd, canonical_ob=canonical_ob)):
@@ -1012,7 +1016,8 @@ def sync_harnesses(
             else f"{q_ocx} hook-event"
         )
         if not _has_universal_hook(all_stop, "Stop", "agy") and not any(
-            _has_guard_command(all_stop, marker_substrings=(marker,), **guard_paths) for marker in ("ocx_hook_bridge.py", "hook-event")
+            _has_guard_command(all_stop, marker_substrings=(marker,), allow_flat=True, **guard_paths)
+            for marker in ("ocx_hook_bridge.py", "hook-event")
         ):
             repairs["Stop"] = {
                 "hooks": [{"type": "command", "command": stop_cmd, "timeout": 5}],
