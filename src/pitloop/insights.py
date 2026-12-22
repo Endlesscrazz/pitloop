@@ -24,6 +24,9 @@ from .lessons import (
     MAX_MANAGED_PROFILE_LINES,
     NET_NEGATIVE_MIN_INVOCATIONS,
 )
+from .tokens import (
+    TelemetryReadFilter, describe_telemetry, get_telemetry_freshness, summarize_task_attribution,
+)
 
 MAX_RECOMMENDATIONS = 5
 
@@ -426,7 +429,30 @@ def _time_and_friction(conn: sqlite3.Connection, cutoff: str, project: str | Non
 # ---------------------------------------------------------------- section 2
 
 
+def _telemetry_trust(
+    conn: sqlite3.Connection, cutoff: str, project: str | None, now: datetime,
+) -> dict[str, Any]:
+    """How far the token section can be trusted: freshness, task coverage and excluded rows."""
+    reader = TelemetryReadFilter(conn)
+    freshness = get_telemetry_freshness(conn, now=now)
+    clauses, params = ["ts >= ?"], [cutoff]
+    if project is not None:
+        clauses.append("project = ?")
+        params.append(project)
+    has_turns = _has_table(conn, "token_turns")
+    return {
+        "telemetry_freshness": freshness,
+        "task_attribution_coverage": summarize_task_attribution(
+            conn, since=cutoff, project=project, freshness=freshness),
+        "excluded_foreign_rows": reader.excluded(clauses, params) if has_turns else 0,
+        "excluded_foreign_tool_rows": (
+            reader.excluded(clauses, params, tools=True)
+            if has_turns and _has_table(conn, "tool_telemetry") else 0),
+    }
+
+
 def _tokens_and_cost(conn: sqlite3.Connection, cutoff: str, project: str | None) -> dict[str, Any]:
+    reader = TelemetryReadFilter(conn)
     result: dict[str, Any] = {
         "total_tokens": 0,
         "weighted_cost_usd": 0.0,
@@ -445,14 +471,15 @@ def _tokens_and_cost(conn: sqlite3.Connection, cutoff: str, project: str | None)
         tt_clauses = clauses + (
             ["COALESCE(superseded, 0) = 0"] if "superseded" in _columns(conn, "token_turns") else []
         )
+        turn_where, turn_params = reader.where(tt_clauses, params)
         turns = _rows(
             conn,
             "SELECT harness, role, model, COALESCE(SUM(input_tokens),0) AS inp, "
             "COALESCE(SUM(cache_create_tokens),0) AS cre, COALESCE(SUM(cache_read_tokens),0) AS rd, "
             "COALESCE(SUM(output_tokens),0) AS outp, COALESCE(SUM(total_tokens),0) AS tot "
-            "FROM token_turns" + _where(tt_clauses)
+            "FROM token_turns" + turn_where
             + " GROUP BY harness, role, model",
-            params,
+            turn_params,
         )
         buckets: dict[str, dict[str, dict[str, Any]]] = {"by_harness": {}, "by_model": {}, "by_role": {}}
         total = cost = inp = cre = rd = 0
@@ -474,7 +501,8 @@ def _tokens_and_cost(conn: sqlite3.Connection, cutoff: str, project: str | None)
         result["total_tokens"] = int(total)
         result["weighted_cost_usd"] = round(cost, 4)
         result["cache_hit_ratio"] = _ratio(rd, inp + cre + rd) or 0.0
-    if _has_table(conn, "tool_telemetry"):
+    if _has_table(conn, "tool_telemetry") and _has_table(conn, "token_turns"):
+        tool_where, tool_params = reader.where(clauses, params, tools=True)
         result["tool_buckets"] = {
             str(r["tool_class"] or "other"): {
                 "calls": int(r["calls"]), "output_bytes": int(r["bytes"]), "duration_ms": int(r["ms"]),
@@ -483,8 +511,8 @@ def _tokens_and_cost(conn: sqlite3.Connection, cutoff: str, project: str | None)
                 conn,
                 "SELECT tool_class, COALESCE(SUM(call_count),0) AS calls, "
                 "COALESCE(SUM(output_bytes),0) AS bytes, COALESCE(SUM(duration_ms),0) AS ms "
-                "FROM tool_telemetry" + _where(clauses) + " GROUP BY tool_class ORDER BY calls DESC",
-                params,
+                "FROM tool_telemetry" + tool_where + " GROUP BY tool_class ORDER BY calls DESC",
+                tool_params,
             )
         }
     return result
@@ -765,6 +793,7 @@ def build_insights_report(
         "project": project,
         "time_and_friction": time_sec,
         "tokens_and_cost": tokens,
+        **_telemetry_trust(connection, cutoff, project, now),
         "review_health": review_public,
         "recommendations": recs,
         "bloat_audit": _bloat_audit(connection, now, managed_files),
@@ -804,6 +833,10 @@ def render_insights_text(report: Mapping[str, Any], *, include_prune: bool = Fal
         "",
         "Tokens & cost",
         f"  {k['total_tokens']:,} tokens · ~${k['weighted_cost_usd']:.2f} weighted · cache hit {_pct(k['cache_hit_ratio'])}",
+        "  " + describe_telemetry(
+            report["telemetry_freshness"],
+            report["excluded_foreign_rows"] + report["excluded_foreign_tool_rows"],
+            report["task_attribution_coverage"]),
     ]
     for label in ("by_role", "by_harness"):
         if k[label]:

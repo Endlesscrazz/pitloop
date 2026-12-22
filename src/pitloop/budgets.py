@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from math import fsum
 from pathlib import Path
 import sqlite3
@@ -60,33 +61,59 @@ def estimate_turn_cost_usd(
     return round(fsum(max(0, count) * rate for count, rate in zip(counts, rates)) / 1_000_000, 6)
 
 
+def _telemetry_caveat(status: str, turns: int) -> str:
+    """Why the observed usage is not proven spend; "" when it is."""
+    if status == "matched_fresh":
+        return ""
+    if turns:
+        return f"telemetry {status}: observed usage is an unverified lower bound"
+    return f"telemetry {status}: observed 0 tokens is unverified"
+
+
 def evaluate_task_budget(
     connection: sqlite3.Connection, project: str, task_id: str, *,
-    spec: BudgetSpec | None = None,
+    spec: BudgetSpec | None = None, now: datetime | str | None = None,
 ) -> BudgetStatus:
-    """Report usage for one task. Disabled budgets are always advisory."""
+    """Report the current attempt's usage for one task. Disabled budgets are always advisory.
+
+    Observed usage above a cap is always a breach, however old the telemetry is. Usage below a cap
+    is only called verified when telemetry_status is matched_fresh.
+    """
     spec = BudgetSpec() if spec is None else spec
-    from .evals import _load_task_cuts, _parse_iso_ts
-    cut = _load_task_cuts(connection).get((project, task_id))
-    cutoff = cut[0] if cut is not None and cut[2] >= 2 else float("-inf")
+    from .evals import _parse_iso_ts
+    from .tokens import TelemetryReadFilter, current_attempt_cutoff, get_task_attribution_status
+    try:
+        reader = TelemetryReadFilter(connection)
+    except ValueError as error:
+        if spec.enabled:
+            raise
+        return BudgetStatus(
+            project=project, task_id=task_id, enabled=False, within_budget=True, total_tokens=0,
+            max_total_tokens=spec.max_total_tokens, estimated_cost_usd=0.0, max_cost_usd=spec.max_cost_usd,
+            reason=f"advisory only (budgets disabled): {_telemetry_caveat('unknown', 0)} ({error})",
+        )
+    telemetry_status = get_task_attribution_status(connection, project, task_id, now=now)
+    cutoff = current_attempt_cutoff(connection, project, task_id)
     total_tokens = 0
     turn_costs = []
     reasoning = "reasoning_tokens"
-    active = " AND COALESCE(superseded, 0) = 0"
+    clauses = ["project = ?", "task_id = ?"]
+    active = ["COALESCE(superseded, 0) = 0"]
     try:
         while True:
+            where, parameters = reader.where([*clauses, *active], [project, task_id])
             try:
                 cursor = connection.execute(
                     "SELECT ts, model, input_tokens, cache_create_tokens, cache_read_tokens, "
-                    f"output_tokens, {reasoning}, total_tokens FROM token_turns WHERE project = ? AND task_id = ?" + active,
-                    (project, task_id),
+                    f"output_tokens, {reasoning}, total_tokens FROM token_turns{where}",
+                    parameters,
                 )
                 break
             except sqlite3.OperationalError as error:
                 if str(error) == "no such column: reasoning_tokens":
                     reasoning = "0 AS reasoning_tokens"
                 elif str(error) == "no such column: superseded":
-                    active = ""
+                    active = []
                 else:
                     raise
     except sqlite3.OperationalError as error:
@@ -124,9 +151,16 @@ def evaluate_task_budget(
         f"{total_tokens}/{spec.max_total_tokens} tok, "
         f"${estimated_cost_usd:.4f}/${spec.max_cost_usd:.4f} est."
     )
+    caveat = _telemetry_caveat(telemetry_status, len(turn_costs))
+    observed = usage
+    if not turn_costs and caveat:
+        # An unproven zero is never printed as spend.
+        observed = f"{caveat} (caps {spec.max_total_tokens} tok, ${spec.max_cost_usd:.4f} est.)"
+    elif caveat:
+        observed = f"{caveat}; {usage}"
     within_budget = True
     if not spec.enabled:
-        reason = f"advisory only (budgets disabled): {usage}"
+        reason = f"advisory only (budgets disabled): {observed}"
     elif token_breach or cost_breach:
         within_budget = False
         breaches = []
@@ -135,13 +169,15 @@ def evaluate_task_budget(
         if cost_breach:
             breaches.append("cost limit (max_cost_usd)")
         reason = f"budget cap hit: {' and '.join(breaches)} exceeded: {usage}"
+    elif not turn_costs and caveat:
+        reason = f"no cap hit: {observed}"
     else:
-        reason = f"within budget: {usage}"
+        reason = f"within budget: {observed}"
     return BudgetStatus(
         project=project, task_id=task_id, enabled=spec.enabled,
         within_budget=within_budget, total_tokens=total_tokens,
         max_total_tokens=spec.max_total_tokens, estimated_cost_usd=estimated_cost_usd,
-        max_cost_usd=spec.max_cost_usd, reason=reason,
+        max_cost_usd=spec.max_cost_usd, reason=reason, telemetry_status=telemetry_status,
     )
 
 
@@ -153,6 +189,7 @@ def sync_budget_tokens(
     gemini_dirs: Any | None = None,
     max_age_days: int = 2,
 ) -> None:
+    """Ingest recent usage before a budget check. This bounded scan never certifies freshness."""
     import sys
     from .tokens import sync_token_logs
 
@@ -171,7 +208,7 @@ def sync_budget_tokens(
     if c_dir is None and x_dir is None and g_dir is None and "unittest" in sys.modules:
         return
 
-    kwargs: dict[str, Any] = {"max_age_days": max_age_days}
+    kwargs: dict[str, Any] = {"max_age_days": max_age_days, "is_subset_sync": True}
     if c_dir is not None:
         kwargs["claude_projects_dir"] = c_dir
     if x_dir is not None:

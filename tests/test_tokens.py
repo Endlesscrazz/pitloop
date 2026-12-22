@@ -498,7 +498,7 @@ class TokenTests(unittest.TestCase):
         ), TokenSummary(
             today_total_tokens=360, today_input_tokens=200,
             today_cache_read_tokens=100, today_output_tokens=40,
-            cache_hit_ratio=0.3125, shunt_tokens_saved=100,
+            cache_hit_ratio=0.3125, shunt_tokens_saved=100, freshness_status="never_synced",
         ))
 
     def test_today_telemetry_defaults_to_current_utc_date(self):
@@ -508,7 +508,7 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(get_today_telemetry(self.connection).today_total_tokens, 180)
 
     def test_empty_queries_have_zero_totals_and_zero_cache_ratio(self):
-        self.assertEqual(get_today_telemetry(self.connection), TokenSummary())
+        self.assertEqual(get_today_telemetry(self.connection), TokenSummary(freshness_status="never_synced"))
         report = get_token_report(self.connection)
         self.assertEqual(report["totals"]["total_tokens"], 0)
         self.assertEqual(report["totals"]["cache_hit_ratio"], 0.0)

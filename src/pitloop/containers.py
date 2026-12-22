@@ -22,6 +22,7 @@ import uuid
 from .adapters import codex_unattended_policy_args
 from .backends import BackendError, RuntimeBackend
 from .harnesses import build_registry
+from .workspace_profiles import OWNED, UNMAPPED, resolve_telemetry_scope_for_file
 from .schema import (
     BackendHandle, ContainerSpec, LaunchPlan, LEDGER_TABLES_DDL, apply_ledger_pragmas, ddl_transaction,
     default_db_path, execute_ddl_script,
@@ -1511,6 +1512,48 @@ def _remove_all_runtime_home_variants(mount_dir: Path) -> None:
                 _remove_path_no_follow(Path(entry.path))
 
 
+def _validate_usage_target(resolved_db: Path, project: str, task_id: str, host_worktree: str) -> None:
+    """Refuse (ValueError) container usage that the ledger's profile cannot prove is its own.
+
+    Runs before the ledger is created or changed. A legacy ledger with no profile is not checked.
+    """
+    scope = resolve_telemetry_scope_for_file(resolved_db)
+    if not scope.is_scoped:
+        return
+    refusal = f"container usage for {project}/{task_id} refused by profile {scope.name!r}"
+    status = scope.classify(host_worktree)
+    if status != OWNED:
+        raise ValueError(f"{refusal}: the host worktree is {status}")
+    task = None
+    if resolved_db.is_file():
+        connection = sqlite3.connect(resolved_db)
+        try:
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+            ).fetchone():
+                task = connection.execute(
+                    "SELECT worktree, repo_root FROM tasks WHERE project = ? AND task_id = ?", (project, task_id),
+                ).fetchone()
+        finally:
+            connection.close()
+    if task is None:
+        raise ValueError(f"{refusal}: the ledger has no such task")
+    worktree, repo_root = task
+    if scope.classify(worktree or repo_root) != OWNED or scope.classify(repo_root) not in (OWNED, UNMAPPED):
+        raise ValueError(f"{refusal}: the recorded task does not belong to this profile")
+    expected, actual = Path(os.path.realpath(worktree or repo_root)), Path(os.path.realpath(host_worktree))
+    if actual != expected and expected not in actual.parents:
+        raise ValueError(f"{refusal}: the host worktree is not the recorded task worktree")
+
+
+def _record_container_usage(mount_dir: Path, **target: Any) -> None:
+    """Ingest usage after a run. A refused import is reported; it never blocks saving the work."""
+    try:
+        ingest_container_runtime_usage(mount_dir, **target)
+    except ValueError as error:
+        print(f"pitloop: warning: token usage not recorded: {error}", file=sys.stderr)
+
+
 def ingest_container_runtime_usage(
     mount_dir: Path,
     *,
@@ -1519,7 +1562,10 @@ def ingest_container_runtime_usage(
     host_worktree: str,
     db_path: Path | None = None,
 ) -> int:
-    """Parse isolated runtime logs, then import task-scoped usage and reconciled stream balances."""
+    """Parse isolated runtime logs, then import task-scoped usage and reconciled stream balances.
+
+    Raises ValueError, with nothing written, when the target ledger's profile does not own the task.
+    """
     runtime_home = mount_dir / CONTAINER_RUNTIME_HOME_REL
     upserted = 0
     try:
@@ -1542,6 +1588,8 @@ def ingest_container_runtime_usage(
                     claude_projects_dir=claude_dir,
                     codex_sessions_dirs=[codex_dir],
                     gemini_dirs=[gemini_dir],
+                    # The logs carry container paths; the host worktree is validated below instead.
+                    _allow_unscoped_scratch=True,
                 )
                 rows = mem_conn.execute(
                     "SELECT turn_key, ts, harness, session_id, model, "
@@ -1566,6 +1614,7 @@ def ingest_container_runtime_usage(
 
             if rows or raw_stream_rows or raw_codex_rows:
                 resolved_db = db_path if db_path is not None else default_db_path()
+                _validate_usage_target(resolved_db, project, task_id, host_worktree)
                 resolved_db.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(resolved_db)
                 try:
@@ -2103,7 +2152,7 @@ class ContainerBackend(RuntimeBackend):
                 recovery_note = ""
                 if stopped_on_timeout:
                     if mount_dir.is_dir():
-                        ingest_container_runtime_usage(
+                        _record_container_usage(
                             mount_dir, project=project, task_id=task_id, host_worktree=str(host_cwd), db_path=db_override
                         )
                     if staged_dir is not None and staged_dir.is_dir():
@@ -2174,7 +2223,7 @@ class ContainerBackend(RuntimeBackend):
                         f"({container_name}{preserved_note}){suffix}"
                     )
             if mount_dir.is_dir():
-                ingest_container_runtime_usage(
+                _record_container_usage(
                     mount_dir, project=project, task_id=task_id, host_worktree=str(host_cwd), db_path=db_override
                 )
             if staged_dir is not None and staged_dir.is_dir():

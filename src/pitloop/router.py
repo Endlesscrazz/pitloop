@@ -18,6 +18,7 @@ from pitloop.routing_policy import (
     score_complexity,
 )
 from pitloop.schema import OcxConfig, RouteRecommendation, RuleAuditItem
+from pitloop.workspace_profiles import resolve_telemetry_scope
 
 
 _LANES = {
@@ -232,7 +233,14 @@ def suggest_route(
             cuts[(event["project"], event["task_id"])].append(_parse_iso_ts(event.get("created_at")))
     cutoffs = {key: max(times) for key, times in cuts.items() if len(times) >= 2}
     token_totals = defaultdict(int)
-    for turn in _rows(connection, "token_turns"):
+    try:
+        owns = resolve_telemetry_scope(connection).owns
+    except ValueError:
+        # Token evidence is optional here. A ledger with no provable owner offers none.
+        owns = None
+    for turn in _rows(connection, "token_turns") if owns is not None else ():
+        if not owns(turn.get("cwd")):
+            continue
         if turn.get("role") != "executor" or turn.get("superseded"):
             continue
         key = (turn.get("project"), turn.get("task_id"))

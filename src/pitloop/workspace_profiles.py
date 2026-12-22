@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import tempfile
 import time
 import tomllib
@@ -246,6 +247,222 @@ def activate_workspace_profile(profile: WorkspaceProfile | None) -> Iterator[Wor
         yield profile
     finally:
         _ACTIVE_WORKSPACE_PROFILE.reset(token)
+
+
+# ---------------------------------------------------------------- telemetry ownership
+
+UNSCOPED = "unscoped"
+OWNED = "owned"
+FOREIGN = "foreign"
+AMBIGUOUS = "ambiguous"
+UNMAPPED = "unmapped"
+
+
+def _telemetry_path(raw_path: Any) -> Path | None:
+    """The resolved absolute path of a recorded cwd; None when it cannot name a directory.
+
+    A relative value is refused: resolving it would silently use this process's own cwd.
+    """
+    if not isinstance(raw_path, (str, os.PathLike)):
+        return None
+    text = os.fspath(raw_path)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    expanded = os.path.expanduser(text.strip())
+    if not os.path.isabs(expanded):
+        return None
+    try:
+        return Path(os.path.realpath(expanded))
+    except (OSError, ValueError):
+        return None
+
+
+def _linked_worktree_main_root(candidate: Path) -> Path | None:
+    """Main repository root of the linked git worktree that holds candidate, or None.
+
+    Only files are read (no git subprocess). A main checkout, a submodule, a missing directory and
+    unreadable metadata all give None.
+    """
+    for directory in (candidate, *candidate.parents):
+        marker = directory / ".git"
+        try:
+            if marker.is_dir():
+                return None
+            if not marker.is_file():
+                continue
+            text = marker.read_text(encoding="utf-8").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            git_dir = Path(os.path.realpath(directory / text.removeprefix("gitdir:").strip()))
+            common_text = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            common = Path(os.path.realpath(git_dir / common_text))
+        except (OSError, UnicodeError, ValueError):
+            return None
+        return common.parent if common.name == ".git" else common
+    return None
+
+
+def _longest_root_owner(
+    candidate: Path, profiles: Mapping[str, WorkspaceProfile],
+) -> tuple[str, str | None]:
+    """(owned, name) for the longest matching root; a tie between profiles is ambiguous."""
+    depth = -1
+    names: set[str] = set()
+    for name, profile in profiles.items():
+        for raw_root in profile.match_paths:
+            root = _telemetry_path(raw_root)
+            if root is None or not (candidate == root or root in candidate.parents):
+                continue
+            if len(root.parts) > depth:
+                depth, names = len(root.parts), {name}
+            elif len(root.parts) == depth:
+                names.add(name)
+    if not names:
+        return UNMAPPED, None
+    return (OWNED, next(iter(names))) if len(names) == 1 else (AMBIGUOUS, None)
+
+
+def resolve_path_profile_ownership(
+    raw_path: Any,
+    active_profile: WorkspaceProfile | None,
+    profiles_by_name: Mapping[str, WorkspaceProfile],
+) -> tuple[str, str | None]:
+    """Say who owns a recorded path: unscoped, owned, foreign, ambiguous or unmapped.
+
+    The longest resolved match_paths root wins. Two profiles that tie on that root are ambiguous:
+    telemetry never breaks a tie by name. A linked git worktree must agree with its main
+    repository; an unmapped one inherits the main repository's owner.
+    """
+    if active_profile is None and not profiles_by_name:
+        return UNSCOPED, None
+    candidate = _telemetry_path(raw_path)
+    if candidate is None:
+        return UNMAPPED, None
+    profiles = dict(profiles_by_name)
+    if active_profile is not None:
+        profiles[active_profile.name] = active_profile
+    status, name = _longest_root_owner(candidate, profiles)
+    if status == AMBIGUOUS:
+        return AMBIGUOUS, None
+    main_root = _linked_worktree_main_root(candidate)
+    if main_root is not None:
+        main_status, main_name = _longest_root_owner(main_root, profiles)
+        if status == UNMAPPED:
+            status, name = main_status, main_name
+        elif main_status == AMBIGUOUS or (main_status == OWNED and main_name != name):
+            return AMBIGUOUS, None
+    if status != OWNED:
+        return status, None
+    if active_profile is not None and name == active_profile.name:
+        return OWNED, name
+    return FOREIGN, name
+
+
+class TelemetryScope:
+    """The profile that owns one telemetry ledger, with a per-instance ownership cache."""
+
+    def __init__(
+        self, profile: WorkspaceProfile | None = None,
+        profiles: Mapping[str, WorkspaceProfile] | None = None,
+    ) -> None:
+        self.profile = profile
+        # Without a profile nothing can be owned, so the scope is the legacy single-profile mode.
+        self.profiles: dict[str, WorkspaceProfile] = dict(profiles or {}) if profile is not None else {}
+        self._cache: dict[Any, tuple[str, str | None]] = {}
+
+    @property
+    def is_scoped(self) -> bool:
+        return self.profile is not None
+
+    @property
+    def name(self) -> str:
+        return self.profile.name if self.profile is not None else UNSCOPED
+
+    def classify(self, raw_path: Any) -> str:
+        key = raw_path if isinstance(raw_path, str) else None
+        if key not in self._cache:
+            self._cache[key] = resolve_path_profile_ownership(key, self.profile, self.profiles)
+        return self._cache[key][0]
+
+    def owns(self, raw_path: Any) -> bool:
+        """True when a row with this cwd may be written or counted for the ledger's profile."""
+        return self.classify(raw_path) in (OWNED, UNSCOPED)
+
+
+def connection_db_file(connection: sqlite3.Connection) -> str:
+    """The physical file of the main database; "" for an in-memory or private temp database."""
+    for row in connection.execute("PRAGMA database_list"):
+        if row[0] == 0:
+            return str(row[2] or "")
+    return ""
+
+
+def resolve_telemetry_scope_for_file(
+    db_file: str | Path,
+    *,
+    profile: WorkspaceProfile | str | None = None,
+    profiles_path: Path | None = None,
+) -> TelemetryScope:
+    """resolve_telemetry_scope for a ledger path that may not exist yet ("" is in-memory)."""
+    if profiles_path is None:
+        profiles_path = default_profiles_registry_path()
+    _, profiles = load_workspace_profiles(Path(profiles_path))
+    active: WorkspaceProfile | None
+    if isinstance(profile, WorkspaceProfile):
+        active = profile
+    else:
+        requested = (profile or "").strip()
+        active = None if requested else get_active_workspace_profile()
+        if active is None:
+            requested = requested or (os.environ.get(PROFILE_ENV) or "").strip()
+            if requested:
+                if requested not in profiles:
+                    raise ValueError(f"Unknown workspace profile: {requested!r}")
+                active = profiles[requested]
+    if active is not None:
+        profiles = {**profiles, active.name: active}
+    owners: dict[str, str] = {}
+    for name in sorted(profiles):
+        ledger = os.path.realpath(profiles[name].db_path)
+        if ledger in owners:
+            raise ValueError(
+                f"Duplicate DB path mapped to multiple workspace profiles: {owners[ledger]!r} and {name!r}"
+            )
+        owners[ledger] = name
+    physical = str(db_file)
+    owner = owners.get(os.path.realpath(physical)) if physical else None
+    if active is not None:
+        if owner is not None and owner != active.name:
+            raise ValueError(
+                f"Conflicting workspace profile and ledger: profile {active.name!r} is active, "
+                f"but this database belongs to profile {owner!r}"
+            )
+        return TelemetryScope(active, profiles)
+    if owner is not None:
+        return TelemetryScope(profiles[owner], profiles)
+    if physical and profiles:
+        raise ValueError(
+            "This database is not registered to any workspace profile; "
+            "name the profile that owns it (-P NAME or PITLOOP_PROFILE)"
+        )
+    return TelemetryScope()
+
+
+def resolve_telemetry_scope(
+    connection: sqlite3.Connection,
+    *,
+    profile: WorkspaceProfile | str | None = None,
+    profiles_path: Path | None = None,
+) -> TelemetryScope:
+    """The scope that every telemetry read and write on this connection must use.
+
+    Refuses (ValueError) a malformed registry, an unknown profile, a ledger that two profiles
+    share, a ledger that belongs to another profile, and an unregistered on-disk ledger with no
+    named profile while a registry exists.
+    """
+    return resolve_telemetry_scope_for_file(
+        connection_db_file(connection), profile=profile, profiles_path=profiles_path,
+    )
 
 
 def worker_profile_env(source: Mapping[str, str] | None = None) -> dict[str, str]:

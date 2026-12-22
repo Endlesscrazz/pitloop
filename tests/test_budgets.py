@@ -116,7 +116,9 @@ class BudgetEvaluationTests(unittest.TestCase):
         status = evaluate_task_budget(self.connection, "repo-alpha", "task-001", spec=BudgetSpec(enabled=True))
         self.assertTrue(status.enabled)
         self.assertTrue(status.within_budget)
-        self.assertTrue(status.reason.startswith("within budget: "))
+        self.assertEqual(status.telemetry_status, "unknown")
+        self.assertIn("telemetry unknown: observed 0 tokens is unverified", status.reason)
+        self.assertNotIn("$0.0000", status.reason)
         self.assertEqual(status.total_tokens, 0)
 
     def test_multiple_turns_use_model_and_cache_rates_for_only_the_selected_task(self):
