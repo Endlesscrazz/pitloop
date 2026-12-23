@@ -813,10 +813,31 @@ def _trim_tail(tail: bytearray, chunk: bytes, keep: int) -> None:
 
 
 def _write_chunk(sink: Any, chunk: bytes) -> None:
-    """Write one chunk to a forwarding sink; a broken or closed sink never raises."""
+    """Write one chunk to a forwarding sink; a broken or closed sink never raises.
+
+    A sink with an OS file descriptor is written with `os.write`, never through its buffered writer: a daemon
+    forwarder still blocked on a stalled pipe at interpreter exit would hold that writer's lock, and the final
+    flush of the standard streams would then abort the process."""
     if sink is None:
         return
     try:
+        if getattr(sink, "closed", False):
+            return
+        fd = None
+        fileno = getattr(sink, "fileno", None)
+        if callable(fileno):
+            try:
+                fd = fileno()
+            except (io.UnsupportedOperation, AttributeError, TypeError):
+                pass  # an in-memory sink has no descriptor; any other error means a broken one
+        if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
+            view = memoryview(chunk)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    break
+                view = view[written:]
+            return
         raw = getattr(sink, "buffer", None)
         if raw is not None:
             raw.write(chunk)
