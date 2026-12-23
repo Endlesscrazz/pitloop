@@ -54,6 +54,7 @@ from .harnesses import (
     VALID_MODEL_PROFILES,
     HarnessSpec,
     build_registry,
+    harness_sends_model,
     is_canonical_harness,
     model_compatible_with_harness,
     resolve_harness_spec,
@@ -212,6 +213,15 @@ from .loop_engine import (
     LoopBreakerTripped,
     compute_hook_set_hash,
     attempt_cost_refusal,
+    check_goal_executor_policy,
+    check_goal_reviewer_policy,
+    goal_policy_lanes,
+    load_goal_contract,
+    load_task_goal_executor_policy,
+    locked_goal_widenings,
+    read_goal_file,
+    select_policy_permitted,
+    stored_deferred_fields,
     _quota_signal_in_stderr_or_tail,
     _stdout_tail,
     goal_hook_paths,
@@ -1150,7 +1160,9 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             g_create = goal_sub.add_parser("create", help="Create a new goal")
             _add_paths(g_create, inherited=True)
             g_create.add_argument("goal_id", help="Goal slug (matching ^[a-zA-Z0-9._-]+$)")
-            g_create.add_argument("--title", required=True, help="Human-readable goal title")
+            g_create_source = g_create.add_mutually_exclusive_group(required=True)
+            g_create_source.add_argument("--title", help="Human-readable goal title")
+            g_create_source.add_argument("--from-file", dest="from_file", type=lambda v: Path(v).expanduser(), help="goal.toml to register as this goal's locked contract")
             g_create.add_argument("--project", help="Optional project name")
             g_create.add_argument("--wave", dest="wave_branch", help="Optional wave integration branch")
             g_create.add_argument("--planned", dest="planned_sessions", type=int, default=0, help="Planned session count")
@@ -1160,6 +1172,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             g_update = goal_sub.add_parser("update", help="Update goal metadata or status")
             _add_paths(g_update, inherited=True)
             g_update.add_argument("goal_id", help="Existing goal ID")
+            g_update.add_argument("--from-file", dest="from_file", type=lambda v: Path(v).expanduser(), help="goal.toml that replaces this goal's locked contract")
             g_update.add_argument("--title", help="Updated title")
             g_update.add_argument("--project", help="Updated project name")
             g_update.add_argument("--wave", dest="wave_branch", help="Updated wave integration branch")
@@ -1283,6 +1296,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_start.add_argument("--failover", dest="failover", default=None, help="Comma-separated failover executor chain used on quota errors (e.g. tool-b,tool-c)")
             l_start.add_argument("--max-session-pct", dest="max_session_pct", type=float, default=None, help="Stop dispatching to a vendor at this session (5h) quota percent; fails over proactively (0-100]")
             l_start.add_argument("--max-weekly-pct", dest="max_weekly_pct", type=float, default=None, help="Stop dispatching to a vendor at this weekly (7d) quota percent; fails over proactively (0-100]")
+            l_start.add_argument("--allow-override", dest="allow_override", action="store_true", help="Let CLI flags loosen a locked goal contract; recorded on the loop run")
             l_start.add_argument("--watchdog-sec", dest="watchdog_sec", type=float, default=None, help="Worker heartbeat watchdog in seconds (0 disables)")
             l_start_mode = l_start.add_mutually_exclusive_group()
             l_start_mode.add_argument("--dry-run", action="store_true", help="Validate envelope and print resolved plan without executing workers")
@@ -3404,6 +3418,8 @@ def _run(arguments: argparse.Namespace) -> int:
 
         run_override = run_inspection.override
         run_registry = build_registry(run_cfg.harnesses)
+        # BL-68: a task linked to a stored goal launches only what that goal allows.
+        run_policy = load_task_goal_executor_policy(machine.connection, task.project, task.task_id)
         explicit_auto = (arguments.executor or "").strip().lower() == "auto"
         raw_launch_id = (getattr(arguments, "launch_id", None) or "").strip() or None
         raw_failover_reason = (getattr(arguments, "failover_reason", None) or "").strip() or None
@@ -3449,6 +3465,7 @@ def _run(arguments: argparse.Namespace) -> int:
                 packet_text=probe_text,
                 repo_root=Path(contract.repo_root),
                 review_rounds=task.review_rounds,
+                candidate_lanes=goal_policy_lanes(run_policy, custom_harnesses=run_cfg.harnesses),
             )
             selected_executor = run_route_rec.recommended
         adapter = get_adapter(selected_executor, custom_harnesses=run_cfg.harnesses)
@@ -3536,6 +3553,39 @@ def _run(arguments: argparse.Namespace) -> int:
         failover_events: list[dict[str, Any]] = []
         parked_reason: str | None = None
         refused_reason: str | None = None
+        def _replacement_model(next_adapter: Any) -> Any:
+            """A failover replacement's model: its own profile or default, never the original's."""
+            if getattr(arguments, "profile", None):
+                return resolve_profile_model(next_adapter.kind, arguments.profile, custom=run_cfg.harnesses)
+            next_model = next_adapter.default_model
+            if isinstance(next_model, str) and next_model.strip():
+                try:
+                    next_model = resolve_model_for_harness(next_adapter.kind, next_model, custom=run_cfg.harnesses)
+                except ValueError:
+                    pass
+            return next_model
+
+        def _replacement_problem(name: str) -> str | None:
+            """Why the goal policy refuses this failover candidate's (executor, model) pair."""
+            # Read again: the goal may have been tightened while the first worker ran.
+            policy = load_task_goal_executor_policy(machine.connection, task.project, task.task_id)
+            if policy is None:
+                return None
+            candidate = get_adapter(name, custom_harnesses=run_cfg.harnesses)
+            prompt_probe = (
+                chosen_prompt_path.read_text(encoding="utf-8")
+                if chosen_prompt_path.is_file() else contract.goal
+            )
+            restricted = bool(
+                arguments.restricted or re.search(r"(?im)^\s*CAPABILITIES:\s*restricted\b", prompt_probe)
+            )
+            sends_for = getattr(candidate, "sends_model_for", None)
+            return check_goal_executor_policy(
+                policy, candidate.kind, _replacement_model(candidate),
+                model_sent=sends_for is None or sends_for(restricted=restricted),
+                custom_harnesses=run_cfg.harnesses,
+            )
+
         if raw_launch_id is None:
             active_cooldowns = load_active_cooldowns()
             current_family = cooldown_family_for_harness(
@@ -3544,9 +3594,16 @@ def _run(arguments: argparse.Namespace) -> int:
             cd_entry = active_cooldowns.get(current_family)
             if cd_entry is not None:
                 orig_exec = adapter.kind
+                policy_refusals: list[str] = []
                 next_exec, failover_mode = _select_run_failover_replacement(
                     orig_exec, active_cooldowns, run_cfg, run_inspection, arguments, registry=run_registry,
+                    problem=_replacement_problem, refusals=policy_refusals,
                 )
+                if next_exec is None and policy_refusals:
+                    raise GovernanceError(
+                        "executor_policy_violation",
+                        f"{policy_refusals[0]} ({orig_exec} is cooling down and no allowed replacement remains)",
+                    )
                 if next_exec is None:
                     # Fail closed before any dry-run output, claim or worker: no cooldown is written
                     # and no existing expiry is extended.
@@ -3562,19 +3619,7 @@ def _run(arguments: argparse.Namespace) -> int:
                     stored_executor=None, stored_model=None, failover_reason="quota_exceeded",
                 )
                 adapter = get_adapter(next_exec, custom_harnesses=run_cfg.harnesses)
-                if getattr(arguments, "profile", None):
-                    effective_model = resolve_profile_model(
-                        adapter.kind, arguments.profile, custom=run_cfg.harnesses,
-                    )
-                else:
-                    effective_model = adapter.default_model
-                    if isinstance(effective_model, str) and effective_model.strip():
-                        try:
-                            effective_model = resolve_model_for_harness(
-                                adapter.kind, effective_model, custom=run_cfg.harnesses,
-                            )
-                        except ValueError:
-                            pass
+                effective_model = _replacement_model(adapter)
                 failover_info = {
                     "from_executor": orig_exec, "to_executor": adapter.kind, "family": current_family,
                     "reason": "cooldown_active", "source": cd_entry.source, "mode": failover_mode,
@@ -3685,6 +3730,14 @@ def _run(arguments: argparse.Namespace) -> int:
             )
 
         prepared = _prepare_run_plan(adapter, effective_model)
+        if run_policy is not None:
+            # author_model_record is "auto" when the CLI never receives the model (BL-45).
+            problem = check_goal_executor_policy(
+                run_policy, prepared.plan.executor, prepared.author_model_record,
+                custom_harnesses=run_cfg.harnesses,
+            )
+            if problem is not None:
+                raise GovernanceError("executor_policy_violation", problem)
         effective_contract = prepared.contract
         full_prompt_text = prepared.full_prompt_text
         effective_restricted = prepared.restricted
@@ -4337,10 +4390,18 @@ def _run(arguments: argparse.Namespace) -> int:
                         orig_exec, reason="quota_exceeded", ttl_sec=cfg.default_failover_cooldown_sec,
                         source="automatic", error_excerpt=excerpt, custom=cfg.harnesses, registry=run_registry,
                     )
+                    policy_refusals = []
                     next_exec, failover_mode = _select_run_failover_replacement(
                         orig_exec, load_active_cooldowns(), cfg, run_inspection, arguments,
                         registry=run_registry, tried_executors=tried_executors,
+                        problem=_replacement_problem, refusals=policy_refusals,
                     )
+                    if next_exec is None and policy_refusals:
+                        updated = _park_task(
+                            f"executor_policy_violation: {policy_refusals[0]} ({orig_exec} hit quota and no "
+                            "allowed replacement remains)"
+                        )
+                        break
                     if next_exec is None:
                         soonest = earliest_cooldown_expiry() or cd_entry.expires_at
                         updated = _park_task(
@@ -4382,19 +4443,7 @@ def _run(arguments: argparse.Namespace) -> int:
                         )
                         break
                     next_adapter = get_adapter(next_exec, custom_harnesses=run_cfg.harnesses)
-                    if getattr(arguments, "profile", None):
-                        next_model = resolve_profile_model(
-                            next_adapter.kind, arguments.profile, custom=run_cfg.harnesses,
-                        )
-                    else:
-                        next_model = next_adapter.default_model
-                        if isinstance(next_model, str) and next_model.strip():
-                            try:
-                                next_model = resolve_model_for_harness(
-                                    next_adapter.kind, next_model, custom=run_cfg.harnesses,
-                                )
-                            except ValueError:
-                                pass
+                    next_model = _replacement_model(next_adapter)
                     takeover_notice = (
                         f"The previous harness '{orig_exec}' hit a rate or quota limit and exited. "
                         f"You are '{next_adapter.kind}' taking over: resume cleanly from the existing "
@@ -8581,6 +8630,16 @@ def _autofix(arguments: argparse.Namespace) -> int:
                 **_executor_browser_kwargs(adapter, cfg, current.project),
             )
             prompt_text = base_plan.prompt_text or ""
+            sends_for = getattr(adapter, "sends_model_for", None)
+            problem = check_goal_executor_policy(
+                load_task_goal_executor_policy(machine.connection, current.project, current.task_id),
+                adapter.kind, base_plan.model,
+                model_sent=sends_for is None or sends_for(restricted=effective_restricted),
+                custom_harnesses=cfg.harnesses,
+            )
+            if problem is not None:
+                # RuntimeError: the autofix loop escalates the task instead of retrying.
+                raise RuntimeError(f"executor_policy_violation: {problem}")
 
             if current.backend == "container":
                 c_backend = ContainerBackend(cfg.container, custom_harnesses=cfg.harnesses)
@@ -9036,15 +9095,35 @@ def _eval(arguments: argparse.Namespace) -> int:
 
 def _goal(arguments: argparse.Namespace) -> int:
     action = arguments.goal_action
+    contract = None
+    if action in ("create", "update") and arguments.from_file is not None:
+        # Validated before the database is opened: a bad file changes nothing.
+        flags = [
+            flag for flag, value in (
+                ("--title", arguments.title), ("--project", arguments.project),
+                ("--wave", arguments.wave_branch),
+                # `create` defaults --planned to 0, `update` to None.
+                ("--planned", None if action == "create" and not arguments.planned_sessions else arguments.planned_sessions),
+                ("--owner", arguments.owner_planner),
+            ) if value is not None
+        ]
+        if flags:
+            raise ValueError(f"--from-file takes its metadata from the file; remove {', '.join(flags)}")
+        contract = load_goal_contract(arguments.from_file)
+        if contract.goal_id != arguments.goal_id:
+            raise ValueError(
+                f"{arguments.from_file} declares goal_id {contract.goal_id!r}, not {arguments.goal_id!r}"
+            )
     with _open_machine(arguments.db, arguments.state_out) as machine:
         if action == "create":
             goal = machine.create_goal(
                 arguments.goal_id,
-                arguments.title,
-                project=arguments.project,
-                wave_branch=arguments.wave_branch,
-                planned_sessions=arguments.planned_sessions,
-                owner_planner=arguments.owner_planner,
+                contract.title if contract else arguments.title,
+                project=contract.project if contract else arguments.project,
+                wave_branch=contract.wave_branch if contract else arguments.wave_branch,
+                planned_sessions=contract.planned_sessions if contract else arguments.planned_sessions,
+                owner_planner=contract.owner_planner if contract else arguments.owner_planner,
+                contract=contract.columns if contract else None,
             )
             if arguments.json:
                 print(json.dumps(goal, ensure_ascii=False))
@@ -9062,12 +9141,14 @@ def _goal(arguments: argparse.Namespace) -> int:
         if action == "update":
             goal = machine.update_goal(
                 arguments.goal_id,
-                title=arguments.title,
-                project=arguments.project,
-                wave_branch=arguments.wave_branch,
-                planned_sessions=arguments.planned_sessions,
+                title=contract.title if contract else arguments.title,
+                # "" clears a value the new file no longer declares; None would keep the old one.
+                project=(contract.project or "") if contract else arguments.project,
+                wave_branch=contract.wave_branch if contract else arguments.wave_branch,
+                planned_sessions=contract.planned_sessions if contract else arguments.planned_sessions,
                 status=arguments.status,
-                owner_planner=arguments.owner_planner,
+                owner_planner=(contract.owner_planner or "") if contract else arguments.owner_planner,
+                contract=contract.columns if contract else None,
             )
             if arguments.json:
                 print(json.dumps(goal, ensure_ascii=False))
@@ -9475,6 +9556,20 @@ def _stored_wave_base(db_path: Path, repo_root: Path, wave_branch: str) -> str |
         return load_wave_base(conn, repo_root, wave_branch)
 
 
+def _stored_goal(db_path: Path, goal_id: str) -> dict[str, Any] | None:
+    """The stored goals row, read without creating or migrating the database."""
+    if not Path(db_path).is_file():
+        return None
+    with contextlib.closing(sqlite3.connect(
+        f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0,
+    )) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goals'").fetchone():
+            return None
+        row = conn.execute("SELECT * FROM goals WHERE goal_id = ?", (goal_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
 _LOOP_POLL_SEC = 0.25
 _LOOP_HEARTBEAT_SAMPLE_SEC = 2.0
 
@@ -9605,15 +9700,26 @@ def _resolve_failover_chain(
 def _select_run_failover_replacement(
     current_executor: str, active_cooldowns: Mapping[str, Any], cfg: Any, override_inspection: Any,
     arguments: argparse.Namespace, *, registry: Mapping[str, Any], tried_executors: Sequence[str] = (),
+    problem: Callable[[str], str | None] = lambda _name: None, refusals: list[str] | None = None,
 ) -> tuple[str | None, str]:
-    """(next healthy executor or None, chain mode) for a pre-launch skip or a post-exit switch."""
+    """(next healthy executor or None, chain mode) for a pre-launch skip or a post-exit switch.
+
+    Candidates `problem` refuses are skipped; when that leaves none, the reason lands in `refusals`.
+    """
     mode, chain = _resolve_failover_chain(
         current_executor, cfg, override_inspection, arguments, registry=registry,
     )
-    next_exec = select_healthy_failover(
-        current_executor, chain, tried_executors=tried_executors,
-        cooling_down=tuple(active_cooldowns), custom=cfg.harnesses, registry=registry,
+    next_exec, policy_blocked = select_policy_permitted(
+        chain,
+        lambda remaining: select_healthy_failover(
+            current_executor, remaining, tried_executors=tried_executors,
+            cooling_down=tuple(active_cooldowns), custom=cfg.harnesses, registry=registry,
+        ),
+        problem,
+        custom_harnesses=cfg.harnesses,
     )
+    if policy_blocked is not None and refusals is not None:
+        refusals.append(policy_blocked)
     return next_exec, mode
 
 
@@ -9662,6 +9768,25 @@ def _build_loop_callbacks(
         sends = getattr(author_adapter, "sends_model", True)  # duck-typed adapters predate the property
         return author_adapter.kind, (author_adapter.default_model if sends else "auto")
     resolved_auto: dict[str, str] = {}
+
+    def _goal_policies(envelope_field: str, column: str) -> list[Any]:
+        """Every policy in force: the parsed goal.toml's, and the stored goal's (read live)."""
+        goal_key = str(getattr(envelope, "goal_id", "") or "")
+        stored_goal = (machine.get_goal(goal_key) if goal_key else None) or {}
+        return [
+            policy for policy in (getattr(envelope, envelope_field, None), stored_goal.get(column))
+            if policy is not None
+        ]
+
+    def _executor_problem(executor: str, model: str | None, model_sent: bool) -> str | None:
+        for policy in _goal_policies("executor_policy", "allowed_executors_json"):
+            problem = check_goal_executor_policy(
+                policy, executor, model, model_sent=model_sent, custom_harnesses=cfg.harnesses,
+            )
+            if problem is not None:
+                return problem
+        return None
+
     loop_started = time.monotonic()
     worktree_baseline = tuple(getattr(envelope, "worktree_hook_baseline", ()) or ())
 
@@ -9675,14 +9800,19 @@ def _build_loop_callbacks(
         if spec.executor not in (None, "", "auto"):
             return str(spec.executor)
         if spec.task_id not in resolved_auto:
+            lanes = next(filter(None, (
+                goal_policy_lanes(policy, custom_harnesses=cfg.harnesses)
+                for policy in _goal_policies("executor_policy", "allowed_executors_json")
+            )), None)
             try:
                 rec = suggest_route(
                     machine.connection, project=project, tier=spec.tier, config=cfg,
-                    packet_text=spec.goal, repo_root=repo_root,
+                    packet_text=spec.goal, repo_root=repo_root, candidate_lanes=lanes,
                 )
                 resolved_auto[spec.task_id] = str(rec.recommended)
             except Exception:
-                resolved_auto[spec.task_id] = "claude"
+                # A router failure never names an executor the goal does not list.
+                resolved_auto[spec.task_id] = lanes[0] if lanes else cfg.default_executor
         return resolved_auto[spec.task_id]
 
     def _wave_tip() -> str | None:
@@ -9932,6 +10062,25 @@ def _build_loop_callbacks(
         _emit_override_report(target[2], problem_reported=True)  # the enforcement notice, once
         return target[0]
 
+    def policy_check_fn(spec: Any, failover_reason: str | None = None) -> str | None:
+        """Why the goal refuses the (executor, model) a worker for this task would launch with."""
+        if not _goal_policies("executor_policy", "allowed_executors_json"):
+            return None
+        initial = initial_targets.get(spec.task_id)
+        if failover_reason is None and initial is not None and str(spec.executor) == initial[0]:
+            executor, resolved_model = initial[0], initial[1]
+        else:
+            executor, resolved_model, _decision = _resolve_worker_target(spec, failover_reason=failover_reason)
+        adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
+        restricted = bool(getattr(arguments, "restricted", False) or re.search(
+            r"(?im)^\s*CAPABILITIES:\s*restricted\b", str(spec.goal or ""),
+        ))
+        sends_for = getattr(adapter, "sends_model_for", None)
+        return _executor_problem(
+            adapter.kind, resolved_model or adapter.default_model,
+            sends_for(restricted=restricted) if sends_for else getattr(adapter, "sends_model", True),
+        )
+
     def worker_fn(
         spec: Any, round_num: int, feedback: str | None, *, failover_reason: str | None = None,
     ) -> dict[str, Any]:
@@ -10035,6 +10184,18 @@ def _build_loop_callbacks(
                 **_executor_browser_kwargs(adapter, cfg, row.project),
             )
             plan = replace(plan, argv=_headless_loop_argv(plan, worktree, restricted=loop_restricted))
+            sends_for = getattr(adapter, "sends_model_for", None)
+            problem = _executor_problem(
+                plan.executor, plan.model,
+                sends_for(restricted=loop_restricted) if sends_for else getattr(adapter, "sends_model", True),
+            )
+            if problem is not None:
+                # The final check on the exact launch plan: no process, a typed refusal, no retry.
+                row = _set_state(row, "needs_you", "loop:policy", f"executor_policy_violation: {problem}"[:300])
+                return {
+                    "exit_code": 1, "stdout": "", "stderr": "", "tree_hash": None, "executor": executor,
+                    "cost_usd": 0.0, "cost_status": "zero_fixture", "executor_policy_violation": problem,
+                }
             loop_authors[spec.task_id] = (
                 plan.executor, plan.model if getattr(adapter, "sends_model", True) else "auto",
             )
@@ -10310,6 +10471,32 @@ def _build_loop_callbacks(
                 f"secrets={latest_v['secret_count']} scope_violations={latest_v['scope_violation_count']}"
                 if latest_v is not None else ""
             )
+            # The loop runs the same strict policy as CLI review and MCP pitloop_gate (no opt-outs).
+            loop_strictness, _loop_opt_outs = resolve_review_policy(resolve_project_review_spec(cfg, row.project))
+            # BL-68: resolve the reviewer first, check it, then run exactly that target.
+            critic_options: dict[str, Any] = {}
+            reviewer_policies = _goal_policies("reviewer_policy", "allowed_reviewers_json")
+            if reviewer_policies:
+                target, refusal = resolve_primary_critic_target(
+                    review_task, reviewer=None, model=None, custom_harnesses=cfg.harnesses,
+                    enforce_opposite_vendor=loop_strictness[1],
+                )
+                problem = f"no reviewer can be resolved: {refusal}" if target is None else next(filter(None, (
+                    check_goal_reviewer_policy(
+                        policy, target[0], target[1],
+                        model_sent=harness_sends_model(target[0], role="critic", custom=cfg.harnesses),
+                        custom_harnesses=cfg.harnesses,
+                    )
+                    for policy in reviewer_policies
+                )), None)
+                if problem is not None:
+                    reason = f"executor_policy_violation: {problem}"
+                    _set_state(row, "needs_you", "loop:policy", reason[:300])
+                    return {
+                        "verdict": "error", "summary": reason, "findings": [], **no_spend,
+                        "executor_policy_violation": problem,
+                    }
+                critic_options["critic_target"] = target
             # CP04: the loop critic passes the same governed reviewer claim + consume boundary as
             # CLI review and the MCP gate, immediately before it can start: a goal stop committed
             # after the worker finished starts zero critic processes.
@@ -10323,8 +10510,6 @@ def _build_loop_callbacks(
                     "findings": [], **no_spend, "goal_stopped": error.code == "goal_stopped",
                 }
             row = _set_state(row, "reviewing", "loop:review", "loop review")
-            # The loop runs the same strict policy as CLI review and MCP pitloop_gate (no opt-outs).
-            loop_strictness, _loop_opt_outs = resolve_review_policy(resolve_project_review_spec(cfg, row.project))
             review_started = True
             report = run_critic_review(
                 review_task,
@@ -10350,6 +10535,7 @@ def _build_loop_callbacks(
                 fallback_cost_guard=lambda cost, status: attempt_cost_refusal(
                     cost, status, spend_cap_usd=float(envelope.spend_cap_usd),
                 ),
+                **critic_options,
             )
             _settle_critic_claim(machine, loop_claim, report, actor="loop:critic")
             # The review covers exactly the range the loop sent, bound to the identity captured above.
@@ -10640,6 +10826,7 @@ def _build_loop_callbacks(
         "failover_chain_fn": failover_chain_fn,
         "failover_mode": effective_mode,
         "resolve_executor_fn": resolve_executor_fn,
+        "policy_check_fn": policy_check_fn,
     }
 
 
@@ -10678,8 +10865,9 @@ def _loop(arguments: argparse.Namespace) -> int:
         if not goal_path.is_file():
             raise EnvelopeValidationError(f"Goal file not found: {goal_path}")
         # Resolve base_sha from the goal repo root HEAD (matching load_goal_envelope_toml precedence)
-        import tomllib as _tomllib
-        raw_toml = _tomllib.loads(goal_path.read_text(encoding="utf-8"))
+        # One read: the rules applied below and the hash compared with the stored goal are the same bytes.
+        goal_file = read_goal_file(goal_path)
+        raw_toml = goal_file.raw
         goal_sec = raw_toml.get("goal") if isinstance(raw_toml.get("goal"), dict) else {}
         limits_sec = raw_toml.get("limits") if isinstance(raw_toml.get("limits"), dict) else {}
         raw_repo = (
@@ -10720,6 +10908,7 @@ def _loop(arguments: argparse.Namespace) -> int:
         hook_hash = compute_hook_set_hash(hook_paths)
         envelope = load_goal_envelope_toml(
             goal_path,
+            goal_file=goal_file,
             spend_cap_usd=arguments.spend_cap_usd,
             wall_clock_hours=arguments.wall_clock_hours,
             base_sha=base_sha,
@@ -10754,6 +10943,44 @@ def _loop(arguments: argparse.Namespace) -> int:
             overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
         envelope = replace(envelope, **overrides)
         validate_goal_envelope(envelope)
+        stored_goal = _stored_goal(arguments.db, envelope.goal_id)
+        locked_sha = (stored_goal or {}).get("spec_sha256")
+        if locked_sha is not None and locked_sha != envelope.spec_sha256:
+            raise EnvelopeValidationError(
+                f"goal_spec_drift: {goal_path} is not the file goal {envelope.goal_id!r} was registered from "
+                f"(sha256 {envelope.spec_sha256[:12]}, stored {str(locked_sha)[:12]}); refusing with 0 workers "
+                f"launched. Re-register it with: pitloop goal update {envelope.goal_id} --from-file {goal_path}"
+            )
+        widened: list[str] = []
+        if locked_sha is not None:
+            explicit_failover = getattr(arguments, "failover", None)
+            approved_hooks = resolve_loop_hook_paths(repo_root, configured=goal_hook_paths(raw_toml))
+            widened = locked_goal_widenings(
+                load_goal_envelope_toml(goal_path, goal_file=goal_file, base_sha=base_sha, hook_set_hash=hook_hash),
+                spend_cap_usd=arguments.spend_cap_usd,
+                wall_clock_hours=arguments.wall_clock_hours,
+                max_session_pct=getattr(arguments, "max_session_pct", None),
+                max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
+                failover=None if explicit_failover is None else explicit_failover.split(","),
+                default_failover=tuple(loop_cfg.default_failover_executors or ()),
+                watchdog_sec=getattr(arguments, "watchdog_sec", None),
+                added_hooks=sorted(set(hook_paths) - set(approved_hooks)),
+            )
+            if widened and not getattr(arguments, "allow_override", False):
+                raise EnvelopeValidationError(
+                    f"locked_goal_override: goal {envelope.goal_id!r} is locked and these flags loosen it: "
+                    f"{'; '.join(widened)}. Drop them, or pass --allow-override to record the override."
+                )
+        if getattr(arguments, "allow_override", False):
+            envelope = replace(envelope, override_record={"allow_override": True, "widened": widened})
+        deferred = tuple(dict.fromkeys(
+            (*envelope.deferred_fields, *stored_deferred_fields(stored_goal or {}))
+        ))
+        if getattr(arguments, "execute", False) and deferred:
+            raise EnvelopeValidationError(
+                f"goal_fields_not_enforced_yet: {', '.join(deferred)}. This version cannot enforce them, so "
+                "--execute is refused with 0 workers launched. --dry-run still validates the file."
+            )
         runtime = resolve_loop_runtime(envelope.isolation)
         derived_failover_chains = (
             _derived_failover_preview(envelope, loop_cfg, arguments) if failover_mode == "derived" else {}
@@ -10785,6 +11012,10 @@ def _loop(arguments: argparse.Namespace) -> int:
             "worker_watchdog_sec": envelope.worker_watchdog_sec,
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
+            "spec_sha256": envelope.spec_sha256,
+            "locked_goal": locked_sha is not None,
+            "overrides_widened": widened,
+            "not_enforced_yet": list(deferred),
         }
         if getattr(arguments, "execute", False):
             if arguments.dry_run:
