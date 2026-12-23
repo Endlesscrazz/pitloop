@@ -984,6 +984,13 @@ class OcxConfig:
         return payload
 
 
+# Nullable goal contract columns (`goal create/update --from-file`); all NULL for a legacy goal.
+GOAL_CONTRACT_COLUMNS = (
+    "spec_path", "spec_sha256", "result_summary", "checks_json", "limits_json",
+    "allowed_reviewers_json", "allowed_executors_json",
+)
+
+
 @dataclass(frozen=True)
 class GoalSummary:
     goal_id: str
@@ -999,13 +1006,19 @@ class GoalSummary:
     owner_planner: str | None = None
     # CP04 durable execution control view; None (omitted) for a goal that is not stopped.
     execution: dict[str, Any] | None = None
+    spec_path: str | None = None
+    spec_sha256: str | None = None
+    result_summary: str | None = None
+    checks_json: str | None = None
+    limits_json: str | None = None
+    allowed_reviewers_json: str | None = None
+    allowed_executors_json: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        if payload.get("owner_planner") is None:
-            payload.pop("owner_planner", None)
-        if payload.get("execution") is None:
-            payload.pop("execution", None)
+        for key in ("owner_planner", "execution", *GOAL_CONTRACT_COLUMNS):
+            if payload.get(key) is None:
+                payload.pop(key, None)
         return payload
 
 
@@ -1337,7 +1350,14 @@ CREATE TABLE IF NOT EXISTS goals (
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    owner_planner TEXT
+    owner_planner TEXT,
+    spec_path TEXT,
+    spec_sha256 TEXT,
+    result_summary TEXT,
+    checks_json TEXT,
+    limits_json TEXT,
+    allowed_reviewers_json TEXT,
+    allowed_executors_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_goals (
@@ -1367,7 +1387,8 @@ CREATE TABLE IF NOT EXISTS loop_runs (
     stop_reason TEXT,
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    override_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status, updated_at);
 
@@ -1835,9 +1856,65 @@ CREATE TABLE IF NOT EXISTS planner_delivery_actions (
     UNIQUE (profile, project, logical_request_key)
 );
 """
+
+# Unattended loop restart state. Additive sidecars; loop_engine._ensure_tables also creates them,
+# because run_unattended_loop can be called on a connection TaskStateMachine never opened.
+# is_repair is 0/1 and loop_task_authors is append-only: both rules are enforced in Python.
+LOOP_RESTART_DDL = """
+CREATE TABLE IF NOT EXISTS loop_wave_leases (
+    repo_root TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    pid_started_at TEXT,
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    PRIMARY KEY (repo_root, wave_branch)
+);
+CREATE TABLE IF NOT EXISTS loop_wave_bases (
+    repo_root TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo_root, wave_branch)
+);
+CREATE TABLE IF NOT EXISTS loop_task_merges (
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    candidate_sha TEXT,
+    merge_commit_sha TEXT NOT NULL,
+    base_sha TEXT,
+    task_spec_sha256 TEXT NOT NULL,
+    is_repair INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL,
+    merged_at TEXT NOT NULL,
+    PRIMARY KEY (project, repo_root, goal_id, wave_branch, task_id)
+);
+CREATE TABLE IF NOT EXISTS loop_task_authors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    harness TEXT NOT NULL,
+    resolved_model TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_loop_task_authors_scope
+    ON loop_task_authors(project, repo_root, goal_id, wave_branch, task_id);
+"""
 SQLITE_DDL += (
     TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
-    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL
+    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL + LOOP_RESTART_DDL
 )
 # The same script without the PRAGMAs, which SQLite refuses inside a transaction.
 LEDGER_TABLES_DDL = SQLITE_DDL.removeprefix(LEDGER_PRAGMAS)

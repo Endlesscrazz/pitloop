@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+import functools
 import hashlib
 import inspect
 import json
@@ -17,6 +18,7 @@ import posixpath
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import tomllib
@@ -24,6 +26,7 @@ from typing import Any
 import uuid
 
 from .dag import _task_walls_overlap
+from .harnesses import build_registry, resolve_harness_spec, resolve_model_for_harness
 from .failover_cooldown import (
     DEFAULT_FAILOVER_COOLDOWN_SEC,
     cooldown_family_for_harness,
@@ -33,7 +36,7 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .schema import (
-    LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
+    LEDGER_TABLES_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
     execute_ddl_script, schema_is_current,
 )
 
@@ -140,6 +143,288 @@ class LoopBreakerTripped(RuntimeError):
         self.scope_key = scope_key
 
 
+# --- goal.toml contract keys (strict: an unknown key is a typo that would silently drop a rule) ---
+
+_GOAL_IDENTITY_KEYS = frozenset({
+    "goal_id", "id", "title", "project", "repo_root", "repo", "wave_branch", "owner_planner",
+})
+_GOAL_LIMIT_KEYS = frozenset({
+    "spend_cap_usd", "wall_clock_hours", "wall_clock_sec", "max_fix_rounds", "max_consecutive_failures",
+    "isolation", "critic_profile", "failover_executors", "worker_watchdog_sec", "max_session_pct",
+    "max_weekly_pct", "hook_paths", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd",
+})
+_GOAL_PICK_KEYS = _GOAL_IDENTITY_KEYS | _GOAL_LIMIT_KEYS
+_GOAL_SECTION_KEYS: dict[str, frozenset[str]] = {
+    "goal": _GOAL_PICK_KEYS | {"result", "result_summary"},
+    "limits": _GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"},
+    "executors": frozenset({"allowed", "allowed_executors", "allowed_models", "models", "require_explicit_model"}),
+    "reviewers": frozenset({"allowed", "allowed_reviewers", "allowed_models", "models"}),
+    "result": frozenset({"summary", "description"}),
+}
+_GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
+    "checks": frozenset({
+        "id", "name", "cmd", "command", "timeout_sec", "capabilities", "requires", "probe_cmd", "description",
+    }),
+    "tasks": frozenset({
+        "task_id", "id", "goal", "allowed_paths", "allow", "acceptance_cmd", "acceptance", "depends_on",
+        "tier", "fast_acceptance_cmd", "fast_acceptance", "executor", "model",
+    }),
+}
+_GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
+# Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
+_DEFERRED_GOAL_KEYS = ("owner_planner", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd")
+
+
+@dataclass(frozen=True)
+class GoalFile:
+    """One read of a goal.toml: the parsed tables and the hash of exactly those bytes."""
+
+    path: Path
+    raw: dict[str, Any]
+    spec_sha256: str
+
+
+def _validate_goal_keys(raw: Mapping[str, Any]) -> None:
+    problems: list[str] = []
+
+    def _unknown(label: str, table: Mapping[str, Any], allowed: frozenset[str]) -> None:
+        extra = sorted(set(table) - allowed)
+        if extra:
+            problems.append(f"{label}: {', '.join(extra)}")
+
+    _unknown("root", raw, _GOAL_ROOT_KEYS)
+    for name, allowed in _GOAL_SECTION_KEYS.items():
+        if name not in raw:
+            continue
+        section = raw[name]
+        if isinstance(section, dict):
+            _unknown(f"[{name}]", section, allowed)
+        elif name != "result":  # a top-level `result` may also be a plain string
+            problems.append(f"[{name}] must be a table")
+    for name, allowed in _GOAL_ARRAY_KEYS.items():
+        if name not in raw:
+            continue
+        entries = raw[name]
+        if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+            problems.append(f"[[{name}]] must be an array of tables")
+            continue
+        for item in entries:
+            _unknown(f"[[{name}]]", item, allowed)
+    if problems:
+        raise EnvelopeValidationError(f"goal.toml has unknown or invalid keys: {'; '.join(problems)}")
+
+
+def read_goal_file(path: Path) -> GoalFile:
+    """Read a goal.toml ONCE, so the hash and the parsed rules can never come from different bytes."""
+    path = Path(path)
+    raw_bytes = path.read_bytes()
+    try:
+        raw = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise EnvelopeValidationError(f"Cannot parse goal file {path}: {error}") from error
+    _validate_goal_keys(raw)
+    return GoalFile(path=path, raw=raw, spec_sha256=hashlib.sha256(raw_bytes).hexdigest())
+
+
+def _parse_policy_section(raw: Mapping[str, Any], section: str, list_key: str) -> dict[str, Any] | None:
+    """[executors] / [reviewers] as {list_key: [...], "models": [...]}; an undeclared key is left out."""
+    table = raw.get(section) or {}
+    policy: dict[str, Any] = {}
+    for target, aliases in ((list_key, ("allowed", f"allowed_{list_key}")), ("models", ("allowed_models", "models"))):
+        declared = [key for key in aliases if key in table]
+        if len(declared) > 1:
+            raise EnvelopeValidationError(f"[{section}] declares both {' and '.join(declared)}; keep one")
+        if not declared:
+            continue
+        value = table[declared[0]]
+        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise EnvelopeValidationError(
+                f"[{section}] {declared[0]} must be a list of non-empty strings, got {value!r}"
+            )
+        # An empty list is kept: it allows nothing, so every launch under it is refused.
+        policy[target] = [item.strip() for item in value]
+    if "require_explicit_model" in table:
+        flag = table["require_explicit_model"]
+        if not isinstance(flag, bool):
+            raise EnvelopeValidationError(f"[{section}] require_explicit_model must be true or false, got {flag!r}")
+        if flag:
+            policy["require_explicit_model"] = True
+    return policy or None
+
+
+def _declared_deferred_fields(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    sections = [raw.get("goal") or {}, raw.get("limits") or {}, raw]
+    found: list[str] = []
+    if raw.get("checks"):
+        found.append("[[checks]]")
+    goal_section = raw.get("goal") or {}
+    if any(value not in (None, "", {}, []) for value in (
+        raw.get("result"), goal_section.get("result"), goal_section.get("result_summary"),
+    )):
+        found.append("result")
+    found.extend(
+        key for key in _DEFERRED_GOAL_KEYS
+        if any(section.get(key) not in (None, "") for section in sections)
+    )
+    return tuple(found)
+
+
+# --- executor / model / reviewer policy (one rule for every spawn path) ---
+
+
+def _harness_identity(name: str, registry: Mapping[str, Any]) -> tuple[str, str | None]:
+    """(canonical harness, pinned alias model) for a name; an unregistered name is itself."""
+    try:
+        spec, alias_model = resolve_harness_spec(name, registry=registry)
+    except ValueError:
+        return str(name).strip().lower(), None
+    return spec.name, alias_model
+
+
+def _load_policy(goal_policy: Any) -> Any:
+    if isinstance(goal_policy, (str, bytes)):
+        try:
+            return json.loads(goal_policy)
+        except ValueError:
+            return False  # unreadable: never "no policy"
+    return goal_policy
+
+
+def _policy_violation(
+    goal_policy: Any, list_key: str, label: str, harness: str, resolved_model: str | None,
+    *, model_sent: bool, custom: Mapping[str, Any] | None,
+) -> str | None:
+    """None when the launch is allowed. Absent (None) is unconstrained; anything unclear refuses."""
+    if goal_policy is None:
+        return None
+    policy = _load_policy(goal_policy)
+    if not isinstance(policy, Mapping) or not policy or set(policy) - {list_key, "models", "require_explicit_model"}:
+        return f"the stored allowed_{list_key} policy is malformed"
+    for key, name in ((list_key, f"allowed_{list_key}"), ("models", "allowed_models")):
+        if key in policy and not (
+            isinstance(policy[key], (list, tuple)) and policy[key]
+            and all(isinstance(item, str) and item.strip() for item in policy[key])
+        ):
+            return f"{name} is empty or malformed, so no {label} is allowed"
+    if not isinstance(policy.get("require_explicit_model", False), bool):
+        return f"the stored allowed_{list_key} policy is malformed"
+    registry = build_registry(custom)
+    canonical = _harness_identity(harness, registry)[0]
+    model = (resolved_model or "").strip()
+
+    def _expand(value: str) -> str:
+        try:
+            return resolve_model_for_harness(canonical, value, custom=custom).lower()
+        except ValueError:
+            return value.strip().lower()
+
+    if list_key in policy:
+        permitted = False
+        for entry in policy[list_key]:
+            name, pinned = _harness_identity(entry, registry)
+            if name == canonical and (pinned is None or (model and _expand(pinned) == _expand(model))):
+                permitted = True
+        if not permitted:
+            return f"{label} {canonical!r} is not in allowed_{list_key} ({', '.join(policy[list_key])})"
+    if "models" not in policy and not policy.get("require_explicit_model"):
+        return None
+    if not model or model.lower() in ("auto", "unknown") or not model_sent:
+        sent_note = "" if model_sent else ", not sent to the CLI"
+        return (
+            f"the {label} model of {canonical!r} cannot be proven (resolved={resolved_model!r}{sent_note}) "
+            "and the goal restricts models"
+        )
+    if "models" in policy and _expand(model) not in {_expand(item) for item in policy["models"]}:
+        return f"{label} model {model!r} on {canonical!r} is not in allowed_models ({', '.join(policy['models'])})"
+    return None
+
+
+def check_goal_executor_policy(
+    goal_policy: Any, executor: str, resolved_model: str | None,
+    *, model_sent: bool = True, custom_harnesses: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Why this (executor, resolved model) may not launch under the goal, or None when it may.
+
+    `goal_policy` is a parsed envelope policy or the stored allowed_executors_json text.
+    """
+    return _policy_violation(
+        goal_policy, "executors", "executor", executor, resolved_model,
+        model_sent=model_sent, custom=custom_harnesses,
+    )
+
+
+def check_goal_reviewer_policy(
+    goal_policy: Any, reviewer: str, resolved_model: str | None,
+    *, model_sent: bool = True, custom_harnesses: Mapping[str, Any] | None = None,
+) -> str | None:
+    """The same rule for the Stage 2 reviewer, against allowed_reviewers."""
+    return _policy_violation(
+        goal_policy, "reviewers", "reviewer", reviewer, resolved_model,
+        model_sent=model_sent, custom=custom_harnesses,
+    )
+
+
+def goal_policy_lanes(goal_policy: Any, *, custom_harnesses: Mapping[str, Any] | None = None) -> list[str] | None:
+    """The registered harnesses a policy allows, for routing; None leaves routing unrestricted.
+
+    A broken policy also reads None here: the launch check is what refuses it.
+    """
+    policy = _load_policy(goal_policy)
+    if not isinstance(policy, Mapping) or not isinstance(policy.get("executors"), (list, tuple)):
+        return None
+    registry = build_registry(custom_harnesses)
+    lanes: list[str] = []
+    for entry in policy["executors"]:
+        name = _harness_identity(str(entry), registry)[0]
+        if name in registry and name not in lanes:
+            lanes.append(name)
+    return lanes or None
+
+
+def select_policy_permitted(
+    chain: Sequence[str],
+    select: Callable[[Sequence[str]], str | None],
+    problem: Callable[[str], str | None],
+    *,
+    custom_harnesses: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Run `select` over `chain`, dropping candidates `problem` refuses.
+
+    Returns (executor, None), or (None, why) where why is set only when a candidate the chain
+    would have used was refused by the goal policy.
+    """
+    remaining = list(chain)
+    refusals: list[str] = []
+    while True:
+        candidate = select(remaining)
+        if candidate is None:
+            return None, "; ".join(refusals) or None
+        reason = problem(candidate)
+        if reason is None:
+            return candidate, None
+        refusals.append(reason)
+        registry = build_registry(custom_harnesses)
+        refused = _harness_identity(candidate, registry)[0]
+        pruned = [item for item in remaining if _harness_identity(item, registry)[0] != refused]
+        if not pruned or len(pruned) == len(remaining):
+            return None, "; ".join(refusals)
+        remaining = pruned
+
+
+def load_task_goal_executor_policy(
+    conn: sqlite3.Connection, project: str, task_id: str,
+) -> str | None:
+    """allowed_executors_json of the goal this task is linked to; None when unlinked or unset."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(goals)").fetchall()}
+    if "allowed_executors_json" not in columns:
+        return None
+    row = conn.execute(
+        "SELECT g.allowed_executors_json FROM task_goals AS tg JOIN goals AS g ON g.goal_id = tg.goal_id "
+        "WHERE tg.project = ? AND tg.task_id = ?", (project, task_id),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 @dataclass(frozen=True)
 class LoopTaskSpec:
     task_id: str
@@ -179,6 +464,13 @@ class GoalEnvelope:
     hook_paths: tuple[str, ...] = ()
     # (relative path, digest at base_sha) for hook files every task worktree must keep unchanged.
     worktree_hook_baseline: tuple[tuple[str, str], ...] = ()
+    # Goal contract: hash of the goal.toml bytes, declared policies, fields not yet enforced.
+    spec_sha256: str = ""
+    executor_policy: dict[str, Any] | None = None
+    reviewer_policy: dict[str, Any] | None = None
+    deferred_fields: tuple[str, ...] = ()
+    # Set only by `loop start --allow-override`; stored in loop_runs.override_json.
+    override_record: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -229,7 +521,9 @@ def _ensure_failover_table(conn: sqlite3.Connection) -> None:
 
 
 # Columns added after loop_runs shipped; migrated in place on older databases.
-_LOOP_RUN_COLUMNS = (("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"))
+_LOOP_RUN_COLUMNS = (
+    ("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"), ("override_json", "TEXT"),
+)
 
 
 def _loop_run_columns(conn: sqlite3.Connection) -> set[str]:
@@ -260,12 +554,14 @@ def _loop_tables_present(conn: sqlite3.Connection) -> bool:
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     nested = conn.in_transaction
-    if (_loop_tables_present(conn) and schema_is_current(conn, _FAILOVER_TABLE_DDL)
+    if (_loop_tables_present(conn)
+            and schema_is_current(conn, f"{_FAILOVER_TABLE_DDL};{LOOP_RESTART_DDL}")
             and {name for name, _ in _LOOP_RUN_COLUMNS} <= _loop_run_columns(conn)):
         assert_database_not_retired(conn)
         return
     with ddl_transaction(conn):
         _ensure_failover_table(conn)
+        execute_ddl_script(conn, LOOP_RESTART_DDL)
         _ensure_loop_run_columns(conn)
         if nested or _loop_tables_present(conn):
             return
@@ -408,8 +704,6 @@ def snapshot_worktree_hook_baseline(
     A task worktree is cut from this base, so any other content in a worktree is a hook
     change made during the run.
     """
-    import subprocess
-
     baseline: list[tuple[str, str]] = []
     for rel in sorted(set(rel_paths)):
         res = subprocess.run(
@@ -742,9 +1036,14 @@ def load_goal_envelope_toml(
     hook_set_hash: str,
     max_session_pct: float | None = None,
     max_weekly_pct: float | None = None,
+    goal_file: GoalFile | None = None,
 ) -> GoalEnvelope:
-    """Load a goal.toml file and apply optional CLI spend/hours overrides."""
-    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    """Load a goal.toml file and apply optional CLI spend/hours overrides.
+
+    `goal_file` is a `read_goal_file` result the caller already holds, so the file is not read twice.
+    """
+    goal_file = goal_file if goal_file is not None else read_goal_file(path)
+    raw = goal_file.raw
     goal_section = raw.get("goal") if isinstance(raw.get("goal"), dict) else {}
     limits_section = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
 
@@ -902,7 +1201,135 @@ def load_goal_envelope_toml(
         worker_watchdog_sec=worker_watchdog_sec,
         max_session_pct=effective_session_pct,
         max_weekly_pct=effective_weekly_pct,
+        spec_sha256=goal_file.spec_sha256,
+        executor_policy=_parse_policy_section(raw, "executors", "executors"),
+        reviewer_policy=_parse_policy_section(raw, "reviewers", "reviewers"),
+        deferred_fields=_declared_deferred_fields(raw),
     )
+
+
+@dataclass(frozen=True)
+class GoalContract:
+    """What `goal create/update --from-file` stores: goal metadata and the 7 contract columns."""
+
+    goal_id: str
+    title: str
+    project: str | None
+    wave_branch: str
+    planned_sessions: int
+    owner_planner: str | None
+    columns: dict[str, str | None]
+
+
+def load_goal_contract(path: Path) -> GoalContract:
+    """Read a goal.toml once, validate it exactly as the loop would, and build its stored form."""
+    goal_file = read_goal_file(path)
+    raw = goal_file.raw
+    goal_hook_paths(raw)
+    envelope = load_goal_envelope_toml(
+        goal_file.path, goal_file=goal_file, base_sha="contract", hook_set_hash="contract",
+    )
+    validate_goal_envelope(envelope)
+    goal_section = raw.get("goal") or {}
+    limits_section = raw.get("limits") or {}
+    owner = next((s["owner_planner"] for s in (goal_section, limits_section, raw) if "owner_planner" in s), None)
+    if owner is not None and not isinstance(owner, str):
+        raise EnvelopeValidationError(f"owner_planner must be a string, got {owner!r}")
+    result = next((
+        value for value in (goal_section.get("result_summary"), goal_section.get("result"), raw.get("result"))
+        if value not in (None, "", {}, [])
+    ), None)
+    if isinstance(result, dict):
+        result = result.get("summary") or result.get("description")
+    limits = {
+        key: source[key]
+        # Later sources win, matching the loader's [goal] > [limits] > top-level order.
+        for source in (raw, limits_section, goal_section)
+        for key in (_GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"})
+        if key in source
+    }
+
+    def _json(value: Any) -> str | None:
+        return None if value is None else json.dumps(value, sort_keys=True, default=str)
+
+    return GoalContract(
+        goal_id=envelope.goal_id,
+        title=envelope.title,
+        project=envelope.project or None,
+        wave_branch=envelope.wave_branch,
+        planned_sessions=len(envelope.tasks),
+        owner_planner=(owner or "").strip() or None,
+        columns={
+            "spec_path": str(goal_file.path.resolve()),
+            "spec_sha256": goal_file.spec_sha256,
+            "result_summary": None if result is None else str(result),
+            "checks_json": _json(raw.get("checks")),
+            "limits_json": _json(limits or None),
+            "allowed_reviewers_json": _json(envelope.reviewer_policy),
+            "allowed_executors_json": _json(envelope.executor_policy),
+        },
+    )
+
+
+def stored_deferred_fields(goal: Mapping[str, Any]) -> tuple[str, ...]:
+    """Not-yet-enforced fields declared by a stored goal contract (unreadable JSON counts)."""
+    found: list[str] = []
+    if goal.get("result_summary"):
+        found.append("result")
+    for column, label in (("checks_json", "[[checks]]"), ("limits_json", "limits_json")):
+        text = goal.get(column)
+        if text is None:
+            continue
+        value = _load_policy(text)
+        if column == "checks_json":
+            if value is False or value:
+                found.append(label)
+        elif not isinstance(value, Mapping):
+            found.append(label)
+        else:
+            found.extend(key for key in _DEFERRED_GOAL_KEYS if value.get(key) not in (None, ""))
+    # A plain `--owner` label on an unlocked legacy goal is not a contract field.
+    if goal.get("spec_sha256") is not None and goal.get("owner_planner"):
+        found.append("owner_planner")
+    return tuple(found)
+
+
+def locked_goal_widenings(
+    contract: GoalEnvelope,
+    *,
+    spend_cap_usd: float | None = None,
+    wall_clock_hours: float | None = None,
+    max_session_pct: float | None = None,
+    max_weekly_pct: float | None = None,
+    failover: Sequence[str] | None = None,
+    default_failover: Sequence[str] = (),
+    watchdog_sec: float | None = None,
+    added_hooks: Sequence[str] = (),
+) -> list[str]:
+    """CLI overrides that loosen a locked contract (`contract` is loaded without any override)."""
+    widened: list[str] = []
+    base_spend = contract.spend_cap_usd
+    if spend_cap_usd is not None and base_spend > 0 and not (0 < spend_cap_usd <= base_spend):
+        widened.append(f"--spend {spend_cap_usd:g} (contract {base_spend:g})")
+    if wall_clock_hours is not None and not (wall_clock_hours * 3600.0 <= contract.wall_clock_sec):
+        widened.append(f"--hours {wall_clock_hours:g} (contract {contract.wall_clock_sec / 3600.0:g})")
+    for flag, value, base in (
+        ("--max-session-pct", max_session_pct, contract.max_session_pct),
+        ("--max-weekly-pct", max_weekly_pct, contract.max_weekly_pct),
+    ):
+        if value is not None and base is not None and not (value <= base):
+            widened.append(f"{flag} {value:g} (contract {base:g})")
+    if failover is not None:
+        approved = {name.strip().lower() for name in (contract.failover_executors or default_failover)}
+        extra = [name for name in failover if name.strip() and name.strip().lower() not in approved]
+        if extra:
+            widened.append(f"--failover adds {', '.join(extra)}")
+    base_watchdog = contract.worker_watchdog_sec
+    if watchdog_sec is not None and base_watchdog > 0 and not (0 < watchdog_sec <= base_watchdog):
+        widened.append(f"--watchdog-sec {watchdog_sec:g} (contract {base_watchdog:g})")
+    if added_hooks:
+        widened.append(f"--hook adds {', '.join(added_hooks)}")
+    return widened
 
 
 def _topological_order(tasks: Sequence[LoopTaskSpec]) -> list[str]:
@@ -1603,17 +2030,22 @@ class CircuitBreakerTracker:
         return rows
 
 
+def new_loop_run_id(goal_id: str) -> str:
+    return f"loop-{goal_id}-{uuid.uuid4().hex[:8]}"
+
+
 def create_loop_run(
     conn: sqlite3.Connection,
     envelope: GoalEnvelope,
     *,
     now_iso: str | None = None,
+    run_id: str | None = None,
 ) -> str:
     """Validate envelope fail-closed and persist an immutable loop_runs row."""
     _ensure_tables(conn)
     validate_goal_envelope(envelope)
     ts = now_iso if now_iso is not None else _now_iso()
-    run_id = f"loop-{envelope.goal_id}-{uuid.uuid4().hex[:8]}"
+    run_id = run_id or new_loop_run_id(envelope.goal_id)
     # The resolved runtime is durable before any worker launches, even if one crashes early.
     envelope_json = json.dumps(
         {**envelope.to_dict(), "runtime": resolve_loop_runtime(envelope.isolation)}, sort_keys=True,
@@ -1625,8 +2057,8 @@ def create_loop_run(
                 wall_clock_sec, max_fix_rounds, max_consecutive_failures,
                 hook_set_hash, envelope_json, status, spent_usd,
                 elapsed_active_sec, consecutive_failures, stop_reason,
-                started_at, updated_at, ended_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.0, 0.0, 0, NULL, ?, ?, NULL)""",
+                started_at, updated_at, ended_at, override_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.0, 0.0, 0, NULL, ?, ?, NULL, ?)""",
             (
                 run_id,
                 envelope.goal_id,
@@ -1640,6 +2072,7 @@ def create_loop_run(
                 envelope_json,
                 ts,
                 ts,
+                None if envelope.override_record is None else json.dumps(envelope.override_record, sort_keys=True),
             ),
         )
     return run_id
@@ -1756,6 +2189,392 @@ def _update_loop_progress(
             )
 
 
+def goal_control_problem(conn: sqlite3.Connection, goal_id: str) -> tuple[str, str] | None:
+    """(code, detail) when `pitloop goal stop` holds this goal, or its control is unreadable.
+
+    Read by goal ID, so it also covers a loop whose tasks are not linked yet. Only a database
+    without the control table reads as never stopped; any other failure is reported (fail closed).
+    """
+    try:
+        row = conn.execute(
+            "SELECT state, control_version FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+    except sqlite3.Error as error:
+        if str(error).startswith("no such table: goal_execution_controls"):
+            return None
+        return "goal_control_unreadable", f"goal_execution_controls: {type(error).__name__}: {error}"
+    if row is None or row[0] != "stopped":
+        return None
+    return "goal_stopped", (
+        f"goal {goal_id} is stopped (control version {row[1]}); run 'pitloop goal resume' first"
+    )
+
+
+def _loop_repo_key(repo_root: Path | str) -> str:
+    """The canonical repo_root every loop restart table is keyed by."""
+    return str(Path(repo_root).expanduser().resolve())
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+    ).fetchone() is not None
+
+
+def _repo_git(repo_root: str, *args: str) -> str | None:
+    """Stripped stdout of a read-only git command, or None when it fails or cannot run."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_root, *args], capture_output=True, text=True, timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def _is_ancestor(repo_root: str, sha: str, descendant: str) -> bool:
+    return _repo_git(repo_root, "merge-base", "--is-ancestor", sha, descendant) is not None
+
+
+# --- wave lease: one live run per (repo_root, wave_branch) ---
+
+_PID_LOOKUP_TIMEOUT_SEC = 2.0
+
+
+def process_started_at(pid: int) -> str | None:
+    """A stable start-time token for a live PID, or None when it cannot be read.
+
+    Linux reads /proc/<pid>/stat field 22; other POSIX systems ask `ps`. The `ps` text is pinned
+    to the C locale and UTC, so a different shell environment never looks like a different process.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        # comm (field 2) may hold spaces and parentheses: field 3 starts after the LAST ")".
+        fields = raw[raw.rfind(")") + 1:].split()
+        return f"proc:{fields[19]}" if len(fields) > 19 and fields[19].isdigit() else None
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+            timeout=_PID_LOOKUP_TIMEOUT_SEC, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = " ".join(res.stdout.split())
+    return f"ps:{text}" if res.returncode == 0 and text else None
+
+
+def _process_proven_dead(pid: Any, pid_started_at: Any) -> bool:
+    """True only on proof: the PID is gone, or it now belongs to a process with another start time.
+
+    A permission error, an unreadable start time, or a malformed record is never proof.
+    """
+    if os.name != "posix" or type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    current = process_started_at(pid)
+    return bool(current and pid_started_at and current != pid_started_at)
+
+
+def acquire_wave_lease(
+    conn: sqlite3.Connection, *, run_id: str, goal_id: str, repo_root: str, wave_branch: str, now_iso: str,
+) -> str | None:
+    """Take the lease on (repo_root, wave_branch); None on success, else why it is refused.
+
+    A lease is reclaimed only when its owner process is proven dead. Heartbeat age never counts:
+    a blocking critic call can hold the heartbeat still for a long time.
+    """
+    pid = os.getpid()
+    pid_started_at = process_started_at(pid)
+    key = (repo_root, wave_branch)
+    for _attempt in range(3):
+        with _write_tx(conn):
+            conn.execute(
+                "INSERT INTO loop_wave_leases (repo_root, wave_branch, run_id, goal_id, pid, "
+                "pid_started_at, started_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(repo_root, wave_branch) DO NOTHING",
+                (*key, run_id, goal_id, pid, pid_started_at, now_iso, now_iso),
+            )
+            owner = conn.execute(
+                "SELECT run_id, goal_id, pid, pid_started_at, heartbeat_at FROM loop_wave_leases "
+                "WHERE repo_root = ? AND wave_branch = ?", key,
+            ).fetchone()
+        if owner[0] == run_id:
+            return None
+        # Checked outside the write lock: the lookup can wait on `ps`.
+        if not _process_proven_dead(owner[2], owner[3]):
+            return (
+                f"wave_lease_held: {wave_branch} is driven by run {owner[0]} (goal {owner[1]}, "
+                f"pid {owner[2]}, last heartbeat {owner[4]}); wait for it or stop it first"
+            )
+        with _write_tx(conn):
+            # Compare-and-delete: another run may have reclaimed the lease in the meantime.
+            reclaimed = conn.execute(
+                "DELETE FROM loop_wave_leases WHERE repo_root = ? AND wave_branch = ? "
+                "AND run_id = ? AND pid = ? AND pid_started_at IS ?",
+                (*key, owner[0], owner[2], owner[3]),
+            ).rowcount
+            if reclaimed and _has_table(conn, "loop_questions"):
+                conn.execute(
+                    "UPDATE loop_questions SET status = 'expired' WHERE run_id = ? AND status = 'pending'",
+                    (owner[0],),
+                )
+    return f"wave_lease_contended: other runs keep taking {wave_branch}; try again"
+
+
+def _refresh_wave_lease(conn: sqlite3.Connection, run_id: str, now_iso: str) -> bool:
+    """Move the heartbeat; False when this run no longer owns a lease."""
+    with _write_tx(conn):
+        return conn.execute(
+            "UPDATE loop_wave_leases SET heartbeat_at = ? WHERE run_id = ?", (now_iso, run_id),
+        ).rowcount > 0
+
+
+def _releases_wave_lease(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Fix the run ID up front and drop that run's lease however the loop ends."""
+
+    @functools.wraps(fn)
+    def wrapper(
+        conn: sqlite3.Connection, envelope: GoalEnvelope, *, run_id: str | None = None, **options: Any,
+    ) -> dict[str, Any]:
+        run_id = run_id or new_loop_run_id(envelope.goal_id)
+        try:
+            return fn(conn, envelope, run_id=run_id, **options)
+        finally:
+            try:
+                if _has_table(conn, "loop_wave_leases"):
+                    with _write_tx(conn):
+                        conn.execute("DELETE FROM loop_wave_leases WHERE run_id = ?", (run_id,))
+            except sqlite3.Error as error:  # never mask the loop's own result or exception
+                print(f"pitloop: could not release the wave lease of {run_id}: {error}", file=sys.stderr)
+
+    return wrapper
+
+
+# --- stable wave base ---
+
+
+def load_wave_base(conn: sqlite3.Connection, repo_root: Path | str, wave_branch: str) -> str | None:
+    """The base this wave branch was first cut from, while the branch still contains it."""
+    if not _has_table(conn, "loop_wave_bases"):
+        return None
+    repo_key = _loop_repo_key(repo_root)
+    row = conn.execute(
+        "SELECT base_sha FROM loop_wave_bases WHERE repo_root = ? AND wave_branch = ?", (repo_key, wave_branch),
+    ).fetchone()
+    if row is None or not _is_ancestor(repo_key, str(row[0]), f"refs/heads/{wave_branch}"):
+        return None  # no such wave branch (yet), or it was recreated from somewhere else
+    return str(row[0])
+
+
+def _record_wave_base(conn: sqlite3.Connection, envelope: GoalEnvelope, repo_key: str, now_iso: str) -> None:
+    """Pin the envelope base for a new wave; an existing wave keeps the base it already has."""
+    if load_wave_base(conn, repo_key, envelope.wave_branch) is not None:
+        return
+    wave_ref = f"refs/heads/{envelope.wave_branch}"
+    if (
+        _repo_git(repo_key, "rev-parse", "--verify", "--quiet", wave_ref) is not None
+        and not _is_ancestor(repo_key, envelope.base_sha, wave_ref)
+    ):
+        return  # an older wave whose real base is unknown: never pin a wrong one
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_wave_bases (repo_root, wave_branch, base_sha, goal_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo_root, wave_branch) DO UPDATE SET "
+            "base_sha = excluded.base_sha, goal_id = excluded.goal_id, created_at = excluded.created_at",
+            (repo_key, envelope.wave_branch, envelope.base_sha, envelope.goal_id, now_iso),
+        )
+
+
+# --- merge receipts and author log ---
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def compute_task_spec_sha256(task: Any) -> str:
+    """Canonical hash of a task contract: an envelope task and its stored row hash the same.
+
+    Path order and surrounding whitespace never count, matching the loop's contract check.
+    """
+    payload = [
+        str(task.task_id).strip(), (task.goal or "").strip(), sorted(str(p) for p in task.allowed_paths),
+        (task.acceptance_cmd or "").strip(), int(task.tier),
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def record_task_author(
+    conn: sqlite3.Connection, *, run_id: str, project: str, repo_root: Path | str, goal_id: str,
+    wave_branch: str, task_id: str, round_num: int, harness: str, model: str | None,
+    custom: Mapping[str, Any] | None = None, now_iso: str | None = None,
+) -> None:
+    """Append one author row; call it right BEFORE every worker spawn.
+
+    The provider is "unknown" whenever the harness and model prove no vendor.
+    """
+    from .harnesses import resolve_model_provider
+
+    resolved_model = (model or "").strip() or "auto"
+    provider, _evidence = resolve_model_provider(harness, resolved_model, custom=custom, role="worker")
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_task_authors (run_id, project, repo_root, goal_id, wave_branch, task_id, "
+            "round_num, harness, resolved_model, provider, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, project, _loop_repo_key(repo_root), goal_id, wave_branch, task_id, int(round_num),
+             harness, resolved_model, provider or "unknown", now_iso or _now_iso()),
+        )
+
+
+def _normalize_merge_result(result: Any) -> tuple[bool, str, dict[str, Any]]:
+    """Accept a legacy (ok, message) or an (ok, message, metadata) merge_fn result."""
+    ok, message, *rest = result
+    if len(rest) > 1 or (rest and rest[0] is not None and not isinstance(rest[0], Mapping)):
+        raise TypeError("merge_fn must return (ok, message) or (ok, message, metadata mapping)")
+    return bool(ok), str(message), dict(rest[0] or {}) if rest else {}
+
+
+def _record_task_merge(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, scope: tuple[str, str, str, str], task: LoopTaskSpec,
+    metadata: Mapping[str, Any], *, run_id: str, now_iso: str,
+) -> None:
+    """Store a merge receipt. A legacy merge_fn names no merge commit, so it leaves no receipt."""
+    merge_sha = str(metadata.get("merge_commit_sha") or "").strip().lower()
+    if not _FULL_SHA_RE.fullmatch(merge_sha):
+        return
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_task_merges (project, repo_root, goal_id, wave_branch, task_id, candidate_sha, "
+            "merge_commit_sha, base_sha, task_spec_sha256, is_repair, run_id, merged_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(project, repo_root, goal_id, wave_branch, task_id) DO UPDATE SET "
+            "candidate_sha = excluded.candidate_sha, merge_commit_sha = excluded.merge_commit_sha, "
+            "base_sha = excluded.base_sha, task_spec_sha256 = excluded.task_spec_sha256, "
+            "is_repair = excluded.is_repair, run_id = excluded.run_id, merged_at = excluded.merged_at",
+            (*scope, task.task_id, metadata.get("candidate_sha"), merge_sha,
+             metadata.get("base_sha") or envelope.base_sha, compute_task_spec_sha256(task),
+             1 if metadata.get("is_repair") else 0, run_id, now_iso),
+        )
+
+
+def _repair_receipt_problem(
+    conn: sqlite3.Connection, scope: tuple[str, str, str, str], receipt: Mapping[str, Any],
+) -> str | None:
+    """A repair receipt must match its accepted repair, once the repair ledger exists."""
+    if not _has_table(conn, "loop_goal_repairs"):
+        return None  # ancestry on the wave branch is the only evidence so far
+    known = {row[0] for row in conn.execute(
+        "SELECT spec_sha256 FROM loop_goal_repairs WHERE project = ? AND repo_root = ? AND goal_id = ? "
+        "AND wave_branch = ? AND repair_task_id = ?", (*scope, receipt["task_id"]),
+    )}
+    if not known:
+        return "repair receipt has no accepted repair in loop_goal_repairs"
+    return None if receipt["task_spec_sha256"] in known else "repair spec changed after it merged"
+
+
+def _stored_spec_sha256(conn: sqlite3.Connection, project: str, task_id: str) -> str | None:
+    rows = _fetch_dicts(conn.execute(
+        "SELECT goal, allowed_paths_json, acceptance_cmd, tier FROM tasks WHERE project = ? AND task_id = ?",
+        (project, task_id),
+    ))
+    if not rows:
+        return None
+    try:
+        return compute_task_spec_sha256(LoopTaskSpec(
+            task_id=task_id, goal=rows[0]["goal"], allowed_paths=tuple(json.loads(rows[0]["allowed_paths_json"])),
+            acceptance_cmd=rows[0]["acceptance_cmd"], tier=rows[0]["tier"],
+        ))
+    except (TypeError, ValueError):
+        return None
+
+
+def _unreceipted_wave_merge(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, project: str, repo_key: str, task_id: str,
+) -> str | None:
+    """The merge commit of a task that reached this wave but lost its receipt to a crash.
+
+    The merge queue's undo command ends with the full merge SHA. A merge that is not on this
+    wave branch, or that its base already contained, belongs to other work and is ignored.
+    """
+    for (undo_cmd,) in conn.execute(
+        "SELECT undo_cmd FROM decisions WHERE category = 'wave_merge' AND project = ? AND task_id = ? "
+        "AND status <> 'undone' ORDER BY decision_id DESC", (project, task_id),
+    ).fetchall():
+        sha = (str(undo_cmd or "").split() or [""])[-1].lower()
+        if (
+            _FULL_SHA_RE.fullmatch(sha)
+            and _is_ancestor(repo_key, sha, f"refs/heads/{envelope.wave_branch}")
+            and not _is_ancestor(repo_key, sha, envelope.base_sha)
+        ):
+            return sha
+    return None
+
+
+def _check_wave_receipts(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, scope: tuple[str, str, str, str],
+    *, run_id: str, now_iso: str,
+) -> tuple[list[str], list[str]]:
+    """(tasks already merged on this wave, every integrity problem) before any worker launches."""
+    project, repo_key, _goal_id, wave_branch = scope
+    wave_ref = f"refs/heads/{wave_branch}"
+    tasks = {task.task_id: task for task in envelope.tasks}
+    receipts = {row["task_id"]: row for row in _fetch_dicts(conn.execute(
+        "SELECT * FROM loop_task_merges WHERE project = ? AND repo_root = ? AND goal_id = ? AND wave_branch = ? "
+        "ORDER BY merged_at, task_id", scope,
+    ))}
+    problems: list[str] = []
+    for task_id, receipt in receipts.items():
+        sha = str(receipt["merge_commit_sha"])
+        found: list[str] = []
+        if _repo_git(repo_key, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+            found.append(f"merge commit {sha[:12]} is missing")
+        elif not _is_ancestor(repo_key, sha, wave_ref):
+            found.append(f"merge commit {sha[:12]} is not on {wave_branch}")
+        if receipt["is_repair"]:
+            repair_problem = _repair_receipt_problem(conn, scope, receipt)
+            if repair_problem:
+                found.append(repair_problem)
+        elif task_id not in tasks:
+            found.append("merged task is no longer in the goal file")
+        elif compute_task_spec_sha256(tasks[task_id]) != receipt["task_spec_sha256"]:
+            found.append("task spec changed after it merged")
+        if found:
+            problems.append(f"{task_id}: {', '.join(found)}")
+
+    reconciled: list[tuple[LoopTaskSpec, str]] = []
+    for task_id, task in tasks.items():
+        if task_id in receipts:
+            continue
+        sha = _unreceipted_wave_merge(conn, envelope, project, repo_key, task_id)
+        if sha is None:
+            continue
+        if _stored_spec_sha256(conn, project, task_id) == compute_task_spec_sha256(task):
+            reconciled.append((task, sha))
+        else:
+            problems.append(
+                f"{task_id}: merge commit {sha[:12]} is on {wave_branch}, but the stored task contract "
+                "does not match the goal file"
+            )
+    if problems:
+        return [], problems
+    for task, sha in reconciled:
+        _record_task_merge(
+            conn, envelope, scope, task,
+            {"merge_commit_sha": sha, "candidate_sha": _repo_git(repo_key, "rev-parse", "--verify", f"{sha}^2")},
+            run_id=run_id, now_iso=now_iso,
+        )
+    done = set(receipts) | {task.task_id for task, _sha in reconciled}
+    return [tid for tid in tasks if tid in done] + [tid for tid in receipts if tid not in tasks], []
+
+
 def _format_critic_feedback(
     round_num: int,
     blockers: Sequence[dict[str, Any]],
@@ -1800,14 +2619,16 @@ def _detect_tree_hash_changed(
     return (tree_hash != base_sha), tree_hash
 
 
+@_releases_wave_lease
 def run_unattended_loop(
     conn: sqlite3.Connection,
     envelope: GoalEnvelope,
     *,
+    run_id: str | None = None,
     worker_fn: Callable[[LoopTaskSpec, int, str | None], dict[str, Any]],
     verify_fn: Callable[[LoopTaskSpec], dict[str, Any]],
     critic_fn: Callable[[LoopTaskSpec, int], dict[str, Any]] | None = None,
-    merge_fn: Callable[[LoopTaskSpec, str], tuple[bool, str]],
+    merge_fn: Callable[[LoopTaskSpec, str], tuple[bool, str] | tuple[bool, str, Mapping[str, Any]]],
     clock: Callable[[], float] = time.monotonic,
     now_iso_fn: Callable[[], str] | None = None,
     hook_hash_fn: Callable[[], str] | None = None,
@@ -1820,8 +2641,15 @@ def run_unattended_loop(
     failover_chain_fn: Callable[[str], Sequence[str]] | None = None,
     failover_mode: str | None = None,
     resolve_executor_fn: Callable[[LoopTaskSpec], str] | None = None,
+    policy_check_fn: Callable[[LoopTaskSpec, str | None], str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
+
+    Restart: one live run holds the lease on (repo_root, wave_branch). Tasks whose merge receipt
+    still proves out are not launched again; a receipt that does not ends the run as
+    "failed_wave_integrity" before any worker launches. A `merge_fn` that accepts `with_receipt`
+    is asked for (ok, message, metadata), whose `merge_commit_sha` becomes that receipt. A
+    `worker_fn` with `records_task_authors = True` writes its own author rows.
 
     Failover options (all keyword-only; omitting them keeps the legacy behavior and writes no
     cooldown file):
@@ -1833,6 +2661,10 @@ def run_unattended_loop(
     * `resolve_executor_fn(task)`: the executor each task starts on (for example an active override).
     * `failover_mode`: a label printed in the one-line switch notice on stderr.
     * A `worker_fn` that accepts `failover_reason` receives "quota_exceeded" once the task switched tools.
+
+    `policy_check_fn(task, failover_reason)` says why that task may not launch on `task.executor` under
+    the goal policy. Without it the envelope policy is checked with the model unproven. A refusal parks
+    the task as "executor_policy_violation" without a retry or a fix round.
     """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
@@ -1854,7 +2686,10 @@ def run_unattended_loop(
             return compute_hook_set_hash(watched)
 
     get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
-    run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
+    run_id = create_loop_run(conn, envelope, now_iso=get_now_iso(), run_id=run_id)
+    repo_key = _loop_repo_key(envelope.repo_root)
+    project = envelope.project or Path(repo_key).name
+    receipt_scope = (project, repo_key, envelope.goal_id, envelope.wave_branch)
     effective_mode = failover_mode or ("explicit" if envelope.failover_executors else "derived")
 
     def _cooldown_now() -> datetime | None:
@@ -1882,6 +2717,35 @@ def run_unattended_loop(
             return {}
         return load_active_cooldowns(path=cooldown_path, now=_cooldown_now())
     breakers = CircuitBreakerTracker(conn)
+
+    def _policy_problem(candidate: LoopTaskSpec, failover_reason: str | None) -> str | None:
+        try:
+            if policy_check_fn is not None:
+                return policy_check_fn(candidate, failover_reason)
+            return check_goal_executor_policy(
+                envelope.executor_policy, candidate.executor, None, custom_harnesses=custom_harnesses,
+            )
+        except Exception as error:  # fail closed: an unprovable policy never launches
+            return f"the policy check failed: {type(error).__name__}: {error}"
+
+    def _next_executor(
+        current: LoopTaskSpec, current_exec: str, chain: Sequence[str], tried: Sequence[str],
+        cooling: Sequence[str],
+    ) -> tuple[str | None, str | None]:
+        return select_policy_permitted(
+            chain,
+            lambda remaining: select_failover_executor(
+                current_exec, remaining, tried, cooling_down=cooling,
+                custom=custom_harnesses, registry=failover_registry,
+            ),
+            lambda name: _policy_problem(replace(current, executor=name), "quota_exceeded"),
+            custom_harnesses=custom_harnesses,
+        )
+
+    def _policy_park(task_id: str, detail: str) -> str:
+        reason = f"executor_policy_violation: {detail}"[:500]
+        breakers.record_hard_trip(run_id, task_id, "executor_policy_violation", reason, get_now_iso())
+        return reason
 
     effective_quota_fn = quota_check_fn
     if effective_quota_fn is None and (
@@ -1942,18 +2806,26 @@ def run_unattended_loop(
             elapsed_active_sec += delta
         return elapsed_active_sec
 
-    def _cost_guard() -> tuple[str, str] | None:
-        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now.
-
-        An operator stop already persisted on the run (e.g. stopped_manual) takes precedence,
-        so the returned report and the stored row always agree; the cost state is still saved.
-        """
+    def _operator_stop() -> tuple[str, str] | None:
+        """A stop recorded on this run (`loop stop`) or on its goal (`goal stop`)."""
         current_row = get_loop_run(conn, run_id)
         if current_row is not None and current_row["status"] != "running":
             return (
                 str(current_row["status"]),
                 str(current_row["stop_reason"] or "stopped_manual"),
             )
+        control = goal_control_problem(conn, envelope.goal_id)
+        return ("stopped_goal", f"{control[0]}: {control[1]}") if control is not None else None
+
+    def _cost_guard() -> tuple[str, str] | None:
+        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now.
+
+        An operator stop already persisted on the run (e.g. stopped_manual) takes precedence,
+        so the returned report and the stored row always agree; the cost state is still saved.
+        """
+        operator_stop = _operator_stop()
+        if operator_stop is not None:
+            return operator_stop
         if invalid_cost_reason is not None:
             breakers.record_hard_trip(
                 run_id, "goal", "invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300], get_now_iso(),
@@ -1973,12 +2845,11 @@ def run_unattended_loop(
         return None
 
     def _check_goal_guards() -> tuple[str, str] | None:
-        current_row = get_loop_run(conn, run_id)
-        if current_row is not None and current_row["status"] != "running":
-            return (
-                str(current_row["status"]),
-                str(current_row["stop_reason"] or "stopped_manual"),
-            )
+        operator_stop = _operator_stop()
+        if operator_stop is not None:
+            return operator_stop
+        if not _refresh_wave_lease(conn, run_id, get_now_iso()):
+            return ("stopped_wave_lease_lost", f"wave_lease_lost: {envelope.wave_branch}")
         _advance_clock()
         if elapsed_active_sec >= envelope.wall_clock_sec:
             return (
@@ -2008,6 +2879,29 @@ def run_unattended_loop(
                 )
                 return ("stopped_hook_changed", "hook_set_changed")
         return None
+
+    lease_refusal = acquire_wave_lease(
+        conn, run_id=run_id, goal_id=envelope.goal_id, repo_root=repo_key,
+        wave_branch=envelope.wave_branch, now_iso=get_now_iso(),
+    )
+    operator_stop = _operator_stop()
+    if lease_refusal is not None:
+        final_status, stop_reason = "blocked_wave_lease", lease_refusal
+    elif operator_stop is not None:
+        final_status, stop_reason = operator_stop
+    else:
+        _record_wave_base(conn, envelope, repo_key, get_now_iso())
+        merged_tasks, integrity_problems = _check_wave_receipts(
+            conn, envelope, receipt_scope, run_id=run_id, now_iso=get_now_iso(),
+        )
+        if integrity_problems:
+            final_status = "failed_wave_integrity"
+            stop_reason = (
+                f"wave_integrity: {'; '.join(integrity_problems)}. Recovery: start a fresh wave/* branch with "
+                f"new task IDs, or reset {envelope.wave_branch} and clear its stale loop_task_merges rows "
+                "through an audited reset"
+            )
+    pending_ids = [] if final_status is not None else [tid for tid in pending_ids if tid not in merged_tasks]
 
     while pending_ids:
         task_id = pending_ids.pop(0)
@@ -2064,16 +2958,17 @@ def run_unattended_loop(
                 ))
                 if cooling_entry is not None:
                     # Skip a doomed launch: the family is cooling down (automatic or manual).
-                    next_exec = select_failover_executor(
-                        active_task.executor,
-                        _effective_failover_chain(active_task.executor),
-                        tried_executors,
-                        cooling_down=tuple(active_cooldowns),
-                        custom=custom_harnesses,
-                        registry=failover_registry,
+                    next_exec, policy_blocked = _next_executor(
+                        active_task, active_task.executor, _effective_failover_chain(active_task.executor),
+                        tried_executors, tuple(active_cooldowns),
                     )
                     now_iso = get_now_iso()
                     if next_exec is None:
+                        if policy_blocked is not None:
+                            task_park_reason = _policy_park(
+                                task.task_id, f"{policy_blocked} (quota_cooldown_active)",
+                            )
+                            break
                         # Parking on an active cooldown writes no new cooldown and never extends it.
                         earliest = earliest_cooldown_expiry(path=cooldown_path, now=_cooldown_now())
                         reason_text = (
@@ -2118,6 +3013,7 @@ def run_unattended_loop(
                 gate_resets: list[str] = []
                 gate_origin = active_task.executor
                 quota_parked = False
+                policy_blocked = None
                 while True:
                     try:
                         q_allowed, q_reason, q_reset = effective_quota_fn(active_task.executor)
@@ -2130,13 +3026,9 @@ def run_unattended_loop(
                     gate_reasons.append(q_reason)
                     if q_reset:
                         gate_resets.append(q_reset)
-                    next_exec = select_failover_executor(
-                        active_task.executor,
-                        _effective_failover_chain(active_task.executor),
-                        tried_executors,
-                        cooling_down=tuple(active_cooldowns),
-                        custom=custom_harnesses,
-                        registry=failover_registry,
+                    next_exec, policy_blocked = _next_executor(
+                        active_task, active_task.executor, _effective_failover_chain(active_task.executor),
+                        tried_executors, tuple(active_cooldowns),
                     )
                     if next_exec is None:
                         quota_parked = True
@@ -2150,6 +3042,11 @@ def run_unattended_loop(
                 if guard_hit is not None:
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
+                    break
+                if quota_parked and policy_blocked is not None:
+                    task_park_reason = _policy_park(
+                        task.task_id, f"{policy_blocked} (quota_cap_reached: {'; '.join(gate_reasons)[:200]})",
+                    )
                     break
                 if quota_parked:
                     now_iso = get_now_iso()
@@ -2184,8 +3081,20 @@ def run_unattended_loop(
                         created_at=now_iso,
                     )
 
+            policy_problem = _policy_problem(active_task, task_failover_reason)
+            if policy_problem is not None:
+                task_park_reason = _policy_park(task.task_id, policy_problem)
+                break
+
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0
+            if getattr(worker_fn, "records_task_authors", False) is not True:
+                # A direct caller names only the executor; the model it runs stays "auto".
+                record_task_author(
+                    conn, run_id=run_id, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                    wave_branch=envelope.wave_branch, task_id=task.task_id, round_num=round_num,
+                    harness=active_task.executor, model=None, custom=custom_harnesses, now_iso=get_now_iso(),
+                )
             if _accepts_kwarg(worker_fn, "failover_reason"):
                 worker_result = worker_fn(
                     active_task, round_num, feedback, failover_reason=task_failover_reason,
@@ -2225,6 +3134,9 @@ def run_unattended_loop(
             if cost_hit is not None:
                 final_status, stop_reason = cost_hit
                 halted_mid_task = True
+                break
+            if worker_result.get("executor_policy_violation"):
+                task_park_reason = _policy_park(task.task_id, str(worker_result["executor_policy_violation"]))
                 break
 
             exit_code = worker_result.get("exit_code")
@@ -2324,14 +3236,14 @@ def run_unattended_loop(
                             active_cooldowns = _load_cooldowns()
                         chain = _effective_failover_chain(current_exec)
                         if chain:
-                            next_exec = select_failover_executor(
-                                current_exec,
-                                chain,
-                                tried_executors,
-                                cooling_down=tuple(active_cooldowns),
-                                custom=custom_harnesses,
-                                registry=failover_registry,
+                            next_exec, policy_blocked = _next_executor(
+                                active_task, current_exec, chain, tried_executors, tuple(active_cooldowns),
                             )
+                            if next_exec is None and policy_blocked is not None:
+                                task_park_reason = _policy_park(
+                                    task.task_id, f"{policy_blocked} (quota_exceeded on {current_exec})",
+                                )
+                                break
                             if next_exec is not None:
                                 failover_feedback = (
                                     f"The previous harness '{current_exec}' hit a rate or quota "
@@ -2528,6 +3440,11 @@ def run_unattended_loop(
                     final_status, stop_reason = cost_hit
                     halted_mid_task = True
                     break
+                if critic_result.get("executor_policy_violation"):
+                    task_park_reason = _policy_park(
+                        task.task_id, str(critic_result["executor_policy_violation"]),
+                    )
+                    break
 
                 ask_findings = critic_result.get("ask_findings") or []
                 if ask_findings:
@@ -2606,10 +3523,19 @@ def run_unattended_loop(
                 raise LoopBreakerTripped(
                     f"Refused merge to forbidden target {envelope.wave_branch!r}"
                 )
+            merge_options: dict[str, Any] = {}
             if candidate is not None and _accepts_candidate(merge_fn):
-                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch, candidate=candidate)
-            else:
-                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch)
+                merge_options["candidate"] = candidate
+            if _accepts_kwarg(merge_fn, "with_receipt"):
+                merge_options["with_receipt"] = True
+            merged_ok, merge_msg, merge_meta = _normalize_merge_result(
+                merge_fn(active_task, envelope.wave_branch, **merge_options)
+            )
+            if merged_ok:
+                # First thing after the merge: a crash before this line is reconciled on restart.
+                _record_task_merge(
+                    conn, envelope, receipt_scope, task, merge_meta, run_id=run_id, now_iso=get_now_iso(),
+                )
             _advance_clock()
             if merged_ok:
                 task_merged = True
@@ -2622,7 +3548,8 @@ def run_unattended_loop(
 
         now_iso = get_now_iso()
         if task_merged:
-            merged_tasks.append(task.task_id)
+            if task.task_id not in merged_tasks:
+                merged_tasks.append(task.task_id)
             consecutive_failures = 0
             _update_loop_progress(
                 conn,
@@ -2665,7 +3592,7 @@ def run_unattended_loop(
         if current_run is not None and current_run["status"] != "running":
             final_status = str(current_run["status"])
             stop_reason = current_run.get("stop_reason")
-        elif len(merged_tasks) == len(envelope.tasks):
+        elif set(tasks_by_id).issubset(merged_tasks):
             final_status = "completed"
         elif merged_tasks:
             final_status = "completed_with_parked"

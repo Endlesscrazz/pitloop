@@ -18,7 +18,7 @@ from .harnesses import HARNESS_NAME_RE, is_canonical_harness
 from .reconciler import STATE_PRIORITY, state_snapshot_lock, write_state_atomic
 from .admission import FAILED, PUBLISHED, set_evidence_state, supersede_task_evidence
 from .schema import (
-    ALLOWED_TRANSITIONS, LEDGER_TABLES_DDL, LIFECYCLE_TO_UI_STATE, STATE_VERSION,
+    ALLOWED_TRANSITIONS, GOAL_CONTRACT_COLUMNS, LEDGER_TABLES_DDL, LIFECYCLE_TO_UI_STATE, STATE_VERSION,
     GoalSummary, LifecycleState, ManagedTask, StateSnapshot, TaskContract,
     TaskEventRecord, TaskSnapshot, admission_schema_is_current, apply_ledger_pragmas, assert_database_not_retired,
     ddl_transaction, ensure_admission_schema, ensure_runtime_bindings_schema, execute_ddl_script,
@@ -401,7 +401,10 @@ def list_goals_from_connection(
     # Legacy databases predate owner_planner and may be opened read-only or by a
     # sync path that never ran the additive migration: select NULL instead of failing.
     goal_columns = {row[1] for row in connection.execute("PRAGMA table_info(goals)")}
-    owner_select = "g.owner_planner" if "owner_planner" in goal_columns else "NULL AS owner_planner"
+    optional_select = ",\n            ".join(
+        f"g.{column}" if column in goal_columns else f"NULL AS {column}"
+        for column in ("owner_planner", *GOAL_CONTRACT_COLUMNS)
+    )
     query = f"""
         SELECT
             g.goal_id,
@@ -409,7 +412,7 @@ def list_goals_from_connection(
             g.project,
             g.wave_branch,
             g.planned_sessions,
-            {owner_select},
+            {optional_select},
             COUNT(tg.task_id) AS total_linked,
             COALESCE(SUM(CASE
                 WHEN tg.task_id IS NOT NULL AND (tg.merged_at IS NOT NULL OR t.state = 'archived')
@@ -444,6 +447,7 @@ def list_goals_from_connection(
             project=row["project"],
             wave_branch=row["wave_branch"],
             owner_planner=row["owner_planner"],
+            **{column: row[column] for column in GOAL_CONTRACT_COLUMNS},
             planned=max(planned_sessions, total_linked),
             running=int(row["running_count"] or 0),
             ready=int(row["ready_count"] or 0),
@@ -785,8 +789,13 @@ class TaskStateMachine:
                 if not ensure_task_lessons_schema(self.connection):
                     raise sqlite3.OperationalError("Cannot migrate lesson history")
                 goal_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(goals)")}
-                if "owner_planner" not in goal_columns:
-                    self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
+                for column in ("owner_planner", *GOAL_CONTRACT_COLUMNS):
+                    if column not in goal_columns:
+                        self.connection.execute(f"ALTER TABLE goals ADD COLUMN {column} TEXT")
+                # Without this an upgraded ledger never reads as current and every open locks it.
+                loop_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(loop_runs)")}
+                if "override_json" not in loop_columns:
+                    self.connection.execute("ALTER TABLE loop_runs ADD COLUMN override_json TEXT")
                 _ensure_planner_columns(self.connection)
                 task_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(tasks)")}
                 for column in _MERGE_COLUMNS:
@@ -1985,6 +1994,7 @@ class TaskStateMachine:
         wave_branch: str | None = None,
         planned_sessions: int = 0,
         owner_planner: str | None = None,
+        contract: Mapping[str, str | None] | None = None,
         publish: bool = True,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -2014,12 +2024,25 @@ class TaskStateMachine:
                 "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
                 (goal_id, clean_title, clean_project, clean_wave, planned_sessions, timestamp, timestamp, clean_owner),
             )
+            if contract is not None:
+                self._write_goal_contract(goal_id, contract)
             row = self.connection.execute(
                 "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
             ).fetchone()
         if publish:
             self.publish_state(now_iso=timestamp)
         return dict(row)
+
+    def _write_goal_contract(self, goal_id: str, contract: Mapping[str, str | None]) -> None:
+        """Replace all contract columns at once, inside the caller's write transaction."""
+        unknown = set(contract) - set(GOAL_CONTRACT_COLUMNS)
+        if unknown:
+            raise ValueError(f"Unknown goal contract columns: {', '.join(sorted(unknown))}")
+        assignments = ", ".join(f"{column} = ?" for column in GOAL_CONTRACT_COLUMNS)
+        self.connection.execute(
+            f"UPDATE goals SET {assignments} WHERE goal_id = ?",
+            (*(contract.get(column) for column in GOAL_CONTRACT_COLUMNS), goal_id),
+        )
 
     def get_goal(self, goal_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
@@ -2037,6 +2060,7 @@ class TaskStateMachine:
         planned_sessions: int | None = None,
         status: str | None = None,
         owner_planner: str | None = None,
+        contract: Mapping[str, str | None] | None = None,
         publish: bool = True,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -2071,6 +2095,8 @@ class TaskStateMachine:
                 "planned_sessions = ?, status = ?, owner_planner = ?, updated_at = ? WHERE goal_id = ?",
                 (new_title, new_project, new_wave, new_planned, new_status, new_owner, timestamp, goal_id),
             )
+            if contract is not None:
+                self._write_goal_contract(goal_id, contract)
             row = self.connection.execute(
                 "SELECT * FROM goals WHERE goal_id = ?", (goal_id,),
             ).fetchone()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest import mock
 from ocx import cli
 from ocx.contracts import build_contract
 from ocx.reconciler import read_state, reconcile_state, write_state_atomic
-from ocx.schema import GoalSummary, StateSnapshot
+from ocx.schema import LEDGER_TABLES_DDL, GoalSummary, StateSnapshot, schema_is_current
 from ocx.state_machine import (
     GoalNotFoundError, TaskNotFoundError, TaskStateMachine, list_goals_from_connection,
 )
@@ -122,6 +123,13 @@ class GoalsRollupTests(unittest.TestCase):
                     "created_at",
                     "updated_at",
                     "owner_planner",
+                    "spec_path",
+                    "spec_sha256",
+                    "result_summary",
+                    "checks_json",
+                    "limits_json",
+                    "allowed_reviewers_json",
+                    "allowed_executors_json",
                 ],
             )
 
@@ -582,6 +590,119 @@ class GoalsRollupTests(unittest.TestCase):
         ])
         self.assertEqual(code, 1)
         self.assertIn("Goal", err)
+
+
+class GoalContractStorageTests(unittest.TestCase):
+    """goal create/update --from-file: the 7 nullable contract columns beside legacy rows."""
+
+    CONTRACT = (
+        "spec_path", "spec_sha256", "result_summary", "checks_json", "limits_json",
+        "allowed_reviewers_json", "allowed_executors_json",
+    )
+    setUp = GoalsRollupTests.setUp
+    _run_cli = GoalsRollupTests._run_cli
+
+    def _goal_file(self, goal_id: str = "locked", extra: str = "", name: str = "goal.toml") -> Path:
+        path = self.root / name
+        path.write_text(
+            f'[goal]\ngoal_id = "{goal_id}"\ntitle = "Locked goal"\nproject = "repo-alpha"\n'
+            f'[limits]\nspend_cap_usd = 5.0\n{extra}\n'
+            '[[tasks]]\ntask_id = "t1"\ngoal = "Do one thing"\nallowed_paths = ["app.py"]\n'
+            'acceptance_cmd = "true"\n',
+            encoding="utf-8",
+        )
+        return path
+
+    def test_from_file_row_and_legacy_null_row_coexist(self) -> None:
+        code, _, err = self._run_cli(["goal", "create", "legacy", "--title", "Legacy", "--owner", "lead"])
+        self.assertEqual(code, 0, err)
+        path = self._goal_file(extra=(
+            '[executors]\nallowed_executors = ["codex"]\nmodels = ["standard"]\n'
+            '[reviewers]\nallowed = ["claude"]\n[result]\nsummary = "it works"\n'
+            '[[checks]]\nid = "c1"\ncmd = "true"\n'
+        ))
+        code, out, err = self._run_cli(["goal", "create", "locked", "--from-file", str(path), "--json"])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual((created["title"], created["project"], created["wave_branch"], created["planned_sessions"]),
+                         ("Locked goal", "repo-alpha", "wave/locked", 1))
+        self.assertEqual(created["spec_path"], str(path.resolve()))
+        self.assertEqual(created["spec_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(created["allowed_executors_json"]), {"executors": ["codex"], "models": ["standard"]})
+        self.assertEqual(json.loads(created["allowed_reviewers_json"]), {"reviewers": ["claude"]})
+        self.assertEqual(created["result_summary"], "it works")
+        self.assertEqual(json.loads(created["checks_json"]), [{"id": "c1", "cmd": "true"}])
+        self.assertEqual(json.loads(created["limits_json"]), {"spend_cap_usd": 5.0})
+
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            legacy = machine.get_goal("legacy")
+            assert legacy is not None
+            self.assertEqual([legacy[column] for column in self.CONTRACT], [None] * 7)
+            summaries = {g.goal_id: g.to_dict() for g in machine.list_goals()}
+        self.assertFalse(set(self.CONTRACT) & set(summaries["legacy"]))
+        self.assertEqual(summaries["locked"]["spec_sha256"], created["spec_sha256"])
+        for goal_id in ("legacy", "locked"):
+            code, out, err = self._run_cli(["goal", "status", goal_id, "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["goal_id"], goal_id)
+
+    def test_update_from_file_replaces_the_whole_contract(self) -> None:
+        first = self._goal_file(extra='[executors]\nallowed = ["codex"]\n[goal.result]\n')
+        first.write_text(
+            first.read_text(encoding="utf-8").replace("[goal]\n", '[goal]\nowner_planner = "lead"\n')
+            .replace("[goal.result]\n", ""), encoding="utf-8",
+        )
+        self.assertEqual(self._run_cli(["goal", "create", "locked", "--from-file", str(first)])[0], 0)
+        second = self._goal_file(name="second.toml")
+        code, out, err = self._run_cli(
+            ["goal", "update", "locked", "--from-file", str(second), "--status", "paused", "--json"])
+        self.assertEqual(code, 0, err)
+        updated = json.loads(out)
+        self.assertEqual(updated["status"], "paused")
+        self.assertIsNone(updated["allowed_executors_json"])
+        self.assertIsNone(updated["owner_planner"])
+        self.assertEqual(updated["spec_path"], str(second.resolve()))
+
+    def test_from_file_refusals_store_nothing(self) -> None:
+        path = self._goal_file()
+        for argv in (
+            ["goal", "create", "other-id", "--from-file", str(path)],
+            ["goal", "create", "locked", "--from-file", str(path), "--project", "elsewhere"],
+            ["goal", "create", "locked", "--from-file", str(self._goal_file(extra="[executor]\n", name="bad.toml"))],
+        ):
+            code, _, err = self._run_cli(argv)
+            self.assertEqual(code, 1, err)
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            self.assertEqual(machine.list_goals(include_done=True), [])
+        with self.assertRaises(SystemExit) as raised:
+            self._run_cli(["goal", "create", "locked", "--title", "T", "--from-file", str(path)])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_upgraded_ledger_reads_as_current_after_one_open(self) -> None:
+        with TaskStateMachine(self.db_path, self.state_path):
+            pass
+        with contextlib.closing(sqlite3.connect(self.db_path)) as previous, previous:
+            for table, column in [("goals", name) for name in self.CONTRACT] + [("loop_runs", "override_json")]:
+                previous.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        with TaskStateMachine(self.db_path, self.state_path) as machine:
+            self.assertTrue(schema_is_current(machine.connection, LEDGER_TABLES_DDL))
+
+    def test_owner_planner_era_db_gains_the_contract_columns_once(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as legacy:
+            legacy.executescript(
+                "CREATE TABLE goals (goal_id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT, wave_branch TEXT, "
+                "planned_sessions INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', "
+                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, owner_planner TEXT);"
+                "INSERT INTO goals VALUES ('old', 'Old', NULL, NULL, 1, 'active', 'now', 'now', NULL);"
+            )
+        for _ in range(2):
+            with TaskStateMachine(self.db_path, self.state_path) as machine:
+                columns = [row[1] for row in machine.connection.execute("PRAGMA table_info(goals)")]
+                old = machine.get_goal("old")
+            assert old is not None
+            for column in self.CONTRACT:
+                self.assertEqual(columns.count(column), 1)
+                self.assertIsNone(old[column])
 
 
 if __name__ == "__main__":
