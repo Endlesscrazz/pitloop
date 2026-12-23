@@ -623,9 +623,13 @@ class HooksSpec:
 
     enabled: bool = True
     rollover_enabled: bool = True
+    git_prompt_footer: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled, "rollover_enabled": self.rollover_enabled}
+        payload = {"enabled": self.enabled, "rollover_enabled": self.rollover_enabled}
+        if self.git_prompt_footer:  # emitted only when set, so default configs round-trip unchanged
+            payload["git_prompt_footer"] = True
+        return payload
 
 
 @dataclass(frozen=True)
