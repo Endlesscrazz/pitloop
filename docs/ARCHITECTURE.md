@@ -6,7 +6,8 @@ It makes no claim about a live model, account, billing plan or live planner tria
 
 ![Pitloop architecture](assets/pitloop-architecture.svg)
 
-For the full visual architecture, shipped capabilities, and planned Goal-to-Result loop diagrams, open [`architecture-overview.html`](architecture-overview.html) in a browser.
+For the interactive 5-tab architecture explorer (Overview, Architecture Inspector, Lifecycle Simulator, Capabilities Matrix, and Goal-to-Result Roadmap), open [`architecture-overview.html`](architecture-overview.html) in any browser (offline, zero external dependencies).
+For the finalized 9-packet Goal-to-Result implementation plan and validated goal file, see [`plans/goal-to-result-plan.md`](plans/goal-to-result-plan.md) and [`plans/goal-to-result.toml`](plans/goal-to-result.toml).
 For what each test proves, read [`CAPABILITIES.md`](CAPABILITIES.md). For the core and profile split, read [`PROFILES.md`](PROFILES.md).
 
 ## Four Strict Boundaries

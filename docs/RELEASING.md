@@ -25,7 +25,7 @@ Without the secret, the workflow skips the tap update.
 1. After the freeze, set `project.version` once in `pyproject.toml`. Update the stable links
    in README and the shipped section in PLAN. Merge to `main`. Both Python packages
    read installed metadata and fall back to the checkout’s project file.
-   During the freeze, preview builds and the stable tag share version 1.4.0.
+   During a release freeze, preview builds and the stable tag share the target `<version>`.
    Use `pitloop --version` on preview builds. A development checkout reports HEAD.
    The CI wheel reports its embedded revision. Git installs with direct URL metadata report the requested ref and commit.
    Other builds report a SHA-256 digest of the installation RECORD.
@@ -41,7 +41,7 @@ Without the secret, the workflow skips the tap update.
    - updates `Formula/pitloop.rb` in the tap, if the token exists.
 
 ## Render the formula by hand
-```
-python3 scripts/render_homebrew_formula.py --version 1.5.0 \
+```bash
+python3 scripts/render_homebrew_formula.py --version 1.6.0 \
   --sha256 <sha256-of-tag-tarball> --output /tmp/pitloop.rb
 ```

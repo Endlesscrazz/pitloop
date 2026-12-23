@@ -24,6 +24,8 @@ It works with any coding agent you can start from a command line. Support varies
   <img src="docs/assets/pitloop-architecture.svg" alt="Pitloop architecture" width="100%" />
 </p>
 
+For an interactive offline tour (5 tabs: Overview, Architecture Inspector, Lifecycle Simulator, Capabilities Matrix, and Goal-to-Result Roadmap — zero CDN dependencies), open [`docs/architecture-overview.html`](docs/architecture-overview.html) in any browser.
+
 ## Try it offline in 60 seconds
 
 You need Git and Python 3.11 or newer. Get the code, then run one command from the repository root.
@@ -113,13 +115,15 @@ The suite passed in clean-environment runs at the `2026-12-23` `main` snapshot (
 
 | Page | What it covers |
 |---|---|
-| [`docs/architecture-overview.html`](docs/architecture-overview.html) | Visual architecture, shipped capabilities and planned roadmap |
+| [`docs/architecture-overview.html`](docs/architecture-overview.html) | Interactive 5-tab architecture explorer, lifecycle simulator, capabilities matrix and roadmap (offline HTML) |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries, shipped layers and evidence limits |
 | [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) | What the offline tests prove per tool and operation |
 | [`docs/QUOTA-FAILOVER.md`](docs/QUOTA-FAILOVER.md) | Quota failover settings and cooldown commands |
 | [`docs/PROFILES.md`](docs/PROFILES.md) | The core and profile split, and profile files |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Upgrading from older command names |
+| [`docs/plans/goal-to-result-plan.md`](docs/plans/goal-to-result-plan.md) | Finalized Goal-to-Result autonomous loop design and [`goal-to-result.toml`](docs/plans/goal-to-result.toml) envelope |
 | [`SPEC.md`](SPEC.md) | Technical specification and invariants |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor invariants and clean-environment test commands |
 | [`docs/moonshot/README.md`](docs/moonshot/README.md) | Early design notes (historical) |
 | [`PLAN.md`](PLAN.md) · [`BACKLOG.md`](BACKLOG.md) | Shipped work, next milestones and open items |
 

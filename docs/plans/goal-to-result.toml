@@ -1,0 +1,137 @@
+# Pitloop Goal Envelope: Goal-to-Result Autonomous Loop (Opus-Reviewed Rev 3)
+# Design spec: docs/plans/goal-to-result-plan.md
+# Validate: PYTHONPATH=src python3 -B -m pitloop loop start --goal docs/plans/goal-to-result.toml --dry-run --json
+
+[goal]
+goal_id = "goal-to-result-2026-12-23"
+title = "Goal-to-Result Autonomous Loop (Changes 2, 4, 1, 3, 5)"
+project = "pitloop"
+repo_root = "."
+wave_branch = "wave/goal-to-result-2026-12-23"
+
+[limits]
+spend_cap_usd = 60.0
+wall_clock_hours = 12.0
+max_fix_rounds = 2
+max_consecutive_failures = 3
+isolation = "auto"
+
+[[tasks]]
+task_id = "g2r-c2-idempotent-restart"
+tier = 3
+depends_on = []
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons"
+goal = "Implement Change 2 plus loop control and leases per docs/plans/goal-to-result-plan.md Packet 1 (B1-B6, B14): link loop tasks to goals, enforce goal_execution_controls in loop guards/supervise, add active wave lease, store scoped loop_task_merges with author provenance and wave base_sha, reconcile crash-window wave_merge decisions, skip verified merged tasks on restart, and finalize failed_wave_integrity fail-closed."
+
+[[tasks]]
+task_id = "g2r-c4-goal-contract"
+tier = 2
+depends_on = ["g2r-c2-idempotent-restart"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/state_machine.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_goals_rollup.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goals_rollup tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons"
+goal = "Implement Change 4 per docs/plans/goal-to-result-plan.md Packet 2 (B7, BL-68): add additive nullable contract columns to goals, parse and hash goal.toml bytes once rejecting unknown keys, enforce locked-goal override rules, support generic allowed_reviewers/allowed_executors and [[checks]] capabilities, add goal create/update --from-file, verify spec_sha256 in loop start, and prove mixed-state old+new rows."
+
+[[tasks]]
+task_id = "g2r-c1a-question-store-cli"
+tier = 3
+depends_on = ["g2r-c4-goal-contract"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_questions.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_questions.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_questions"
+goal = "Implement Change 1A per docs/plans/goal-to-result-plan.md Packet 3 (B10): add loop_questions table (Python enum validation) and src/pitloop/loop_questions.py atomic store, enforce planner-role/actor guard refusing executor/critic/delegate roles with provenance, deliver via named PlannerInbox returning refusal cleanly, and add pitloop loop answer and pitloop loop questions CLI commands."
+
+[[tasks]]
+task_id = "g2r-c1b-nonblocking-qa-loop"
+tier = 3
+depends_on = ["g2r-c1a-question-store-cli"]
+allowed_paths = [
+  "src/pitloop/critic.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons tests.test_plan6_gate_review"
+goal = "Implement Change 1B per docs/plans/goal-to-result-plan.md Packet 4 (B8, B9): exclude answered ask rounds from next_effective_round, persist planner rulings across subsequent worker/critic rounds and restarts, add non-blocking awaiting_answer scheduler in loop_engine.py keeping legacy critic_ask_human when owner_planner is unset, park immediately on delivery refusal, and keep timeout off consecutive_failures."
+
+[[tasks]]
+task_id = "g2r-c5a-goal-watch-core"
+tier = 2
+depends_on = ["g2r-c4-goal-contract"]
+allowed_paths = [
+  "src/pitloop/goal_watch.py",
+  "tests/test_goal_watch.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_watch"
+goal = "Implement Change 5A (BL-62) per docs/plans/goal-to-result-plan.md Packet 5: create vendor-neutral src/pitloop/goal_watch.py porting decide() and fingerprint() (15 fire + 7 quiet cases), suppress needs_you false alarms during pending loop_questions, scope agent/driver spend strictly by task_id/session/start (never raw cwd), run short-lived subset sync_token_logs, trigger stop_goal on cap breach, and define exit code 3 for ACTION."
+
+[[tasks]]
+task_id = "g2r-c3a-goal-verifier"
+tier = 3
+depends_on = ["g2r-c1a-question-store-cli"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/verifier.py",
+  "src/pitloop/goal_verifier.py",
+  "tests/test_goal_verifier.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_verifier"
+goal = "Implement Change 3A per docs/plans/goal-to-result-plan.md Packet 6 (B11-B14, Change B): add goal_verifications table and src/pitloop/goal_verifier.py with pre-launch capability probe, provisioned ref-guarded detached wave worktree checks, zero-test guard on goal checks, exit-code unrun mapping (124-127), all-author opposite-vendor independence check, and nonce-bound strict 3-state verdict parsing."
+
+[[tasks]]
+task_id = "g2r-c3b1-loop-goal-gate"
+tier = 3
+depends_on = ["g2r-c1b-nonblocking-qa-loop", "g2r-c3a-goal-verifier"]
+allowed_paths = [
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons"
+goal = "Implement Change 3B1 per docs/plans/goal-to-result-plan.md Packet 7: wire pre-launch capability_probe_fn before worker 1 (finalizing could_not_check with 0 workers) and final goal_verify_fn after all tasks merge onto wave/*, accounting verifier cost, returning completed on pass, could_not_check (0 repairs) on unrun/missing-nonce, and failed_goal_check on fail while preserving wave/* and leaving main untouched."
+
+[[tasks]]
+task_id = "g2r-c3b2-loop-goal-repair"
+tier = 3
+depends_on = ["g2r-c3b1-loop-goal-gate"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_questions.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_loop_questions.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_loop_questions"
+goal = "Implement Change 3B2 per docs/plans/goal-to-result-plan.md Packet 8 (B15-B19, Change A): persist repair_rounds_used per wave, add pitloop loop repair <qid> --from-file <spec.json> with planner guard, construct legal goal-repair-<hash>-<n> tasks depending on all merged tasks at tier>=max(2,goal_max_tier) with hook-drift tracking and author provenance, and re-run the entire final gate before escalating on repeat fail."
+
+[[tasks]]
+task_id = "g2r-c5b-goal-watch-cli"
+tier = 2
+depends_on = ["g2r-c5a-goal-watch-core", "g2r-c3b2-loop-goal-repair"]
+allowed_paths = [
+  "src/pitloop/cli.py",
+  "tests/test_goal_watch.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_watch"
+goal = "Implement Change 5B (BL-62) per docs/plans/goal-to-result-plan.md Packet 9: wire pitloop goal watch <goal_id> in cli.py reading contract limits and active profile with CLI overrides, returning exit 0/3/1, and add end-to-end tests proving a cap breach triggers goal stop, halts a live loop worker, finalizes loop_runs, and detects newly synced JSONL token turns."
