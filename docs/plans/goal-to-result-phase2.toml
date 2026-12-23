@@ -1,0 +1,69 @@
+# Pitloop Goal Envelope — Phase 2: Non-Blocking Reviewer Q&A & Zero-Token Watchdog
+# Prerequisite: Phase 1 (g2r-phase1-contract) merged to main
+# Design spec: docs/plans/goal-to-result-plan.md (Phase 2: Packets 3-6)
+# Validate: PYTHONPATH=src python3 -B -m pitloop loop start --goal docs/plans/goal-to-result-phase2.toml --dry-run --json
+
+[goal]
+goal_id = "g2r-phase2-qa-watch"
+title = "Goal-to-Result Phase 2: Non-Blocking Reviewer Q&A & Goal Watchdog (1 + 5)"
+project = "pitloop"
+repo_root = "."
+wave_branch = "wave/g2r-phase2-qa-watch"
+
+[limits]
+spend_cap_usd = 25.0
+wall_clock_hours = 8.0
+max_fix_rounds = 2
+max_consecutive_failures = 3
+isolation = "auto"
+
+[[tasks]]
+task_id = "g2r-c1a-question-store-cli"
+tier = 3
+depends_on = []
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_questions.py",
+  "src/pitloop/cli.py",
+  "docs/migrations/v16-ocx-inventory.md",
+  "tests/test_loop_questions.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_questions tests.test_v16_m01_inventory"
+goal = "Implement Phase 2 Packet 3 per docs/plans/goal-to-result-plan.md (B10): add scoped loop_questions table (project,repo_root,goal_id,wave_branch,task_id; Python enum validation) and atomic store, enforce planner-role and explicit --actor match (never defaulting to recipient_planner) with provenance, catch DeliveryRefused and ValueError on named inbox delivery, add loop answer/questions CLI, and update inventory."
+
+[[tasks]]
+task_id = "g2r-c1b-nonblocking-qa-loop"
+tier = 3
+depends_on = ["g2r-c1a-question-store-cli"]
+allowed_paths = [
+  "src/pitloop/critic.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons tests.test_plan6_gate_review"
+goal = "Implement Phase 2 Packet 4 per docs/plans/goal-to-result-plan.md (B8, B9): lift Phase 1 guard on owner_planner/question_timeout_sec, exclude answered asks from next_effective_round and next_governed_round, inject durable scoped rulings into worker and critic on later rounds/restarts, add non-blocking awaiting_answer scheduler (fast-park on delivery refusal, timeout off consecutive_failures, legacy critic_ask_human preserved)."
+
+[[tasks]]
+task_id = "g2r-c5a-goal-watch-core"
+tier = 2
+depends_on = []
+allowed_paths = [
+  "src/pitloop/goal_watch.py",
+  "tests/test_goal_watch.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_watch"
+goal = "Implement Phase 2 Packet 5 (BL-62 + BL-68) per docs/plans/goal-to-result-plan.md: create vendor-neutral src/pitloop/goal_watch.py porting decide() and fingerprint() (15 fire + 7 quiet), suppress needs_you alerts during pending loop_questions, enforce allowed_reviewers and allowed_executors/models, scope spend by task_id/session/start (never raw cwd), run bounded max_age_days=1.0 subset sync_token_logs, stop_goal on cap breach, exit 3 on ACTION."
+
+[[tasks]]
+task_id = "g2r-c5b-goal-watch-cli"
+tier = 2
+depends_on = ["g2r-c5a-goal-watch-core", "g2r-c1b-nonblocking-qa-loop"]
+allowed_paths = [
+  "src/pitloop/cli.py",
+  "docs/migrations/v16-ocx-inventory.md",
+  "tests/test_goal_watch.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_watch tests.test_v16_m01_inventory"
+goal = "Implement Phase 2 Packet 6 (BL-62) per docs/plans/goal-to-result-plan.md: lift Phase 1 guard on agents_cap_usd/driver_cap_usd, wire pitloop goal watch <goal_id> with exit 0/3/1, update docs/migrations/v16-ocx-inventory.md for goal_watch module and CLI, and prove live cap breach calls goal stop, halts running worker (B1), finalizes loop_runs, suppresses pending-question alarms, and detects synced JSONL turns."

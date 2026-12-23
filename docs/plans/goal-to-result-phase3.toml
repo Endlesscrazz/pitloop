@@ -1,0 +1,61 @@
+# Pitloop Goal Envelope — Phase 3: Pre-Launch Probe, 3-State Final Gate & Bounded Repair
+# Prerequisite: Phase 1 + Phase 2 merged to main
+# Design spec: docs/plans/goal-to-result-plan.md (Phase 3: Packets 7-9)
+# Validate: PYTHONPATH=src python3 -B -m pitloop loop start --goal docs/plans/goal-to-result-phase3.toml --dry-run --json
+
+[goal]
+goal_id = "g2r-phase3-goal-gate"
+title = "Goal-to-Result Phase 3: Pre-Probe, 3-State Final Gate & Bounded Repair (3)"
+project = "pitloop"
+repo_root = "."
+wave_branch = "wave/g2r-phase3-goal-gate"
+
+[limits]
+spend_cap_usd = 25.0
+wall_clock_hours = 8.0
+max_fix_rounds = 2
+max_consecutive_failures = 3
+isolation = "auto"
+
+[[tasks]]
+task_id = "g2r-c3a-goal-verifier"
+tier = 3
+depends_on = []
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/verifier.py",
+  "src/pitloop/goal_verifier.py",
+  "docs/migrations/v16-ocx-inventory.md",
+  "tests/test_goal_verifier.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goal_verifier tests.test_v16_m01_inventory"
+goal = "Implement Phase 3 Packet 7 per docs/plans/goal-to-result-plan.md (B11-B14, Change B): add goal_verifications table and src/pitloop/goal_verifier.py with pre-launch capability probe, provisioned ref-guarded detached wave checks, zero-test and exit 124-127 mapping to could_not_check, all-author (loop_task_authors) opposite-vendor independence, nonce-bound verdict parser (with full-prompt echo test), and update inventory."
+
+[[tasks]]
+task_id = "g2r-c3b1-loop-goal-gate"
+tier = 3
+depends_on = ["g2r-c3a-goal-verifier"]
+allowed_paths = [
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons"
+goal = "Implement Phase 3 Packet 8 per docs/plans/goal-to-result-plan.md: lift Phase 1 fail-closed guard on [[checks]] and result, wire pre-launch capability_probe_fn before worker 1 (finalizing could_not_check with 0 workers) and final goal_verify_fn after all envelope tasks merge onto wave/*, checking all loop_task_authors, accounting verifier cost, returning completed/could_not_check/failed_goal_check while preserving wave/*."
+
+[[tasks]]
+task_id = "g2r-c3b2-loop-goal-repair"
+tier = 3
+depends_on = ["g2r-c3b1-loop-goal-gate"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_questions.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "docs/migrations/v16-ocx-inventory.md",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_loop_questions.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_loop_questions tests.test_v16_m01_inventory"
+goal = "Implement Phase 3 Packet 9 per docs/plans/goal-to-result-plan.md (B15-B19, BL-68, Change A): add loop_goal_repairs persisting repair specs/hashes/counter (increment before spawn, resume on crash, pre-flight validates repair receipts), add pitloop loop repair --from-file with planner guard, construct legal goal-repair-<hash>-<n> from wave tip at tier>=max(2,goal_max_tier) with shared allowlist and hook tracking, re-run full gate, and update inventory."

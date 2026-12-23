@@ -1,0 +1,48 @@
+# Pitloop Goal Envelope — Phase 1: Idempotent Restart, Loop Control & Unified Goal Contract
+# Design spec: docs/plans/goal-to-result-plan.md (Phase 1: Packets 1-2)
+# Validate: PYTHONPATH=src python3 -B -m pitloop loop start --goal docs/plans/goal-to-result-phase1.toml --dry-run --json
+
+[goal]
+goal_id = "g2r-phase1-contract"
+title = "Goal-to-Result Phase 1: Idempotent Restart, Loop Control & Goal Contract (2 -> 4)"
+project = "pitloop"
+repo_root = "."
+wave_branch = "wave/g2r-phase1-contract"
+
+[limits]
+spend_cap_usd = 20.0
+wall_clock_hours = 6.0
+max_fix_rounds = 2
+max_consecutive_failures = 3
+isolation = "auto"
+
+[[tasks]]
+task_id = "g2r-c2-idempotent-restart"
+tier = 3
+depends_on = []
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons tests.test_loop_quota_failover tests.test_v161_loop_failover_alignment tests.test_v16_cp03_cp04_state_reliability"
+goal = "Implement Phase 1 Packet 1 per docs/plans/goal-to-result-plan.md: link loop tasks on create and reuse (refuse cross-goal relink), enforce goal_execution_controls across guards/supervise/critic, add (repo_root,wave_branch) PID+start_time lease, log append-only loop_task_authors before spawn, store scoped loop_task_merges + wave base_sha before hook baseline, reconcile crash-window wave_merge with contract check, and finalize failed_wave_integrity fail-closed."
+
+[[tasks]]
+task_id = "g2r-c4-goal-contract"
+tier = 2
+depends_on = ["g2r-c2-idempotent-restart"]
+allowed_paths = [
+  "src/pitloop/schema.py",
+  "src/pitloop/state_machine.py",
+  "src/pitloop/loop_engine.py",
+  "src/pitloop/cli.py",
+  "docs/migrations/v16-ocx-inventory.md",
+  "tests/test_goals_rollup.py",
+  "tests/test_loop_cli_e2e.py",
+  "tests/test_plan6_loop_and_lessons.py",
+]
+acceptance_cmd = "python3 -B -m unittest tests.test_goals_rollup tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons tests.test_loop_quota_failover tests.test_v161_loop_failover_alignment tests.test_v16_cp03_cp04_state_reliability tests.test_v16_m01_inventory"
+goal = "Implement Phase 1 Packet 2 per docs/plans/goal-to-result-plan.md (B7, BL-68): add additive nullable goals contract columns, single-read hash+parse rejecting unknown root/section keys, enforce locked-goal overrides (incl. failover/watchdog/hook), enforce shared executor/model/reviewer allowlist across run/loop/failover/autofix (typed park, BL-45, empty-list refuse), refuse [[checks]]/result/Phase-2-3 fields on --execute until active, and update inventory."
