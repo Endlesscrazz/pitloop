@@ -21,6 +21,7 @@ from pitloop.goal_watch import (
 from pitloop.herdr import HerdrObservation
 from pitloop.insights import _weighted_cost_usd
 from pitloop.loop_engine import record_task_author
+from pitloop.loop_questions import answer_question, create_question
 from pitloop.schema import HerdrAgent
 from pitloop.state_machine import TaskStateMachine
 from tests._isolation import IsolatedTestCase
@@ -29,11 +30,6 @@ T0 = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
 MILLION = 1_000_000
 ALLOW_EXECUTORS = json.dumps({"executors": ["codex"], "models": ["fixture-good"]})
 ALLOW_REVIEWERS = json.dumps({"reviewers": ["claude"], "models": ["fixture-good"]})
-# The shape the pending-question store is planned to have; only the read columns matter here.
-QUESTIONS_DDL = (
-    "CREATE TABLE loop_questions (question_id TEXT PRIMARY KEY, project TEXT, goal_id TEXT, "
-    "task_id TEXT, status TEXT, expires_at TEXT)"
-)
 
 
 def iso(epoch: float) -> str:
@@ -219,6 +215,19 @@ class LedgerCase(IsolatedTestCase):
                 wave_branch="wave/demo", task_id=task_id, round_num=1, harness=harness, model=model,
             )
 
+    def ask(self, question_id: str, *, expires: float, project: str = "demo", goal_id: str = "g1") -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            create_question(
+                conn, question_id=question_id, run_id="run-1", project=project, repo_root=self.root,
+                goal_id=goal_id, wave_branch="wave/demo", task_id="t1", round_num=1, kind="critic_ask",
+                recipient_planner="fixture-planner", question={"summary": "Which option?"},
+                expires_at=iso(expires), now_iso=iso(T0),
+            )
+
+    def answer(self, question_id: str) -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            answer_question(conn, question_id, "the first one", actor="fixture-planner", env={}, now_iso=iso(T0))
+
     def snapshot(self, config: WatchConfig | None = None, **extra) -> Snapshot:
         extra.setdefault("now", self.clock.now)
         return collect_goal_snapshot(self.db, "g1", config or WatchConfig(), **extra)
@@ -238,22 +247,30 @@ class SnapshotTests(LedgerCase):
     def test_pending_question_row_suppresses_then_releases_needs_you(self) -> None:
         self.move("t1", "needs_you")
         config = WatchConfig()
-        # No loop_questions table yet: the plain 600s alarm.
-        self.assertEqual(decide(self.snapshot(config, now=T0 + 700), config), ["needs_you for 11 min: t1"])
-        self.sql(QUESTIONS_DDL)
-        self.sql("INSERT INTO loop_questions VALUES ('q1', 'demo', 'g1', 't1', 'pending', ?)", iso(T0 + 1800))
+        self.ask("q1", expires=T0 + 1800)
         self.assertEqual(decide(self.snapshot(config, now=T0 + 1799), config), [])
         self.assertEqual(decide(self.snapshot(config, now=T0 + 1800), config), ["needs_you for 30 min: t1"])
 
+    def test_ledger_without_the_questions_table_keeps_the_plain_alarm(self) -> None:
+        self.move("t1", "needs_you")
+        self.sql("DROP TABLE loop_questions")  # a ledger written before the question store
+        self.assertEqual(decide(self.snapshot(now=T0 + 700), WatchConfig()), ["needs_you for 11 min: t1"])
+
     def test_answered_or_foreign_questions_do_not_suppress(self) -> None:
         self.move("t1", "needs_you")
-        self.sql(QUESTIONS_DDL)
-        for question, project, goal, status in (
-            ("q1", "demo", "g1", "answered"), ("q2", "demo", "g2", "pending"), ("q3", "elsewhere", "g1", "pending"),
-        ):
-            self.sql("INSERT INTO loop_questions VALUES (?, ?, ?, 't1', ?, ?)",
-                     question, project, goal, status, iso(T0 + 9999))
-        self.assertEqual(len(decide(self.snapshot(now=T0 + 700), WatchConfig())), 1)
+        self.ask("q1", expires=T0 + 9999)
+        self.answer("q1")
+        self.ask("q2", expires=T0 + 9999, goal_id="g2")
+        self.ask("q3", expires=T0 + 9999, project="elsewhere")
+        self.assertEqual(decide(self.snapshot(now=T0 + 700), WatchConfig()), ["needs_you for 11 min: t1"])
+
+    def test_non_finite_expiry_never_silences_the_alarm(self) -> None:
+        self.move("t1", "needs_you")
+        self.ask("q1", expires=T0 + 9999)
+        for expires in ("inf", "nan"):
+            with self.subTest(expires):
+                self.sql("UPDATE loop_questions SET expires_at = ?", expires)
+                self.assertEqual(decide(self.snapshot(now=T0 + 700), WatchConfig()), ["needs_you for 11 min: t1"])
 
     def test_age_counts_from_the_last_state_change(self) -> None:
         self.move("t1", "verifying", T0 + 100)
@@ -469,6 +486,7 @@ class WatchLoopTests(LedgerCase):
             ("zero interval", WatchConfig(interval_sec=0), {}),
             ("negative cap", WatchConfig(agents_cap_usd=-1), {}),
             ("bad start", WatchConfig(start="yesterday"), {}),
+            ("infinite start", WatchConfig(start="inf"), {}),
         ):
             with self.subTest(name):
                 result = self.watch(config, **extra)

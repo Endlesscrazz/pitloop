@@ -293,13 +293,14 @@ def decide(snapshot: Snapshot, config: WatchConfig) -> list[str]:
 
 
 def _epoch(value: Any) -> float | None:
-    """Epoch seconds from a number or an ISO timestamp (no zone means UTC); None if neither."""
+    """Finite epoch seconds from a number or an ISO timestamp (no zone means UTC); else None."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        return float(value) if math.isfinite(value) else None
     if not isinstance(value, str) or not value.strip():
         return None
     with contextlib.suppress(ValueError):
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     try:
         moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
