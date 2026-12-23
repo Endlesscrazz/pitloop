@@ -672,9 +672,9 @@ def _strip_inert_quoted_heredocs(command: str) -> str:
 _MAX_SECRET_DEPTH = 4
 _RAW_BACKTICK = re.compile(r"\x60\s*(?:op\s+(?:read|item\s+get|signin)|az\s+keyvault\s+secret"
                            r"|gcloud\s+secrets\s+versions\s+access)")
-# A leading VAR=$(cli ...) in a line that cannot be tokenized; it is a capture unless the line pipes or redirects.
-_LOOSE_CAPTURE = re.compile(r"\s*(?:(?:export|local|readonly|declare|typeset)\s+)?[A-Za-z_]\w*=\"?\$\(\s*"
-                            r"(?:op|az|gcloud)\s[^()|<>]*\)(?=[^|<>]*$)")
+# A line that cannot be tokenized but holds only VAR=$(cli ...), which is a capture.
+_LOOSE_CAPTURE = re.compile(r"^\s*(?:(?:export|local|readonly|declare|typeset)\s+)?[A-Za-z_]\w*=\"?\$\(\s*"
+                            r"(?:op|az|gcloud)\s[^()|<>]*\)(?=\"?\s*$)")
 # A backslash-newline joins two lines, but not at the end of a comment.
 _CONTINUED = re.compile(r"(?m)^([^#\n]*?(?<!\\)(?:\\\\)*)\\\n")
 
@@ -694,7 +694,7 @@ def _loose_segs(command: str) -> list[_Seg]:
             words, redirects = _command_first(re.sub(r"([<>])", r" \1 ", line).split())
             # Prose often ends with the word env; only a leading one is a command.
             found.extend(s for s in _candidates(words + redirects, _Seg([]))[0]
-                         if s.tokens[:1] != ["env"] or words[0] == "env")
+                         if s.tokens[:1] != ["env"] or words[:1] == ["env"])
     return found
 
 
