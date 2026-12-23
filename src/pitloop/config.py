@@ -553,7 +553,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged["defaults"].setdefault("failover_executors", [])
     merged["defaults"].setdefault("failover_cooldown_sec", 1800)
     merged.setdefault("override", {"exclude_paths": []})
-    merged.setdefault("hooks", HooksSpec().to_dict())
+    # to_dict() omits the off-by-default footer flag; name it so the key is accepted and type-checked.
+    merged.setdefault("hooks", {**HooksSpec().to_dict(), "git_prompt_footer": False})
     merged.setdefault("mcp", McpSpec().to_dict())
     merged.setdefault("routing", {
         "allowed_subagent_families": [],
