@@ -72,20 +72,23 @@ g2r-c2-idempotent-restart (Change 2 + Loop Control/Lease, Tier 3, M)
 
 ---
 
-### Packet 2 — `g2r-c4-goal-contract` (Change 4, Tier 2, M)
+### Packet 2 — `g2r-c4-goal-contract` (Change 4 + `BL-68`, Tier 2, M)
 - **Depends on:** `g2r-c2-idempotent-restart`
 - **Allowed paths:** `src/pitloop/schema.py`, `src/pitloop/state_machine.py`, `src/pitloop/loop_engine.py`, `src/pitloop/cli.py`, `tests/test_goals_rollup.py`, `tests/test_loop_cli_e2e.py`, `tests/test_plan6_loop_and_lessons.py`
-- **Design (resolves `B7`, `BL-68` optional policy hook):**
+- **Design (resolves `B7` and folds `BL-68` executor/model allowlist):**
   1. **Additive nullable columns on `goals`:** `spec_path`, `spec_sha256`, `result_summary`, `checks_json`, `limits_json`, `allowed_reviewers_json`, `allowed_executors_json` (idempotent `ALTER TABLE` under `ddl_transaction`).
   2. **Single-read strict TOML parser (`B7`):**
      - Read goal file bytes ONCE (`raw_bytes = path.read_bytes()`), compute `sha256(raw_bytes)`, and parse `tomllib.loads(raw_bytes.decode("utf-8"))` from the exact same bytes (eliminating TOCTOU drift between hash and parse).
-     - Reject unknown keys in `[goal]`, `[limits]`, `[reviewers]`, `[[checks]]`, and `[[tasks]]` fail-closed (`EnvelopeValidationError`) so typos in limits or checks never fail open.
+     - Reject unknown keys in `[goal]`, `[limits]`, `[reviewers]`, `[executors]`, `[[checks]]`, and `[[tasks]]` fail-closed (`EnvelopeValidationError`) so typos in limits, allowlists, or checks never fail open.
      - Enforce CLI override policy on locked goals: if a registered goal has a non-null `spec_sha256`, CLI limit overrides (`--spend`, `--hours`, `--max-session-pct`, `--max-weekly-pct`) may only tighten caps (or are refused unless `--allow-override` is recorded in `loop_runs` metadata — never silently widen a locked goal's caps!).
-  3. **Additive schema fields:** `[goal]` (`owner_planner`, `result`), `[limits]` (`question_timeout_sec` default `1800.0`, must be `< wall_clock_sec`; `max_goal_repair_rounds` default `1`; `max_qa_rounds_per_task` default `2`; `agents_cap_usd`; `driver_cap_usd`), `[reviewers]` (`policy = "opposite_vendor"`, generic `allowed = [...]`), optional `[executors]` (`allowed_executors`, `allowed_models` for `BL-68`), and `[[checks]]` (`id`, `cmd`, `timeout_sec`, `capabilities` in `{"db","local_server","browser","output_dir","headless_exec"}`, `probe_cmd`).
-  4. **CLI:** `pitloop goal create [goal_id] --from-file <path>`, `pitloop goal update <goal_id> --from-file <path>`, and fail-closed `spec_sha256` verification in `pitloop loop start --goal <path>`. Preserve legacy `goal create <id> --title ...` and unregistered `goal.toml` runs.
+  3. **Additive schema fields:** `[goal]` (`owner_planner`, `result`), `[limits]` (`question_timeout_sec` default `1800.0`, must be `< wall_clock_sec`; `max_goal_repair_rounds` default `1`; `max_qa_rounds_per_task` default `2`; `agents_cap_usd`; `driver_cap_usd`), `[reviewers]` (`policy = "opposite_vendor"`, generic `allowed = [...]`), `[executors]` (`allowed_executors = [...]`, `allowed_models = [...]` — `BL-68`, zero hardcoded defaults), and `[[checks]]` (`id`, `cmd`, `timeout_sec`, `capabilities` in `{"db","local_server","browser","output_dir","headless_exec"}`, `probe_cmd`).
+  4. **Fail-closed executor/model enforcement (`BL-68`):**
+     - Enforce `allowed_executors` and `allowed_models` in `pitloop run` (for any task linked to a goal), `pitloop loop start`, `loop` `worker_fn`, and quota failover chain filtering so automatic routing or failover NEVER spawns an unapproved harness or model.
+     - Refuse fail-closed before worker spawn whenever the resolved `(executor, model)` violates the goal's configured allowlist.
+  5. **CLI:** `pitloop goal create [goal_id] --from-file <path>`, `pitloop goal update <goal_id> --from-file <path>`, and fail-closed `spec_sha256` verification in `pitloop loop start --goal <path>`. Preserve legacy `goal create <id> --title ...` and unregistered `goal.toml` runs.
 - **Acceptance command:**
   `python3 -B -m unittest tests.test_goals_rollup tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons`
-- **Named negative tests:** mixed-state old NULL row + new `--from-file` row across `list_goals`/`goal status`/`loop start`; 1-byte drift refused; unknown TOML key rejected; widening CLI override on locked goal refused; `question_timeout_sec >= wall_clock_sec` rejected.
+- **Named negative tests:** mixed-state old NULL row + new `--from-file` row across `list_goals`/`goal status`/`loop start`; 1-byte drift refused; unknown TOML key rejected; widening CLI override on locked goal refused; `question_timeout_sec >= wall_clock_sec` rejected; disallowed executor or disallowed model refused fail-closed in `run`, `loop`, and quota failover (`BL-68`).
 
 ---
 
@@ -191,6 +194,7 @@ g2r-c2-idempotent-restart (Change 2 + Loop Control/Lease, Tier 3, M)
      - Sets `depends_on = tuple(merged_tasks)` so `_cut_or_reuse` (`cli.py:9739-9740`) cuts from the current wave tip (`B16`).
      - Registers the repair worktree in `_task_worktrees()` so hook-drift watching covers the repair session too (`B16`).
      - Enforces repair tier floor: `tier = max(2, max(t.tier for t in envelope.tasks))` so a repair NEVER skips the opposite-vendor critic (`B17`).
+     - Enforces the goal's `allowed_executors` / `allowed_models` allowlist (`BL-68`) on repair task submission and execution so repair rounds never fall back to `"auto"` or an unapproved model.
      - Records the repair author in `loop_task_merges` so the re-run final gate checks independence against the repair author too (`B14`).
   4. **Full re-check loop (Change A):** after the repair merges through Stage 1 verify + Stage 2 critic + wave merge, re-run the **entire** final goal check gate (`deterministic checks + opposite-vendor verifier`). A second `fail` (or an accumulated-check conflict, `B19`) stops with `failed_goal_check`, keeps `wave_branch` intact (`main` untouched), and escalates to the user.
 - **Acceptance command:**

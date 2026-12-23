@@ -44,7 +44,7 @@ allowed_paths = [
   "tests/test_plan6_loop_and_lessons.py",
 ]
 acceptance_cmd = "python3 -B -m unittest tests.test_goals_rollup tests.test_loop_cli_e2e tests.test_plan6_loop_and_lessons"
-goal = "Implement Change 4 per docs/plans/goal-to-result-plan.md Packet 2 (B7, BL-68): add additive nullable contract columns to goals, parse and hash goal.toml bytes once rejecting unknown keys, enforce locked-goal override rules, support generic allowed_reviewers/allowed_executors and [[checks]] capabilities, add goal create/update --from-file, verify spec_sha256 in loop start, and prove mixed-state old+new rows."
+goal = "Implement Change 4 + BL-68 per docs/plans/goal-to-result-plan.md Packet 2 (B7): add additive nullable contract columns to goals (incl. allowed_executors_json), parse and hash goal.toml bytes once rejecting unknown keys, enforce locked-goal override rules, enforce allowed_executors/allowed_models fail-closed in run, loop, and failover, add goal create/update --from-file, verify spec_sha256, and test mixed-state rows."
 
 [[tasks]]
 task_id = "g2r-c1a-question-store-cli"
@@ -82,7 +82,7 @@ allowed_paths = [
   "tests/test_goal_watch.py",
 ]
 acceptance_cmd = "python3 -B -m unittest tests.test_goal_watch"
-goal = "Implement Change 5A (BL-62) per docs/plans/goal-to-result-plan.md Packet 5: create vendor-neutral src/pitloop/goal_watch.py porting decide() and fingerprint() (15 fire + 7 quiet cases), suppress needs_you false alarms during pending loop_questions, scope agent/driver spend strictly by task_id/session/start (never raw cwd), run short-lived subset sync_token_logs, trigger stop_goal on cap breach, and define exit code 3 for ACTION."
+goal = "Implement Change 5A (BL-62 + BL-68) per docs/plans/goal-to-result-plan.md Packet 5: create vendor-neutral src/pitloop/goal_watch.py porting decide() and fingerprint() (15 fire + 7 quiet), suppress needs_you alerts during pending loop_questions, enforce allowed_reviewers and allowed_executors/models, scope spend strictly by task_id/session/start (never raw cwd), run short-lived subset sync_token_logs, stop_goal on cap breach, exit 3 on ACTION."
 
 [[tasks]]
 task_id = "g2r-c3a-goal-verifier"
@@ -123,7 +123,7 @@ allowed_paths = [
   "tests/test_loop_questions.py",
 ]
 acceptance_cmd = "python3 -B -m unittest tests.test_loop_cli_e2e tests.test_loop_questions"
-goal = "Implement Change 3B2 per docs/plans/goal-to-result-plan.md Packet 8 (B15-B19, Change A): persist repair_rounds_used per wave, add pitloop loop repair <qid> --from-file <spec.json> with planner guard, construct legal goal-repair-<hash>-<n> tasks depending on all merged tasks at tier>=max(2,goal_max_tier) with hook-drift tracking and author provenance, and re-run the entire final gate before escalating on repeat fail."
+goal = "Implement Change 3B2 per docs/plans/goal-to-result-plan.md Packet 8 (B15-B19, BL-68, Change A): persist repair_rounds_used per wave, add pitloop loop repair <qid> --from-file <spec.json> with planner guard, construct legal goal-repair-<hash>-<n> tasks from wave tip at tier>=max(2,goal_max_tier) enforcing allowed_executors/models and hook-drift tracking, record repair author, and re-run the entire final gate."
 
 [[tasks]]
 task_id = "g2r-c5b-goal-watch-cli"

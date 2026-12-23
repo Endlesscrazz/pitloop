@@ -124,7 +124,7 @@ See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility
 Turns `pitloop loop` from a task-by-task runner into a verified goal-to-result workflow while keeping `main` human-merged and every setting vendor-neutral. Build order: **`2 -> 4 -> 1 -> 3 -> 5`** (with `5` able to run in parallel with `1` and `3` once `4` lands):
 
 1. **Change 2 — Idempotent Restart:** Skip tasks already merged onto `wave/*`, requiring both a recorded merge receipt and git ancestry proof (fail closed on missing commits or drifted task specs).
-2. **Change 4 — Unified Goal Contract (`pitloop goal create --from-file`):** Store one hashed goal file (`spec_sha256`, `result`, `checks`, `limits` including `max_goal_repair_rounds`, and generic `allowed_reviewers`). `pitloop loop start` refuses silent file drift.
+2. **Change 4 — Unified Goal Contract (`pitloop goal create --from-file`, `BL-68`):** Store one hashed goal file (`spec_sha256`, `result`, `checks`, `limits` including `max_goal_repair_rounds`, generic `allowed_reviewers`, and enforced `allowed_executors`/`allowed_models` across `run`, `loop`, failover, and repair). `pitloop loop start` refuses silent file drift.
 3. **Change 1 — Non-Blocking Reviewer Q&A:** Route reviewer `ask` findings to `owner_planner` through the durable inbox (`loop_questions`, `pitloop loop answer`) while unblocked tasks continue running. Timeout parks only the blocked task and its dependents (`completed_with_parked`).
 4. **Change 3 — Pre-Launch Capability Probe, Three-State Final Goal Gate & Bounded Planner Repair:**
    - Probe declared checker capabilities (DB, local server, browser, output directory, headless permissions) before launching the first worker.
