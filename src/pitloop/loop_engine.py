@@ -26,6 +26,7 @@ from typing import Any
 import uuid
 
 from .dag import _task_walls_overlap
+from .harnesses import build_registry, resolve_harness_spec, resolve_model_for_harness
 from .failover_cooldown import (
     DEFAULT_FAILOVER_COOLDOWN_SEC,
     cooldown_family_for_harness,
@@ -142,6 +143,288 @@ class LoopBreakerTripped(RuntimeError):
         self.scope_key = scope_key
 
 
+# --- goal.toml contract keys (strict: an unknown key is a typo that would silently drop a rule) ---
+
+_GOAL_IDENTITY_KEYS = frozenset({
+    "goal_id", "id", "title", "project", "repo_root", "repo", "wave_branch", "owner_planner",
+})
+_GOAL_LIMIT_KEYS = frozenset({
+    "spend_cap_usd", "wall_clock_hours", "wall_clock_sec", "max_fix_rounds", "max_consecutive_failures",
+    "isolation", "critic_profile", "failover_executors", "worker_watchdog_sec", "max_session_pct",
+    "max_weekly_pct", "hook_paths", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd",
+})
+_GOAL_PICK_KEYS = _GOAL_IDENTITY_KEYS | _GOAL_LIMIT_KEYS
+_GOAL_SECTION_KEYS: dict[str, frozenset[str]] = {
+    "goal": _GOAL_PICK_KEYS | {"result", "result_summary"},
+    "limits": _GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"},
+    "executors": frozenset({"allowed", "allowed_executors", "allowed_models", "models", "require_explicit_model"}),
+    "reviewers": frozenset({"allowed", "allowed_reviewers", "allowed_models", "models"}),
+    "result": frozenset({"summary", "description"}),
+}
+_GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
+    "checks": frozenset({
+        "id", "name", "cmd", "command", "timeout_sec", "capabilities", "requires", "probe_cmd", "description",
+    }),
+    "tasks": frozenset({
+        "task_id", "id", "goal", "allowed_paths", "allow", "acceptance_cmd", "acceptance", "depends_on",
+        "tier", "fast_acceptance_cmd", "fast_acceptance", "executor", "model",
+    }),
+}
+_GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
+# Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
+_DEFERRED_GOAL_KEYS = ("owner_planner", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd")
+
+
+@dataclass(frozen=True)
+class GoalFile:
+    """One read of a goal.toml: the parsed tables and the hash of exactly those bytes."""
+
+    path: Path
+    raw: dict[str, Any]
+    spec_sha256: str
+
+
+def _validate_goal_keys(raw: Mapping[str, Any]) -> None:
+    problems: list[str] = []
+
+    def _unknown(label: str, table: Mapping[str, Any], allowed: frozenset[str]) -> None:
+        extra = sorted(set(table) - allowed)
+        if extra:
+            problems.append(f"{label}: {', '.join(extra)}")
+
+    _unknown("root", raw, _GOAL_ROOT_KEYS)
+    for name, allowed in _GOAL_SECTION_KEYS.items():
+        if name not in raw:
+            continue
+        section = raw[name]
+        if isinstance(section, dict):
+            _unknown(f"[{name}]", section, allowed)
+        elif name != "result":  # a top-level `result` may also be a plain string
+            problems.append(f"[{name}] must be a table")
+    for name, allowed in _GOAL_ARRAY_KEYS.items():
+        if name not in raw:
+            continue
+        entries = raw[name]
+        if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+            problems.append(f"[[{name}]] must be an array of tables")
+            continue
+        for item in entries:
+            _unknown(f"[[{name}]]", item, allowed)
+    if problems:
+        raise EnvelopeValidationError(f"goal.toml has unknown or invalid keys: {'; '.join(problems)}")
+
+
+def read_goal_file(path: Path) -> GoalFile:
+    """Read a goal.toml ONCE, so the hash and the parsed rules can never come from different bytes."""
+    path = Path(path)
+    raw_bytes = path.read_bytes()
+    try:
+        raw = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise EnvelopeValidationError(f"Cannot parse goal file {path}: {error}") from error
+    _validate_goal_keys(raw)
+    return GoalFile(path=path, raw=raw, spec_sha256=hashlib.sha256(raw_bytes).hexdigest())
+
+
+def _parse_policy_section(raw: Mapping[str, Any], section: str, list_key: str) -> dict[str, Any] | None:
+    """[executors] / [reviewers] as {list_key: [...], "models": [...]}; an undeclared key is left out."""
+    table = raw.get(section) or {}
+    policy: dict[str, Any] = {}
+    for target, aliases in ((list_key, ("allowed", f"allowed_{list_key}")), ("models", ("allowed_models", "models"))):
+        declared = [key for key in aliases if key in table]
+        if len(declared) > 1:
+            raise EnvelopeValidationError(f"[{section}] declares both {' and '.join(declared)}; keep one")
+        if not declared:
+            continue
+        value = table[declared[0]]
+        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise EnvelopeValidationError(
+                f"[{section}] {declared[0]} must be a list of non-empty strings, got {value!r}"
+            )
+        # An empty list is kept: it allows nothing, so every launch under it is refused.
+        policy[target] = [item.strip() for item in value]
+    if "require_explicit_model" in table:
+        flag = table["require_explicit_model"]
+        if not isinstance(flag, bool):
+            raise EnvelopeValidationError(f"[{section}] require_explicit_model must be true or false, got {flag!r}")
+        if flag:
+            policy["require_explicit_model"] = True
+    return policy or None
+
+
+def _declared_deferred_fields(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    sections = [raw.get("goal") or {}, raw.get("limits") or {}, raw]
+    found: list[str] = []
+    if raw.get("checks"):
+        found.append("[[checks]]")
+    goal_section = raw.get("goal") or {}
+    if any(value not in (None, "", {}, []) for value in (
+        raw.get("result"), goal_section.get("result"), goal_section.get("result_summary"),
+    )):
+        found.append("result")
+    found.extend(
+        key for key in _DEFERRED_GOAL_KEYS
+        if any(section.get(key) not in (None, "") for section in sections)
+    )
+    return tuple(found)
+
+
+# --- executor / model / reviewer policy (one rule for every spawn path) ---
+
+
+def _harness_identity(name: str, registry: Mapping[str, Any]) -> tuple[str, str | None]:
+    """(canonical harness, pinned alias model) for a name; an unregistered name is itself."""
+    try:
+        spec, alias_model = resolve_harness_spec(name, registry=registry)
+    except ValueError:
+        return str(name).strip().lower(), None
+    return spec.name, alias_model
+
+
+def _load_policy(goal_policy: Any) -> Any:
+    if isinstance(goal_policy, (str, bytes)):
+        try:
+            return json.loads(goal_policy)
+        except ValueError:
+            return False  # unreadable: never "no policy"
+    return goal_policy
+
+
+def _policy_violation(
+    goal_policy: Any, list_key: str, label: str, harness: str, resolved_model: str | None,
+    *, model_sent: bool, custom: Mapping[str, Any] | None,
+) -> str | None:
+    """None when the launch is allowed. Absent (None) is unconstrained; anything unclear refuses."""
+    if goal_policy is None:
+        return None
+    policy = _load_policy(goal_policy)
+    if not isinstance(policy, Mapping) or not policy or set(policy) - {list_key, "models", "require_explicit_model"}:
+        return f"the stored allowed_{list_key} policy is malformed"
+    for key, name in ((list_key, f"allowed_{list_key}"), ("models", "allowed_models")):
+        if key in policy and not (
+            isinstance(policy[key], (list, tuple)) and policy[key]
+            and all(isinstance(item, str) and item.strip() for item in policy[key])
+        ):
+            return f"{name} is empty or malformed, so no {label} is allowed"
+    if not isinstance(policy.get("require_explicit_model", False), bool):
+        return f"the stored allowed_{list_key} policy is malformed"
+    registry = build_registry(custom)
+    canonical = _harness_identity(harness, registry)[0]
+    model = (resolved_model or "").strip()
+
+    def _expand(value: str) -> str:
+        try:
+            return resolve_model_for_harness(canonical, value, custom=custom).lower()
+        except ValueError:
+            return value.strip().lower()
+
+    if list_key in policy:
+        permitted = False
+        for entry in policy[list_key]:
+            name, pinned = _harness_identity(entry, registry)
+            if name == canonical and (pinned is None or (model and _expand(pinned) == _expand(model))):
+                permitted = True
+        if not permitted:
+            return f"{label} {canonical!r} is not in allowed_{list_key} ({', '.join(policy[list_key])})"
+    if "models" not in policy and not policy.get("require_explicit_model"):
+        return None
+    if not model or model.lower() in ("auto", "unknown") or not model_sent:
+        sent_note = "" if model_sent else ", not sent to the CLI"
+        return (
+            f"the {label} model of {canonical!r} cannot be proven (resolved={resolved_model!r}{sent_note}) "
+            "and the goal restricts models"
+        )
+    if "models" in policy and _expand(model) not in {_expand(item) for item in policy["models"]}:
+        return f"{label} model {model!r} on {canonical!r} is not in allowed_models ({', '.join(policy['models'])})"
+    return None
+
+
+def check_goal_executor_policy(
+    goal_policy: Any, executor: str, resolved_model: str | None,
+    *, model_sent: bool = True, custom_harnesses: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Why this (executor, resolved model) may not launch under the goal, or None when it may.
+
+    `goal_policy` is a parsed envelope policy or the stored allowed_executors_json text.
+    """
+    return _policy_violation(
+        goal_policy, "executors", "executor", executor, resolved_model,
+        model_sent=model_sent, custom=custom_harnesses,
+    )
+
+
+def check_goal_reviewer_policy(
+    goal_policy: Any, reviewer: str, resolved_model: str | None,
+    *, model_sent: bool = True, custom_harnesses: Mapping[str, Any] | None = None,
+) -> str | None:
+    """The same rule for the Stage 2 reviewer, against allowed_reviewers."""
+    return _policy_violation(
+        goal_policy, "reviewers", "reviewer", reviewer, resolved_model,
+        model_sent=model_sent, custom=custom_harnesses,
+    )
+
+
+def goal_policy_lanes(goal_policy: Any, *, custom_harnesses: Mapping[str, Any] | None = None) -> list[str] | None:
+    """The registered harnesses a policy allows, for routing; None leaves routing unrestricted.
+
+    A broken policy also reads None here: the launch check is what refuses it.
+    """
+    policy = _load_policy(goal_policy)
+    if not isinstance(policy, Mapping) or not isinstance(policy.get("executors"), (list, tuple)):
+        return None
+    registry = build_registry(custom_harnesses)
+    lanes: list[str] = []
+    for entry in policy["executors"]:
+        name = _harness_identity(str(entry), registry)[0]
+        if name in registry and name not in lanes:
+            lanes.append(name)
+    return lanes or None
+
+
+def select_policy_permitted(
+    chain: Sequence[str],
+    select: Callable[[Sequence[str]], str | None],
+    problem: Callable[[str], str | None],
+    *,
+    custom_harnesses: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Run `select` over `chain`, dropping candidates `problem` refuses.
+
+    Returns (executor, None), or (None, why) where why is set only when a candidate the chain
+    would have used was refused by the goal policy.
+    """
+    remaining = list(chain)
+    refusals: list[str] = []
+    while True:
+        candidate = select(remaining)
+        if candidate is None:
+            return None, "; ".join(refusals) or None
+        reason = problem(candidate)
+        if reason is None:
+            return candidate, None
+        refusals.append(reason)
+        registry = build_registry(custom_harnesses)
+        refused = _harness_identity(candidate, registry)[0]
+        pruned = [item for item in remaining if _harness_identity(item, registry)[0] != refused]
+        if not pruned or len(pruned) == len(remaining):
+            return None, "; ".join(refusals)
+        remaining = pruned
+
+
+def load_task_goal_executor_policy(
+    conn: sqlite3.Connection, project: str, task_id: str,
+) -> str | None:
+    """allowed_executors_json of the goal this task is linked to; None when unlinked or unset."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(goals)").fetchall()}
+    if "allowed_executors_json" not in columns:
+        return None
+    row = conn.execute(
+        "SELECT g.allowed_executors_json FROM task_goals AS tg JOIN goals AS g ON g.goal_id = tg.goal_id "
+        "WHERE tg.project = ? AND tg.task_id = ?", (project, task_id),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 @dataclass(frozen=True)
 class LoopTaskSpec:
     task_id: str
@@ -181,6 +464,13 @@ class GoalEnvelope:
     hook_paths: tuple[str, ...] = ()
     # (relative path, digest at base_sha) for hook files every task worktree must keep unchanged.
     worktree_hook_baseline: tuple[tuple[str, str], ...] = ()
+    # Goal contract: hash of the goal.toml bytes, declared policies, fields not yet enforced.
+    spec_sha256: str = ""
+    executor_policy: dict[str, Any] | None = None
+    reviewer_policy: dict[str, Any] | None = None
+    deferred_fields: tuple[str, ...] = ()
+    # Set only by `loop start --allow-override`; stored in loop_runs.override_json.
+    override_record: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -231,7 +521,9 @@ def _ensure_failover_table(conn: sqlite3.Connection) -> None:
 
 
 # Columns added after loop_runs shipped; migrated in place on older databases.
-_LOOP_RUN_COLUMNS = (("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"))
+_LOOP_RUN_COLUMNS = (
+    ("cost_status", "TEXT"), ("unknown_cost_operations_json", "TEXT"), ("override_json", "TEXT"),
+)
 
 
 def _loop_run_columns(conn: sqlite3.Connection) -> set[str]:
@@ -744,9 +1036,14 @@ def load_goal_envelope_toml(
     hook_set_hash: str,
     max_session_pct: float | None = None,
     max_weekly_pct: float | None = None,
+    goal_file: GoalFile | None = None,
 ) -> GoalEnvelope:
-    """Load a goal.toml file and apply optional CLI spend/hours overrides."""
-    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    """Load a goal.toml file and apply optional CLI spend/hours overrides.
+
+    `goal_file` is a `read_goal_file` result the caller already holds, so the file is not read twice.
+    """
+    goal_file = goal_file if goal_file is not None else read_goal_file(path)
+    raw = goal_file.raw
     goal_section = raw.get("goal") if isinstance(raw.get("goal"), dict) else {}
     limits_section = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
 
@@ -904,7 +1201,135 @@ def load_goal_envelope_toml(
         worker_watchdog_sec=worker_watchdog_sec,
         max_session_pct=effective_session_pct,
         max_weekly_pct=effective_weekly_pct,
+        spec_sha256=goal_file.spec_sha256,
+        executor_policy=_parse_policy_section(raw, "executors", "executors"),
+        reviewer_policy=_parse_policy_section(raw, "reviewers", "reviewers"),
+        deferred_fields=_declared_deferred_fields(raw),
     )
+
+
+@dataclass(frozen=True)
+class GoalContract:
+    """What `goal create/update --from-file` stores: goal metadata and the 7 contract columns."""
+
+    goal_id: str
+    title: str
+    project: str | None
+    wave_branch: str
+    planned_sessions: int
+    owner_planner: str | None
+    columns: dict[str, str | None]
+
+
+def load_goal_contract(path: Path) -> GoalContract:
+    """Read a goal.toml once, validate it exactly as the loop would, and build its stored form."""
+    goal_file = read_goal_file(path)
+    raw = goal_file.raw
+    goal_hook_paths(raw)
+    envelope = load_goal_envelope_toml(
+        goal_file.path, goal_file=goal_file, base_sha="contract", hook_set_hash="contract",
+    )
+    validate_goal_envelope(envelope)
+    goal_section = raw.get("goal") or {}
+    limits_section = raw.get("limits") or {}
+    owner = next((s["owner_planner"] for s in (goal_section, limits_section, raw) if "owner_planner" in s), None)
+    if owner is not None and not isinstance(owner, str):
+        raise EnvelopeValidationError(f"owner_planner must be a string, got {owner!r}")
+    result = next((
+        value for value in (goal_section.get("result_summary"), goal_section.get("result"), raw.get("result"))
+        if value not in (None, "", {}, [])
+    ), None)
+    if isinstance(result, dict):
+        result = result.get("summary") or result.get("description")
+    limits = {
+        key: source[key]
+        # Later sources win, matching the loader's [goal] > [limits] > top-level order.
+        for source in (raw, limits_section, goal_section)
+        for key in (_GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"})
+        if key in source
+    }
+
+    def _json(value: Any) -> str | None:
+        return None if value is None else json.dumps(value, sort_keys=True, default=str)
+
+    return GoalContract(
+        goal_id=envelope.goal_id,
+        title=envelope.title,
+        project=envelope.project or None,
+        wave_branch=envelope.wave_branch,
+        planned_sessions=len(envelope.tasks),
+        owner_planner=(owner or "").strip() or None,
+        columns={
+            "spec_path": str(goal_file.path.resolve()),
+            "spec_sha256": goal_file.spec_sha256,
+            "result_summary": None if result is None else str(result),
+            "checks_json": _json(raw.get("checks")),
+            "limits_json": _json(limits or None),
+            "allowed_reviewers_json": _json(envelope.reviewer_policy),
+            "allowed_executors_json": _json(envelope.executor_policy),
+        },
+    )
+
+
+def stored_deferred_fields(goal: Mapping[str, Any]) -> tuple[str, ...]:
+    """Not-yet-enforced fields declared by a stored goal contract (unreadable JSON counts)."""
+    found: list[str] = []
+    if goal.get("result_summary"):
+        found.append("result")
+    for column, label in (("checks_json", "[[checks]]"), ("limits_json", "limits_json")):
+        text = goal.get(column)
+        if text is None:
+            continue
+        value = _load_policy(text)
+        if column == "checks_json":
+            if value is False or value:
+                found.append(label)
+        elif not isinstance(value, Mapping):
+            found.append(label)
+        else:
+            found.extend(key for key in _DEFERRED_GOAL_KEYS if value.get(key) not in (None, ""))
+    # A plain `--owner` label on an unlocked legacy goal is not a contract field.
+    if goal.get("spec_sha256") is not None and goal.get("owner_planner"):
+        found.append("owner_planner")
+    return tuple(found)
+
+
+def locked_goal_widenings(
+    contract: GoalEnvelope,
+    *,
+    spend_cap_usd: float | None = None,
+    wall_clock_hours: float | None = None,
+    max_session_pct: float | None = None,
+    max_weekly_pct: float | None = None,
+    failover: Sequence[str] | None = None,
+    default_failover: Sequence[str] = (),
+    watchdog_sec: float | None = None,
+    added_hooks: Sequence[str] = (),
+) -> list[str]:
+    """CLI overrides that loosen a locked contract (`contract` is loaded without any override)."""
+    widened: list[str] = []
+    base_spend = contract.spend_cap_usd
+    if spend_cap_usd is not None and base_spend > 0 and not (0 < spend_cap_usd <= base_spend):
+        widened.append(f"--spend {spend_cap_usd:g} (contract {base_spend:g})")
+    if wall_clock_hours is not None and not (wall_clock_hours * 3600.0 <= contract.wall_clock_sec):
+        widened.append(f"--hours {wall_clock_hours:g} (contract {contract.wall_clock_sec / 3600.0:g})")
+    for flag, value, base in (
+        ("--max-session-pct", max_session_pct, contract.max_session_pct),
+        ("--max-weekly-pct", max_weekly_pct, contract.max_weekly_pct),
+    ):
+        if value is not None and base is not None and not (value <= base):
+            widened.append(f"{flag} {value:g} (contract {base:g})")
+    if failover is not None:
+        approved = {name.strip().lower() for name in (contract.failover_executors or default_failover)}
+        extra = [name for name in failover if name.strip() and name.strip().lower() not in approved]
+        if extra:
+            widened.append(f"--failover adds {', '.join(extra)}")
+    base_watchdog = contract.worker_watchdog_sec
+    if watchdog_sec is not None and base_watchdog > 0 and not (0 < watchdog_sec <= base_watchdog):
+        widened.append(f"--watchdog-sec {watchdog_sec:g} (contract {base_watchdog:g})")
+    if added_hooks:
+        widened.append(f"--hook adds {', '.join(added_hooks)}")
+    return widened
 
 
 def _topological_order(tasks: Sequence[LoopTaskSpec]) -> list[str]:
@@ -1632,8 +2057,8 @@ def create_loop_run(
                 wall_clock_sec, max_fix_rounds, max_consecutive_failures,
                 hook_set_hash, envelope_json, status, spent_usd,
                 elapsed_active_sec, consecutive_failures, stop_reason,
-                started_at, updated_at, ended_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.0, 0.0, 0, NULL, ?, ?, NULL)""",
+                started_at, updated_at, ended_at, override_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.0, 0.0, 0, NULL, ?, ?, NULL, ?)""",
             (
                 run_id,
                 envelope.goal_id,
@@ -1647,6 +2072,7 @@ def create_loop_run(
                 envelope_json,
                 ts,
                 ts,
+                None if envelope.override_record is None else json.dumps(envelope.override_record, sort_keys=True),
             ),
         )
     return run_id
@@ -2215,6 +2641,7 @@ def run_unattended_loop(
     failover_chain_fn: Callable[[str], Sequence[str]] | None = None,
     failover_mode: str | None = None,
     resolve_executor_fn: Callable[[LoopTaskSpec], str] | None = None,
+    policy_check_fn: Callable[[LoopTaskSpec, str | None], str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
 
@@ -2234,6 +2661,10 @@ def run_unattended_loop(
     * `resolve_executor_fn(task)`: the executor each task starts on (for example an active override).
     * `failover_mode`: a label printed in the one-line switch notice on stderr.
     * A `worker_fn` that accepts `failover_reason` receives "quota_exceeded" once the task switched tools.
+
+    `policy_check_fn(task, failover_reason)` says why that task may not launch on `task.executor` under
+    the goal policy. Without it the envelope policy is checked with the model unproven. A refusal parks
+    the task as "executor_policy_violation" without a retry or a fix round.
     """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
@@ -2286,6 +2717,35 @@ def run_unattended_loop(
             return {}
         return load_active_cooldowns(path=cooldown_path, now=_cooldown_now())
     breakers = CircuitBreakerTracker(conn)
+
+    def _policy_problem(candidate: LoopTaskSpec, failover_reason: str | None) -> str | None:
+        try:
+            if policy_check_fn is not None:
+                return policy_check_fn(candidate, failover_reason)
+            return check_goal_executor_policy(
+                envelope.executor_policy, candidate.executor, None, custom_harnesses=custom_harnesses,
+            )
+        except Exception as error:  # fail closed: an unprovable policy never launches
+            return f"the policy check failed: {type(error).__name__}: {error}"
+
+    def _next_executor(
+        current: LoopTaskSpec, current_exec: str, chain: Sequence[str], tried: Sequence[str],
+        cooling: Sequence[str],
+    ) -> tuple[str | None, str | None]:
+        return select_policy_permitted(
+            chain,
+            lambda remaining: select_failover_executor(
+                current_exec, remaining, tried, cooling_down=cooling,
+                custom=custom_harnesses, registry=failover_registry,
+            ),
+            lambda name: _policy_problem(replace(current, executor=name), "quota_exceeded"),
+            custom_harnesses=custom_harnesses,
+        )
+
+    def _policy_park(task_id: str, detail: str) -> str:
+        reason = f"executor_policy_violation: {detail}"[:500]
+        breakers.record_hard_trip(run_id, task_id, "executor_policy_violation", reason, get_now_iso())
+        return reason
 
     effective_quota_fn = quota_check_fn
     if effective_quota_fn is None and (
@@ -2498,16 +2958,17 @@ def run_unattended_loop(
                 ))
                 if cooling_entry is not None:
                     # Skip a doomed launch: the family is cooling down (automatic or manual).
-                    next_exec = select_failover_executor(
-                        active_task.executor,
-                        _effective_failover_chain(active_task.executor),
-                        tried_executors,
-                        cooling_down=tuple(active_cooldowns),
-                        custom=custom_harnesses,
-                        registry=failover_registry,
+                    next_exec, policy_blocked = _next_executor(
+                        active_task, active_task.executor, _effective_failover_chain(active_task.executor),
+                        tried_executors, tuple(active_cooldowns),
                     )
                     now_iso = get_now_iso()
                     if next_exec is None:
+                        if policy_blocked is not None:
+                            task_park_reason = _policy_park(
+                                task.task_id, f"{policy_blocked} (quota_cooldown_active)",
+                            )
+                            break
                         # Parking on an active cooldown writes no new cooldown and never extends it.
                         earliest = earliest_cooldown_expiry(path=cooldown_path, now=_cooldown_now())
                         reason_text = (
@@ -2552,6 +3013,7 @@ def run_unattended_loop(
                 gate_resets: list[str] = []
                 gate_origin = active_task.executor
                 quota_parked = False
+                policy_blocked = None
                 while True:
                     try:
                         q_allowed, q_reason, q_reset = effective_quota_fn(active_task.executor)
@@ -2564,13 +3026,9 @@ def run_unattended_loop(
                     gate_reasons.append(q_reason)
                     if q_reset:
                         gate_resets.append(q_reset)
-                    next_exec = select_failover_executor(
-                        active_task.executor,
-                        _effective_failover_chain(active_task.executor),
-                        tried_executors,
-                        cooling_down=tuple(active_cooldowns),
-                        custom=custom_harnesses,
-                        registry=failover_registry,
+                    next_exec, policy_blocked = _next_executor(
+                        active_task, active_task.executor, _effective_failover_chain(active_task.executor),
+                        tried_executors, tuple(active_cooldowns),
                     )
                     if next_exec is None:
                         quota_parked = True
@@ -2584,6 +3042,11 @@ def run_unattended_loop(
                 if guard_hit is not None:
                     final_status, stop_reason = guard_hit
                     halted_mid_task = True
+                    break
+                if quota_parked and policy_blocked is not None:
+                    task_park_reason = _policy_park(
+                        task.task_id, f"{policy_blocked} (quota_cap_reached: {'; '.join(gate_reasons)[:200]})",
+                    )
                     break
                 if quota_parked:
                     now_iso = get_now_iso()
@@ -2617,6 +3080,11 @@ def run_unattended_loop(
                         feedback=takeover,
                         created_at=now_iso,
                     )
+
+            policy_problem = _policy_problem(active_task, task_failover_reason)
+            if policy_problem is not None:
+                task_park_reason = _policy_park(task.task_id, policy_problem)
+                break
 
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0
@@ -2666,6 +3134,9 @@ def run_unattended_loop(
             if cost_hit is not None:
                 final_status, stop_reason = cost_hit
                 halted_mid_task = True
+                break
+            if worker_result.get("executor_policy_violation"):
+                task_park_reason = _policy_park(task.task_id, str(worker_result["executor_policy_violation"]))
                 break
 
             exit_code = worker_result.get("exit_code")
@@ -2765,14 +3236,14 @@ def run_unattended_loop(
                             active_cooldowns = _load_cooldowns()
                         chain = _effective_failover_chain(current_exec)
                         if chain:
-                            next_exec = select_failover_executor(
-                                current_exec,
-                                chain,
-                                tried_executors,
-                                cooling_down=tuple(active_cooldowns),
-                                custom=custom_harnesses,
-                                registry=failover_registry,
+                            next_exec, policy_blocked = _next_executor(
+                                active_task, current_exec, chain, tried_executors, tuple(active_cooldowns),
                             )
+                            if next_exec is None and policy_blocked is not None:
+                                task_park_reason = _policy_park(
+                                    task.task_id, f"{policy_blocked} (quota_exceeded on {current_exec})",
+                                )
+                                break
                             if next_exec is not None:
                                 failover_feedback = (
                                     f"The previous harness '{current_exec}' hit a rate or quota "
@@ -2968,6 +3439,11 @@ def run_unattended_loop(
                 if cost_hit is not None:
                     final_status, stop_reason = cost_hit
                     halted_mid_task = True
+                    break
+                if critic_result.get("executor_policy_violation"):
+                    task_park_reason = _policy_park(
+                        task.task_id, str(critic_result["executor_policy_violation"]),
+                    )
                     break
 
                 ask_findings = critic_result.get("ask_findings") or []

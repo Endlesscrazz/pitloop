@@ -27,6 +27,7 @@ import unittest
 from unittest.mock import patch
 
 from ocx.cli import main
+from ocx.failover_cooldown import record_quota_cooldown
 from ocx.loop_engine import (
     EnvelopeValidationError,
     GoalEnvelope,
@@ -929,6 +930,317 @@ def _envelope(*, tier=2, spend=0.5, tasks=None, **changes):
     )
     base.update(changes)
     return GoalEnvelope(**base)
+
+
+class GoalContractCliBase(LoopCliE2EBase):
+    """Registers the goal file as a stored contract and reads what the loop did with it."""
+
+    def setUp(self):
+        super().setUp()
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        fixture = config["harnesses"]["fixture"]
+        # Two harnesses whose templates really send {model}, from different families.
+        for name, model in (("fixturemodel", "fixture-model"), ("fixturealt", "alt-model")):
+            config["harnesses"][name] = {
+                **fixture, "family": f"{name}-labs", "default_model": model,
+                "model_provider": "anthropic" if name == "fixturemodel" else "openai",
+                "argv_template": [*fixture["argv_template"], "{model}"],
+            }
+        config["defaults"] = {"failover_executors": ["fixturealt"]}
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+
+    def contract(self, *, extra="", executor="fixture", tier=1, task_id="t1", goal_id="e2e"):
+        path = f"src/{task_id}.py"
+        self.write_goal(
+            [{"id": task_id, "paths": [path], "executor": executor, "tier": tier}],
+            extra="spend_cap_usd = 5\n" + extra, goal_id=goal_id,
+        )
+        self.scenario({task_id: [{"write": {path: "A = 1\n"}, "stdout": ZERO}]})
+
+    def cli(self, *argv):
+        return run_cli([*argv, "--db", str(self.db), "--state-out", str(self.state)])
+
+    def register(self, action="create"):
+        code, out, err = self.cli("goal", action, "e2e", "--from-file", str(self.goal))
+        self.assertEqual(code, 0, err + out)
+
+    def sql(self, statement, *params):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            return conn.execute(statement, params).fetchall()
+
+    def assert_nothing_launched(self):
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.critic_calls(), 0)
+        self.assertFalse(self.wave_exists())
+
+    def assert_policy_park(self, code, payload, output, task_id="t1"):
+        self.assertEqual(code, 1, output)
+        self.assertIsNotNone(payload, output)
+        parked = payload["parked_tasks"].get(task_id, "")
+        self.assertTrue(parked.startswith("executor_policy_violation:"), payload)
+        kinds = {row[0] for row in self.sql("SELECT breaker_kind FROM loop_breakers WHERE tripped = 1")}
+        self.assertIn("executor_policy_violation", kinds)
+        self.assertNotIn("fix_rounds", kinds)
+
+
+class LockedGoalCliTests(GoalContractCliBase):
+    def test_one_byte_drift_is_refused_and_reregistering_recovers(self):
+        self.contract()
+        self.register()
+        with self.goal.open("a", encoding="utf-8") as stream:
+            stream.write(" ")
+        for execute in (False, True):
+            code, _, out, err = self.start(execute=execute)
+            self.assertNotEqual(code, 0)
+            self.assertIn("goal_spec_drift", out + err)
+        self.assert_nothing_launched()
+        self.register("update")
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertTrue(payload["locked_goal"])
+
+    def test_legacy_goal_and_contract_goal_run_side_by_side(self):
+        code, _, err = self.cli("goal", "create", "old", "--title", "Legacy", "--owner", "lead")
+        self.assertEqual(code, 0, err)
+        self.contract()
+        self.register()
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.write_goal([{"id": "t2", "paths": ["src/b.py"]}], goal_id="old")
+        self.scenario({"t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}]})
+        # A plain --owner label on a legacy goal is not a contract field.
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertFalse(payload["locked_goal"])
+        code, out, err = self.cli("goal", "list", "--json")
+        self.assertEqual(code, 0, err)
+        rows = {row["goal_id"]: row for row in json.loads(out)}
+        self.assertNotIn("spec_sha256", rows["old"])
+        self.assertEqual(len(rows["e2e"]["spec_sha256"]), 64)
+
+    def test_locked_goal_refuses_widening_flags_and_allows_tightening(self):
+        extra_hook = self.root / "extra_hook.json"
+        extra_hook.write_text("{}\n", encoding="utf-8")
+        self.contract(extra=(
+            'wall_clock_hours = 1\nmax_session_pct = 80\nmax_weekly_pct = 80\nworker_watchdog_sec = 600\n'
+            'failover_executors = ["fixtureunpinned", "fixturealt"]\nhook_paths = ["hooks/project_guard.sh"]\n'
+        ))
+        self.register()
+        for flags in (
+            ("--spend", "6"), ("--hours", "2"), ("--max-session-pct", "90"), ("--max-weekly-pct", "90"),
+            ("--failover", "fixtureunpinned,fixturecritic"), ("--watchdog-sec", "900"), ("--watchdog-sec", "0"),
+            ("--hook", str(extra_hook)),
+        ):
+            for execute in (False, True):
+                with self.subTest(flags=flags, execute=execute):
+                    spend = flags[1] if flags[0] == "--spend" else "5"
+                    rest = () if flags[0] == "--spend" else flags
+                    code, _, out, err = self.start(*rest, spend=spend, execute=execute)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("locked_goal_override", out + err)
+                    self.assertIn(flags[0], out + err)
+        self.assert_nothing_launched()
+        code, payload, out, err = self.start(
+            "--hours", "0.5", "--max-session-pct", "70", "--max-weekly-pct", "70", "--failover", "fixturealt",
+            "--watchdog-sec", "300", "--hook", str(self.repo / "hooks" / "project_guard.sh"),
+            spend="4", execute=False,
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["overrides_widened"], [])
+
+    def test_allow_override_is_recorded_on_the_loop_run(self):
+        self.contract()
+        self.register()
+        code, payload, out, err = self.start("--allow-override", spend="6")
+        self.assertEqual(code, 0, err + out)
+        (stored,), = self.sql("SELECT override_json FROM loop_runs WHERE run_id = ?", payload["run_id"])
+        record = json.loads(stored)
+        self.assertTrue(record["allow_override"])
+        self.assertEqual(record["widened"], ["--spend 6 (contract 5)"])
+
+    def test_unenforced_fields_refuse_execute_but_register_and_dry_run(self):
+        action = "create"
+        for field, extra in (
+            ("[[checks]]", '[[checks]]\nid = "c"\ncmd = "true"\n'),
+            ("result", 'result = "the feature works"\n'),
+            ("owner_planner", 'owner_planner = "lead"\n'),
+            ("question_timeout_sec", "question_timeout_sec = 60\n"),
+            ("agents_cap_usd", "agents_cap_usd = 1\n"),
+            ("driver_cap_usd", "driver_cap_usd = 1\n"),
+        ):
+            with self.subTest(field=field):
+                self.contract(extra=extra)
+                self.register(action)
+                action = "update"
+                code, payload, out, err = self.start(execute=False)
+                self.assertEqual(code, 0, err + out)
+                self.assertIn(field, payload["not_enforced_yet"])
+                code, _, out, err = self.start()
+                self.assertNotEqual(code, 0)
+                self.assertIn("goal_fields_not_enforced_yet", out + err)
+                self.assertIn(field, out + err)
+                self.assert_nothing_launched()
+
+    def test_stored_owner_on_a_locked_goal_refuses_execute(self):
+        self.contract()
+        self.register()
+        self.assertEqual(self.cli("goal", "update", "e2e", "--owner", "lead")[0], 0)
+        code, _, out, err = self.start()
+        self.assertNotEqual(code, 0)
+        self.assertIn("owner_planner", out + err)
+        self.assert_nothing_launched()
+
+
+class GoalPolicyCliTests(GoalContractCliBase):
+    def test_disallowed_executor_never_launches_registered_or_not(self):
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                self.contract(extra='[executors]\nallowed = ["claude"]\n')
+                if registered:
+                    # The loop already created this goal row without a contract.
+                    self.register("update")
+                code, payload, out, err = self.start()
+                self.assert_policy_park(code, payload, err + out)
+                self.assert_nothing_launched()
+
+    def test_empty_or_malformed_policy_launches_nothing(self):
+        for extra in ("[executors]\nallowed = []\n", "[executors]\nallowed_models = []\n"):
+            with self.subTest(extra=extra):
+                self.contract(extra=extra)
+                code, payload, out, err = self.start()
+                self.assert_policy_park(code, payload, err + out)
+        self.contract()
+        self.register("update")
+        self.sql("UPDATE goals SET allowed_executors_json = 'not json' WHERE goal_id = 'e2e'")
+        code, payload, out, err = self.start()
+        self.assert_policy_park(code, payload, err + out)
+        self.assert_nothing_launched()
+
+    def test_allowed_models_refuses_a_model_the_harness_never_sends(self):
+        self.contract(extra='[executors]\nallowed_models = ["fixture-model"]\n')
+        code, payload, out, err = self.start()
+        self.assert_policy_park(code, payload, err + out)
+        self.assert_nothing_launched()
+
+    def test_allowed_executor_and_sent_model_complete(self):
+        self.contract(executor="fixturemodel",
+                      extra='[executors]\nallowed = ["fixturemodel"]\nallowed_models = ["fixture-model"]\n')
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(len(self.calls("t1")), 1)
+
+    def test_loop_failover_checks_the_model_not_only_the_harness(self):
+        for models, launches in (('["fixture-model"]', 1), ('["fixture-model", "alt-model"]', 2)):
+            with self.subTest(models=models):
+                goal_id = f"e2e-{launches}"
+                self.write_goal(
+                    [{"id": f"t{launches}", "paths": [f"src/{launches}.py"], "executor": "fixturemodel"}],
+                    goal_id=goal_id, extra=(
+                        'failover_executors = ["fixturealt"]\n'
+                        f'[executors]\nallowed = ["fixturemodel", "fixturealt"]\nallowed_models = {models}\n'
+                    ),
+                )
+                self.scenario({f"t{launches}": [
+                    {"stdout": ZERO + "\nError: quota exceeded", "exit": 1},
+                    {"write": {f"src/{launches}.py": "X = 1\n"}, "stdout": ZERO},
+                ]})
+                (self.root / "cooldowns.json").unlink(missing_ok=True)
+                code, payload, out, err = self.start()
+                self.assertEqual(len(self.calls(f"t{launches}")), launches, err + out)
+                if launches == 1:
+                    self.assert_policy_park(code, payload, err + out, task_id="t1")
+                    self.assertEqual(payload["failovers"], [])
+                else:
+                    self.assertEqual([f["to_executor"] for f in payload["failovers"]], ["fixturealt"])
+
+    def test_disallowed_reviewer_never_starts(self):
+        for index, extra in enumerate((
+            '[reviewers]\nallowed = ["claude"]\n',
+            "[reviewers]\nallowed = []\n",
+            '[reviewers]\nallowed_models = ["fixture-critic-model"]\n',  # the template never sends it
+        )):
+            with self.subTest(extra=extra):
+                task_id = f"r{index}"
+                self.contract(tier=2, extra=extra, task_id=task_id, goal_id=f"e2e-{task_id}")
+                code, payload, out, err = self.start()
+                self.assert_policy_park(code, payload, err + out, task_id=task_id)
+                self.assertEqual(len(self.calls(task_id)), 1)
+                self.assertEqual(self.critic_calls(), 0)
+
+    def test_allowed_reviewer_reviews_and_merges(self):
+        self.contract(tier=2, extra='[reviewers]\nallowed = ["fixturecritic"]\n')
+        self.critic_config({"fields": {"total_cost_usd": 0.0, "cost_status": "zero_fixture", "reviewed_files": ["src/t1.py"]}})
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(self.critic_calls(), 1)
+
+    def cut_linked_task(self, executor):
+        code, out, err = self.cli(
+            "cut", "t1", "--repo", str(self.repo), "--goal", "Fixture task t1", "--allow", "src/a.py",
+            "--accept", "true", "--executor", executor, "--goal-id", "e2e",
+        )
+        self.assertEqual(code, 0, err + out)
+
+    def test_run_refuses_a_disallowed_pair_for_a_linked_task(self):
+        self.contract(extra='[executors]\nallowed = ["fixturemodel"]\nallowed_models = ["fixture-model"]\n')
+        self.register()
+        self.cut_linked_task("fixturemodel")
+        for flags in (
+            ("--executor", "fixture"), ("--executor", "fixturemodel", "--model", "other-model"),
+            ("--executor", "fixturealt"),
+        ):
+            for mode in (("--dry-run",), ("--backend", "subprocess", "--wait")):
+                with self.subTest(flags=flags, mode=mode):
+                    code, out, err = self.cli("run", "t1", *flags, *mode)
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn("executor_policy_violation", out + err)
+        self.assertEqual(self.calls(), [])
+        for executor in ("fixturemodel", "auto"):
+            code, out, err = self.cli("run", "t1", "--executor", executor, "--dry-run", "--json")
+            self.assertEqual(code, 0, err + out)
+            self.assertEqual(json.loads(out)["executor"], "fixturemodel")
+
+    def test_run_cooldown_failover_refuses_a_disallowed_replacement(self):
+        self.contract(extra='[executors]\nallowed_models = ["fixture-model"]\n')
+        self.register()
+        self.cut_linked_task("fixturemodel")
+        record_quota_cooldown("fixturemodel", reason="quota_exceeded", ttl_sec=600,
+                              custom=json.loads(self.config.read_text())["harnesses"],
+                              path=self.root / "cooldowns.json")
+        code, out, err = self.cli("run", "t1", "--executor", "fixturemodel", "--backend", "subprocess", "--wait")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("executor_policy_violation", out + err)
+        self.assertEqual(self.calls(), [])
+
+    def test_run_quota_failover_parks_instead_of_launching_a_disallowed_replacement(self):
+        self.contract(extra='[executors]\nallowed_models = ["fixture-model"]\n')
+        self.register()
+        self.cut_linked_task("fixturemodel")
+        self.scenario({"t1": [{"stdout": "Error: quota exceeded", "exit": 1}]})
+        code, out, err = self.cli("run", "t1", "--executor", "fixturemodel", "--backend", "subprocess", "--wait")
+        self.assertEqual(len(self.calls("t1")), 1, err + out)
+        (state, reason), = self.sql("SELECT state, reason FROM tasks WHERE task_id = 't1'")
+        self.assertEqual(state, "needs_you", reason)
+        self.assertTrue(reason.startswith("executor_policy_violation:"), reason)
+
+    def test_autofix_repair_obeys_the_goal_policy(self):
+        for allowed, repairs in (('["claude"]', 0), ('["codex"]', 1)):
+            with self.subTest(allowed=allowed):
+                goal_id, task_id = f"fix-{repairs}", f"fix{repairs}"
+                self.write_goal([{"id": task_id, "paths": ["src/a.py"]}], goal_id=goal_id,
+                                extra=f"spend_cap_usd = 5\n[executors]\nallowed = {allowed}\n")
+                code, out, err = self.cli("goal", "create", goal_id, "--from-file", str(self.goal))
+                self.assertEqual(code, 0, err + out)
+                code, out, err = self.cli(
+                    "cut", task_id, "--repo", str(self.repo), "--goal", "Fix it", "--allow", "src/a.py",
+                    "--accept", "false", "--executor", "codex", "--goal-id", goal_id,
+                )
+                self.assertEqual(code, 0, err + out)
+                with patch("ocx.cli.run_guarded_host_repair", return_value=1) as repair:
+                    code, out, err = self.cli("autofix", task_id, "--max-rounds", "1")
+                self.assertEqual(repair.call_count, repairs, err + out)
+                if not repairs:
+                    self.assertIn("executor_policy_violation", out + err)
 
 
 class Counter:

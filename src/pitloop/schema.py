@@ -984,6 +984,13 @@ class OcxConfig:
         return payload
 
 
+# Nullable goal contract columns (`goal create/update --from-file`); all NULL for a legacy goal.
+GOAL_CONTRACT_COLUMNS = (
+    "spec_path", "spec_sha256", "result_summary", "checks_json", "limits_json",
+    "allowed_reviewers_json", "allowed_executors_json",
+)
+
+
 @dataclass(frozen=True)
 class GoalSummary:
     goal_id: str
@@ -999,13 +1006,19 @@ class GoalSummary:
     owner_planner: str | None = None
     # CP04 durable execution control view; None (omitted) for a goal that is not stopped.
     execution: dict[str, Any] | None = None
+    spec_path: str | None = None
+    spec_sha256: str | None = None
+    result_summary: str | None = None
+    checks_json: str | None = None
+    limits_json: str | None = None
+    allowed_reviewers_json: str | None = None
+    allowed_executors_json: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        if payload.get("owner_planner") is None:
-            payload.pop("owner_planner", None)
-        if payload.get("execution") is None:
-            payload.pop("execution", None)
+        for key in ("owner_planner", "execution", *GOAL_CONTRACT_COLUMNS):
+            if payload.get(key) is None:
+                payload.pop(key, None)
         return payload
 
 
@@ -1337,7 +1350,14 @@ CREATE TABLE IF NOT EXISTS goals (
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    owner_planner TEXT
+    owner_planner TEXT,
+    spec_path TEXT,
+    spec_sha256 TEXT,
+    result_summary TEXT,
+    checks_json TEXT,
+    limits_json TEXT,
+    allowed_reviewers_json TEXT,
+    allowed_executors_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_goals (
@@ -1367,7 +1387,8 @@ CREATE TABLE IF NOT EXISTS loop_runs (
     stop_reason TEXT,
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    override_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status, updated_at);
 

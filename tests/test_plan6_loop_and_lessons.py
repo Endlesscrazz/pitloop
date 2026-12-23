@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
+import hashlib
 import json
 import math
 import os
@@ -15,6 +17,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from ocx.failover_cooldown import record_quota_cooldown
 from ocx.lessons import (
     LESSON_KINDS,
     LESSON_TIERS,
@@ -38,6 +41,8 @@ from ocx.loop_engine import (
     GoalEnvelope,
     LoopTaskSpec,
     acquire_wave_lease,
+    check_goal_executor_policy,
+    check_goal_reviewer_policy,
     classify_failure,
     compute_hook_set_hash,
     compute_task_spec_sha256,
@@ -121,6 +126,193 @@ def _git(cwd: Path, *args: str) -> str:
         text=True,
     )
     return res.stdout.strip()
+
+
+class GoalFileContractTests(unittest.TestCase):
+    """Strict single-read parsing, and the one executor/model/reviewer rule."""
+
+    TASK = (
+        '[[tasks]]\ntask_id = "t1"\ngoal = "g"\nallowed_paths = ["a.py"]\nacceptance_cmd = "true"\n'
+    )
+
+    def load(self, text: str, **options) -> GoalEnvelope:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "goal.toml"
+            path.write_text(text, encoding="utf-8")
+            return load_goal_envelope_toml(path, base_sha="abc", hook_set_hash="h", **options)
+
+    def test_unknown_keys_are_rejected_at_root_and_in_every_section(self) -> None:
+        base = "spend_cap_usd = 1\n"
+        for label, extra in (
+            ("executor", '[executor]\nallowed = ["x"]\n'),
+            ("check", '[[check]]\ncmd = "true"\n'),
+            ("[goal]", '[goal]\ntitel = "x"\n'),
+            ("[limits]", "[limits]\nspend_cap = 1\n"),
+            ("[reviewers]", '[reviewers]\nallow = ["x"]\n'),
+            ("[executors]", '[executors]\nallowed_model = ["x"]\n'),
+            ("[result]", '[result]\nsummry = "x"\n'),
+            ("[[checks]]", '[[checks]]\ncommnd = "true"\n'),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(EnvelopeValidationError, "unknown or invalid"):
+                self.load(base + extra + self.TASK)
+        with self.assertRaisesRegex(EnvelopeValidationError, "unknown or invalid"):
+            self.load(base + self.TASK + 'acceptence = "true"\n')
+
+    def test_legacy_aliases_and_shipped_goal_files_validate(self) -> None:
+        envelope = self.load(
+            '[goal]\nid = "g"\nrepo = "."\n[limits]\nspend_cap_usd = 1\nisolation = "auto"\n'
+            '[[tasks]]\nid = "t1"\ngoal = "g"\nallow = ["a.py"]\nacceptance = "true"\n'
+            'fast_acceptance = "true"\nmodel = "m"\n'
+        )
+        validate_goal_envelope(envelope)
+        self.assertIsNone(envelope.executor_policy)
+        self.assertEqual(envelope.deferred_fields, ())
+        shipped = sorted((Path(__file__).resolve().parents[1] / "docs" / "plans").glob("goal-to-result*.toml"))
+        self.assertIn("goal-to-result-phase1.toml", [p.name for p in shipped])
+        for path in shipped:
+            with self.subTest(path=path.name):
+                loaded = load_goal_envelope_toml(path, base_sha="abc", hook_set_hash="h")
+                validate_goal_envelope(loaded)
+                self.assertEqual(loaded.spec_sha256, hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertEqual(loaded.deferred_fields, ())
+
+    def test_goal_file_is_read_exactly_once(self) -> None:
+        real = Path.read_bytes
+        with patch.object(Path, "read_bytes", autospec=True, side_effect=real) as reads, \
+                patch.object(Path, "read_text", autospec=True, side_effect=AssertionError("second read")):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "goal.toml"
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write("spend_cap_usd = 1\n" + self.TASK)
+                load_goal_envelope_toml(path, base_sha="abc", hook_set_hash="h")
+        self.assertEqual(reads.call_count, 1)
+
+    def test_absent_policy_is_unconstrained_and_empty_or_malformed_refuses(self) -> None:
+        self.assertIsNone(check_goal_executor_policy(None, "codex", "auto", model_sent=False))
+        self.assertIsNone(check_goal_executor_policy({"executors": ["codex"]}, "codex", None))
+        for policy in (
+            {"executors": []}, {"models": []}, {}, [], ["codex"], "", "not json", "[]", "{}", "null-ish",
+            {"executors": "codex"}, {"executors": [""]}, {"allowed": ["codex"]},
+        ):
+            with self.subTest(policy=policy):
+                self.assertIsNotNone(check_goal_executor_policy(policy, "codex", "gpt-5"))
+        self.assertIsNotNone(check_goal_reviewer_policy({"reviewers": []}, "claude", "opus"))
+        self.assertIsNone(check_goal_reviewer_policy(None, "claude", "opus"))
+        declared = self.load('spend_cap_usd = 1\n[executors]\nallowed = []\n[reviewers]\n' + self.TASK)
+        self.assertEqual(declared.executor_policy, {"executors": []})
+        self.assertIsNone(declared.reviewer_policy)
+
+    def test_restricted_models_refuse_an_unprovable_model(self) -> None:
+        policy = json.dumps({"models": ["gpt-5"]})
+        self.assertIsNone(check_goal_executor_policy(policy, "codex", "gpt-5"))
+        for model, sent in (("auto", True), ("", True), (None, True), ("unknown", True), ("gpt-5", False),
+                            ("gpt-4", True)):
+            with self.subTest(model=model, sent=sent):
+                self.assertIsNotNone(check_goal_executor_policy(policy, "codex", model, model_sent=sent))
+        self.assertIsNotNone(check_goal_executor_policy({"require_explicit_model": True}, "codex", "auto"))
+        self.assertIsNone(check_goal_executor_policy({"require_explicit_model": True}, "codex", "gpt-5"))
+
+
+class PolicyEngineTests(unittest.TestCase):
+    """Every spawn point in run_unattended_loop checks the executor before it launches."""
+
+    def run_loop(self, envelope: GoalEnvelope, *, refused: tuple[str, ...], **options):
+        conn = _make_db()
+        self.addCleanup(conn.close)
+        launched: list[str] = []
+        exits = options.pop("exits", {})
+
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            launched.append(task.executor)
+            return {"exit_code": 0, "tree_hash": "t", "cost_usd": 0.0, **exits.get(task.executor, {})}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_unattended_loop(
+                conn, replace(envelope, repo_root=tmp),
+                worker_fn=options.pop("worker_fn", worker), verify_fn=lambda task: {"passed": True},
+                critic_fn=options.pop("critic_fn", _approve_critic),
+                merge_fn=lambda task, branch: (False, "not merged here"),
+                policy_check_fn=lambda task, reason: "refused" if task.executor in refused else None,
+                **options,
+            )
+        kinds = {row["breaker_kind"] for row in result["breakers"] if row["tripped"]}
+        self.assertNotIn("fix_rounds", kinds)
+        return result, launched, kinds
+
+    def envelope(self, executor: str = "codex", chain: tuple[str, ...] = ("claude",)) -> GoalEnvelope:
+        task = replace(_make_task(tier=2), executor=executor)
+        return replace(_make_envelope((task,)), failover_executors=chain)
+
+    def assert_policy_park(self, result: dict, kinds: set) -> None:
+        self.assertTrue(result["parked_tasks"]["t1"].startswith("executor_policy_violation:"), result)
+        self.assertIn("executor_policy_violation", kinds)
+
+    def test_disallowed_first_executor_never_launches(self) -> None:
+        result, launched, kinds = self.run_loop(self.envelope(), refused=("codex",))
+        self.assertEqual(launched, [])
+        self.assert_policy_park(result, kinds)
+
+    def test_envelope_policy_applies_without_a_callback(self) -> None:
+        conn = _make_db()
+        self.addCleanup(conn.close)
+        launched: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_unattended_loop(
+                conn, replace(self.envelope(), repo_root=tmp, executor_policy={"executors": ["claude"]}),
+                worker_fn=lambda *a: launched.append("x"), verify_fn=lambda task: {"passed": True},
+                critic_fn=_approve_critic, merge_fn=lambda task, branch: (False, "no"),
+            )
+        self.assertEqual(launched, [])
+        self.assertTrue(result["parked_tasks"]["t1"].startswith("executor_policy_violation:"))
+
+    def test_reactive_quota_failover_refuses_a_disallowed_replacement(self) -> None:
+        result, launched, kinds = self.run_loop(
+            self.envelope(), refused=("claude",), exits={"codex": {"exit_code": 1, "stderr": "quota exceeded"}},
+        )
+        self.assertEqual(launched, ["codex"])
+        self.assertEqual(result["failovers"], [])
+        self.assert_policy_park(result, kinds)
+
+    def test_quota_gate_skips_to_an_allowed_replacement_or_parks(self) -> None:
+        gate = lambda executor: (executor != "codex", "session_cap", None)
+        result, launched, kinds = self.run_loop(self.envelope(), refused=("claude",), quota_check_fn=gate)
+        self.assertEqual(launched, [])
+        self.assert_policy_park(result, kinds)
+        _, launched, _ = self.run_loop(
+            self.envelope(chain=("claude", "gemini")), refused=("claude",), quota_check_fn=gate,
+        )
+        self.assertEqual(launched[0], "gemini")
+        self.assertNotIn("claude", launched)
+
+    def test_cooldown_skip_refuses_a_disallowed_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cooldowns = Path(tmp) / "cooldowns.json"
+            record_quota_cooldown("codex", reason="quota_exceeded", ttl_sec=600, path=cooldowns)
+            result, launched, kinds = self.run_loop(
+                self.envelope(), refused=("claude",), cooldown_path=cooldowns,
+            )
+        self.assertEqual(launched, [])
+        self.assert_policy_park(result, kinds)
+
+    def test_typed_worker_and_critic_refusals_park_without_retry(self) -> None:
+        calls: list[int] = []
+
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            calls.append(round_num)
+            return {"exit_code": 1, "cost_usd": 0.0, "executor_policy_violation": "model refused"}
+
+        result, _, kinds = self.run_loop(self.envelope(), refused=(), worker_fn=worker)
+        self.assertEqual(calls, [1])
+        self.assert_policy_park(result, kinds)
+
+        result, launched, kinds = self.run_loop(
+            self.envelope(), refused=(),
+            critic_fn=lambda task, round_num: {
+                "verdict": "error", "cost_usd": 0.0, "executor_policy_violation": "reviewer refused",
+            },
+        )
+        self.assertEqual(launched, ["codex"])
+        self.assert_policy_park(result, kinds)
 
 
 class EnvelopeValidationTests(unittest.TestCase):
