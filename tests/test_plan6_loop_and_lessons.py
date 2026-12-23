@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from ocx.critic import is_ask_review, next_effective_round, next_governed_round
 from ocx.failover_cooldown import record_quota_cooldown
 from ocx.lessons import (
     LESSON_KINDS,
@@ -57,8 +59,10 @@ from ocx.loop_engine import (
     stop_loop_run,
     validate_goal_envelope,
 )
-from ocx.loop_questions import answer_question, create_question, list_questions
-from ocx.schema import SQLITE_DDL
+from ocx.loop_questions import (
+    answer_question, cancel_pending_questions, create_question, deliver_question_to_planner, list_questions,
+)
+from ocx.schema import SQLITE_DDL, OcxConfig
 
 
 def _make_db() -> sqlite3.Connection:
@@ -1799,6 +1803,315 @@ class RestartEngineTests(unittest.TestCase):
             list_loop_runs(old)
             present = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             self.assertLessEqual(set(names), present)
+
+
+class QuestionLoopTests(unittest.TestCase):
+    """Reviewer questions with an owning planner, on one injected clock and a scripted critic."""
+
+    START = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    ASK = {"title": "Which store?", "detail": "Both fit.", "action": "ask"}
+    BUG = {"title": "Leaked handle", "detail": "Never closed.", "action": "fix"}
+
+    def setUp(self) -> None:
+        self.conn = _make_db()
+        self.addCleanup(self.conn.close)
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self.on_sleep: list = []  # one callable per sleep, run after the clock moved
+        self.delivered: list[str] = []
+        self.launches: list[tuple[str, int, str]] = []
+        self.verdicts: dict[str, list[dict]] = {}
+
+    def stamp(self) -> str:
+        return (self.START + timedelta(seconds=self.now)).isoformat()
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep.pop(0)()
+
+    def deliver(self, conn: sqlite3.Connection, question_id: str) -> tuple[bool, object]:
+        self.delivered.append(question_id)
+        return True, {"queued": True}
+
+    def answer(self, question_id: str | None = None, text: str = "Use the file store.") -> None:
+        answer_question(self.conn, question_id or self.delivered[-1], text, actor="planner-a", env={},
+                        now_iso=self.stamp())
+
+    def answer_at_once(self, conn: sqlite3.Connection, question_id: str) -> tuple[bool, object]:
+        self.delivered.append(question_id)
+        self.answer(question_id)
+        return True, {}
+
+    def ask(self, *blockers: dict) -> dict:
+        return {"verdict": "changes_requested", "blockers": [self.ASK, *blockers], "ask_findings": [self.ASK],
+                "summary": "Needs a decision", "cost_usd": 0.0}
+
+    def reject(self) -> dict:
+        return {"verdict": "changes_requested", "blockers": [self.BUG], "summary": "Defect", "cost_usd": 0.0}
+
+    def envelope(self, *tasks: LoopTaskSpec, **changes) -> GoalEnvelope:
+        return replace(_make_envelope(tasks or None), **{"owner_planner": "planner-a", **changes})
+
+    def three_tasks(self) -> tuple[LoopTaskSpec, ...]:
+        return (_make_task("t1"), _make_task("t_dep", allowed_paths=("src/dep.py",), depends_on=("t1",)),
+                _make_task("t2", allowed_paths=("src/b.py",)))
+
+    def run_loop(self, envelope: GoalEnvelope, **options) -> dict:
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            self.launches.append((task.task_id, round_num, feedback or ""))
+            return {"exit_code": 0, "tree_hash": f"h{len(self.launches)}", "cost_usd": 0.0}
+
+        def critic(task: LoopTaskSpec, round_num: int) -> dict:
+            script = self.verdicts.get(task.task_id)
+            return script.pop(0) if script else _approve_critic(task, round_num)
+
+        values = {
+            "run_id": "run-1", "worker_fn": worker, "critic_fn": critic, "verify_fn": lambda task: {"passed": True},
+            "merge_fn": lambda task, branch: (True, "merged"), "clock": lambda: self.now, "now_iso_fn": self.stamp,
+            "deliver_question_fn": self.deliver, "sleep_fn": self.sleep, **options,
+        }
+        return run_unattended_loop(self.conn, envelope, **values)
+
+    def statuses(self) -> list[str]:
+        return [row["status"] for row in list_questions(self.conn)]
+
+    def test_other_tasks_run_while_one_waits_for_its_answer(self) -> None:
+        self.verdicts["t1"] = [self.ask(self.BUG)]
+        self.on_sleep = [lambda: self.assertEqual([t for t, _, _ in self.launches], ["t1", "t2"]), self.answer]
+        report = self.run_loop(self.envelope(*self.three_tasks()))
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual(report["merged_tasks"], ["t2", "t1", "t_dep"])
+        self.assertEqual([(task, num) for task, num, _ in self.launches],
+                         [("t1", 1), ("t2", 1), ("t1", 1), ("t_dep", 1)])
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertEqual(report["elapsed_active_sec"], sum(self.sleeps), "waiting is active wall-clock time")
+        question, = list_questions(self.conn)
+        self.assertEqual(
+            {key: question[key] for key in ("run_id", "project", "goal_id", "wave_branch", "task_id", "round_num",
+                                            "kind", "recipient_planner", "expires_at")},
+            {"run_id": "run-1", "project": "demo-repo", "goal_id": "demo-goal", "wave_branch": "wave/demo-goal",
+             "task_id": "t1", "round_num": 1, "kind": "critic_ask", "recipient_planner": "planner-a",
+             "expires_at": "2030-01-01T00:30:00Z"},
+        )
+        payload = json.loads(question["question_json"])
+        self.assertEqual((payload["ask_findings"], payload["blockers"]), ([self.ASK], [self.BUG]))
+        resumed = self.launches[2][2]
+        for text in ("Use the file store.", "planner-a", question["question_id"], "Which store?", "Leaked handle"):
+            self.assertIn(text, resumed)
+        for other in (self.launches[1][2], self.launches[3][2]):
+            self.assertEqual(other, "", "a ruling never reaches a sibling task")
+
+    def test_an_answered_ask_costs_no_fix_round_and_rulings_stay(self) -> None:
+        self.verdicts["t1"] = [self.ask(), self.reject()]
+        report = self.run_loop(self.envelope(), deliver_question_fn=self.answer_at_once)
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual([num for _, num, _ in self.launches], [1, 1, 2])
+        self.assertEqual(self.sleeps, [])
+        final = self.launches[2][2]
+        self.assertIn("Leaked handle", final)
+        self.assertEqual(final.count("Use the file store."), 1)
+        self.assertEqual([b for b in report["breakers"] if b["tripped"]], [])
+
+    def test_refused_delivery_parks_without_waiting_and_spares_other_questions(self) -> None:
+        self.verdicts = {"t1": [self.ask()], "t2": [self.ask()]}
+
+        def deliver(conn, question_id):
+            question, = [row for row in list_questions(conn) if row["question_id"] == question_id]
+            if question["task_id"] == "t2":
+                return False, "recipient_not_registered"
+            return self.deliver(conn, question_id)
+
+        self.on_sleep = [self.answer]
+        report = self.run_loop(self.envelope(*self.three_tasks()), deliver_question_fn=deliver)
+        self.assertEqual(report["parked_tasks"], {"t2": "critic_ask_human_delivery_refused: recipient_not_registered"})
+        self.assertEqual(report["merged_tasks"], ["t1", "t_dep"])
+        self.assertCountEqual(self.statuses(), ["answered", "cancelled"])
+
+        for deliver in (lambda conn, qid: (False, "recipient_not_registered"), lambda conn, qid: 1 / 0):
+            self.sleeps.clear()
+            self.verdicts = {"t1": [self.ask()]}
+            report = self.run_loop(self.envelope(goal_id="refused"), run_id=None, deliver_question_fn=deliver)
+            self.assertRegex(report["parked_tasks"]["t1"],
+                             "^critic_ask_human_delivery_refused: (recipient_not_registered|ZeroDivisionError)")
+            self.assertEqual(self.sleeps, [])
+
+    def test_timeout_parks_only_the_task_and_its_dependents(self) -> None:
+        self.verdicts["t1"] = [self.ask()]
+        report = self.run_loop(
+            self.envelope(*self.three_tasks(), question_timeout_sec=150.0, max_consecutive_failures=1),
+            poll_interval_sec=600.0,
+        )
+        self.assertEqual(report["status"], "completed_with_parked", report)
+        self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human_timeout"})
+        self.assertEqual(report["skipped_tasks"], {"t_dep": "blocked_by_dependency:t1"})
+        self.assertEqual(report["merged_tasks"], ["t2"])
+        self.assertEqual(report["consecutive_failures"], 0)
+        self.assertEqual(self.sleeps, [60.0, 60.0, 30.0], "steps stop at 60 s and at the deadline")
+        self.assertEqual(self.statuses(), ["expired"])
+
+    def test_a_deadline_late_in_a_second_never_shortens_the_wait(self) -> None:
+        self.now = 14 * 3600 + 0.99
+        self.assertEqual(self.stamp(), "2030-01-01T14:00:00.990000+00:00")
+        self.verdicts["t1"] = [self.ask()]
+        results = []
+
+        def deliver(conn, question_id):
+            self.now += 0.05  # the real inbox delivery reads the clock at 14:00:01.040
+            results.append(deliver_question_to_planner(
+                conn, question_id, profile="test", config=OcxConfig(), env={},
+                now_fn=lambda: datetime.fromisoformat(self.stamp()).timestamp(),
+            ))
+            return results[-1]
+
+        report = self.run_loop(self.envelope(question_timeout_sec=1.0), deliver_question_fn=deliver)
+        self.assertTrue(results[0][0], results)
+        self.assertEqual(list_questions(self.conn)[0]["expires_at"], "2030-01-01T14:00:02Z")
+        self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human_timeout"})
+        self.assertAlmostEqual(sum(self.sleeps), 0.96, places=3, msg="it waits until 14:00:02, not less")
+
+    def test_a_question_cancelled_elsewhere_parks_its_task(self) -> None:
+        self.verdicts["t1"] = [self.ask()]
+        self.on_sleep = [lambda: cancel_pending_questions(self.conn, run_id="run-1", now_iso=self.stamp())]
+        report = self.run_loop(self.envelope())
+        self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human_cancelled"})
+        self.assertEqual(report["consecutive_failures"], 0)
+
+    def test_every_hard_stop_ends_the_wait_and_cancels_the_question(self) -> None:
+        def stop_goal():
+            self.conn.execute("INSERT INTO goal_execution_controls (goal_id, state, control_version, updated_at) "
+                              "VALUES ('demo-goal', 'stopped', 1, '2030-01-01T00:00:00Z')")
+            self.conn.commit()
+
+        hooks = {"hash": "hookhash-v1"}
+        cases = (
+            ("stopped_manual", {}, {}, lambda: stop_loop_run(self.conn, "run-1", "operator")),
+            ("stopped_hook_changed", {}, {"hook_hash_fn": lambda: hooks["hash"]}, lambda: hooks.update(hash="x")),
+            ("stopped_wall_clock", {"wall_clock_sec": 100.0}, {"poll_interval_sec": 60.0}, lambda: None),
+            ("stopped_goal", {}, {}, stop_goal),
+        )
+        for status, changes, options, event in cases:
+            with self.subTest(status=status):
+                self.setUp()
+                self.verdicts["t1"] = [self.ask()]
+                self.on_sleep = [event]
+                report = self.run_loop(self.envelope(**changes), **options)
+                self.assertEqual(report["status"], status, report)
+                self.assertLessEqual(len(self.sleeps), 2)
+                self.assertEqual(len(self.launches), 1)
+                self.assertEqual(self.statuses(), ["cancelled"])
+
+    def test_a_stop_wins_over_an_answer_and_a_cap_hit_elsewhere_cancels(self) -> None:
+        self.verdicts["t1"] = [self.ask()]
+        self.on_sleep = [lambda: (self.answer(), stop_loop_run(self.conn, "run-1", "operator"))]
+        self.assertEqual(self.run_loop(self.envelope())["status"], "stopped_manual")
+        self.assertEqual(len(self.launches), 1)
+
+        self.setUp()
+        self.verdicts = {"t1": [self.ask()], "t2": [{**_approve_critic(None, 1), "cost_usd": 50.0}]}
+        report = self.run_loop(self.envelope(*self.three_tasks()))
+        self.assertEqual(report["status"], "stopped_spend_cap")
+        self.assertEqual((self.sleeps, self.statuses()), ([], ["cancelled"]))
+
+    def test_an_interrupted_wait_leaves_no_open_question(self) -> None:
+        self.verdicts["t1"] = [self.ask()]
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        self.on_sleep = [interrupt]
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_loop(self.envelope())
+        self.assertEqual(self.statuses(), ["cancelled"])
+
+    def test_the_third_question_of_a_task_parks_it(self) -> None:
+        self.verdicts["t1"] = [self.ask() for _ in range(5)]
+        report = self.run_loop(self.envelope(), deliver_question_fn=self.answer_at_once)
+        self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human_qa_cap"})
+        self.assertEqual([num for _, num, _ in self.launches], [1, 1, 1])
+        self.assertEqual(self.statuses(), ["answered", "answered"])
+        self.assertEqual([b for b in report["breakers"] if b["breaker_kind"] == "fix_rounds"], [])
+
+    def test_without_an_owner_an_ask_parks_at_once_and_stores_nothing(self) -> None:
+        for owner in (None, "  "):
+            with self.subTest(owner=owner):
+                self.verdicts["t1"] = [self.ask()]
+                report = self.run_loop(self.envelope(owner_planner=owner), run_id=None)
+                self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human"})
+                self.assertEqual(report["consecutive_failures"], 1)
+        self.assertEqual((self.sleeps, self.delivered, self.statuses()), ([], [], []))
+
+    def test_a_restart_keeps_the_ruling_and_its_blockers_in_scope(self) -> None:
+        scope = {"project": "demo-repo", "repo_root": "/tmp/demo-repo", "goal_id": "demo-goal",
+                 "wave_branch": "wave/demo-goal", "task_id": "t1"}
+        for key, other in (("repo_root", "/tmp/other"), ("goal_id", "other"), ("wave_branch", "wave/other"),
+                           ("task_id", "t9"), ("project", "other")):
+            row = create_question(
+                self.conn, run_id="old", round_num=1, kind="critic_ask", recipient_planner="planner-a",
+                question={"summary": "?"}, now_iso=self.stamp(), expires_at="2030-01-01T01:00:00Z",
+                **{**scope, key: other},
+            )
+            self.answer(row["question_id"], f"LEAK from another {key}")
+        self.verdicts["t1"] = [self.ask(self.BUG)]
+        self.on_sleep = [lambda: (self.answer(), stop_loop_run(self.conn, "run-1", "operator"))]
+        self.assertEqual(self.run_loop(self.envelope())["status"], "stopped_manual")
+        report = self.run_loop(self.envelope(), run_id="run-2")
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual(len(self.launches), 2)
+        task_id, round_num, feedback = self.launches[1]
+        self.assertEqual((task_id, round_num), ("t1", 1))
+        self.assertIn("Use the file store.", feedback)
+        self.assertIn("Leaked handle", feedback)
+        self.assertNotIn("LEAK", feedback)
+
+    def test_question_fields_load_and_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "goal.toml"
+            task = '[[tasks]]\ntask_id = "t1"\ngoal = "g"\nacceptance_cmd = "true"\nallowed_paths = ["a.py"]\n'
+            for head, expected in (
+                ("spend_cap_usd = 1\n", (None, 1800.0)),
+                ('spend_cap_usd = 1\nowner_planner = " "\n', (None, 1800.0)),
+                ('spend_cap_usd = 1\nowner_planner = "p"\nquestion_timeout_sec = 5\n', ("p", 5.0)),
+                ('[goal]\nowner_planner = "p"\n[limits]\nspend_cap_usd = 1\nquestion_timeout_sec = 7.5\n', ("p", 7.5)),
+            ):
+                path.write_text(head + task, encoding="utf-8")
+                loaded = load_goal_envelope_toml(path, base_sha="abc", hook_set_hash="h")
+                self.assertEqual((loaded.owner_planner, loaded.question_timeout_sec), expected)
+        for bad in ({"question_timeout_sec": 0}, {"question_timeout_sec": math.inf}, {"question_timeout_sec": True},
+                    {"owner_planner": 7}):
+            with self.subTest(bad=bad), self.assertRaises(EnvelopeValidationError):
+                validate_goal_envelope(self.envelope(**bad))
+
+
+class AnsweredAskRoundTests(unittest.TestCase):
+    """An answered ask gives its critic round back; everything else still counts."""
+
+    @staticmethod
+    def row(round_num: int, verdict: str = "changes_requested", **extra) -> dict:
+        return {"round_num": round_num, "verdict": verdict, "findings_json": "[]", **extra}
+
+    def test_both_round_counters(self) -> None:
+        answered = {"ask_answered": True}
+        for rows, expected in (
+            ([self.row(1)], 2),  # an ask without an answer is an ordinary spent round
+            ([self.row(1, **answered)], 1),
+            ([self.row(1, **answered), self.row(1)], 2),
+            ([self.row(1, **answered), self.row(1), self.row(2, "approve")], 3),
+            ([self.row(1), self.row(2, **answered), self.row(2, **answered)], 2),
+            ([self.row(3, **answered)], 3),  # its earlier rows were superseded: rounds 1 and 2 stay spent
+            ([self.row(1, **answered), self.row(1, "error")], 1),
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(next_effective_round(rows), expected)
+                self.assertEqual(next_governed_round(rows), expected)
+        self.assertEqual(next_governed_round([self.row(1, **answered)], completed_rounds=2), 3)
+
+    def test_ask_reviews_are_recognised_by_their_findings(self) -> None:
+        ask = json.dumps([{"action": "fix"}, {"action": "ask"}])
+        self.assertTrue(is_ask_review({"findings_json": ask}))
+        for other in ('[{"action": "fix"}]', "[]", "not json", None, '{"action": "ask"}'):
+            self.assertFalse(is_ask_review({"findings_json": other}), other)
 
 
 if __name__ == "__main__":

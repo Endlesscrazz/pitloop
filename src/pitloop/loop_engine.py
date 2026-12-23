@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import functools
 import hashlib
 import inspect
@@ -34,6 +34,10 @@ from .failover_cooldown import (
     load_active_cooldowns,
     record_quota_cooldown,
     select_healthy_failover,
+)
+from .loop_questions import (
+    cancel_pending_questions, create_question, deliver_question_to_planner, expire_due_questions, get_question,
+    list_answered_rulings, question_overdue, question_summary,
 )
 from .schema import (
     LEDGER_TABLES_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
@@ -88,6 +92,12 @@ DEFAULT_WALL_CLOCK_SEC = 6 * 3600.0
 DEFAULT_MAX_FIX_ROUNDS = 2
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 SLEEP_GAP_THRESHOLD_SEC = 300.0
+DEFAULT_QUESTION_TIMEOUT_SEC = 1800.0
+# Reviewer questions one task may get answered, over every run of its goal, before a human takes over.
+MAX_QA_ROUNDS_PER_TASK = 2
+DEFAULT_QUESTION_POLL_SEC = 5.0
+# Far below SLEEP_GAP_THRESHOLD_SEC, so waiting for an answer always counts as active wall-clock time.
+MAX_QUESTION_POLL_SEC = 60.0
 LAUNCH_FAILURE_DEDUP_SEC = 10.0
 MAX_TASK_GOAL_CHARS = 600
 
@@ -172,7 +182,7 @@ _GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
 }
 _GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
 # Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
-_DEFERRED_GOAL_KEYS = ("owner_planner", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd")
+_DEFERRED_GOAL_KEYS = ("agents_cap_usd", "driver_cap_usd")
 
 
 @dataclass(frozen=True)
@@ -471,6 +481,9 @@ class GoalEnvelope:
     deferred_fields: tuple[str, ...] = ()
     # Set only by `loop start --allow-override`; stored in loop_runs.override_json.
     override_record: dict[str, Any] | None = None
+    # Who answers reviewer questions (None: an "ask" parks its task at once) and for how long to wait.
+    owner_planner: str | None = None
+    question_timeout_sec: float = DEFAULT_QUESTION_TIMEOUT_SEC
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -480,6 +493,12 @@ class GoalEnvelope:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _aware_utc(iso_text: str) -> datetime:
+    """An ISO timestamp as an aware UTC datetime; a time without a zone is read as UTC."""
+    parsed = datetime.fromisoformat(str(iso_text).strip())
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
 @contextlib.contextmanager
@@ -1133,6 +1152,10 @@ def load_goal_envelope_toml(
         )
     worker_watchdog_sec = float(raw_watchdog)
 
+    owner_planner = _pick("owner_planner")
+    if owner_planner is not None and not isinstance(owner_planner, str):
+        raise EnvelopeValidationError(f"owner_planner must be a string, got {owner_planner!r}")
+
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list):
         raise EnvelopeValidationError("goal.toml must define a [[tasks]] array")
@@ -1205,7 +1228,34 @@ def load_goal_envelope_toml(
         executor_policy=_parse_policy_section(raw, "executors", "executors"),
         reviewer_policy=_parse_policy_section(raw, "reviewers", "reviewers"),
         deferred_fields=_declared_deferred_fields(raw),
+        owner_planner=(owner_planner or "").strip() or None,
+        question_timeout_sec=_question_timeout(_pick("question_timeout_sec", DEFAULT_QUESTION_TIMEOUT_SEC)),
     )
+
+
+def _question_timeout(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise EnvelopeValidationError(f"question_timeout_sec must be a finite positive number, got {value!r}")
+    return float(value)
+
+
+def with_stored_question_fields(
+    envelope: GoalEnvelope, goal: Mapping[str, Any], raw: Mapping[str, Any],
+) -> GoalEnvelope:
+    """Fill the question fields from the registered goal row (`raw` is the parsed goal.toml).
+
+    A locked goal's row was written from this same file, so an owner there is at least as recent
+    (`goal update --owner`) and wins. On any other goal the file wins and the row fills a gap.
+    """
+    stored_owner = str(goal.get("owner_planner") or "").strip() or None
+    locked = goal.get("spec_sha256") is not None
+    owner = (stored_owner or envelope.owner_planner) if locked else (envelope.owner_planner or stored_owner)
+    timeout = envelope.question_timeout_sec
+    limits = _load_policy(goal["limits_json"]) if goal.get("limits_json") is not None else None
+    declared = any("question_timeout_sec" in (section or {}) for section in (raw.get("goal"), raw.get("limits"), raw))
+    if not declared and isinstance(limits, Mapping) and "question_timeout_sec" in limits:
+        timeout = _question_timeout(limits["question_timeout_sec"])
+    return replace(envelope, owner_planner=owner, question_timeout_sec=timeout)
 
 
 @dataclass(frozen=True)
@@ -1232,9 +1282,6 @@ def load_goal_contract(path: Path) -> GoalContract:
     validate_goal_envelope(envelope)
     goal_section = raw.get("goal") or {}
     limits_section = raw.get("limits") or {}
-    owner = next((s["owner_planner"] for s in (goal_section, limits_section, raw) if "owner_planner" in s), None)
-    if owner is not None and not isinstance(owner, str):
-        raise EnvelopeValidationError(f"owner_planner must be a string, got {owner!r}")
     result = next((
         value for value in (goal_section.get("result_summary"), goal_section.get("result"), raw.get("result"))
         if value not in (None, "", {}, [])
@@ -1258,7 +1305,7 @@ def load_goal_contract(path: Path) -> GoalContract:
         project=envelope.project or None,
         wave_branch=envelope.wave_branch,
         planned_sessions=len(envelope.tasks),
-        owner_planner=(owner or "").strip() or None,
+        owner_planner=envelope.owner_planner,
         columns={
             "spec_path": str(goal_file.path.resolve()),
             "spec_sha256": goal_file.spec_sha256,
@@ -1288,9 +1335,6 @@ def stored_deferred_fields(goal: Mapping[str, Any]) -> tuple[str, ...]:
             found.append(label)
         else:
             found.extend(key for key in _DEFERRED_GOAL_KEYS if value.get(key) not in (None, ""))
-    # A plain `--owner` label on an unlocked legacy goal is not a contract field.
-    if goal.get("spec_sha256") is not None and goal.get("owner_planner"):
-        found.append("owner_planner")
     return tuple(found)
 
 
@@ -1474,6 +1518,10 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
         raise EnvelopeValidationError(
             f"failover_executors must be a sequence of non-empty strings, got {failover!r}"
         )
+
+    if envelope.owner_planner is not None and not isinstance(envelope.owner_planner, str):
+        raise EnvelopeValidationError(f"owner_planner must be a string, got {envelope.owner_planner!r}")
+    _question_timeout(envelope.question_timeout_sec)
 
     wb = envelope.wave_branch
     if not isinstance(wb, str) or not wb:
@@ -2338,7 +2386,7 @@ def _refresh_wave_lease(conn: sqlite3.Connection, run_id: str, now_iso: str) -> 
 
 
 def _releases_wave_lease(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Fix the run ID up front and drop that run's lease however the loop ends."""
+    """Fix the run ID up front; cancel that run's open questions and drop its lease however the loop ends."""
 
     @functools.wraps(fn)
     def wrapper(
@@ -2348,6 +2396,12 @@ def _releases_wave_lease(fn: Callable[..., dict[str, Any]]) -> Callable[..., dic
         try:
             return fn(conn, envelope, run_id=run_id, **options)
         finally:
+            now_iso_fn = options.get("now_iso_fn") or _utc_now_iso
+            try:
+                if _has_table(conn, "loop_questions"):
+                    cancel_pending_questions(conn, run_id=run_id, now_iso=_aware_utc(now_iso_fn()).isoformat())
+            except Exception as error:  # never mask the loop's own result or exception
+                print(f"pitloop: could not cancel the open questions of {run_id}: {error}", file=sys.stderr)
             try:
                 if _has_table(conn, "loop_wave_leases"):
                     with _write_tx(conn):
@@ -2599,6 +2653,61 @@ def _format_critic_feedback(
     return "\n".join(lines)
 
 
+def load_planner_rulings(
+    conn: sqlite3.Connection, *, project: str, repo_root: Path | str, goal_id: str, wave_branch: str, task_id: str,
+) -> list[dict[str, Any]]:
+    """The planner's answers to reviewer questions of exactly this scope, oldest first."""
+    if not _has_table(conn, "loop_questions"):
+        return []
+    return [row for row in list_answered_rulings(
+        conn, project=project, repo_root=repo_root, goal_id=goal_id, wave_branch=wave_branch, task_id=task_id,
+    ) if row["kind"] == "critic_ask"]
+
+
+def format_planner_rulings(rulings: Sequence[Mapping[str, Any]]) -> str:
+    """The block that gives a worker and its critic the same settled answers ("" without any)."""
+    if not rulings:
+        return ""
+    lines = ["Planner rulings for this task. They settle these reviewer questions: follow them, never ask them again."]
+    for idx, ruling in enumerate(rulings, start=1):
+        lines.append(f"{idx}. [{ruling['question_id']}] Question: {question_summary(ruling)}")
+        lines.append(f"   Ruling by {ruling['answered_by']} at {ruling['answered_at']}:")
+        lines.extend(f"   {line}" for line in str(ruling["answer_text"]).strip().splitlines())
+    return "\n".join(lines)
+
+
+def _question_deadline(now: datetime, timeout_sec: float) -> datetime:
+    """The deadline rounded UP to a whole second: the store drops fractions, which would cut the wait."""
+    deadline = now.astimezone(timezone.utc) + timedelta(seconds=timeout_sec)
+    if deadline.microsecond:
+        deadline = deadline.replace(microsecond=0) + timedelta(seconds=1)
+    return deadline
+
+
+def _ask_blocker_feedback(question: Mapping[str, Any]) -> str | None:
+    """Fix instructions for the ordinary blockers that arrived in the same review as this question."""
+    payload = json.loads(question["question_json"])
+    blockers = payload.get("blockers") or []
+    if not blockers:
+        return None
+    return _format_critic_feedback(question["round_num"], blockers, str(payload.get("review_summary") or ""))
+
+
+@dataclass(frozen=True)
+class _PausedTask:
+    """One task that waits for a planner's answer, with all it needs to repeat the round it asked in."""
+
+    question_id: str
+    expires_at: datetime
+    round_num: int  # completed fix rounds; the round that asked is not one of them
+    prev_tree_hash: str | None
+    prev_blocker_count: int | None
+    active_task: LoopTaskSpec
+    tried_executors: tuple[str, ...]
+    failover_reason: str | None
+    feedback: str | None = None
+
+
 def _detect_tree_hash_changed(
     worker_result: dict[str, Any],
     *,
@@ -2642,6 +2751,9 @@ def run_unattended_loop(
     failover_mode: str | None = None,
     resolve_executor_fn: Callable[[LoopTaskSpec], str] | None = None,
     policy_check_fn: Callable[[LoopTaskSpec, str | None], str | None] | None = None,
+    deliver_question_fn: Callable[[sqlite3.Connection, str], tuple[bool, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    poll_interval_sec: float = DEFAULT_QUESTION_POLL_SEC,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
 
@@ -2665,6 +2777,12 @@ def run_unattended_loop(
     `policy_check_fn(task, failover_reason)` says why that task may not launch on `task.executor` under
     the goal policy. Without it the envelope policy is checked with the model unproven. A refusal parks
     the task as "executor_policy_violation" without a retry or a fix round.
+
+    Reviewer questions: without `envelope.owner_planner` an "ask" finding parks its task at once as
+    "critic_ask_human". With one, the question goes to that planner (`deliver_question_fn(conn, question_id)`
+    returns (delivered, receipt or reason)) and only that task waits; the other tasks keep running.
+    An answer repeats the round that asked, so it costs no fix round. With nothing else to run the loop
+    polls every `poll_interval_sec` (at most MAX_QUESTION_POLL_SEC) and checks every goal guard each time.
     """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
@@ -2696,10 +2814,7 @@ def run_unattended_loop(
         """The injected clock as an aware UTC datetime; None lets the store read the real clock."""
         if now_iso_fn is None:
             return None
-        parsed = datetime.fromisoformat(str(now_iso_fn()).strip())
-        return (
-            parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-        )
+        return _aware_utc(now_iso_fn())
 
     def _effective_failover_chain(current_exec: str) -> tuple[str, ...]:
         if failover_chain_fn is not None:
@@ -2903,8 +3018,127 @@ def run_unattended_loop(
             )
     pending_ids = [] if final_status is not None else [tid for tid in pending_ids if tid not in merged_tasks]
 
-    while pending_ids:
-        task_id = pending_ids.pop(0)
+    owner_planner = (envelope.owner_planner or "").strip()
+    awaiting: dict[str, _PausedTask] = {}
+    resumed: dict[str, _PausedTask] = {}
+
+    def _question_now() -> datetime:
+        return _cooldown_now() or datetime.now(timezone.utc)
+
+    def _rulings(task_id: str) -> list[dict[str, Any]]:
+        return load_planner_rulings(
+            conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+            wave_branch=envelope.wave_branch, task_id=task_id,
+        )
+
+    def _with_rulings(task_id: str, text: str | None) -> str | None:
+        """Every worker launch carries the task's rulings, also on round 1 after a restart."""
+        return "\n\n".join(filter(None, (format_planner_rulings(_rulings(task_id)), text))) or None
+
+    def _ask_planner(
+        task_id: str, round_num: int, critic_result: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Store and deliver one question: (question, None), or (None, why the task parks now)."""
+        if len(_rulings(task_id)) >= MAX_QA_ROUNDS_PER_TASK:
+            return None, "critic_ask_human_qa_cap"
+        asks = [dict(item) for item in critic_result["ask_findings"]]
+        question = None
+        try:
+            now = _question_now()
+            question = create_question(
+                conn, run_id=run_id, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                wave_branch=envelope.wave_branch, task_id=task_id, round_num=round_num, kind="critic_ask",
+                recipient_planner=owner_planner, now_iso=now.isoformat(),
+                expires_at=_question_deadline(now, envelope.question_timeout_sec).isoformat(),
+                question={
+                    "summary": "; ".join(
+                        ": ".join(dict.fromkeys(str(item[key]) for key in ("title", "detail") if item.get(key)))
+                        for item in asks
+                    ),
+                    "ask_findings": asks,
+                    "blockers": [
+                        dict(item) for item in critic_result.get("blockers") or []
+                        if item.get("action") != "ask" and item not in asks
+                    ],
+                    "review_summary": str(critic_result.get("summary") or ""),
+                    # The exact review this question came from; an answer gives that round back.
+                    "review_id": critic_result.get("review_id"),
+                },
+            )
+            if deliver_question_fn is not None:
+                delivered, detail = deliver_question_fn(conn, question["question_id"])
+            else:
+                delivered, detail = deliver_question_to_planner(
+                    conn, question["question_id"], now_fn=lambda: _question_now().timestamp(),
+                )
+        except Exception as error:  # an undelivered question must never leave the loop waiting
+            delivered, detail = False, f"{type(error).__name__}: {error}"
+        if delivered:
+            return question, None
+        if question is not None:
+            # Only this question: other tasks of the run may still wait for theirs.
+            with _write_tx(conn):
+                conn.execute(
+                    "UPDATE loop_questions SET status = 'cancelled' WHERE question_id = ? AND status = 'pending'",
+                    (question["question_id"],),
+                )
+        return None, f"critic_ask_human_delivery_refused: {detail}"[:500]
+
+    def _settle_questions() -> None:
+        """Queue every answered task to run next; park one whose question expired or was cancelled."""
+        now_iso = _question_now().isoformat()
+        answered: list[str] = []
+        for task_id, paused in list(awaiting.items()):
+            question = get_question(conn, paused.question_id)
+            if question is not None and question_overdue(question, now_iso=now_iso):
+                expire_due_questions(conn, now_iso=now_iso)
+                question = get_question(conn, paused.question_id)  # an answer may have won the race
+            status = "cancelled" if question is None else question["status"]
+            if status == "pending":
+                continue
+            del awaiting[task_id]
+            if status == "answered":
+                resumed[task_id] = replace(paused, feedback=_ask_blocker_feedback(question))
+                answered.append(task_id)
+            else:
+                # Nobody answered: not a failure of the work, so consecutive_failures stays as it is.
+                parked_tasks[task_id] = (
+                    "critic_ask_human_timeout" if status == "expired" else "critic_ask_human_cancelled"
+                )
+        pending_ids[:0] = answered
+
+    def _next_ready_task() -> str | None:
+        """The first open task whose dependencies are all settled (none of them waits or is still to run)."""
+        settled = {*merged_tasks, *parked_tasks, *skipped_tasks}
+        ready = next((tid for tid in pending_ids if settled.issuperset(tasks_by_id[tid].depends_on)), None)
+        if ready is not None:
+            pending_ids.remove(ready)
+        return ready
+
+    while pending_ids or awaiting:
+        if awaiting:
+            # Every poll: a stop, a cap, or a changed hook wins over the wait and over a new answer.
+            guard_hit = _check_goal_guards()
+            if guard_hit is not None:
+                final_status, stop_reason = guard_hit
+                break
+            _settle_questions()
+        next_task = _next_ready_task()
+        if next_task is None:
+            if awaiting:
+                _update_loop_progress(
+                    conn,
+                    run_id,
+                    cost_state=(cost_status, unknown_cost_ops),
+                    spent_usd=spent_usd,
+                    elapsed_active_sec=elapsed_active_sec,
+                    consecutive_failures=consecutive_failures,
+                    now_iso=get_now_iso(),
+                )
+                remaining = (min(item.expires_at for item in awaiting.values()) - _question_now()).total_seconds()
+                sleep_fn(max(0.0, min(poll_interval_sec, MAX_QUESTION_POLL_SEC, remaining)))
+            continue
+        task_id = next_task
         task = tasks_by_id[task_id]
 
         blocked_dep = next(
@@ -2926,10 +3160,11 @@ def run_unattended_loop(
         task_merged = False
         task_park_reason: str | None = None
         halted_mid_task = False
+        paused = resumed.pop(task_id, None)
 
         # Per-task failover state; envelope.tasks and other tasks are never mutated.
         active_task = task
-        if resolve_executor_fn is not None:
+        if resolve_executor_fn is not None and paused is None:
             active_task = replace(task, executor=resolve_executor_fn(task))
         tried_executors: list[str] = [active_task.executor]
         failover_retry = False
@@ -2941,6 +3176,16 @@ def run_unattended_loop(
         # consuming a fix round; failovers are bounded by len(failover_executors)
         # because every failover adds a new, never-tried executor family.
         round_num = 0
+        if paused is not None:
+            round_num, feedback = paused.round_num, paused.feedback
+            prev_tree_hash, prev_blocker_count = paused.prev_tree_hash, paused.prev_blocker_count
+            active_task, tried_executors = paused.active_task, list(paused.tried_executors)
+            task_failover_reason = paused.failover_reason
+        else:
+            earlier_rulings = _rulings(task_id)
+            if earlier_rulings:
+                # An earlier run ended after this answer: its review's other blockers may still be open.
+                feedback = _ask_blocker_feedback(earlier_rulings[-1])
         while round_num < envelope.max_fix_rounds:
             round_num += 1
             if round_num > 1 or failover_retry:
@@ -3095,12 +3340,14 @@ def run_unattended_loop(
                     wave_branch=envelope.wave_branch, task_id=task.task_id, round_num=round_num,
                     harness=active_task.executor, model=None, custom=custom_harnesses, now_iso=get_now_iso(),
                 )
+            # `feedback` itself stays without the rulings, so later rounds never stack copies of them.
+            launch_feedback = _with_rulings(task.task_id, feedback)
             if _accepts_kwarg(worker_fn, "failover_reason"):
                 worker_result = worker_fn(
-                    active_task, round_num, feedback, failover_reason=task_failover_reason,
+                    active_task, round_num, launch_feedback, failover_reason=task_failover_reason,
                 )
             else:
-                worker_result = worker_fn(active_task, round_num, feedback)
+                worker_result = worker_fn(active_task, round_num, launch_feedback)
             turn_end = float(clock()) if watchdog_on else 0.0
             turn_end_wall = float(wall_clock_fn()) if watchdog_on else 0.0
             _advance_clock()
@@ -3447,9 +3694,23 @@ def run_unattended_loop(
                     break
 
                 ask_findings = critic_result.get("ask_findings") or []
-                if ask_findings:
+                if ask_findings and not owner_planner:
                     # Parks for human input WITHOUT burning or tripping fix_rounds.
                     task_park_reason = "critic_ask_human"
+                    break
+                if ask_findings:
+                    question, task_park_reason = _ask_planner(task.task_id, round_num, critic_result)
+                    if question is not None:
+                        awaiting[task.task_id] = _PausedTask(
+                            question_id=question["question_id"],
+                            expires_at=_aware_utc(question["expires_at"]),
+                            round_num=round_num - 1,
+                            prev_tree_hash=prev_tree_hash,
+                            prev_blocker_count=prev_blocker_count,
+                            active_task=active_task,
+                            tried_executors=tuple(tried_executors),
+                            failover_reason=task_failover_reason,
+                        )
                     break
 
                 verdict = str(critic_result.get("verdict") or "error")
@@ -3545,6 +3806,8 @@ def run_unattended_loop(
 
         if halted_mid_task:
             break
+        if task_id in awaiting:
+            continue
 
         now_iso = get_now_iso()
         if task_merged:

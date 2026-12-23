@@ -27,6 +27,7 @@ import unittest
 from unittest.mock import patch
 
 from ocx.cli import main
+from ocx.critic import list_critic_reviews, next_effective_round, next_governed_round
 from ocx.failover_cooldown import record_quota_cooldown
 from ocx.loop_engine import (
     EnvelopeValidationError,
@@ -39,9 +40,11 @@ from ocx.loop_engine import (
     load_goal_envelope_toml,
     resolve_loop_hook_paths,
     run_unattended_loop,
+    stop_loop_run,
     validate_goal_envelope,
     worktree_hook_drift,
 )
+from ocx.loop_questions import answer_question, create_question, deliver_question_to_planner, get_question
 from ocx.schema import SQLITE_DDL
 from ocx.state_machine import TaskStateMachine
 
@@ -70,7 +73,8 @@ prior = 0
 if calls.exists():
     prior = sum(1 for line in calls.read_text().splitlines() if json.loads(line)["task_id"] == task_id)
 with calls.open("a", encoding="utf-8") as stream:
-    stream.write(json.dumps({"task_id": task_id, "index": prior}) + "\n")
+    prompt = Path(sys.argv[2]).read_text(encoding="utf-8")
+    stream.write(json.dumps({"task_id": task_id, "index": prior, "prompt": prompt}) + "\n")
 
 steps = json.loads((HERE / "scenario.json").read_text()).get(task_id, [{}])
 step = steps[min(prior, len(steps) - 1)]
@@ -123,11 +127,15 @@ import json, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.stdin.read()
-with (HERE / "critic_calls.jsonl").open("a", encoding="utf-8") as stream:
-    stream.write("{}\n")
+prompt = sys.stdin.read()
+calls = HERE / "critic_calls.jsonl"
+prior = len(calls.read_text().splitlines()) if calls.exists() else 0
+with calls.open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps({"prompt": prompt}) + "\n")
 config_path = HERE / "critic.json"
 config = json.loads(config_path.read_text()) if config_path.exists() else {}
+if "steps" in config:  # one reply per call; the last one repeats
+    config = config["steps"][min(prior, len(config["steps"]) - 1)]
 if "raw" in config:
     sys.stdout.write(config["raw"])
 else:
@@ -261,6 +269,9 @@ class LoopCliE2EBase(unittest.TestCase):
     def critic_calls(self):
         path = self.fixture_dir / "critic_calls.jsonl"
         return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def critic_prompts(self):
+        return [json.loads(line)["prompt"] for line in (self.fixture_dir / "critic_calls.jsonl").read_text().splitlines()]
 
     def observations(self):
         path = self.fixture_dir / "observations.jsonl"
@@ -1063,8 +1074,6 @@ class LockedGoalCliTests(GoalContractCliBase):
         for field, extra in (
             ("[[checks]]", '[[checks]]\nid = "c"\ncmd = "true"\n'),
             ("result", 'result = "the feature works"\n'),
-            ("owner_planner", 'owner_planner = "lead"\n'),
-            ("question_timeout_sec", "question_timeout_sec = 60\n"),
             ("agents_cap_usd", "agents_cap_usd = 1\n"),
             ("driver_cap_usd", "driver_cap_usd = 1\n"),
         ):
@@ -1081,14 +1090,164 @@ class LockedGoalCliTests(GoalContractCliBase):
                 self.assertIn(field, out + err)
                 self.assert_nothing_launched()
 
-    def test_stored_owner_on_a_locked_goal_refuses_execute(self):
-        self.contract()
+    def test_question_fields_are_enforced_and_execute(self):
+        self.contract(extra='owner_planner = "lead"\nquestion_timeout_sec = 60\n')
         self.register()
-        self.assertEqual(self.cli("goal", "update", "e2e", "--owner", "lead")[0], 0)
-        code, _, out, err = self.start()
-        self.assertNotEqual(code, 0)
-        self.assertIn("owner_planner", out + err)
-        self.assert_nothing_launched()
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["not_enforced_yet"], [])
+        self.assertEqual((payload["owner_planner"], payload["question_timeout_sec"]), ("lead", 60.0))
+
+    def test_stored_owner_reaches_the_loop(self):
+        self.contract(extra='owner_planner = "lead"\n')
+        self.register()
+        self.assertEqual(self.cli("goal", "update", "e2e", "--owner", "successor")[0], 0)
+        code, payload, out, err = self.start(execute=False)
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["owner_planner"], "successor", "a locked goal's row is the newer owner")
+        self.assertEqual(payload["question_timeout_sec"], 1800.0)
+        # On a goal that was never registered from a file, the file wins and the row fills a gap.
+        self.assertEqual(self.cli("goal", "create", "old", "--title", "Legacy", "--owner", "stored")[0], 0)
+        for extra, owner in (('owner_planner = "lead"\n', "lead"), ("", "stored")):
+            self.contract(extra=extra, goal_id="old")
+            code, payload, out, err = self.start(execute=False)
+            self.assertEqual((code, payload["owner_planner"]), (0, owner), err + out)
+
+    def test_invalid_question_fields_are_refused(self):
+        for extra in ("question_timeout_sec = 0\n", "question_timeout_sec = -1\n", "question_timeout_sec = nan\n",
+                      'question_timeout_sec = "60"\n', "question_timeout_sec = true\n", "owner_planner = 1\n"):
+            with self.subTest(extra=extra):
+                self.contract(extra=extra)
+                code, _, out, err = self.start(execute=False)
+                self.assertNotEqual(code, 0)
+                self.assertIn(extra.split(" =")[0], out + err)
+
+
+class PlannerQuestionCliTests(GoalContractCliBase):
+    """Reviewer questions through the real CLI loop, worker, critic, and stored review rows."""
+
+    COST = {"total_cost_usd": 0.0, "cost_status": "zero_fixture", "reviewed_files": ["src/t1.py"]}
+
+    @staticmethod
+    def finding(title, action):
+        return {"category": "design", "file_path": "src/t1.py", "line_number": 1, "title": title,
+                "detail": f"{title} detail", "suggested_fix": None, "action": action}
+
+    def setUp(self):
+        super().setUp()
+        self.contract(tier=2, extra='owner_planner = "lead"\n')
+        self.scenario({"t1": [{"write": {"src/t1.py": f"A = {n}\n"}, "stdout": ZERO} for n in range(1, 6)]})
+        ask = {"fields": {**self.COST, "verdict": "changes_requested", "blockers": [
+            self.finding("Which store?", "ask"), self.finding("Leaked handle", "fix")]}}
+        reject = {"fields": {**self.COST, "verdict": "changes_requested",
+                             "blockers": [self.finding("Wrong constant", "fix")]}}
+        self.critic_config({"steps": [ask, reject, {"fields": self.COST}]})
+
+    def answering(self, then=None):
+        """Real inbox delivery, then the planner's answer arrives before the first poll."""
+        def deliver(conn, question_id, **options):
+            result = deliver_question_to_planner(conn, question_id, **{**options, "env": {}})
+            self.assertTrue(result[0], result)
+            answer_question(conn, question_id, "Use the file store.", actor="lead", env={})
+            self.rounds_after_answer = self.next_rounds(conn)
+            if then is not None:
+                then(conn, question_id)
+            return result
+        return patch("ocx.loop_engine.deliver_question_to_planner", deliver)
+
+    @staticmethod
+    def next_rounds(conn):
+        task = conn.execute("SELECT project, review_rounds FROM tasks WHERE task_id = 't1'").fetchone()
+        rows = list_critic_reviews(conn, task[0], "t1")
+        return next_effective_round(rows, fallback_rounds=task[1]), next_governed_round(rows, completed_rounds=task[1])
+
+    def test_tier2_ask_answer_reject_fix_approve_stays_inside_the_round_cap(self):
+        with self.answering():
+            code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual(self.sql("SELECT round_num, verdict FROM critic_reviews ORDER BY review_id"),
+                         [(1, "changes_requested"), (1, "changes_requested"), (2, "approve")])
+        self.assertEqual(self.rounds_after_answer, (1, 1))
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(self.next_rounds(conn), (3, 3), "both real rounds still count against the cap of 2")
+        self.assertEqual(self.sql("SELECT task_id, priority FROM planner_delivery_queue"), [("t1", "decision")])
+
+        prompts = [call["prompt"] for call in self.calls("t1")]
+        self.assertEqual(len(prompts), 3)
+        self.assertNotIn("Use the file store.", prompts[0])
+        self.assertIn("Leaked handle", prompts[1])
+        self.assertIn("Wrong constant", prompts[2])
+        for prompt in prompts[1:]:
+            self.assertEqual(prompt.count("Use the file store."), 1)
+        first, *later = self.critic_prompts()
+        self.assertNotIn("Use the file store.", first)
+        self.assertEqual(len(later), 2)
+        for prompt in later:
+            self.assertIn("Use the file store.", prompt)
+
+    def test_an_unanswered_ask_still_spends_its_round(self):
+        self.write_goal([{"id": "t1", "paths": ["src/t1.py"], "tier": 2}],
+                        extra='spend_cap_usd = 5\nowner_planner = "lead"\nquestion_timeout_sec = 1\n')
+        with patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "0"}):
+            code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["parked_tasks"], {"t1": "critic_ask_human_timeout"})
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(self.next_rounds(conn), (2, 2))
+
+    def test_disabled_delivery_parks_the_task(self):
+        with patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "1"}), \
+                patch("ocx.loop_engine.time.sleep") as sleep:
+            code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["parked_tasks"],
+                         {"t1": "critic_ask_human_delivery_refused: planner_notify_disabled"})
+        self.assertNotIn(5.0, [call.args[0] for call in sleep.call_args_list])
+        self.assertEqual(self.sql("SELECT status FROM loop_questions"), [("cancelled",)])
+
+    def test_restart_gives_worker_and_critic_the_ruling_of_this_scope_only(self):
+        def stop_and_add_foreign_rulings(conn, question_id):
+            mine = get_question(conn, question_id)
+            scope = {key: mine[key] for key in ("project", "repo_root", "goal_id", "wave_branch", "task_id")}
+            for key, other in (("repo_root", str(self.root / "other")), ("goal_id", "other"),
+                               ("wave_branch", "wave/other"), ("task_id", "t9")):
+                row = create_question(
+                    conn, run_id="other-run", round_num=1, kind="critic_ask", recipient_planner="lead",
+                    question={"summary": "?"}, expires_at="2999-01-01T00:00:00Z", **{**scope, key: other},
+                )
+                answer_question(conn, row["question_id"], "LEAKED RULING", actor="lead", env={})
+            stop_loop_run(conn, mine["run_id"], "operator")
+
+        with self.answering(then=stop_and_add_foreign_rulings):
+            code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (1, "stopped_manual"), err + out)
+        self.assertEqual((len(self.calls("t1")), self.critic_calls()), (1, 1))
+        self.critic_config({"fields": self.COST})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        worker, critic = self.calls("t1")[1]["prompt"], self.critic_prompts()[1]
+        self.assertIn("Leaked handle", worker)
+        for prompt in (worker, critic):
+            self.assertIn("Use the file store.", prompt)
+            self.assertNotIn("LEAKED RULING", prompt)
+
+    def test_goal_stop_while_waiting_cancels_the_question(self):
+        def deliver(conn, question_id, **options):
+            code, out, err = self.cli("goal", "stop", "e2e", "--reason", "operator")
+            self.assertEqual(code, 0, err + out)
+            return True, {}
+
+        with patch("ocx.loop_engine.deliver_question_to_planner", deliver):
+            code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (1, "stopped_goal"), err + out)
+        self.assertEqual(self.sql("SELECT status FROM loop_questions"), [("cancelled",)])
+        self.assertEqual(len(self.calls("t1")), 1)
+
+    def test_without_an_owner_nothing_is_stored(self):
+        self.write_goal([{"id": "t1", "paths": ["src/t1.py"], "tier": 2}], extra="spend_cap_usd = 5\n")
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["parked_tasks"]), (1, {"t1": "critic_ask_human"}), err + out)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM loop_questions"), [(0,)])
 
 
 class GoalPolicyCliTests(GoalContractCliBase):
