@@ -620,6 +620,39 @@ class I4PermanentStallTests(CaptureTestCase):
         self.assertEqual(stderr, b"")
         self.assertIn(b"CHILD_AFTER_CAPTURE_LINE\n", bytes(drained[fill:]))
 
+    def test_i4_must_fire_child_interpreter_exits_zero_while_sys_stdout_stays_stalled(self):
+        child_code = (
+            "import sys, os, threading\n"
+            "from ocx.backends import SubprocessBackend\n"
+            "from ocx.schema import LaunchPlan\n"
+            "worker = 'import os; os.write(1, b\"M\" * 20000)'\n"
+            "plan = LaunchPlan(executor='custom', model='m', argv=(sys.executable, '-B', '-c', worker),\n"
+            "                  env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')}, cwd=os.getcwd(),\n"
+            "                  herdr_kind='custom', herdr_args=())\n"
+            "handle = SubprocessBackend().launch(plan, task_id='t', wait=True, capture_output=True,\n"
+            "                                    forward_stdout=sys.stdout, forward_flush_timeout=0.2)\n"
+            "assert handle.exit_code == 0, handle.exit_code\n"
+            "assert handle.stdout == 'M' * 20000, len(handle.stdout)\n"
+            "assert any(t.name == 'pitloop-forward-stdout' for t in threading.enumerate()), 'no stalled forwarder'\n"
+        )
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)  # never read: the pipe stays stalled past interpreter exit
+        fill_pipe(write_fd)
+        isolated = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": SRC_DIR,
+                    "XDG_CONFIG_HOME": self.tmp, "XDG_DATA_HOME": self.tmp,
+                    "OCX_CONFIG_PATH": self.path("config.json"), "OCX_DISABLE_PLANNER_NOTIFY": "1"}
+        try:
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c", child_code], stdout=write_fd, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL, env=isolated,
+            )
+        finally:
+            os.close(write_fd)
+        self.popen.processes.append(child)
+        _, stderr = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertEqual(stderr, b"")
+
     def test_i4_must_fire_second_launch_on_same_stalled_sink_still_captures_and_bounds_threads(self):
         sink = PipeSink(self, stalled=True)
         first = self.run_capture(self.STALL_WORKER, forward_stderr=sink.sink, forward_flush_timeout=0.25)
@@ -1101,6 +1134,45 @@ class UnitContractTests(CaptureTestCase):
 
         for error in (BrokenPipeError(), OSError("gone"), ValueError("closed")):
             _write_chunk(Broken(error), b"x")
+
+    def test_write_chunk_writes_a_real_pipe_through_its_descriptor_across_short_writes(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        class DescriptorOnly:
+            """Any use of the buffered or text write path fails the test."""
+
+            def fileno(self):
+                return write_fd
+
+            @property
+            def buffer(self):
+                raise AssertionError("the buffered writer must not be touched")
+
+            def write(self, _data):
+                raise AssertionError("the sink's write must not be called")
+
+        payload = bytes(range(256)) * 4  # below the smallest pipe buffer, so no drainer is needed
+        real_write = os.write
+
+        def short_write(fd, data):
+            return real_write(fd, data[:100] if fd == write_fd else data)
+
+        with mock.patch.object(backends.os, "write", side_effect=short_write):
+            _write_chunk(DescriptorOnly(), payload)
+        received = bytearray()
+        while len(received) < len(payload):
+            received.extend(os.read(read_fd, 65536))
+        self.assertEqual(bytes(received), payload)
+
+    def test_write_chunk_never_falls_back_when_the_descriptor_is_broken(self):
+        for error in (OSError("gone"), ValueError("closed")):
+            sink = Mock(closed=False)
+            sink.fileno.side_effect = error
+            _write_chunk(sink, b"x")
+            sink.buffer.write.assert_not_called()
+            sink.write.assert_not_called()
 
     def test_zero_max_capture_bytes_returns_empty_strings(self):
         sink = PipeSink(self)

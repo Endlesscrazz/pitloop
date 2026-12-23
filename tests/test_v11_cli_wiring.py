@@ -757,16 +757,30 @@ class LoopExecuteSupervisionTests(ExecuteHarness):
 
         real_sleep, interrupts = time.sleep, []
 
+        launched = []
+        real_launch = cli_module.SubprocessBackend.launch
+
+        def recording_launch(backend, *args, **kwargs):
+            handle = real_launch(backend, *args, **kwargs)
+            launched.append(handle.pid)
+            return handle
+
         def interrupting_sleep(seconds):
-            if not interrupts:
+            # cli_module.time is the global module: only the supervision poll of a live worker may interrupt.
+            if launched and not interrupts and seconds == cli_module._LOOP_POLL_SEC:
                 interrupts.append(True)
                 raise KeyboardInterrupt
             real_sleep(seconds)
 
         with patch.object(cli_module, "terminate_process_group", side_effect=spy), \
+                patch.object(cli_module.SubprocessBackend, "launch", recording_launch), \
                 patch.object(cli_module.time, "sleep", side_effect=interrupting_sleep):
+            # Setup sleeps before the worker exists (a timed subprocess wait under load) must pass through.
+            time.sleep(0.0005)
+            time.sleep(cli_module._LOOP_POLL_SEC)
             with self.assertRaises(KeyboardInterrupt):
                 self.run_sleeper()
+        self.assertEqual(terminated, launched)
         self.assertEqual(len(terminated), 1)
         self.assertDead(terminated[0])
 
