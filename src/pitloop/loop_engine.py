@@ -182,7 +182,8 @@ _GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
 }
 _GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
 # Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
-_DEFERRED_GOAL_KEYS = ("agents_cap_usd", "driver_cap_usd")
+# No limit key is deferred now (`goal watch` enforces the spend caps); [[checks]] and result still are.
+_DEFERRED_GOAL_KEYS: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1151,6 +1152,14 @@ def load_goal_envelope_toml(
             f"worker_watchdog_sec must be a non-negative number, got {raw_watchdog!r}"
         )
     worker_watchdog_sec = float(raw_watchdog)
+
+    # `goal watch` reads these from the stored contract; a bad value would leave the cap unenforced.
+    for key in ("agents_cap_usd", "driver_cap_usd"):
+        cap = _pick(key)
+        if cap is not None and (
+            isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < 0
+        ):
+            raise EnvelopeValidationError(f"{key} must be a finite number of at least 0, got {cap!r}")
 
     owner_planner = _pick("owner_planner")
     if owner_planner is not None and not isinstance(owner_planner, str):
