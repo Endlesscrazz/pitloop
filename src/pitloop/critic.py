@@ -271,15 +271,39 @@ def latest_non_error_review(
     )
 
 
+def is_ask_review(review_row: Mapping[str, Any]) -> bool:
+    """True when a stored review has a finding that asks for a decision (action "ask")."""
+    findings = review_row.get("findings_json") or []
+    if isinstance(findings, str):
+        try:
+            findings = json.loads(findings)
+        except ValueError:
+            return False
+    return isinstance(findings, list) and any(
+        isinstance(finding, Mapping) and finding.get("action") == "ask" for finding in findings
+    )
+
+
+def _highest_spent_round(prior_reviews: Sequence[Mapping[str, Any]]) -> int:
+    """The last review round these rows used up.
+
+    An error row uses none. A review whose question was answered (`ask_answered`, set by
+    `list_critic_reviews`) gives its own round back, but still proves the rounds before it.
+    An ask that nobody answered counts like any other review.
+    """
+    return max(
+        (int(row.get("round_num", 0) or 0) - (1 if row.get("ask_answered") is True else 0)
+         for row in prior_reviews if row.get("verdict") != "error"),
+        default=0,
+    )
+
+
 def next_effective_round(
     prior_reviews: Sequence[Mapping[str, Any]], *, fallback_rounds: int = 0,
 ) -> int:
-    """Compute the next round without spending budget on error rows."""
+    """Compute the next round without spending budget on error rows or answered asks."""
     if prior_reviews:
-        return max(
-            (int(row.get("round_num", 0)) for row in prior_reviews if row.get("verdict") != "error"),
-            default=0,
-        ) + 1
+        return _highest_spent_round(prior_reviews) + 1
     return max(0, int(fallback_rounds)) + 1
 
 
@@ -291,13 +315,10 @@ def next_governed_round(
     `completed_rounds` (the task's persisted `review_rounds`) is a floor: a material contract
     amendment supersedes earlier review rows but keeps the attempt and its spent rounds, so an
     `error` row written after the amendment never resets the count to round 1. An `error`
-    verdict never advances the count either, so the same round can be retried.
+    verdict never advances the count either, so the same round can be retried; nor does an
+    ask that its planner answered.
     """
-    highest = max(
-        (int(row.get("round_num", 0) or 0) for row in prior_reviews if row.get("verdict") != "error"),
-        default=0,
-    )
-    return max(highest, max(0, int(completed_rounds or 0))) + 1
+    return max(_highest_spent_round(prior_reviews), max(0, int(completed_rounds or 0))) + 1
 
 
 def extract_prior_blockers(
@@ -2230,10 +2251,28 @@ def save_critic_review(
     return cursor.lastrowid
 
 
+def _answered_ask_review_ids(connection: sqlite3.Connection, project: str, task_id: str) -> set[int]:
+    """IDs of this task's reviews whose loop question has an answer."""
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'loop_questions'"
+    ).fetchone():
+        return set()
+    payloads = (json.loads(row[0]) for row in connection.execute(
+        "SELECT question_json FROM loop_questions "
+        "WHERE project = ? AND task_id = ? AND kind = 'critic_ask' AND status = 'answered'",
+        (project, task_id),
+    ))
+    return {payload["review_id"] for payload in payloads if type(payload.get("review_id")) is int}
+
+
 def list_critic_reviews(
     connection: sqlite3.Connection, project: str, task_id: str,
 ) -> list[dict[str, Any]]:
-    """Return stored rows in round order without changing the row factory."""
+    """Return stored rows in round order without changing the row factory.
+
+    A review whose question a planner answered also carries `ask_answered: True`, so every
+    round count built on these rows (loop, CLI review, MCP gate) treats it the same way.
+    """
     columns = {row[1] for row in connection.execute("PRAGMA table_info(critic_reviews)")}
     active = " AND COALESCE(superseded, 0) = 0" if "superseded" in columns else ""
     cursor = connection.execute(
@@ -2243,6 +2282,10 @@ def list_critic_reviews(
     )
     columns = [column[0] for column in cursor.description]
     rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    answered = _answered_ask_review_ids(connection, project, task_id)
+    for row in rows:
+        if row["review_id"] in answered and is_ask_review(row):
+            row["ask_answered"] = True
     cut = _load_task_cuts(connection).get((project, task_id))
     cutoff = cut[0] if cut and cut[2] >= 2 else float("-inf")
     return [row for row in rows if _parse_iso_ts(row["created_at"]) >= cutoff]

@@ -213,6 +213,7 @@ from .loop_engine import (
     LoopBreakerTripped,
     compute_hook_set_hash,
     attempt_cost_refusal,
+    format_planner_rulings,
     check_goal_executor_policy,
     check_goal_reviewer_policy,
     goal_policy_lanes,
@@ -235,12 +236,14 @@ from .loop_engine import (
     goal_control_problem,
     list_loop_runs,
     load_goal_envelope_toml,
+    load_planner_rulings,
     load_wave_base,
     new_loop_run_id,
     record_task_author,
     run_unattended_loop,
     stop_loop_run,
     validate_goal_envelope,
+    with_stored_question_fields,
 )
 from .loop_questions import (
     QUESTION_STATUSES, QuestionRefused, answer_question, list_questions, question_overdue, question_summary,
@@ -9905,6 +9908,13 @@ def _build_loop_callbacks(
 
     goal_id = str(getattr(envelope, "goal_id", "") or "")
 
+    def _planner_rulings(spec: Any) -> str:
+        """The answers this task already has, in exactly this repository, goal and wave."""
+        return format_planner_rulings(load_planner_rulings(
+            machine.connection, project=project, repo_root=repo_root, goal_id=goal_id,
+            wave_branch=envelope.wave_branch, task_id=spec.task_id,
+        ))
+
     def _linked_to_this_goal(spec: Any) -> bool:
         """False when unlinked; raises when another goal owns the task."""
         link = machine.connection.execute(
@@ -10170,6 +10180,9 @@ def _build_loop_callbacks(
                     prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
                 )
             prompt_text = base_prompts[spec.task_id].rstrip() + "\n"
+            rulings = _planner_rulings(spec)
+            if rulings and rulings not in (feedback or ""):  # the engine's feedback already carries them
+                prompt_text += f"\n## Planner rulings\n{rulings}\n"
             if feedback:
                 prompt_text += f"\n## Feedback for round {round_num}\n{feedback.strip()}\n"
             prompt_path.write_text(prompt_text, encoding="utf-8")
@@ -10486,6 +10499,10 @@ def _build_loop_callbacks(
             excluded = match_excluded_paths(changed, list(DEFAULT_REVIEW_EXCLUDES))
             prompt_sidecar = worktree.parent / f"{row.task_id}.prompt.md"
             frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+            rulings = _planner_rulings(spec)
+            if rulings:
+                # First, because the critic prompt cuts a long specification at its end.
+                frame_text = f"{rulings}\n\n{frame_text}"
             latest_v = get_latest_verification(machine.connection, row.project, row.task_id)
             v_summary = (
                 f"Stage 1 verification passed={bool(latest_v['passed'])} "
@@ -10606,7 +10623,11 @@ def _build_loop_callbacks(
                     command="loop",
                     contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                     fingerprint_extras=_loop_extras,
-                    review_rounds=row.review_rounds if report.verdict == "error" else max(row.review_rounds, report.round_num),
+                    # An ask is counted from its review row alone, so an answer can give the round back.
+                    review_rounds=(
+                        row.review_rounds if report.verdict == "error" or ask_items
+                        else max(row.review_rounds, report.round_num)
+                    ),
                     last_review_lane=report.reviewer,
                 )
             except Exception as error:
@@ -10629,6 +10650,7 @@ def _build_loop_callbacks(
             "findings": findings,
             "blockers": [item.to_dict() for item in report.blockers],
             "ask_findings": [item.to_dict() for item in ask_items],
+            "review_id": review_id,
             **_critic_cost(),
             "candidate_sha": head_sha,
             "attempt_id": attempt_id,
@@ -10962,9 +10984,9 @@ def _loop(arguments: argparse.Namespace) -> int:
             failover_mode = "derived"
         if getattr(arguments, "watchdog_sec", None) is not None:
             overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
-        envelope = replace(envelope, **overrides)
-        validate_goal_envelope(envelope)
         stored_goal = _stored_goal(arguments.db, envelope.goal_id)
+        envelope = with_stored_question_fields(replace(envelope, **overrides), stored_goal or {}, raw_toml)
+        validate_goal_envelope(envelope)
         locked_sha = (stored_goal or {}).get("spec_sha256")
         if locked_sha is not None and locked_sha != envelope.spec_sha256:
             raise EnvelopeValidationError(
@@ -11031,6 +11053,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             "failover_mode": failover_mode,
             "derived_failover_chains": derived_failover_chains,
             "worker_watchdog_sec": envelope.worker_watchdog_sec,
+            "owner_planner": envelope.owner_planner,
+            "question_timeout_sec": envelope.question_timeout_sec,
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
             "spec_sha256": envelope.spec_sha256,
