@@ -2,7 +2,7 @@
 
 **Current Release:** `v1.6.0` is the stable tag. CI covers Linux and macOS with Python 3.11–3.13 and Node 24.
 
-**Baseline (snapshot 2026-12-19):** `v1.6.0` plus quota failover work: cooldown commands, headless tool switching and plain-English docs ([docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md)). The next cycle is `v1.7.0`, which retires the old `ocx` names ([docs/MIGRATION.md](docs/MIGRATION.md)).
+**Baseline (snapshot 2026-12-23):** `v1.6.0` plus `v1.7.0` development landed on `main`: quota failover, core/profile separation, named durable inbox, `src/pitloop/` engine package transfer (`M08a`), profile-isolated token telemetry and freshness (`BL-46`/`BL-47`), universal hook-drift parity (`BL-43`), and the Part 2 bugfix wave (`BL-55`, `BL-56`, `BL-57`, command-position secret guard, clean merge stamping). Next planned feature: the **Goal-to-Result Autonomous Loop**, followed by `v1.7.0` OCX retirement (`M09`–`M12`, [docs/MIGRATION.md](docs/MIGRATION.md)).
 
 This file tracks what is shipped and the ordered milestones ahead. The current specification is [SPEC.md](SPEC.md). Early design notes live in [docs/moonshot/](docs/moonshot/README.md) and are historical. Open items are in [BACKLOG.md](BACKLOG.md).
 
@@ -98,16 +98,52 @@ See the [measurement method](docs/benchmarks/METHODOLOGY.md) and [C2 feasibility
 
 ---
 
+## In Progress on `main` (`v1.7.0` Cycle, Snapshot `2026-12-23`)
+
+- **Quota Failover & Override Enforcement:** `pitloop use` override resolver, `pitloop cooldown mark/clear/status`, headless waited-run reactive quota failover (`pitloop run --backend subprocess --wait`), derived vendor-neutral failover chains, and lock-free read-only git status checks.
+- **Core / Profile Separation & Role-Boundary Hardening:** Live `guardrail_rules.toml` and `workflow.toml` profile loaders (`examples/profiles/solo`, `examples/profiles/fleet`), launch-environment role/project enforcement (`PITLOOP_ROLE`, `PITLOOP_PROJECT`), and a public coupling guard keeping core vendor-neutral.
+- **Named Durable Inbox:** `pitloop inbox send`, read-only `pitloop inbox wait`, `pitloop inbox pull --mark-read`, and `pitloop inbox status` built on the profile ledger.
+- **Engine Package Transfer (`M08a`):** Engine modules moved from `src/ocx/` into `src/pitloop/`; `src/ocx/` now holds only a thin compatibility shim (`__init__.py`) until alias retirement (`M11`).
+- **Profile-Isolated Token Telemetry & Freshness (`BL-46`, `BL-47`):** Scoped log discovery, ingestion, watermarks (`token_sync_meta`), budgets, and insights strictly to the active profile's `match_paths`, separating sync freshness from per-task attribution status (`matched`, `missing`, `delayed`, `unknown`).
+- **Universal Hook-Drift Parity (`BL-43`):** `harness-sync` recognizes live universal `pitloop hook --event` hook registrations and rejects flat or misquoted hook commands (non-dry sync remains held pending explicit approval).
+- **Stage 1 / Stage 2 Gate & Token-Hygiene Wave (Part 2 Bugfixes):**
+  - `BL-14`: Stage 1 `verify` clears inherited `PYTHONPATH` before running acceptance and lint checks.
+  - Bounded rename-aware diff fallback in `get_review_diff` for oversized review diffs such as package moves.
+  - Command-position secret matching in `guardrails.py` (matches actual commands, redirects, runners, heredocs, and standalone captures instead of quoted prose).
+  - Clean merge stamping in `pitloop clean` with insights receipts, while denying final merge credit when `HEAD` sits on a `wave/*` branch.
+  - `BL-55`: Optional `rollover.max_context_tokens` absolute context ceiling (`min(threshold_pct, max_context_tokens)`).
+  - `BL-56`: Opt-in read-only git unpushed footer (`[git: unpushed=N]`) in prompt hooks.
+  - `BL-57`: Closed shunt read bypasses (`head`, `tail`, `sed`, cumulative per-file read cap) and credited configured native cheap subagents.
+
+---
+
 ## Next Milestones
 
-### `v1.7.0` — Retire OCX and clean the core (`M08`–`M12`)
+### Next Planned Feature — Goal-to-Result Autonomous Loop (Approved `2026-12-22`)
 
-- Move engine modules from `src/ocx/` to `src/pitloop/` (`M08`), switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
+Turns `pitloop loop` from a task-by-task runner into a verified goal-to-result workflow while keeping `main` human-merged and every setting vendor-neutral. Build order: **`2 -> 4 -> 1 -> 3 -> 5`** (with `5` able to run in parallel with `1` and `3` once `4` lands):
+
+1. **Change 2 — Idempotent Restart:** Skip tasks already merged onto `wave/*`, requiring both a recorded merge receipt and git ancestry proof (fail closed on missing commits or drifted task specs).
+2. **Change 4 — Unified Goal Contract (`pitloop goal create --from-file`):** Store one hashed goal file (`spec_sha256`, `result`, `checks`, `limits` including `max_goal_repair_rounds`, and generic `allowed_reviewers`). `pitloop loop start` refuses silent file drift.
+3. **Change 1 — Non-Blocking Reviewer Q&A:** Route reviewer `ask` findings to `owner_planner` through the durable inbox (`loop_questions`, `pitloop loop answer`) while unblocked tasks continue running. Timeout parks only the blocked task and its dependents (`completed_with_parked`).
+4. **Change 3 — Pre-Launch Capability Probe, Three-State Final Goal Gate & Bounded Planner Repair:**
+   - Probe declared checker capabilities (DB, local server, browser, output directory, headless permissions) before launching the first worker.
+   - After all tasks merge onto `wave/*`, run deterministic goal checks plus an independent opposite-vendor final verifier requiring an explicit verdict line (`pass`, `fail`, or `could_not_check`; process exit `0` without a verdict is always `could_not_check`).
+   - `could_not_check` consumes `0` repair rounds and lists every unrun check and reason. On `fail`, route evidence to `owner_planner` for bounded planned repair (`limits.max_goal_repair_rounds`, default `1`), re-run the entire final gate, and escalate to the user if it fails again.
+5. **Change 5 (`BL-62`) — Zero-Token `pitloop goal watch`:** Native read-only watchdog tracking task progress, planner pane health/stalls, usage caps via fast incremental subset token sync, and reviewer policy compliance, triggering `pitloop goal stop` on cap breach.
+
+### `v1.7.0` Completion — Retire OCX and clean the core (`M09`–`M12`)
+
+- `M08a` engine transfer (`src/ocx/` → `src/pitloop/`) is landed on `main`. Remaining retirement milestones: switch all internal consumers (`M09`), verify one clean working week without `ocx`/`ocx2` calls (`M10`), remove `ocx` and `ocx2` aliases (`M11`), and rehearse clean install, upgrade, interruption, and rollback on Pitloop alone (`M12`).
 - Strengthen runtime portability so workflows run identically across `herdr`, `tmux`, and headless modes.
-- Keep docs vendor-neutral and beginner-first: one front page ([README.md](README.md)), one page per topic ([docs/PROFILES.md](docs/PROFILES.md), [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md), [docs/MIGRATION.md](docs/MIGRATION.md)).
-- Work through the open rows in [BACKLOG.md](BACKLOG.md), prioritizing daily reliability (profile-isolated token telemetry, freshness vs. missing attribution, `harness_sync` hook-drift parity, explicit executor model resolution, and merge/cleanup state classification) on the clean `src/pitloop/` layout before `M10`.
-- Confirm live PyPI publication and `Endlesscrazz/homebrew-tap` availability before recommending registry installs in `README.md`.
-- Defer shared workflow service, identity, adapter, and guardrail-parity expansion (`v1.8.0`) until `v1.7.0` closes cleanly.
+- Keep docs vendor-neutral and beginner-first: one front page ([README.md](README.md)), one visual architecture overview ([docs/architecture-overview.html](docs/architecture-overview.html)), and one page per topic ([docs/PROFILES.md](docs/PROFILES.md), [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md), [docs/MIGRATION.md](docs/MIGRATION.md)).
+- Work through remaining daily-reliability items in [BACKLOG.md](BACKLOG.md) (`BL-33` fail-closed `PreToolUse`, `BL-36` bounded lock folder, `BL-37` `VIRTUAL_ENV`/`PYTHONHOME` isolation, `BL-38` eager MCP imports, `BL-45` explicit `--executor` model resolution, `BL-48` reversible mixed-history repair, `BL-49`–`BL-54`, `BL-58`–`BL-64`).
+- Confirm live PyPI publication and `Endlesscrazz/homebrew-tap` availability after `v1.7.0` closes before recommending registry installs in `README.md`.
+
+### `v1.8.0` & `v1.9.0` — Guardrail Parity, Multi-Provider Gateways & Benchmarks
+
+- **`v1.8.0`:** Opt-in profile-driven guardrail parity (`BL-29`–`BL-31`), gateway model-vendor vs. quota-bucket split (`BL-34`), native same-harness inbox transport metadata (`BL-35`), and shared workflow service expansion.
+- **`v1.9.0`:** Declarative multi-provider CLI adapters (`BL-39`) and reproducible offline `pitloop bench` evaluation suite (`BL-40`).
 
 ### Optional / Future
 - [ ] **Native Windows parity (optional):** Escape Windows paths in TOML generation, cross-platform shell runner for Stage 1 checks, Windows file locking, and re-enable `windows-latest` CI.

@@ -58,6 +58,6 @@ Offline tests prove each step on synthetic homes only. No live home was migrated
 
 ## What v1.7.0 retires
 
-The v1.7.0 cycle ([`PLAN.md`](../PLAN.md)) moves the engine package into `src/pitloop/`, then removes the `ocx` and `ocx2` aliases.
-It first needs one clean working week with no calls to the old names.
+The v1.7.0 cycle ([`PLAN.md`](../PLAN.md)) has already moved the engine package into `src/pitloop/` on `main` (`M08a`, keeping `src/ocx/` as a thin compatibility shim).
+Remaining milestones (`M09`–`M12`) complete internal consumer cutover, run one clean working week with no calls to the old names, and then remove the `ocx` and `ocx2` aliases.
 Move your own scripts to `pitloop` now, so the removal does not break them.

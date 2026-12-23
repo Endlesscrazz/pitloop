@@ -1,6 +1,6 @@
-# Pitloop Technical Specification (`v1.6.x`)
+# Pitloop Technical Specification (`v1.6.x` → `v1.7-dev`)
 
-**Status:** Canonical specification for the `pitloop` control plane at the `v1.6.x` baseline (snapshot 2026-12-19). `pitloop` is the primary command. The old `ocx` and `ocx2` aliases are temporary and go away in `v1.7.0` (see [docs/MIGRATION.md](docs/MIGRATION.md)).
+**Status:** Canonical specification for the `pitloop` control plane (`v1.6.0` stable tag, `v1.7.0` development on `main`, snapshot `2026-12-23`). `pitloop` is the primary command and `src/pitloop/` holds the engine package. The old `ocx` and `ocx2` aliases and `src/ocx/` shim are temporary and go away in `v1.7.0` (`M11`, see [docs/MIGRATION.md](docs/MIGRATION.md)).
 
 Pitloop is a zero-dependency local control plane for multi-harness coding agents. Support varies by tool and operation; see [docs/CAPABILITIES.md](docs/CAPABILITIES.md). It enforces task contracts, worktree isolation, deterministic verification, tamper-proof opposite-family code review, portable user profiles, bounded unattended wave loops, anti-bloat JIT lessons, and subagent-aware context rollover.
 
@@ -20,16 +20,18 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
 ## 2. Architecture Layers
 
 1. **Private Portable Profile (user-owned repo):**
-   - `profile.toml`, `models.toml`, `topology.toml`, `worktree.toml`, `guardrails.toml`, `contexts/*.toml`, and `skills/`.
+   - Live runtime files beside `config.json`: `models.toml`, `guardrail_rules.toml`, `workflow.toml`.
+   - Profile templates & metadata: `profile.toml`, `topology.toml`, `worktree.toml`, `guardrails.toml`, `contexts/*.toml`, and `skills/`.
    - Path tokens (`${HOME}`, `${WORKSPACE_ROOT}`, `${CACHE_DIR}`) expand strictly against target home, never host home.
-2. **Core Control Plane (`src/ocx/` engine package, exposed via `src/pitloop/`):** The engine package keeps its `src/ocx/` name in `v1.6.x`. It moves into `src/pitloop/` in `v1.7.0`.
+2. **Core Control Plane (`src/pitloop/` engine package; `src/ocx/` temporary alias shim):**
    - **Ledger & State Machine (`store.py`, `state_machine.py`, `schema.py`):** SQLite WAL ledger (override via `PITLOOP_DB_PATH`) and atomic UI snapshot (override via `PITLOOP_STATE_PATH`). With no profile and no path setting, state defaults to `~/.local/share/ocx`. A migrated profile uses `~/.local/share/pitloop/profiles/<name>`.
-   - **Worktrees & Backends (`worktree.py`, `backends.py`, `containers.py`, `herdr.py`, `process_utils.py`):** Isolated git worktrees, `inplace`, `pool` (Herdr panes), `subprocess`, and opt-in `container` (Docker/OrbStack) backends with process-group cleanup.
-   - **Routing & Delegation (`models_config.py`, `router.py`, `skill_match.py`, `delegate_runner.py`, `shunt.py`):** Hot-swappable `models.toml` tier map, `<15ms` deterministic skill matching with tree isolation, read-only cheap delegation (`delegate-run`), and large-read shunting (`bulk-read`, `exec`, `shunt-guard`).
+   - **Worktrees & Backends (`worktree.py`, `backends.py`, `containers.py`, `herdr.py`, `process_utils.py`):** Isolated git worktrees, `inplace`, `pool` (Herdr panes), `subprocess`, and opt-in `container` (Docker/OrbStack) backends with process-group cleanup and merge-receipt stamping on `pitloop clean` (refusing final merge credit when `HEAD` sits on a `wave/*` branch).
+   - **Routing, Shunt & Delegation (`models_config.py`, `router.py`, `skill_match.py`, `delegate_runner.py`, `shunt.py`):** Hot-swappable `models.toml` tier map, `<15ms` deterministic skill matching with tree isolation, read-only cheap delegation (`delegate-run`), and large-read shunting (`bulk-read`, `exec`, `shunt-guard`) covering `cat`/`head`/`tail`/`sed`, cumulative per-file read caps, and native cheap-reader credit.
+   - **Guardrails & Universal Hooks (`guardrails.py`, `universal_hook.py`, `harness_hooks.py`, `harness_sync.py`):** One hook contract across harnesses with command-position secret matching (commands, redirects, runners, heredocs, standalone captures), role-boundary launch checks, opt-in read-only git unpushed footer (`[git: unpushed=N]`), and `harness-sync` recognition of live `pitloop hook --event` entries.
    - **Two-Stage Merge Gate (`verifier.py`, `critic.py`):**
-     - *Stage 1 (`verify`):* Clean worktree, diff-only secret scan, allowed-path scope, **deleted/skipped-test integrity guard**, fast/full acceptance checks, and `git patch-id --stable` verification receipts.
-     - *Stage 2 (`review`):* Opposite-vendor critic loading `REVIEW.md` strictly from `git show <base_commit>:REVIEW.md`, diff coverage check, strict JSON blockers/notes schema, and a hard review-round cap (Tier 2: two rounds, Tier 3: three, unless a lower cap is configured).
-   - **Bounded Unattended Wave Loop (`loop_engine.py`, `dag.py`, `autofix.py`):** Zero-token DAG supervisor with 7 SQLite-persisted circuit breakers:
+     - *Stage 1 (`verify`):* Clean worktree, diff-only secret scan, allowed-path scope, inherited `PYTHONPATH` clearing, **deleted/skipped-test integrity guard**, fast/full acceptance checks, and `git patch-id --stable` verification receipts.
+     - *Stage 2 (`review`):* Opposite-vendor critic loading `REVIEW.md` strictly from `git show <base_commit>:REVIEW.md`, bounded rename-aware diff fallback for oversized diffs, diff coverage check, strict JSON blockers/notes schema, and a hard review-round cap (Tier 2: two rounds, Tier 3: three, unless a lower cap is configured).
+   - **Bounded Unattended Wave Loop (`loop_engine.py`, `dag.py`, `autofix.py`):** Zero-token DAG supervisor with 7 SQLite-persisted circuit breakers (next planned evolution: Goal-to-Result autonomous loop in [PLAN.md](PLAN.md) adding idempotent restart, hashed goal contracts, non-blocking reviewer Q&A, pre-launch capability probe, three-state final goal verification with bounded planner repair, and `pitloop goal watch`):
      1. Required `--spend` cap (fail-closed if omitted).
      2. Active wall-clock cap (default `6h`, excluding host sleep gaps `>= 120s`).
      3. Hard 2-round fix cap per task.
@@ -38,10 +40,10 @@ Pitloop is a zero-dependency local control plane for multi-harness coding agents
      6. Same-error breaker (repeated error signature).
      7. Frozen hook-set hash (trips if hook files mutate mid-run).
    - **Anti-Bloat Self-Learning (`lessons.py`):** Mines repeated review blockers (`>= 2` distinct tasks), ranks fixes along a strongest-first ladder (`code_invariant -> check -> review -> repo_rule -> global_rule`), injects at most 3 path/domain-matched JIT lessons per task (`<15ms`), and supports expiry/pruning.
-   - **Subagent-Aware Rollover (`rollover.py`):** Tracks active subagent count per planner session under an `fcntl` lock. Defers `/clear` while subagents work (up to configurable leeway and hard context cap) and drains immediately once the last subagent exits.
-   - **Durable Delegation & Planner Inbox (`delegation_jobs`, `PlannerInbox`):** Background delegation jobs persist in the ledger. Planner delivery is pull/lease: claim, acknowledge, reconcile. Offline tests cover it, including an MCP stdio client. Live planner delivery is unverified.
-   - **Quota Failover (`cooldown`, `loop start --failover`):** Per-provider-family cooldowns steer executor choice, never reviewer choice. See [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md).
-   - **Observability & Governance (`outcomes.py`, `tokens.py`, `budgets.py`, `otel.py`, `autonomy.py`, `arch_sync.py`, `goals.py`, `doctor.py`, `calibrate.py`, `eval.py`):** Read-only `pitloop outcomes --evidence-report`, native JSONL token telemetry, spend budgets, OTLP traces, Tier A/B/C decision ledger + 90s `catchup`, goal rollups, and critic calibration.
+   - **Subagent-Aware Rollover (`rollover.py`):** Tracks active subagent count per planner session under an `fcntl` lock. Defers `/clear` while subagents work (up to configurable leeway, hard context cap, and optional absolute `rollover.max_context_tokens` ceiling) and drains immediately once the last subagent exits.
+   - **Durable Delegation & Named Planner Inbox (`delegate_jobs.py`, `PlannerInbox`):** Background delegation jobs persist in the ledger. Named inbox commands (`pitloop inbox send/wait/pull/status`) support pull/lease delivery and receipt-evidence-wins reconciliation. Offline tests cover it, including an MCP stdio client. Live planner delivery (`CP11`) stays unverified.
+   - **Quota Failover (`failover_cooldown.py`, `cooldown`, `loop start --failover`):** Per-provider-family cooldowns steer executor choice (including headless waited `pitloop run --backend subprocess --wait`), never reviewer choice. See [docs/QUOTA-FAILOVER.md](docs/QUOTA-FAILOVER.md).
+   - **Observability & Governance (`outcomes.py`, `tokens.py`, `budgets.py`, `insights.py`, `otel.py`, `autonomy.py`, `arch_sync.py`, `goals.py`, `doctor.py`, `calibrate.py`, `evals.py`):** Read-only `pitloop outcomes --evidence-report`, profile-isolated JSONL token telemetry with separate sync freshness (`token_sync_meta`) and per-task attribution status, spend budgets, OTLP traces, Tier A/B/C decision ledger + 90s `catchup`, goal rollups, and critic calibration.
 3. **Zero-Token Claude Code Mod (`mod/ocx-mod/`):**
    - TypeScript `AbovePrompt` plugin reading `state.json`. Never writes SQLite, never runs agents, and stays hidden in executor panes.
 
@@ -84,4 +86,4 @@ Every release must pass hermetically without touching live user state. The test 
 - **Package build:** `uv build` wheel + sdist check, then an offline installed-wheel gate.
 - **Leak check:** Zero hardcoded user paths, secrets, or private strings in tracked files. `scripts/commit_msg_hygiene.py` scans text against a private local blocklist.
 
-Snapshot: 2026-12-19 (`v1.6.x`). Re-run the commands to get current results.
+Snapshot: 2026-12-23 (`v1.6.0` stable tag / `v1.7-dev` on `main`). Re-run the commands to get current results.

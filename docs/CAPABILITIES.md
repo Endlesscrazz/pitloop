@@ -1,11 +1,11 @@
-# Pitloop capabilities: v1.6 offline proof
+# Pitloop capabilities: `v1.6` – `v1.7-dev` offline proof
 
-This matrix covers the v1.6 preview checkout. **tested** means an offline test exercised the named operation.
+This matrix covers the `v1.6.0` release and `v1.7-dev` `main` checkout (`2026-12-23`). **tested** means an offline test exercised the named operation.
 **unsupported** means the current path lacks the feature. **unknown** means we lack evidence for that combination.
 A fixture can prove routing or receipt handling without proving that an installed vendor CLI works.
 No row certifies a live model, account, billing plan or CLI version.
 
-The first four columns are built in. Enable each [bundled manifest](../src/ocx/harnesses_data/) before using it.
+The first four columns are built in. Enable each [bundled manifest](../src/pitloop/harnesses_data/) before using it.
 Follow the operation links for evidence. Discovery checks registry entries. Explicit dispatch includes dry runs.
 Local run requires a launch fixture. Building an argument list alone leaves execution unknown.
 
@@ -20,7 +20,7 @@ Local run requires a launch fixture. Building an argument list alone leaves exec
 | [hooks](../tests/test_harness_contract_e2e.py) | tested | tested | tested | unknown | unknown | unknown | unknown | unknown |
 | [lesson_delivery CLI](#lesson-delivery) | fixture-tested on named CLI/MCP paths | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
 | [lesson_delivery MCP](#lesson-delivery) | fixture-tested on named CLI/MCP paths | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
-| [lesson_delivery unattended loop](../src/ocx/middleware.py) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| [lesson_delivery unattended loop](../src/pitloop/middleware.py) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | [lesson_delivery two-home transfer](#lesson-delivery) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | [lesson_delivery model reading](#lesson-delivery) | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
 | [delegation_mode](#synchronous-delegation) | tested | unknown | unknown | unknown | unsupported | unsupported | unsupported | unsupported |
@@ -44,6 +44,25 @@ Each row names the offline tests that exercised it. None of these rows certifies
 | Live planner trials (`CP11`) | unknown | No live trial has run. |
 | `mid_turn_peer_delivery` | unsupported | See the matrix above. |
 | Harness combinations with no test | unknown | See the matrix above. |
+
+## `v1.7-dev` (`main`) offline proof
+
+Each row names the offline tests added on `main` since `v1.6.0`. None of these rows certifies a live model, account, billing plan or live planner trial.
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Engine package transfer (`src/ocx/` → `src/pitloop/`) with compatibility shim | tested | [M08 engine transfer](../tests/test_v17_m08_engine_transfer.py) |
+| Profile-isolated token telemetry, freshness (`token_sync_meta`), and attribution status (`BL-46`, `BL-47`) | tested | [B1 profile telemetry](../tests/test_v17_b1_telemetry_isolation_and_freshness.py) |
+| Universal `pitloop hook --event` predicate detection in `harness-sync` (`BL-43`) | tested | [B2a hook predicates](../tests/test_v17_b2a_harness_sync_predicates.py) |
+| Named durable inbox (`send`, read-only `wait`, `pull --mark-read`, `status`) | tested | [named inbox](../tests/test_v17_inbox_send_wait.py) |
+| Bounded rename-aware diff fallback for oversized review diffs | tested | [rename diff fallback](../tests/test_v17_prereq_review_rename_diff.py) |
+| Inherited `PYTHONPATH` isolation in Stage 1 `verify` (`BL-14`) | tested | [verifier isolation](../tests/test_verifier.py) |
+| Optional `rollover.max_context_tokens` ceiling (`BL-55`) | tested | [BL-55 ceiling](../tests/test_v17_p2_bl55_max_context_tokens.py) |
+| Clean merge stamping & insights receipts, guarding `wave/*` `HEAD` | tested | [clean merge stamping](../tests/test_v17_p2_clean_merge_stamping.py) |
+| Command-position secret matching (commands, redirects, runners, heredocs) | tested | [secrets command position](../tests/test_v17_p2_secrets_command_position.py) |
+| Opt-in read-only git unpushed prompt footer (`BL-56`) | tested | [BL-56 git footer](../tests/test_v17_p2_bl56_git_prompt_footer.py) |
+| Shunt read-bypass closure (`head`/`tail`/`sed`, cumulative cap) & native cheap reader credit (`BL-57`) | tested | [BL-57 shunt bypasses](../tests/test_v17_p2_bl57_shunt_bypasses_and_native_redirect.py) |
+| Goal-to-Result autonomous loop (Changes `2`, `4`, `1`, `3`, `5`) | planned | Approved in [`PLAN.md`](../PLAN.md); implementation queued next. |
 
 ### v1.6 Behavior & Known Limits
 
@@ -116,7 +135,7 @@ Pitloop still launches with `--sandbox workspace-write` and `approval_policy="ne
 
 A linked worktree keeps its index and HEAD in `<common-dir>/worktrees/<name>`. It keeps shared objects and refs in `<common-dir>`.
 A sandbox that may write only the worktree cannot stage, commit or push there.
-Restricted launches now add the paths that [`resolve_worktree_git_write_paths`](../src/ocx/worktree.py) derives from Git at launch.
+Restricted launches now add the paths that [`resolve_worktree_git_write_paths`](../src/pitloop/worktree.py) derives from Git at launch.
 These are the worktree's Git dir and the shared `objects`, `refs` and `logs`. Codex also gets the `packed-refs` files.
 The common dir, its `config` and `hooks`, and sibling worktree Git dirs stay read-only.
 Write access to `refs` lets a worker move other local branches.
@@ -171,14 +190,14 @@ The [delivery tests](../tests/test_provider_identity.py) cover two paths with a 
 - CLI `cut` then `run` checks the prompt hash and dispatch record in `test_enabled_cut_then_pool_run_dispatches_the_rendered_prompt`.
 - MCP `pitloop_dispatch` with launch checks the same evidence in `test_enabled_rendered_fingerprint_matches_the_dispatched_prompt`.
 
-Tools using the same local ledger can reuse matching lessons. [Profile management](../src/ocx/profile_manager.py)
+Tools using the same local ledger can reuse matching lessons. [Profile management](../src/pitloop/profile_manager.py)
 does not transfer learned rows between two homes. A dispatch receipt cannot prove a model read the prompt.
-Wave A3's [`loop_prompt_auto_context_disclosure()`](../src/ocx/middleware.py) reports that unattended loop prompts omit automatic lessons.
+Wave A3's [`loop_prompt_auto_context_disclosure()`](../src/pitloop/middleware.py) reports that unattended loop prompts omit automatic lessons.
 
 ## Synchronous delegation
 
-The [delegate runner](../src/ocx/delegate_runner.py) names four built-in harnesses.
-The [MCP server](../src/ocx/mcp_server.py) handles one request at a time per stream.
+The [delegate runner](../src/pitloop/delegate_runner.py) names four built-in harnesses.
+The [MCP server](../src/pitloop/mcp_server.py) handles one request at a time per stream.
 The [offline regression test](../tests/test_cross_harness_demo.py) holds delegation A at a barrier.
 A ping and independent `pitloop_delegate` B both wait on that stream.
 A second server answers ping and finishes B before A resumes.

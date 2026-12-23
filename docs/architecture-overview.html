@@ -3,26 +3,25 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Pitloop · Architecture &amp; Control Plane Overview</title>
+  <title>Pitloop · Architecture, Capabilities &amp; Goal-to-Result Roadmap</title>
   <style>
     :root {
-      --paper: #F7F5F0;
-      --surface: #FFFFFF;
-      --surface-2: #EFECE5;
-      --ink: #1B2230;
-      --muted: #4A5568;
-      --soft: #647084;
-      --rule: rgba(27, 34, 48, 0.14);
-      --rule-strong: rgba(27, 34, 48, 0.25);
-      --coral: #BE421B;
-      --coral-stroke: #D95D39;
-      --coral-soft: #FDF3EF;
-      --teal: #1D635D;
-      --teal-stroke: #2A756E;
-      --teal-soft: #EEF6F5;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --paper: #f5f5f5;
+      --paper-2: #ececec;
+      --surface: #ffffff;
+      --ink: #2d3142;
+      --muted: #4f5d75;
+      --soft: #636e82;
+      --rule: rgba(45, 49, 66, 0.14);
+      --rule-strong: #bfc0c0;
+      --accent: #eb6c36;
+      --accent-ink: #b94819;
+      --accent-tint: rgba(235, 108, 54, 0.08);
+      --link: #2e5aa8;
+      --link-tint: rgba(46, 90, 168, 0.07);
+      --serif: "Iowan Old Style", Georgia, "Palatino Linotype", Palatino, serif;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      --serif: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -42,46 +41,46 @@
 
     .wrap {
       width: 100%;
-      max-width: 1180px;
+      max-width: 1120px;
       margin: 0 auto;
-      padding: 40px 24px 64px;
+      padding: 40px 24px 72px;
     }
 
     header {
       border-bottom: 1px solid var(--rule-strong);
       padding-bottom: 24px;
-      margin-bottom: 36px;
+      margin-bottom: 40px;
     }
 
     .eyebrow {
       font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: 0.12em;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.16em;
       text-transform: uppercase;
-      color: var(--teal);
+      color: var(--accent-ink);
       margin: 0 0 10px;
     }
 
     h1 {
       font-family: var(--serif);
-      font-size: clamp(26px, 3.4vw, 40px);
+      font-size: clamp(28px, 3.6vw, 40px);
       line-height: 1.14;
       margin: 0 0 12px;
-      font-weight: 700;
+      font-weight: 400;
       letter-spacing: -0.015em;
     }
 
     .subtitle {
       color: var(--muted);
       font-size: 16px;
-      max-width: 74ch;
-      margin: 0 0 22px;
+      max-width: 72ch;
+      margin: 0 0 24px;
     }
 
     .spec-strip {
       display: grid;
-      grid-template-columns: 1.15fr 1fr 1.1fr 1.25fr;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       margin: 0;
       border-top: 1px solid var(--rule);
       border-bottom: 1px solid var(--rule);
@@ -89,7 +88,7 @@
     }
 
     .spec-item {
-      padding: 12px 14px;
+      padding: 12px 16px;
       border-right: 1px solid var(--rule);
       min-width: 0;
     }
@@ -98,29 +97,29 @@
 
     .spec-item dt {
       font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.1em;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
       text-transform: uppercase;
       color: var(--soft);
-      margin-bottom: 3px;
+      margin-bottom: 4px;
     }
 
     .spec-item dd {
       margin: 0;
       font-family: var(--mono);
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--ink);
       overflow-wrap: anywhere;
     }
 
     .spec-item dd strong {
-      color: var(--coral);
-      font-weight: 700;
+      color: var(--accent-ink);
+      font-weight: 600;
     }
 
     section {
-      margin-bottom: 48px;
+      margin-bottom: 52px;
     }
 
     .sec-head {
@@ -128,22 +127,23 @@
       flex-wrap: wrap;
       align-items: baseline;
       justify-content: space-between;
-      gap: 8px 16px;
+      gap: 6px 16px;
       margin-bottom: 6px;
     }
 
     h2 {
       font-family: var(--serif);
-      font-size: 23px;
+      font-size: 26px;
+      line-height: 1.2;
       margin: 0;
-      font-weight: 700;
+      font-weight: 400;
       letter-spacing: -0.01em;
     }
 
     .sec-tag {
       font-family: var(--mono);
-      font-size: 11.5px;
-      letter-spacing: 0.08em;
+      font-size: 11px;
+      letter-spacing: 0.12em;
       text-transform: uppercase;
       color: var(--soft);
     }
@@ -151,844 +151,931 @@
     .sec-lead {
       color: var(--muted);
       font-size: 15px;
-      margin: 0 0 16px;
-      max-width: 80ch;
+      margin: 0 0 18px;
+      max-width: 78ch;
     }
 
-    .figure-frame {
-      background: var(--surface);
-      border: 1px solid var(--rule-strong);
-      border-radius: 8px;
-      padding: 14px;
+    .diagram-block {
       width: 100%;
     }
 
-    .figure-frame svg {
+    .diagram-block svg {
       width: 100%;
       height: auto;
     }
 
-    .figure-frame svg.svg-mobile { display: none; }
-    .figure-frame svg.svg-desktop { display: block; }
+    .diagram-block svg.svg-desktop { display: block; }
+    .diagram-block svg.svg-mobile { display: none; }
 
     .legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px 22px;
+      gap: 10px 24px;
       margin-top: 12px;
-      padding: 4px 2px 0;
-      font-size: 13px;
+      padding: 10px 4px 0;
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 11.5px;
       color: var(--muted);
-      align-items: center;
     }
 
-    .leg-item {
+    .legend-item {
       display: inline-flex;
       align-items: center;
       gap: 8px;
     }
 
     .swatch {
-      width: 15px;
-      height: 12px;
-      border-radius: 2px;
-      flex: 0 0 auto;
       display: inline-block;
-    }
-
-    .swatch.coral { background: var(--coral-soft); border: 1.6px solid var(--coral-stroke); }
-    .swatch.teal { background: var(--teal-soft); border: 1.5px solid var(--teal-stroke); }
-    .swatch.base { background: #FFFFFF; border: 1.4px solid var(--ink); }
-    .swatch.solid-line { width: 22px; height: 2px; background: var(--ink); border-radius: 0; }
-    .swatch.dashed-line { width: 22px; height: 0; border-top: 1.8px dashed var(--teal-stroke); border-radius: 0; }
-    .swatch.repair-line { width: 22px; height: 0; border-top: 1.8px dashed var(--coral-stroke); border-radius: 0; }
-
-    .contract-grid {
-      display: grid;
-      grid-template-columns: 1.25fr 0.75fr;
-      gap: 16px;
-      margin-top: 16px;
-    }
-
-    .note-panel {
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      border-left: 3.5px solid var(--teal-stroke);
-      border-radius: 6px;
-      padding: 16px 18px;
-      min-width: 0;
-    }
-
-    .note-panel.focal-edge { border-left-color: var(--coral-stroke); }
-
-    .note-panel h3 {
-      font-size: 15px;
-      font-weight: 700;
-      margin: 0 0 10px;
-      color: var(--ink);
-    }
-
-    .note-panel ul {
-      margin: 0;
-      padding-left: 18px;
-      font-size: 13.5px;
-      color: var(--muted);
-    }
-
-    .note-panel li { margin-bottom: 6px; }
-    .note-panel li:last-child { margin-bottom: 0; }
-
-    code {
-      font-family: var(--mono);
-      font-size: 12px;
-      background: rgba(27, 34, 48, 0.06);
-      padding: 1px 5px;
+      width: 16px;
+      height: 10px;
       border-radius: 3px;
-      color: var(--ink);
-      overflow-wrap: anywhere;
+      border: 1px solid var(--ink);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+
+    .swatch.focal {
+      border-color: var(--accent);
+      background: var(--accent-tint);
+      border-width: 1.4px;
+    }
+
+    .swatch.store {
+      border-color: var(--muted);
+      background: rgba(45, 49, 66, 0.05);
+    }
+
+    .swatch.optional {
+      border-color: rgba(45, 49, 66, 0.35);
+      border-style: dashed;
+      background: rgba(45, 49, 66, 0.02);
+    }
+
+    .swatch.line-solid {
+      height: 0;
+      border: none;
+      border-top: 1.6px solid var(--muted);
+      border-radius: 0;
+    }
+
+    .swatch.line-dashed {
+      height: 0;
+      border: none;
+      border-top: 1.4px dashed var(--muted);
+      border-radius: 0;
     }
 
     .table-wrap {
-      background: var(--surface);
-      border: 1px solid var(--rule-strong);
-      border-radius: 8px;
+      margin-top: 24px;
       width: 100%;
-      overflow: hidden;
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
     }
 
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 14px;
+      font-size: 13.5px;
     }
 
     th, td {
       text-align: left;
-      padding: 14px 16px;
+      padding: 11px 14px;
       border-bottom: 1px solid var(--rule);
       vertical-align: top;
-      overflow-wrap: anywhere;
     }
 
     th {
       font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.09em;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
       text-transform: uppercase;
       color: var(--soft);
-      background: var(--surface-2);
+      background: var(--paper-2);
     }
 
     tr:last-child td { border-bottom: none; }
 
-    .phase-badge {
-      display: inline-block;
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-      padding: 3px 8px;
-      border-radius: 4px;
-      white-space: nowrap;
-      margin-bottom: 6px;
-    }
-
-    .phase-badge.shipped { background: rgba(27, 34, 48, 0.07); color: var(--ink); border: 1px solid var(--rule-strong); }
-    .phase-badge.ready { background: var(--coral-soft); color: var(--coral); border: 1px solid rgba(217, 93, 57, 0.45); }
-    .phase-badge.next { background: var(--teal-soft); color: var(--teal); border: 1px solid rgba(42, 117, 110, 0.4); }
-
-    .phase-sub {
-      display: block;
+    td code {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--soft);
+      background: rgba(45, 49, 66, 0.06);
+      padding: 1px 5px;
+      border-radius: 3px;
     }
 
-    .audit-list {
+    .pill {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 2px 7px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+
+    .pill-shipped {
+      color: var(--ink);
+      background: rgba(45, 49, 66, 0.09);
+      border: 1px solid rgba(45, 49, 66, 0.22);
+    }
+
+    .pill-next {
+      color: var(--accent-ink);
+      background: var(--accent-tint);
+      border: 1px solid rgba(235, 108, 54, 0.45);
+    }
+
+    .pill-future {
+      color: var(--link);
+      background: var(--link-tint);
+      border: 1px solid rgba(46, 90, 168, 0.28);
+    }
+
+    .pill-unknown {
+      color: var(--soft);
+      background: transparent;
+      border: 1px dashed var(--rule-strong);
+    }
+
+    .roadmap-rail {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+
+    .milestone {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 14px;
+      min-width: 0;
+    }
+
+    .milestone.active-next {
+      border-color: var(--accent);
+      background: var(--accent-tint);
+    }
+
+    .milestone-kicker {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--soft);
+      margin: 0 0 6px;
+    }
+
+    .milestone.active-next .milestone-kicker {
+      color: var(--accent-ink);
+    }
+
+    .milestone h3 {
+      font-family: var(--sans);
+      font-size: 14px;
+      font-weight: 600;
+      margin: 0 0 6px;
+      line-height: 1.3;
+    }
+
+    .milestone p {
       margin: 0;
-      padding-left: 18px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .note-strip {
+      margin-top: 20px;
+      padding: 12px 16px;
+      border-left: 3px solid var(--accent);
+      background: var(--surface);
+      font-size: 13.5px;
       color: var(--muted);
     }
 
-    .audit-list li { margin-bottom: 5px; }
-    .audit-list li:last-child { margin-bottom: 0; }
-    .audit-list strong { color: var(--ink); }
+    .note-strip strong {
+      color: var(--ink);
+    }
 
     footer {
       border-top: 1px solid var(--rule-strong);
-      padding-top: 16px;
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--soft);
+      padding-top: 18px;
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
-      gap: 8px 16px;
+      gap: 8px 20px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--soft);
     }
 
-    @media (max-width: 880px) {
-      .spec-strip { grid-template-columns: 1fr 1fr; }
+    @media (max-width: 860px) {
+      .spec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .spec-item:nth-child(2) { border-right: none; }
       .spec-item:nth-child(1), .spec-item:nth-child(2) { border-bottom: 1px solid var(--rule); }
-      .contract-grid { grid-template-columns: 1fr; }
+      .roadmap-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
-    @media (max-width: 720px) {
-      .wrap { padding: 20px 12px 44px; }
-      .figure-frame { padding: 10px; }
-      .figure-frame svg.svg-desktop { display: none; }
-      .figure-frame svg.svg-mobile { display: block; }
+    @media (max-width: 680px) {
+      .wrap { padding: 24px 14px 48px; }
       .spec-strip { grid-template-columns: 1fr; }
-      .spec-item { border-right: none; border-bottom: 1px solid var(--rule); padding: 10px 12px; }
+      .spec-item { border-right: none; border-bottom: 1px solid var(--rule); }
       .spec-item:last-child { border-bottom: none; }
-      table, thead, tbody, tr, td { display: block; width: 100%; }
-      thead { display: none; }
-      tr { border-bottom: 1px solid var(--rule-strong); padding: 12px 14px; }
-      tr:last-child { border-bottom: none; }
-      td { border-bottom: none; padding: 5px 0; font-size: 13.5px; }
-      td::before {
-        content: attr(data-label);
-        display: block;
-        font-family: var(--mono);
-        font-size: 10.5px;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: var(--soft);
-        margin-bottom: 3px;
-      }
-    }
-
-    @media print {
-      .figure-frame svg.svg-desktop { display: block !important; }
-      .figure-frame svg.svg-mobile { display: none !important; }
-      body { background: #FFFFFF; }
-      .wrap { max-width: none; padding: 0; }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      * {
-        animation: none !important;
-        transition: none !important;
-        scroll-behavior: auto !important;
-      }
+      .diagram-block svg.svg-desktop { display: none; }
+      .diagram-block svg.svg-mobile { display: block; }
+      .roadmap-rail { grid-template-columns: 1fr; }
+      th, td { padding: 9px 10px; font-size: 12.5px; }
     }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
-      <p class="eyebrow">Pitloop · Architecture &amp; Delivery Blueprint · main@5cd21e4</p>
-      <h1>Model- and Harness-Agnostic Agent Control Plane</h1>
+      <p class="eyebrow">Pitloop · Visual Architecture &amp; Roadmap</p>
+      <h1>Local Control Plane for Multi-Harness Coding Agents</h1>
       <p class="subtitle">
-        Zero-dependency Python standard library and SQLite WAL engine coordinating Claude Code, Codex,
-        Antigravity (<code>agy</code>), Gemini, and declarative <code>harnesses/*.toml</code> manifests across canonical contracts,
-        isolated execution, two-stage verification gates, and a closed self-learning loop.
+        Pitloop separates your portable profile from replaceable coding agents. Every task runs inside an isolated Git worktree behind deterministic checks and an opposite-vendor critic, merging only to <code>wave/*</code> while humans own <code>main</code>.
       </p>
-      <dl class="spec-strip" aria-label="Verified repository specifications">
+      <dl class="spec-strip">
         <div class="spec-item">
-          <dt>Runtime &amp; License</dt>
-          <dd>Pure Python stdlib · SQLite WAL · <strong>0 deps</strong> · MIT</dd>
+          <dt>Baseline</dt>
+          <dd><strong>v1.6.0</strong> tag · <code>v1.7-dev</code> on <code>main</code></dd>
         </div>
         <div class="spec-item">
-          <dt>Codebase Scope</dt>
-          <dd><strong>59</strong> modules in <code>src/ocx/</code> · <strong>85</strong> test files</dd>
+          <dt>Engine &amp; Deps</dt>
+          <dd><code>src/pitloop/</code> · Python 3.11+ · 0 deps</dd>
         </div>
         <div class="spec-item">
-          <dt>Repository State</dt>
-          <dd><code>main@5cd21e4</code> · 20 local commits ahead</dd>
+          <dt>Core Boundary</dt>
+          <dd>SQLite WAL · 2-stage gate · <code>wave/*</code> only</dd>
         </div>
         <div class="spec-item">
-          <dt>Supported Harnesses</dt>
-          <dd>Claude · Codex · <code>agy</code> · <code>harnesses/*.toml</code></dd>
+          <dt>Next Planned Feature</dt>
+          <dd><strong>Goal-to-Result Loop</strong> (<code>2→4→1→3→5</code>)</dd>
         </div>
       </dl>
     </header>
 
-    <section aria-labelledby="sec-arch-heading">
+    <!-- ================================================================ -->
+    <!-- SECTION 1: SYSTEM ARCHITECTURE & TRUST BOUNDARIES                -->
+    <!-- ================================================================ -->
+    <section aria-labelledby="sec1-heading">
       <div class="sec-head">
-        <h2 id="sec-arch-heading">1. Top-Down Control Plane Architecture</h2>
-        <span class="sec-tag">4 Layered Tiers · 10 Components</span>
+        <h2 id="sec1-heading">1. System Architecture &amp; Trust Boundaries</h2>
+        <span class="sec-tag">Shipped · v1.6.0 + v1.7-dev on main</span>
       </div>
       <p class="sec-lead">
-        Control flows top-down from canonical harness schemas and fail-closed PreTool guardrails into isolated execution
-        and unified CLI/MCP merge gates, feeding verified blocker lessons back into cut-time prompt assembly.
+        Three clean layers keep private rules out of core and keep coding harnesses inside bounded worktrees. The SQLite control plane and the two-stage merge gate are the two focal authorities.
       </p>
 
-      <div class="figure-frame">
-        <!-- DESKTOP SVG: 4 Horizontal Tiers -->
-        <svg class="svg-desktop" viewBox="0 0 1160 836" role="img" aria-labelledby="cp-desk-title cp-desk-desc" xmlns="http://www.w3.org/2000/svg">
-          <title id="cp-desk-title">Pitloop Top-Down Control Plane Architecture</title>
-          <desc id="cp-desk-desc">Four-tier control plane diagram showing Canonical Harness Contract at top, Execution and Isolation Layer second, Unified Two-Stage Gate with focal Stage 1 Verify and Stage 2 Review third, and Closed Self-Learning Loop fourth with feedback returning into cut-time worktree setup.</desc>
+      <div class="diagram-block">
+        <!-- Desktop Architecture SVG (9 nodes, 11 orthogonal connections, 0 crossings, 2 focal nodes, 3 zones) -->
+        <svg class="svg-desktop" viewBox="0 0 960 564" role="img" aria-labelledby="fig1-title fig1-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig1-title">Pitloop System Architecture and Trust Boundaries</title>
+          <desc id="fig1-desc">Three-layer architecture showing the Portable Profile, Human Architect and Planner, and optional Terminal Runtime at top; the Pitloop Control Plane in src/pitloop with Hooks and Guardrails, SQLite WAL state machine and named inbox, and Profile-Isolated Telemetry and Quota Failover in the middle; and Isolated Git Worktrees, Coding Harnesses, and the Two-Stage Gate targeting wave branches at the bottom.</desc>
           <defs>
-            <marker id="cp-d-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#1B2230" />
+            <marker id="fig1-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
             </marker>
-            <marker id="cp-d-arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#D95D39" />
-            </marker>
-            <marker id="cp-d-arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#2A756E" />
+            <marker id="fig1-arrow-accent" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#eb6c36" />
             </marker>
           </defs>
 
-          <rect x="0" y="0" width="1160" height="836" rx="8" fill="#F7F5F0" />
+          <!-- Zones (z-order 1) -->
+          <rect x="24" y="16" width="912" height="140" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8" />
+          <rect x="40" y="20" width="236" height="16" rx="2" fill="#f5f5f5" />
+          <text x="48" y="32" fill="#636e82" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.14em">LAYER 1 · HUMAN, PROFILE &amp; RUNTIME</text>
 
-          <!-- Tier Bands (drawn first) -->
-          <rect x="24" y="24" width="1112" height="160" rx="8" fill="rgba(27,34,48,0.025)" stroke="rgba(27,34,48,0.14)" stroke-width="1" />
-          <rect x="24" y="228" width="1112" height="168" rx="8" fill="rgba(42,117,110,0.03)" stroke="rgba(42,117,110,0.20)" stroke-width="1" />
-          <rect x="24" y="440" width="1112" height="168" rx="8" fill="rgba(217,93,57,0.03)" stroke="rgba(217,93,57,0.22)" stroke-width="1" />
-          <rect x="24" y="652" width="1112" height="160" rx="8" fill="rgba(27,34,48,0.025)" stroke="rgba(27,34,48,0.14)" stroke-width="1" />
+          <rect x="24" y="192" width="912" height="156" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8" />
+          <rect x="40" y="196" width="268" height="16" rx="2" fill="#f5f5f5" />
+          <text x="48" y="208" fill="#636e82" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.14em">LAYER 2 · PITLOOP CONTROL PLANE (src/pitloop/)</text>
 
-          <!-- Left Tier Labels -->
-          <text x="40" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T1 · CONTRACT</text>
-          <text x="40" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Canonical</text>
-          <text x="40" y="108" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Harness Layer</text>
-          <text x="40" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#647084">single truth</text>
+          <rect x="24" y="384" width="912" height="156" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8" />
+          <rect x="40" y="388" width="284" height="16" rx="2" fill="#f5f5f5" />
+          <text x="48" y="400" fill="#636e82" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.14em">LAYER 3 · ISOLATED EXECUTION &amp; MERGE GATE</text>
 
-          <text x="40" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T2 · RUNTIME</text>
-          <text x="40" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Execution &amp;</text>
-          <text x="40" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Isolation</text>
-          <text x="40" y="340" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#647084">worktree + env</text>
+          <!-- Connectors (z-order 2 — strictly orthogonal, zero crossings) -->
+          <!-- 1. Profile -> Hooks -->
+          <line x1="164" y1="132" x2="164" y2="232" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="116" y="164" width="96" height="18" rx="3" fill="#f5f5f5" />
+          <text x="164" y="176" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">live rules</text>
 
-          <text x="40" y="476" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#BE421B">T3 · GATE</text>
-          <text x="40" y="504" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Unified Two-</text>
-          <text x="40" y="524" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Stage Gate</text>
-          <text x="40" y="552" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#647084">CLI + MCP plan</text>
+          <!-- 2. Architect -> Control Plane -->
+          <line x1="452" y1="132" x2="452" y2="232" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="372" y="164" width="84" height="18" rx="3" fill="#f5f5f5" />
+          <text x="414" y="176" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cut / run</text>
 
-          <text x="40" y="688" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T4 · LEARN</text>
-          <text x="40" y="716" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Closed Self-</text>
-          <text x="40" y="736" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#1B2230">Learning Loop</text>
-          <text x="40" y="764" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#647084">60-day decay</text>
+          <!-- 3. Control Plane -> Architect (dashed passive state.json / inbox) -->
+          <line x1="508" y1="236" x2="508" y2="136" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig1-arrow)" />
+          <rect x="516" y="164" width="112" height="18" rx="3" fill="#f5f5f5" />
+          <text x="572" y="176" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">state.json / inbox</text>
 
-          <!-- Connectors (drawn before nodes; 100% orthogonal rounded elbows) -->
-          <!-- T1 Contract -> T2 State -->
-          <line x1="364" y1="168" x2="364" y2="242" stroke="#1B2230" stroke-width="1.4" marker-end="url(#cp-d-arrow)" />
-          <!-- T1 Contract -> T2 Delegate -->
-          <path d="M 564,168 V 196 Q 564,204 572,204 H 616 Q 624,204 624,212 V 242" fill="none" stroke="#1B2230" stroke-width="1.3" marker-end="url(#cp-d-arrow)" />
-          <!-- T1 Hook -> T2 Delegate -->
-          <path d="M 784,168 V 196 Q 784,204 776,204 H 732 Q 724,204 724,212 V 242" fill="none" stroke="#1B2230" stroke-width="1.3" marker-end="url(#cp-d-arrow)" />
-          <!-- T1 Hook -> T2 Identity -->
-          <line x1="986" y1="168" x2="986" y2="242" stroke="#1B2230" stroke-width="1.4" marker-end="url(#cp-d-arrow)" />
+          <!-- 4. Terminal Runtime -> Telemetry (dashed) -->
+          <line x1="796" y1="132" x2="796" y2="232" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig1-arrow)" />
+          <rect x="748" y="164" width="96" height="18" rx="3" fill="#f5f5f5" />
+          <text x="796" y="176" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pane status</text>
 
-          <!-- T2 State -> T3 Shared Gate Plan -->
-          <line x1="348" y1="380" x2="348" y2="454" stroke="#1B2230" stroke-width="1.4" marker-end="url(#cp-d-arrow)" />
-          <!-- T2 Delegate -> T3 Shared Gate Plan -->
-          <path d="M 674,380 V 408 Q 674,416 666,416 H 432 Q 424,416 424,424 V 454" fill="none" stroke="#1B2230" stroke-width="1.3" marker-end="url(#cp-d-arrow)" />
+          <!-- 5. Control Plane -> Hooks (horizontal) -->
+          <line x1="360" y1="280" x2="288" y2="280" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="296" y="256" width="56" height="16" rx="2" fill="#f5f5f5" />
+          <text x="324" y="268" text-anchor="middle" fill="#4f5d75" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">policy</text>
 
-          <!-- T3 Plan -> Stage 1 -->
-          <line x1="480" y1="524" x2="504" y2="524" stroke="#1B2230" stroke-width="1.5" marker-end="url(#cp-d-arrow)" />
-          <!-- T3 Stage 1 -> Stage 2 (focal coral) -->
-          <line x1="812" y1="524" x2="836" y2="524" stroke="#D95D39" stroke-width="1.8" marker-end="url(#cp-d-arrow-coral)" />
+          <!-- 6. Control Plane -> Telemetry & Failover (horizontal) -->
+          <line x1="600" y1="280" x2="672" y2="280" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="608" y="256" width="56" height="16" rx="2" fill="#f5f5f5" />
+          <text x="636" y="268" text-anchor="middle" fill="#4f5d75" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">ledger</text>
 
-          <!-- T3 Stage 2 -> T4 Miner -->
-          <line x1="988" y1="592" x2="988" y2="666" stroke="#1B2230" stroke-width="1.4" marker-end="url(#cp-d-arrow)" />
-          <!-- T3 Stage 1 -> T4 Miner -->
-          <path d="M 660,592 V 622 Q 660,630 668,630 H 788 Q 796,630 796,638 V 666" fill="none" stroke="#1B2230" stroke-width="1.3" marker-end="url(#cp-d-arrow)" />
+          <!-- 7. Hooks -> Git Worktrees -->
+          <line x1="164" y1="324" x2="164" y2="424" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="108" y="356" width="112" height="18" rx="3" fill="#f5f5f5" />
+          <text x="164" y="368" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">enforce hooks</text>
 
-          <!-- T4 Miner -> T4 Middleware -->
-          <line x1="688" y1="732" x2="656" y2="732" stroke="#2A756E" stroke-width="1.5" marker-end="url(#cp-d-arrow-teal)" />
+          <!-- 8. Control Plane -> Coding Harnesses -->
+          <line x1="480" y1="324" x2="480" y2="424" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="416" y="356" width="128" height="18" rx="3" fill="#f5f5f5" />
+          <text x="480" y="368" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">dispatch contract</text>
 
-          <!-- T4 Middleware -> T2 State (Closed Loop Return in open corridor x=188) -->
-          <path d="M 216,732 H 196 Q 188,732 188,724 V 320 Q 188,312 196,312 H 214" fill="none" stroke="#2A756E" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#cp-d-arrow-teal)" />
+          <!-- 9. Worktrees -> Coding Harnesses (horizontal) -->
+          <line x1="284" y1="472" x2="356" y2="472" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1-arrow)" />
+          <rect x="292" y="448" width="56" height="16" rx="2" fill="#f5f5f5" />
+          <text x="320" y="460" text-anchor="middle" fill="#4f5d75" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">repo</text>
 
-          <!-- Masked Arrow Labels (all >= 8px clear of strokes, zero node overlap) -->
-          <rect x="216" y="406" width="120" height="22" rx="3" fill="#F7F5F0" />
-          <text x="276" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#4A5568">COMMITTED</text>
+          <!-- 10. Coding Harnesses -> Two-Stage Gate (accent focal arrow) -->
+          <line x1="600" y1="472" x2="672" y2="472" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig1-arrow-accent)" />
+          <rect x="608" y="448" width="56" height="16" rx="2" fill="#f5f5f5" />
+          <text x="636" y="460" text-anchor="middle" fill="#b94819" font-size="9.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">commit</text>
 
-          <rect x="884" y="618" width="92" height="22" rx="3" fill="#F7F5F0" />
-          <text x="930" y="634" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#4A5568">VERDICTS</text>
+          <!-- 11. Two-Stage Gate -> Telemetry (dashed receipt feedback) -->
+          <line x1="796" y1="428" x2="796" y2="328" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig1-arrow)" />
+          <rect x="740" y="356" width="112" height="18" rx="3" fill="#f5f5f5" />
+          <text x="796" y="368" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">receipts / cost</text>
 
-          <rect x="204" y="618" width="136" height="22" rx="3" fill="#F7F5F0" />
-          <text x="272" y="634" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">≤3 LESSONS</text>
+          <!-- Nodes (z-order 3) -->
+          <!-- Layer 1 -->
+          <rect x="48" y="56" width="236" height="76" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="166" y="84" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Portable Profile</text>
+          <text x="166" y="104" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">models · guardrail_rules</text>
+          <text x="166" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">workflow.toml · skills/</text>
 
-          <!-- NODES (10 total) -->
-          <!-- N1: Canonical Contract & Setup -->
-          <rect x="216" y="40" width="452" height="128" rx="6" fill="#FFFFFF" />
-          <rect x="216" y="40" width="452" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="442" y="68" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Canonical Contract &amp; Setup</text>
-          <text x="442" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">harness_contract.py · universal_setup.py</text>
-          <text x="442" y="120" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">exec · view_file/AbsolutePath · Agent|Task</text>
-          <text x="442" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">invoke_subagent · monotonic hooks (no downgrade)</text>
+          <rect x="360" y="56" width="240" height="76" rx="6" fill="rgba(79,93,117,0.10)" stroke="#636e82" stroke-width="1" />
+          <text x="480" y="84" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Architect &amp; Planner</text>
+          <text x="480" y="104" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop CLI · MCP stdio</text>
+          <text x="480" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">zero-token Mod UI (read-only)</text>
 
-          <!-- N2: Fail-Closed PreTool Guard -->
-          <rect x="696" y="40" width="424" height="128" rx="6" fill="#FFFFFF" />
-          <rect x="696" y="40" width="424" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="908" y="68" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Fail-Closed PreTool Guard</text>
-          <text x="908" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">universal_hook.py</text>
-          <text x="908" y="120" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">secrets · git · role · subagent_tier · shunt</text>
-          <text x="908" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Claude · Codex · Agy · harnesses/*.toml</text>
+          <rect x="676" y="56" width="236" height="76" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.32)" stroke-width="1" stroke-dasharray="4,3" />
+          <text x="794" y="84" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Terminal Runtime</text>
+          <text x="794" y="104" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Herdr · tmux · headless</text>
+          <text x="794" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">optional container backend</text>
 
-          <!-- N3: State & Worktrees -->
-          <rect x="216" y="244" width="296" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="216" y="244" width="296" height="136" rx="6" fill="#EEF6F5" stroke="#2A756E" stroke-width="1.4" />
-          <text x="364" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">State &amp; Worktrees</text>
-          <text x="364" y="300" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">state_machine · worktree.py</text>
-          <text x="364" y="328" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">SQLite WAL + atomic state.json</text>
-          <text x="364" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">isolated git worktree branches</text>
+          <!-- Layer 2 -->
+          <rect x="48" y="236" width="236" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="166" y="264" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Hooks, Guardrails &amp; Shunt</text>
+          <text x="166" y="284" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cmd-position secrets · roles</text>
+          <text x="166" y="298" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">shunt read guard · git footer</text>
+          <text x="166" y="312" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">rollover max_context_tokens</text>
 
-          <!-- N4: Delegate Worker Env -->
-          <rect x="532" y="244" width="284" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="532" y="244" width="284" height="136" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="674" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Delegate Worker Env</text>
-          <text x="674" y="300" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">delegate_runner.py</text>
-          <text x="674" y="328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">OCX_ROLE=delegate</text>
-          <text x="674" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">isolated env · output compact</text>
+          <rect x="360" y="236" width="240" height="88" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="480" y="264" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Control Plane &amp; SQLite WAL</text>
+          <text x="480" y="284" text-anchor="middle" fill="#b94819" font-size="10.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">state machine · commit bounds</text>
+          <text x="480" y="298" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">named inbox · durable jobs</text>
+          <text x="480" y="312" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">JIT lessons (&lt;15ms) · 7 breakers</text>
 
-          <!-- N5: Identity, Rollover & Wake -->
-          <rect x="836" y="244" width="284" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="836" y="244" width="284" height="136" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="978" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Identity &amp; Rollover</text>
-          <text x="978" y="300" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">rollover.py · hooks.py</text>
-          <text x="978" y="328" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">birth SessionIdentity (cd-safe)</text>
-          <text x="978" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">pane-clear + ping flusher</text>
+          <rect x="676" y="236" width="236" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="794" y="264" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Telemetry &amp; Failover</text>
+          <text x="794" y="284" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">profile match_paths isolation</text>
+          <text x="794" y="298" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">token_sync_meta freshness</text>
+          <text x="794" y="312" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">provider-family cooldowns</text>
 
-          <!-- N6: Shared Gate Plan -->
-          <rect x="216" y="456" width="264" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="216" y="456" width="264" height="136" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="348" y="486" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Shared Gate Plan</text>
-          <text x="348" y="512" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">gate_policy.py</text>
-          <text x="348" y="540" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">GateExecutionPlan</text>
-          <text x="348" y="564" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">cli.py · mcp_server.py parity</text>
+          <!-- Layer 3 -->
+          <rect x="48" y="428" width="236" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="166" y="456" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Isolated Git Worktrees</text>
+          <text x="166" y="476" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop/&lt;task&gt; · ref snapshot</text>
+          <text x="166" y="490" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">scoped git writes · port lease</text>
+          <text x="166" y="504" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">flock(2) verify slots</text>
 
-          <!-- N7: Stage 1 Verify (FOCAL #1) -->
-          <rect x="508" y="456" width="304" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="508" y="456" width="304" height="136" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="660" y="486" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#BE421B">Stage 1 · Verify</text>
-          <text x="660" y="512" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#7D331B">verifier.py</text>
-          <text x="660" y="540" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">clean tree · secrets · scope · flock</text>
-          <text x="660" y="564" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">0-test guard · sleep → SHA receipt</text>
+          <rect x="360" y="428" width="240" height="88" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.35)" stroke-width="1" />
+          <text x="480" y="456" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Coding Harnesses</text>
+          <text x="480" y="476" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">any built-in or TOML CLI</text>
+          <text x="480" y="490" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">reactive quota switch on 429</text>
+          <text x="480" y="504" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">sandbox browser MCP route</text>
 
-          <!-- N8: Stage 2 Review (FOCAL #2) -->
-          <rect x="840" y="456" width="280" height="136" rx="6" fill="#FFFFFF" />
-          <rect x="840" y="456" width="280" height="136" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="980" y="486" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#BE421B">Stage 2 · Review</text>
-          <text x="980" y="512" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#7D331B">critic.py</text>
-          <text x="980" y="540" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Stage 1 HEAD prereq · diff check</text>
-          <text x="980" y="564" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">opposite critic → ready_to_merge</text>
-
-          <!-- N9: Delivered-Only Cut Middleware -->
-          <rect x="216" y="668" width="436" height="128" rx="6" fill="#FFFFFF" />
-          <rect x="216" y="668" width="436" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="434" y="696" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Delivered-Only Cut Middleware</text>
-          <text x="434" y="722" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">middleware.py</text>
-          <text x="434" y="748" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">&lt;50ms cut inject · ≤3 approved lessons</text>
-          <text x="434" y="772" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">verbatim --prompt-file skips exposure</text>
-
-          <!-- N10: Blocker Miner & Calibration -->
-          <rect x="688" y="668" width="432" height="128" rx="6" fill="#FFFFFF" />
-          <rect x="688" y="668" width="432" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="904" y="696" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Blocker Miner &amp; Calibration</text>
-          <text x="904" y="722" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">lessons.py · routing_calibration.py</text>
-          <text x="904" y="748" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">≥2 blockers → --approve → catch credit</text>
-          <text x="904" y="772" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">60-day decay pruning · harness rank</text>
+          <rect x="676" y="428" width="236" height="88" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="794" y="456" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Two-Stage Gate → wave/*</text>
+          <text x="794" y="476" text-anchor="middle" fill="#b94819" font-size="10.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">1. deterministic verify</text>
+          <text x="794" y="490" text-anchor="middle" fill="#b94819" font-size="10.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">2. opposite-vendor review</text>
+          <text x="794" y="504" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">never auto-merges to main</text>
         </svg>
 
-        <!-- MOBILE SVG: Vertical Stacked 4-Tier Blueprint -->
-        <svg class="svg-mobile" viewBox="0 0 420 1396" role="img" aria-labelledby="cp-mob-title cp-mob-desc" xmlns="http://www.w3.org/2000/svg">
-          <title id="cp-mob-title">Pitloop Top-Down Control Plane Architecture (Mobile Layout)</title>
-          <desc id="cp-mob-desc">Vertical four-tier architecture stack showing Canonical Harness Contract, Execution and Isolation, Unified Two-Stage Gate with Stage 1 Verify and Stage 2 Review, and Closed Self-Learning Loop returning lessons to cut-time worktree setup.</desc>
+        <!-- Mobile Architecture SVG (vertical single-column reflow, readable 14px+ text, zero overflow) -->
+        <svg class="svg-mobile" viewBox="0 0 360 668" role="img" aria-labelledby="fig1m-title fig1m-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig1m-title">Pitloop System Architecture (Mobile View)</title>
+          <desc id="fig1m-desc">Vertical summary of Pitloop architecture from Human Architect and Portable Profile into the SQLite Control Plane, Hooks and Telemetry, Isolated Worktrees and Harnesses, and finally the Two-Stage Gate onto wave branches.</desc>
           <defs>
-            <marker id="cp-m-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#1B2230" />
-            </marker>
-            <marker id="cp-m-arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#D95D39" />
-            </marker>
-            <marker id="cp-m-arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#2A756E" />
+            <marker id="fig1m-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
             </marker>
           </defs>
+          <line x1="180" y1="88" x2="180" y2="124" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1m-arrow)" />
+          <line x1="180" y1="208" x2="180" y2="244" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1m-arrow)" />
+          <line x1="180" y1="328" x2="180" y2="364" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1m-arrow)" />
+          <line x1="180" y1="448" x2="180" y2="484" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig1m-arrow)" />
+          <line x1="180" y1="564" x2="180" y2="592" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig1m-arrow)" />
 
-          <rect x="0" y="0" width="420" height="1396" rx="8" fill="#F7F5F0" />
+          <rect x="20" y="16" width="320" height="72" rx="6" fill="rgba(79,93,117,0.10)" stroke="#636e82" stroke-width="1" />
+          <text x="180" y="44" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Architect, Planner &amp; Profile</text>
+          <text x="180" y="66" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">CLI · MCP · Mod UI · profile TOML</text>
 
-          <!-- Tier Containers -->
-          <rect x="44" y="16" width="364" height="252" rx="8" fill="rgba(27,34,48,0.025)" stroke="rgba(27,34,48,0.14)" stroke-width="1" />
-          <text x="60" y="40" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T1 · CANONICAL CONTRACT</text>
+          <rect x="20" y="128" width="320" height="80" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="156" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Control Plane &amp; SQLite WAL</text>
+          <text x="180" y="178" text-anchor="middle" fill="#b94819" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">src/pitloop/ · state · named inbox</text>
+          <text x="180" y="196" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">7 circuit breakers · JIT lessons</text>
 
-          <rect x="44" y="300" width="364" height="348" rx="8" fill="rgba(42,117,110,0.03)" stroke="rgba(42,117,110,0.20)" stroke-width="1" />
-          <text x="60" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T2 · EXECUTION &amp; ISOLATION</text>
+          <rect x="20" y="248" width="320" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="276" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Hooks, Telemetry &amp; Failover</text>
+          <text x="180" y="298" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">secrets · shunt · rollover ceiling</text>
+          <text x="180" y="316" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">profile match_paths · cooldowns</text>
 
-          <rect x="44" y="692" width="364" height="376" rx="8" fill="rgba(217,93,57,0.03)" stroke="rgba(217,93,57,0.22)" stroke-width="1" />
-          <text x="60" y="716" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#BE421B">T3 · TWO-STAGE GATE</text>
+          <rect x="20" y="368" width="320" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="396" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Worktrees &amp; Coding Harnesses</text>
+          <text x="180" y="418" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop/&lt;task&gt; · any CLI · failover</text>
+          <text x="180" y="436" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Herdr · tmux · headless · container</text>
 
-          <rect x="44" y="1100" width="364" height="276" rx="8" fill="rgba(27,34,48,0.025)" stroke="rgba(27,34,48,0.14)" stroke-width="1" />
-          <text x="60" y="1124" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">T4 · SELF-LEARNING LOOP</text>
+          <rect x="20" y="488" width="320" height="76" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="516" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Two-Stage Gate → wave/*</text>
+          <text x="180" y="538" text-anchor="middle" fill="#b94819" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">1. verify · 2. opposite-vendor review</text>
 
-          <!-- Connectors (drawn before nodes; inter-tier spine at x=356 clears all tier eyebrow labels!) -->
-          <line x1="356" y1="252" x2="356" y2="334" stroke="#1B2230" stroke-width="1.5" marker-end="url(#cp-m-arrow)" />
-          <line x1="356" y1="632" x2="356" y2="726" stroke="#1B2230" stroke-width="1.5" marker-end="url(#cp-m-arrow)" />
-          <line x1="226" y1="812" x2="226" y2="834" stroke="#1B2230" stroke-width="1.4" marker-end="url(#cp-m-arrow)" />
-          <line x1="226" y1="924" x2="226" y2="946" stroke="#D95D39" stroke-width="1.8" marker-end="url(#cp-m-arrow-coral)" />
-          <line x1="356" y1="1044" x2="356" y2="1138" stroke="#1B2230" stroke-width="1.5" marker-end="url(#cp-m-arrow)" />
-          <line x1="226" y1="1232" x2="226" y2="1254" stroke="#2A756E" stroke-width="1.5" marker-end="url(#cp-m-arrow-teal)" />
-
-          <!-- Closed feedback loop rail on left corridor x=24 (from Delivered-Only Middleware up to State & Worktrees) -->
-          <path d="M 60,1304 H 32 Q 24,1304 24,1296 V 388 Q 24,380 32,380 H 58" fill="none" stroke="#2A756E" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#cp-m-arrow-teal)" />
-          <rect x="44" y="658" width="124" height="22" rx="3" fill="#F7F5F0" />
-          <text x="106" y="674" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">≤3 LESSONS</text>
-
-          <!-- T1 Nodes -->
-          <rect x="60" y="56" width="332" height="88" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="82" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Canonical Contract &amp; Setup</text>
-          <text x="226" y="106" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">harness_contract · universal_setup</text>
-          <text x="226" y="130" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">exec · view_file · Agent|Task · monotonic</text>
-
-          <rect x="60" y="164" width="332" height="88" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="190" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Fail-Closed PreTool Guard</text>
-          <text x="226" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">universal_hook.py</text>
-          <text x="226" y="238" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">secrets · git · role · subagent_tier · shunt</text>
-
-          <!-- T2 Nodes -->
-          <rect x="60" y="336" width="332" height="88" rx="6" fill="#EEF6F5" stroke="#2A756E" stroke-width="1.4" />
-          <text x="226" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">State &amp; Worktrees</text>
-          <text x="226" y="386" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">state_machine.py · worktree.py</text>
-          <text x="226" y="410" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">SQLite WAL + atomic state.json</text>
-
-          <rect x="60" y="440" width="332" height="88" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="466" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Delegate Worker Env</text>
-          <text x="226" y="490" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">delegate_runner.py</text>
-          <text x="226" y="514" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">OCX_ROLE=delegate · isolated env</text>
-
-          <rect x="60" y="544" width="332" height="88" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="570" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Identity &amp; Rollover</text>
-          <text x="226" y="594" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">rollover.py · hooks.py</text>
-          <text x="226" y="618" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">SessionIdentity · pane-clear · ping flush</text>
-
-          <!-- T3 Nodes -->
-          <rect x="60" y="728" width="332" height="84" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="754" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Shared Gate Plan</text>
-          <text x="226" y="778" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">gate_policy · cli · mcp_server</text>
-          <text x="226" y="800" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">shared GateExecutionPlan</text>
-
-          <rect x="60" y="836" width="332" height="88" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="226" y="862" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#BE421B">Stage 1 · Verify</text>
-          <text x="226" y="886" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#7D331B">verifier.py</text>
-          <text x="226" y="910" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">0-test guard · flock · SHA receipt</text>
-
-          <rect x="60" y="948" width="332" height="96" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="226" y="974" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#BE421B">Stage 2 · Review</text>
-          <text x="226" y="998" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#7D331B">critic.py</text>
-          <text x="226" y="1022" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Stage 1 HEAD req → ready_to_merge</text>
-
-          <!-- T4 Nodes (Miner receives outcomes from T3, passes approved lessons to Cut Middleware) -->
-          <rect x="60" y="1140" width="332" height="92" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="1166" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Blocker Miner &amp; Calibration</text>
-          <text x="226" y="1190" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">lessons · routing_calibration</text>
-          <text x="226" y="1214" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">≥2 blockers · catch · 60d decay</text>
-
-          <rect x="60" y="1256" width="332" height="96" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="226" y="1284" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#1B2230">Delivered-Only Cut Middleware</text>
-          <text x="226" y="1308" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">middleware.py</text>
-          <text x="226" y="1334" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">&lt;50ms inject · --prompt-file safe</text>
+          <rect x="20" y="596" width="320" height="56" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="180" y="620" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Human Landing → main</text>
+          <text x="180" y="638" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">clean stamps merge · guards wave/*</text>
         </svg>
-      </div>
 
-      <div class="legend" aria-label="Control plane architecture legend">
-        <span class="leg-item"><span class="swatch coral"></span> Focal merge gate (Stage 1 Verify &amp; Stage 2 Review)</span>
-        <span class="leg-item"><span class="swatch teal"></span> Durable state &amp; worktree boundary</span>
-        <span class="leg-item"><span class="swatch base"></span> Canonical contract, isolation, or learning module</span>
-        <span class="leg-item"><span class="swatch solid-line"></span> Top-down control / artifact gate</span>
-        <span class="leg-item"><span class="swatch dashed-line"></span> Closed-loop JIT lesson feedback</span>
-      </div>
-
-      <div class="contract-grid">
-        <div class="note-panel">
-          <h3>Enforced Cross-Tier Contracts</h3>
-          <ul>
-            <li><strong>Canonical payload &amp; hook contract:</strong> <code>harness_contract.py</code> unifies <code>exec</code>, <code>view_file</code>/<code>AbsolutePath</code>, <code>Agent|Task</code>, and <code>invoke_subagent</code>; <code>universal_setup.py</code> installs hooks monotonically without downgrades or duplicate entries.</li>
-            <li><strong>Immutable birth identity &amp; scoping:</strong> <code>SessionIdentity</code> persists at session start (surviving <code>cd</code> into worktrees or <code>/tmp</code>); rollover and transactional <code>pane-clear</code> isolate by workspace profile and Herdr session; <code>hooks.py</code> exposes an importable background wake-up flusher.</li>
-            <li><strong>Delivered-only learning integrity:</strong> <code>middleware.py</code> enforces a <code>&lt;50ms</code> cut-time deadline; verbatim <code>--prompt-file</code> runs never record phantom lesson exposure or earn false catch credit.</li>
-          </ul>
-        </div>
-        <div class="note-panel focal-edge">
-          <h3>Stage 1 &amp; Stage 2 Gate Invariants</h3>
-          <ul>
-            <li><strong>Shared <code>GateExecutionPlan</code>:</strong> <code>cli.py</code> and <code>mcp_server.py</code> resolve identical timeouts, scope kwargs, MCP allowlists, and acceptance policy from <code>gate_policy.py</code>.</li>
-            <li><strong>Stage 1 (<code>verify</code>):</strong> clean tree, diff-only secret scan, path scope, test integrity, multi-suite zero-test guard (<code>Ran 0 tests</code> fails; passes print test count), <code>flock</code> verify slot, and sleep guard -&gt; SHA-pinned receipt.</li>
-            <li><strong>Stage 2 (<code>review</code>):</strong> requires passing Stage 1 on current <code>HEAD</code>, then runs an opposite-vendor critic (2-round cap, diff coverage check) -&gt; <code>ready_to_merge</code>.</li>
-          </ul>
+        <div class="legend" aria-label="Architecture diagram legend">
+          <span class="legend-item"><span class="swatch focal"></span>Focal authority (control plane / merge gate)</span>
+          <span class="legend-item"><span class="swatch"></span>Core module</span>
+          <span class="legend-item"><span class="swatch store"></span>User-owned config / store</span>
+          <span class="legend-item"><span class="swatch optional"></span>Optional runtime</span>
+          <span class="legend-item"><span class="swatch line-solid"></span>Enforced control flow</span>
+          <span class="legend-item"><span class="swatch line-dashed"></span>Read-only / passive feedback</span>
         </div>
       </div>
     </section>
 
-    <section aria-labelledby="sec-flow-heading">
+    <!-- ================================================================ -->
+    <!-- SECTION 2: CURRENT CAPABILITIES & VERIFICATION LIFECYCLE         -->
+    <!-- ================================================================ -->
+    <section aria-labelledby="sec2-heading">
       <div class="sec-head">
-        <h2 id="sec-flow-heading">2. Closed-Loop Request &amp; Gate Lifecycle</h2>
-        <span class="sec-tag">7 Stages · End-to-End Flow</span>
+        <h2 id="sec2-heading">2. Current Capabilities &amp; Two-Stage Verification Flow</h2>
+        <span class="sec-tag">Offline-Tested · Snapshot 2026-12-23</span>
       </div>
       <p class="sec-lead">
-        Every task progresses from starter profile initialization through isolated worktree execution, two-stage verification,
-        ancestry-checked merge cleanup, and blocker-driven learning back into future <code>cut</code> prompts.
+        Every commit passes deterministic code checks before an independent reviewer from a different model provider inspects the exact commit hash. Unattended loops integrate only onto <code>wave/*</code>.
       </p>
 
-      <div class="figure-frame">
-        <!-- DESKTOP SVG: 7-Stage Serpentine Closed Loop -->
-        <svg class="svg-desktop" viewBox="0 0 1160 448" role="img" aria-labelledby="flow-desk-title flow-desk-desc" xmlns="http://www.w3.org/2000/svg">
-          <title id="flow-desk-title">Pitloop Closed-Loop Request and Gate Lifecycle</title>
-          <desc id="flow-desk-desc">Seven-stage lifecycle flow starting with profile init preset, moving through cut, run, focal Stage 1 verify, focal Stage 2 review, git merge no-ff and clean into, and learn, with approved lessons feeding back into cut and review blockers looping back to run.</desc>
+      <div class="diagram-block">
+        <!-- Desktop Lifecycle SVG (7 nodes, 8 orthogonal connections, 2 focal nodes, 1 bridged secondary crossing) -->
+        <svg class="svg-desktop" viewBox="0 0 960 364" role="img" aria-labelledby="fig2-title fig2-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig2-title">Pitloop Daily and Wave Verification Lifecycle</title>
+          <desc id="fig2-desc">Seven-node flow: Cut Contract leads to Execute in worktree, then Stage 1 deterministic verify, then Stage 2 opposite-vendor review. Verify failures and review blockers route back to a bounded Fix Loop and retry Execute. Approved commits integrate into the wave branch, and humans merge onto main.</desc>
           <defs>
-            <marker id="flow-d-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#1B2230" />
+            <marker id="fig2-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
             </marker>
-            <marker id="flow-d-arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#D95D39" />
-            </marker>
-            <marker id="flow-d-arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#2A756E" />
+            <marker id="fig2-arrow-accent" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#eb6c36" />
             </marker>
           </defs>
 
-          <rect x="0" y="0" width="1160" height="448" rx="8" fill="#F7F5F0" />
+          <!-- Main top flow (y=88) -->
+          <line x1="224" y1="88" x2="268" y2="88" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig2-arrow)" />
+          <line x1="464" y1="88" x2="508" y2="88" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig2-arrow)" />
+          <line x1="704" y1="88" x2="748" y2="88" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig2-arrow-accent)" />
 
-          <!-- Connectors (drawn first) -->
-          <!-- 1 -> 2 -> 3 -> 4 -->
-          <line x1="276" y1="112" x2="308" y2="112" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-d-arrow)" />
-          <line x1="564" y1="112" x2="596" y2="112" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-d-arrow)" />
-          <line x1="852" y1="112" x2="884" y2="112" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-d-arrow)" />
+          <!-- Verify fail -> Fix Loop (dashed orthogonal elbow, x=560 down to y=184, left to x=396, down to 252) -->
+          <path d="M 560,132 V 176 Q 560,184 552,184 H 404 Q 396,184 396,192 V 248"
+                fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig2-arrow)" />
+          <rect x="444" y="172" width="76" height="18" rx="3" fill="#f5f5f5" />
+          <text x="482" y="184" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">verify fail</text>
 
-          <!-- 4 verify -> 5 review -->
-          <line x1="1012" y1="176" x2="1012" y2="280" stroke="#D95D39" stroke-width="1.8" marker-end="url(#flow-d-arrow-coral)" />
+          <!-- Review approve -> Wave Queue (solid accent elbow, x=832 down to y=172, left to x=608, down to 248) -->
+          <path d="M 832,132 V 164 Q 832,172 824,172 H 616 Q 608,172 608,180 V 248"
+                fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig2-arrow-accent)" />
+          <rect x="688" y="160" width="68" height="18" rx="3" fill="#f5f5f5" />
+          <text x="722" y="172" text-anchor="middle" fill="#b94819" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">approve</text>
 
-          <!-- 5 review -> 6 merge & clean -> 7 learn -->
-          <line x1="888" y1="348" x2="856" y2="348" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-d-arrow)" />
-          <line x1="600" y1="348" x2="568" y2="348" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-d-arrow)" />
+          <!-- Review blockers -> Fix Loop (dashed orthogonal elbow with clean bridge hop over x=608) -->
+          <path d="M 792,132 V 204 Q 792,212 784,212 H 616 a 8,8 0 0,0 -16,0 H 440 Q 432,212 432,220 V 248"
+                fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig2-arrow)" />
+          <rect x="664" y="200" width="72" height="18" rx="3" fill="#f5f5f5" />
+          <text x="700" y="212" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">blockers</text>
 
-          <!-- 7 learn -> 2 cut (closed loop return) -->
-          <line x1="438" y1="284" x2="438" y2="180" stroke="#2A756E" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#flow-d-arrow-teal)" />
+          <!-- Fix Loop -> Execute (dashed vertical retry) -->
+          <line x1="324" y1="252" x2="324" y2="136" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig2-arrow)" />
+          <rect x="268" y="180" width="112" height="18" rx="3" fill="#f5f5f5" />
+          <text x="324" y="192" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">retry &lt;= round cap</text>
 
-          <!-- 5 review -> 3 run (bounded repair on blockers) -->
-          <path d="M 924,284 V 236 Q 924,228 916,228 H 734 Q 726,228 726,220 V 180" fill="none" stroke="#D95D39" stroke-width="1.4" stroke-dasharray="5,4" marker-end="url(#flow-d-arrow-coral)" />
+          <!-- Wave Queue -> Human Merge -->
+          <line x1="704" y1="296" x2="748" y2="296" stroke="#2d3142" stroke-width="1.3" marker-end="url(#fig2-arrow)" />
+          <rect x="708" y="272" width="38" height="16" rx="2" fill="#f5f5f5" />
+          <text x="727" y="284" text-anchor="middle" fill="#2d3142" font-size="9.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">ok</text>
 
-          <!-- Masked Labels (>= 8px gap from strokes, inside open corridor y=184..276) -->
-          <rect x="1024" y="218" width="112" height="22" rx="3" fill="#F7F5F0" />
-          <text x="1080" y="234" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#BE421B">SHA RECEIPT</text>
+          <!-- Top Row Nodes -->
+          <rect x="44" y="44" width="180" height="88" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="134" y="72" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">1. Cut Contract</text>
+          <text x="134" y="92" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop/&lt;task&gt; worktree</text>
+          <text x="134" y="108" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">allowed paths · tier · cmd</text>
 
-          <rect x="260" y="218" width="164" height="22" rx="3" fill="#F7F5F0" />
-          <text x="342" y="234" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">APPROVED LESSONS</text>
+          <rect x="272" y="44" width="192" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="368" y="72" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">2. Execute Task</text>
+          <text x="368" y="92" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">hooks · shunt · rollover</text>
+          <text x="368" y="108" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">auto quota failover (429)</text>
 
-          <rect x="752" y="196" width="144" height="22" rx="3" fill="#F7F5F0" />
-          <text x="824" y="212" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#BE421B">BLOCKERS ≤2x</text>
+          <rect x="512" y="44" width="192" height="88" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="608" y="72" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">3. Stage 1 Verify</text>
+          <text x="608" y="92" text-anchor="middle" fill="#b94819" font-size="10.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">clean tree · cmd secrets</text>
+          <text x="608" y="108" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">scope · PYTHONPATH · patch-id</text>
 
-          <!-- NODES (7 total) -->
-          <!-- 01: profile init -->
-          <rect x="24" y="48" width="252" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="150" y="74" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">01 · BOOTSTRAP</text>
-          <text x="150" y="100" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">profile init --preset</text>
-          <text x="150" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">starter profile presets</text>
-          <text x="150" y="152" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">honest template_only labels</text>
+          <rect x="752" y="44" width="164" height="88" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="834" y="72" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">4. Stage 2 Review</text>
+          <text x="834" y="92" text-anchor="middle" fill="#b94819" font-size="10.5" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">opposite vendor</text>
+          <text x="834" y="108" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">base REVIEW.md · renames</text>
 
-          <!-- 02: cut -->
-          <rect x="312" y="48" width="252" height="128" rx="6" fill="#EEF6F5" stroke="#2A756E" stroke-width="1.4" />
-          <text x="438" y="74" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">02 · DISPATCH</text>
-          <text x="438" y="100" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">cut</text>
-          <text x="438" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">git worktree + port lease</text>
-          <text x="438" y="152" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">&lt;50ms delivered lessons</text>
+          <!-- Bottom Row Nodes -->
+          <rect x="272" y="252" width="192" height="84" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.35)" stroke-width="1" stroke-dasharray="4,3" />
+          <text x="368" y="280" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Bounded Fix Loop</text>
+          <text x="368" y="300" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">exact findings injected</text>
+          <text x="368" y="316" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">parks in needs_you at cap</text>
 
-          <!-- 03: run -->
-          <rect x="600" y="48" width="252" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="726" y="74" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">03 · EXECUTE</text>
-          <text x="726" y="100" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">run</text>
-          <text x="726" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">isolated executor worker</text>
-          <text x="726" y="152" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">OCX_ROLE=delegate</text>
+          <rect x="512" y="252" width="192" height="84" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="608" y="280" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">5. Wave Queue (wave/*)</text>
+          <text x="608" y="300" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">--no-ff integration only</text>
+          <text x="608" y="316" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">7 stored circuit breakers</text>
 
-          <!-- 04: verify (FOCAL #1) -->
-          <rect x="888" y="48" width="248" height="128" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="1012" y="74" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#BE421B">04 · STAGE 1</text>
-          <text x="1012" y="100" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#BE421B">verify</text>
-          <text x="1012" y="128" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">0-test guard · flock · sleep</text>
-          <text x="1012" y="152" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">SHA-pinned receipt</text>
-
-          <!-- 05: review (FOCAL #2) -->
-          <rect x="888" y="284" width="248" height="128" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="1012" y="310" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#BE421B">05 · STAGE 2</text>
-          <text x="1012" y="336" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#BE421B">review</text>
-          <text x="1012" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Stage 1 HEAD prereq</text>
-          <text x="1012" y="388" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">opposite-vendor critic</text>
-
-          <!-- 06: merge & clean -->
-          <rect x="600" y="284" width="252" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="726" y="310" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">06 · LAND</text>
-          <text x="726" y="336" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">merge + clean --into</text>
-          <text x="726" y="364" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">git merge --no-ff</text>
-          <text x="726" y="388" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">ancestry check + branch cleanup</text>
-
-          <!-- 07: learn -->
-          <rect x="312" y="284" width="252" height="128" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="438" y="310" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1D635D">07 · ADAPT</text>
-          <text x="438" y="336" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">learn</text>
-          <text x="438" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">mine · --approve · catch</text>
-          <text x="438" y="388" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">60-day decay pruning</text>
-
-          <!-- Bottom-left architectural summary inset (non-node informational rule) -->
-          <rect x="24" y="284" width="252" height="128" rx="6" fill="rgba(27,34,48,0.03)" stroke="rgba(27,34,48,0.16)" stroke-width="1" stroke-dasharray="4,4" />
-          <text x="42" y="314" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#4A5568">LOOP INVARIANTS</text>
-          <text x="42" y="342" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">0 phantom --prompt-file hits</text>
-          <text x="42" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Stage 1 PASS pinned to HEAD</text>
-          <text x="42" y="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">clean --into checks ancestry</text>
+          <rect x="752" y="252" width="164" height="84" rx="6" fill="rgba(45,49,66,0.05)" stroke="#2d3142" stroke-width="1.2" />
+          <text x="834" y="280" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">6. Human → main</text>
+          <text x="834" y="300" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">clean stamps receipt</text>
+          <text x="834" y="316" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">guards wave/* HEAD</text>
         </svg>
 
-        <!-- MOBILE SVG: Vertical 7-Step Lifecycle -->
-        <svg class="svg-mobile" viewBox="0 0 420 960" role="img" aria-labelledby="flow-mob-title flow-mob-desc" xmlns="http://www.w3.org/2000/svg">
-          <title id="flow-mob-title">Pitloop Closed-Loop Request and Gate Lifecycle (Mobile Layout)</title>
-          <desc id="flow-mob-desc">Vertical seven-stage lifecycle flow from profile init preset through cut, run, focal verify and review stages, merge no-ff with clean into, and learn returning approved lessons to cut.</desc>
+        <!-- Mobile Lifecycle SVG -->
+        <svg class="svg-mobile" viewBox="0 0 360 596" role="img" aria-labelledby="fig2m-title fig2m-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig2m-title">Pitloop Verification Lifecycle (Mobile View)</title>
+          <desc id="fig2m-desc">Six vertical steps from Cut Contract through Execute, Stage 1 Verify, Stage 2 Opposite-Vendor Review, Wave Queue, and Human Merge to main.</desc>
           <defs>
-            <marker id="flow-m-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#1B2230" />
-            </marker>
-            <marker id="flow-m-arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#D95D39" />
-            </marker>
-            <marker id="flow-m-arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-              <polygon points="0,1.5 8.5,5 0,8.5" fill="#2A756E" />
+            <marker id="fig2m-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
             </marker>
           </defs>
+          <line x1="180" y1="80" x2="180" y2="112" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig2m-arrow)" />
+          <line x1="180" y1="180" x2="180" y2="212" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig2m-arrow)" />
+          <line x1="180" y1="280" x2="180" y2="312" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig2m-arrow)" />
+          <line x1="180" y1="380" x2="180" y2="412" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig2m-arrow)" />
+          <line x1="180" y1="480" x2="180" y2="512" stroke="#2d3142" stroke-width="1.3" marker-end="url(#fig2m-arrow)" />
 
-          <rect x="0" y="0" width="420" height="960" rx="8" fill="#F7F5F0" />
+          <rect x="20" y="16" width="320" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="180" y="42" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">1. Cut Contract (pitloop/&lt;task&gt;)</text>
+          <text x="180" y="62" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">allowed paths · tier · acceptance</text>
 
-          <!-- Vertical Spine Arrows -->
-          <line x1="210" y1="116" x2="210" y2="146" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-m-arrow)" />
-          <line x1="210" y1="244" x2="210" y2="274" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-m-arrow)" />
-          <line x1="210" y1="372" x2="210" y2="402" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-m-arrow)" />
-          <line x1="210" y1="504" x2="210" y2="534" stroke="#D95D39" stroke-width="1.8" marker-end="url(#flow-m-arrow-coral)" />
-          <line x1="210" y1="636" x2="210" y2="666" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-m-arrow)" />
-          <line x1="210" y1="764" x2="210" y2="794" stroke="#1B2230" stroke-width="1.5" marker-end="url(#flow-m-arrow)" />
+          <rect x="20" y="116" width="320" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="142" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">2. Execute in Isolated Worktree</text>
+          <text x="180" y="162" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">hooks · shunt · quota failover</text>
 
-          <!-- Closed feedback rail (left corridor x=24) -->
-          <path d="M 56,844 H 32 Q 24,844 24,836 V 204 Q 24,196 32,196 H 54" fill="none" stroke="#2A756E" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#flow-m-arrow-teal)" />
-          <rect x="44" y="250" width="112" height="22" rx="3" fill="#F7F5F0" />
-          <text x="100" y="266" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#1D635D">≤3 LESSONS</text>
+          <rect x="20" y="216" width="320" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="242" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">3. Stage 1 Deterministic Verify</text>
+          <text x="180" y="262" text-anchor="middle" fill="#b94819" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">secrets · scope · PYTHONPATH · id</text>
 
-          <!-- Repair loop rail (right corridor x=396) -->
-          <path d="M 364,586 H 388 Q 396,586 396,578 V 332 Q 396,324 388,324 H 366" fill="none" stroke="#D95D39" stroke-width="1.4" stroke-dasharray="5,4" marker-end="url(#flow-m-arrow-coral)" />
+          <rect x="20" y="316" width="320" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="342" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">4. Stage 2 Opposite-Vendor Review</text>
+          <text x="180" y="362" text-anchor="middle" fill="#b94819" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">base REVIEW.md · renames · cap</text>
 
-          <!-- 7 Stacked Nodes -->
-          <rect x="56" y="20" width="308" height="96" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="210" y="48" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">01 · profile init --preset</text>
-          <text x="210" y="74" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">starter profile + template_only labels</text>
-          <text x="210" y="98" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">profile.toml adoption</text>
+          <rect x="20" y="416" width="320" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="442" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">5. Wave Integration (wave/*)</text>
+          <text x="180" y="462" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">7 stored circuit breakers · no main</text>
 
-          <rect x="56" y="148" width="308" height="96" rx="6" fill="#EEF6F5" stroke="#2A756E" stroke-width="1.4" />
-          <text x="210" y="176" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">02 · cut</text>
-          <text x="210" y="202" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">git worktree + &lt;50ms delivered lessons</text>
-          <text x="210" y="226" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">verbatim --prompt-file safe</text>
-
-          <rect x="56" y="276" width="308" height="96" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="210" y="304" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">03 · run</text>
-          <text x="210" y="330" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">isolated executor / delegate worker</text>
-          <text x="210" y="354" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4A5568">OCX_ROLE=delegate</text>
-
-          <rect x="56" y="404" width="308" height="100" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="210" y="432" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#BE421B">04 · verify (Stage 1)</text>
-          <text x="210" y="458" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">0-test guard · flock · sleep guard</text>
-          <text x="210" y="484" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#7D331B">SHA-pinned receipt</text>
-
-          <rect x="56" y="536" width="308" height="100" rx="6" fill="#FDF3EF" stroke="#D95D39" stroke-width="1.8" />
-          <text x="210" y="564" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#BE421B">05 · review (Stage 2)</text>
-          <text x="210" y="590" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">Stage 1 HEAD prereq + opposite critic</text>
-          <text x="210" y="616" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#7D331B">2-round cap → ready_to_merge</text>
-
-          <rect x="56" y="668" width="308" height="96" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="210" y="696" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">06 · merge + clean --into</text>
-          <text x="210" y="722" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">git merge --no-ff + ancestry check</text>
-          <text x="210" y="746" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">release port lease &amp; branch</text>
-
-          <rect x="56" y="796" width="308" height="96" rx="6" fill="#FFFFFF" stroke="#1B2230" stroke-width="1.3" />
-          <text x="210" y="824" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#1B2230">07 · learn</text>
-          <text x="210" y="850" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" fill="#4A5568">mine · --approve · catch · 60d prune</text>
-          <text x="210" y="874" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#1D635D">feeds approved rules to cut</text>
+          <rect x="20" y="516" width="320" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#2d3142" stroke-width="1.2" />
+          <text x="180" y="542" text-anchor="middle" fill="#2d3142" font-size="14" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">6. Human Landing → main</text>
+          <text x="180" y="562" text-anchor="middle" fill="#4f5d75" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">clean stamps merge · guards wave/*</text>
         </svg>
       </div>
-
-      <div class="legend" aria-label="Lifecycle flow legend">
-        <span class="leg-item"><span class="swatch coral"></span> Two-stage merge gate (Stage 1 + Stage 2)</span>
-        <span class="leg-item"><span class="swatch teal"></span> Lesson injection boundary at cut</span>
-        <span class="leg-item"><span class="swatch solid-line"></span> Forward lifecycle progression</span>
-        <span class="leg-item"><span class="swatch repair-line"></span> Bounded blocker repair (&lt;=2 rounds)</span>
-        <span class="leg-item"><span class="swatch dashed-line"></span> Approved lesson return into cut</span>
-      </div>
-    </section>
-
-    <section aria-labelledby="sec-status-heading">
-      <div class="sec-head">
-        <h2 id="sec-status-heading">3. Delivery &amp; Audit Progress</h2>
-        <span class="sec-tag">v1.0 -&gt; main@5cd21e4 -&gt; v1.5.0</span>
-      </div>
-      <p class="sec-lead">
-        Structured engineering ledger of shipped baseline capabilities, verified work landed on <code>main@5cd21e4</code>
-        awaiting operator smoke run and push, and remaining <code>v1.5.0</code> release items.
-      </p>
 
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th style="width: 21%;">Phase</th>
-              <th style="width: 53%;">Verified Capabilities &amp; Audit Coverage</th>
-              <th style="width: 26%;">Key Modules &amp; Proof</th>
+              <th>Capability Area</th>
+              <th>Shipped Behavior on <code>main</code> (2026-12-23)</th>
+              <th>Status</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td data-label="Phase">
-                <span class="phase-badge shipped">SHIPPED</span>
-                <span class="phase-sub">v1.0 – v1.4</span>
-              </td>
-              <td data-label="Verified Capabilities">
-                Core SQLite WAL + worktree control plane, named workspace profiles (<code>-P</code>), <code>worktree.toml</code> provisioner,
-                self-healing <code>doctor --fix</code>, quota failover &amp; watchdog, kernel <code>flock</code> verify slot,
-                60-day rule decay, empirical routing calibration, declarative <code>harnesses/*.toml</code> manifests,
-                default-on invisible middleware, and dry-run portable git bootstrap (<code>pitloop init --from</code>).
-              </td>
-              <td data-label="Key Modules &amp; Proof">
-                <code>state_machine.py</code> · <code>worktree_provisioner.py</code> · <code>doctor.py</code> · <code>quota.py</code> ·
-                <code>verify_slot.py</code> · <code>harness_manifests.py</code> · <code>profile_bootstrap.py</code>
-              </td>
+              <td><strong>Control Plane &amp; Package</strong></td>
+              <td>Engine transferred into <code>src/pitloop/</code> (<code>M08a</code>; <code>src/ocx/</code> shim only until <code>M11</code>). SQLite WAL ledger, atomic <code>state.json</code>, commit-bound admission, <code>flock(2)</code> verify slots, loopback port leases.</td>
+              <td><span class="pill pill-shipped">Shipped</span></td>
             </tr>
             <tr>
-              <td data-label="Phase">
-                <span class="phase-badge ready">ON MAIN · READY TO PUSH</span>
-                <span class="phase-sub">main@5cd21e4 · +20 commits</span>
-              </td>
-              <td data-label="Verified Capabilities">
-                <ul class="audit-list">
-                  <li><strong>Closed self-learning loop &amp; shared middleware (<code>v15-p1</code>):</strong> unified cut-time lesson delivery, clean catch attribution, and <code>--list --status</code> / scope overrides on <code>--approve</code>.</li>
-                  <li><strong>Cross-harness subagent-tier enforcement (<code>v15-p1b</code>):</strong> uniform subagent spawning &amp; tier guardrails across harnesses.</li>
-                  <li><strong>Immutable birth <code>SessionIdentity</code> (<code>session-identity-at-birth</code>):</strong> fail-open birth identity surviving <code>cd</code> into worktrees or <code>/tmp</code>.</li>
-                  <li><strong>Top-Down Integration Upgrade (<code>topdown-p1</code>–<code>p5</code>):</strong> <strong>19/19</strong> cross-harness audit findings (<code>F01</code>–<code>F19</code>) and <strong>5/5</strong> blank-user UX fixes resolved.</li>
-                  <li><strong>Unified live harness hooks:</strong> aligned across Claude (<code>Agent|Task</code>), Codex (<code>exec</code>), and Antigravity (<code>view_file</code>, <code>invoke_subagent</code>).</li>
-                </ul>
-              </td>
-              <td data-label="Key Modules &amp; Proof">
-                <strong>49</strong> real-subprocess E2E tests · Stage 2 opposite-vendor Claude Opus approval (<strong>0</strong> blockers) ·
-                <code>harness_contract.py</code> · <code>universal_setup.py</code> · <code>universal_hook.py</code> · <code>gate_policy.py</code> · <code>middleware.py</code>
-              </td>
+              <td><strong>Two-Stage Merge Gate</strong></td>
+              <td>Stage 1 clears inherited <code>PYTHONPATH</code>, enforces path scope, command-position secret scanning, test-deletion guard, and <code>git patch-id</code>. Stage 2 enforces opposite-vendor critics, <code>base_commit:REVIEW.md</code>, and bounded rename-aware diff fallback. <code>clean</code> stamps proved merges and denies final credit on <code>wave/*</code>.</td>
+              <td><span class="pill pill-shipped">Shipped</span></td>
             </tr>
             <tr>
-              <td data-label="Phase">
-                <span class="phase-badge next">NEXT FOR v1.5.0</span>
-                <span class="phase-sub">Release Milestones</span>
-              </td>
-              <td data-label="Verified Capabilities">
-                <ul class="audit-list">
-                  <li>End-to-end operator smoke run, <code>git push origin main</code>, and CI matrix green.</li>
-                  <li>First-class <code>TmuxBackend</code> (<code>v15-p2</code>) with env forwarding, pane liveness checks, and <code>tmux send-keys</code> wake-up.</li>
-                  <li>PyPI Trusted Publishing (<code>uv tool install pitloop</code>) and Homebrew tap formula automation (<code>v15-p3</code>).</li>
-                </ul>
-              </td>
-              <td data-label="Key Modules &amp; Proof">
-                <code>backends.py</code> · <code>hooks.py</code> · <code>topology_presets.py</code> · release workflow &amp; Homebrew tap
-              </td>
+              <td><strong>Guardrails, Shunt &amp; Rollover</strong></td>
+              <td>Universal <code>pitloop hook --event</code> contract, launch-env role boundaries, <code>harness-sync</code> live hook recognition (<code>BL-43</code>), shunt read-bypass closure (<code>head</code>/<code>tail</code>/<code>sed</code> + cumulative cap + native cheap-reader credit, <code>BL-57</code>), optional <code>rollover.max_context_tokens</code> (<code>BL-55</code>), opt-in git unpushed prompt footer (<code>BL-56</code>).</td>
+              <td><span class="pill pill-shipped">Shipped</span></td>
+            </tr>
+            <tr>
+              <td><strong>Profile Isolation &amp; Telemetry</strong></td>
+              <td>Live <code>models.toml</code>, <code>guardrail_rules.toml</code>, and <code>workflow.toml</code> profiles. Token log discovery, ingestion, watermarks (<code>token_sync_meta</code>), budgets, and insights strictly isolated per <code>match_paths</code> with separate freshness vs. attribution status (<code>BL-46</code>, <code>BL-47</code>).</td>
+              <td><span class="pill pill-shipped">Shipped</span></td>
+            </tr>
+            <tr>
+              <td><strong>Failover &amp; Named Inbox</strong></td>
+              <td>Provider-family cooldowns (<code>pitloop cooldown</code>), automatic reactive switching in <code>loop start</code> and headless waited <code>run --backend subprocess --wait</code>, durable background jobs, and named inbox (<code>send</code>, read-only <code>wait</code>, <code>pull --mark-read</code>, <code>status</code>) with receipt-evidence-wins reconciliation.</td>
+              <td><span class="pill pill-shipped">Shipped</span></td>
+            </tr>
+            <tr>
+              <td><strong>Evidence Boundary</strong></td>
+              <td>All capabilities above are proved by hermetic offline tests (including MCP stdio client and offline wheel install). Live planner trials (<code>CP11</code>), live quota phrasing verification, and live registry installs (PyPI / Homebrew) remain unverified.</td>
+              <td><span class="pill pill-unknown">Offline-Proved</span></td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
 
+    <!-- ================================================================ -->
+    <!-- SECTION 3: NEXT PLANNED FEATURE — GOAL-TO-RESULT LOOP & ROADMAP  -->
+    <!-- ================================================================ -->
+    <section aria-labelledby="sec3-heading">
+      <div class="sec-head">
+        <h2 id="sec3-heading">3. Next Planned Feature: Goal-to-Result Autonomous Loop</h2>
+        <span class="sec-tag">Approved 2026-12-22 · Build Order 2 → 4 → 1 → 3 → 5</span>
+      </div>
+      <p class="sec-lead">
+        Upgrades <code>pitloop loop</code> from a task runner into an end-to-end verified goal engine: locked goal contracts, early capability probes, safe restarts, non-blocking reviewer Q&amp;A, three-state final goal checks with bounded planner repair, and a zero-token watchdog.
+      </p>
+
+      <div class="diagram-block">
+        <!-- Desktop Goal-to-Result SVG (8 nodes, 10 orthogonal connections, 0 crossings, 2 focal nodes, 2 zones) -->
+        <svg class="svg-desktop" viewBox="0 0 960 444" role="img" aria-labelledby="fig3-title fig3-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig3-title">Planned Goal-to-Result Autonomous Loop Architecture</title>
+          <desc id="fig3-desc">Two-zone flow of the planned Goal-to-Result Autonomous Loop. Top zone: Change 4 Hashed Goal File feeds Change 3a Pre-Launch Capability Probe, which enters Change 2 Idempotent Restart Loop and then Change 3b Final Goal Gate. Bottom zone: Change 5 zero-token pitloop goal watch reads limits and stops the loop on cap breach; Change 1 Reviewer Q and A routes ask findings to the owning planner without blocking independent tasks; Final Goal Gate branches into could_not_check with zero repair rounds or pass to wave and fail to one bounded planner repair round followed by full re-verification.</desc>
+          <defs>
+            <marker id="fig3-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
+            </marker>
+            <marker id="fig3-arrow-accent" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#eb6c36" />
+            </marker>
+          </defs>
+
+          <!-- Zones (z-order 1) -->
+          <rect x="24" y="16" width="912" height="148" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8" />
+          <rect x="40" y="20" width="284" height="16" rx="2" fill="#f5f5f5" />
+          <text x="48" y="32" fill="#636e82" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.14em">GOAL EXECUTION &amp; FINAL VERIFICATION</text>
+
+          <rect x="24" y="264" width="912" height="156" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8" />
+          <rect x="40" y="268" width="328" height="16" rx="2" fill="#f5f5f5" />
+          <text x="48" y="280" fill="#636e82" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" letter-spacing="0.14em">ASYNC STEERING, WATCHDOG &amp; 3-STATE OUTCOMES</text>
+
+          <!-- Top horizontal chain (y=96) -->
+          <line x1="236" y1="96" x2="276" y2="96" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3-arrow)" />
+          <rect x="240" y="72" width="32" height="14" rx="2" fill="#f5f5f5" />
+          <text x="256" y="83" text-anchor="middle" fill="#4f5d75" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">sha</text>
+
+          <line x1="468" y1="96" x2="508" y2="96" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3-arrow)" />
+          <rect x="470" y="72" width="36" height="14" rx="2" fill="#f5f5f5" />
+          <text x="488" y="83" text-anchor="middle" fill="#4f5d75" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pass</text>
+
+          <line x1="700" y1="96" x2="740" y2="96" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig3-arrow-accent)" />
+          <rect x="702" y="72" width="36" height="14" rx="2" fill="#f5f5f5" />
+          <text x="720" y="83" text-anchor="middle" fill="#b94819" font-size="9" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">wave</text>
+
+          <!-- Change 5 goal watch -> Change 4 Goal File (dashed vertical read limits) -->
+          <line x1="120" y1="304" x2="120" y2="144" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig3-arrow)" />
+          <rect x="72" y="204" width="96" height="18" rx="3" fill="#f5f5f5" />
+          <text x="120" y="216" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">reads limits</text>
+
+          <!-- Change 5 goal watch -> Change 2 Loop (dashed elbow cap -> goal stop, y=184) -->
+          <path d="M 192,304 V 192 Q 192,184 200,184 H 532 Q 540,184 540,176 V 144"
+                fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig3-arrow)" />
+          <rect x="292" y="172" width="136" height="18" rx="3" fill="#f5f5f5" />
+          <text x="360" y="184" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cap breach → stop</text>
+
+          <!-- Change 2 Loop <-> Change 1 Reviewer Q&A (ask down at x=588 -> y=224 -> x=416; answer up at x=364 -> y=208 -> x=564) -->
+          <path d="M 592,140 V 216 Q 592,224 584,224 H 424 Q 416,224 416,232 V 300"
+                fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3-arrow)" />
+          <rect x="460" y="214" width="96" height="18" rx="3" fill="#f5f5f5" />
+          <text x="508" y="226" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">ask / answer</text>
+
+          <path d="M 364,304 V 216 Q 364,208 372,208 H 556 Q 564,208 564,200 V 144"
+                fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig3-arrow)" />
+
+          <!-- Final Goal Gate -> could_not_check (dashed elbow x=788 -> y=208 -> x=628 -> down to 300) -->
+          <path d="M 788,140 V 200 Q 788,208 780,208 H 636 Q 628,208 628,216 V 300"
+                fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig3-arrow)" />
+          <rect x="648" y="198" width="124" height="18" rx="3" fill="#f5f5f5" />
+          <text x="710" y="210" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">unrun / no verdict</text>
+
+          <!-- Final Goal Gate -> pass / fail+Repair (solid vertical x=828) -->
+          <line x1="828" y1="140" x2="828" y2="300" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig3-arrow-accent)" />
+          <rect x="792" y="224" width="72" height="18" rx="3" fill="#f5f5f5" />
+          <text x="828" y="236" text-anchor="middle" fill="#b94819" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pass | fail</text>
+
+          <!-- Bounded repair return -> Final Goal Gate (dashed vertical x=880) -->
+          <line x1="880" y1="304" x2="880" y2="144" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#fig3-arrow)" />
+          <rect x="852" y="196" width="64" height="18" rx="3" fill="#f5f5f5" />
+          <text x="884" y="208" text-anchor="middle" fill="#636e82" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">re-check</text>
+
+          <!-- Top Zone Nodes -->
+          <rect x="48" y="56" width="188" height="84" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="142" y="82" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 4 · Goal File</text>
+          <text x="142" y="102" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">create --from-file · sha256</text>
+          <text x="142" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">checks · limits · reviewers</text>
+
+          <rect x="280" y="56" width="188" height="84" rx="6" fill="rgba(235,108,54,0.04)" stroke="rgba(235,108,54,0.55)" stroke-width="1" stroke-dasharray="4,4" />
+          <text x="374" y="82" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 3a · Pre-Probe</text>
+          <text x="374" y="102" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">tests DB · server · browser</text>
+          <text x="374" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">fails early before spend</text>
+
+          <rect x="512" y="56" width="188" height="84" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="606" y="82" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 2 · Safe Loop</text>
+          <text x="606" y="102" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">idempotent restart</text>
+          <text x="606" y="118" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">receipt + git ancestry proof</text>
+
+          <rect x="744" y="56" width="168" height="84" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="828" y="82" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 3b · Goal Gate</text>
+          <text x="828" y="102" text-anchor="middle" fill="#b94819" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">shell checks + fresh</text>
+          <text x="828" y="118" text-anchor="middle" fill="#b94819" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">opposite-vendor check</text>
+
+          <!-- Bottom Zone Nodes -->
+          <rect x="48" y="304" width="188" height="92" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="142" y="330" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 5 · goal watch</text>
+          <text x="142" y="350" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">0-token watchdog (BL-62)</text>
+          <text x="142" y="366" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">~1m subset token sync</text>
+          <text x="142" y="382" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pane stalls + reviewer audit</text>
+
+          <rect x="280" y="304" width="188" height="92" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="374" y="330" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 1 · Reviewer Q&amp;A</text>
+          <text x="374" y="350" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">loop_questions + inbox</text>
+          <text x="374" y="366" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pitloop loop answer</text>
+          <text x="374" y="382" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">unblocked tasks keep going</text>
+
+          <rect x="512" y="304" width="188" height="92" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.35)" stroke-width="1" stroke-dasharray="4,3" />
+          <text x="606" y="330" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">could_not_check</text>
+          <text x="606" y="350" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">0 repair rounds spent</text>
+          <text x="606" y="366" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">exit 0 w/o verdict line</text>
+          <text x="606" y="382" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">names unrun checks + why</text>
+
+          <rect x="744" y="304" width="168" height="92" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="828" y="330" text-anchor="middle" fill="#2d3142" font-size="13.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">pass / fail + Repair</text>
+          <text x="828" y="350" text-anchor="middle" fill="#b94819" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pass → completed wave/*</text>
+          <text x="828" y="366" text-anchor="middle" fill="#4f5d75" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">fail → 1 planner fix</text>
+          <text x="828" y="382" text-anchor="middle" fill="#636e82" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">2nd fail → escalate user</text>
+        </svg>
+
+        <!-- Mobile Goal-to-Result SVG -->
+        <svg class="svg-mobile" viewBox="0 0 360 660" role="img" aria-labelledby="fig3m-title fig3m-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="fig3m-title">Planned Goal-to-Result Autonomous Loop (Mobile View)</title>
+          <desc id="fig3m-desc">Vertical summary of the planned Goal-to-Result loop: Hashed Goal File, Pre-Launch Capability Probe, Idempotent Loop with Non-Blocking Q and A and Watchdog, Three-State Final Goal Gate, and Bounded Planner Repair.</desc>
+          <defs>
+            <marker id="fig3m-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0,1 L 7,4 L 0,7 z" fill="#4f5d75" />
+            </marker>
+          </defs>
+          <line x1="180" y1="84" x2="180" y2="116" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3m-arrow)" />
+          <line x1="180" y1="188" x2="180" y2="220" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3m-arrow)" />
+          <line x1="180" y1="308" x2="180" y2="340" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#fig3m-arrow)" />
+          <line x1="180" y1="428" x2="180" y2="460" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig3m-arrow)" />
+          <line x1="180" y1="548" x2="180" y2="576" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#fig3m-arrow)" />
+
+          <rect x="20" y="16" width="320" height="68" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1" />
+          <text x="180" y="42" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 4 · Unified Goal File</text>
+          <text x="180" y="64" text-anchor="middle" fill="#4f5d75" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">create --from-file · sha256 lock · checks</text>
+
+          <rect x="20" y="120" width="320" height="68" rx="6" fill="rgba(235,108,54,0.04)" stroke="rgba(235,108,54,0.55)" stroke-width="1" stroke-dasharray="4,4" />
+          <text x="180" y="146" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 3a · Pre-Launch Probe</text>
+          <text x="180" y="168" text-anchor="middle" fill="#4f5d75" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">verifies DB, server, browser &amp; perms early</text>
+
+          <rect x="20" y="224" width="320" height="84" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="252" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 2 · Idempotent Task Loop</text>
+          <text x="180" y="274" text-anchor="middle" fill="#4f5d75" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">skips verified wave/* merges on restart</text>
+          <text x="180" y="292" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Change 5 goal watch stops on cap breach</text>
+
+          <rect x="20" y="344" width="320" height="84" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" />
+          <text x="180" y="372" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 1 · Non-Blocking Q&amp;A</text>
+          <text x="180" y="394" text-anchor="middle" fill="#4f5d75" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">ask → inbox → pitloop loop answer</text>
+          <text x="180" y="412" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">independent tasks keep merging</text>
+
+          <rect x="20" y="464" width="320" height="84" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="492" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Change 3b · Three-State Goal Gate</text>
+          <text x="180" y="514" text-anchor="middle" fill="#b94819" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">shell checks + opposite-vendor verifier</text>
+          <text x="180" y="532" text-anchor="middle" fill="#636e82" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pass | fail | could_not_check (0 repairs)</text>
+
+          <rect x="20" y="580" width="320" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.5" />
+          <text x="180" y="606" text-anchor="middle" fill="#2d3142" font-size="14.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Bounded Planner Repair → wave/*</text>
+          <text x="180" y="628" text-anchor="middle" fill="#b94819" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">1 planned fix → full re-check · never main</text>
+        </svg>
+
+        <div class="legend" aria-label="Goal-to-Result diagram legend">
+          <span class="legend-item"><span class="swatch focal"></span>Final verification &amp; repair gate</span>
+          <span class="legend-item"><span class="swatch"></span>Core loop / steering module</span>
+          <span class="legend-item"><span class="swatch optional"></span>Fail-closed non-verdict / early probe</span>
+          <span class="legend-item"><span class="swatch line-dashed"></span>Async / watchdog / re-check loop</span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Build Step</th>
+              <th>Change</th>
+              <th>Size</th>
+              <th>Core Invariant &amp; Acceptance Proof</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Step 1</strong></td>
+              <td><strong>Change 2</strong> · Idempotent Restart</td>
+              <td><code>S</code></td>
+              <td>Skips tasks already merged on <code>wave/*</code> only when BOTH merge receipt and <code>git merge-base --is-ancestor</code> agree; fails closed on reverted commits or drifted task specs.</td>
+            </tr>
+            <tr>
+              <td><strong>Step 2</strong></td>
+              <td><strong>Change 4</strong> · Unified Goal Contract</td>
+              <td><code>M</code></td>
+              <td>Additive nullable columns on <code>goals</code> (<code>spec_sha256</code>, <code>checks_json</code>, <code>limits_json</code>, <code>allowed_reviewers_json</code>). <code>loop start</code> refuses silent file drift.</td>
+            </tr>
+            <tr>
+              <td><strong>Step 3</strong></td>
+              <td><strong>Change 1</strong> · Non-Blocking Reviewer Q&amp;A</td>
+              <td><code>L</code></td>
+              <td>Routes reviewer <code>ask</code> findings to <code>owner_planner</code> via durable inbox (<code>pitloop loop answer</code>) while independent tasks continue; timeout parks only the blocked task and dependents.</td>
+            </tr>
+            <tr>
+              <td><strong>Step 4</strong></td>
+              <td><strong>Change 3</strong> · Pre-Probe, 3-State Gate &amp; Repair</td>
+              <td><code>L</code></td>
+              <td>Pre-launch probe verifies checker capabilities before spending work tokens. Explicit verdict line required (<code>exit 0</code> alone = <code>could_not_check</code>, 0 repairs). On <code>fail</code>: 1 bounded planner fix (<code>default=1</code>) + full re-check before user escalation.</td>
+            </tr>
+            <tr>
+              <td><strong>Step 5</strong><br /><code>∥ 1 &amp; 3</code></td>
+              <td><strong>Change 5</strong> · <code>pitloop goal watch</code> (<code>BL-62</code>)</td>
+              <td><code>M</code></td>
+              <td>Zero-token watchdog polling task progress, planner pane stalls, reviewer policy, and ~1 min subset token sync; triggers <code>pitloop goal stop</code> on cap breach.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="roadmap-rail" aria-label="Pitloop release roadmap">
+        <div class="milestone">
+          <p class="milestone-kicker">Shipped · Tag</p>
+          <h3>v1.6.0 Control Plane</h3>
+          <p>Commit-bound admission, durable delegation, pull/lease inbox, synthetic profile migration, offline wheel gate.</p>
+        </div>
+        <div class="milestone">
+          <p class="milestone-kicker">Landed on main</p>
+          <h3>v1.7-dev Core Hardening</h3>
+          <p><code>src/pitloop/</code> engine transfer (<code>M08a</code>), profile-isolated telemetry &amp; freshness, hook predicates, Part 2 bugfix wave.</p>
+        </div>
+        <div class="milestone active-next">
+          <p class="milestone-kicker">Next Planned Feature</p>
+          <h3>Goal-to-Result Loop</h3>
+          <p>Idempotent restart, hashed goal contracts, non-blocking Q&amp;A, 3-state final goal gate + 1 bounded repair, <code>goal watch</code>.</p>
+        </div>
+        <div class="milestone">
+          <p class="milestone-kicker">v1.7.0 Completion</p>
+          <h3>OCX Retirement (M09–M12)</h3>
+          <p>Internal cutover, clean working week, remove <code>ocx</code>/<code>ocx2</code> aliases, fail-closed <code>PreToolUse</code>, bounded lock dir, PyPI/Homebrew check.</p>
+        </div>
+        <div class="milestone">
+          <p class="milestone-kicker">v1.8.0 – v1.9.0</p>
+          <h3>Parity, Gateways &amp; Bench</h3>
+          <p>Profile-driven guardrails (<code>BL-29..31</code>), gateway vendor/quota split (<code>BL-34</code>), multi-provider adapters (<code>BL-39</code>), <code>pitloop bench</code> (<code>BL-40</code>).</p>
+        </div>
+      </div>
+
+      <div class="note-strip">
+        <strong>Invariant across every milestone:</strong> Pitloop never auto-merges to <code>main</code>, never embeds private rules or vendor preferences in core, and keeps every offline claim separate from live-model trials.
+      </div>
+    </section>
+
     <footer>
-      <span>Pitloop · MIT License · Pure Python Stdlib + SQLite WAL</span>
-      <span>Verified at main@5cd21e4 · Self-contained HTML + inline SVG · Zero external dependencies</span>
+      <span>Pitloop · Standalone Visual Architecture (Zero External Dependencies)</span>
+      <span>Snapshot: 2026-12-23 · Source of truth: PLAN.md, SPEC.md, docs/ARCHITECTURE.md, docs/CAPABILITIES.md</span>
     </footer>
   </div>
 </body>

@@ -77,18 +77,20 @@ Parallel coding agents fail in predictable ways. Pitloop blocks these in plain P
 
 | Guard | What it does |
 |---|---|
-| **Scope, secrets and test integrity** | `verify` needs a clean tree and scans the diff only for secrets. It rejects files outside the allowed paths. It blocks deleted or newly skipped tests. It signs the diff with `git patch-id --stable`. |
-| **Opposite-vendor critic** | `review` picks a reviewer from a different provider than the author. It reads `REVIEW.md` from the base commit. A later change to the branch makes an old approval stale. |
-| **Bounded loops** | `pitloop loop` runs a wave of tasks behind seven stored circuit breakers: a required spend cap, a 6 hour active wall clock, a two-round fix cap and more. It merges onto `wave/*` only, never `main`. |
+| **Scope, secrets and test integrity** | `verify` needs a clean tree and scans the diff only for secrets, matching commands rather than quoted prose. It rejects files outside the allowed paths, clears inherited `PYTHONPATH`, blocks deleted or newly skipped tests, and signs the diff with `git patch-id --stable`. |
+| **Opposite-vendor critic** | `review` picks a reviewer from a different provider than the author. It reads `REVIEW.md` from the base commit and falls back to bounded rename-aware diffs on large package moves. A later change to the branch makes an old approval stale. |
+| **Bounded loops** | `pitloop loop` runs a wave of tasks behind seven stored circuit breakers: a required spend cap, a 6 hour active wall clock, a two-round fix cap and more. It merges onto `wave/*` only, never `main`. Planned next: the Goal-to-Result loop in [`PLAN.md`](PLAN.md). |
 | **Quota failover** | A worker that hits a rate limit gets a cooldown for its provider family. Pitloop then switches to another installed tool. See [quota failover](docs/QUOTA-FAILOVER.md). |
-| **Portable profiles** | Your tools, model tiers and rules live in a profile you can adopt, sync and fully undo. See [profiles](docs/PROFILES.md). |
+| **Portable profiles & telemetry** | Your tools, model tiers, guardrail rules and workflow settings live in a profile you can adopt, sync and fully undo. Token telemetry and freshness stay isolated per profile. See [profiles](docs/PROFILES.md). |
+| **Rollover, shunt & inbox** | Context rollover supports an optional token ceiling (`max_context_tokens`). Shunt guards steer oversized reads to configured low-cost readers. A durable named inbox (`pitloop inbox`) coordinates asynchronous handoffs. |
 | **Zero runtime dependencies** | Python 3.11+ standard library and SQLite only. It runs on macOS and Linux, and on Windows through WSL2. |
 
 Pitloop works in any terminal. Terminal multiplexers and workspace managers are optional. Backends include `subprocess` (headless), `inplace`, `tmux` and `container`.
 
 ## Honest status and evidence boundary
 
-- This is v1.6.0. Offline tests cover the commands above, including an MCP client over stdio.
+- The latest stable tag is `v1.6.0`. Active `v1.7.0` development on `main` has moved the engine package into `src/pitloop/` (keeping `src/ocx/` as a temporary shim), isolated per-profile telemetry and freshness, hardened hooks and secret/shunt/rollover guards, and queued the Goal-to-Result autonomous loop next in [`PLAN.md`](PLAN.md).
+- Offline tests cover the commands above, including an MCP client over stdio.
 - No live model, account, billing plan or live planner trial backs these claims. [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) lists what each test proves, per tool and operation. A cell marked `unknown` means we have no evidence.
 - The `--spend` cap stops a run between operations. It cannot stop one provider call that is already running. Use your provider's billing limits for a hard cap.
 - Historical figures from the author's own workspaces are in the [benchmark method](docs/benchmarks/METHODOLOGY.md). They cannot show speedup or effort saved.
@@ -105,18 +107,19 @@ env -i PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
 rm -rf "$TMPD"
 ```
 
-The suite passed in clean-environment runs at the v1.6.0 snapshot (2026-12-19).
+The suite passed in clean-environment runs at the `2026-12-23` `main` snapshot (`v1.7.0` in progress).
 
 ## Documentation map
 
 | Page | What it covers |
 |---|---|
+| [`docs/architecture-overview.html`](docs/architecture-overview.html) | Visual architecture, shipped capabilities and planned roadmap |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries, shipped layers and evidence limits |
+| [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) | What the offline tests prove per tool and operation |
 | [`docs/QUOTA-FAILOVER.md`](docs/QUOTA-FAILOVER.md) | Quota failover settings and cooldown commands |
 | [`docs/PROFILES.md`](docs/PROFILES.md) | The core and profile split, and profile files |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Upgrading from older command names |
 | [`SPEC.md`](SPEC.md) | Technical specification and invariants |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries and evidence limits |
-| [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) | What the offline tests prove |
 | [`docs/moonshot/README.md`](docs/moonshot/README.md) | Early design notes (historical) |
 | [`PLAN.md`](PLAN.md) · [`BACKLOG.md`](BACKLOG.md) | Shipped work, next milestones and open items |
 
