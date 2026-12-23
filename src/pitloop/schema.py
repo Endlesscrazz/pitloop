@@ -649,15 +649,19 @@ class RolloverSpec:
     ctx_file_prefixes: tuple[str, ...] = ()
     handoff_dirs: tuple[str, ...] = ()
     context_window_tokens: int = 0
+    max_context_tokens: int = 0  # absolute ceiling beside threshold_pct; 0 = disabled
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "threshold_pct": int(self.threshold_pct),
             "extra_context_files": list(self.extra_context_files),
             "ctx_file_prefixes": list(self.ctx_file_prefixes),
             "handoff_dirs": list(self.handoff_dirs),
             "context_window_tokens": int(self.context_window_tokens),
         }
+        if self.max_context_tokens > 0:
+            payload["max_context_tokens"] = int(self.max_context_tokens)
+        return payload
 
 
 @dataclass(frozen=True)

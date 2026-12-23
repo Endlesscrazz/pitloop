@@ -301,12 +301,22 @@ def evaluate_rollover_stop(
     handoff_path: str | None = None,
     state_dir: Path | None = None,
     now_epoch: float | None = None,
+    context_tokens: int | None = None,
+    max_context_tokens: int = 0,
 ) -> RolloverDecision:
-    """Evaluate a planner Stop event with subagent leeway and immediate drain-on-finish."""
+    """Evaluate a planner Stop event with subagent leeway and immediate drain-on-finish.
+
+    A positive max_context_tokens adds an absolute ceiling beside threshold_pct; the first
+    one reached triggers. The hard cap scales by the same hard_cap_pct / threshold_pct ratio.
+    """
     if threshold_pct < 1 or hard_cap_pct < threshold_pct:
         raise ValueError("Require 1 <= threshold_pct <= hard_cap_pct")
     if max_leeway_sec < 0:
         raise ValueError("max_leeway_sec must be non-negative")
+    if type(max_context_tokens) is not int or max_context_tokens < 0:
+        raise ValueError("max_context_tokens must be a non-negative integer")
+    if context_tokens is not None and (type(context_tokens) is not int or context_tokens < 0):
+        raise ValueError("context_tokens must be a non-negative integer or None")
 
     root = default_rollover_state_dir() if state_dir is None else Path(state_dir)
     now = time.time() if now_epoch is None else float(now_epoch)
@@ -321,6 +331,8 @@ def evaluate_rollover_stop(
             max_leeway_sec=max_leeway_sec,
             stale_subagent_sec=stale_subagent_sec,
             handoff_path=handoff_path,
+            context_tokens=context_tokens,
+            max_context_tokens=max_context_tokens,
         )
 
 
@@ -335,9 +347,40 @@ def _evaluate_rollover_stop_locked(
     max_leeway_sec: float,
     stale_subagent_sec: float,
     handoff_path: str | None,
+    context_tokens: int | None = None,
+    max_context_tokens: int = 0,
 ) -> RolloverDecision:
     st_path = _session_state_path(root, session_id)
     st = _read_json(st_path)
+
+    over_threshold = context_pct >= threshold_pct
+    over_hard_cap = context_pct >= hard_cap_pct
+    threshold_text = f"{context_pct}% (>= {threshold_pct}%)"
+    hard_cap_used, hard_cap_limit = f"{context_pct}%", f"{hard_cap_pct}%"
+    token_state: dict[str, int] = {}
+    if max_context_tokens > 0 and context_tokens is not None:
+        hard_cap_tokens = max(
+            max_context_tokens, int(round(max_context_tokens * hard_cap_pct / max(1, threshold_pct))),
+        )
+        if context_tokens >= max_context_tokens:
+            token_state = {"context_tokens": context_tokens, "max_context_tokens": max_context_tokens}
+            if not over_threshold:
+                threshold_text = (
+                    f"{context_pct}% with {context_tokens} tokens (>= max_context_tokens {max_context_tokens})"
+                )
+            over_threshold = True
+        if context_tokens >= hard_cap_tokens:
+            if not over_hard_cap:
+                hard_cap_used = f"{context_pct}% with {context_tokens} tokens"
+                hard_cap_limit = f"{hard_cap_tokens} tokens, scaled from max_context_tokens {max_context_tokens}"
+            over_hard_cap = True
+
+    def save_state(state: dict[str, Any]) -> None:
+        # Token fields describe this evaluation only; never keep them from an earlier one.
+        for key in ("context_tokens", "max_context_tokens"):
+            state.pop(key, None)
+        state.update(token_state)
+        _atomic_write_json(st_path, state)
 
     active = list_active_subagents(
         session_id, state_dir=root, now_epoch=now, stale_after_sec=stale_subagent_sec,
@@ -355,7 +398,7 @@ def _evaluate_rollover_stop_locked(
 
     # 1. Handle ROLLING_OVER phase: never abandon rollover if a subagent woke the planner.
     if phase == "ROLLING_OVER":
-        if active_ids and context_pct < hard_cap_pct and deferred_elapsed < max_leeway_sec:
+        if active_ids and not over_hard_cap and deferred_elapsed < max_leeway_sec:
             new_deferred_since = deferred_since if deferred_since > 0.0 else now
             st.update({
                 "phase": "DEFERRED_SUBAGENT",
@@ -364,7 +407,7 @@ def _evaluate_rollover_stop_locked(
                 "ts": now,
                 "pct": context_pct,
             })
-            _atomic_write_json(st_path, st)
+            save_state(st)
             return RolloverDecision(
                 session_id=session_id,
                 action="defer_for_subagents",
@@ -392,7 +435,7 @@ def _evaluate_rollover_stop_locked(
 
     # 2. NONE -> check threshold; if subagents are running, enter DEFERRED_SUBAGENT leeway.
     if phase == "NONE":
-        if context_pct < threshold_pct:
+        if not over_threshold:
             return RolloverDecision(
                 session_id=session_id,
                 action="noop",
@@ -402,7 +445,7 @@ def _evaluate_rollover_stop_locked(
                 active_subagents=active_ids,
                 handoff_path=saved_handoff,
             )
-        if active_ids and context_pct < hard_cap_pct:
+        if active_ids and not over_hard_cap:
             st = {
                 "session_id": session_id,
                 "phase": "DEFERRED_SUBAGENT",
@@ -412,13 +455,13 @@ def _evaluate_rollover_stop_locked(
                 "pct": context_pct,
                 "ts": now,
             }
-            _atomic_write_json(st_path, st)
+            save_state(st)
             return RolloverDecision(
                 session_id=session_id,
                 action="defer_for_subagents",
                 phase="DEFERRED_SUBAGENT",
                 reason=(
-                    f"Context reached {context_pct}% (>= {threshold_pct}%), but {len(active_ids)} "
+                    f"Context reached {threshold_text}, but {len(active_ids)} "
                     f"subagent(s) still working; granting leeway up to {int(max_leeway_sec)}s"
                 ),
                 context_pct=context_pct,
@@ -427,9 +470,9 @@ def _evaluate_rollover_stop_locked(
                 handoff_path=saved_handoff,
             )
         reason = (
-            f"Context reached hard cap {context_pct}% (>= {hard_cap_pct}%)"
+            f"Context reached hard cap {hard_cap_used} (>= {hard_cap_limit})"
             if active_ids
-            else f"Context reached {context_pct}% (>= {threshold_pct}%)"
+            else f"Context reached {threshold_text}"
         )
         st = {
             "session_id": session_id,
@@ -440,7 +483,7 @@ def _evaluate_rollover_stop_locked(
             "pct": context_pct,
             "ts": now,
         }
-        _atomic_write_json(st_path, st)
+        save_state(st)
         return RolloverDecision(
             session_id=session_id,
             action="request_handoff",
@@ -454,10 +497,10 @@ def _evaluate_rollover_stop_locked(
 
     # 3. DEFERRED_SUBAGENT -> stay deferred while subagents work inside leeway; drain IMMEDIATELY once done!
     if phase == "DEFERRED_SUBAGENT":
-        if active_ids and deferred_elapsed < max_leeway_sec and context_pct < hard_cap_pct:
+        if active_ids and deferred_elapsed < max_leeway_sec and not over_hard_cap:
             st["ts"] = now
             st["pct"] = context_pct
-            _atomic_write_json(st_path, st)
+            save_state(st)
             return RolloverDecision(
                 session_id=session_id,
                 action="defer_for_subagents",
@@ -473,8 +516,8 @@ def _evaluate_rollover_stop_locked(
             )
         if not active_ids:
             trigger_reason = "subagents_drained: all subagents finished; rolling over now"
-        elif context_pct >= hard_cap_pct:
-            trigger_reason = f"hard_cap_reached: context {context_pct}% >= {hard_cap_pct}%"
+        elif over_hard_cap:
+            trigger_reason = f"hard_cap_reached: context {hard_cap_used} >= {hard_cap_limit}"
         else:
             trigger_reason = f"leeway_expired: deferred {int(deferred_elapsed)}s >= {int(max_leeway_sec)}s"
         st.update({
@@ -485,7 +528,7 @@ def _evaluate_rollover_stop_locked(
             "pct": context_pct,
             "ts": now,
         })
-        _atomic_write_json(st_path, st)
+        save_state(st)
         return RolloverDecision(
             session_id=session_id,
             action="request_handoff",
@@ -499,7 +542,7 @@ def _evaluate_rollover_stop_locked(
         )
 
     # 4. HANDOFF_REQUESTED -> if new subagent started, defer; else trigger /clear!
-    if active_ids and context_pct < hard_cap_pct and deferred_elapsed < max_leeway_sec:
+    if active_ids and not over_hard_cap and deferred_elapsed < max_leeway_sec:
         new_deferred_since = deferred_since if deferred_since > 0.0 else now
         st.update({
             "phase": "DEFERRED_SUBAGENT",
@@ -508,7 +551,7 @@ def _evaluate_rollover_stop_locked(
             "pct": context_pct,
             "ts": now,
         })
-        _atomic_write_json(st_path, st)
+        save_state(st)
         return RolloverDecision(
             session_id=session_id,
             action="defer_for_subagents",
@@ -528,7 +571,7 @@ def _evaluate_rollover_stop_locked(
         "pct": context_pct,
         "ts": now,
     })
-    _atomic_write_json(st_path, st)
+    save_state(st)
     return RolloverDecision(
         session_id=session_id,
         action="trigger_clear",
