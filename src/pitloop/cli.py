@@ -305,7 +305,6 @@ from .worktree import (
     default_worktree_path,
     inspect_task_branch,
     is_branch_merged,
-    is_branch_tree_merged,
     is_worktree_dirty,
     check_non_packet_refs_unchanged,
     load_ref_snapshot,
@@ -313,6 +312,7 @@ from .worktree import (
     ref_snapshot_path,
     remove_clean_worktree,
     remove_worktree,
+    resolve_branch_merge_proof,
     resolve_ref_sha,
     resolve_repo_root,
     resolve_worktree_git_write_paths,
@@ -6723,12 +6723,13 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
             try:
                 if into_ref:
                     resolve_ref_sha(repo_root, into_ref)
-                merged = is_branch_merged(repo_root, task.branch, merge_target)
-                if not merged:
-                    merged = is_branch_tree_merged(repo_root, task.branch, merge_target)
+                merge_proof = resolve_branch_merge_proof(
+                    repo_root, task.branch, merge_target,
+                    task_base_sha=task.base_sha, strict_base_ref=bool(into_ref),
+                )
             except WorktreeError:
-                merged = False
-            if not merged:
+                merge_proof = None
+            if merge_proof is None:
                 skipped.append({"project": task.project, "task_id": task.task_id, "reason": "unmerged"})
                 continue
 
@@ -6750,6 +6751,7 @@ def _clean_merged(arguments: argparse.Namespace) -> int:
                 continue
 
             _clean_telemetry(machine.connection, task, worktree_path)
+            _stamp_clean_merge(machine, task, merge_proof)
             removal = remove_worktree(
                 repo_root,
                 worktree_path,
@@ -6830,6 +6832,60 @@ def _remote_summary(report: dict[str, Any]) -> str:
     if report.get("would_delete_remote"):
         return f"[remote] would delete origin branch (proof={report.get('remote_proof')})"
     return f"[remote] kept origin branch ({report.get('remote_skipped_reason')})"
+
+
+def _is_wave_ref(ref: str) -> bool:
+    """True for a local or fetched `wave/*` branch, which is never a final destination."""
+    name = ref.strip()
+    for prefix in ("refs/heads/", "refs/remotes/", "origin/"):
+        name = name.removeprefix(prefix)
+    return name.startswith("wave/")
+
+
+def _stamp_clean_merge(machine: TaskStateMachine, task: Any, merge_proof: dict[str, Any] | None) -> None:
+    """Record a proved merge: stamp the task and, for a final destination, add insights receipts.
+
+    Call it before removal: deleting the branch destroys the proof, so a failure here must leave
+    the branch in place for a rerun. The stamp and its receipts commit together.
+    """
+    if merge_proof is None or not merge_proof["has_own_commits"]:
+        return
+    connection = machine.connection
+    timestamp = _utc_now().isoformat(timespec="seconds").replace("+00:00", "Z")
+    destination_ref, destination_sha = merge_proof["destination_ref"], merge_proof["destination_sha"]
+    branch_sha = merge_proof["branch_sha"]
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if _is_wave_ref(destination_ref):
+            machine.stamp_task_merged(task.project, task.task_id, merged_at=timestamp, resolution="wave_merged")
+            return
+        machine.stamp_task_merged(task.project, task.task_id, merged_at=timestamp, resolution="merged")
+        batch_id = f"clean:{destination_sha[:12]}"
+        # One batch is one destination commit. Insights drops a batch's earlier credit when its ref
+        # name changes, so a later task reuses the recorded name (origin/main, main and HEAD can
+        # all name this commit).
+        recorded = connection.execute(
+            "SELECT payload FROM measurement_events WHERE project = ? AND batch_id = ? "
+            "AND kind = 'integration' ORDER BY sequence DESC LIMIT 1", (task.project, batch_id),
+        ).fetchone()
+        if recorded is not None:
+            destination_ref = json.loads(recorded[0])["destination_ref"]
+        suffix = f"{task.task_id}:{destination_sha[:12]}:{branch_sha[:12]}"
+        receipt = {
+            "batch_id": batch_id, "destination_ref": destination_ref,
+            "destination_sha": destination_sha, "changes": {task.task_id: branch_sha},
+        }
+        for event in (
+            {**receipt, "event_id": f"clean-int:{suffix}", "kind": "integration",
+             "approval": "clean:git_ancestry", "action_id": f"clean-act:{task.task_id}:{destination_sha[:12]}"},
+            {**receipt, "event_id": f"clean-ver:{suffix}", "kind": "verification",
+             "check": f"clean:{merge_proof['match_kind']}", "independent": True, "passed": True},
+        ):
+            if connection.execute(
+                "SELECT 1 FROM measurement_events WHERE project = ? AND event_id = ?",
+                (task.project, event["event_id"]),
+            ).fetchone() is None:
+                record_measurement(connection, task.project, event)
 
 
 def _clean_missing(arguments: argparse.Namespace) -> int:
@@ -6921,6 +6977,7 @@ def _clean(arguments: argparse.Namespace) -> int:
                 base_ref=merge_target,
                 force=arguments.force,
                 strict_base_ref=bool(into_ref),
+                task_base_sha=task.base_sha,
             )
             exists = bool(checked["path_exists"])
             preview = {
@@ -6952,9 +7009,10 @@ def _clean(arguments: argparse.Namespace) -> int:
                 if delete_remote:
                     print(f"  {_remote_summary(preview['remote'])}")
             return 0
-        check_worktree_removable(
+        checked = check_worktree_removable(
             Path(task.repo_root), worktree_path, branch=task.branch,
             base_ref=merge_target, force=arguments.force, strict_base_ref=bool(into_ref),
+            task_base_sha=task.base_sha,
         )
         # Delete the remote branch first: a refusal or an unreachable origin (strict) then leaves
         # the worktree, local branch and task state untouched, and a rerun stays safe.
@@ -6965,6 +7023,7 @@ def _clean(arguments: argparse.Namespace) -> int:
             if delete_remote else None
         )
         _clean_telemetry(machine.connection, task, worktree_path)
+        _stamp_clean_merge(machine, task, checked["merge_proof"])
         removal = remove_worktree(
             Path(task.repo_root),
             worktree_path,
