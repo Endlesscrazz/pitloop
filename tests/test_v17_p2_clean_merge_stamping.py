@@ -164,6 +164,19 @@ class SingleCleanTests(CleanMergeCase):
                          {("origin/main", merge_sha)})
         self.assertEqual(self.receipts()[1]["check"], "clean:remote_default_ancestor")
 
+    def test_squash_merge_is_credited_by_tree_equality(self) -> None:
+        branch = self.cut("squashed")
+        self.assertTrue(self.task("squashed").base_sha)
+        _git(self.repo, "merge", "--squash", branch)
+        _git(self.repo, "commit", "-m", "squash merge")
+        tip = self.commit(self.repo, "later.txt")
+        payload = self.cli("clean", "squashed")
+        self.assertTrue(payload["removal"]["deleted_branch"])
+        self.assert_merged("squashed")
+        self.assertEqual(self.metrics(), (1, 1, 0))
+        self.assertEqual({e["destination_sha"] for e in self.receipts()}, {tip})
+        self.assertEqual(self.receipts()[1]["check"], "clean:tree_equal")
+
     def test_stamp_survives_a_stale_task_write(self) -> None:
         self.cut("stale", commit=False)
         machine = self.machine()
@@ -302,9 +315,28 @@ class WaveTests(CleanMergeCase):
         self.merge(branch)
         task = self.task("spelled")
         proof = resolve_branch_merge_proof(self.repo, branch, "main", task_base_sha=task.base_sha)
-        for ref in ("wave/r1", "refs/heads/wave/r1", "origin/wave/r1", "refs/remotes/origin/wave/r1"):
+        for ref in ("wave/r1", "refs/heads/wave/r1", "origin/wave/r1", "remotes/origin/wave/r1",
+                    "refs/remotes/origin/wave/r1"):
             _stamp_clean_merge(self.machine(), task, {**proof, "destination_ref": ref})
             self.assertEqual((self.task("spelled").resolution, self.receipts()), ("wave_merged", []), ref)
+
+    def test_head_on_a_wave_branch_never_grants_final_credit(self) -> None:
+        _git(self.repo, "branch", "wave/r1", "main")
+        for task_id, target in (("single", "single"), ("sweep", "--merged")):
+            with self.subTest(task_id):
+                self.merge(self.cut(task_id, base="HEAD"), into="wave/r1")
+                _git(self.repo, "checkout", "wave/r1")
+                self.cli("clean", target)
+                _git(self.repo, "checkout", "main")
+                self.assertEqual(self.task(task_id).resolution, "wave_merged")
+                self.assertEqual((self.receipts(), self.metrics()[0]), ([], 0))
+        for detach in (False, True):  # HEAD on main, or detached, stays a final destination
+            task_id = f"final-{detach}".lower()
+            self.merge(self.cut(task_id, base="HEAD"))
+            if detach:
+                _git(self.repo, "checkout", "--detach")
+            self.cli("clean", task_id)
+            self.assert_merged(task_id)
 
 
 class MergeProofTests(CleanMergeCase):

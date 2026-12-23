@@ -258,6 +258,12 @@ def resolve_remote_default_refs(repo_root: Path, base_ref: str | None = None) ->
     return resolved
 
 
+def resolve_head_branch(repo_root: Path) -> str | None:
+    """Full ref name of the checked-out branch, or None when HEAD is detached."""
+    head = _git(repo_root, "symbolic-ref", "--quiet", "HEAD", allowed_codes=(0, 1))
+    return head.stdout.strip() or None
+
+
 def _fetched_default_containing(repo_root: Path, branch: str, base_ref: str) -> str | None:
     """First fetched origin default ref (``origin/*``) that has ``branch`` as an ancestor."""
     branch_sha = resolve_ref_sha(repo_root, branch)

@@ -313,6 +313,7 @@ from .worktree import (
     remove_clean_worktree,
     remove_worktree,
     resolve_branch_merge_proof,
+    resolve_head_branch,
     resolve_ref_sha,
     resolve_repo_root,
     resolve_worktree_git_write_paths,
@@ -6837,7 +6838,7 @@ def _remote_summary(report: dict[str, Any]) -> str:
 def _is_wave_ref(ref: str) -> bool:
     """True for a local or fetched `wave/*` branch, which is never a final destination."""
     name = ref.strip()
-    for prefix in ("refs/heads/", "refs/remotes/", "origin/"):
+    for prefix in ("refs/", "heads/", "remotes/", "origin/"):
         name = name.removeprefix(prefix)
     return name.startswith("wave/")
 
@@ -6854,9 +6855,11 @@ def _stamp_clean_merge(machine: TaskStateMachine, task: Any, merge_proof: dict[s
     timestamp = _utc_now().isoformat(timespec="seconds").replace("+00:00", "Z")
     destination_ref, destination_sha = merge_proof["destination_ref"], merge_proof["destination_sha"]
     branch_sha = merge_proof["branch_sha"]
+    # HEAD is only as final as the branch it names.
+    head_branch = resolve_head_branch(Path(task.repo_root)) if destination_ref == "HEAD" else None
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        if _is_wave_ref(destination_ref):
+        if _is_wave_ref(head_branch or destination_ref):
             machine.stamp_task_merged(task.project, task.task_id, merged_at=timestamp, resolution="wave_merged")
             return
         machine.stamp_task_merged(task.project, task.task_id, merged_at=timestamp, resolution="merged")

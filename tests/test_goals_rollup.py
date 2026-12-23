@@ -49,6 +49,8 @@ EXPECTED_TASKS_COLUMNS = [
     "planner_pane_id",
     "planner_session",
     "attempt_id",
+    "merged_at",
+    "resolution",
 ]
 
 
