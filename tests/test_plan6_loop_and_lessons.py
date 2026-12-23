@@ -59,8 +59,10 @@ from ocx.loop_engine import (
     stop_loop_run,
     validate_goal_envelope,
 )
-from ocx.loop_questions import answer_question, cancel_pending_questions, create_question, list_questions
-from ocx.schema import SQLITE_DDL
+from ocx.loop_questions import (
+    answer_question, cancel_pending_questions, create_question, deliver_question_to_planner, list_questions,
+)
+from ocx.schema import SQLITE_DDL, OcxConfig
 
 
 def _make_db() -> sqlite3.Connection:
@@ -1948,6 +1950,26 @@ class QuestionLoopTests(unittest.TestCase):
         self.assertEqual(report["consecutive_failures"], 0)
         self.assertEqual(self.sleeps, [60.0, 60.0, 30.0], "steps stop at 60 s and at the deadline")
         self.assertEqual(self.statuses(), ["expired"])
+
+    def test_a_deadline_late_in_a_second_never_shortens_the_wait(self) -> None:
+        self.now = 14 * 3600 + 0.99
+        self.assertEqual(self.stamp(), "2030-01-01T14:00:00.990000+00:00")
+        self.verdicts["t1"] = [self.ask()]
+        results = []
+
+        def deliver(conn, question_id):
+            self.now += 0.05  # the real inbox delivery reads the clock at 14:00:01.040
+            results.append(deliver_question_to_planner(
+                conn, question_id, profile="test", config=OcxConfig(), env={},
+                now_fn=lambda: datetime.fromisoformat(self.stamp()).timestamp(),
+            ))
+            return results[-1]
+
+        report = self.run_loop(self.envelope(question_timeout_sec=1.0), deliver_question_fn=deliver)
+        self.assertTrue(results[0][0], results)
+        self.assertEqual(list_questions(self.conn)[0]["expires_at"], "2030-01-01T14:00:02Z")
+        self.assertEqual(report["parked_tasks"], {"t1": "critic_ask_human_timeout"})
+        self.assertAlmostEqual(sum(self.sleeps), 0.96, places=3, msg="it waits until 14:00:02, not less")
 
     def test_a_question_cancelled_elsewhere_parks_its_task(self) -> None:
         self.verdicts["t1"] = [self.ask()]

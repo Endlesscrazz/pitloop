@@ -2676,6 +2676,14 @@ def format_planner_rulings(rulings: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _question_deadline(now: datetime, timeout_sec: float) -> datetime:
+    """The deadline rounded UP to a whole second: the store drops fractions, which would cut the wait."""
+    deadline = now.astimezone(timezone.utc) + timedelta(seconds=timeout_sec)
+    if deadline.microsecond:
+        deadline = deadline.replace(microsecond=0) + timedelta(seconds=1)
+    return deadline
+
+
 def _ask_blocker_feedback(question: Mapping[str, Any]) -> str | None:
     """Fix instructions for the ordinary blockers that arrived in the same review as this question."""
     payload = json.loads(question["question_json"])
@@ -3041,8 +3049,7 @@ def run_unattended_loop(
                 conn, run_id=run_id, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
                 wave_branch=envelope.wave_branch, task_id=task_id, round_num=round_num, kind="critic_ask",
                 recipient_planner=owner_planner, now_iso=now.isoformat(),
-                # Stored with second precision, so a part of a second is rounded up.
-                expires_at=(now + timedelta(seconds=math.ceil(envelope.question_timeout_sec))).isoformat(),
+                expires_at=_question_deadline(now, envelope.question_timeout_sec).isoformat(),
                 question={
                     "summary": "; ".join(
                         ": ".join(dict.fromkeys(str(item[key]) for key in ("title", "detail") if item.get(key)))
