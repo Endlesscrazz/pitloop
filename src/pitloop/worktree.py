@@ -258,16 +258,72 @@ def resolve_remote_default_refs(repo_root: Path, base_ref: str | None = None) ->
     return resolved
 
 
-def _merged_into_fetched_default(repo_root: Path, branch: str, base_ref: str) -> bool:
-    """True when ``branch`` is an ancestor of a fetched origin default ref."""
+def resolve_head_branch(repo_root: Path) -> str | None:
+    """Full ref name of the checked-out branch, or None when HEAD is detached."""
+    head = _git(repo_root, "symbolic-ref", "--quiet", "HEAD", allowed_codes=(0, 1))
+    return head.stdout.strip() or None
+
+
+def _fetched_default_containing(repo_root: Path, branch: str, base_ref: str) -> str | None:
+    """First fetched origin default ref (``origin/*``) that has ``branch`` as an ancestor."""
     branch_sha = resolve_ref_sha(repo_root, branch)
-    return any(
-        _git(
+    for ref in resolve_remote_default_refs(repo_root, base_ref):
+        if _git(
             repo_root, "merge-base", "--is-ancestor", branch_sha, f"refs/remotes/{ref}",
             allowed_codes=(0, 1, 128),
-        ).returncode == 0
-        for ref in resolve_remote_default_refs(repo_root, base_ref)
-    )
+        ).returncode == 0:
+            return ref
+    return None
+
+
+def _merged_into_fetched_default(repo_root: Path, branch: str, base_ref: str) -> bool:
+    """True when ``branch`` is an ancestor of a fetched origin default ref."""
+    return _fetched_default_containing(repo_root, branch, base_ref) is not None
+
+
+def resolve_branch_merge_proof(
+    repo_root: Path, branch: str, base_ref: str, *,
+    task_base_sha: str | None = None, strict_base_ref: bool = False,
+) -> dict[str, Any] | None:
+    """Prove that local ``branch`` is merged and name the exact destination; None when unproved.
+
+    Checks ancestry in ``base_ref`` (or ``HEAD`` when it does not resolve), then the fetched origin
+    default refs, then tree equality. ``strict_base_ref`` allows neither fallback ref.
+    ``has_own_commits`` fails closed: without a recorded task base, a branch that never moved is
+    indistinguishable from a merged one. A fast-forward merge still has its own commits.
+    """
+    if not _branch_exists(repo_root, branch):
+        return None
+    branch_sha = resolve_ref_sha(repo_root, branch)
+    destination_ref = base_ref
+    try:
+        destination_sha = resolve_ref_sha(repo_root, base_ref)
+    except WorktreeError:
+        if strict_base_ref:
+            return None
+        destination_ref, destination_sha = "HEAD", resolve_ref_sha(repo_root, "HEAD")
+    if is_branch_merged(repo_root, branch_sha, destination_sha):
+        match_kind = "ancestor"
+    elif not strict_base_ref and (remote_ref := _fetched_default_containing(repo_root, branch_sha, base_ref)):
+        match_kind = "remote_default_ancestor"
+        destination_ref = remote_ref
+        destination_sha = resolve_ref_sha(repo_root, f"refs/remotes/{remote_ref}")
+    elif is_branch_tree_merged(repo_root, branch_sha, destination_sha):
+        match_kind = "tree_equal"
+    else:
+        return None
+    try:
+        # An amended contract can hold a short SHA or a ref name, so compare resolved commits.
+        own_base_sha = resolve_ref_sha(repo_root, task_base_sha) if task_base_sha else None
+    except WorktreeError:
+        own_base_sha = None
+    return {
+        "destination_ref": destination_ref,
+        "destination_sha": destination_sha,
+        "branch_sha": branch_sha,
+        "match_kind": match_kind,
+        "has_own_commits": own_base_sha is not None and branch_sha != own_base_sha,
+    }
 
 
 def check_worktree_removable(
@@ -278,6 +334,7 @@ def check_worktree_removable(
     base_ref: str = "main",
     force: bool = False,
     strict_base_ref: bool = False,
+    task_base_sha: str | None = None,
 ) -> dict[str, Any]:
     repo_root = resolve_repo_root(repo_root)
     worktree_path = Path(os.path.abspath(worktree_path))
@@ -293,13 +350,11 @@ def check_worktree_removable(
     if strict_base_ref:
         resolve_ref_sha(repo_root, base_ref)
     dirty = path_exists and is_worktree_dirty(worktree_path)
-    merged = True if not branch_exists else is_branch_merged(repo_root, branch, base_ref)
-    merged_via_remote = False
-    if branch_exists and not merged and not strict_base_ref:
-        merged_via_remote = merged = _merged_into_fetched_default(repo_root, branch, base_ref)
-    merged_via_tree_match = False
-    if branch_exists and not merged:
-        merged_via_tree_match = merged = is_branch_tree_merged(repo_root, branch, base_ref)
+    merge_proof = resolve_branch_merge_proof(
+        repo_root, branch, base_ref, task_base_sha=task_base_sha, strict_base_ref=strict_base_ref,
+    ) if branch_exists else None
+    match_kind = merge_proof["match_kind"] if merge_proof else None
+    merged = not branch_exists or merge_proof is not None
     if not force:
         if dirty:
             raise WorktreeError(command, "Worktree has uncommitted changes; use force to remove it")
@@ -312,8 +367,9 @@ def check_worktree_removable(
         "path_exists": path_exists,
         "dirty": dirty,
         "merged": merged,
-        "merged_via_remote": merged_via_remote,
-        "merged_via_tree_match": merged_via_tree_match,
+        "merged_via_remote": match_kind == "remote_default_ancestor",
+        "merged_via_tree_match": match_kind == "tree_equal",
+        "merge_proof": merge_proof,
         "merge_target": base_ref,
         "remove_arguments": remove_arguments,
         "command": command,

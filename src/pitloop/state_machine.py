@@ -672,6 +672,9 @@ _TASK_TABLE_COLUMNS = (
 )
 _ROUTING_FIELDS = ("domain", "complexity_score", "profile", "effort", "routing_reason")
 _PLANNER_COLUMNS = ("planner_pane_id", "planner_session")
+# Written only by `stamp_task_merged`; never in _TASK_TABLE_COLUMNS, so storing a stale task keeps them.
+_MERGE_COLUMNS = ("merged_at", "resolution")
+MERGE_RESOLUTIONS = ("merged", "wave_merged")
 
 
 def _ensure_planner_columns(connection: sqlite3.Connection) -> bool:
@@ -785,6 +788,10 @@ class TaskStateMachine:
                 if "owner_planner" not in goal_columns:
                     self.connection.execute("ALTER TABLE goals ADD COLUMN owner_planner TEXT")
                 _ensure_planner_columns(self.connection)
+                task_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(tasks)")}
+                for column in _MERGE_COLUMNS:
+                    if column not in task_columns:
+                        self.connection.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
                 ensure_admission_schema(self.connection)
                 ensure_runtime_bindings_schema(self.connection)
                 for table in ("critic_reviews", "verifications", "token_turns"):
@@ -2129,6 +2136,34 @@ class TaskStateMachine:
 
         def _apply() -> None:
             mark_task_goal_merged(self.connection, project, task_id, merged_at=timestamp)
+
+        if self.connection.in_transaction:
+            _apply()
+        else:
+            with self.connection:
+                self.connection.execute("BEGIN IMMEDIATE")
+                _apply()
+
+    def stamp_task_merged(
+        self, project: str, task_id: str, *, merged_at: str, resolution: str = "merged",
+    ) -> None:
+        """Stamp proved merge facts on a task; the first `merged_at` is kept.
+
+        `merged` upgrades `wave_merged`; `wave_merged` only fills an unstamped row. Joins the
+        caller's open transaction, or commits its own.
+        """
+        if resolution not in MERGE_RESOLUTIONS:
+            raise ValueError(f"resolution must be one of {MERGE_RESOLUTIONS} (got {resolution!r})")
+        if not isinstance(merged_at, str) or not merged_at.strip():
+            raise ValueError("merged_at must be a nonempty timestamp")
+        guard = " AND resolution IS NULL" if resolution == "wave_merged" else ""
+
+        def _apply() -> None:
+            self.connection.execute(
+                "UPDATE tasks SET resolution = ?, merged_at = COALESCE(merged_at, ?) "
+                "WHERE project = ? AND task_id = ?" + guard,
+                (resolution, merged_at, project, task_id),
+            )
 
         if self.connection.in_transaction:
             _apply()

@@ -194,7 +194,7 @@ class TelemetryV2E2ETests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT disposition FROM critic_findings WHERE task_id='accepted'")[0]["disposition"], "missed_real_defect")
         report = payload["report"]
         self.assertEqual(report["time_and_friction"]["tasks_total"], 2)
-        self.assertEqual(report["time_and_friction"]["tasks_final_merged"], 0)
+        self.assertEqual(report["time_and_friction"]["tasks_final_merged"], 2)
         self.assertEqual(report["tokens_and_cost"]["total_tokens"], 420)
         self.assertGreater(report["tokens_and_cost"]["weighted_cost_usd"], 0)
         self.assertAlmostEqual(report["tokens_and_cost"]["cache_hit_ratio"], 130 / 360, places=4)
