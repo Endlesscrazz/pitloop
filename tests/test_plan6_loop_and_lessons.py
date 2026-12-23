@@ -57,6 +57,7 @@ from ocx.loop_engine import (
     stop_loop_run,
     validate_goal_envelope,
 )
+from ocx.loop_questions import answer_question, create_question, list_questions
 from ocx.schema import SQLITE_DDL
 
 
@@ -1684,14 +1685,17 @@ class RestartEngineTests(unittest.TestCase):
 
     def test_dead_owner_is_reclaimed_and_its_questions_expire(self) -> None:
         self.hold_lease(pid=self.dead_pid())
-        self.conn.execute("CREATE TABLE loop_questions (run_id TEXT, status TEXT)")
-        self.conn.executemany("INSERT INTO loop_questions VALUES (?, ?)", [
-            ("other-run", "pending"), ("other-run", "answered"), ("live-run", "pending"),
-        ])
-        self.conn.commit()
+        for question_id, run_id in (("q-1", "other-run"), ("q-2", "other-run"), ("q-3", "live-run")):
+            create_question(
+                self.conn, question_id=question_id, run_id=run_id, project="app", repo_root=self.repo,
+                goal_id="other-goal", wave_branch=self.WAVE, task_id="t1", round_num=1, kind="critic_ask",
+                recipient_planner="planner-a", question={"summary": "Which option?"},
+                now_iso="2000-01-01T00:00:00Z", expires_at="2000-01-01T00:30:00Z",
+            )
+        answer_question(self.conn, "q-2", "The first.", actor="planner-a", env={}, now_iso="2000-01-01T00:01:00Z")
         self.assertEqual(self.run_loop(self.envelope())["status"], "completed")
-        self.assertEqual([tuple(row) for row in self.conn.execute("SELECT run_id, status FROM loop_questions")],
-                         [("other-run", "expired"), ("other-run", "answered"), ("live-run", "pending")])
+        self.assertEqual([(row["question_id"], row["run_id"], row["status"]) for row in list_questions(self.conn)],
+                         [("q-1", "other-run", "expired"), ("q-2", "other-run", "answered"), ("q-3", "live-run", "pending")])
 
     def test_reused_pid_is_reclaimed_without_a_questions_table(self) -> None:
         self.hold_lease(started="ps:some other start")  # this PID is alive, but it is another process
