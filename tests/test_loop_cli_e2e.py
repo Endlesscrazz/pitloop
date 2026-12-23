@@ -21,6 +21,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +31,7 @@ from ocx.loop_engine import (
     EnvelopeValidationError,
     GoalEnvelope,
     LoopTaskSpec,
+    _record_task_merge,
     classify_operation_cost,
     compute_hook_set_hash,
     harness_usage_cost,
@@ -39,6 +42,7 @@ from ocx.loop_engine import (
     worktree_hook_drift,
 )
 from ocx.schema import SQLITE_DDL
+from ocx.state_machine import TaskStateMachine
 
 GIT = shutil.which("git") or "git"
 
@@ -91,6 +95,15 @@ if step.get("read_run_db"):
         row = db.execute("SELECT envelope_json FROM loop_runs ORDER BY started_at DESC, run_id DESC LIMIT 1").fetchone()
     with (HERE / "observations.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"task_id": task_id, "runtime": json.loads(row[0]).get("runtime") if row else None}) + "\n")
+if step.get("read_authors_db"):
+    import sqlite3
+    with sqlite3.connect(step["read_authors_db"]) as db:
+        rows = db.execute("SELECT harness FROM loop_task_authors WHERE task_id = ? ORDER BY id", (task_id,)).fetchall()
+    with (HERE / "observations.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"task_id": task_id, "authors": [row[0] for row in rows]}) + "\n")
+if step.get("sleep"):
+    import time
+    time.sleep(step["sleep"])
 tamper = step.get("tamper")
 if tamper:
     hook = Path(tamper["path"])
@@ -191,6 +204,8 @@ class LoopCliE2EBase(unittest.TestCase):
         self.state = self.root / "state.json"
         env = patch.dict(os.environ, {
             "OCX_CONFIG_PATH": str(self.config), "HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
+            # Per test: a quota failover must never cool the fixture harness down for a later test.
+            "OCX_FAILOVER_COOLDOWN_PATH": str(self.root / "cooldowns.json"),
         })
         env.start()
         self.addCleanup(env.stop)
@@ -714,6 +729,188 @@ class StartupValidationCliTests(LoopCliE2EBase):
 # ----------------------------------------------------------------------------------------
 # Direct engine proofs
 # ----------------------------------------------------------------------------------------
+
+
+class RestartCliTests(LoopCliE2EBase):
+    """Goal control, goal links, stable bases, merge receipts, and author rows through the real CLI."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}, {"id": "t2", "paths": ["src/b.py"]}])
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}],
+            "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}],
+        })
+
+    def sql(self, statement, *args):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(statement, args).fetchall()]
+
+    def machine(self):
+        return contextlib.closing(TaskStateMachine(self.db, self.state))
+
+    def assert_integrity_failure(self, *expected):
+        launched = len(self.calls())
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "failed_wave_integrity", payload)
+        self.assertEqual(len(self.calls()), launched, "no worker may launch on a bad receipt")
+        run = self.sql("SELECT * FROM loop_runs WHERE run_id = ?", payload["run_id"])[0]
+        self.assertEqual(run["status"], "failed_wave_integrity")
+        self.assertTrue(run["ended_at"])
+        for text in (*expected, "Recovery:", "fresh wave/* branch", "audited reset"):
+            self.assertIn(text, run["stop_reason"])
+        self.assertEqual(self.sql("SELECT * FROM loop_wave_leases"), [])
+
+    def test_goal_stop_halts_the_live_worker_and_the_loop(self):
+        self.scenario({"t1": [{"sleep": 120, "stdout": ZERO}], "t2": [{}]})
+
+        def stop_once_running():
+            deadline = time.monotonic() + 60
+            while not self.calls("t1") and time.monotonic() < deadline:
+                time.sleep(0.05)
+            with self.machine() as machine:
+                machine.stop_goal("e2e", reason="operator")
+
+        stopper = threading.Thread(target=stop_once_running)
+        started = time.monotonic()
+        stopper.start()
+        code, payload, out, err = self.start()
+        stopper.join()
+        self.assertLess(time.monotonic() - started, 60, "the live worker must not run to its end")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_goal", payload)
+        self.assertIn("goal_stopped", payload["stop_reason"])
+        self.assertEqual((len(self.calls("t1")), len(self.calls("t2"))), (1, 0))
+        self.assertTrue(self.sql("SELECT ended_at FROM loop_runs")[0]["ended_at"])
+
+    def test_start_on_a_stopped_goal_is_refused_before_any_launch(self):
+        with self.machine() as machine:
+            machine.create_goal("e2e", "Fixture goal")
+            machine.stop_goal("e2e")
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload)
+        self.assertIn("goal_stopped", err)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.sql("SELECT * FROM loop_runs"), [])
+
+    def test_a_stop_of_another_run_of_the_goal_never_halts_this_worker(self):
+        self.assertEqual(self.start()[0], 0)
+        self.sql("DELETE FROM loop_task_merges")
+        self.sql("UPDATE loop_runs SET status = 'stopped_manual', started_at = '2999-01-01T00:00:00Z'")
+        self.write_goal([{"id": "t3", "paths": ["src/c.py"]}])
+        self.scenario({"t3": [{"write": {"src/c.py": "C = 1\n"}, "sleep": 1, "stdout": ZERO}]})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+
+    def test_created_and_reused_tasks_are_linked_to_the_goal(self):
+        self.scenario({"t1": [{"stdout": ZERO}], "t2": [{"stdout": ZERO}]})  # no commits: both park
+        self.assertEqual(self.start()[1]["status"], "completed_all_parked")
+        links = "SELECT task_id, goal_id FROM task_goals ORDER BY task_id"
+        expected = [{"task_id": "t1", "goal_id": "e2e"}, {"task_id": "t2", "goal_id": "e2e"}]
+        self.assertEqual(self.sql(links), expected)
+        self.sql("DELETE FROM task_goals")  # rows cut before loops linked their tasks
+        self.start()
+        self.assertEqual(self.sql(links), expected)
+
+    def test_a_task_of_another_goal_is_refused_and_left_alone(self):
+        self.scenario({"t1": [{"stdout": ZERO}], "t2": [{"write": {"src/b.py": "B = 1\n"}, "stdout": ZERO}]})
+        self.start()
+        launched = len(self.calls("t1"))
+        with self.machine() as machine:
+            machine.create_goal("other", "Other goal")
+            machine.link_task_to_goal("other", "repo", "t1")
+        before = self.sql("SELECT state, updated_at FROM tasks WHERE task_id = 't1'")
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 1, err + out)
+        self.assertIn("t1", payload["parked_tasks"])
+        self.assertEqual(len(self.calls("t1")), launched)
+        self.assertEqual(self.sql("SELECT goal_id FROM task_goals WHERE task_id = 't1'"), [{"goal_id": "other"}])
+        self.assertEqual(self.sql("SELECT state, updated_at FROM tasks WHERE task_id = 't1'"), before)
+
+    def test_restart_after_head_moved_keeps_the_base_and_hook_baseline(self):
+        base = self.git("rev-parse", "HEAD")
+
+        def record_then_stop(*args, **kwargs):
+            _record_task_merge(*args, **kwargs)
+            with self.machine() as machine:
+                machine.stop_goal("e2e")
+
+        with patch("ocx.loop_engine._record_task_merge", record_then_stop):
+            stopped = self.start()[1]
+        self.assertEqual((stopped["status"], stopped["merged_tasks"]), ("stopped_goal", ["t1"]))
+        with self.machine() as machine:
+            machine.resume_goal("e2e")
+        # The new HEAD carries a hook file that no existing task worktree has.
+        settings = self.repo / ".claude" / "settings.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text("{}\n", encoding="utf-8")
+        self.git("add", "-f", ".claude/settings.json")
+        self.git("commit", "-q", "-m", "move HEAD")
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual(payload["base_sha"], base)
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2"])
+        self.assertEqual((len(self.calls("t1")), len(self.calls("t2"))), (1, 1))
+
+    def test_crash_between_merge_and_receipt_is_reconciled(self):
+        with patch("ocx.loop_engine._record_task_merge", side_effect=RuntimeError("crash")):
+            with self.assertRaisesRegex(RuntimeError, "crash"):
+                self.start()
+        merge_sha = self.git("rev-parse", "wave/e2e")
+        self.assertEqual(self.sql("SELECT * FROM loop_task_merges"), [])
+        self.assertEqual(self.sql("SELECT * FROM loop_wave_leases"), [])
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual((len(self.calls("t1")), len(self.calls("t2"))), (1, 1))
+        receipt = self.sql("SELECT * FROM loop_task_merges WHERE task_id = 't1'")[0]
+        self.assertEqual(receipt["merge_commit_sha"], merge_sha)
+        self.assertEqual(receipt["candidate_sha"], self.git("rev-parse", "pitloop/t1"))
+
+    def test_crash_window_never_hides_spec_drift(self):
+        self.assertEqual(self.start()[0], 0)
+        self.sql("DELETE FROM loop_task_merges WHERE task_id = 't1'")
+        self.write_goal([
+            {"id": "t1", "paths": ["src/a.py"], "acceptance": "test -f src/a.py"},
+            {"id": "t2", "paths": ["src/b.py"]},
+        ])
+        self.assert_integrity_failure("t1: merge commit", "does not match the goal file")
+        self.assertEqual(self.sql("SELECT * FROM loop_task_merges WHERE task_id = 't1'"), [])
+
+    def test_missing_commit_and_drifted_spec_name_every_bad_task(self):
+        self.assertEqual(self.start()[0], 0)
+        self.sql("UPDATE loop_task_merges SET merge_commit_sha = ? WHERE task_id = 't1'", "f" * 40)
+        self.write_goal([
+            {"id": "t1", "paths": ["src/a.py"]},
+            {"id": "t2", "paths": ["src/b.py"], "acceptance": "test -f src/b.py"},
+        ])
+        self.assert_integrity_failure(
+            "t1: merge commit ffffffffffff is missing", "t2: task spec changed after it merged",
+        )
+
+    def test_every_author_is_logged_before_its_worker_spawns(self):
+        config = json.loads(self.config.read_text())
+        unpinned = dict(config["harnesses"]["fixture"], family="other-labs")
+        del unpinned["model_provider"]
+        config["harnesses"]["fixtureunpinned"] = unpinned
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.write_goal([{"id": "t1", "paths": ["src/a.py"]}], extra='failover_executors = ["fixtureunpinned"]')
+        self.scenario({"t1": [
+            {"read_authors_db": str(self.db), "stdout": ZERO + "\n429 rate limit exceeded\n", "exit": 1},
+            {"read_authors_db": str(self.db), "write": {"src/a.py": "A = 1\n"}, "stdout": ZERO},
+        ]})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual(
+            [row["authors"] for row in self.observations()], [["fixture"], ["fixture", "fixtureunpinned"]],
+        )
+        rows = self.sql("SELECT * FROM loop_task_authors ORDER BY id")
+        self.assertEqual([(r["harness"], r["resolved_model"], r["provider"]) for r in rows],
+                         [("fixture", "auto", "anthropic"), ("fixtureunpinned", "auto", "unknown")])
+        self.assertEqual({(r["run_id"], r["goal_id"], r["wave_branch"], r["repo_root"]) for r in rows},
+                         {(payload["run_id"], "e2e", "wave/e2e", str(self.repo))})
 
 
 def _db():

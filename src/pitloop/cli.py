@@ -222,8 +222,12 @@ from .loop_engine import (
     worktree_hook_drift,
     worktree_hook_rel_paths,
     get_loop_run,
+    goal_control_problem,
     list_loop_runs,
     load_goal_envelope_toml,
+    load_wave_base,
+    new_loop_run_id,
+    record_task_author,
     run_unattended_loop,
     stop_loop_run,
     validate_goal_envelope,
@@ -1183,7 +1187,7 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             g_status.add_argument("--json", action="store_true", help="Print JSON")
 
             for control_action, control_help in (
-                ("stop", "Durably stop new launches for a goal (live workers keep running)"),
+                ("stop", "Durably stop new launches for a goal and halt its live loop (other live workers keep running)"),
                 ("resume", "Re-enable explicit launches for a stopped goal (launches nothing)"),
             ):
                 g_control = goal_sub.add_parser(control_action, help=control_help)
@@ -9104,7 +9108,8 @@ def _goal(arguments: argparse.Namespace) -> int:
                       f"(control version {result['control_version']}); nothing changed")
             elif action == "stop":
                 print(f"Stopped goal {result['goal_id']} (control version {result['control_version']}); "
-                      "no new launches until 'pitloop goal resume'. Live workers keep running.")
+                      "no new launches until 'pitloop goal resume'. A live loop on this goal halts its worker; "
+                      "other live workers keep running.")
             else:
                 print(f"Resumed goal {result['goal_id']} (control version {result['control_version']}); "
                       "no task was launched.")
@@ -9442,6 +9447,34 @@ class _LoopContractMismatch(ValueError):
     """A stored task row no longer matches the goal envelope task it would serve."""
 
 
+class _LoopForeignGoalTask(_LoopContractMismatch):
+    """The task is already linked to another goal; this loop never takes it over."""
+
+
+def _ensure_loop_goal(machine: Any, envelope: Any, project: str) -> None:
+    """Create the goals row a loop's tasks link to (and `goal stop` acts on) when it is missing."""
+    if machine.get_goal(envelope.goal_id) is not None:
+        return
+    try:
+        machine.create_goal(
+            envelope.goal_id, getattr(envelope, "title", "") or envelope.goal_id, project=project,
+            wave_branch=envelope.wave_branch, publish=False,
+        )
+    except ValueError:
+        if machine.get_goal(envelope.goal_id) is None:  # not just another process creating it first
+            raise
+
+
+def _stored_wave_base(db_path: Path, repo_root: Path, wave_branch: str) -> str | None:
+    """The wave's stored base, read without creating or migrating the database."""
+    if not Path(db_path).is_file():
+        return None
+    with contextlib.closing(sqlite3.connect(
+        f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0,
+    )) as conn:
+        return load_wave_base(conn, repo_root, wave_branch)
+
+
 _LOOP_POLL_SEC = 0.25
 _LOOP_HEARTBEAT_SAMPLE_SEC = 2.0
 
@@ -9586,8 +9619,12 @@ def _select_run_failover_replacement(
 
 def _build_loop_callbacks(
     machine: Any, envelope: Any, arguments: argparse.Namespace, *, failover_mode: str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the worker, verify, critic, and merge callbacks for run_unattended_loop.
+
+    `run_id` is the run these callbacks serve: its own stop halts the live worker, never the
+    state of another run of the same goal. Without it the goal's newest run is used.
 
     Each callback works on the task's own worktree and branch. The merge callback
     only ever targets the envelope's wave/* branch, never main or master.
@@ -9715,7 +9752,41 @@ def _build_loop_callbacks(
         # Every local non-remote ref ("refs/heads/" is never a real packet ref).
         return snapshot_non_packet_refs(repo_root, "")
 
+    goal_id = str(getattr(envelope, "goal_id", "") or "")
+
+    def _linked_to_this_goal(spec: Any) -> bool:
+        """False when unlinked; raises when another goal owns the task."""
+        link = machine.connection.execute(
+            "SELECT goal_id FROM task_goals WHERE project = ? AND task_id = ?", (project, spec.task_id),
+        ).fetchone()
+        if link is not None and link[0] != goal_id:
+            raise _LoopForeignGoalTask(
+                f"task {spec.task_id} is already linked to goal {link[0]}, not {goal_id}; use a new task ID"
+            )
+        return link is not None
+
     def _cut_or_reuse(spec: Any, executor: str) -> Any:
+        """The task's row and worktree, linked to this loop's goal on creation and on reuse."""
+        if not goal_id:
+            return _cut_or_reuse_worktree(spec, executor)
+        linked = _linked_to_this_goal(spec)
+        row = _cut_or_reuse_worktree(spec, executor)
+        if not linked:
+            _ensure_loop_goal(machine, envelope, project)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            # Not machine.link_task_to_goal: that overwrites a link another goal made since the check.
+            with machine.connection:
+                machine.connection.execute(
+                    "INSERT INTO task_goals (project, task_id, goal_id) VALUES (?, ?, ?) "
+                    "ON CONFLICT(project, task_id) DO NOTHING", (project, spec.task_id, goal_id),
+                )
+                machine.connection.execute(
+                    "UPDATE goals SET updated_at = ? WHERE goal_id = ?", (now_iso, goal_id),
+                )
+            _linked_to_this_goal(spec)
+        return row
+
+    def _cut_or_reuse_worktree(spec: Any, executor: str) -> Any:
         row = machine.get_task(project, spec.task_id)
         if row is not None:
             _check_contract(row, spec)
@@ -9776,17 +9847,21 @@ def _build_loop_callbacks(
         return res.stdout.strip() or None if res.returncode == 0 else None
 
     def _loop_stop_reason() -> str | None:
+        """A stop of this run (`loop stop`) or of its goal (`goal stop`), polled while a worker runs."""
+        where, key = ("run_id = ?", run_id) if run_id else (
+            "goal_id = ? ORDER BY started_at DESC, run_id DESC LIMIT 1", envelope.goal_id,
+        )
         try:
             row = machine.connection.execute(
-                "SELECT status, stop_reason FROM loop_runs WHERE goal_id = ? "
-                "ORDER BY started_at DESC, run_id DESC LIMIT 1",
-                (envelope.goal_id,),
+                f"SELECT status, stop_reason FROM loop_runs WHERE {where}", (key,),
             ).fetchone()
         except sqlite3.Error:
             return None
-        if row is None or row[0] == "running":
-            return None
-        return f"{row[0]}:{row[1] or 'stopped'}"
+        if row is not None and row[0] != "running":
+            return f"{row[0]}:{row[1] or 'stopped'}"
+        control = goal_control_problem(machine.connection, envelope.goal_id)
+        # One failed read never kills a live worker: the engine's own guard refuses the next step.
+        return f"{control[0]}: {control[1]}" if control is not None and control[0] == "goal_stopped" else None
 
     def _supervise(proc: Any, out_stream: Any, err_stream: Any, worktree: Path) -> dict[str, Any]:
         """Poll the worker in short intervals; stop it on loop stop, wall clock, or watchdog."""
@@ -9874,7 +9949,9 @@ def _build_loop_callbacks(
         try:
             row = _cut_or_reuse(spec, executor)
         except _LoopContractMismatch as error:
-            existing = machine.get_task(project, spec.task_id)
+            # Another goal's task keeps its state: this loop does not own it.
+            foreign = isinstance(error, _LoopForeignGoalTask)
+            existing = None if foreign else machine.get_task(project, spec.task_id)
             if existing is not None:
                 try:
                     machine.transition_task(
@@ -9973,6 +10050,12 @@ def _build_loop_callbacks(
 
             launch_snapshot = _ensure_launch_ref_snapshot(row, worktree)
             turn_refs_before = _local_refs()
+            author_harness, author_model = loop_authors[spec.task_id]
+            record_task_author(
+                machine.connection, run_id=run_id or "", project=project, repo_root=repo_root, goal_id=goal_id,
+                wave_branch=envelope.wave_branch, task_id=spec.task_id, round_num=round_num,
+                harness=author_harness, model=author_model, custom=cfg.harnesses,
+            )
             # wait=False: the backend returns right after spawn, so supervision below stays bounded.
             handle = SubprocessBackend(popen=_capturing_popen).launch(plan, task_id=spec.task_id, wait=False)
             proc = captured.get("proc")
@@ -10041,6 +10124,8 @@ def _build_loop_callbacks(
             for key in ("out", "err"):
                 if captured.get(key) is not None:
                     captured[key].close()
+
+    worker_fn.records_task_authors = True  # type: ignore[attr-defined]  # the engine must not log twice
 
     _loop_extras = {
         "hook_set_hash": str(getattr(envelope, "hook_set_hash", "") or ""),
@@ -10374,7 +10459,10 @@ def _build_loop_callbacks(
             contract_fingerprint=fp_now, allow_human_waiver_tiers=tiers_now,
         )
 
-    def merge_fn(spec: Any, wave_branch: str, candidate: Mapping[str, Any] | None = None) -> tuple[bool, str]:
+    def merge_fn(
+        spec: Any, wave_branch: str, candidate: Mapping[str, Any] | None = None, *, with_receipt: bool = False,
+    ) -> tuple[bool, str] | tuple[bool, str, dict[str, Any]]:
+        """Merge one task; with_receipt adds the commit facts the engine stores for a restart."""
         try:
             validate_wave_branch(wave_branch)
         except MergeQueueError as error:
@@ -10499,7 +10587,12 @@ def _build_loop_callbacks(
                 return False, "ref violation: non-wave local ref(s) moved during integration: " + "; ".join(moved)
         except Exception as error:
             return False, f"{type(error).__name__}: {error}"
-        return True, f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
+        message = f"merged into {wave_branch} at {merge_report.final_sha[:12]}"
+        if not with_receipt:
+            return True, message
+        return True, message, {
+            "candidate_sha": cand_sha, "merge_commit_sha": merge_report.final_sha, "base_sha": merge_report.base_sha,
+        }
 
     watched_hooks = tuple(getattr(envelope, "hook_paths", ()) or ())
 
@@ -10625,10 +10718,6 @@ def _loop(arguments: argparse.Namespace) -> int:
             configured=goal_hook_paths(raw_toml),
         )
         hook_hash = compute_hook_set_hash(hook_paths)
-        # Task worktrees are cut from base_sha: their hook files must stay as they are there.
-        worktree_baseline = snapshot_worktree_hook_baseline(
-            repo_root, base_sha, worktree_hook_rel_paths(goal_hook_paths(raw_toml)),
-        )
         envelope = load_goal_envelope_toml(
             goal_path,
             spend_cap_usd=arguments.spend_cap_usd,
@@ -10638,8 +10727,15 @@ def _loop(arguments: argparse.Namespace) -> int:
             max_session_pct=getattr(arguments, "max_session_pct", None),
             max_weekly_pct=getattr(arguments, "max_weekly_pct", None),
         )
+        # A restart keeps the base its wave branch was cut from, even when HEAD has moved since.
+        base_sha = _stored_wave_base(arguments.db, repo_root, envelope.wave_branch) or base_sha
+        # Task worktrees are cut from base_sha: their hook files must stay as they are there.
+        worktree_baseline = snapshot_worktree_hook_baseline(
+            repo_root, base_sha, worktree_hook_rel_paths(goal_hook_paths(raw_toml)),
+        )
         overrides: dict[str, Any] = {
-            "repo_root": str(repo_root), "hook_paths": hook_paths, "worktree_hook_baseline": worktree_baseline,
+            "base_sha": base_sha, "repo_root": str(repo_root), "hook_paths": hook_paths,
+            "worktree_hook_baseline": worktree_baseline,
         }
         loop_cfg = load_config(getattr(arguments, "config_path", None))
         if getattr(arguments, "failover", None) is not None:
@@ -10693,17 +10789,25 @@ def _loop(arguments: argparse.Namespace) -> int:
         if getattr(arguments, "execute", False):
             if arguments.dry_run:
                 raise ValueError("--dry-run and --execute are mutually exclusive")
-            # Announced before any worker launches (stderr keeps --json stdout parseable).
-            print(
-                f"Loop [START] · goal={envelope.goal_id} · runtime={runtime} · isolation={envelope.isolation} · "
-                f"hooks_watched={len(envelope.hook_paths)} · spend_cap=${envelope.spend_cap_usd:g} "
-                f"({_SPEND_CAP_SEMANTICS})",
-                file=sys.stderr if arguments.json else sys.stdout,
-                flush=True,
-            )
             with _open_machine(arguments.db, arguments.state_out) as machine:
-                callbacks = _build_loop_callbacks(machine, envelope, arguments, failover_mode=failover_mode)
-                loop_report = run_unattended_loop(machine.connection, envelope, **callbacks)
+                stopped_goal = goal_control_problem(machine.connection, envelope.goal_id)
+                if stopped_goal is not None:
+                    raise GovernanceError(*stopped_goal)
+                # Announced before any worker launches (stderr keeps --json stdout parseable).
+                print(
+                    f"Loop [START] · goal={envelope.goal_id} · runtime={runtime} · isolation={envelope.isolation} · "
+                    f"hooks_watched={len(envelope.hook_paths)} · spend_cap=${envelope.spend_cap_usd:g} "
+                    f"({_SPEND_CAP_SEMANTICS})",
+                    file=sys.stderr if arguments.json else sys.stdout,
+                    flush=True,
+                )
+                # The goal exists before the first launch, so `goal stop` works from the start.
+                _ensure_loop_goal(machine, envelope, envelope.project or repo_root.name)
+                run_id = new_loop_run_id(envelope.goal_id)
+                callbacks = _build_loop_callbacks(
+                    machine, envelope, arguments, failover_mode=failover_mode, run_id=run_id,
+                )
+                loop_report = run_unattended_loop(machine.connection, envelope, run_id=run_id, **callbacks)
             summary = {
                 key: loop_report.get(key)
                 for key in (
