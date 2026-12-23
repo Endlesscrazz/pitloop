@@ -184,6 +184,9 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
+from .goal_watch import (
+    EXIT_ERROR, EXIT_QUIET, WatchConfig, WatchMemo, WatchResult, run_goal_watch,
+)
 from .insights import build_insights_report, record_measurement, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, observe_herdr_sessions, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import (
@@ -213,6 +216,7 @@ from .loop_engine import (
     LoopBreakerTripped,
     compute_hook_set_hash,
     attempt_cost_refusal,
+    format_planner_rulings,
     check_goal_executor_policy,
     check_goal_reviewer_policy,
     goal_policy_lanes,
@@ -235,12 +239,17 @@ from .loop_engine import (
     goal_control_problem,
     list_loop_runs,
     load_goal_envelope_toml,
+    load_planner_rulings,
     load_wave_base,
     new_loop_run_id,
     record_task_author,
     run_unattended_loop,
     stop_loop_run,
     validate_goal_envelope,
+    with_stored_question_fields,
+)
+from .loop_questions import (
+    QUESTION_STATUSES, QuestionRefused, answer_question, list_questions, question_overdue, question_summary,
 )
 from .rollover import (
     can_execute_clear,
@@ -463,6 +472,20 @@ def _add_paths(parser: argparse.ArgumentParser, *, inherited: bool = False) -> N
             default=argparse.SUPPRESS if inherited else (None if flag in ("--db", "--state-out") else default()),
             metavar="PATH",
         )
+
+
+class _ExitOneParser(argparse.ArgumentParser):
+    """Usage errors exit 1, so that every `goal watch` exit code is one of 0, 1 or 3."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+    def parse_known_args(self, args: Any = None, namespace: Any = None) -> tuple[Any, list[str]]:
+        parsed, extras = super().parse_known_args(args, namespace)
+        if extras:  # otherwise the top-level parser would report them and exit 2
+            self.error(f"unrecognized arguments: {' '.join(extras)}")
+        return parsed, extras
 
 
 def _positive_interval(value: str) -> float:
@@ -1209,6 +1232,29 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
                 g_control.add_argument("--reason", help="Why the goal execution control changed")
                 g_control.add_argument("--actor", help="Who changed it (default: cli)")
                 g_control.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_watch = goal_sub.add_parser(
+                "watch", help="Watch one goal without model calls; exit 0 quiet, 3 action needed, 1 error",
+                description="Watch one goal without model calls. Stops the goal when agents spend reaches its cap. "
+                            "Exit codes: 0 quiet until --max-seconds, 3 action needed, 1 configuration or input error.",
+            )
+            g_watch.__class__ = _ExitOneParser
+            _add_paths(g_watch, inherited=True)
+            g_watch.add_argument("goal_id", help="Existing goal ID")
+            g_watch.add_argument("--interval-sec", type=float, default=30.0, help="Seconds between polls (default: 30)")
+            g_watch.add_argument("--max-seconds", type=float, help="Exit 0 after this long without a reason to act")
+            g_watch.add_argument("--sync-interval-sec", type=float, default=0.0, help="Minimum seconds between token log syncs (default: every poll)")
+            g_watch.add_argument("--agents-cap-usd", type=float, help="Override the goal's agents spend cap")
+            g_watch.add_argument("--driver-cap-usd", type=float, help="Override the goal's driver spend cap")
+            g_watch.add_argument("--wall-clock-hours", type=float, help="Override the goal's time limit")
+            g_watch.add_argument("--agent-session", action="append", default=[], metavar="ID", help="Session ID counted as agents spend (repeatable)")
+            g_watch.add_argument("--driver-session", action="append", default=[], metavar="ID", help="Session ID counted as driver spend (repeatable)")
+            g_watch.add_argument("--start", help="Count spend and time from this ISO timestamp or epoch")
+            g_watch.add_argument("--planner-pane", help="Planner pane ID to observe")
+            g_watch.add_argument("--planner-session", help="Herdr session name of the planner pane")
+            g_watch.add_argument("--memo-file", type=lambda v: Path(v).expanduser(), help="JSON file that keeps once-only alerts from repeating across runs")
+            g_watch.add_argument("--config-path", type=lambda v: Path(v).expanduser(), help="Config file override (custom harnesses)")
+            g_watch.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "profile":
             profile_sub = command.add_subparsers(dest="profile_action", required=True)
 
@@ -1313,6 +1359,24 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_stop.add_argument("run_id", help="Loop run ID to stop")
             l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
             l_stop.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_answer = loop_sub.add_parser("answer", help="Answer one pending loop question as its planner")
+            _add_paths(l_answer, inherited=True)
+            l_answer.add_argument("question_id", help="Question ID (see: pitloop loop questions --pending)")
+            l_answer.add_argument("answer_text", help="The ruling, as one quoted argument")
+            l_answer.add_argument("--actor", default=None, help="Required: your planner name; must match the question's recipient")
+            l_answer.add_argument("--override-actor", dest="override_actor", action="store_true", help="Answer a question addressed to another planner; recorded in the provenance")
+            l_answer.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_questions = loop_sub.add_parser("questions", help="List loop questions and their answers")
+            _add_paths(l_questions, inherited=True)
+            l_questions.add_argument("--goal", dest="goal_id", default=None, metavar="GOAL_ID", help="Only this goal")
+            l_questions.add_argument("--run", dest="run_id", default=None, metavar="RUN_ID", help="Only this loop run")
+            l_questions.add_argument("--task", dest="task_id", default=None, metavar="TASK_ID", help="Only this task")
+            l_questions_status = l_questions.add_mutually_exclusive_group()
+            l_questions_status.add_argument("--status", choices=QUESTION_STATUSES, default=None, help="Only this status")
+            l_questions_status.add_argument("--pending", dest="status", action="store_const", const="pending", help="Same as --status pending")
+            l_questions.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "inbox":
             _add_inbox_parsers(command)
         elif name == "quota":
@@ -9093,8 +9157,103 @@ def _eval(arguments: argparse.Namespace) -> int:
 
 
 
+def _load_watch_memo(path: Path | None) -> WatchMemo:
+    """The memo an earlier watch saved; a missing or empty file starts a new one."""
+    if path is None:
+        return WatchMemo()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return WatchMemo()
+    if not text.strip():
+        return WatchMemo()
+    try:
+        raw = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f"memo file {path} is not JSON: {error}") from error
+
+    def _fits(value: Any, blank: Any) -> bool:
+        if isinstance(blank, list):
+            return isinstance(value, list) and all(isinstance(item, str) for item in value)
+        return isinstance(value, (int, float) if isinstance(blank, float) else type(blank))
+
+    # `goal_id` must be there: saving over some other JSON file would destroy it.
+    if not isinstance(raw, dict) or "goal_id" not in raw or not all(
+        _fits(raw[name], blank) for name, blank in WatchMemo().to_dict().items() if name in raw
+    ):
+        raise ValueError(f"memo file {path} is not a watch memo")
+    return WatchMemo.from_dict(raw)
+
+
+def _save_watch_memo(path: Path, memo: WatchMemo) -> None:
+    """Replace the memo file in one step, so a killed watch never leaves half a memo."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(memo.to_dict(), stream)
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def _goal_watch(arguments: argparse.Namespace) -> int:
+    # Never opens the ledger for writing itself: a wrong --db must not create a database.
+    try:
+        memo = _load_watch_memo(arguments.memo_file)
+        config = WatchConfig(
+            interval_sec=arguments.interval_sec,
+            max_seconds=arguments.max_seconds,
+            sync_interval_sec=arguments.sync_interval_sec,
+            agents_cap_usd=arguments.agents_cap_usd,
+            driver_cap_usd=arguments.driver_cap_usd,
+            wall_clock_hours=arguments.wall_clock_hours,
+            agent_session_ids=tuple(arguments.agent_session),
+            driver_session_ids=tuple(arguments.driver_session),
+            start=arguments.start,
+            planner_pane=arguments.planner_pane,
+            planner_session=arguments.planner_session,
+            profile=get_active_workspace_profile(),
+            custom_harnesses=load_config(arguments.config_path).harnesses,
+        )
+    except (OSError, ValueError) as error:
+        result = WatchResult(arguments.goal_id, EXIT_ERROR, error=str(error))
+    else:
+        result = run_goal_watch(
+            arguments.goal_id, db_path=arguments.db, state_path=arguments.state_out, config=config, memo=memo,
+        )
+        if arguments.memo_file is not None and result.exit_code != EXIT_ERROR:
+            try:
+                _save_watch_memo(arguments.memo_file, result.memo)
+            except OSError as error:
+                # An alert keeps its exit code; a quiet run that lost its memo is an error.
+                result = replace(
+                    result, error=f"cannot save the memo file: {error}",
+                    exit_code=EXIT_ERROR if result.exit_code == EXIT_QUIET else result.exit_code,
+                )
+
+    if arguments.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        return result.exit_code
+    if result.error:
+        print(f"ERROR goal {result.goal_id}: {result.error}", file=sys.stderr)
+    if result.exit_code != EXIT_ERROR:
+        stopped = " · goal stopped" if result.goal_stopped else ""
+        print(
+            f"{'ACTION' if result.action else 'QUIET'} goal {result.goal_id} · agents ${result.agents_usd:.2f} · "
+            f"driver ${result.driver_usd:.2f} · unattributed ${result.unattributed_workspace_usd:.2f} · "
+            f"{result.hours:.1f} h · {result.polls} poll(s){stopped}"
+        )
+        for reason in result.reasons:
+            print(f"  - {reason}")
+    return result.exit_code
+
+
 def _goal(arguments: argparse.Namespace) -> int:
     action = arguments.goal_action
+    if action == "watch":
+        return _goal_watch(arguments)
     contract = None
     if action in ("create", "update") and arguments.from_file is not None:
         # Validated before the database is opened: a bad file changes nothing.
@@ -9884,6 +10043,13 @@ def _build_loop_callbacks(
 
     goal_id = str(getattr(envelope, "goal_id", "") or "")
 
+    def _planner_rulings(spec: Any) -> str:
+        """The answers this task already has, in exactly this repository, goal and wave."""
+        return format_planner_rulings(load_planner_rulings(
+            machine.connection, project=project, repo_root=repo_root, goal_id=goal_id,
+            wave_branch=envelope.wave_branch, task_id=spec.task_id,
+        ))
+
     def _linked_to_this_goal(spec: Any) -> bool:
         """False when unlinked; raises when another goal owns the task."""
         link = machine.connection.execute(
@@ -10149,6 +10315,9 @@ def _build_loop_callbacks(
                     prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else spec.goal
                 )
             prompt_text = base_prompts[spec.task_id].rstrip() + "\n"
+            rulings = _planner_rulings(spec)
+            if rulings and rulings not in (feedback or ""):  # the engine's feedback already carries them
+                prompt_text += f"\n## Planner rulings\n{rulings}\n"
             if feedback:
                 prompt_text += f"\n## Feedback for round {round_num}\n{feedback.strip()}\n"
             prompt_path.write_text(prompt_text, encoding="utf-8")
@@ -10465,6 +10634,10 @@ def _build_loop_callbacks(
             excluded = match_excluded_paths(changed, list(DEFAULT_REVIEW_EXCLUDES))
             prompt_sidecar = worktree.parent / f"{row.task_id}.prompt.md"
             frame_text = prompt_sidecar.read_text(encoding="utf-8", errors="replace") if prompt_sidecar.is_file() else ""
+            rulings = _planner_rulings(spec)
+            if rulings:
+                # First, because the critic prompt cuts a long specification at its end.
+                frame_text = f"{rulings}\n\n{frame_text}"
             latest_v = get_latest_verification(machine.connection, row.project, row.task_id)
             v_summary = (
                 f"Stage 1 verification passed={bool(latest_v['passed'])} "
@@ -10585,7 +10758,11 @@ def _build_loop_callbacks(
                     command="loop",
                     contract_fp=contract_fp, config_path=getattr(arguments, "config_path", None),
                     fingerprint_extras=_loop_extras,
-                    review_rounds=row.review_rounds if report.verdict == "error" else max(row.review_rounds, report.round_num),
+                    # An ask is counted from its review row alone, so an answer can give the round back.
+                    review_rounds=(
+                        row.review_rounds if report.verdict == "error" or ask_items
+                        else max(row.review_rounds, report.round_num)
+                    ),
                     last_review_lane=report.reviewer,
                 )
             except Exception as error:
@@ -10608,6 +10785,7 @@ def _build_loop_callbacks(
             "findings": findings,
             "blockers": [item.to_dict() for item in report.blockers],
             "ask_findings": [item.to_dict() for item in ask_items],
+            "review_id": review_id,
             **_critic_cost(),
             "candidate_sha": head_sha,
             "attempt_id": attempt_id,
@@ -10941,9 +11119,9 @@ def _loop(arguments: argparse.Namespace) -> int:
             failover_mode = "derived"
         if getattr(arguments, "watchdog_sec", None) is not None:
             overrides["worker_watchdog_sec"] = float(arguments.watchdog_sec)
-        envelope = replace(envelope, **overrides)
-        validate_goal_envelope(envelope)
         stored_goal = _stored_goal(arguments.db, envelope.goal_id)
+        envelope = with_stored_question_fields(replace(envelope, **overrides), stored_goal or {}, raw_toml)
+        validate_goal_envelope(envelope)
         locked_sha = (stored_goal or {}).get("spec_sha256")
         if locked_sha is not None and locked_sha != envelope.spec_sha256:
             raise EnvelopeValidationError(
@@ -11010,6 +11188,8 @@ def _loop(arguments: argparse.Namespace) -> int:
             "failover_mode": failover_mode,
             "derived_failover_chains": derived_failover_chains,
             "worker_watchdog_sec": envelope.worker_watchdog_sec,
+            "owner_planner": envelope.owner_planner,
+            "question_timeout_sec": envelope.question_timeout_sec,
             "task_count": len(envelope.tasks),
             "tasks": [t.task_id for t in envelope.tasks],
             "spec_sha256": envelope.spec_sha256,
@@ -11125,6 +11305,42 @@ def _loop(arguments: argparse.Namespace) -> int:
             print(json.dumps(stopped, ensure_ascii=False))
         else:
             print(f"Stopped loop {stopped['run_id']} ({stopped['stop_reason']})")
+        return 0
+    if action == "answer":
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                answered = answer_question(
+                    machine.connection, arguments.question_id, arguments.answer_text,
+                    actor=arguments.actor, override_actor=arguments.override_actor,
+                )
+        except QuestionRefused as refused:
+            if arguments.json:
+                print(json.dumps({"ok": False, "refused": True, "reason": refused.reason, "message": str(refused)},
+                                 ensure_ascii=False))
+            else:
+                print(f"loop answer refused: {refused}", file=sys.stderr)
+            return 1
+        if arguments.json:
+            print(json.dumps({"ok": True, "question": answered}, ensure_ascii=False))
+        else:
+            print(f"Answered question {answered['question_id']} for task {answered['task_id']} as {answered['answered_by']}")
+        return 0
+    if action == "questions":
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            questions = [{**row, "overdue": question_overdue(row)} for row in list_questions(
+                machine.connection, goal_id=arguments.goal_id, run_id=arguments.run_id,
+                task_id=arguments.task_id, status=arguments.status, limit=None,
+            )]
+        if arguments.json:
+            print(json.dumps({"questions": questions, "count": len(questions)}, ensure_ascii=False))
+            return 0
+        if not questions:
+            print("No loop questions.")
+        for row in questions:
+            state = "pending, overdue" if row["overdue"] else row["status"]
+            print(f"  {row['question_id']} [{state}] · goal={row['goal_id']} · task={row['task_id']} "
+                  f"· to={row['recipient_planner']} · expires={row['expires_at']}")
+            print(f"    {question_summary(row)}")
         return 0
     raise ValueError(f"Unknown loop action: {action}")
 

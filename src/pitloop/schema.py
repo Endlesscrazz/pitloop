@@ -1912,9 +1912,38 @@ CREATE TABLE IF NOT EXISTS loop_task_authors (
 CREATE INDEX IF NOT EXISTS idx_loop_task_authors_scope
     ON loop_task_authors(project, repo_root, goal_id, wave_branch, task_id);
 """
+
+# Durable planner questions of the unattended loop. kind and status are enums that
+# loop_questions.py validates in Python. Timestamps are UTC, "YYYY-MM-DDTHH:MM:SSZ".
+LOOP_QUESTIONS_DDL = """
+CREATE TABLE IF NOT EXISTS loop_questions (
+    question_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    recipient_planner TEXT NOT NULL,
+    question_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    answer_text TEXT,
+    answered_by TEXT,
+    answer_provenance_json TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_loop_questions_scope
+    ON loop_questions(project, repo_root, goal_id, wave_branch, task_id, status);
+CREATE INDEX IF NOT EXISTS idx_loop_questions_run
+    ON loop_questions(run_id, status);
+"""
 SQLITE_DDL += (
     TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
-    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL + LOOP_RESTART_DDL
+    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL + LOOP_RESTART_DDL + LOOP_QUESTIONS_DDL
 )
 # The same script without the PRAGMAs, which SQLite refuses inside a transaction.
 LEDGER_TABLES_DDL = SQLITE_DDL.removeprefix(LEDGER_PRAGMAS)
