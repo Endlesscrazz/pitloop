@@ -218,6 +218,8 @@ class ManagedTask:
     planner_pane_id: str | None = None
     planner_session: str | None = None
     attempt_id: int = 1
+    merged_at: str | None = None
+    resolution: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -621,9 +623,13 @@ class HooksSpec:
 
     enabled: bool = True
     rollover_enabled: bool = True
+    git_prompt_footer: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled, "rollover_enabled": self.rollover_enabled}
+        payload = {"enabled": self.enabled, "rollover_enabled": self.rollover_enabled}
+        if self.git_prompt_footer:  # emitted only when set, so default configs round-trip unchanged
+            payload["git_prompt_footer"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -649,15 +655,19 @@ class RolloverSpec:
     ctx_file_prefixes: tuple[str, ...] = ()
     handoff_dirs: tuple[str, ...] = ()
     context_window_tokens: int = 0
+    max_context_tokens: int = 0  # absolute ceiling beside threshold_pct; 0 = disabled
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "threshold_pct": int(self.threshold_pct),
             "extra_context_files": list(self.extra_context_files),
             "ctx_file_prefixes": list(self.ctx_file_prefixes),
             "handoff_dirs": list(self.handoff_dirs),
             "context_window_tokens": int(self.context_window_tokens),
         }
+        if self.max_context_tokens > 0:
+            payload["max_context_tokens"] = int(self.max_context_tokens)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1132,6 +1142,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     planner_pane_id TEXT,
     planner_session TEXT,
     attempt_id INTEGER NOT NULL DEFAULT 1,
+    merged_at TEXT,
+    resolution TEXT,
     PRIMARY KEY (project, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);

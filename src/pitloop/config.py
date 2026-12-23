@@ -516,7 +516,7 @@ def _parse_policy(value: Any, default: Any, label: str) -> Any:
             if type(item) is not bool:
                 raise ValueError(f"{name} must be a boolean")
         elif type(base) is int:
-            _integer(item, name, 0 if key == "context_window_tokens" else 10,
+            _integer(item, name, 0 if key in ("context_window_tokens", "max_context_tokens") else 10,
                      95 if key == "threshold_pct" else None)
         elif isinstance(base, dict):
             if (not isinstance(item, dict)
@@ -553,7 +553,8 @@ def _parse_config(payload: Any) -> OcxConfig:
     merged["defaults"].setdefault("failover_executors", [])
     merged["defaults"].setdefault("failover_cooldown_sec", 1800)
     merged.setdefault("override", {"exclude_paths": []})
-    merged.setdefault("hooks", HooksSpec().to_dict())
+    # to_dict() omits the off-by-default footer flag; name it so the key is accepted and type-checked.
+    merged.setdefault("hooks", {**HooksSpec().to_dict(), "git_prompt_footer": False})
     merged.setdefault("mcp", McpSpec().to_dict())
     merged.setdefault("routing", {
         "allowed_subagent_families": [],

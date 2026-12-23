@@ -266,6 +266,41 @@ def _resolve_context_window(
     return _DEFAULT_CONTEXT_WINDOW
 
 
+def _first_positive_int(source: Mapping[str, Any], keys: Sequence[str]) -> int:
+    """Return the first value that is a real positive int (never a bool), else 0."""
+    for key in keys:
+        value = source.get(key)
+        if type(value) is int and value > 0:
+            return value
+    return 0
+
+
+def _model_name(value: Any) -> str:
+    """Read a model name from a plain string or a {"id": ...} object."""
+    if isinstance(value, dict):
+        value = value.get("id")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _context_usage_meta(tokens: int, window: int, model: str) -> dict[str, Any]:
+    """Keep only the usage fields that were really observed."""
+    fields = {"context_tokens": tokens, "context_window_tokens": window, "model": model}
+    return {key: value for key, value in fields.items() if value}
+
+
+def _payload_context_tokens(payload: Mapping[str, Any], context_window: Mapping[str, Any]) -> int:
+    """Read the observed context size from a native hook payload, or 0 when it has none."""
+    tokens = _first_positive_int(payload, ("context_tokens", "used_tokens", "total_tokens")) \
+        or _first_positive_int(context_window, ("used_tokens", "current_usage"))
+    usage = context_window.get("current_usage")
+    if tokens or not isinstance(usage, dict):
+        return tokens
+    return sum(
+        _first_positive_int(usage, (key,))
+        for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    )
+
+
 def _read_context_pct(
     session_id: str,
     payload: Mapping[str, Any],
@@ -282,15 +317,18 @@ def _read_context_pct(
     meta: dict[str, Any] = {}
 
     # 1. Direct payload fields
-    for direct_key in ("pct", "context_pct", "used_percentage"):
-        val = payload.get(direct_key)
+    raw_cw = payload.get("context_window")
+    cw: Mapping[str, Any] = raw_cw if isinstance(raw_cw, dict) else {}
+    tokens = _payload_context_tokens(payload, cw)
+    window = _first_positive_int(payload, ("context_window_tokens",)) \
+        or _first_positive_int(cw, ("context_window_size",))
+    model = _model_name(payload.get("model"))
+    for val in (*(payload.get(key) for key in ("pct", "context_pct", "used_percentage")), cw.get("used_percentage")):
         if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            return int(round(val)), meta
-    cw = payload.get("context_window")
-    if isinstance(cw, dict):
-        used = cw.get("used_percentage")
-        if isinstance(used, (int, float)) and not isinstance(used, bool) and used > 0:
-            return int(round(used)), meta
+            return int(round(val)), _context_usage_meta(tokens, window, model)
+    if tokens > 0:
+        window = window or _resolve_context_window(context_window_tokens, model, claude_settings_path)
+        return max(1, int(round(tokens * 100 / max(1, window)))), _context_usage_meta(tokens, window, model)
 
     # 2. Live statusline telemetry files (Pitloop XDG + /tmp compatibility)
     prefixes: list[str] = []
@@ -319,10 +357,21 @@ def _read_context_pct(
         ts = float(data.get("ts") or 0.0)
         if ts > 0 and (now - ts) >= _CTX_FILE_TTL_SEC:
             continue
-        pct = int(round(float(data.get("pct") or 0)))
-        meta = data
+        try:
+            pct = int(round(float(data.get("pct") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            pct = 0
+        # Keep file fields local: a file without usage must not leak into the transcript fallback.
+        tokens = _first_positive_int(data, ("context_tokens", "used_tokens", "tokens", "total_tokens"))
+        window = _first_positive_int(data, ("context_window_tokens", "window", "max_tokens"))
+        model = _model_name(data.get("model"))
+        if pct <= 0 and tokens > 0:
+            window = window or _resolve_context_window(context_window_tokens, model, claude_settings_path)
+            pct = max(1, int(round(tokens * 100 / max(1, window))))
         if pct > 0:
-            return pct, meta
+            file_meta = {key: value for key, value in data.items()
+                         if key not in ("context_tokens", "context_window_tokens", "model")}
+            return pct, {**file_meta, **_context_usage_meta(tokens, window, model)}
 
     # 3. Native transcript JSONL fallback across supported harnesses.
     if transcript_path and os.path.isfile(transcript_path):
@@ -385,6 +434,10 @@ def _read_context_pct(
                 window = last_window or _resolve_context_window(
                     context_window_tokens, last_model, claude_settings_path,
                 )
+                meta["context_tokens"] = last_ctx
+                meta["context_window_tokens"] = window
+                if last_model:
+                    meta["model"] = last_model
                 return max(1 if last_ctx > 0 else 0, int(round(last_ctx * 100 / max(1, window)))), meta
         except Exception:
             pass
@@ -1077,6 +1130,7 @@ def handle_rollover_event(
     ctx_file_prefixes: Sequence[str] = (),
     handoff_dirs: Sequence[str] = (),
     context_window_tokens: int = 0,
+    max_context_tokens: int = 0,
     claude_settings_path: Path | None = None,
     max_session_start_chars: int = _SESSION_START_MAX_CHARS,
     rollover_policy: RolloverPolicySpec | None = None,
@@ -1239,6 +1293,14 @@ def handle_rollover_event(
     pane_id = pane_id or str(ctx_meta.get("pane_id") or "")
     herdr_session = str(eff_env.get("HERDR_SESSION") or ctx_meta.get("herdr_session") or "")
 
+    context_tokens: int | None = _first_positive_int(ctx_meta, ("context_tokens",)) or None
+    if context_tokens is None and max_context_tokens > 0 and pct > 0:
+        # Percentage-only telemetry: estimate the size from the best known window.
+        window = _first_positive_int(ctx_meta, ("context_window_tokens",)) or _resolve_context_window(
+            context_window_tokens, _model_name(ctx_meta.get("model")), claude_settings_path,
+        )
+        context_tokens = int(round(pct * window / 100))
+
     hpath_candidate = _next_handoff_path(
         launch_cwd, norm_harness, handoff_dirs=handoff_dirs, role_hint=role_hint,
     )
@@ -1251,6 +1313,8 @@ def handle_rollover_event(
         handoff_path=str(hpath_candidate),
         state_dir=eff_state_dir,
         now_epoch=now_epoch,
+        context_tokens=context_tokens,
+        max_context_tokens=max_context_tokens,
     )
 
     if decision.action in ("noop", "allow", "defer_for_subagents"):

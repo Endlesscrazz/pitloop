@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import tempfile
+import time
 from typing import Any
 
 from . import harness_hooks
@@ -18,7 +20,8 @@ from .active_override import load_active_override
 from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT, SessionIdentity
 from .schema import default_db_path
 from .workspace_profiles import WorkspaceProfile, activate_workspace_profile, resolve_workspace_profile
-from .shunt import evaluate_pre_tool_use, format_shunt_denial, record_shunt_event
+from .shunt import (consume_pending_shunt_redirect, evaluate_pre_tool_use, format_shunt_denial,
+                    record_shunt_event)
 
 
 # Cap on the override reminder so the rollover handoff always keeps most of the inline budget.
@@ -96,6 +99,57 @@ def _rollover_budget_after_reminder(harness: str, reminder: str) -> int:
     return max(harness_hooks._SESSION_START_MAX_CHARS - len(reminder) - separator, 1)
 
 
+def _build_git_prompt_footer(cwd: Path, *, timeout_sec: float = 1.5) -> str | None:
+    """One-line read-only Git status for a prompt, or None (no upstream, any failure, out of time).
+
+    All Git calls share one deadline, so their total wall time stays within timeout_sec.
+    """
+    deadline = time.monotonic() + timeout_sec
+
+    def git(*args: str) -> str | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        done = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(cwd), *args],
+            capture_output=True, text=True, errors="replace", timeout=remaining, check=False,
+        )
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    try:
+        # The upstream check comes first: without @{u} there is nothing to report.
+        unpushed = git("rev-list", "--count", "@{u}..HEAD")
+        if unpushed is None:
+            return None
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        if branch is None:
+            return None
+        head = git("rev-parse", "--short", "HEAD")
+        if head is None:
+            return None
+        status = git("status", "--porcelain")
+        if status is None:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    dirty = sum(1 for line in status.splitlines() if line.strip())
+    return f"[git: branch={branch} head={head} unpushed={unpushed} dirty={dirty}]"
+
+
+def _git_prompt_footer_enabled(cfg: Any) -> bool:
+    spec = getattr(cfg, "hooks", None)
+    return bool(getattr(spec, "enabled", False)) and getattr(spec, "git_prompt_footer", False) is True
+
+
+def _append_git_footer(response: dict[str, Any], footer: str | None) -> dict[str, Any]:
+    """Add the footer as the last agy injected step, keeping the existing steps."""
+    if not footer:
+        return response
+    steps = list(response.get("injectSteps") or [])
+    steps.append({"systemMessage": {"systemMessage": footer}})
+    return {**response, "injectSteps": steps}
+
+
 def handle_universal_hook(
     event: str,
     payload: Mapping[str, Any],
@@ -130,7 +184,8 @@ def handle_universal_hook(
             "subagentstart": "subagent-start", "subagentstop": "subagent-stop",
             "sessionend": "session-end",
         }.get(normalized, normalized)
-        if normalized == "pre-invocation":
+        is_pre_invocation = normalized == "pre-invocation"
+        if is_pre_invocation:
             normalized = "session-start"
         eff_env = os.environ if env is None else env
         effective_cwd = str(cwd) if cwd is not None else harness_hooks._extract_cwd(payload, eff_env)
@@ -166,7 +221,7 @@ def handle_universal_hook(
                 exclude_paths=exclude_paths, state_dir=state_dir, threshold_pct=threshold_pct,
                 hard_cap_pct=hard_cap_pct, max_leeway_sec=max_leeway_sec, spawn_clear=spawn_clear,
                 pitloop_bin=pitloop_bin, now_epoch=now_epoch, config_path=config_path,
-                override_path=override_path,
+                override_path=override_path, is_pre_invocation=is_pre_invocation,
             )
     except Exception:
         pass
@@ -467,6 +522,34 @@ def _guardrail_response(
     return None
 
 
+def _native_reader_model(payload: Mapping[str, Any], *, harness: str) -> str | None:
+    """Return the worker model when a tool call spawns a cheap native reader, else None."""
+    op = normalize_tool_call(payload, harness=harness)
+    if op.kind != "subagent_spawn" or not isinstance(op.raw_args, Mapping):
+        return None
+    agy = op.raw_name == "invoke_subagent"
+    kind, model = (str(op.raw_args.get(key) or "").strip()
+                   for key in (("TypeName", "Model") if agy else ("subagent_type", "model")))
+    if agy:
+        cheap = kind.lower() == "research" and model.lower() in ("flash_lite", "flash")
+    else:
+        cheap = kind.lower() == "explore" and "haiku" in model.lower()
+    return model if cheap else None
+
+
+def _record_shunt_row(db_path: Path | None, **row: Any) -> None:
+    """Record best-effort telemetry; never create a missing database or wait on a busy writer."""
+    try:
+        database = Path(db_path) if db_path is not None else default_db_path()
+        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+        try:
+            record_shunt_event(connection, **row)
+        finally:
+            connection.close()
+    except Exception:
+        pass
+
+
 _AGY_ERROR_REASONS = ("ERROR", "FAILED", "CRASH", "TIMEOUT")
 _AGY_CANCEL_REASONS = ("USER_CANCELED", "CANCELED", "CANCELLED", "INTERRUPTED")
 
@@ -521,6 +604,7 @@ def _handle_event(
     now_epoch: float | None,
     config_path: Path | None,
     override_path: Path | None,
+    is_pre_invocation: bool = False,
 ) -> dict[str, Any]:
     if normalized == "pre-tool":
         # Guardrails run first and apply to every role, including executors.
@@ -536,26 +620,35 @@ def _handle_event(
             # The planner is running tools again, so any pending input alert is stale.
             _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
         shunt_on = enabled and (cfg is None or cfg.shunt_enabled)
+        # A subagent shares its parent's session id. Leave its reads untracked, or the
+        # worker that a denial recommends would be refused the same file.
+        session_id = "" if payload.get("agent_id") else harness_hooks._extract_session_id(payload)
+        shunt_state_dir = None
+        if session_id:
+            shunt_state_dir = Path(state_dir) if state_dir is not None else harness_hooks.default_rollover_state_dir()
+            if min_lines == 400 and cfg is not None:
+                min_lines = cfg.shunt_min_lines
+            worker_model = _native_reader_model(payload, harness=harness) if shunt_on else None
+            if worker_model is not None:
+                pending = consume_pending_shunt_redirect(session_id, shunt_state_dir)
+                if pending is not None:
+                    _record_shunt_row(
+                        db_path, action="native_subagent_redirect", worker_model=worker_model,
+                        tool_name=normalize_tool_call(payload, harness=harness).raw_name, **pending,
+                    )
+                return {}
         decision = evaluate_pre_tool_use(
             payload, min_lines=min_lines, enabled=shunt_on,
             cwd=Path(effective_cwd), harness=harness,
+            session_id=session_id or None, state_dir=shunt_state_dir,
         )
         if decision.action != "block_redirect":
             return {}
-        # Do not create a missing database or delay the hook on a busy writer.
-        try:
-            database = Path(db_path) if db_path is not None else default_db_path()
-            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
-            try:
-                record_shunt_event(
-                    connection, action=decision.action, tool_name=decision.tool_name,
-                    file_path=decision.file_path, line_count=decision.line_count,
-                )
-            finally:
-                connection.close()
-        except Exception:
-            pass
-        return format_shunt_denial(decision, harness)
+        _record_shunt_row(
+            db_path, action=decision.action, tool_name=decision.tool_name,
+            file_path=decision.file_path, line_count=decision.line_count,
+        )
+        return format_shunt_denial(decision, harness, min_lines=min_lines)
     if identity.role == "delegate":
         return {}
     if normalized in ("notification", "session-end", "stop", "user-prompt-submit"):
@@ -593,9 +686,17 @@ def _handle_event(
         # Executors report lifecycle through the same entry and never trigger planner rollover.
         _run_executor_lifecycle(normalized, payload, env=env, db_path=db_path, harness=harness)
         return {}
+    footer_on = _git_prompt_footer_enabled(cfg)
+    if footer_on and normalized == "user-prompt-submit" and harness in ("claude", "codex"):
+        footer = _build_git_prompt_footer(Path(effective_cwd))
+        if footer:
+            return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": footer}}
+    git_footer = None
+    if footer_on and harness == "agy" and is_pre_invocation:
+        git_footer = _build_git_prompt_footer(Path(effective_cwd))
     if normalized in harness_hooks.SUPPORTED_ROLLOVER_EVENTS:
         if cfg is not None and not cfg.hooks.rollover_enabled:
-            return {}
+            return _append_git_footer({}, git_footer)
         rollover_spec = getattr(cfg, "rollover", None) if cfg is not None else None
         extra: dict[str, Any] = {}
         if rollover_spec is not None:
@@ -613,6 +714,9 @@ def _handle_event(
             window_tokens = int(getattr(rollover_spec, "context_window_tokens", 0) or 0)
             if window_tokens > 0:
                 extra["context_window_tokens"] = window_tokens
+            max_tokens = int(getattr(rollover_spec, "max_context_tokens", 0) or 0)
+            if max_tokens > 0:
+                extra["max_context_tokens"] = max_tokens
         reminder = ""
         if normalized == "session-start":
             # Reserve the reminder's exact length first so the combined output stays under the cap.
@@ -626,6 +730,10 @@ def _handle_event(
                 reminder = ""
             if reminder:
                 extra["max_session_start_chars"] = _rollover_budget_after_reminder(harness, reminder)
+            if git_footer:
+                # Reserve the footer too: override + handoff + footer stay under one cap.
+                budget = extra.get("max_session_start_chars", harness_hooks._SESSION_START_MAX_CHARS)
+                extra["max_session_start_chars"] = max(budget - len(git_footer), 1)
         response = harness_hooks.handle_rollover_event(
             harness, normalized, payload, env=env,
             exclude_paths=exclude_paths, state_dir=state_dir,
@@ -638,5 +746,7 @@ def _handle_event(
                 response = _apply_override_reminder(harness, response, reminder)
             except Exception:
                 pass
+        if git_footer and isinstance(response, dict):
+            response = _append_git_footer(response, git_footer)
         return response
     return {}
