@@ -56,6 +56,7 @@ _XARGS_BOOL = "0rtpxoeil"  # -e, -i and -l take only an attached value.
 _XARGS_LONG_VALUE = {"--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"}
 _XARGS_LONG_BOOL = {"--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--open-tty",
                     "--replace", "--max-lines", "--eof", "--show-limits"}
+_FD = "\x01"  # Marks a digit written directly against a redirect, so 1> never reads like the argument in "-n 1 >".
 # Commands that run another command given as later arguments.
 _RUNNERS = {"timeout", "gtimeout", "nice", "ionice", "stdbuf", "setsid", "caffeinate", "chroot", "doas", "unbuffer",
             "docker", "podman", "kubectl", "uv", "npx", "pnpm", "yarn", "poetry", "pipenv", "doppler", "direnv", "mise",
@@ -116,9 +117,9 @@ def _cmd_index(tokens: list[str]) -> int | None:
     return None
 
 
-def _toks(text: str, strip_fd: bool) -> list[str]:
-    """Tokenize nested text; strip_fd also removes whitespace-free fd prefixes such as the 2 in 2>&1."""
-    return _tokens(_blank_fd_prefixes(text) if strip_fd else text)
+def _toks(text: str, strip_fd: bool, mark_fd: bool = False) -> list[str]:
+    """Tokenize nested text; strip_fd removes (mark_fd marks) whitespace-free fd prefixes such as the 2 in 2>&1."""
+    return _tokens(_blank_fd_prefixes(text, _FD if mark_fd else "") if strip_fd or mark_fd else text)
 
 
 def _effective(tokens: list[str], strip_fd: bool = False) -> tuple[list[str], int, bool]:
@@ -168,7 +169,7 @@ def _assigns(tokens: list[str]) -> bool:
     """True when the last token is a shell VAR=... assignment, not an argument of another command."""
     if not tokens or not _ASSIGN.match(tokens[-1]):
         return False
-    before = [t for t in tokens[:-1] if t not in _KEYWORDS]
+    before = _command_first(tokens[:-1])[0]
     index = _cmd_index(before)
     if index is None:
         return not any(Path(t).name in _WRAPPERS - {"sudo", "time"} for t in before)
@@ -180,28 +181,31 @@ def _assigns(tokens: list[str]) -> bool:
 
 def _holds_capture(seg: _Seg) -> bool:
     """False when a segment prints, or when one that only assigns variables is piped or redirected."""
-    rest = _effective([t for t in _strip_redirects(seg.tokens) if t not in _KEYWORDS])[0]
+    rest = _effective(_command_first(seg.tokens)[0])[0]
     index = _cmd_index(rest)
-    if index is None or rest[index] in _DECLARERS or rest[index].isdigit():
+    if index is None or rest[index] in _DECLARERS:
         return not seg.piped and not _redirected(seg.tokens)
     return Path(rest[index]).name not in _PRINTERS
 
 
-def _command_first(tokens: list[str]) -> list[str]:
-    """Drop leading shell keywords and move leading redirects to the end, so the command word comes first."""
-    moved: list[str] = []
-    while (index := _cmd_index(tokens)) is not None:
-        if tokens[index] in _KEYWORDS:
-            tokens = tokens[:index] + tokens[index + 1:]
+def _command_first(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Return (command words without leading shell keywords, every redirect in order)."""
+    words: list[str] = []
+    redirects: list[str] = []
+    pos = 0
+    while pos < len(tokens):
+        end = pos + tokens[pos].startswith(_FD)
+        if end >= len(tokens) or tokens[end] not in _REDIRECTS:
+            words.append(tokens[pos])
+            pos += 1
             continue
-        end = index + (tokens[index].isdigit() and index + 1 < len(tokens))
-        if tokens[end] not in _REDIRECTS:
-            break
         while end < len(tokens) and tokens[end] in _REDIRECTS:
             end += 1
-        moved += tokens[index:end + 1]
-        tokens = tokens[:index] + tokens[end + 1:]
-    return tokens + moved
+        redirects += tokens[pos:end + 1]
+        pos = end + 1
+    while (index := _cmd_index(words)) is not None and words[index] in _KEYWORDS:
+        del words[index]
+    return words, redirects
 
 
 def _xargs_command(args: list[str]) -> int | None:
@@ -239,10 +243,14 @@ def _candidates(tokens: list[str], seg: _Seg, strip_fd: bool = False) -> tuple[l
     seen: set[str] = set()
     for pos, token in enumerate(tokens):
         name = Path(token).name
-        if name in _CLI_FLAGS or (name in _ECHO | _READERS and name not in seen):
+        wrapped = _env_wrapped(_command_first(tokens[pos + 1:])[0]) if name == "env" else None
+        if (name in _CLI_FLAGS or (name == "env" and wrapped is None)
+                or (name in _ECHO | _READERS | _PG_CLIENTS | {"printenv"} and name not in seen)):
             seen.add(name)  # The first reader or echo already covers every later argument.
             found.append(_Seg(tokens[pos:], False, False, seg.piped, list(seg.substs)))
-        elif not handled and name in _SHELLS | {"eval", "xargs", "find"}:
+        elif token == "." and any(_env_path(t) for t in tokens[pos + 1:pos + 2]):
+            found.append(_Seg(tokens[pos:pos + 2], False, False))
+        elif not handled and (name in _SHELLS | {"eval", "xargs", "find"} or (wrapped is not None and wrapped[2])):
             handled = set(range(pos, len(tokens)))
             found.extend(_finish(_Seg(tokens[pos:], False, False, seg.piped, list(seg.substs)), strip_fd, True))
     return found, handled
@@ -305,11 +313,15 @@ def _finish(seg: _Seg, strip_fd: bool = False, unwrap: bool = False) -> list[_Se
 
     unwrap (secrets rule only) also peels shell keywords, eval, xargs, find -exec and other command runners.
     """
+    redirects: list[str] = []
     if unwrap:
-        seg.tokens = _command_first(seg.tokens)
+        words, redirects = _command_first(seg.tokens)
+        seg.tokens = words + redirects
     originals = seg.tokens
-    effective, tail, is_text = _effective(originals, strip_fd)
-    start = len(originals) - tail
+    start = len(originals) - len(redirects)
+    effective, tail, is_text = _effective(originals[:start], strip_fd)
+    effective = effective + redirects
+    start -= tail
     flows = not seg.piped and not _redirected(originals)  # stdout stays inside the wrapper's context
     clean, nested_ok = seg.safe and flows, seg.ok and flows
     index = _cmd_index(effective)
@@ -321,6 +333,8 @@ def _finish(seg: _Seg, strip_fd: bool = False, unwrap: bool = False) -> list[_Se
     elif index is not None and Path(effective[index]).name in _SHELLS:
         found = next((i + 1 for i, t in enumerate(effective)
                       if i > index and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
+        while found is not None and effective[found:found + 1] and effective[found][0:1] in ("-", "+"):
+            found += 2 if re.fullmatch(r"[-+][A-Za-z]*o", effective[found]) else 1  # Options may follow -c.
         if found is not None and found < len(effective):
             body_pos = start + found
             children = ([_Seg([], clean, nested_ok, script=effective[found])] if unwrap else
@@ -335,7 +349,7 @@ def _finish(seg: _Seg, strip_fd: bool = False, unwrap: bool = False) -> list[_Se
         # Only a VAR=... assignment holds a capture; an argument of any command can expose it.
         safe = holds and _assigns(originals[:pos + 1])
         for body in _embedded(token):
-            extras.extend(_build(_toks(body, strip_fd), safe, safe, strip_fd, unwrap))
+            extras.extend(_build(_toks(body, strip_fd, unwrap), safe, safe, strip_fd, unwrap))
     if is_text or body_pos is not None:
         return children + extras
     seg.tokens = effective
@@ -349,6 +363,8 @@ def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True,
 
     capture_ok is False inside an enclosing context that can expose output, so nested captures stay unsafe.
     """
+    if unwrap:
+        tokens = [t if t.strip(";&|<>()\n") else t.replace("<&", "<") for t in tokens]  # <&3 is one redirect.
     tokens = [piece for token in tokens
               for piece in (_PUNCT.findall(token) if token and not token.strip(";&|<>()\n") else [token])]
     segs: list[_Seg] = []
@@ -373,6 +389,10 @@ def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True,
                 safe = ok() and _assigns(current.tokens)
                 frames.append((current, safe, safe, len(segs)))
                 current = new(safe, safe)
+            elif unwrap and previous in ("<", ">"):
+                current.tokens.append("/dev/fd/63")  # <(...) is one word; the words after it belong to current.
+                frames.append((current, flag(), ok(), len(segs)))
+                current = new(flag(), ok())
             else:
                 frames.append((None, flag(), ok(), len(segs)))
                 current = new(flag(), ok())
@@ -398,12 +418,14 @@ def _build(tokens: list[str], inherited: bool = False, capture_ok: bool = True,
             for subst in seg.substs:
                 subst.safe = subst.ok = False
         if unwrap and seg.tokens:
+            words, redirects = _command_first(seg.tokens)
+            seg.tokens = words + redirects
             # An escaped ; ( or ) splits one find command; join its later predicates and -exec actions again.
-            index = _cmd_index(seg.tokens)
-            if index is not None and Path(seg.tokens[index]).name == "find":
-                find = seg.tokens
-            elif find is not None and seg.tokens[0].startswith("-"):
+            start = next((i for i, t in enumerate(words) if Path(t).name == "find"), None)
+            if find is not None and seg.tokens and seg.tokens[0].startswith(("-", ",")):
                 find = seg.tokens = find + [";"] + seg.tokens
+            elif start is not None:
+                find = seg.tokens[start:]
     return [out for seg in segs if seg.tokens for out in _finish(seg, strip_fd, unwrap)]
 
 
@@ -438,7 +460,7 @@ def _safe_sink(tokens: list[str], cwd: Path) -> bool:
     destination = None
     for index, token in enumerate(tokens[:-1]):
         if token in (">", ">>"):
-            if index and tokens[index - 1] in ("1", "2"):
+            if index and (tokens[index - 1] in ("1", "2") or tokens[index - 1].startswith(_FD)):
                 # Descriptor redirects need full shell analysis; fail closed.
                 return False
             target = tokens[index + 1]
@@ -522,11 +544,16 @@ def _secret_seg(seg: _Seg, cwd: Path) -> bool:
     index = _cmd_index(part)
     if index is None or Path(part[index]).stem == "sync_secret":
         return False
-    name, sub = Path(part[index]).name, part[index + 1:]
+    name, sub = Path(part[index]).name, _command_first(part)[0][index + 1:]  # Redirects are not arguments.
     capture = seg.safe and not seg.piped and not _redirected(part)  # Only a plain $(...) capture is safe.
     joined = " ".join(_strip_embedded(t) for t in part)
-    if (name in _READERS or part[index] == ".") and any(_env_path(t) for t in sub):
+    if (name in _READERS or part[index] == ".") and any(_env_path(t) for t in part[index + 1:]):
         return True
+    if name == "xargs":
+        options = sub[:_xargs_command(sub)]
+        if (any(_env_path(re.sub(r"^(?:--arg-file=|-[0rtpxo]*a)", "", t)) for t in options)
+                or any(t == "<" and _env_path(part[i + 1]) for i, t in enumerate(part[:-1]))):
+            return True  # xargs turns the file into arguments of a command.
 
     def runs(cli: str, *target: str) -> bool:
         return name == cli and _invokes(cli, sub, *target)
@@ -557,9 +584,11 @@ def _secret_seg(seg: _Seg, cwd: Path) -> bool:
         for token in sub:
             if not token.startswith("-"):
                 args.append(token)
-        if not args or any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", t) and _SECRET_VAR.search(t) for t in args):
+        if any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", t) and _SECRET_VAR.search(t) for t in args):
             return True
-    if name == "env" and _env_wrapped(sub) is None:
+        if not args and not _safe_sink(part, cwd):
+            return True
+    if name == "env" and _env_wrapped(sub) is None and not _safe_sink(part, cwd):
         return True  # Bare env prints every variable; wrapped commands are unwrapped by _build.
     if name in _ECHO:
         if any(_SECRET_VAR.search(v) for v in re.findall(r"\$\{?([A-Za-z_][A-Za-z_0-9]*)", joined)):
@@ -643,20 +672,29 @@ def _strip_inert_quoted_heredocs(command: str) -> str:
 _MAX_SECRET_DEPTH = 4
 _RAW_BACKTICK = re.compile(r"\x60\s*(?:op\s+(?:read|item\s+get|signin)|az\s+keyvault\s+secret"
                            r"|gcloud\s+secrets\s+versions\s+access)")
-# Quotes and separators to blank in a line that cannot be tokenized; VAR=$( stays glued, so a capture is no command.
-_LOOSE = re.compile(r"(?<!=)(?<!=\")\$\(|(?<!\$)\(|[;&|)\"'\x60]")
-
+# A leading VAR=$(cli ...) in a line that cannot be tokenized; it is a capture unless the line pipes or redirects.
+_LOOSE_CAPTURE = re.compile(r"\s*(?:(?:export|local|readonly|declare|typeset)\s+)?[A-Za-z_]\w*=\"?\$\(\s*"
+                            r"(?:op|az|gcloud)\s[^()|<>]*\)(?=[^|<>]*$)")
 # A backslash-newline joins two lines, but not at the end of a comment.
 _CONTINUED = re.compile(r"(?m)^([^#\n]*?(?<!\\)(?:\\\\)*)\\\n")
 
 
 def _loose_segs(command: str) -> list[_Seg]:
-    """Scan each line for inspected commands without trusting its quotes."""
+    """Inspect each line on its own, because the quote state that earlier lines leave is unreliable."""
     found: list[_Seg] = []
     for line in command.splitlines():
-        if not line.lstrip().startswith("#"):
-            words = re.sub(r"([<>]+)", r" \1 ", _LOOSE.sub(" ", line)).split()
-            found.extend(_candidates(words, _Seg([]))[0])
+        if "\n" in command and _lex(line) is not None:
+            found.append(_Seg([], script=line))
+            closing = re.match(r"[^'\"]*(['\"])\s*[;&|]", line)
+            if closing:  # The first quote ends a string from an earlier line, so read the line from inside it too.
+                found.append(_Seg([], script=closing[1] + line + closing[1]))
+        elif not line.lstrip().startswith("#"):
+            line = re.sub(r"\$(?=\()|[();&|\"'\x60]", " ", _LOOSE_CAPTURE.sub("", line, count=1))
+            line = re.sub(r"(?<!\S)(\d+)(?=[<>])", lambda m: _FD + m[1], line)
+            words, redirects = _command_first(re.sub(r"([<>])", r" \1 ", line).split())
+            # Prose often ends with the word env; only a leading one is a command.
+            found.extend(s for s in _candidates(words + redirects, _Seg([]))[0]
+                         if s.tokens[:1] != ["env"] or words[0] == "env")
     return found
 
 
@@ -669,8 +707,8 @@ def _secret_command(command: str, cwd: Path, _depth: int = 0, safe: bool = False
     if any(_secret_command(body, cwd, _depth + 1) for body in bodies):
         return True  # Backtick capture is never safe; ask for $(...).
     tokens = _lex(masked)
-    segs = _build(_tokens(masked), safe, ok, unwrap=True)
-    if tokens is None or any("<<" in t and not t.strip(";&|<>()\n") for t in tokens):
+    segs = _build(_toks(masked, False, True), safe, ok, unwrap=True)
+    if tokens is None or any("<<" in t.replace("<<<", "") and not t.strip(";&|<>()\n") for t in tokens):
         # Quotes in a heredoc body are literal, so the quote state after them is unreliable.
         if _RAW_BACKTICK.search(command):
             return True
@@ -958,8 +996,9 @@ _HERDR_PROMPT_VALUE = {"--pane", "--timeout", "--source", "--session", "--agent"
 _REDIRECTS = {">", ">>", ">&", "&>", "&>>", ">|", "<"}
 
 
-def _blank_fd_prefixes(command: str) -> str:
+def _blank_fd_prefixes(command: str, mark: str = "") -> str:
     """Blank unquoted fd digits written directly against < or > (the 2 in 2>&1); a spaced "30 >" stays.
+    With mark, keep the digits and put mark before them.
 
     Quote state follows shlex: an unquoted # starts a comment that runs to the end of the line.
     """
@@ -989,7 +1028,10 @@ def _blank_fd_prefixes(command: str) -> str:
             end = index
             while end < len(command) and command[end].isdigit():
                 end += 1
-            out.append(" " * (end - index) if end < len(command) and command[end] in "<>" else command[index:end])
+            digits = command[index:end]
+            if end < len(command) and command[end] in "<>":
+                digits = mark + digits if mark else " " * (end - index)
+            out.append(digits)
             index = end
             continue
         out.append(char)
