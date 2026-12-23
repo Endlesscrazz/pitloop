@@ -184,6 +184,9 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
+from .goal_watch import (
+    EXIT_ERROR, EXIT_QUIET, WatchConfig, WatchMemo, WatchResult, run_goal_watch,
+)
 from .insights import build_insights_report, record_measurement, render_insights_text
 from .herdr import default_pool_tab, focus_pane, inspect_executor_pool, list_all_live_pane_ids, list_herdr_agents, observe_herdr_sessions, read_agent_output, release_executor_pool_pane, resolve_pool_session, resolve_pool_tab, send_agent_prompt
 from .hooks import (
@@ -469,6 +472,20 @@ def _add_paths(parser: argparse.ArgumentParser, *, inherited: bool = False) -> N
             default=argparse.SUPPRESS if inherited else (None if flag in ("--db", "--state-out") else default()),
             metavar="PATH",
         )
+
+
+class _ExitOneParser(argparse.ArgumentParser):
+    """Usage errors exit 1, so that every `goal watch` exit code is one of 0, 1 or 3."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+    def parse_known_args(self, args: Any = None, namespace: Any = None) -> tuple[Any, list[str]]:
+        parsed, extras = super().parse_known_args(args, namespace)
+        if extras:  # otherwise the top-level parser would report them and exit 2
+            self.error(f"unrecognized arguments: {' '.join(extras)}")
+        return parsed, extras
 
 
 def _positive_interval(value: str) -> float:
@@ -1215,6 +1232,29 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
                 g_control.add_argument("--reason", help="Why the goal execution control changed")
                 g_control.add_argument("--actor", help="Who changed it (default: cli)")
                 g_control.add_argument("--json", action="store_true", help="Print JSON")
+
+            g_watch = goal_sub.add_parser(
+                "watch", help="Watch one goal without model calls; exit 0 quiet, 3 action needed, 1 error",
+                description="Watch one goal without model calls. Stops the goal when agents spend reaches its cap. "
+                            "Exit codes: 0 quiet until --max-seconds, 3 action needed, 1 configuration or input error.",
+            )
+            g_watch.__class__ = _ExitOneParser
+            _add_paths(g_watch, inherited=True)
+            g_watch.add_argument("goal_id", help="Existing goal ID")
+            g_watch.add_argument("--interval-sec", type=float, default=30.0, help="Seconds between polls (default: 30)")
+            g_watch.add_argument("--max-seconds", type=float, help="Exit 0 after this long without a reason to act")
+            g_watch.add_argument("--sync-interval-sec", type=float, default=0.0, help="Minimum seconds between token log syncs (default: every poll)")
+            g_watch.add_argument("--agents-cap-usd", type=float, help="Override the goal's agents spend cap")
+            g_watch.add_argument("--driver-cap-usd", type=float, help="Override the goal's driver spend cap")
+            g_watch.add_argument("--wall-clock-hours", type=float, help="Override the goal's time limit")
+            g_watch.add_argument("--agent-session", action="append", default=[], metavar="ID", help="Session ID counted as agents spend (repeatable)")
+            g_watch.add_argument("--driver-session", action="append", default=[], metavar="ID", help="Session ID counted as driver spend (repeatable)")
+            g_watch.add_argument("--start", help="Count spend and time from this ISO timestamp or epoch")
+            g_watch.add_argument("--planner-pane", help="Planner pane ID to observe")
+            g_watch.add_argument("--planner-session", help="Herdr session name of the planner pane")
+            g_watch.add_argument("--memo-file", type=lambda v: Path(v).expanduser(), help="JSON file that keeps once-only alerts from repeating across runs")
+            g_watch.add_argument("--config-path", type=lambda v: Path(v).expanduser(), help="Config file override (custom harnesses)")
+            g_watch.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "profile":
             profile_sub = command.add_subparsers(dest="profile_action", required=True)
 
@@ -9117,8 +9157,103 @@ def _eval(arguments: argparse.Namespace) -> int:
 
 
 
+def _load_watch_memo(path: Path | None) -> WatchMemo:
+    """The memo an earlier watch saved; a missing or empty file starts a new one."""
+    if path is None:
+        return WatchMemo()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return WatchMemo()
+    if not text.strip():
+        return WatchMemo()
+    try:
+        raw = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f"memo file {path} is not JSON: {error}") from error
+
+    def _fits(value: Any, blank: Any) -> bool:
+        if isinstance(blank, list):
+            return isinstance(value, list) and all(isinstance(item, str) for item in value)
+        return isinstance(value, (int, float) if isinstance(blank, float) else type(blank))
+
+    # `goal_id` must be there: saving over some other JSON file would destroy it.
+    if not isinstance(raw, dict) or "goal_id" not in raw or not all(
+        _fits(raw[name], blank) for name, blank in WatchMemo().to_dict().items() if name in raw
+    ):
+        raise ValueError(f"memo file {path} is not a watch memo")
+    return WatchMemo.from_dict(raw)
+
+
+def _save_watch_memo(path: Path, memo: WatchMemo) -> None:
+    """Replace the memo file in one step, so a killed watch never leaves half a memo."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(memo.to_dict(), stream)
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def _goal_watch(arguments: argparse.Namespace) -> int:
+    # Never opens the ledger for writing itself: a wrong --db must not create a database.
+    try:
+        memo = _load_watch_memo(arguments.memo_file)
+        config = WatchConfig(
+            interval_sec=arguments.interval_sec,
+            max_seconds=arguments.max_seconds,
+            sync_interval_sec=arguments.sync_interval_sec,
+            agents_cap_usd=arguments.agents_cap_usd,
+            driver_cap_usd=arguments.driver_cap_usd,
+            wall_clock_hours=arguments.wall_clock_hours,
+            agent_session_ids=tuple(arguments.agent_session),
+            driver_session_ids=tuple(arguments.driver_session),
+            start=arguments.start,
+            planner_pane=arguments.planner_pane,
+            planner_session=arguments.planner_session,
+            profile=get_active_workspace_profile(),
+            custom_harnesses=load_config(arguments.config_path).harnesses,
+        )
+    except (OSError, ValueError) as error:
+        result = WatchResult(arguments.goal_id, EXIT_ERROR, error=str(error))
+    else:
+        result = run_goal_watch(
+            arguments.goal_id, db_path=arguments.db, state_path=arguments.state_out, config=config, memo=memo,
+        )
+        if arguments.memo_file is not None and result.exit_code != EXIT_ERROR:
+            try:
+                _save_watch_memo(arguments.memo_file, result.memo)
+            except OSError as error:
+                # An alert keeps its exit code; a quiet run that lost its memo is an error.
+                result = replace(
+                    result, error=f"cannot save the memo file: {error}",
+                    exit_code=EXIT_ERROR if result.exit_code == EXIT_QUIET else result.exit_code,
+                )
+
+    if arguments.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        return result.exit_code
+    if result.error:
+        print(f"ERROR goal {result.goal_id}: {result.error}", file=sys.stderr)
+    if result.exit_code != EXIT_ERROR:
+        stopped = " · goal stopped" if result.goal_stopped else ""
+        print(
+            f"{'ACTION' if result.action else 'QUIET'} goal {result.goal_id} · agents ${result.agents_usd:.2f} · "
+            f"driver ${result.driver_usd:.2f} · unattributed ${result.unattributed_workspace_usd:.2f} · "
+            f"{result.hours:.1f} h · {result.polls} poll(s){stopped}"
+        )
+        for reason in result.reasons:
+            print(f"  - {reason}")
+    return result.exit_code
+
+
 def _goal(arguments: argparse.Namespace) -> int:
     action = arguments.goal_action
+    if action == "watch":
+        return _goal_watch(arguments)
     contract = None
     if action in ("create", "update") and arguments.from_file is not None:
         # Validated before the database is opened: a bad file changes nothing.

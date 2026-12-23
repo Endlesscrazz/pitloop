@@ -74,7 +74,7 @@ if calls.exists():
     prior = sum(1 for line in calls.read_text().splitlines() if json.loads(line)["task_id"] == task_id)
 with calls.open("a", encoding="utf-8") as stream:
     prompt = Path(sys.argv[2]).read_text(encoding="utf-8")
-    stream.write(json.dumps({"task_id": task_id, "index": prior, "prompt": prompt}) + "\n")
+    stream.write(json.dumps({"task_id": task_id, "index": prior, "prompt": prompt, "pid": os.getpid()}) + "\n")
 
 steps = json.loads((HERE / "scenario.json").read_text()).get(task_id, [{}])
 step = steps[min(prior, len(steps) - 1)]
@@ -1074,8 +1074,9 @@ class LockedGoalCliTests(GoalContractCliBase):
         for field, extra in (
             ("[[checks]]", '[[checks]]\nid = "c"\ncmd = "true"\n'),
             ("result", 'result = "the feature works"\n'),
-            ("agents_cap_usd", "agents_cap_usd = 1\n"),
-            ("driver_cap_usd", "driver_cap_usd = 1\n"),
+            # An accepted spend cap never opens the way for a field that is still unenforced.
+            ("[[checks]]", 'agents_cap_usd = 1\ndriver_cap_usd = 1\n[[checks]]\nid = "c"\ncmd = "true"\n'),
+            ("result", 'agents_cap_usd = 1\ndriver_cap_usd = 1\nresult = "the feature works"\n'),
         ):
             with self.subTest(field=field):
                 self.contract(extra=extra)
@@ -1089,6 +1090,30 @@ class LockedGoalCliTests(GoalContractCliBase):
                 self.assertIn("goal_fields_not_enforced_yet", out + err)
                 self.assertIn(field, out + err)
                 self.assert_nothing_launched()
+
+    def test_spend_caps_are_accepted_stored_and_execute(self):
+        self.contract(extra="agents_cap_usd = 40\ndriver_cap_usd = 2.5\n")
+        self.register()
+        (stored,), = self.sql("SELECT limits_json FROM goals WHERE goal_id = 'e2e'")
+        limits = json.loads(stored)
+        self.assertEqual((limits["agents_cap_usd"], limits["driver_cap_usd"]), (40, 2.5))
+        code, payload, out, err = self.start()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(payload["not_enforced_yet"], [])
+        self.assertEqual(len(self.calls("t1")), 1)
+        self.assertTrue(self.wave_exists())
+
+    def test_invalid_spend_caps_are_refused(self):
+        for key in ("agents_cap_usd", "driver_cap_usd"):
+            for value in ("-1", "nan", "inf", '"5"', "true", '""'):
+                with self.subTest(key=key, value=value):
+                    self.contract(extra=f"{key} = {value}\n")
+                    code, _, out, err = self.start()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(f"{key} must be a finite number", out + err)
+                    code, out, err = self.cli("goal", "create", "e2e", "--from-file", str(self.goal))
+                    self.assertNotEqual(code, 0, out)
+        self.assert_nothing_launched()
 
     def test_question_fields_are_enforced_and_execute(self):
         self.contract(extra='owner_planner = "lead"\nquestion_timeout_sec = 60\n')

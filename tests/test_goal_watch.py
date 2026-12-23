@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import sqlite3
+import subprocess
+import sys
+import threading
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from pitloop import goal_watch
+import pitloop
+from pitloop import cli, goal_watch
 from pitloop.contracts import build_contract
 from pitloop.goal_watch import (
     LaunchRecord, PaneObservation, PlannerView, Snapshot, TaskView, WatchConfig, WatchMemo,
@@ -24,7 +30,8 @@ from pitloop.loop_engine import record_task_author
 from pitloop.loop_questions import answer_question, create_question
 from pitloop.schema import HerdrAgent
 from pitloop.state_machine import TaskStateMachine
-from tests._isolation import IsolatedTestCase
+from tests import test_loop_cli_e2e as e2e
+from tests._isolation import HERDR_SOCKET_VARS, LIVE_ADDRESS_VARS, IsolatedTestCase
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
 MILLION = 1_000_000
@@ -587,6 +594,285 @@ class PlannerPaneTests(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(self.observe(with_session, probe=probe).status, "unavailable")
+
+
+def turn_line(cwd: Path, message_id: str, *, tokens: int = MILLION) -> str:
+    """One assistant turn as the harness writes it to its JSONL log, stamped now."""
+    row = {
+        "type": "assistant", "sessionId": "s-live", "timestamp": iso(time.time()), "cwd": str(cwd),
+        "message": {"id": message_id, "model": "fixture-good", "usage": {"input_tokens": tokens}},
+    }
+    return json.dumps(row) + chr(10)
+
+
+def log_env(projects_dir: Path) -> dict[str, str]:
+    return {
+        "PITLOOP_CLAUDE_PROJECTS_DIR": str(projects_dir),
+        "PITLOOP_CODEX_SESSIONS_DIRS": "", "PITLOOP_GEMINI_DIRS": "",
+    }
+
+
+class WatchCliTests(LedgerCase):
+    """`pitloop goal watch` end to end through `cli.main`, on the wall clock."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = time.time()
+        self.sql("UPDATE goals SET created_at = ?", iso(self.now - 60))
+        self.sql("UPDATE task_events SET created_at = ?", iso(self.now))
+        self.logs = self.root / "claude-logs"
+        (self.logs / "session").mkdir(parents=True)
+        env = mock.patch.dict(os.environ, log_env(self.logs))
+        env.start()
+        self.addCleanup(env.stop)
+        self.memo = self.root / "memo" / "watch.json"
+
+    def run_watch(self, *argv: str, db: Path | None = None) -> tuple[int, str, str]:
+        argv = ("goal", "watch", *argv, "--db", str(db or self.db), "--state-out", str(self.state))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = cli.main(list(argv))
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
+
+    def poll(self, *argv: str) -> tuple[int, dict]:
+        """One poll of g1 as JSON."""
+        code, out, err = self.run_watch("g1", "--json", "--max-seconds", "0", *argv)
+        self.assertTrue(out.strip(), err)
+        payload = json.loads(out)
+        self.assertEqual((payload["exit_code"], payload["action"]), (code, code == 3), payload)
+        return code, payload
+
+    def test_quiet_exits_zero_and_action_exits_three(self) -> None:
+        code, payload = self.poll()
+        self.assertEqual((code, payload["reasons"], payload["goal_stopped"], payload["polls"]), (0, [], False, 1))
+        self.assertLessEqual(
+            {"agents_usd", "driver_usd", "unattributed_workspace_usd", "hours", "error", "memo"}, set(payload),
+        )
+        code, out, err = self.run_watch("g1", "--max-seconds", "0")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("QUIET goal g1 · agents $0.00 · driver $0.00"), out)
+
+        self.move("t1", "failed", time.time())
+        self.assertEqual(self.poll()[0], 3)
+        code, out, err = self.run_watch("g1")
+        self.assertEqual(code, 3, err)
+        self.assertTrue(out.startswith("ACTION goal g1 · "), out)
+        self.assertIn("  - failed for 0 min: t1", out)
+
+    def test_bad_input_and_bad_flags_exit_one(self) -> None:
+        missing = self.root / "missing.db"
+        for argv, message in (
+            (("nope",), "unknown goal: nope"),
+            (("g1", "--interval-sec", "0"), "interval_sec must be greater than 0"),
+            (("g1", "--interval-sec", "soon"), "invalid float value"),
+            (("g1", "--agents-cap-usd", "-1"), "agents_cap_usd"),
+            (("g1", "--start", "yesterday"), "start is not a timestamp"),
+            (("g1", "--no-such-flag"), "unrecognized arguments: --no-such-flag"),
+            ((), "goal_id"),
+        ):
+            with self.subTest(argv=argv):
+                code, _out, err = self.run_watch(*argv)
+                self.assertEqual(code, 1, err)
+                self.assertIn(message, err)
+        code, _out, err = self.run_watch("g1", db=missing)
+        self.assertEqual(code, 1, err)
+        self.assertFalse(missing.exists(), "a wrong --db must not create a ledger")
+        code, out, _err = self.run_watch("nope", "--json")
+        self.assertEqual((code, json.loads(out)["action"], json.loads(out)["error"]), (1, False, "unknown goal: nope"))
+
+    def test_memo_file_keeps_once_only_alerts_across_runs(self) -> None:
+        self.add_task("t2", state="running")
+        self.sql("UPDATE task_events SET created_at = ?", iso(self.now))
+        unit = _weighted_cost_usd("fixture-good", MILLION, 0, 0, 0)
+        self.contract(limits={"agents_cap_usd": unit / 0.9})
+        self.turn("linked", task_id="t1", ts=self.now)
+        memo = ("--memo-file", str(self.memo))
+
+        code, payload = self.poll(*memo)
+        self.assertEqual(code, 3, payload)
+        self.assertTrue(payload["reasons"][0].startswith("80% "), payload)
+        self.assertEqual(json.loads(self.memo.read_text(encoding="utf-8"))["goal_id"], "g1")
+        self.assertEqual(self.poll(*memo)[0], 0)
+        self.assertEqual(self.poll()[0], 3, "without the memo the warning fires again")
+
+        with self.machine() as machine:
+            machine.mark_task_goal_merged("demo", "t2")
+        code, payload = self.poll(*memo)
+        self.assertEqual((code, payload["reasons"]), (3, ["merged: t2"]))
+        self.assertEqual(self.poll(*memo)[0], 0)
+        self.assertEqual([path.name for path in self.memo.parent.iterdir()], [self.memo.name])
+
+    def test_unusable_memo_file_is_refused_and_left_alone(self) -> None:
+        self.memo.parent.mkdir()
+        for text in ("not json", '{"harnesses": {}}', '["g1"]', '{"goal_id": "g1", "merged": 5}',
+                     '{"goal_id": "g1", "reported": [{}]}'):
+            with self.subTest(text=text):
+                self.memo.write_text(text, encoding="utf-8")
+                code, payload = self.poll("--memo-file", str(self.memo))
+                self.assertEqual(code, 1, payload)
+                self.assertIn("memo file", payload["error"])
+                self.assertEqual(self.memo.read_text(encoding="utf-8"), text)
+        self.memo.write_text("", encoding="utf-8")  # mktemp leaves an empty file
+        self.assertEqual(self.poll("--memo-file", str(self.memo))[0], 0)
+        saved = self.memo.read_text(encoding="utf-8")
+        code, _out, err = self.run_watch("nope", "--memo-file", str(self.memo))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(self.memo.read_text(encoding="utf-8"), saved, "a refused run keeps the memo")
+
+    def test_a_memo_that_cannot_be_saved_never_hides_an_alert(self) -> None:
+        with mock.patch.object(cli, "_save_watch_memo", side_effect=PermissionError("read-only")):
+            code, payload = self.poll("--memo-file", str(self.memo))
+            self.assertEqual(code, 1, payload)
+            self.assertIn("cannot save the memo file", payload["error"])
+            self.move("t1", "failed", time.time())
+            code, payload = self.poll("--memo-file", str(self.memo))
+            self.assertEqual(code, 3, payload)
+            self.assertIn("cannot save the memo file", payload["error"])
+
+    def test_subset_sync_sees_a_newly_appended_turn(self) -> None:
+        unit = _weighted_cost_usd("fixture-good", MILLION, 0, 0, 0)
+        worktree = self.root / "demo" / ".claude" / "worktrees" / "t1"
+        log = self.logs / "session" / "s-live.jsonl"
+        log.write_text(turn_line(worktree, "m1"), encoding="utf-8")
+        cap = ("--agents-cap-usd", repr(2 * unit))
+        with mock.patch.object(goal_watch, "sync_token_logs", wraps=goal_watch.sync_token_logs) as sync:
+            code, payload = self.poll(*cap)
+            self.assertEqual((code, payload["agents_usd"]), (0, round(unit, 6)), payload)
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(turn_line(worktree, "m2"))
+            code, payload = self.poll(*cap)
+        self.assertEqual((code, payload["agents_usd"], payload["goal_stopped"]), (3, round(2 * unit, 6), True), payload)
+        self.assertEqual(sync.call_args.kwargs, {"max_age_days": 1.0, "is_subset_sync": True, "profile": None})
+
+    def test_pending_question_suppresses_needs_you_until_it_expires(self) -> None:
+        self.move("t1", "needs_you", self.now - 700)
+        self.ask("q1", expires=self.now + 1800)
+        code, payload = self.poll()
+        self.assertEqual((code, payload["reasons"]), (0, []))
+        self.sql("UPDATE loop_questions SET expires_at = ?", iso(self.now - 1))
+        code, payload = self.poll()
+        self.assertEqual((code, payload["reasons"]), (3, ["needs_you for 11 min: t1"]))
+
+    def test_disallowed_reviewer_or_worker_exits_three(self) -> None:
+        self.contract(reviewers=ALLOW_REVIEWERS, executors=ALLOW_EXECUTORS)
+        self.review("claude", "fixture-good")
+        self.author("codex", "fixture-good")
+        self.assertEqual(self.poll()[0], 0)
+        for label, add in (("REVIEW", lambda: self.review("codex", "fixture-good")),
+                           ("WORKER", lambda: self.author("claude", "fixture-good"))):
+            with self.subTest(label):
+                add()
+                code, payload = self.poll()
+                self.assertEqual(code, 3, payload)
+                self.assertTrue(any(r.startswith(f"WRONG {label} MODEL t1") for r in payload["reasons"]), payload)
+
+    def test_every_flag_reaches_the_watch(self) -> None:
+        config_path = self.root / "flags.json"
+        config_path.write_text(json.dumps({"harnesses": {"fixture": {
+            "family": "fixture-labs", "executable": sys.executable, "default_model": "fixture-model",
+            "argv_template": ["{worktree}"], "model_provider": "anthropic",
+        }}}), encoding="utf-8")
+        seen: list[dict] = []
+
+        def fake(goal_id, **kwargs):
+            seen.append(kwargs)
+            return goal_watch.WatchResult(goal_id, 0)
+
+        with mock.patch.object(cli, "run_goal_watch", side_effect=fake), \
+                mock.patch.object(cli, "get_active_workspace_profile", return_value="fixture-profile"):
+            self.assertEqual(self.run_watch("g1", "--config-path", str(config_path))[0], 0)
+            code, _out, err = self.run_watch(
+                "g1", "--config-path", str(config_path), "--interval-sec", "5", "--max-seconds", "9",
+                "--sync-interval-sec", "7", "--agents-cap-usd", "1.5", "--driver-cap-usd", "2.5",
+                "--wall-clock-hours", "3.5", "--agent-session", "a1", "--agent-session", "a2",
+                "--driver-session", "d1", "--start", "2026-01-01T00:00:00Z", "--planner-pane", "w1:p1",
+                "--planner-session", "main",
+            )
+            self.assertEqual(code, 0, err)
+        defaults, full = (call["config"] for call in seen)
+        self.assertEqual(set(defaults.custom_harnesses), {"fixture"})
+        self.assertEqual(
+            defaults, WatchConfig(profile="fixture-profile", custom_harnesses=defaults.custom_harnesses),
+        )
+        self.assertEqual(full, WatchConfig(
+            interval_sec=5.0, max_seconds=9.0, sync_interval_sec=7.0, agents_cap_usd=1.5, driver_cap_usd=2.5,
+            wall_clock_hours=3.5, agent_session_ids=("a1", "a2"), driver_session_ids=("d1",),
+            start="2026-01-01T00:00:00Z", planner_pane="w1:p1", planner_session="main",
+            profile="fixture-profile", custom_harnesses=full.custom_harnesses,
+        ))
+        self.assertEqual((seen[1]["db_path"], seen[1]["state_path"]), (self.db, self.state))
+
+
+class LiveGoalWatchTests(e2e.GoalContractCliBase):
+    """A real unattended loop with a real worker process, watched by a real `goal watch` process."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.logs = self.root / "claude-logs"
+        (self.logs / "session").mkdir(parents=True)
+        env = mock.patch.dict(os.environ, {
+            **log_env(self.logs), "PYTHONPATH": str(Path(pitloop.__file__).resolve().parents[1]),
+        })
+        env.start()
+        self.addCleanup(env.stop)  # restores the whole environment, popped names included
+        for name in (*LIVE_ADDRESS_VARS, *HERDR_SOCKET_VARS):
+            os.environ.pop(name, None)
+
+    def test_cap_breach_halts_the_live_worker_and_finalizes_the_run(self) -> None:
+        self.contract(extra="agents_cap_usd = 1\n")
+        self.scenario({"t1": [{"sleep": 120, "stdout": e2e.ZERO}]})
+        self.register()
+        tokens = 10 * MILLION
+        spent = _weighted_cost_usd("fixture-good", tokens, 0, 0, 0)
+        self.assertGreaterEqual(spent, 1.0)
+        watched: list[subprocess.CompletedProcess] = []
+
+        def watch_once_the_worker_runs() -> None:
+            deadline = time.monotonic() + 60
+            while not self.calls("t1") and time.monotonic() < deadline:
+                time.sleep(0.05)
+            worktree = self.repo / ".claude" / "worktrees" / "t1"
+            (self.logs / "session" / "s-live.jsonl").write_text(
+                turn_line(worktree, "m1", tokens=tokens), encoding="utf-8",
+            )
+            watched.append(subprocess.run(
+                [sys.executable, "-B", "-m", "pitloop.cli", "goal", "watch", "e2e", "--json",
+                 "--interval-sec", "0.2", "--max-seconds", "30",
+                 "--db", str(self.db), "--state-out", str(self.state)],
+                capture_output=True, text=True, timeout=60,
+            ))
+
+        watcher = threading.Thread(target=watch_once_the_worker_runs)
+        started = time.monotonic()
+        watcher.start()
+        code, payload, out, err = self.start()
+        elapsed = time.monotonic() - started
+        watcher.join()
+
+        self.assertTrue(watched, "goal watch never ran")
+        self.assertEqual(watched[0].returncode, 3, watched[0].stdout + watched[0].stderr)
+        report = json.loads(watched[0].stdout)
+        self.assertEqual((report["action"], report["goal_stopped"]), (True, True), report)
+        self.assertEqual(report["agents_usd"], round(spent, 6), report)
+        self.assertTrue(report["reasons"][0].startswith("CAP agents $"), report)
+
+        self.assertLess(elapsed, 60, "the live worker must not run to its end")
+        self.assertEqual(code, 1, err + out)
+        self.assertEqual(payload["status"], "stopped_goal", payload)
+        (call,) = self.calls("t1")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(call["pid"], 0)  # signal 0 only asks whether the worker is still there
+        ((status, ended_at),) = self.sql("SELECT status, ended_at FROM loop_runs")
+        self.assertEqual(status, "stopped_goal")
+        self.assertTrue(ended_at)
+        self.assertEqual(self.sql("SELECT * FROM loop_wave_leases"), [])
+        self.assertEqual(
+            self.sql("SELECT state, stopped_by FROM goal_execution_controls WHERE goal_id = 'e2e'"),
+            [("stopped", "goal-watch")],
+        )
 
 
 if __name__ == "__main__":
