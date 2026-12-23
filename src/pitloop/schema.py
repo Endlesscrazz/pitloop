@@ -1835,9 +1835,65 @@ CREATE TABLE IF NOT EXISTS planner_delivery_actions (
     UNIQUE (profile, project, logical_request_key)
 );
 """
+
+# Unattended loop restart state. Additive sidecars; loop_engine._ensure_tables also creates them,
+# because run_unattended_loop can be called on a connection TaskStateMachine never opened.
+# is_repair is 0/1 and loop_task_authors is append-only: both rules are enforced in Python.
+LOOP_RESTART_DDL = """
+CREATE TABLE IF NOT EXISTS loop_wave_leases (
+    repo_root TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    pid_started_at TEXT,
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    PRIMARY KEY (repo_root, wave_branch)
+);
+CREATE TABLE IF NOT EXISTS loop_wave_bases (
+    repo_root TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo_root, wave_branch)
+);
+CREATE TABLE IF NOT EXISTS loop_task_merges (
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    candidate_sha TEXT,
+    merge_commit_sha TEXT NOT NULL,
+    base_sha TEXT,
+    task_spec_sha256 TEXT NOT NULL,
+    is_repair INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL,
+    merged_at TEXT NOT NULL,
+    PRIMARY KEY (project, repo_root, goal_id, wave_branch, task_id)
+);
+CREATE TABLE IF NOT EXISTS loop_task_authors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    round_num INTEGER NOT NULL,
+    harness TEXT NOT NULL,
+    resolved_model TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_loop_task_authors_scope
+    ON loop_task_authors(project, repo_root, goal_id, wave_branch, task_id);
+"""
 SQLITE_DDL += (
     TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
-    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL
+    + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL + LOOP_RESTART_DDL
 )
 # The same script without the PRAGMAs, which SQLite refuses inside a transaction.
 LEDGER_TABLES_DDL = SQLITE_DDL.removeprefix(LEDGER_PRAGMAS)

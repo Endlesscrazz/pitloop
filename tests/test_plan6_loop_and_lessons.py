@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from ocx.lessons import (
     LESSON_KINDS,
@@ -34,14 +37,17 @@ from ocx.loop_engine import (
     EnvelopeValidationError,
     GoalEnvelope,
     LoopTaskSpec,
+    acquire_wave_lease,
     classify_failure,
     compute_hook_set_hash,
+    compute_task_spec_sha256,
     create_loop_run,
     get_loop_run,
     is_autonomous_action_allowed,
     list_loop_runs,
     load_goal_envelope_toml,
     normalize_error_signature,
+    process_started_at,
     run_unattended_loop,
     stop_loop_run,
     validate_goal_envelope,
@@ -1379,6 +1385,224 @@ class Plan6ReviewRegressionTests(unittest.TestCase):
             )
             with self.assertRaises(EnvelopeValidationError):
                 load_goal_envelope_toml(bad_bool_hours, base_sha="a" * 40, hook_set_hash="h" * 64)
+
+
+class RestartEngineTests(unittest.TestCase):
+    """Leases, receipts, and author rows for direct run_unattended_loop callers on real git repos."""
+
+    WAVE = "wave/demo-goal"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = sqlite3.Row
+        self.repo = self.make_repo("one")
+        self.launched: list[str] = []
+
+    def make_repo(self, parent: str) -> Path:
+        repo = self.root / parent / "app"
+        repo.mkdir(parents=True)
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test")
+        _git(repo, "commit", "-q", "--allow-empty", "-m", parent)
+        return repo
+
+    def envelope(self, repo: Path | None = None, *tasks: LoopTaskSpec, **changes) -> GoalEnvelope:
+        repo = repo or self.repo
+        values = {**_make_envelope(tasks or (_make_task(tier=1),)).__dict__, "repo_root": str(repo),
+                  "base_sha": _git(repo, "rev-parse", "HEAD"), "project": "app", **changes}
+        return GoalEnvelope(**values)
+
+    def commit_on_wave(self, repo: Path, name: str) -> dict[str, str]:
+        """Merge an empty candidate commit onto the wave branch without touching the checkout."""
+        base = _git(repo, "rev-parse", "HEAD")
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        listed = _git(repo, "for-each-ref", "--format=%(objectname)", f"refs/heads/{self.WAVE}")
+        candidate = _git(repo, "commit-tree", tree, "-p", base, "-m", f"candidate {name}")
+        merge = _git(repo, "commit-tree", tree, "-p", listed or base, "-p", candidate, "-m", f"merge {name}")
+        _git(repo, "update-ref", f"refs/heads/{self.WAVE}", merge)
+        return {"candidate_sha": candidate, "merge_commit_sha": merge, "base_sha": base}
+
+    def run_loop(self, envelope: GoalEnvelope, **overrides) -> dict:
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            self.launched.append(task.task_id)
+            return {"exit_code": 0, "tree_hash": f"t{len(self.launched)}", "cost_usd": 0.0}
+
+        def merge(task: LoopTaskSpec, branch: str) -> tuple:
+            return True, "merged", self.commit_on_wave(Path(envelope.repo_root), task.task_id)
+
+        options = {"worker_fn": worker, "verify_fn": lambda task: {"passed": True},
+                   "critic_fn": _approve_critic, "merge_fn": merge, **overrides}
+        return run_unattended_loop(self.conn, envelope, **options)
+
+    def hold_lease(self, *, pid: int | None = None, started: str | None = None, **changes) -> None:
+        """Another run's lease; by default its owner is this live process."""
+        create_loop_run(self.conn, self.envelope())  # creates the tables
+        values = {"run_id": "other-run", "goal_id": "other-goal", "repo_root": str(self.repo),
+                  "wave_branch": self.WAVE, "now_iso": "2000-01-01T00:00:00Z", **changes}
+        self.assertIsNone(acquire_wave_lease(self.conn, **values))
+        if pid is not None or started is not None:
+            self.conn.execute(
+                "UPDATE loop_wave_leases SET pid = COALESCE(?, pid), pid_started_at = COALESCE(?, pid_started_at)",
+                (pid, started),
+            )
+            self.conn.commit()
+
+    def dead_pid(self) -> int:
+        proc = subprocess.Popen([sys.executable, "-c", ""])
+        proc.wait()
+        return proc.pid
+
+    def assert_blocked(self) -> None:
+        report = self.run_loop(self.envelope())
+        self.assertEqual(report["status"], "blocked_wave_lease", report)
+        self.assertIn("other-run (goal other-goal", report["stop_reason"])
+        self.assertEqual(self.launched, [])
+        self.assertTrue(get_loop_run(self.conn, report["run_id"])["ended_at"])
+        self.assertEqual([row["run_id"] for row in self.conn.execute("SELECT run_id FROM loop_wave_leases")],
+                         ["other-run"])
+
+    def test_restart_skips_merged_tasks_and_releases_the_lease(self) -> None:
+        first = self.run_loop(self.envelope())
+        again = self.run_loop(self.envelope())
+        self.assertEqual((first["status"], again["status"]), ("completed", "completed"))
+        self.assertEqual(again["merged_tasks"], ["t1"])
+        self.assertEqual(self.launched, ["t1"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM loop_wave_leases").fetchone()[0], 0)
+
+    def test_legacy_two_tuple_merge_completes_without_a_receipt(self) -> None:
+        report = self.run_loop(self.envelope(), merge_fn=lambda task, branch: (True, "merged"))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM loop_task_merges").fetchone()[0], 0)
+
+    def test_goals_on_one_wave_are_blocked_however_old_the_heartbeat(self) -> None:
+        self.hold_lease()  # a live owner whose heartbeat is decades old
+        self.assert_blocked()
+
+    def test_unverifiable_owner_is_never_reclaimed(self) -> None:
+        self.hold_lease(started="ps:some other start")
+        with patch("ocx.loop_engine.process_started_at", return_value=None):
+            self.assert_blocked()
+        with patch("ocx.loop_engine.os.kill", side_effect=PermissionError("not permitted")):
+            self.assert_blocked()
+
+    def test_dead_owner_is_reclaimed_and_its_questions_expire(self) -> None:
+        self.hold_lease(pid=self.dead_pid())
+        self.conn.execute("CREATE TABLE loop_questions (run_id TEXT, status TEXT)")
+        self.conn.executemany("INSERT INTO loop_questions VALUES (?, ?)", [
+            ("other-run", "pending"), ("other-run", "answered"), ("live-run", "pending"),
+        ])
+        self.conn.commit()
+        self.assertEqual(self.run_loop(self.envelope())["status"], "completed")
+        self.assertEqual([tuple(row) for row in self.conn.execute("SELECT run_id, status FROM loop_questions")],
+                         [("other-run", "expired"), ("other-run", "answered"), ("live-run", "pending")])
+
+    def test_reused_pid_is_reclaimed_without_a_questions_table(self) -> None:
+        self.hold_lease(started="ps:some other start")  # this PID is alive, but it is another process
+        self.assertEqual(self.run_loop(self.envelope())["status"], "completed")
+
+    def test_process_start_time_is_stable_and_parses_linux_stat(self) -> None:
+        own = process_started_at(os.getpid())
+        self.assertTrue(own)
+        with patch.dict(os.environ, {"TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"}):
+            self.assertEqual(process_started_at(os.getpid()), own)
+        self.assertIsNone(process_started_at(self.dead_pid()))
+        fields = " ".join(str(number) for number in range(4, 30))
+        with patch("ocx.loop_engine.sys.platform", "linux"), \
+                patch("ocx.loop_engine.Path.read_text", return_value=f"7 (odd) name (x) S {fields}"):
+            self.assertEqual(process_started_at(7), "proc:22")
+
+    def test_repos_with_the_same_name_do_not_collide(self) -> None:
+        twin = self.make_repo("two")
+        self.assertEqual(self.run_loop(self.envelope())["status"], "completed")
+        self.hold_lease()
+        report = self.run_loop(self.envelope(twin))  # same project, goal, wave, and task IDs
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual(self.launched, ["t1", "t1"])
+        rows = self.conn.execute("SELECT repo_root, merge_commit_sha FROM loop_task_merges").fetchall()
+        self.assertEqual({row["repo_root"]: row["merge_commit_sha"] for row in rows},
+                         {str(repo): _git(repo, "rev-parse", self.WAVE) for repo in (self.repo, twin)})
+
+    def test_wave_merge_decision_off_the_wave_branch_is_ignored(self) -> None:
+        create_loop_run(self.conn, self.envelope())
+        orphan = _git(self.repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "elsewhere")
+        self.conn.execute(
+            "INSERT INTO decisions (ts, actor, tier, category, project, task_id, summary, undo_cmd) "
+            "VALUES ('now', 'a', 'tier_b', 'wave_merge', 'app', 't1', 's', ?)", (f"git revert {orphan}",),
+        )
+        self.conn.commit()
+        self.assertEqual(self.run_loop(self.envelope())["status"], "completed")
+        self.assertEqual(self.launched, ["t1"])
+
+    def test_merged_repair_row_does_not_break_completion(self) -> None:
+        create_loop_run(self.conn, self.envelope())
+        commits = self.commit_on_wave(self.repo, "repair")
+        self.conn.execute(
+            "INSERT INTO loop_task_merges VALUES ('app', ?, 'demo-goal', ?, 'goal-repair-1', ?, ?, ?, 'spec', 1, "
+            "'old-run', '2026-12-01T00:00:00Z')",
+            (str(self.repo), self.WAVE, commits["candidate_sha"], commits["merge_commit_sha"], commits["base_sha"]),
+        )
+        self.conn.commit()
+        tasks = (_make_task(tier=1), _make_task("t2", allowed_paths=("src/b.py",), tier=1))
+        # One repair plus one of two tasks is not "all tasks", although both counts are two.
+        partial = self.run_loop(self.envelope(None, *tasks), verify_fn=lambda t: {"passed": t.task_id == "t1"})
+        self.assertEqual(partial["status"], "completed_with_parked", partial)
+        for _restart in range(2):
+            report = self.run_loop(self.envelope(None, *tasks))
+            self.assertEqual(report["status"], "completed", report)
+            self.assertEqual(sorted(report["merged_tasks"]), ["goal-repair-1", "t1", "t2"])
+
+        # Once the repair ledger exists, a receipt it does not know fails integrity.
+        self.conn.execute("CREATE TABLE loop_goal_repairs (project TEXT, repo_root TEXT, goal_id TEXT, "
+                          "wave_branch TEXT, repair_task_id TEXT, spec_sha256 TEXT)")
+        self.conn.commit()
+        launched = len(self.launched)
+        report = self.run_loop(self.envelope(None, *tasks))
+        self.assertEqual(report["status"], "failed_wave_integrity")
+        self.assertIn("goal-repair-1", report["stop_reason"])
+        self.conn.execute("INSERT INTO loop_goal_repairs VALUES ('app', ?, 'demo-goal', ?, 'goal-repair-1', 'spec')",
+                          (str(self.repo), self.WAVE))
+        self.conn.commit()
+        self.assertEqual(self.run_loop(self.envelope(None, *tasks))["status"], "completed")
+        self.assertEqual(len(self.launched), launched)
+
+    def test_direct_callers_log_every_failover_author_before_the_worker(self) -> None:
+        seen: list[list[tuple[str, str]]] = []
+
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            seen.append([tuple(row) for row in self.conn.execute(
+                "SELECT harness, provider FROM loop_task_authors ORDER BY id")])
+            if len(seen) == 1:
+                return {"exit_code": 1, "stderr": "429 rate limit exceeded", "cost_usd": 0.0}
+            return {"exit_code": 0, "tree_hash": "t", "cost_usd": 0.0}
+
+        task = LoopTaskSpec("t1", "Do work", ("src/a.py",), "true", tier=1, executor="unregistered-tool")
+        report = self.run_loop(self.envelope(None, task, failover_executors=("claude",)), worker_fn=worker)
+        self.assertEqual(report["status"], "completed", report)
+        first = ("unregistered-tool", "unknown")
+        self.assertEqual(seen, [[first], [first, ("claude", "anthropic")]])
+
+    def test_task_spec_hash_covers_the_contract_and_ignores_path_order(self) -> None:
+        task = _make_task(allowed_paths=("a", "b"))
+        same = _make_task(allowed_paths=("b", "a"), depends_on=("t0",))
+        self.assertEqual(compute_task_spec_sha256(task), compute_task_spec_sha256(same))
+        for change in ({"goal": "x"}, {"allowed_paths": ("a",)}, {"acceptance_cmd": "x"}, {"tier": 3}):
+            self.assertNotEqual(compute_task_spec_sha256(task),
+                                compute_task_spec_sha256(_make_task(**{"allowed_paths": ("a", "b"), **change})))
+
+    def test_restart_tables_are_added_to_an_older_database(self) -> None:
+        with contextlib.closing(_make_db()) as old:
+            names = ("loop_wave_leases", "loop_wave_bases", "loop_task_merges", "loop_task_authors")
+            for name in names:
+                old.execute(f"DROP TABLE {name}")
+            old.commit()
+            list_loop_runs(old)
+            present = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertLessEqual(set(names), present)
 
 
 if __name__ == "__main__":

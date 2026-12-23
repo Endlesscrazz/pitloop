@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+import functools
 import hashlib
 import inspect
 import json
@@ -17,6 +18,7 @@ import posixpath
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import tomllib
@@ -33,7 +35,7 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .schema import (
-    LEDGER_TABLES_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
+    LEDGER_TABLES_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
     execute_ddl_script, schema_is_current,
 )
 
@@ -260,12 +262,14 @@ def _loop_tables_present(conn: sqlite3.Connection) -> bool:
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     nested = conn.in_transaction
-    if (_loop_tables_present(conn) and schema_is_current(conn, _FAILOVER_TABLE_DDL)
+    if (_loop_tables_present(conn)
+            and schema_is_current(conn, f"{_FAILOVER_TABLE_DDL};{LOOP_RESTART_DDL}")
             and {name for name, _ in _LOOP_RUN_COLUMNS} <= _loop_run_columns(conn)):
         assert_database_not_retired(conn)
         return
     with ddl_transaction(conn):
         _ensure_failover_table(conn)
+        execute_ddl_script(conn, LOOP_RESTART_DDL)
         _ensure_loop_run_columns(conn)
         if nested or _loop_tables_present(conn):
             return
@@ -408,8 +412,6 @@ def snapshot_worktree_hook_baseline(
     A task worktree is cut from this base, so any other content in a worktree is a hook
     change made during the run.
     """
-    import subprocess
-
     baseline: list[tuple[str, str]] = []
     for rel in sorted(set(rel_paths)):
         res = subprocess.run(
@@ -1603,17 +1605,22 @@ class CircuitBreakerTracker:
         return rows
 
 
+def new_loop_run_id(goal_id: str) -> str:
+    return f"loop-{goal_id}-{uuid.uuid4().hex[:8]}"
+
+
 def create_loop_run(
     conn: sqlite3.Connection,
     envelope: GoalEnvelope,
     *,
     now_iso: str | None = None,
+    run_id: str | None = None,
 ) -> str:
     """Validate envelope fail-closed and persist an immutable loop_runs row."""
     _ensure_tables(conn)
     validate_goal_envelope(envelope)
     ts = now_iso if now_iso is not None else _now_iso()
-    run_id = f"loop-{envelope.goal_id}-{uuid.uuid4().hex[:8]}"
+    run_id = run_id or new_loop_run_id(envelope.goal_id)
     # The resolved runtime is durable before any worker launches, even if one crashes early.
     envelope_json = json.dumps(
         {**envelope.to_dict(), "runtime": resolve_loop_runtime(envelope.isolation)}, sort_keys=True,
@@ -1756,6 +1763,392 @@ def _update_loop_progress(
             )
 
 
+def goal_control_problem(conn: sqlite3.Connection, goal_id: str) -> tuple[str, str] | None:
+    """(code, detail) when `pitloop goal stop` holds this goal, or its control is unreadable.
+
+    Read by goal ID, so it also covers a loop whose tasks are not linked yet. Only a database
+    without the control table reads as never stopped; any other failure is reported (fail closed).
+    """
+    try:
+        row = conn.execute(
+            "SELECT state, control_version FROM goal_execution_controls WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+    except sqlite3.Error as error:
+        if str(error).startswith("no such table: goal_execution_controls"):
+            return None
+        return "goal_control_unreadable", f"goal_execution_controls: {type(error).__name__}: {error}"
+    if row is None or row[0] != "stopped":
+        return None
+    return "goal_stopped", (
+        f"goal {goal_id} is stopped (control version {row[1]}); run 'pitloop goal resume' first"
+    )
+
+
+def _loop_repo_key(repo_root: Path | str) -> str:
+    """The canonical repo_root every loop restart table is keyed by."""
+    return str(Path(repo_root).expanduser().resolve())
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+    ).fetchone() is not None
+
+
+def _repo_git(repo_root: str, *args: str) -> str | None:
+    """Stripped stdout of a read-only git command, or None when it fails or cannot run."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_root, *args], capture_output=True, text=True, timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def _is_ancestor(repo_root: str, sha: str, descendant: str) -> bool:
+    return _repo_git(repo_root, "merge-base", "--is-ancestor", sha, descendant) is not None
+
+
+# --- wave lease: one live run per (repo_root, wave_branch) ---
+
+_PID_LOOKUP_TIMEOUT_SEC = 2.0
+
+
+def process_started_at(pid: int) -> str | None:
+    """A stable start-time token for a live PID, or None when it cannot be read.
+
+    Linux reads /proc/<pid>/stat field 22; other POSIX systems ask `ps`. The `ps` text is pinned
+    to the C locale and UTC, so a different shell environment never looks like a different process.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        # comm (field 2) may hold spaces and parentheses: field 3 starts after the LAST ")".
+        fields = raw[raw.rfind(")") + 1:].split()
+        return f"proc:{fields[19]}" if len(fields) > 19 and fields[19].isdigit() else None
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+            timeout=_PID_LOOKUP_TIMEOUT_SEC, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = " ".join(res.stdout.split())
+    return f"ps:{text}" if res.returncode == 0 and text else None
+
+
+def _process_proven_dead(pid: Any, pid_started_at: Any) -> bool:
+    """True only on proof: the PID is gone, or it now belongs to a process with another start time.
+
+    A permission error, an unreadable start time, or a malformed record is never proof.
+    """
+    if os.name != "posix" or type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    current = process_started_at(pid)
+    return bool(current and pid_started_at and current != pid_started_at)
+
+
+def acquire_wave_lease(
+    conn: sqlite3.Connection, *, run_id: str, goal_id: str, repo_root: str, wave_branch: str, now_iso: str,
+) -> str | None:
+    """Take the lease on (repo_root, wave_branch); None on success, else why it is refused.
+
+    A lease is reclaimed only when its owner process is proven dead. Heartbeat age never counts:
+    a blocking critic call can hold the heartbeat still for a long time.
+    """
+    pid = os.getpid()
+    pid_started_at = process_started_at(pid)
+    key = (repo_root, wave_branch)
+    for _attempt in range(3):
+        with _write_tx(conn):
+            conn.execute(
+                "INSERT INTO loop_wave_leases (repo_root, wave_branch, run_id, goal_id, pid, "
+                "pid_started_at, started_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(repo_root, wave_branch) DO NOTHING",
+                (*key, run_id, goal_id, pid, pid_started_at, now_iso, now_iso),
+            )
+            owner = conn.execute(
+                "SELECT run_id, goal_id, pid, pid_started_at, heartbeat_at FROM loop_wave_leases "
+                "WHERE repo_root = ? AND wave_branch = ?", key,
+            ).fetchone()
+        if owner[0] == run_id:
+            return None
+        # Checked outside the write lock: the lookup can wait on `ps`.
+        if not _process_proven_dead(owner[2], owner[3]):
+            return (
+                f"wave_lease_held: {wave_branch} is driven by run {owner[0]} (goal {owner[1]}, "
+                f"pid {owner[2]}, last heartbeat {owner[4]}); wait for it or stop it first"
+            )
+        with _write_tx(conn):
+            # Compare-and-delete: another run may have reclaimed the lease in the meantime.
+            reclaimed = conn.execute(
+                "DELETE FROM loop_wave_leases WHERE repo_root = ? AND wave_branch = ? "
+                "AND run_id = ? AND pid = ? AND pid_started_at IS ?",
+                (*key, owner[0], owner[2], owner[3]),
+            ).rowcount
+            if reclaimed and _has_table(conn, "loop_questions"):
+                conn.execute(
+                    "UPDATE loop_questions SET status = 'expired' WHERE run_id = ? AND status = 'pending'",
+                    (owner[0],),
+                )
+    return f"wave_lease_contended: other runs keep taking {wave_branch}; try again"
+
+
+def _refresh_wave_lease(conn: sqlite3.Connection, run_id: str, now_iso: str) -> bool:
+    """Move the heartbeat; False when this run no longer owns a lease."""
+    with _write_tx(conn):
+        return conn.execute(
+            "UPDATE loop_wave_leases SET heartbeat_at = ? WHERE run_id = ?", (now_iso, run_id),
+        ).rowcount > 0
+
+
+def _releases_wave_lease(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Fix the run ID up front and drop that run's lease however the loop ends."""
+
+    @functools.wraps(fn)
+    def wrapper(
+        conn: sqlite3.Connection, envelope: GoalEnvelope, *, run_id: str | None = None, **options: Any,
+    ) -> dict[str, Any]:
+        run_id = run_id or new_loop_run_id(envelope.goal_id)
+        try:
+            return fn(conn, envelope, run_id=run_id, **options)
+        finally:
+            try:
+                if _has_table(conn, "loop_wave_leases"):
+                    with _write_tx(conn):
+                        conn.execute("DELETE FROM loop_wave_leases WHERE run_id = ?", (run_id,))
+            except sqlite3.Error as error:  # never mask the loop's own result or exception
+                print(f"pitloop: could not release the wave lease of {run_id}: {error}", file=sys.stderr)
+
+    return wrapper
+
+
+# --- stable wave base ---
+
+
+def load_wave_base(conn: sqlite3.Connection, repo_root: Path | str, wave_branch: str) -> str | None:
+    """The base this wave branch was first cut from, while the branch still contains it."""
+    if not _has_table(conn, "loop_wave_bases"):
+        return None
+    repo_key = _loop_repo_key(repo_root)
+    row = conn.execute(
+        "SELECT base_sha FROM loop_wave_bases WHERE repo_root = ? AND wave_branch = ?", (repo_key, wave_branch),
+    ).fetchone()
+    if row is None or not _is_ancestor(repo_key, str(row[0]), f"refs/heads/{wave_branch}"):
+        return None  # no such wave branch (yet), or it was recreated from somewhere else
+    return str(row[0])
+
+
+def _record_wave_base(conn: sqlite3.Connection, envelope: GoalEnvelope, repo_key: str, now_iso: str) -> None:
+    """Pin the envelope base for a new wave; an existing wave keeps the base it already has."""
+    if load_wave_base(conn, repo_key, envelope.wave_branch) is not None:
+        return
+    wave_ref = f"refs/heads/{envelope.wave_branch}"
+    if (
+        _repo_git(repo_key, "rev-parse", "--verify", "--quiet", wave_ref) is not None
+        and not _is_ancestor(repo_key, envelope.base_sha, wave_ref)
+    ):
+        return  # an older wave whose real base is unknown: never pin a wrong one
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_wave_bases (repo_root, wave_branch, base_sha, goal_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo_root, wave_branch) DO UPDATE SET "
+            "base_sha = excluded.base_sha, goal_id = excluded.goal_id, created_at = excluded.created_at",
+            (repo_key, envelope.wave_branch, envelope.base_sha, envelope.goal_id, now_iso),
+        )
+
+
+# --- merge receipts and author log ---
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def compute_task_spec_sha256(task: Any) -> str:
+    """Canonical hash of a task contract: an envelope task and its stored row hash the same.
+
+    Path order and surrounding whitespace never count, matching the loop's contract check.
+    """
+    payload = [
+        str(task.task_id).strip(), (task.goal or "").strip(), sorted(str(p) for p in task.allowed_paths),
+        (task.acceptance_cmd or "").strip(), int(task.tier),
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def record_task_author(
+    conn: sqlite3.Connection, *, run_id: str, project: str, repo_root: Path | str, goal_id: str,
+    wave_branch: str, task_id: str, round_num: int, harness: str, model: str | None,
+    custom: Mapping[str, Any] | None = None, now_iso: str | None = None,
+) -> None:
+    """Append one author row; call it right BEFORE every worker spawn.
+
+    The provider is "unknown" whenever the harness and model prove no vendor.
+    """
+    from .harnesses import resolve_model_provider
+
+    resolved_model = (model or "").strip() or "auto"
+    provider, _evidence = resolve_model_provider(harness, resolved_model, custom=custom, role="worker")
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_task_authors (run_id, project, repo_root, goal_id, wave_branch, task_id, "
+            "round_num, harness, resolved_model, provider, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, project, _loop_repo_key(repo_root), goal_id, wave_branch, task_id, int(round_num),
+             harness, resolved_model, provider or "unknown", now_iso or _now_iso()),
+        )
+
+
+def _normalize_merge_result(result: Any) -> tuple[bool, str, dict[str, Any]]:
+    """Accept a legacy (ok, message) or an (ok, message, metadata) merge_fn result."""
+    ok, message, *rest = result
+    if len(rest) > 1 or (rest and rest[0] is not None and not isinstance(rest[0], Mapping)):
+        raise TypeError("merge_fn must return (ok, message) or (ok, message, metadata mapping)")
+    return bool(ok), str(message), dict(rest[0] or {}) if rest else {}
+
+
+def _record_task_merge(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, scope: tuple[str, str, str, str], task: LoopTaskSpec,
+    metadata: Mapping[str, Any], *, run_id: str, now_iso: str,
+) -> None:
+    """Store a merge receipt. A legacy merge_fn names no merge commit, so it leaves no receipt."""
+    merge_sha = str(metadata.get("merge_commit_sha") or "").strip().lower()
+    if not _FULL_SHA_RE.fullmatch(merge_sha):
+        return
+    with _write_tx(conn):
+        conn.execute(
+            "INSERT INTO loop_task_merges (project, repo_root, goal_id, wave_branch, task_id, candidate_sha, "
+            "merge_commit_sha, base_sha, task_spec_sha256, is_repair, run_id, merged_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(project, repo_root, goal_id, wave_branch, task_id) DO UPDATE SET "
+            "candidate_sha = excluded.candidate_sha, merge_commit_sha = excluded.merge_commit_sha, "
+            "base_sha = excluded.base_sha, task_spec_sha256 = excluded.task_spec_sha256, "
+            "is_repair = excluded.is_repair, run_id = excluded.run_id, merged_at = excluded.merged_at",
+            (*scope, task.task_id, metadata.get("candidate_sha"), merge_sha,
+             metadata.get("base_sha") or envelope.base_sha, compute_task_spec_sha256(task),
+             1 if metadata.get("is_repair") else 0, run_id, now_iso),
+        )
+
+
+def _repair_receipt_problem(
+    conn: sqlite3.Connection, scope: tuple[str, str, str, str], receipt: Mapping[str, Any],
+) -> str | None:
+    """A repair receipt must match its accepted repair, once the repair ledger exists."""
+    if not _has_table(conn, "loop_goal_repairs"):
+        return None  # ancestry on the wave branch is the only evidence so far
+    known = {row[0] for row in conn.execute(
+        "SELECT spec_sha256 FROM loop_goal_repairs WHERE project = ? AND repo_root = ? AND goal_id = ? "
+        "AND wave_branch = ? AND repair_task_id = ?", (*scope, receipt["task_id"]),
+    )}
+    if not known:
+        return "repair receipt has no accepted repair in loop_goal_repairs"
+    return None if receipt["task_spec_sha256"] in known else "repair spec changed after it merged"
+
+
+def _stored_spec_sha256(conn: sqlite3.Connection, project: str, task_id: str) -> str | None:
+    rows = _fetch_dicts(conn.execute(
+        "SELECT goal, allowed_paths_json, acceptance_cmd, tier FROM tasks WHERE project = ? AND task_id = ?",
+        (project, task_id),
+    ))
+    if not rows:
+        return None
+    try:
+        return compute_task_spec_sha256(LoopTaskSpec(
+            task_id=task_id, goal=rows[0]["goal"], allowed_paths=tuple(json.loads(rows[0]["allowed_paths_json"])),
+            acceptance_cmd=rows[0]["acceptance_cmd"], tier=rows[0]["tier"],
+        ))
+    except (TypeError, ValueError):
+        return None
+
+
+def _unreceipted_wave_merge(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, project: str, repo_key: str, task_id: str,
+) -> str | None:
+    """The merge commit of a task that reached this wave but lost its receipt to a crash.
+
+    The merge queue's undo command ends with the full merge SHA. A merge that is not on this
+    wave branch, or that its base already contained, belongs to other work and is ignored.
+    """
+    for (undo_cmd,) in conn.execute(
+        "SELECT undo_cmd FROM decisions WHERE category = 'wave_merge' AND project = ? AND task_id = ? "
+        "AND status <> 'undone' ORDER BY decision_id DESC", (project, task_id),
+    ).fetchall():
+        sha = (str(undo_cmd or "").split() or [""])[-1].lower()
+        if (
+            _FULL_SHA_RE.fullmatch(sha)
+            and _is_ancestor(repo_key, sha, f"refs/heads/{envelope.wave_branch}")
+            and not _is_ancestor(repo_key, sha, envelope.base_sha)
+        ):
+            return sha
+    return None
+
+
+def _check_wave_receipts(
+    conn: sqlite3.Connection, envelope: GoalEnvelope, scope: tuple[str, str, str, str],
+    *, run_id: str, now_iso: str,
+) -> tuple[list[str], list[str]]:
+    """(tasks already merged on this wave, every integrity problem) before any worker launches."""
+    project, repo_key, _goal_id, wave_branch = scope
+    wave_ref = f"refs/heads/{wave_branch}"
+    tasks = {task.task_id: task for task in envelope.tasks}
+    receipts = {row["task_id"]: row for row in _fetch_dicts(conn.execute(
+        "SELECT * FROM loop_task_merges WHERE project = ? AND repo_root = ? AND goal_id = ? AND wave_branch = ? "
+        "ORDER BY merged_at, task_id", scope,
+    ))}
+    problems: list[str] = []
+    for task_id, receipt in receipts.items():
+        sha = str(receipt["merge_commit_sha"])
+        found: list[str] = []
+        if _repo_git(repo_key, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+            found.append(f"merge commit {sha[:12]} is missing")
+        elif not _is_ancestor(repo_key, sha, wave_ref):
+            found.append(f"merge commit {sha[:12]} is not on {wave_branch}")
+        if receipt["is_repair"]:
+            repair_problem = _repair_receipt_problem(conn, scope, receipt)
+            if repair_problem:
+                found.append(repair_problem)
+        elif task_id not in tasks:
+            found.append("merged task is no longer in the goal file")
+        elif compute_task_spec_sha256(tasks[task_id]) != receipt["task_spec_sha256"]:
+            found.append("task spec changed after it merged")
+        if found:
+            problems.append(f"{task_id}: {', '.join(found)}")
+
+    reconciled: list[tuple[LoopTaskSpec, str]] = []
+    for task_id, task in tasks.items():
+        if task_id in receipts:
+            continue
+        sha = _unreceipted_wave_merge(conn, envelope, project, repo_key, task_id)
+        if sha is None:
+            continue
+        if _stored_spec_sha256(conn, project, task_id) == compute_task_spec_sha256(task):
+            reconciled.append((task, sha))
+        else:
+            problems.append(
+                f"{task_id}: merge commit {sha[:12]} is on {wave_branch}, but the stored task contract "
+                "does not match the goal file"
+            )
+    if problems:
+        return [], problems
+    for task, sha in reconciled:
+        _record_task_merge(
+            conn, envelope, scope, task,
+            {"merge_commit_sha": sha, "candidate_sha": _repo_git(repo_key, "rev-parse", "--verify", f"{sha}^2")},
+            run_id=run_id, now_iso=now_iso,
+        )
+    done = set(receipts) | {task.task_id for task, _sha in reconciled}
+    return [tid for tid in tasks if tid in done] + [tid for tid in receipts if tid not in tasks], []
+
+
 def _format_critic_feedback(
     round_num: int,
     blockers: Sequence[dict[str, Any]],
@@ -1800,14 +2193,16 @@ def _detect_tree_hash_changed(
     return (tree_hash != base_sha), tree_hash
 
 
+@_releases_wave_lease
 def run_unattended_loop(
     conn: sqlite3.Connection,
     envelope: GoalEnvelope,
     *,
+    run_id: str | None = None,
     worker_fn: Callable[[LoopTaskSpec, int, str | None], dict[str, Any]],
     verify_fn: Callable[[LoopTaskSpec], dict[str, Any]],
     critic_fn: Callable[[LoopTaskSpec, int], dict[str, Any]] | None = None,
-    merge_fn: Callable[[LoopTaskSpec, str], tuple[bool, str]],
+    merge_fn: Callable[[LoopTaskSpec, str], tuple[bool, str] | tuple[bool, str, Mapping[str, Any]]],
     clock: Callable[[], float] = time.monotonic,
     now_iso_fn: Callable[[], str] | None = None,
     hook_hash_fn: Callable[[], str] | None = None,
@@ -1822,6 +2217,12 @@ def run_unattended_loop(
     resolve_executor_fn: Callable[[LoopTaskSpec], str] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
+
+    Restart: one live run holds the lease on (repo_root, wave_branch). Tasks whose merge receipt
+    still proves out are not launched again; a receipt that does not ends the run as
+    "failed_wave_integrity" before any worker launches. A `merge_fn` that accepts `with_receipt`
+    is asked for (ok, message, metadata), whose `merge_commit_sha` becomes that receipt. A
+    `worker_fn` with `records_task_authors = True` writes its own author rows.
 
     Failover options (all keyword-only; omitting them keeps the legacy behavior and writes no
     cooldown file):
@@ -1854,7 +2255,10 @@ def run_unattended_loop(
             return compute_hook_set_hash(watched)
 
     get_now_iso = now_iso_fn if now_iso_fn is not None else _utc_now_iso
-    run_id = create_loop_run(conn, envelope, now_iso=get_now_iso())
+    run_id = create_loop_run(conn, envelope, now_iso=get_now_iso(), run_id=run_id)
+    repo_key = _loop_repo_key(envelope.repo_root)
+    project = envelope.project or Path(repo_key).name
+    receipt_scope = (project, repo_key, envelope.goal_id, envelope.wave_branch)
     effective_mode = failover_mode or ("explicit" if envelope.failover_executors else "derived")
 
     def _cooldown_now() -> datetime | None:
@@ -1942,18 +2346,26 @@ def run_unattended_loop(
             elapsed_active_sec += delta
         return elapsed_active_sec
 
-    def _cost_guard() -> tuple[str, str] | None:
-        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now.
-
-        An operator stop already persisted on the run (e.g. stopped_manual) takes precedence,
-        so the returned report and the stored row always agree; the cost state is still saved.
-        """
+    def _operator_stop() -> tuple[str, str] | None:
+        """A stop recorded on this run (`loop stop`) or on its goal (`goal stop`)."""
         current_row = get_loop_run(conn, run_id)
         if current_row is not None and current_row["status"] != "running":
             return (
                 str(current_row["status"]),
                 str(current_row["stop_reason"] or "stopped_manual"),
             )
+        control = goal_control_problem(conn, envelope.goal_id)
+        return ("stopped_goal", f"{control[0]}: {control[1]}") if control is not None else None
+
+    def _cost_guard() -> tuple[str, str] | None:
+        """Invalid, over-cap, or (under a positive cap) unknown cost: the stop to record now.
+
+        An operator stop already persisted on the run (e.g. stopped_manual) takes precedence,
+        so the returned report and the stored row always agree; the cost state is still saved.
+        """
+        operator_stop = _operator_stop()
+        if operator_stop is not None:
+            return operator_stop
         if invalid_cost_reason is not None:
             breakers.record_hard_trip(
                 run_id, "goal", "invalid_cost", f"invalid_cost:{invalid_cost_reason}"[:300], get_now_iso(),
@@ -1973,12 +2385,11 @@ def run_unattended_loop(
         return None
 
     def _check_goal_guards() -> tuple[str, str] | None:
-        current_row = get_loop_run(conn, run_id)
-        if current_row is not None and current_row["status"] != "running":
-            return (
-                str(current_row["status"]),
-                str(current_row["stop_reason"] or "stopped_manual"),
-            )
+        operator_stop = _operator_stop()
+        if operator_stop is not None:
+            return operator_stop
+        if not _refresh_wave_lease(conn, run_id, get_now_iso()):
+            return ("stopped_wave_lease_lost", f"wave_lease_lost: {envelope.wave_branch}")
         _advance_clock()
         if elapsed_active_sec >= envelope.wall_clock_sec:
             return (
@@ -2008,6 +2419,29 @@ def run_unattended_loop(
                 )
                 return ("stopped_hook_changed", "hook_set_changed")
         return None
+
+    lease_refusal = acquire_wave_lease(
+        conn, run_id=run_id, goal_id=envelope.goal_id, repo_root=repo_key,
+        wave_branch=envelope.wave_branch, now_iso=get_now_iso(),
+    )
+    operator_stop = _operator_stop()
+    if lease_refusal is not None:
+        final_status, stop_reason = "blocked_wave_lease", lease_refusal
+    elif operator_stop is not None:
+        final_status, stop_reason = operator_stop
+    else:
+        _record_wave_base(conn, envelope, repo_key, get_now_iso())
+        merged_tasks, integrity_problems = _check_wave_receipts(
+            conn, envelope, receipt_scope, run_id=run_id, now_iso=get_now_iso(),
+        )
+        if integrity_problems:
+            final_status = "failed_wave_integrity"
+            stop_reason = (
+                f"wave_integrity: {'; '.join(integrity_problems)}. Recovery: start a fresh wave/* branch with "
+                f"new task IDs, or reset {envelope.wave_branch} and clear its stale loop_task_merges rows "
+                "through an audited reset"
+            )
+    pending_ids = [] if final_status is not None else [tid for tid in pending_ids if tid not in merged_tasks]
 
     while pending_ids:
         task_id = pending_ids.pop(0)
@@ -2186,6 +2620,13 @@ def run_unattended_loop(
 
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0
+            if getattr(worker_fn, "records_task_authors", False) is not True:
+                # A direct caller names only the executor; the model it runs stays "auto".
+                record_task_author(
+                    conn, run_id=run_id, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                    wave_branch=envelope.wave_branch, task_id=task.task_id, round_num=round_num,
+                    harness=active_task.executor, model=None, custom=custom_harnesses, now_iso=get_now_iso(),
+                )
             if _accepts_kwarg(worker_fn, "failover_reason"):
                 worker_result = worker_fn(
                     active_task, round_num, feedback, failover_reason=task_failover_reason,
@@ -2606,10 +3047,19 @@ def run_unattended_loop(
                 raise LoopBreakerTripped(
                     f"Refused merge to forbidden target {envelope.wave_branch!r}"
                 )
+            merge_options: dict[str, Any] = {}
             if candidate is not None and _accepts_candidate(merge_fn):
-                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch, candidate=candidate)
-            else:
-                merged_ok, merge_msg = merge_fn(active_task, envelope.wave_branch)
+                merge_options["candidate"] = candidate
+            if _accepts_kwarg(merge_fn, "with_receipt"):
+                merge_options["with_receipt"] = True
+            merged_ok, merge_msg, merge_meta = _normalize_merge_result(
+                merge_fn(active_task, envelope.wave_branch, **merge_options)
+            )
+            if merged_ok:
+                # First thing after the merge: a crash before this line is reconciled on restart.
+                _record_task_merge(
+                    conn, envelope, receipt_scope, task, merge_meta, run_id=run_id, now_iso=get_now_iso(),
+                )
             _advance_clock()
             if merged_ok:
                 task_merged = True
@@ -2622,7 +3072,8 @@ def run_unattended_loop(
 
         now_iso = get_now_iso()
         if task_merged:
-            merged_tasks.append(task.task_id)
+            if task.task_id not in merged_tasks:
+                merged_tasks.append(task.task_id)
             consecutive_failures = 0
             _update_loop_progress(
                 conn,
@@ -2665,7 +3116,7 @@ def run_unattended_loop(
         if current_run is not None and current_run["status"] != "running":
             final_status = str(current_run["status"])
             stop_reason = current_run.get("stop_reason")
-        elif len(merged_tasks) == len(envelope.tasks):
+        elif set(tasks_by_id).issubset(merged_tasks):
             final_status = "completed"
         elif merged_tasks:
             final_status = "completed_with_parked"
