@@ -5,21 +5,94 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # main pushes get one group each: a shared group lets a newer push replace a pending run,
+  # and the path filter below only diffs the newer push.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      mod: ${{ steps.filter.outputs.mod }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          list="$(mktemp)"
+          run_all() {
+            echo "Running everything: $1"
+            printf 'code=true\nmod=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # --no-renames lists both sides of a move; -z keeps unusual file names unquoted.
+          case "$EVENT_NAME" in
+            pull_request)
+              git diff --name-only --no-renames -z "origin/${BASE_REF}...HEAD" > "$list" || run_all "diff failed"
+              ;;
+            push)
+              [[ "$BEFORE_SHA" =~ ^0*$ ]] && run_all "no previous commit"
+              git diff --name-only --no-renames -z "${BEFORE_SHA}..${HEAD_SHA}" > "$list" || run_all "diff failed"
+              ;;
+            *)
+              run_all "event $EVENT_NAME"
+              ;;
+          esac
+          [[ -s "$list" ]] || run_all "empty diff"
+          code=false
+          mod=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              mod/* | .github/workflows/ci.yml) mod=true ;;
+            esac
+            # First match wins. Anything not listed as untested documentation is code.
+            case "$path" in
+              # Read by the Python tests, so they need the full matrix.
+              docs/migrations/* | docs/QUOTA-FAILOVER.md | docs/plans/*.toml) code=true ;;
+              docs/plans/* | docs/architecture-overview.html | docs/*.md) ;;
+              SPEC.md | CONTRIBUTING.md | CHANGELOG.md | LICENSE.md | .gitignore) ;;
+              *) code=true ;;
+            esac
+          done < "$list"
+          echo "code=$code mod=$mod"
+          printf 'code=%s\nmod=%s\n' "$code" "$mod" >> "$GITHUB_OUTPUT"
+      - name: Check docs-only change
+        if: steps.filter.outputs.code != 'true'
+        shell: bash
+        run: PYTHONPATH="${PWD}/src" python3 -B -m unittest tests.test_public_hygiene tests.test_profile_examples_hygiene
+
   python-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - { os: ubuntu-latest, python-version: "3.11" }
+          - { os: ubuntu-latest, python-version: "3.12" }
+          - { os: ubuntu-latest, python-version: "3.13" }
+          - { os: macos-latest, python-version: "3.12" }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - name: Configure git identity for hermetic tests
@@ -39,7 +112,7 @@ jobs:
           export OCX_STATE_PATH="${TMPD}/state.json"
           export OCX_DIAGNOSTICS_PATH="${TMPD}/diag.jsonl"
           export OCX_MODELS_PATH="${TMPD}/models.toml"
-          python -m unittest discover -s tests -p "test_*.py"
+          python scripts/test_parallel.py
       - name: Verify pitloop CLI entry point
         shell: bash
         run: |
@@ -47,37 +120,31 @@ jobs:
           PYTHONPATH="${PWD}/src" python -m pitloop.cli models --json >/dev/null
 
   mod-tests:
+    needs: changes
+    if: needs.changes.outputs.mod == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Run ocx-mod format suite
         run: node --test mod/ocx-mod/hooks/format.test.mjs
 
-  package-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: false
-      - name: Build wheel and sdist
-        run: uv build
-
   installed-wheel:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
-      - uses: astral-sh/setup-uv@v5
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - name: Exercise the installed wheel offline in a fresh home
