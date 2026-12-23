@@ -613,6 +613,9 @@ def _handle_event(
             window_tokens = int(getattr(rollover_spec, "context_window_tokens", 0) or 0)
             if window_tokens > 0:
                 extra["context_window_tokens"] = window_tokens
+            max_tokens = int(getattr(rollover_spec, "max_context_tokens", 0) or 0)
+            if max_tokens > 0:
+                extra["max_context_tokens"] = max_tokens
         reminder = ""
         if normalized == "session-start":
             # Reserve the reminder's exact length first so the combined output stays under the cap.
