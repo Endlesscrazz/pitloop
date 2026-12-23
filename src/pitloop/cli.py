@@ -242,6 +242,9 @@ from .loop_engine import (
     stop_loop_run,
     validate_goal_envelope,
 )
+from .loop_questions import (
+    QUESTION_STATUSES, QuestionRefused, answer_question, list_questions, question_overdue, question_summary,
+)
 from .rollover import (
     can_execute_clear,
     evaluate_rollover_stop,
@@ -1313,6 +1316,24 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_stop.add_argument("run_id", help="Loop run ID to stop")
             l_stop.add_argument("--reason", default="manual_stop", help="Stop reason recorded in ledger")
             l_stop.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_answer = loop_sub.add_parser("answer", help="Answer one pending loop question as its planner")
+            _add_paths(l_answer, inherited=True)
+            l_answer.add_argument("question_id", help="Question ID (see: pitloop loop questions --pending)")
+            l_answer.add_argument("answer_text", help="The ruling, as one quoted argument")
+            l_answer.add_argument("--actor", default=None, help="Required: your planner name; must match the question's recipient")
+            l_answer.add_argument("--override-actor", dest="override_actor", action="store_true", help="Answer a question addressed to another planner; recorded in the provenance")
+            l_answer.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_questions = loop_sub.add_parser("questions", help="List loop questions and their answers")
+            _add_paths(l_questions, inherited=True)
+            l_questions.add_argument("--goal", dest="goal_id", default=None, metavar="GOAL_ID", help="Only this goal")
+            l_questions.add_argument("--run", dest="run_id", default=None, metavar="RUN_ID", help="Only this loop run")
+            l_questions.add_argument("--task", dest="task_id", default=None, metavar="TASK_ID", help="Only this task")
+            l_questions_status = l_questions.add_mutually_exclusive_group()
+            l_questions_status.add_argument("--status", choices=QUESTION_STATUSES, default=None, help="Only this status")
+            l_questions_status.add_argument("--pending", dest="status", action="store_const", const="pending", help="Same as --status pending")
+            l_questions.add_argument("--json", action="store_true", help="Print JSON")
         elif name == "inbox":
             _add_inbox_parsers(command)
         elif name == "quota":
@@ -11125,6 +11146,42 @@ def _loop(arguments: argparse.Namespace) -> int:
             print(json.dumps(stopped, ensure_ascii=False))
         else:
             print(f"Stopped loop {stopped['run_id']} ({stopped['stop_reason']})")
+        return 0
+    if action == "answer":
+        try:
+            with _open_machine(arguments.db, arguments.state_out) as machine:
+                answered = answer_question(
+                    machine.connection, arguments.question_id, arguments.answer_text,
+                    actor=arguments.actor, override_actor=arguments.override_actor,
+                )
+        except QuestionRefused as refused:
+            if arguments.json:
+                print(json.dumps({"ok": False, "refused": True, "reason": refused.reason, "message": str(refused)},
+                                 ensure_ascii=False))
+            else:
+                print(f"loop answer refused: {refused}", file=sys.stderr)
+            return 1
+        if arguments.json:
+            print(json.dumps({"ok": True, "question": answered}, ensure_ascii=False))
+        else:
+            print(f"Answered question {answered['question_id']} for task {answered['task_id']} as {answered['answered_by']}")
+        return 0
+    if action == "questions":
+        with _open_machine(arguments.db, arguments.state_out) as machine:
+            questions = [{**row, "overdue": question_overdue(row)} for row in list_questions(
+                machine.connection, goal_id=arguments.goal_id, run_id=arguments.run_id,
+                task_id=arguments.task_id, status=arguments.status, limit=None,
+            )]
+        if arguments.json:
+            print(json.dumps({"questions": questions, "count": len(questions)}, ensure_ascii=False))
+            return 0
+        if not questions:
+            print("No loop questions.")
+        for row in questions:
+            state = "pending, overdue" if row["overdue"] else row["status"]
+            print(f"  {row['question_id']} [{state}] · goal={row['goal_id']} · task={row['task_id']} "
+                  f"· to={row['recipient_planner']} · expires={row['expires_at']}")
+            print(f"    {question_summary(row)}")
         return 0
     raise ValueError(f"Unknown loop action: {action}")
 
