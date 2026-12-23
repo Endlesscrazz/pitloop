@@ -20,7 +20,8 @@ from .active_override import load_active_override
 from .rollover import DEFAULT_HARD_CAP_PCT, DEFAULT_MAX_LEEWAY_SEC, DEFAULT_THRESHOLD_PCT, SessionIdentity
 from .schema import default_db_path
 from .workspace_profiles import WorkspaceProfile, activate_workspace_profile, resolve_workspace_profile
-from .shunt import evaluate_pre_tool_use, format_shunt_denial, record_shunt_event
+from .shunt import (consume_pending_shunt_redirect, evaluate_pre_tool_use, format_shunt_denial,
+                    record_shunt_event)
 
 
 # Cap on the override reminder so the rollover handoff always keeps most of the inline budget.
@@ -521,6 +522,34 @@ def _guardrail_response(
     return None
 
 
+def _native_reader_model(payload: Mapping[str, Any], *, harness: str) -> str | None:
+    """Return the worker model when a tool call spawns a cheap native reader, else None."""
+    op = normalize_tool_call(payload, harness=harness)
+    if op.kind != "subagent_spawn" or not isinstance(op.raw_args, Mapping):
+        return None
+    agy = op.raw_name == "invoke_subagent"
+    kind, model = (str(op.raw_args.get(key) or "").strip()
+                   for key in (("TypeName", "Model") if agy else ("subagent_type", "model")))
+    if agy:
+        cheap = kind.lower() == "research" and model.lower() in ("flash_lite", "flash")
+    else:
+        cheap = kind.lower() == "explore" and "haiku" in model.lower()
+    return model if cheap else None
+
+
+def _record_shunt_row(db_path: Path | None, **row: Any) -> None:
+    """Record best-effort telemetry; never create a missing database or wait on a busy writer."""
+    try:
+        database = Path(db_path) if db_path is not None else default_db_path()
+        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+        try:
+            record_shunt_event(connection, **row)
+        finally:
+            connection.close()
+    except Exception:
+        pass
+
+
 _AGY_ERROR_REASONS = ("ERROR", "FAILED", "CRASH", "TIMEOUT")
 _AGY_CANCEL_REASONS = ("USER_CANCELED", "CANCELED", "CANCELLED", "INTERRUPTED")
 
@@ -591,26 +620,35 @@ def _handle_event(
             # The planner is running tools again, so any pending input alert is stale.
             _clear_planner_wait_for_pane(planner_pane, env=env, db_path=db_path)
         shunt_on = enabled and (cfg is None or cfg.shunt_enabled)
+        # A subagent shares its parent's session id. Leave its reads untracked, or the
+        # worker that a denial recommends would be refused the same file.
+        session_id = "" if payload.get("agent_id") else harness_hooks._extract_session_id(payload)
+        shunt_state_dir = None
+        if session_id:
+            shunt_state_dir = Path(state_dir) if state_dir is not None else harness_hooks.default_rollover_state_dir()
+            if min_lines == 400 and cfg is not None:
+                min_lines = cfg.shunt_min_lines
+            worker_model = _native_reader_model(payload, harness=harness) if shunt_on else None
+            if worker_model is not None:
+                pending = consume_pending_shunt_redirect(session_id, shunt_state_dir)
+                if pending is not None:
+                    _record_shunt_row(
+                        db_path, action="native_subagent_redirect", worker_model=worker_model,
+                        tool_name=normalize_tool_call(payload, harness=harness).raw_name, **pending,
+                    )
+                return {}
         decision = evaluate_pre_tool_use(
             payload, min_lines=min_lines, enabled=shunt_on,
             cwd=Path(effective_cwd), harness=harness,
+            session_id=session_id or None, state_dir=shunt_state_dir,
         )
         if decision.action != "block_redirect":
             return {}
-        # Do not create a missing database or delay the hook on a busy writer.
-        try:
-            database = Path(db_path) if db_path is not None else default_db_path()
-            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
-            try:
-                record_shunt_event(
-                    connection, action=decision.action, tool_name=decision.tool_name,
-                    file_path=decision.file_path, line_count=decision.line_count,
-                )
-            finally:
-                connection.close()
-        except Exception:
-            pass
-        return format_shunt_denial(decision, harness)
+        _record_shunt_row(
+            db_path, action=decision.action, tool_name=decision.tool_name,
+            file_path=decision.file_path, line_count=decision.line_count,
+        )
+        return format_shunt_denial(decision, harness, min_lines=min_lines)
     if identity.role == "delegate":
         return {}
     if normalized in ("notification", "session-end", "stop", "user-prompt-submit"):
