@@ -351,6 +351,61 @@ class SessionBirthRolloverTests(unittest.TestCase):
             self.assertEqual(self.call("stop", self.repo, env=env, pct=63), {})
         self.assertEqual(load_session_identity("birth", state_dir=self.state).role, "planner")
 
+    def test_pitloop_role_is_honored_without_the_legacy_variable(self):
+        for index, role in enumerate(("executor", "critic", " Delegate ")):
+            with self.subTest(role=role):
+                expected = role.strip().lower()
+                env = {"PITLOOP_ROLE": role}
+                resolved = harness_hooks.resolve_session_identity(
+                    {"session_id": f"resolved-{index}", "cwd": str(self.repo)}, env,
+                    state_dir=self.state, persist=True, now_epoch=100,
+                )
+                self.assertEqual(resolved.role, expected)
+                sid = f"handled-{index}"
+                self.call("session-start", self.repo, session_id=sid, env=env)
+                self.assertEqual(load_session_identity(sid, state_dir=self.state).role, expected)
+                self.assertEqual(self.call("stop", self.repo, session_id=sid, env=env, pct=63), {})
+
+    def test_pitloop_role_takes_precedence_and_blank_falls_back(self):
+        for env, expected in (
+            ({"PITLOOP_ROLE": "critic", "OCX_ROLE": "executor"}, "critic"),
+            ({"PITLOOP_ROLE": "  ", "OCX_ROLE": "executor"}, "executor"),
+            ({"PITLOOP_ROLE": "planner", "OCX_ROLE": "executor"}, "planner"),
+        ):
+            with self.subTest(env=env):
+                identity = harness_hooks.resolve_session_identity(
+                    {"cwd": str(self.repo)}, env, state_dir=self.state,
+                )
+                self.assertEqual(identity.role, expected)
+
+    def test_excluded_cwd_writes_no_new_identity(self):
+        for index, env in enumerate(({}, {"PITLOOP_ROLE": "executor"}, {"OCX_ROLE": "critic"})):
+            with self.subTest(env=env):
+                out = handle_rollover_event(
+                    "claude", "session-start", {"session_id": f"ex-{index}", "cwd": str(self.worktree)},
+                    env=env, state_dir=self.state, exclude_paths=(str(self.repo),),
+                )
+                self.assertEqual(out, {})
+                self.assertIsNone(load_session_identity(f"ex-{index}", state_dir=self.state))
+        handle_rollover_event(
+            "claude", "session-start", {"session_id": "env-ex", "cwd": str(self.repo)},
+            env={"PITLOOP_ROLLOVER_EXCLUDE_PATHS": str(self.repo)}, state_dir=self.state,
+        )
+        self.assertFalse((self.state / "identities").exists())
+
+    def test_hook_events_keep_the_birth_record_active(self):
+        self.call("session-start", self.repo)
+        path = self.state / "identities" / "birth.json"
+        original = path.read_bytes()
+        for event in ("stop", "subagent-start", "subagent-stop"):
+            with self.subTest(event=event):
+                os.utime(path, (1, 1))
+                self.call(event, self.repo, agent_id="child", pct=10)
+                self.assertEqual(path.stat().st_mtime, 100)
+                self.assertEqual(path.read_bytes(), original)
+        self.call("stop", self.repo, session_id="unrecorded", pct=10)
+        self.assertFalse((self.state / "identities" / "unrecorded.json").exists())
+
     def test_subagent_without_cwd_uses_record_or_explicit_role_only(self):
         for role in (None, "planner", "executor", "critic"):
             with self.subTest(role=role):
