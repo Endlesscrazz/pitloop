@@ -27,6 +27,9 @@ import uuid
 
 from .dag import _task_walls_overlap
 from .harnesses import build_registry, resolve_harness_spec, resolve_model_for_harness
+from .goal_verifier import (
+    GOAL_VERIFICATION_OUTCOMES, GoalCheckError, GoalCheckSpec, parse_goal_checks, run_capability_probe,
+)
 from .failover_cooldown import (
     DEFAULT_FAILOVER_COOLDOWN_SEC,
     cooldown_family_for_harness,
@@ -36,13 +39,14 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .loop_questions import (
-    cancel_pending_questions, create_question, deliver_question_to_planner, expire_due_questions, get_question,
-    list_answered_rulings, question_overdue, question_summary,
+    QuestionRefused, cancel_pending_questions, create_question, deliver_question_to_planner, expire_due_questions,
+    get_question, list_answered_rulings, parse_goal_repair_spec, question_overdue, question_summary,
 )
 from .schema import (
-    LEDGER_TABLES_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
-    execute_ddl_script, schema_is_current,
+    LEDGER_TABLES_DDL, LOOP_GOAL_REPAIRS_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired,
+    ddl_transaction, execute_ddl_script, schema_is_current,
 )
+from .verifier import redact_secret
 
 
 def _accepts_candidate(fn: Callable[..., Any]) -> bool:
@@ -162,11 +166,12 @@ _GOAL_LIMIT_KEYS = frozenset({
     "spend_cap_usd", "wall_clock_hours", "wall_clock_sec", "max_fix_rounds", "max_consecutive_failures",
     "isolation", "critic_profile", "failover_executors", "worker_watchdog_sec", "max_session_pct",
     "max_weekly_pct", "hook_paths", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd",
+    "max_goal_repair_rounds",
 })
 _GOAL_PICK_KEYS = _GOAL_IDENTITY_KEYS | _GOAL_LIMIT_KEYS
 _GOAL_SECTION_KEYS: dict[str, frozenset[str]] = {
     "goal": _GOAL_PICK_KEYS | {"result", "result_summary"},
-    "limits": _GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"},
+    "limits": _GOAL_LIMIT_KEYS,
     "executors": frozenset({"allowed", "allowed_executors", "allowed_models", "models", "require_explicit_model"}),
     "reviewers": frozenset({"allowed", "allowed_reviewers", "allowed_models", "models"}),
     "result": frozenset({"summary", "description"}),
@@ -182,7 +187,7 @@ _GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
 }
 _GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
 # Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
-# No limit key is deferred now (`goal watch` enforces the spend caps); [[checks]] and result still are.
+# Nothing is deferred now: `goal watch` enforces the spend caps, the goal gate [[checks]] and result.
 _DEFERRED_GOAL_KEYS: tuple[str, ...] = ()
 
 
@@ -265,19 +270,29 @@ def _parse_policy_section(raw: Mapping[str, Any], section: str, list_key: str) -
 
 def _declared_deferred_fields(raw: Mapping[str, Any]) -> tuple[str, ...]:
     sections = [raw.get("goal") or {}, raw.get("limits") or {}, raw]
-    found: list[str] = []
-    if raw.get("checks"):
-        found.append("[[checks]]")
-    goal_section = raw.get("goal") or {}
-    if any(value not in (None, "", {}, []) for value in (
-        raw.get("result"), goal_section.get("result"), goal_section.get("result_summary"),
-    )):
-        found.append("result")
-    found.extend(
+    return tuple(
         key for key in _DEFERRED_GOAL_KEYS
         if any(section.get(key) not in (None, "") for section in sections)
     )
-    return tuple(found)
+
+
+def _goal_result_text(raw: Mapping[str, Any]) -> str:
+    """The declared result of a goal: a string, or a table with summary or description; "" when absent."""
+    goal_section = raw.get("goal") or {}
+    for label, value in (
+        ("[goal].result_summary", goal_section.get("result_summary")),
+        ("[goal].result", goal_section.get("result")), ("result", raw.get("result")),
+    ):
+        if value in (None, "", {}, []):
+            continue
+        text = (value.get("summary") or value.get("description")) if isinstance(value, Mapping) else value
+        if not isinstance(text, str) or not text.strip():
+            # Never dropped in silence: a declared result turns the final goal gate on.
+            raise EnvelopeValidationError(
+                f"{label} must be a non-empty string or a table with a summary or description, got {value!r}"
+            )
+        return text.strip()
+    return ""
 
 
 # --- executor / model / reviewer policy (one rule for every spawn path) ---
@@ -373,6 +388,30 @@ def check_goal_reviewer_policy(
         goal_policy, "reviewers", "reviewer", reviewer, resolved_model,
         model_sent=model_sent, custom=custom_harnesses,
     )
+
+
+def combine_goal_policies(policies: Sequence[Any], list_key: str) -> Any:
+    """One policy that allows only what every given policy allows; None when there is none.
+
+    A malformed policy is returned as it is, so the policy check refuses everything under it.
+    """
+    combined: dict[str, Any] = {}
+    for raw in policies:
+        if raw is None:
+            continue
+        policy = _load_policy(raw)
+        if not isinstance(policy, Mapping) or not policy or not all(
+            isinstance(policy[key], (list, tuple)) and policy[key]
+            and all(isinstance(item, str) and item.strip() for item in policy[key])
+            for key in (list_key, "models") if key in policy
+        ):
+            return raw
+        for key, value in policy.items():
+            if key in (list_key, "models") and key in combined:
+                combined[key] = [item for item in combined[key] if item in value]
+            else:
+                combined[key] = value or combined.get(key, value)
+    return combined or None
 
 
 def goal_policy_lanes(goal_policy: Any, *, custom_harnesses: Mapping[str, Any] | None = None) -> list[str] | None:
@@ -485,6 +524,14 @@ class GoalEnvelope:
     # Who answers reviewer questions (None: an "ask" parks its task at once) and for how long to wait.
     owner_planner: str | None = None
     question_timeout_sec: float = DEFAULT_QUESTION_TIMEOUT_SEC
+    # What the whole goal must deliver. Either of the first two turns the final goal gate on.
+    checks: tuple[GoalCheckSpec, ...] = ()
+    result_summary: str = ""
+    max_goal_repair_rounds: int = 0
+
+    @property
+    def has_goal_gate(self) -> bool:
+        return bool(self.checks or self.result_summary.strip())
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -585,7 +632,9 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         _ensure_loop_run_columns(conn)
         if nested or _loop_tables_present(conn):
             return
-        execute_ddl_script(conn, LEDGER_TABLES_DDL)
+        # Without the repair ledger: a direct caller gets it with its first repair, so an absent
+        # ledger always means that no repair was ever accepted here.
+        execute_ddl_script(conn, LEDGER_TABLES_DDL.replace(LOOP_GOAL_REPAIRS_DDL, ""))
         _ensure_loop_run_columns(conn)
     apply_ledger_pragmas(conn)
 
@@ -1165,6 +1214,11 @@ def load_goal_envelope_toml(
     if owner_planner is not None and not isinstance(owner_planner, str):
         raise EnvelopeValidationError(f"owner_planner must be a string, got {owner_planner!r}")
 
+    try:
+        checks = parse_goal_checks(raw)
+    except GoalCheckError as error:
+        raise EnvelopeValidationError(str(error)) from error
+
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list):
         raise EnvelopeValidationError("goal.toml must define a [[tasks]] array")
@@ -1239,7 +1293,33 @@ def load_goal_envelope_toml(
         deferred_fields=_declared_deferred_fields(raw),
         owner_planner=(owner_planner or "").strip() or None,
         question_timeout_sec=_question_timeout(_pick("question_timeout_sec", DEFAULT_QUESTION_TIMEOUT_SEC)),
+        checks=checks,
+        result_summary=_goal_result_text(raw),
+        max_goal_repair_rounds=_goal_repair_rounds(_pick("max_goal_repair_rounds", 0)),
     )
+
+
+def _goal_repair_rounds(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise EnvelopeValidationError(f"max_goal_repair_rounds must be an integer of at least 0, got {value!r}")
+    return value
+
+
+def _validate_goal_checks(checks: Any) -> None:
+    """Hold checks built in code to the same rules as [[checks]] tables."""
+    if not isinstance(checks, (tuple, list)) or not all(isinstance(item, GoalCheckSpec) for item in checks):
+        raise EnvelopeValidationError(f"checks must be a sequence of GoalCheckSpec, got {checks!r}")
+    try:
+        parse_goal_checks([
+            {"id": item.check_id, "cmd": item.command, "timeout_sec": item.timeout_sec,
+             "capabilities": item.capabilities,
+             **{key: value for key, value in (
+                 ("name", item.name), ("probe_cmd", item.probe_cmd), ("description", item.description),
+             ) if value not in (None, "")}}
+            for item in checks
+        ])
+    except GoalCheckError as error:
+        raise EnvelopeValidationError(str(error)) from error
 
 
 def _question_timeout(value: Any) -> float:
@@ -1291,17 +1371,11 @@ def load_goal_contract(path: Path) -> GoalContract:
     validate_goal_envelope(envelope)
     goal_section = raw.get("goal") or {}
     limits_section = raw.get("limits") or {}
-    result = next((
-        value for value in (goal_section.get("result_summary"), goal_section.get("result"), raw.get("result"))
-        if value not in (None, "", {}, [])
-    ), None)
-    if isinstance(result, dict):
-        result = result.get("summary") or result.get("description")
     limits = {
         key: source[key]
         # Later sources win, matching the loader's [goal] > [limits] > top-level order.
         for source in (raw, limits_section, goal_section)
-        for key in (_GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"})
+        for key in _GOAL_LIMIT_KEYS
         if key in source
     }
 
@@ -1318,7 +1392,7 @@ def load_goal_contract(path: Path) -> GoalContract:
         columns={
             "spec_path": str(goal_file.path.resolve()),
             "spec_sha256": goal_file.spec_sha256,
-            "result_summary": None if result is None else str(result),
+            "result_summary": envelope.result_summary or None,
             "checks_json": _json(raw.get("checks")),
             "limits_json": _json(limits or None),
             "allowed_reviewers_json": _json(envelope.reviewer_policy),
@@ -1328,22 +1402,22 @@ def load_goal_contract(path: Path) -> GoalContract:
 
 
 def stored_deferred_fields(goal: Mapping[str, Any]) -> tuple[str, ...]:
-    """Not-yet-enforced fields declared by a stored goal contract (unreadable JSON counts)."""
+    """Fields of a stored goal contract that cannot be enforced: malformed JSON, or a deferred key."""
     found: list[str] = []
-    if goal.get("result_summary"):
-        found.append("result")
-    for column, label in (("checks_json", "[[checks]]"), ("limits_json", "limits_json")):
-        text = goal.get(column)
-        if text is None:
-            continue
-        value = _load_policy(text)
-        if column == "checks_json":
-            if value is False or value:
-                found.append(label)
-        elif not isinstance(value, Mapping):
-            found.append(label)
+    if goal.get("checks_json") is not None:
+        checks = _load_policy(goal["checks_json"])
+        try:
+            readable = isinstance(checks, list) and parse_goal_checks(checks) is not None
+        except GoalCheckError:
+            readable = False
+        if not readable:
+            found.append("checks_json")
+    if goal.get("limits_json") is not None:
+        limits = _load_policy(goal["limits_json"])
+        if not isinstance(limits, Mapping):
+            found.append("limits_json")
         else:
-            found.extend(key for key in _DEFERRED_GOAL_KEYS if value.get(key) not in (None, ""))
+            found.extend(key for key in _DEFERRED_GOAL_KEYS if limits.get(key) not in (None, ""))
     return tuple(found)
 
 
@@ -1531,6 +1605,10 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
     if envelope.owner_planner is not None and not isinstance(envelope.owner_planner, str):
         raise EnvelopeValidationError(f"owner_planner must be a string, got {envelope.owner_planner!r}")
     _question_timeout(envelope.question_timeout_sec)
+    _validate_goal_checks(envelope.checks)
+    if not isinstance(envelope.result_summary, str):
+        raise EnvelopeValidationError(f"result_summary must be a string, got {envelope.result_summary!r}")
+    _goal_repair_rounds(envelope.max_goal_repair_rounds)
 
     wb = envelope.wave_branch
     if not isinstance(wb, str) or not wb:
@@ -2528,6 +2606,111 @@ def _record_task_merge(
         )
 
 
+# --- goal repair ledger ---
+
+GOAL_REPAIR_STATUSES = ("accepted", "running", "merged", "failed", "parked", "cancelled")
+_OPEN_REPAIR_STATUSES = ("accepted", "running")
+# Park reasons that say nobody could finish the repair, not that its work was refused.
+_UNFINISHED_PARKS = ("critic_ask_human", "executor_policy_violation", "quota_")
+_GOAL_REPAIR_COLUMNS = (
+    "project", "repo_root", "goal_id", "wave_branch", "repair_index", "repair_task_id", "spec_json", "spec_sha256",
+    "question_id", "run_id", "status", "created_at", "updated_at",
+)
+
+
+def ensure_loop_goal_repairs_table(conn: sqlite3.Connection) -> None:
+    """Create the repair ledger on a fresh or older database; idempotent, never commits a caller."""
+    if schema_is_current(conn, LOOP_GOAL_REPAIRS_DDL):
+        assert_database_not_retired(conn)
+        return
+    with ddl_transaction(conn):
+        execute_ddl_script(conn, LOOP_GOAL_REPAIRS_DDL)
+
+
+def _goal_repair_status(value: str) -> str:
+    if value not in GOAL_REPAIR_STATUSES:
+        raise ValueError(f"invalid goal repair status {value!r}; expected one of {', '.join(GOAL_REPAIR_STATUSES)}")
+    return value
+
+
+def list_goal_repairs(
+    conn: sqlite3.Connection, *, project: str, repo_root: Path | str, goal_id: str, wave_branch: str,
+) -> list[dict[str, Any]]:
+    """Every accepted repair of exactly this scope, first to last; none on a database without the ledger."""
+    if not _has_table(conn, "loop_goal_repairs"):
+        return []
+    return _fetch_dicts(conn.execute(
+        f"SELECT {', '.join(_GOAL_REPAIR_COLUMNS)} FROM loop_goal_repairs WHERE project = ? AND repo_root = ? "
+        "AND goal_id = ? AND wave_branch = ? ORDER BY repair_index",
+        (project, _loop_repo_key(repo_root), goal_id, wave_branch),
+    ))
+
+
+def goal_repair_task_id(scope: tuple[str, str, str, str], repair_index: int) -> str:
+    """A legal task ID that is unique for (project, repo_root, goal_id, wave_branch) and the repair."""
+    return f"goal-repair-{hashlib.sha256(chr(0).join(scope).encode('utf-8')).hexdigest()[:8]}-{repair_index}"
+
+
+def _goal_repair_task(
+    envelope: GoalEnvelope, task_id: str, spec: Mapping[str, Any], merged_tasks: Sequence[str],
+) -> LoopTaskSpec:
+    """The task of one repair. It depends on all merged work, so it is cut from the wave tip, and its
+    tier is never below 2 or below the goal's highest one, so it never skips the critic."""
+    return LoopTaskSpec(
+        task_id=task_id, goal=spec["goal"], allowed_paths=tuple(spec["allowed_paths"]),
+        acceptance_cmd=spec["acceptance_cmd"], depends_on=tuple(merged_tasks),
+        tier=max(2, spec.get("tier", 2), *(task.tier for task in envelope.tasks)),
+        fast_acceptance_cmd=spec.get("fast_acceptance_cmd"), executor=spec["executor"],
+    )
+
+
+def _stored_goal_repair(
+    envelope: GoalEnvelope, row: Mapping[str, Any], merged_tasks: Sequence[str],
+) -> tuple[LoopTaskSpec | None, str | None]:
+    """(the exact task a ledger row accepted, None), or (None, why it cannot be trusted)."""
+    try:
+        task = _goal_repair_task(
+            envelope, row["repair_task_id"], parse_goal_repair_spec(row["spec_json"]), merged_tasks)
+    except QuestionRefused as refused:
+        return None, f"stored repair spec is unusable: {refused}"
+    if compute_task_spec_sha256(task) != row["spec_sha256"]:
+        return None, "repair spec changed after it was accepted"
+    return task, None
+
+
+def _accept_goal_repair(
+    conn: sqlite3.Connection, scope: tuple[str, str, str, str], *, repair_index: int, task: LoopTaskSpec,
+    question_id: str, run_id: str, now_iso: str,
+) -> dict[str, Any]:
+    """Count and store one repair. Call it before anything can launch: a crash never gives a round back."""
+    spec = {
+        "goal": task.goal, "allowed_paths": list(task.allowed_paths), "acceptance_cmd": task.acceptance_cmd,
+        "fast_acceptance_cmd": task.fast_acceptance_cmd, "executor": task.executor, "tier": task.tier,
+    }
+    row = dict(zip(_GOAL_REPAIR_COLUMNS, (
+        *scope, repair_index, task.task_id, json.dumps(spec, sort_keys=True, ensure_ascii=False),
+        compute_task_spec_sha256(task), question_id, run_id, "accepted", now_iso, now_iso,
+    )))
+    ensure_loop_goal_repairs_table(conn)
+    with _write_tx(conn):
+        conn.execute(
+            f"INSERT INTO loop_goal_repairs ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+            tuple(row.values()),
+        )
+    return row
+
+
+def _set_goal_repair_status(
+    conn: sqlite3.Connection, scope: tuple[str, str, str, str], repair_task_id: str, status: str, now_iso: str,
+) -> None:
+    with _write_tx(conn):
+        conn.execute(
+            "UPDATE loop_goal_repairs SET status = ?, updated_at = ? WHERE project = ? AND repo_root = ? "
+            "AND goal_id = ? AND wave_branch = ? AND repair_task_id = ?",
+            (_goal_repair_status(status), now_iso, *scope, repair_task_id),
+        )
+
+
 def _repair_receipt_problem(
     conn: sqlite3.Connection, scope: tuple[str, str, str, str], receipt: Mapping[str, Any],
 ) -> str | None:
@@ -2612,7 +2795,7 @@ def _check_wave_receipts(
         if found:
             problems.append(f"{task_id}: {', '.join(found)}")
 
-    reconciled: list[tuple[LoopTaskSpec, str]] = []
+    reconciled: list[tuple[LoopTaskSpec, str, bool]] = []
     for task_id, task in tasks.items():
         if task_id in receipts:
             continue
@@ -2620,22 +2803,40 @@ def _check_wave_receipts(
         if sha is None:
             continue
         if _stored_spec_sha256(conn, project, task_id) == compute_task_spec_sha256(task):
-            reconciled.append((task, sha))
+            reconciled.append((task, sha, False))
         else:
             problems.append(
                 f"{task_id}: merge commit {sha[:12]} is on {wave_branch}, but the stored task contract "
                 "does not match the goal file"
             )
+    # The same crash window for a repair, whose contract is in the ledger and not in the goal file.
+    for row in list_goal_repairs(
+        conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id, wave_branch=wave_branch,
+    ) if envelope.has_goal_gate else ():
+        task_id = row["repair_task_id"]
+        if task_id in receipts or row["status"] not in _OPEN_REPAIR_STATUSES:
+            continue
+        sha = _unreceipted_wave_merge(conn, envelope, project, repo_key, task_id)
+        if sha is None:
+            continue
+        repair, problem = _stored_goal_repair(envelope, row, ())
+        if repair is not None and _stored_spec_sha256(conn, project, task_id) != row["spec_sha256"]:
+            repair, problem = None, "the stored task contract does not match the accepted repair"
+        if repair is not None:
+            reconciled.append((repair, sha, True))
+        else:
+            problems.append(f"{task_id}: merge commit {sha[:12]} is on {wave_branch}, but {problem}")
     if problems:
         return [], problems
-    for task, sha in reconciled:
+    for task, sha, is_repair in reconciled:
         _record_task_merge(
             conn, envelope, scope, task,
-            {"merge_commit_sha": sha, "candidate_sha": _repo_git(repo_key, "rev-parse", "--verify", f"{sha}^2")},
+            {"merge_commit_sha": sha, "candidate_sha": _repo_git(repo_key, "rev-parse", "--verify", f"{sha}^2"),
+             "is_repair": is_repair},
             run_id=run_id, now_iso=now_iso,
         )
-    done = set(receipts) | {task.task_id for task, _sha in reconciled}
-    return [tid for tid in tasks if tid in done] + [tid for tid in receipts if tid not in tasks], []
+    done = dict.fromkeys((*receipts, *(task.task_id for task, _sha, _repair in reconciled)))
+    return [tid for tid in tasks if tid in done] + [tid for tid in done if tid not in tasks], []
 
 
 def _format_critic_feedback(
@@ -2737,6 +2938,40 @@ def _detect_tree_hash_changed(
     return (tree_hash != base_sha), tree_hash
 
 
+# --- final goal gate ---
+
+_GATE_REASON_CHARS = 4000
+
+
+def _gate_report(value: Any) -> dict[str, Any]:
+    """A probe or verification report as a plain dict; anything else is no report."""
+    payload = value.to_dict() if callable(getattr(value, "to_dict", None)) else value
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"expected a report, got {type(value).__name__}")
+    return dict(payload)
+
+
+def _gate_names(value: Any) -> str:
+    return ", ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else ""
+
+
+def _gate_reason(label: str, *parts: tuple[str, str]) -> str:
+    """One bounded, redacted stop reason. The names come first, so a cut only shortens the prose."""
+    text = "; ".join(f"{title}: {detail}" if title else detail for title, detail in parts if detail)
+    return redact_secret(f"{label}: {text or 'no reason was given'}")[:_GATE_REASON_CHARS]
+
+
+def _call_goal_verify(goal_verify_fn: Callable[..., Any], run_id: str) -> Any:
+    """Call goal_verify_fn(run_id), or goal_verify_fn() when it takes no argument."""
+    try:
+        inspect.signature(goal_verify_fn).bind(run_id)
+    except TypeError:
+        return goal_verify_fn()
+    except ValueError:  # a builtin without a signature
+        pass
+    return goal_verify_fn(run_id)
+
+
 @_releases_wave_lease
 def run_unattended_loop(
     conn: sqlite3.Connection,
@@ -2763,6 +2998,8 @@ def run_unattended_loop(
     deliver_question_fn: Callable[[sqlite3.Connection, str], tuple[bool, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     poll_interval_sec: float = DEFAULT_QUESTION_POLL_SEC,
+    capability_probe_fn: Callable[[], Any] | None = None,
+    goal_verify_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
 
@@ -2792,6 +3029,21 @@ def run_unattended_loop(
     returns (delivered, receipt or reason)) and only that task waits; the other tasks keep running.
     An answer repeats the round that asked, so it costs no fix round. With nothing else to run the loop
     polls every `poll_interval_sec` (at most MAX_QUESTION_POLL_SEC) and checks every goal guard each time.
+
+    Goal gate: only a goal that declares [[checks]] or a result has one, and it needs `goal_verify_fn`.
+
+    * `capability_probe_fn()` runs before the first worker and returns a CapabilityProbeResult (or its
+      dict). Anything but "ready" ends the run as "could_not_check" with no worker. Without it the loop
+      runs `run_capability_probe` on the envelope itself.
+    * `goal_verify_fn(run_id)` runs once every task is on the wave and returns a GoalVerificationReport (or
+      its dict): "pass" completes the run, "fail" ends it as "failed_goal_check", and everything else,
+      also an exception, as "could_not_check". The wave branch stays as it is in all three cases.
+
+    Goal repair: a "fail" first asks `envelope.owner_planner` for a repair while fewer than
+    `envelope.max_goal_repair_rounds` repairs are in loop_goal_repairs. The repair is counted and stored
+    before it runs, cut from the wave tip at tier 2 or higher, and goes through the same policy, verify,
+    critic, and merge steps as a task. Then the whole gate runs again. A repair that does not merge ends
+    the run as "failed_goal_check". A run that ended in the middle of a repair resumes that same repair.
     """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
@@ -2806,6 +3058,10 @@ def run_unattended_loop(
             raise EnvelopeValidationError(
                 "critic_fn is required for Tier 2/3 tasks: " + ", ".join(needs_critic)
             )
+    if envelope.has_goal_gate and goal_verify_fn is None:
+        raise EnvelopeValidationError(
+            "goal_verify_fn is required for a goal that declares [[checks]] or a result"
+        )
     if hook_hash_fn is None and envelope.hook_paths:
         watched = tuple(envelope.hook_paths)
 
@@ -2887,7 +3143,9 @@ def run_unattended_loop(
             )
 
     topo_order = _topological_order(envelope.tasks)
+    # A goal repair joins tasks_by_id while the loop runs; goal_task_ids stays the goal file's own tasks.
     tasks_by_id = {task.task_id: task for task in envelope.tasks}
+    goal_task_ids = frozenset(tasks_by_id)
     pending_ids = list(topo_order)
 
     merged_tasks: list[str] = []
@@ -3004,6 +3262,83 @@ def run_unattended_loop(
                 return ("stopped_hook_changed", "hook_set_changed")
         return None
 
+    capability_probe: dict[str, Any] | None = None
+    goal_verification: dict[str, Any] | None = None
+
+    def _probe_goal_gate() -> tuple[str, str] | None:
+        """Prove before the first worker that the finished goal can be verified."""
+        nonlocal capability_probe
+        ready = False
+        try:
+            if capability_probe_fn is not None:
+                result = capability_probe_fn()
+            else:
+                result = run_capability_probe(
+                    conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                    wave_branch=envelope.wave_branch, checks=envelope.checks,
+                    task_executors=[
+                        resolve_executor_fn(task) if resolve_executor_fn is not None else task.executor
+                        for task in envelope.tasks
+                    ],
+                    failover_executors=envelope.failover_executors, executor_policy=envelope.executor_policy,
+                    reviewer_policy=envelope.reviewer_policy, custom_harnesses=custom_harnesses,
+                )
+            capability_probe = _gate_report(result)
+            ready = capability_probe.get("status") == "ready" and (
+                getattr(result, "ok", capability_probe.get("ok", True)) is True
+            )
+        except Exception as error:  # fail closed: a probe that breaks proves nothing
+            capability_probe = {
+                "status": "could_not_check", "missing_capabilities": [],
+                "reasons": [redact_secret(f"the capability probe failed: {type(error).__name__}: {error}")],
+            }
+        if ready:
+            return None
+        return "could_not_check", _gate_reason(
+            "capability_probe", ("missing", _gate_names(capability_probe.get("missing_capabilities"))),
+            ("", "; ".join(str(item) for item in capability_probe.get("reasons") or ())),
+        )
+
+    def _verify_whole_goal() -> tuple[str, str | None]:
+        """The final gate: (run status, stop reason) once every task is on the wave."""
+        nonlocal goal_verification
+        guard_hit = _check_goal_guards()
+        if guard_hit is not None:
+            return guard_hit
+        try:
+            goal_verification = _gate_report(_call_goal_verify(goal_verify_fn, run_id))
+        except Exception as error:  # fail closed; it may have spent before it broke, so its cost is unknown
+            goal_verification = {
+                "outcome": "could_not_check",
+                "summary": redact_secret(f"the goal verification failed: {type(error).__name__}: {error}"),
+            }
+        report = goal_verification
+        _advance_clock()
+        cost = report.get("cost_usd")
+        if cost is None and type(report.get("verifier_calls")) is int and report["verifier_calls"] == 0:
+            _account_cost({"cost_usd": 0.0, "cost_status": "zero_fixture"}, "goal_verify")  # no model ran
+        else:
+            _account_cost(
+                {"cost_usd": cost, "cost_status": "unknown" if cost is None else "reported"}, "goal_verify",
+            )
+        outcome = report.get("outcome")
+        if outcome not in GOAL_VERIFICATION_OUTCOMES:
+            report.update(outcome="could_not_check", summary=f"unknown goal verification outcome {outcome!r}")
+        elif invalid_cost_reason is not None:
+            report.update(outcome="could_not_check", summary=f"invalid_cost: {invalid_cost_reason}")
+        if report["outcome"] == "pass":
+            return "completed", None
+        if report["outcome"] == "could_not_check":
+            operator_stop = _operator_stop()
+            if operator_stop is not None:
+                return operator_stop
+        reason = _gate_reason(
+            "goal_verification", ("unrun checks", _gate_names(report.get("unrun_checks"))),
+            ("failed checks", _gate_names(report.get("failed_checks"))),
+            ("missing", _gate_names(report.get("missing_capabilities"))), ("", str(report.get("summary") or "")),
+        )
+        return ("failed_goal_check" if report["outcome"] == "fail" else "could_not_check"), reason
+
     lease_refusal = acquire_wave_lease(
         conn, run_id=run_id, goal_id=envelope.goal_id, repo_root=repo_key,
         wave_branch=envelope.wave_branch, now_iso=get_now_iso(),
@@ -3025,6 +3360,10 @@ def run_unattended_loop(
                 f"new task IDs, or reset {envelope.wave_branch} and clear its stale loop_task_merges rows "
                 "through an audited reset"
             )
+        elif envelope.has_goal_gate:
+            probe_block = _probe_goal_gate()
+            if probe_block is not None:
+                final_status, stop_reason = probe_block
     pending_ids = [] if final_status is not None else [tid for tid in pending_ids if tid not in merged_tasks]
 
     owner_planner = (envelope.owner_planner or "").strip()
@@ -3044,35 +3383,19 @@ def run_unattended_loop(
         """Every worker launch carries the task's rulings, also on round 1 after a restart."""
         return "\n\n".join(filter(None, (format_planner_rulings(_rulings(task_id)), text))) or None
 
-    def _ask_planner(
-        task_id: str, round_num: int, critic_result: Mapping[str, Any],
+    def _post_question(
+        task_id: str, round_num: int, kind: str, payload: Callable[[], dict[str, Any]],
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Store and deliver one question: (question, None), or (None, why the task parks now)."""
-        if len(_rulings(task_id)) >= MAX_QA_ROUNDS_PER_TASK:
-            return None, "critic_ask_human_qa_cap"
-        asks = [dict(item) for item in critic_result["ask_findings"]]
+        """Store and deliver one question: (question, None), or (None, why it did not reach the planner)."""
         question = None
         try:
             now = _question_now()
             question = create_question(
                 conn, run_id=run_id, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
-                wave_branch=envelope.wave_branch, task_id=task_id, round_num=round_num, kind="critic_ask",
+                wave_branch=envelope.wave_branch, task_id=task_id, round_num=round_num, kind=kind,
                 recipient_planner=owner_planner, now_iso=now.isoformat(),
                 expires_at=_question_deadline(now, envelope.question_timeout_sec).isoformat(),
-                question={
-                    "summary": "; ".join(
-                        ": ".join(dict.fromkeys(str(item[key]) for key in ("title", "detail") if item.get(key)))
-                        for item in asks
-                    ),
-                    "ask_findings": asks,
-                    "blockers": [
-                        dict(item) for item in critic_result.get("blockers") or []
-                        if item.get("action") != "ask" and item not in asks
-                    ],
-                    "review_summary": str(critic_result.get("summary") or ""),
-                    # The exact review this question came from; an answer gives that round back.
-                    "review_id": critic_result.get("review_id"),
-                },
+                question=payload(),
             )
             if deliver_question_fn is not None:
                 delivered, detail = deliver_question_fn(conn, question["question_id"])
@@ -3091,18 +3414,61 @@ def run_unattended_loop(
                     "UPDATE loop_questions SET status = 'cancelled' WHERE question_id = ? AND status = 'pending'",
                     (question["question_id"],),
                 )
+        return None, str(detail)
+
+    def _ask_planner(
+        task_id: str, round_num: int, critic_result: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Ask the planner what the critic asked: (question, None), or (None, why the task parks now)."""
+        if len(_rulings(task_id)) >= MAX_QA_ROUNDS_PER_TASK:
+            return None, "critic_ask_human_qa_cap"
+        asks = [dict(item) for item in critic_result["ask_findings"]]
+        question, detail = _post_question(task_id, round_num, "critic_ask", lambda: {
+            "summary": "; ".join(
+                ": ".join(dict.fromkeys(str(item[key]) for key in ("title", "detail") if item.get(key)))
+                for item in asks
+            ),
+            "ask_findings": asks,
+            "blockers": [
+                dict(item) for item in critic_result.get("blockers") or []
+                if item.get("action") != "ask" and item not in asks
+            ],
+            "review_summary": str(critic_result.get("summary") or ""),
+            # The exact review this question came from; an answer gives that round back.
+            "review_id": critic_result.get("review_id"),
+        })
+        if question is not None:
+            return question, None
         return None, f"critic_ask_human_delivery_refused: {detail}"[:500]
+
+    def _question_state(question_id: str) -> tuple[str, dict[str, Any] | None]:
+        """(status, question) now; one past its deadline expires here, a missing one counts as cancelled."""
+        now_iso = _question_now().isoformat()
+        question = get_question(conn, question_id)
+        if question is not None and question_overdue(question, now_iso=now_iso):
+            expire_due_questions(conn, now_iso=now_iso)
+            question = get_question(conn, question_id)  # an answer may have won the race
+        return ("cancelled" if question is None else question["status"]), question
+
+    def _wait_for_answer(expires_at: datetime) -> None:
+        """Save the progress and sleep one bounded step, never past the deadline."""
+        _update_loop_progress(
+            conn,
+            run_id,
+            cost_state=(cost_status, unknown_cost_ops),
+            spent_usd=spent_usd,
+            elapsed_active_sec=elapsed_active_sec,
+            consecutive_failures=consecutive_failures,
+            now_iso=get_now_iso(),
+        )
+        remaining = (expires_at - _question_now()).total_seconds()
+        sleep_fn(max(0.0, min(poll_interval_sec, MAX_QUESTION_POLL_SEC, remaining)))
 
     def _settle_questions() -> None:
         """Queue every answered task to run next; park one whose question expired or was cancelled."""
-        now_iso = _question_now().isoformat()
         answered: list[str] = []
         for task_id, paused in list(awaiting.items()):
-            question = get_question(conn, paused.question_id)
-            if question is not None and question_overdue(question, now_iso=now_iso):
-                expire_due_questions(conn, now_iso=now_iso)
-                question = get_question(conn, paused.question_id)  # an answer may have won the race
-            status = "cancelled" if question is None else question["status"]
+            status, question = _question_state(paused.question_id)
             if status == "pending":
                 continue
             del awaiting[task_id]
@@ -3124,7 +3490,127 @@ def run_unattended_loop(
             pending_ids.remove(ready)
         return ready
 
-    while pending_ids or awaiting:
+    def _goal_repairs() -> list[dict[str, Any]]:
+        return list_goal_repairs(
+            conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id, wave_branch=envelope.wave_branch,
+        )
+
+    def _settle_goal_repairs() -> dict[str, Any] | None:
+        """Write what became of each open repair to the ledger; return the one that is still to finish."""
+        unfinished = None
+        for row in _goal_repairs():
+            task_id = row["repair_task_id"]
+            if row["status"] not in _OPEN_REPAIR_STATUSES:
+                continue
+            if task_id in merged_tasks:
+                status = "merged"
+            elif task_id in parked_tasks and final_status in ("failed_goal_check", "paused_consecutive_failures"):
+                status = "parked" if parked_tasks[task_id].startswith(_UNFINISHED_PARKS) else "failed"
+            else:  # also a repair that a stop or a cap interrupted: the next run resumes it
+                unfinished = row
+                continue
+            _set_goal_repair_status(conn, receipt_scope, task_id, status, get_now_iso())
+        return unfinished
+
+    def _request_goal_repair(failure: str | None) -> tuple[dict[str, Any] | None, tuple[str, str | None]]:
+        """Get one repair from the planner: (its new ledger row, _), or (None, how the run ends)."""
+        used, allowed = _goal_repairs(), envelope.max_goal_repair_rounds
+        if allowed <= 0:
+            return None, ("failed_goal_check", failure)
+
+        def refuse(detail: str) -> tuple[None, tuple[str, str]]:
+            return None, ("failed_goal_check", _gate_reason("goal_repair", ("", detail), ("", failure or "")))
+
+        if len(used) >= allowed:
+            return refuse(f"no repair round is left ({len(used)} of {allowed} used)")
+        if not owner_planner:
+            return refuse("the goal names no owner_planner to ask")
+        if critic_fn is None:
+            return refuse("no critic can review a repair")
+        guard_hit = _check_goal_guards()  # for example, a verifier cost that already reached the cap
+        if guard_hit is not None:
+            return None, guard_hit
+        repair_index = 1 + max((row["repair_index"] for row in used), default=0)
+        task_id = goal_repair_task_id(receipt_scope, repair_index)
+        report = goal_verification or {}
+        wave_sha = report.get("wave_sha") or _repo_git(repo_key, "rev-parse", f"refs/heads/{envelope.wave_branch}")
+        # An earlier run may have ended between the planner's answer and its ledger row: never ask twice.
+        question = next((
+            row for row in reversed(list_answered_rulings(
+                conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                wave_branch=envelope.wave_branch, task_id=task_id,
+            ))
+            if row["kind"] == "goal_repair" and wave_sha and json.loads(row["question_json"]).get("wave_sha") == wave_sha
+        ), None)
+        if question is None:
+            question, detail = _post_question(task_id, repair_index, "goal_repair", lambda: {
+                "summary": f"Goal repair {repair_index} of {allowed} is needed. {failure}",
+                "failed_checks": [
+                    dict(item) for item in report.get("checks") or () if item.get("status") == "failed"
+                ],
+                "verification_summary": str(report.get("summary") or ""),
+                "wave_sha": wave_sha,
+                "repair_index": repair_index,
+                "repair_task_id": task_id,
+                "existing_task_ids": list(merged_tasks),
+            })
+            if question is None:
+                return refuse(f"the question was not delivered: {detail}")
+        question_id, expires_at = question["question_id"], _aware_utc(question["expires_at"])
+        while True:
+            # Every poll: a stop, a cap, or a changed hook wins; the run's end cancels the question.
+            guard_hit = _check_goal_guards()
+            if guard_hit is not None:
+                return None, guard_hit
+            status, question = _question_state(question_id)
+            if status == "answered":
+                break
+            if status != "pending":
+                return refuse(f"question {question_id} is {status} without a repair")
+            _wait_for_answer(expires_at)
+        try:
+            spec = parse_goal_repair_spec(question["answer_text"])
+        except QuestionRefused as refused:
+            return refuse(f"question {question_id}: {refused}")
+        return _accept_goal_repair(
+            conn, receipt_scope, repair_index=repair_index, question_id=question_id, run_id=run_id,
+            task=_goal_repair_task(envelope, task_id, spec, merged_tasks), now_iso=get_now_iso(),
+        ), ("running", None)
+
+    def _goal_needs_repair() -> bool:
+        """The last step, once nothing is left to run: verify the whole goal and end the run.
+
+        True when a repair was queued instead, so the same loop runs it like any other task and then
+        comes back here to verify everything again. An unfinished repair of an earlier run goes first.
+        """
+        nonlocal final_status, stop_reason
+        if final_status is not None or not envelope.has_goal_gate or not goal_task_ids.issubset(merged_tasks):
+            return False
+        failed_repair = next((task_id for task_id in parked_tasks if task_id not in goal_task_ids), None)
+        if failed_repair is not None:
+            final_status, stop_reason = _check_goal_guards() or ("failed_goal_check", _gate_reason(
+                "goal_repair", ("", f"{failed_repair} did not merge: {parked_tasks[failed_repair]}")))
+            return False
+        repair = _settle_goal_repairs()
+        if repair is None:
+            outcome = _verify_whole_goal()
+            if outcome[0] == "failed_goal_check":  # never on could_not_check, a stop, or a cap
+                repair, outcome = _request_goal_repair(outcome[1])
+            if repair is None:
+                final_status, stop_reason = outcome
+                return False
+        task, problem = _stored_goal_repair(envelope, repair, merged_tasks)
+        if task is None:
+            final_status, stop_reason = "failed_wave_integrity", f"wave_integrity: {repair['repair_task_id']}: {problem}"
+            return False
+        if critic_fn is None:
+            final_status, stop_reason = "failed_goal_check", "goal_repair: no critic can review a repair"
+            return False
+        tasks_by_id[task.task_id] = task
+        pending_ids.append(task.task_id)
+        return True
+
+    while pending_ids or awaiting or _goal_needs_repair():
         if awaiting:
             # Every poll: a stop, a cap, or a changed hook wins over the wait and over a new answer.
             guard_hit = _check_goal_guards()
@@ -3135,17 +3621,7 @@ def run_unattended_loop(
         next_task = _next_ready_task()
         if next_task is None:
             if awaiting:
-                _update_loop_progress(
-                    conn,
-                    run_id,
-                    cost_state=(cost_status, unknown_cost_ops),
-                    spent_usd=spent_usd,
-                    elapsed_active_sec=elapsed_active_sec,
-                    consecutive_failures=consecutive_failures,
-                    now_iso=get_now_iso(),
-                )
-                remaining = (min(item.expires_at for item in awaiting.values()) - _question_now()).total_seconds()
-                sleep_fn(max(0.0, min(poll_interval_sec, MAX_QUESTION_POLL_SEC, remaining)))
+                _wait_for_answer(min(item.expires_at for item in awaiting.values()))
             continue
         task_id = next_task
         task = tasks_by_id[task_id]
@@ -3340,6 +3816,8 @@ def run_unattended_loop(
                 task_park_reason = _policy_park(task.task_id, policy_problem)
                 break
 
+            if task.task_id not in goal_task_ids:
+                _set_goal_repair_status(conn, receipt_scope, task.task_id, "running", get_now_iso())
             watchdog_on = envelope.worker_watchdog_sec > 0
             turn_start = float(clock()) if watchdog_on else 0.0
             if getattr(worker_fn, "records_task_authors", False) is not True:
@@ -3804,7 +4282,9 @@ def run_unattended_loop(
             if merged_ok:
                 # First thing after the merge: a crash before this line is reconciled on restart.
                 _record_task_merge(
-                    conn, envelope, receipt_scope, task, merge_meta, run_id=run_id, now_iso=get_now_iso(),
+                    conn, envelope, receipt_scope, task,
+                    {**merge_meta, "is_repair": task.task_id not in goal_task_ids},
+                    run_id=run_id, now_iso=get_now_iso(),
                 )
             _advance_clock()
             if merged_ok:
@@ -3864,13 +4344,15 @@ def run_unattended_loop(
         if current_run is not None and current_run["status"] != "running":
             final_status = str(current_run["status"])
             stop_reason = current_run.get("stop_reason")
-        elif set(tasks_by_id).issubset(merged_tasks):
-            final_status = "completed"
+        elif goal_task_ids.issubset(merged_tasks) and not envelope.has_goal_gate:
+            final_status = "completed"  # a gated goal gets its verdict from _goal_needs_repair alone
         elif merged_tasks:
             final_status = "completed_with_parked"
         else:
             # The scheduler finished, but nothing was verified and integrated.
             final_status = "completed_all_parked"
+    if envelope.has_goal_gate:
+        _settle_goal_repairs()
 
     _update_loop_progress(
         conn,
@@ -3912,4 +4394,12 @@ def run_unattended_loop(
         "stop_reason": stop_reason,
         "breakers": breakers.list_breakers(run_id),
         "failovers": list_failover_checkpoints(conn, run_id),
+        # Both None for a goal without a gate; the second also when the gate was never reached.
+        "capability_probe": capability_probe,
+        "goal_verification": goal_verification,
+        # Every repair this goal used on this wave, also in earlier runs (empty without a gate).
+        "goal_repairs": [
+            {key: row[key] for key in ("repair_index", "repair_task_id", "status", "question_id", "run_id")}
+            for row in (_goal_repairs() if envelope.has_goal_gate else ())
+        ],
     }

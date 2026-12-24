@@ -11,6 +11,7 @@ proven directly against `run_unattended_loop` with counting callbacks.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -34,9 +35,12 @@ from ocx.loop_engine import (
     GoalEnvelope,
     LoopTaskSpec,
     _record_task_merge,
+    _set_goal_repair_status,
     classify_operation_cost,
     compute_hook_set_hash,
+    ensure_loop_goal_repairs_table,
     harness_usage_cost,
+    list_goal_repairs,
     load_goal_envelope_toml,
     resolve_loop_hook_paths,
     run_unattended_loop,
@@ -123,11 +127,21 @@ sys.exit(step.get("exit", 0))
 '''
 
 CRITIC_SCRIPT = r'''
-import json, sys
+import json, os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 prompt = sys.stdin.read()
+nonce = re.search(r"\[BEGIN RESULT (verify-[0-9a-f]{16})\]", prompt)
+if nonce:  # the final goal verification, not a Stage 2 review
+    with (HERE / "verifier_calls.jsonl").open("a", encoding="utf-8") as stream:
+        seen = sorted(str(path) for path in Path("src").glob("*"))
+        stream.write(json.dumps({"prompt": prompt, "cwd": str(Path.cwd()), "src": seen,
+                                 "env": sorted(os.environ)}) + "\n")
+    reply = json.loads((HERE / "verifier.json").read_text())
+    reply["result"] = reply["result"].replace("{nonce}", nonce[1])
+    sys.stdout.write(json.dumps(reply))
+    sys.exit(0)
 calls = HERE / "critic_calls.jsonl"
 prior = len(calls.read_text().splitlines()) if calls.exists() else 0
 with calls.open("a", encoding="utf-8") as stream:
@@ -1069,27 +1083,31 @@ class LockedGoalCliTests(GoalContractCliBase):
         self.assertTrue(record["allow_override"])
         self.assertEqual(record["widened"], ["--spend 6 (contract 5)"])
 
-    def test_unenforced_fields_refuse_execute_but_register_and_dry_run(self):
+    def test_checks_and_result_are_enforced_now(self):
         action = "create"
-        for field, extra in (
-            ("[[checks]]", '[[checks]]\nid = "c"\ncmd = "true"\n'),
-            ("result", 'result = "the feature works"\n'),
-            # An accepted spend cap never opens the way for a field that is still unenforced.
-            ("[[checks]]", 'agents_cap_usd = 1\ndriver_cap_usd = 1\n[[checks]]\nid = "c"\ncmd = "true"\n'),
-            ("result", 'agents_cap_usd = 1\ndriver_cap_usd = 1\nresult = "the feature works"\n'),
-        ):
-            with self.subTest(field=field):
+        for extra in ('[[checks]]\nid = "c"\ncmd = "true"\n', 'result = "the feature works"\n',
+                      'max_goal_repair_rounds = 1\n[result]\nsummary = "the feature works"\n'):
+            with self.subTest(extra=extra):
                 self.contract(extra=extra)
                 self.register(action)
                 action = "update"
                 code, payload, out, err = self.start(execute=False)
                 self.assertEqual(code, 0, err + out)
-                self.assertIn(field, payload["not_enforced_yet"])
-                code, _, out, err = self.start()
-                self.assertNotEqual(code, 0)
-                self.assertIn("goal_fields_not_enforced_yet", out + err)
-                self.assertIn(field, out + err)
-                self.assert_nothing_launched()
+                self.assertEqual(payload["not_enforced_yet"], [])
+
+    def test_malformed_stored_contract_json_refuses_execute(self):
+        self.contract(extra='[[checks]]\nid = "c"\ncmd = "true"\n')
+        self.register()
+        for column in ("checks_json", "limits_json"):
+            (good,), = self.sql(f"SELECT {column} FROM goals WHERE goal_id = 'e2e'")
+            for bad in ("not json", '"text"', "{}" if column == "checks_json" else "[]", '[{"id": "c"}]'):
+                with self.subTest(column=column, bad=bad):
+                    self.sql(f"UPDATE goals SET {column} = ? WHERE goal_id = 'e2e'", bad)
+                    code, _, out, err = self.start()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(f"goal_fields_not_enforced_yet: {column}", out + err)
+            self.sql(f"UPDATE goals SET {column} = ? WHERE goal_id = 'e2e'", good)
+        self.assert_nothing_launched()
 
     def test_spend_caps_are_accepted_stored_and_execute(self):
         self.contract(extra="agents_cap_usd = 40\ndriver_cap_usd = 2.5\n")
@@ -1425,6 +1443,446 @@ class GoalPolicyCliTests(GoalContractCliBase):
                 self.assertEqual(repair.call_count, repairs, err + out)
                 if not repairs:
                     self.assertIn("executor_policy_violation", out + err)
+
+
+class GoalGateCliBase(GoalContractCliBase):
+    """Fixture reviewers and assertions for goals that declare [[checks]] or a result."""
+
+    PASS = {"result": "The wave delivers it.\nVERDICT:{nonce}:pass", "total_cost_usd": 0.03}
+    REVIEWERS = '[reviewers]\nallowed = ["fixturecritic"]\n'
+
+    def setUp(self):
+        super().setUp()
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        harnesses = config["harnesses"]
+        # A worker of the same vendor as fixturecritic, a reviewer that really sends its model, and one
+        # whose CLI is not installed.
+        harnesses["fixturegoogle"] = {**harnesses["fixture"], "family": "google-labs", "model_provider": "google"}
+        harnesses["fixturesender"] = {
+            **harnesses["fixturecritic"], "family": "sender-labs", "default_model": "gemini-fixture",
+            "critic_argv_template": [*harnesses["fixturecritic"]["critic_argv_template"], "{model}"],
+        }
+        harnesses["fixturemissing"] = {
+            **harnesses["fixturecritic"], "family": "missing-labs", "executable": str(self.root / "no-such-cli"),
+        }
+        # The default chain's harness sends a model of no known vendor: the probe would rightly refuse it.
+        del config["defaults"]
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.main_sha = self.git("rev-parse", "HEAD")
+        self.verifier(self.PASS)
+
+    def verifier(self, reply):
+        (self.fixture_dir / "verifier.json").write_text(json.dumps(reply), encoding="utf-8")
+
+    def verifier_calls(self):
+        path = self.fixture_dir / "verifier_calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def gated(self, *commands, extra="", reviewers=REVIEWERS, **options):
+        checks = "".join(f'[[checks]]\nid = "c{n}"\ncmd = "{cmd}"\n' for n, cmd in enumerate(commands, start=1))
+        self.contract(extra=f'{extra}result = "src/t1.py sets A"\n{reviewers}{checks}', **options)
+
+    def assert_stopped(self, status, *, launched=1, verifier_calls=0):
+        """The run ended as `status` with exit 1; the stored row agrees and main never moved."""
+        code, payload, out, err = self.start()
+        self.assertIsNotNone(payload, err + out)
+        self.assertEqual((code, payload["status"]), (1, status), err + out)
+        (stored, ended, reason), = self.sql(
+            "SELECT status, ended_at, stop_reason FROM loop_runs WHERE run_id = ?", payload["run_id"])
+        self.assertEqual((stored, reason), (status, payload["stop_reason"]))
+        self.assertTrue(ended)
+        self.assertEqual(len(self.calls()), launched)
+        self.assertEqual(len(self.verifier_calls()), verifier_calls)
+        self.assertEqual(self.wave_exists(), bool(launched), "a merged wave is kept, never removed")
+        self.assert_main_untouched()
+        return payload
+
+    def assert_main_untouched(self):
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.main_sha)
+        self.assertNotIn("pitloop-goal-verif", self.git("worktree", "list", "--porcelain"))
+
+
+class GoalGateCliTests(GoalGateCliBase):
+    """The pre-launch probe and the final 3-state gate through the real CLI, worker, checks and verifier."""
+
+    def test_happy_path_completes_with_an_independent_nonce_verdict(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["harnesses"]["fixturecritic"]["auth_env_vars"] = ["FIXTURE_LOGIN"]
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.gated("test -f src/t1.py", tier=2)
+        self.critic_config({"fields": {"total_cost_usd": 0.02, "reviewed_files": ["src/t1.py"]}})
+        with patch.dict(os.environ, {"FIXTURE_LOGIN": "x", "FIXTURECRITIC_HOME": "x", "OTHER_TOKEN": "x"}):
+            code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual(payload["capability_probe"]["status"], "ready")
+        self.assertEqual(payload["goal_verification"]["outcome"], "pass")
+        self.assertEqual((payload["spent_usd"], payload["cost_status"]), (0.05, "reported"))
+        self.assertEqual((self.critic_calls(), len(self.verifier_calls())), (1, 1))
+        call, = self.verifier_calls()
+        self.assertEqual(call["src"], ["src/t1.py"], "the verifier sees the wave commit, not the checkout")
+        self.assertNotEqual(call["cwd"], str(self.repo))
+        self.assertIn("src/t1.py sets A", call["prompt"])
+        self.assertLessEqual({"FIXTURE_LOGIN", "FIXTURECRITIC_HOME"}, set(call["env"]))
+        self.assertNotIn("OTHER_TOKEN", call["env"], "the verifier gets no secret of anything else")
+        row, = self.sql("SELECT run_id, outcome, wave_sha, verifier_harness, verifier_provider, cost_usd "
+                        "FROM goal_verifications")
+        self.assertEqual(row, (payload["run_id"], "pass", self.git("rev-parse", "wave/e2e"),
+                               "fixturecritic", "google", 0.03))
+        self.assert_main_untouched()
+        # A restart launches no worker again, and verifies the same wave afresh.
+        code, _, out, err = self.start(as_json=False)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("[goal probe] ready", out)
+        self.assertIn("[goal verification] pass: all 1 checks passed", out)
+        self.assertEqual((len(self.calls()), len(self.verifier_calls())), (1, 2))
+
+    def test_a_blocked_probe_launches_no_worker(self):
+        for missing, options in (
+            ("teleport", {"reviewers": self.REVIEWERS + '[[checks]]\nid = "t"\ncmd = "true"\nrequires = ["teleport"]\n'}),
+            ("independent_verifier", {"executor": "fixturegoogle"}),
+            ("independent_verifier", {"extra": 'failover_executors = ["fixturegoogle"]\n'}),
+            ("independent_verifier", {"reviewers": self.REVIEWERS + '[executors]\nallowed = ["fixture", "fixturegoogle"]\n'}),
+            ("independent_verifier", {"reviewers": '[reviewers]\nallowed = ["fixturemissing"]\n'}),
+        ):
+            with self.subTest(missing=missing, options=options):
+                self.gated("true", **options)
+                payload = self.assert_stopped("could_not_check", launched=0)
+                self.assertEqual(payload["capability_probe"]["missing_capabilities"], [missing])
+                self.assertIn(missing, payload["stop_reason"])
+                self.assertIsNone(payload["goal_verification"])
+                self.assertEqual(payload["cost_status"], "zero_fixture")
+
+    def test_exit_zero_without_a_nonce_verdict_could_not_check(self):
+        self.gated("true")
+        self.verifier({"result": "Everything looks good to me. pass", "total_cost_usd": 0.03})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertIn("no_nonce_verdict", payload["stop_reason"])
+        self.assertEqual(payload["spent_usd"], 0.03)
+
+    def test_six_of_nine_unrun_checks_are_all_named(self):
+        self.gated("true", "exit 127", "exit 126", "true", "no-such-command-here", "exit 124",
+                   "echo 'Ran 0 tests in 0.000s'; exit 5", "exit 125", "true")
+        payload = self.assert_stopped("could_not_check")
+        unrun = ["c2", "c3", "c5", "c6", "c7", "c8"]
+        self.assertEqual(payload["goal_verification"]["unrun_checks"], unrun)
+        self.assertIn(f"unrun checks: {', '.join(unrun)}", payload["stop_reason"])
+        self.assertIn("6 of 9 checks did not run", payload["goal_verification"]["summary"])
+        self.assertEqual(payload["cost_status"], "zero_fixture")
+
+    def test_authors_that_exhaust_every_reviewer_could_not_check(self):
+        self.gated("true", extra='failover_executors = ["fixturegoogle"]\n')
+        self.scenario({"t1": [{"stdout": ZERO + "\n429 rate limit exceeded\n", "exit": 1},
+                              {"write": {"src/t1.py": "A = 1\n"}, "stdout": ZERO}]})
+        # The real probe already refuses this chain (see above); the final gate must not rely on that.
+        with patch("ocx.cli.run_capability_probe", return_value={"status": "ready"}):
+            payload = self.assert_stopped("could_not_check", launched=2)
+        self.assertEqual(self.sql("SELECT harness FROM loop_task_authors ORDER BY id"),
+                         [("fixture",), ("fixturegoogle",)])
+        self.assertEqual(payload["goal_verification"]["missing_capabilities"], ["independent_verifier"])
+
+    def test_a_failed_check_fails_the_goal_and_keeps_the_wave(self):
+        self.gated("true", "grep -q 'A = 2' src/t1.py")
+        payload = self.assert_stopped("failed_goal_check")
+        self.assertIn("failed checks: c2", payload["stop_reason"])
+        self.assertEqual(self.git("show", "wave/e2e:src/t1.py"), "A = 1")
+        self.assertEqual(payload["merged_tasks"], ["t1"])
+
+    def test_a_verifier_fail_verdict_fails_the_goal(self):
+        self.gated("true")
+        self.verifier({**self.PASS, "result": "A is wrong.\nVERDICT:{nonce}:fail"})
+        self.assert_stopped("failed_goal_check", verifier_calls=1)
+
+    def test_an_unknown_verifier_cost_is_reported_as_unknown(self):
+        self.gated("true")
+        self.verifier({"result": self.PASS["result"]})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual((payload["cost_status"], payload["unknown_cost_operations"]), ("unknown", ["goal_verify"]))
+
+    def test_an_invalid_verifier_cost_never_passes(self):
+        self.gated("true")
+        self.verifier({**self.PASS, "total_cost_usd": -1.0})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertEqual(payload["cost_status"], "unknown")
+
+    def test_goal_stop_wins_before_the_gate_and_before_the_verifier(self):
+        def stopping(real):
+            def run(*args, **kwargs):
+                result = real(*args, **kwargs)
+                self.assertEqual(self.cli("goal", "stop", "e2e", "--reason", "operator")[0], 0)
+                return result
+            return run
+
+        from ocx.goal_verifier import run_goal_checks
+
+        self.gated("true")
+        for target, real, verified in (
+            ("ocx.loop_engine._record_task_merge", _record_task_merge, False),
+            ("ocx.goal_verifier.run_goal_checks", run_goal_checks, True),
+        ):
+            with self.subTest(target=target), patch(target, stopping(real)):
+                payload = self.assert_stopped("stopped_goal")
+                self.assertEqual(payload["goal_verification"] is not None, verified)
+                self.assertEqual(payload["spent_usd"], 0.0)
+            self.assertEqual(self.cli("goal", "resume", "e2e")[0], 0)
+
+    def test_an_executed_model_outside_the_policy_never_passes(self):
+        policy = '[reviewers]\nallowed = ["fixturesender"]\nallowed_models = ["gemini-fixture"]\n'
+        self.gated("true", reviewers=policy)
+        self.verifier({**self.PASS, "model": "gemini-other"})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertIn("reviewer_policy_violation", payload["stop_reason"])
+        self.assertEqual(payload["spent_usd"], 0.03, "a refused verdict was still paid for")
+        self.verifier({**self.PASS, "model": "gemini-fixture"})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+
+
+class GoalRepairCliTests(GoalGateCliBase):
+    """One bounded repair of a goal whose parts all merged but do not fit together (A = 1, B = 2)."""
+
+    COST = {"total_cost_usd": 0.0, "cost_status": "zero_fixture"}
+    # The executor is always named: "auto" could route to a real CLI of this machine.
+    SPEC = {"goal": "Make A equal to B", "allowed_paths": ["src/a.py"], "acceptance_cmd": "test -f src/a.py",
+            "executor": "fixture"}
+    A_EQUALS_B = "test $(cut -c5- src/a.py) = $(cut -c5- src/b.py)"
+
+    def setUp(self):
+        super().setUp()
+        self.repair_id = self.repair_task(1)
+        self.goal_file()
+        self.repair_writes({"src/a.py": "A = 2\n"})
+        self.critic_config({"fields": {**self.COST, "reviewed_files": ["src/a.py", "src/b.py"]}})
+        self.asked = []
+
+    def repair_task(self, index):
+        scope = "\0".join(("repo", str(self.repo), "e2e", "wave/e2e"))
+        return f"goal-repair-{hashlib.sha256(scope.encode()).hexdigest()[:8]}-{index}"
+
+    def goal_file(self, *, owner='owner_planner = "lead"\n', rounds=1, check=A_EQUALS_B, policy="", extra="",
+                  executor="fixture", t2_tier=1):
+        self.write_goal(
+            [{"id": "t1", "paths": ["src/a.py"], "executor": executor},
+             {"id": "t2", "paths": ["src/b.py"], "executor": executor, "tier": t2_tier,
+              "acceptance": "grep -q '^B = ' src/b.py"}],
+            extra=f'spend_cap_usd = 5\n{owner}max_goal_repair_rounds = {rounds}\n{extra}result = "A equals B"\n'
+                  f'{self.REVIEWERS}{policy}[[checks]]\nid = "equal"\ncmd = "{check}"\n',
+        )
+
+    def repair_writes(self, files, **step):
+        self.scenario({
+            "t1": [{"write": {"src/a.py": "A = 1\n"}, "stdout": ZERO}],
+            "t2": [{"write": {"src/b.py": "B = 2\n"}, "stdout": ZERO}],
+            # A second round needs a change of its own to commit.
+            self.repair_id: [{"write": {path: text + "\n" * extra for path, text in files.items()}, "stdout": ZERO, **step}
+                             for extra in range(2)],
+        })
+
+    def repairing(self, **changes):
+        """Real inbox delivery, then the planner submits a repair through the real CLI."""
+        spec_path = self.root / "repair.json"
+        spec_path.write_text(json.dumps({**self.SPEC, **changes}), encoding="utf-8")
+
+        def deliver(conn, question_id, **options):
+            result = deliver_question_to_planner(conn, question_id, **{**options, "env": {}})
+            self.assertTrue(result[0], result)
+            self.asked.append(get_question(conn, question_id))
+            code, out, err = self.cli("loop", "repair", question_id, "--from-file", str(spec_path), "--actor", "lead")
+            self.assertEqual(code, 0, err + out)
+            return result
+        return patch("ocx.loop_engine.deliver_question_to_planner", deliver)
+
+    def ledger(self):
+        return self.sql("SELECT repair_index, repair_task_id, status FROM loop_goal_repairs ORDER BY repair_index")
+
+    def assert_completed(self):
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assert_main_untouched()
+        return payload
+
+    def assert_failed(self, status="failed_goal_check", *, wave_a="A = 1", repair_launches=0):
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (1, status), err + out)
+        self.assertEqual(self.git("show", "wave/e2e:src/a.py"), wave_a)
+        self.assertEqual(self.git("show", "wave/e2e:src/b.py"), "B = 2")
+        self.assertEqual(len(self.calls(self.repair_id)), repair_launches)
+        self.assert_main_untouched()
+        return payload
+
+    def test_a_repair_from_the_wave_tip_passes_the_whole_gate_again(self):
+        self.goal_file(t2_tier=3)
+        with self.repairing(tier=1):
+            payload = self.assert_completed()
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2", self.repair_id])
+        self.assertEqual([(row["repair_index"], row["repair_task_id"], row["status"]) for row in payload["goal_repairs"]],
+                         [(1, self.repair_id, "merged")])
+        question, = self.asked
+        asked = json.loads(question["question_json"])
+        self.assertEqual((question["kind"], asked["repair_index"], asked["existing_task_ids"]),
+                         ("goal_repair", 1, ["t1", "t2"]))
+        self.assertEqual([item["check_id"] for item in asked["failed_checks"]], ["equal"])
+        # Cut from the wave tip that failed, so it holds both tasks; never below the goal's highest tier.
+        self.assertEqual(self.sql("SELECT base_sha, tier FROM tasks WHERE task_id = ?", self.repair_id),
+                         [(asked["wave_sha"], 3)])
+        self.assertEqual(self.git("show", f"{asked['wave_sha']}:src/a.py"), "A = 1")
+        self.assertEqual(self.git("show", f"pitloop/{self.repair_id}:src/b.py"), "B = 2")
+        self.assertEqual(self.git("show", "wave/e2e:src/a.py"), "A = 2")
+        self.assertEqual(self.critic_calls(), 2, "one review of t2 and one of the repair")
+        self.assertEqual(self.sql("SELECT task_id, is_repair FROM loop_task_merges ORDER BY task_id"),
+                         [(self.repair_id, 1), ("t1", 0), ("t2", 0)])
+        self.assertEqual(self.sql("SELECT harness, provider FROM loop_task_authors WHERE task_id = ?", self.repair_id),
+                         [("fixture", "anthropic")])
+        self.assertEqual(self.sql("SELECT outcome FROM goal_verifications ORDER BY id"), [("fail",), ("pass",)])
+        self.assertEqual(len(self.verifier_calls()), 1)
+
+    def test_a_restart_after_the_repair_launches_nothing_and_checks_its_receipt(self):
+        with self.repairing():
+            self.assert_completed()
+        launched, reviewed = len(self.calls()), self.critic_calls()
+        with patch("ocx.loop_engine.deliver_question_to_planner") as deliver:
+            payload = self.assert_completed()
+            self.assertEqual(payload["merged_tasks"], ["t1", "t2", self.repair_id])
+            self.sql("UPDATE loop_goal_repairs SET spec_sha256 = 'drifted'")
+            payload = self.assert_failed("failed_wave_integrity", wave_a="A = 2", repair_launches=1)
+        self.assertIn(f"{self.repair_id}: repair spec changed after it merged", payload["stop_reason"])
+        deliver.assert_not_called()
+        self.assertEqual((len(self.calls()), self.critic_calls(), len(self.asked)), (launched, reviewed, 1))
+
+    def crash_then_restart(self, target, real, crashes, *, ledger, repair_launches):
+        """Crash inside `target`, then prove that a restart finishes the same repair without a question."""
+        def crashing(*args, **kwargs):
+            if crashes(args):
+                raise RuntimeError("crash")
+            return real(*args, **kwargs)
+
+        with self.repairing(), patch(target, crashing), self.assertRaisesRegex(RuntimeError, "crash"):
+            self.start()
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM sqlite_master WHERE name = 'loop_goal_repairs'"), [(1,)])
+        self.assertEqual((self.ledger(), len(self.calls(self.repair_id))), (ledger, repair_launches))
+        with patch("ocx.loop_engine.deliver_question_to_planner") as deliver:
+            payload = self.assert_completed()
+        deliver.assert_not_called()
+        self.assertEqual(self.ledger(), [(1, self.repair_id, "merged")])
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2", self.repair_id])
+        self.assertEqual(self.sql("SELECT is_repair FROM loop_task_merges WHERE task_id = ?", self.repair_id), [(1,)])
+        self.assertEqual({task: len(self.calls(task)) for task in ("t1", "t2", self.repair_id)},
+                         {"t1": 1, "t2": 1, self.repair_id: 1})
+
+    def test_a_crash_after_acceptance_resumes_the_same_repair(self):
+        self.crash_then_restart(
+            "ocx.loop_engine._set_goal_repair_status", _set_goal_repair_status, lambda args: True,
+            ledger=[(1, self.repair_id, "accepted")], repair_launches=0)
+
+    def test_a_crash_between_the_answer_and_the_ledger_never_asks_twice(self):
+        self.crash_then_restart(
+            "ocx.loop_engine._accept_goal_repair", None, lambda args: True, ledger=[], repair_launches=0)
+
+    def test_a_crash_between_the_repair_merge_and_its_receipt_is_reconciled(self):
+        self.crash_then_restart(
+            "ocx.loop_engine._record_task_merge", _record_task_merge, lambda args: args[3].task_id == self.repair_id,
+            ledger=[(1, self.repair_id, "running")], repair_launches=1)
+
+    def test_a_tampered_unfinished_repair_never_launches(self):
+        with self.repairing(), patch("ocx.loop_engine._set_goal_repair_status", side_effect=RuntimeError("crash")), \
+                self.assertRaisesRegex(RuntimeError, "crash"):
+            self.start()
+        self.sql("UPDATE loop_goal_repairs SET spec_json = replace(spec_json, 'src/a.py', 'src/b.py')")
+        payload = self.assert_failed("failed_wave_integrity")
+        self.assertIn("repair spec changed after it was accepted", payload["stop_reason"])
+
+    def test_a_second_failure_ends_the_goal_and_keeps_the_wave(self):
+        self.repair_writes({"src/a.py": "A = 3\n"})
+        with self.repairing():
+            payload = self.assert_failed(wave_a="A = 3", repair_launches=1)
+        self.assertIn("no repair round is left (1 of 1 used)", payload["stop_reason"])
+        self.assertIn("failed checks: equal", payload["stop_reason"])
+        self.assertEqual((self.ledger(), len(self.asked)), ([(1, self.repair_id, "merged")], 1))
+        self.assertEqual(self.sql("SELECT outcome FROM goal_verifications"), [("fail",), ("fail",)])
+
+    def test_a_repair_that_breaks_an_accumulated_check_is_rolled_back(self):
+        self.repair_writes({"src/b.py": "C = 1\n"})
+        with self.repairing(allowed_paths=["src/b.py"], acceptance_cmd="test -f src/b.py"):
+            payload = self.assert_failed(repair_launches=1)
+        self.assertIn("merge_failed", payload["parked_tasks"][self.repair_id])
+        self.assertIn("Post-merge check for 't2' failed", payload["stop_reason"])
+        self.assertEqual(self.ledger(), [(1, self.repair_id, "failed")])
+        self.assertEqual(payload["merged_tasks"], ["t1", "t2"])
+
+    def test_a_rejected_repair_never_merges(self):
+        self.critic_config({"fields": {**self.COST, "verdict": "changes_requested", "reviewed_files": ["src/a.py"],
+                                       "blockers": [PlannerQuestionCliTests.finding("Wrong constant", "fix")]}})
+        with self.repairing():
+            payload = self.assert_failed(repair_launches=2)
+        self.assertIn(self.repair_id, payload["parked_tasks"])
+        self.assertEqual(self.ledger(), [(1, self.repair_id, "failed")])
+
+    def assert_refused_repair(self, wanted):
+        with self.repairing(executor=wanted):
+            payload = self.assert_failed()
+        self.assertTrue(payload["parked_tasks"][self.repair_id].startswith("executor_policy_violation:"), payload)
+        self.assertIn("executor_policy_violation", payload["stop_reason"])
+        self.assertEqual(self.ledger(), [(1, self.repair_id, "parked")])
+        self.assertEqual(self.sql("SELECT * FROM loop_task_authors WHERE task_id = ?", self.repair_id), [])
+
+    def test_a_disallowed_executor_never_launches(self):
+        self.goal_file(policy='[executors]\nallowed = ["fixture"]\n')
+        self.assert_refused_repair("fixturemodel")
+
+    def test_a_disallowed_model_never_launches(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["harnesses"]["fixturemodel"]["default_model"] = "claude-fixture"  # a name that proves its vendor
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.goal_file(executor="fixturemodel", policy='[executors]\nallowed = ["fixturemodel", "fixturealt"]\n'
+                                                       'allowed_models = ["claude-fixture"]\n')
+        self.assert_refused_repair("fixturealt")
+
+    def test_hook_drift_in_the_repair_worktree_stops_the_loop(self):
+        self.goal_file(extra='hook_paths = ["hooks/project_guard.sh"]\n')
+        self.repair_writes({"src/a.py": "A = 2\n"}, raw_write={"hooks/project_guard.sh": "#!/bin/sh\nexit 1\n"})
+        with self.repairing():
+            self.assert_failed("stopped_hook_changed", repair_launches=1)
+        self.assertEqual(self.critic_calls(), 0)
+        reasons = " ".join(str(row) for row in self.sql("SELECT * FROM loop_breakers WHERE tripped = 1"))
+        self.assertIn(f"worktree_hook_changed:{self.repair_id}:hooks/project_guard.sh", reasons)
+
+    def test_nobody_is_asked_without_a_real_failure_an_owner_or_a_round(self):
+        for options, status in (({"check": "exit 127"}, "could_not_check"), ({"owner": ""}, "failed_goal_check"),
+                                ({"rounds": 0}, "failed_goal_check")):
+            with self.subTest(options=options):
+                self.goal_file(**options)
+                self.assert_failed(status)
+                self.assertEqual(self.sql("SELECT COUNT(*) FROM loop_questions"), [(0,)])
+                self.assertEqual(self.ledger(), [])
+
+    def test_an_unanswered_or_undelivered_question_fails_the_goal(self):
+        self.goal_file(extra="question_timeout_sec = 1\n")
+        with patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "0"}):
+            self.assertIn("is expired without a repair", self.assert_failed()["stop_reason"])
+        with patch.dict(os.environ, {"OCX_DISABLE_PLANNER_NOTIFY": "1"}):
+            self.assertIn("not delivered: planner_notify_disabled", self.assert_failed()["stop_reason"])
+        self.assertEqual(self.sql("SELECT status FROM loop_questions ORDER BY rowid"), [("expired",), ("cancelled",)])
+        self.assertEqual(self.ledger(), [])
+
+    def test_goal_stop_while_waiting_cancels_the_question(self):
+        def deliver(conn, question_id, **options):
+            self.assertEqual(self.cli("goal", "stop", "e2e", "--reason", "operator")[0], 0)
+            return True, {}
+
+        with patch("ocx.loop_engine.deliver_question_to_planner", deliver):
+            self.assert_failed("stopped_goal")
+        self.assertEqual(self.sql("SELECT kind, status FROM loop_questions"), [("goal_repair", "cancelled")])
+
+    def test_the_ledger_is_added_to_an_older_database_once(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            scope = {"project": "repo", "repo_root": self.repo, "goal_id": "e2e", "wave_branch": "wave/e2e"}
+            self.assertEqual(list_goal_repairs(conn, **scope), [])
+            for _ in range(2):
+                ensure_loop_goal_repairs_table(conn)
+            self.assertEqual(list_goal_repairs(conn, **scope), [])
+            with self.assertRaisesRegex(ValueError, "invalid goal repair status"):
+                _set_goal_repair_status(conn, ("repo", str(self.repo), "e2e", "wave/e2e"), "r", "done", "now")
+            self.assertFalse(conn.in_transaction)
 
 
 class Counter:

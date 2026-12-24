@@ -46,6 +46,7 @@ from ocx.loop_engine import (
     check_goal_executor_policy,
     check_goal_reviewer_policy,
     classify_failure,
+    combine_goal_policies,
     compute_hook_set_hash,
     compute_task_spec_sha256,
     create_loop_run,
@@ -59,6 +60,7 @@ from ocx.loop_engine import (
     stop_loop_run,
     validate_goal_envelope,
 )
+from ocx.goal_verifier import CapabilityProbeResult, GoalCheckSpec, GoalVerificationReport
 from ocx.loop_questions import (
     answer_question, cancel_pending_questions, create_question, deliver_question_to_planner, list_questions,
 )
@@ -216,6 +218,186 @@ class GoalFileContractTests(unittest.TestCase):
                 self.assertIsNotNone(check_goal_executor_policy(policy, "codex", model, model_sent=sent))
         self.assertIsNotNone(check_goal_executor_policy({"require_explicit_model": True}, "codex", "auto"))
         self.assertIsNone(check_goal_executor_policy({"require_explicit_model": True}, "codex", "gpt-5"))
+
+
+    def test_goal_gate_fields_are_parsed(self) -> None:
+        base = "spend_cap_usd = 1\n"
+        plain = self.load(base + self.TASK)
+        self.assertEqual((plain.checks, plain.result_summary, plain.max_goal_repair_rounds), ((), "", 0))
+        self.assertFalse(plain.has_goal_gate)
+        envelope = self.load(base + '[[checks]]\nid = "c"\ncmd = "true"\nrequires = ["db"]\n' + self.TASK)
+        self.assertEqual(envelope.checks, (GoalCheckSpec("c", "true", capabilities=("db",)),))
+        self.assertTrue(envelope.has_goal_gate)
+        validate_goal_envelope(envelope)
+        json.dumps(envelope.to_dict())
+        for text in ('[goal]\nresult_summary = "works"\nresult = "other"\n', '[goal]\nresult = "works"\n',
+                     'result = "works"\n', '[result]\nsummary = "works"\n', '[result]\ndescription = "works"\n',
+                     '[goal]\nresult = {summary = "works"}\n'):
+            with self.subTest(text=text):
+                envelope = self.load(base + text + self.TASK)
+                self.assertEqual((envelope.result_summary, envelope.deferred_fields), ("works", ()))
+        for text in ("max_goal_repair_rounds = 2\n", "[goal]\nmax_goal_repair_rounds = 2\n",
+                     "[limits]\nmax_goal_repair_rounds = 2\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.load(base + text + self.TASK).max_goal_repair_rounds, 2)
+
+    def test_malformed_goal_gate_fields_are_refused(self) -> None:
+        for text in ("max_goal_repair_rounds = -1\n", "max_goal_repair_rounds = true\n",
+                     "max_goal_repair_rounds = 1.0\n", 'max_goal_repair_rounds = "1"\n', "result = 5\n",
+                     'result = " "\n', '[result]\nsummary = ""\n', '[goal]\nresult = {text = "works"}\n',
+                     '[[checks]]\nid = "c"\n', '[[checks]]\ncmd = "true"\ntimeout_sec = 0\n',
+                     '[[checks]]\nid = "c"\ncmd = "a"\n[[checks]]\nid = "c"\ncmd = "b"\n'):
+            with self.subTest(text=text), self.assertRaises(EnvelopeValidationError):
+                self.load("spend_cap_usd = 1\n" + text + self.TASK)
+        spec = GoalCheckSpec("c", "true")
+        for changes in ({"checks": ({"id": "c", "cmd": "true"},)}, {"checks": (spec, spec)}, {"checks": "c"},
+                        {"checks": (replace(spec, command=" "),)}, {"checks": (replace(spec, timeout_sec=0),)},
+                        {"result_summary": None}, {"max_goal_repair_rounds": True}):
+            with self.subTest(changes=changes), self.assertRaises(EnvelopeValidationError):
+                validate_goal_envelope(replace(_make_envelope(), **changes))
+
+    def test_combined_policy_allows_only_what_every_policy_allows(self) -> None:
+        self.assertIsNone(combine_goal_policies([None, None], "reviewers"))
+        self.assertEqual(
+            combine_goal_policies(
+                [{"reviewers": ["claude", "codex"]}, '{"reviewers": ["codex", "agy"], "models": ["m"]}'], "reviewers"),
+            {"reviewers": ["codex"], "models": ["m"]},
+        )
+        self.assertEqual(combine_goal_policies(
+            [{"models": ["m"], "require_explicit_model": True}, {"models": ["m"]}], "executors"),
+            {"models": ["m"], "require_explicit_model": True})
+        for policies in ([{"reviewers": ["claude"]}, {"reviewers": ["codex"]}], [None, "not json"],
+                         [{"reviewers": ["claude"]}, "[]"], [{"reviewers": ["claude"]}, {"reviewers": [""]}],
+                         [{"reviewers": ["claude"]}, {"models": "opus"}]):
+            with self.subTest(policies=policies):
+                combined = combine_goal_policies(policies, "reviewers")
+                self.assertIsNotNone(check_goal_reviewer_policy(combined, "claude", "opus"))
+
+
+class GoalGateEngineTests(unittest.TestCase):
+    """The probe before the first worker and the 3-state verdict after the last merge."""
+
+    READY = CapabilityProbeResult("ready")
+
+    def setUp(self) -> None:
+        self.conn = _make_db()
+        self.addCleanup(self.conn.close)
+        self.launched: list[str] = []
+        self.verified: list[str] = []
+
+    def run_loop(self, verdict=None, *, probe=READY, gate=True, spend=10.0, **options) -> dict:
+        def worker(task: LoopTaskSpec, round_num: int, feedback: str | None) -> dict:
+            self.launched.append(task.task_id)
+            return {"exit_code": 0, "tree_hash": f"t{len(self.launched)}", "cost_usd": 0.0}
+
+        def verify_goal(run_id: str):
+            self.verified.append(run_id)
+            if isinstance(verdict, Exception):
+                raise verdict
+            return verdict
+
+        def probe_fn():
+            if isinstance(probe, Exception):
+                raise probe
+            return probe
+
+        envelope = options.pop("envelope", None) or _make_envelope(spend_cap_usd=spend)
+        if gate:
+            envelope = replace(envelope, result_summary="it works")
+        return run_unattended_loop(self.conn, envelope, **{
+            "worker_fn": worker, "verify_fn": lambda task: {"passed": True}, "critic_fn": _approve_critic,
+            "merge_fn": lambda task, branch: (True, "merged"), "capability_probe_fn": probe_fn,
+            "goal_verify_fn": verify_goal, **options,
+        })
+
+    @staticmethod
+    def report(outcome: str = "pass", **changes) -> GoalVerificationReport:
+        return GoalVerificationReport(**{"outcome": outcome, "summary": "why", "verifier_calls": 1,
+                                         "cost_usd": 0.5, **changes})
+
+    def test_a_gated_goal_without_a_verifier_never_starts(self) -> None:
+        with self.assertRaisesRegex(EnvelopeValidationError, "goal_verify_fn is required"):
+            self.run_loop(goal_verify_fn=None)
+        self.assertEqual((self.launched, list_loop_runs(self.conn)), ([], []))
+
+    def test_a_goal_without_checks_and_result_has_no_gate(self) -> None:
+        result = self.run_loop(probe=AssertionError("probe ran"), gate=False)
+        self.assertEqual((result["status"], self.verified), ("completed", []))
+        self.assertIsNone(result["capability_probe"])
+        self.assertIsNone(result["goal_verification"])
+
+    def test_every_unproven_probe_stops_before_the_first_worker(self) -> None:
+        blocked = CapabilityProbeResult("could_not_check", ("browser",), ("no browser was found",))
+        for probe in (blocked, blocked.to_dict(), RuntimeError("boom"), None, {}, {"status": "ready", "ok": False}):
+            with self.subTest(probe=probe):
+                result = self.run_loop(self.report(), probe=probe)
+                row = get_loop_run(self.conn, result["run_id"])
+                self.assertEqual((result["status"], row["status"]), ("could_not_check", "could_not_check"))
+                self.assertTrue(row["ended_at"])
+                self.assertTrue(row["stop_reason"].startswith("capability_probe: "))
+                self.assertIsNone(result["goal_verification"])
+                self.assertEqual((self.launched, self.verified), ([], []))
+                if probe is blocked:
+                    self.assertIn("missing: browser; no browser was found", row["stop_reason"])
+
+    def test_without_a_probe_callback_the_loop_probes_the_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            envelope = replace(_make_envelope(), repo_root=tmp)  # its task runs on "auto": no known vendor
+            result = self.run_loop(self.report(), envelope=envelope, capability_probe_fn=None)
+        self.assertEqual((result["status"], self.launched), ("could_not_check", []))
+        self.assertEqual(result["capability_probe"]["missing_capabilities"], ("independent_verifier",))
+
+    def test_the_verdict_decides_the_run_and_doubt_is_never_a_pass_or_a_fail(self) -> None:
+        for verdict, status in (
+            (self.report("pass"), "completed"), (self.report("fail").to_dict(), "failed_goal_check"),
+            (self.report("could_not_check"), "could_not_check"), (RuntimeError("boom"), "could_not_check"),
+            ({"outcome": "PASS"}, "could_not_check"), ({}, "could_not_check"), (None, "could_not_check"),
+            (True, "could_not_check"),
+        ):
+            with self.subTest(verdict=verdict):
+                result = self.run_loop(verdict)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(get_loop_run(self.conn, result["run_id"])["status"], status)
+                self.assertEqual(self.verified[-1], result["run_id"])
+                self.assertEqual(result["merged_tasks"], ["t1"])
+                self.assertEqual(result["stop_reason"] is None, status == "completed")
+
+    def test_the_verifier_cost_is_accounted_honestly(self) -> None:
+        for changes, spent, cost_status, unknown in (
+            ({}, 0.5, "reported", []), ({"cost_usd": None}, 0.0, "unknown", ["goal_verify"]),
+            ({"cost_usd": None, "verifier_calls": 0}, 0.0, "reported", []),
+        ):
+            with self.subTest(changes=changes):
+                result = self.run_loop(self.report(**changes))
+                self.assertEqual((result["status"], result["spent_usd"]), ("completed", spent))
+                self.assertEqual((result["cost_status"], result["unknown_cost_operations"]), (cost_status, unknown))
+        self.assertEqual(self.run_loop(RuntimeError("boom"))["cost_status"], "unknown")
+        for bad in (-1.0, math.nan, math.inf, "1"):
+            with self.subTest(bad=bad):
+                result = self.run_loop(self.report(cost_usd=bad))
+                self.assertEqual((result["status"], result["cost_status"]), ("could_not_check", "unknown"))
+                self.assertIn("invalid_cost", result["stop_reason"])
+
+    def test_a_guard_that_trips_after_the_last_merge_runs_no_verifier(self) -> None:
+        def merge_then_stop(task: LoopTaskSpec, branch: str) -> tuple[bool, str]:
+            stop_loop_run(self.conn, list_loop_runs(self.conn)[0]["run_id"], "operator")
+            return True, "merged"
+
+        merged: list[str] = []
+        self.assertEqual(self.run_loop(self.report(), merge_fn=merge_then_stop)["status"], "stopped_manual")
+        result = self.run_loop(
+            self.report(), merge_fn=lambda task, branch: (merged.append(branch) is None, "merged"),
+            hook_hash_fn=lambda: "changed" if merged else "hookhash-v1",
+        )
+        self.assertEqual((result["status"], result["merged_tasks"]), ("stopped_hook_changed", ["t1"]))
+        self.assertEqual(self.verified, [])
+
+    def test_an_unmerged_task_never_reaches_the_gate(self) -> None:
+        result = self.run_loop(self.report(), merge_fn=lambda task, branch: (False, "conflict"))
+        self.assertEqual((result["status"], self.verified), ("completed_all_parked", []))
+
+    def test_a_verifier_without_parameters_is_called_too(self) -> None:
+        self.assertEqual(self.run_loop(goal_verify_fn=lambda: self.report())["status"], "completed")
 
 
 class PolicyEngineTests(unittest.TestCase):
