@@ -1969,10 +1969,34 @@ CREATE INDEX IF NOT EXISTS idx_goal_verifications_scope
 CREATE INDEX IF NOT EXISTS idx_goal_verifications_run
     ON goal_verifications(run_id);
 """
+
+# The bounded repairs of a goal whose final check failed. Each row is written before its worker
+# starts, so the rows are the repair counter. status is an enum that loop_engine.py validates in
+# Python. spec_sha256 is the task contract hash that the merge receipt of the repair must match.
+LOOP_GOAL_REPAIRS_DDL = """
+CREATE TABLE IF NOT EXISTS loop_goal_repairs (
+    project TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    wave_branch TEXT NOT NULL,
+    repair_index INTEGER NOT NULL,
+    repair_task_id TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    spec_sha256 TEXT NOT NULL,
+    question_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project, repo_root, goal_id, wave_branch, repair_index)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_loop_goal_repairs_task
+    ON loop_goal_repairs(project, repo_root, goal_id, wave_branch, repair_task_id);
+"""
 SQLITE_DDL += (
     TASK_LESSONS_DDL + TELEMETRY_V2_DDL + GOVERNANCE_DDL + RUNTIME_BINDINGS_DDL + GOAL_CONTROL_DDL
     + DELEGATION_JOBS_DDL + PLANNER_DELIVERY_DDL + LOOP_RESTART_DDL + LOOP_QUESTIONS_DDL
-    + GOAL_VERIFICATIONS_DDL
+    + GOAL_VERIFICATIONS_DDL + LOOP_GOAL_REPAIRS_DDL
 )
 # The same script without the PRAGMAs, which SQLite refuses inside a transaction.
 LEDGER_TABLES_DDL = SQLITE_DDL.removeprefix(LEDGER_PRAGMAS)

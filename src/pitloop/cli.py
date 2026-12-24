@@ -246,6 +246,7 @@ from .loop_engine import (
     worktree_hook_rel_paths,
     get_loop_run,
     goal_control_problem,
+    list_goal_repairs,
     list_loop_runs,
     load_goal_envelope_toml,
     load_planner_rulings,
@@ -259,6 +260,7 @@ from .loop_engine import (
 )
 from .loop_questions import (
     QUESTION_STATUSES, QuestionRefused, answer_question, list_questions, question_overdue, question_summary,
+    submit_goal_repair,
 )
 from .rollover import (
     can_execute_clear,
@@ -1377,6 +1379,14 @@ def _parser(prog: str | None = None) -> argparse.ArgumentParser:
             l_answer.add_argument("--actor", default=None, help="Required: your planner name; must match the question's recipient")
             l_answer.add_argument("--override-actor", dest="override_actor", action="store_true", help="Answer a question addressed to another planner; recorded in the provenance")
             l_answer.add_argument("--json", action="store_true", help="Print JSON")
+
+            l_repair = loop_sub.add_parser("repair", help="Answer one pending goal_repair question with a repair spec")
+            _add_paths(l_repair, inherited=True)
+            l_repair.add_argument("question_id", help="Question ID (see: pitloop loop questions --pending)")
+            l_repair.add_argument("--from-file", dest="from_file", required=True, type=lambda v: Path(v).expanduser(), metavar="SPEC_JSON", help="JSON object: goal, allowed_paths, acceptance_cmd; optional: fast_acceptance_cmd, executor, tier")
+            l_repair.add_argument("--actor", default=None, help="Required: your planner name; must match the question's recipient")
+            l_repair.add_argument("--override-actor", dest="override_actor", action="store_true", help="Answer a question addressed to another planner; recorded in the provenance")
+            l_repair.add_argument("--json", action="store_true", help="Print JSON")
 
             l_questions = loop_sub.add_parser("questions", help="List loop questions and their answers")
             _add_paths(l_questions, inherited=True)
@@ -10975,12 +10985,16 @@ def _build_loop_callbacks(
     watched_hooks = tuple(getattr(envelope, "hook_paths", ()) or ())
 
     def _task_worktrees() -> list[tuple[str, Path]]:
+        """The worktrees of the goal's tasks and of every goal repair that this wave ever accepted."""
         found: list[tuple[str, Path]] = []
-        for spec in envelope.tasks:
-            row = machine.get_task(project, spec.task_id)
-            path = Path(row.worktree) if row is not None and row.worktree else default_worktree_path(repo_root, spec.task_id)
+        repairs = list_goal_repairs(
+            machine.connection, project=project, repo_root=repo_root, goal_id=goal_id, wave_branch=envelope.wave_branch,
+        )
+        for task_id in (*(spec.task_id for spec in envelope.tasks), *(repair["repair_task_id"] for repair in repairs)):
+            row = machine.get_task(project, task_id)
+            path = Path(row.worktree) if row is not None and row.worktree else default_worktree_path(repo_root, task_id)
             if path.is_dir():
-                found.append((spec.task_id, path))
+                found.append((task_id, path))
         return found
 
     def hook_hash_fn() -> str:
@@ -11351,7 +11365,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                     "run_id", "status", "merged_tasks", "parked_tasks", "skipped_tasks",
                     "verified_merged_count", "parked_count", "skipped_count",
                     "failovers", "stop_reason", "spent_usd", "cost_status", "unknown_cost_operations",
-                    "runtime", "capability_probe", "goal_verification",
+                    "runtime", "capability_probe", "goal_verification", "goal_repairs",
                 )
             }
             if arguments.json:
@@ -11376,6 +11390,8 @@ def _loop(arguments: argparse.Namespace) -> int:
                     # A summary may carry the verifier's whole answer; its first line names every check.
                     first_line = (str(verification.get("summary") or "").splitlines() or ["-"])[0]
                     print(f"  [goal verification] {verification['outcome']}: {first_line}")
+                for repair in summary["goal_repairs"] or ():
+                    print(f"  [goal repair] {repair['repair_task_id']}: {repair['status']}")
             # Only a run where every task was verified and wave-integrated is a success;
             # a parked-only or partly parked run never exits 0.
             return 0 if summary["status"] == "completed" else 1
@@ -11439,11 +11455,18 @@ def _loop(arguments: argparse.Namespace) -> int:
         else:
             print(f"Stopped loop {stopped['run_id']} ({stopped['stop_reason']})")
         return 0
-    if action == "answer":
+    if action in ("answer", "repair"):
         try:
+            if action == "repair":
+                try:
+                    submit, text = submit_goal_repair, arguments.from_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as error:
+                    raise QuestionRefused("repair_spec_unreadable", f"{arguments.from_file}: {error}") from error
+            else:
+                submit, text = answer_question, arguments.answer_text
             with _open_machine(arguments.db, arguments.state_out) as machine:
-                answered = answer_question(
-                    machine.connection, arguments.question_id, arguments.answer_text,
+                answered = submit(
+                    machine.connection, arguments.question_id, text,
                     actor=arguments.actor, override_actor=arguments.override_actor,
                 )
         except QuestionRefused as refused:
@@ -11451,7 +11474,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                 print(json.dumps({"ok": False, "refused": True, "reason": refused.reason, "message": str(refused)},
                                  ensure_ascii=False))
             else:
-                print(f"loop answer refused: {refused}", file=sys.stderr)
+                print(f"loop {action} refused: {refused}", file=sys.stderr)
             return 1
         if arguments.json:
             print(json.dumps({"ok": True, "question": answered}, ensure_ascii=False))
