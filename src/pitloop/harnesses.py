@@ -43,7 +43,7 @@ class HarnessSpec:
 
 
 # Model vendors a provider check can name. "local" is a host, never a model origin.
-MODEL_PROVIDERS = ("anthropic", "openai", "google", "local", "unknown")
+MODEL_PROVIDERS = ("anthropic", "openai", "google", "deepseek", "mistral", "qwen", "local", "unknown")
 PROVIDER_HOSTS = ("local",)
 # Bundled manifests join the enabled registry only through an explicit opt-in:
 # "harnesses": {"aider": {"bundled": true}} in config.json.
@@ -511,10 +511,13 @@ def enabled_harness_names(cfg: Any = None, *, custom: Mapping[str, Any] | None =
 _ANTHROPIC_MODEL_RE = re.compile(r"^(claude|sonnet|opus|haiku)(\b|[-_.:0-9]|$)")
 _OPENAI_MODEL_RE = re.compile(r"^(gpt|chatgpt|codex|o1|o3|o4)(\b|[-_.:0-9]|$)")
 _GOOGLE_MODEL_RE = re.compile(r"^gemini(\b|[-_.:0-9]|$)")
+_DEEPSEEK_MODEL_RE = re.compile(r"^deepseek(\b|[-_.:0-9]|$)")
+_MISTRAL_MODEL_RE = re.compile(r"^(mistral|ministral|magistral|codestral|devstral|pixtral|voxtral)(\b|[-_.:0-9]|$)")
+_QWEN_MODEL_RE = re.compile(r"^(qwen|qwq)(\b|[-_.:0-9]|$)")
 def model_provider_from_name(model: str | None) -> str | None:
     """The vendor a model name proves, or None when the name proves nothing.
 
-    Route prefixes are ignored: "openai/my-custom-endpoint" or "vertex_ai/qwen2.5-coder"
+    Route prefixes are ignored: "openai/my-custom-endpoint" or "vertex_ai/mystery-coder"
     prove nothing about the model's origin and resolve to None (unknown).
     """
     token = (model or "").strip().lower()
@@ -524,7 +527,12 @@ def model_provider_from_name(model: str | None) -> str | None:
     if not leaf:
         return None
     for pattern, provider in (
-        (_ANTHROPIC_MODEL_RE, "anthropic"), (_OPENAI_MODEL_RE, "openai"), (_GOOGLE_MODEL_RE, "google"),
+        (_ANTHROPIC_MODEL_RE, "anthropic"),
+        (_OPENAI_MODEL_RE, "openai"),
+        (_GOOGLE_MODEL_RE, "google"),
+        (_DEEPSEEK_MODEL_RE, "deepseek"),
+        (_MISTRAL_MODEL_RE, "mistral"),
+        (_QWEN_MODEL_RE, "qwen"),
     ):
         if pattern.match(leaf):
             return provider

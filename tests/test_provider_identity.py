@@ -154,10 +154,13 @@ class ProviderResolutionTests(_HomeCase):
 
     def test_local_host_is_not_a_model_origin(self) -> None:
         custom = {"ollama": {"bundled": True}}
+        unmapped_local = {"ollama": {"bundled": True, "default_model": "llama3:8b"}}
         self.assertEqual(resolve_provider_host("ollama", custom=custom), "local")
         self.assertEqual(resolve_provider_host("claude"), "vendor")
-        self.assertEqual(resolve_model_provider("ollama", custom=custom),
+        self.assertEqual(resolve_model_provider("ollama", custom=unmapped_local),
                          ("unknown", "local_host_unmapped_model:ollama"))
+        self.assertEqual(resolve_model_provider("ollama", custom=custom),
+                         ("qwen", "default_model:qwen2.5-coder:32b"))
         self.assertEqual(resolve_model_provider("ollama", "gpt-oss:20b", custom=custom)[0], "openai")
 
     def test_builtins_and_bundled_manifests_carry_provider_metadata(self) -> None:
@@ -173,32 +176,118 @@ class ProviderResolutionTests(_HomeCase):
 
     def test_manifest_provider_keys_are_strictly_validated(self) -> None:
         base = {"name": "zed", "family": "zfam", "executable": "zed", "default_model": "m1"}
-        spec = _validate_manifest({"harness": {**base, "model_provider": "openai", "provider_host": "local"}}, "zed.toml")
-        self.assertEqual((spec.model_provider, spec.provider_host), ("openai", "local"))
+        for provider in ("openai", "deepseek", "mistral", "qwen"):
+            with self.subTest(provider=provider):
+                spec = _validate_manifest(
+                    {"harness": {**base, "model_provider": provider, "provider_host": "local"}}, "zed.toml"
+                )
+                self.assertEqual((spec.model_provider, spec.provider_host), (provider, "local"))
         for bad in ({"model_provider": "acme"}, {"provider_host": "cloud"}, {"model_providers": "openai"},
                     {"model_provider": ""}):
             with self.subTest(bad=bad), self.assertRaises(HarnessManifestError):
                 _validate_manifest({"harness": {**base, **bad}}, "zed.toml")
 
     def test_custom_config_provider_keys_are_validated(self) -> None:
-        good = {"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": "google"}}
-        self.assertEqual(parse_custom_harnesses(good)["x1"].model_provider, "google")
+        for provider in ("google", "deepseek", "mistral", "qwen"):
+            with self.subTest(provider=provider):
+                good = {"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": provider}}
+                self.assertEqual(parse_custom_harnesses(good)["x1"].model_provider, provider)
+                bundled_override = build_registry({"aider": {"bundled": True, "model_provider": provider}})
+                self.assertEqual(bundled_override["aider"].model_provider, provider)
         with self.assertRaises(ValueError):
             parse_custom_harnesses({"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": "acme"}})
+        with self.assertRaises(ValueError):
+            build_registry({"aider": {"bundled": True, "model_provider": "acme"}})
 
 
 class RoutePrefixAndBindingTests(_HomeCase):
     """R1-1 and R1-2: transport prefixes and unsent model overrides prove nothing."""
 
     def test_route_prefixes_are_not_model_origin(self) -> None:
-        for model in ("openai/my-custom-endpoint", "vertex_ai/qwen2.5-coder", "openrouter/acme/x-1",
+        for model in ("openai/my-custom-endpoint", "vertex_ai/mystery-coder", "openrouter/acme/x-1",
                       "bedrock/mystery-model", "ollama/llama3"):
             with self.subTest(model=model):
                 self.assertIsNone(model_provider_from_name(model))
                 self.assertEqual(resolve_model_provider("aider", model, custom=AIDER)[0], "unknown")
-        # The model segment itself still counts.
+        # The model segment itself still counts across proprietary and open-weight families.
         self.assertEqual(resolve_model_provider("aider", "openai/gpt-6.1-sol", custom=AIDER)[0], "openai")
         self.assertEqual(resolve_model_provider("aider", "bedrock/claude-opus-5-5", custom=AIDER)[0], "anthropic")
+        self.assertEqual(resolve_model_provider("aider", "vertex_ai/qwen2.5-coder", custom=AIDER)[0], "qwen")
+        self.assertEqual(resolve_model_provider("aider", "openrouter/qwen/qwq-32b", custom=AIDER)[0], "qwen")
+        self.assertEqual(
+            resolve_model_provider("aider", "openrouter/deepseek/deepseek-v4.1-flash-1214", custom=AIDER)[0],
+            "deepseek",
+        )
+        for mistral_leaf in ("mistral-5-flash", "magistral-medium", "voxtral-small"):
+            with self.subTest(mistral_leaf=mistral_leaf):
+                self.assertEqual(
+                    resolve_model_provider("aider", f"openrouter/mistralai/{mistral_leaf}", custom=AIDER)[0],
+                    "mistral",
+                )
+
+    def test_open_weight_vendors_enforce_opposite_vendor_critic_independence(self) -> None:
+        omp_pair = {
+            "omp": {
+                "family": "omp",
+                "executable": "omp",
+                "default_model": "openrouter/mistralai/mistral-5-flash",
+                "argv_template": ["-p", "--model", "{model}", "--", "{prompt}"],
+                "critic_argv_template": ["-p", "--model", "{model}", "--", "{prompt}"],
+            },
+            "omp-critic": {
+                "family": "omp-critic",
+                "executable": "omp",
+                "default_model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+                "critic_argv_template": ["-p", "--model", "{model}", "--", "{prompt}"],
+            },
+        }
+        # Mixed-state check: proprietary Claude author vs open-weight DeepSeek critic,
+        # and Mistral author vs DeepSeek critic (different vendor + different family) PASS;
+        # Mistral author vs Mistral critic (same vendor, different family) FAILS CLOSED.
+        self.assertEqual(
+            resolve_model_provider("omp", "openrouter/mistralai/mistral-5-flash", custom=omp_pair, role="worker")[0],
+            "mistral",
+        )
+        self.assertEqual(
+            resolve_model_provider("omp-critic", "openrouter/deepseek/deepseek-v4.1-flash-1214", custom=omp_pair, role="critic")[0],
+            "deepseek",
+        )
+        ok_runner = mock.Mock(
+            return_value=subprocess.CompletedProcess(
+                ["omp"], 0, '{"verdict":"approve","summary":"All invariants hold.","blockers":[],"notes":[]}', ""
+            )
+        )
+        prop_author = run_critic_review(
+            managed_task(executor="claude", model="sonnet"),
+            base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="omp-critic", model="openrouter/deepseek/deepseek-v4.1-flash-1214",
+            runner=ok_runner, load_base_rules=False, custom_harnesses=omp_pair,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((prop_author.verdict, prop_author.author_provider, prop_author.reviewer_provider),
+                         ("approve", "anthropic", "deepseek"))
+        passed = run_critic_review(
+            managed_task(executor="omp", model="openrouter/mistralai/mistral-5-flash"),
+            base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="omp-critic", model="openrouter/deepseek/deepseek-v4.1-flash-1214",
+            runner=ok_runner, load_base_rules=False, custom_harnesses=omp_pair,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((passed.verdict, passed.author_provider, passed.reviewer_provider), ("approve", "mistral", "deepseek"))
+        blocked_runner = mock.Mock()
+        same_vendor = run_critic_review(
+            managed_task(executor="omp", model="openrouter/mistralai/mistral-5-flash"),
+            base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="omp-critic", model="openrouter/mistralai/codestral-2508",
+            runner=blocked_runner, load_base_rules=False, custom_harnesses=omp_pair,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual(
+            (same_vendor.verdict, same_vendor.author_provider, same_vendor.reviewer_provider),
+            ("error", "mistral", "mistral"),
+        )
+        self.assertIn("same-vendor critic refused", same_vendor.summary)
+        blocked_runner.assert_not_called()
 
     def test_route_prefixed_unknown_author_fails_closed(self) -> None:
         runner = mock.Mock()
