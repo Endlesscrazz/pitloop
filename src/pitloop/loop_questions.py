@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import posixpath
 import shlex
 import sqlite3
 import time
@@ -36,6 +37,7 @@ _COLUMNS = (
     "kind", "recipient_planner", "question_json", "status", "answer_text", "answered_by",
     "answer_provenance_json", "created_at", "expires_at", "answered_at",
 )
+_REPAIR_SPEC_KEYS = ("goal", "allowed_paths", "acceptance_cmd", "fast_acceptance_cmd", "executor", "tier")
 _SUMMARY_KEYS = ("summary", "question", "title", "message")
 _SUMMARY_CHARS = 300
 
@@ -242,6 +244,14 @@ def _answer_role(env: Mapping[str, str] | None) -> str:
     return role or "unset"
 
 
+def _answer_identity(actor: str | None, env: Mapping[str, str] | None) -> tuple[str, str]:
+    """(actor, launch role) of an answer; a role that may not answer or a missing actor is refused."""
+    role = _answer_role(env)
+    if not isinstance(actor, str) or not actor.strip():
+        raise QuestionRefused("actor_required", "name the answering planner with --actor")
+    return actor, role
+
+
 def answer_question(
     conn: sqlite3.Connection, question_id: str, answer_text: str, *, actor: str | None = None,
     override_actor: bool = False, env: Mapping[str, str] | None = None, now_iso: str | None = None,
@@ -250,13 +260,97 @@ def answer_question(
 
     `actor` is never inferred. It must equal the question's `recipient_planner` unless
     `override_actor` is True, which is recorded. An answer at or after `expires_at` marks the
-    question expired and is refused.
+    question expired and is refused. A "goal_repair" question takes only `submit_goal_repair`.
     """
-    role = _answer_role(env)
-    if not isinstance(actor, str) or not actor.strip():
-        raise QuestionRefused("actor_required", "name the answering planner with --actor")
+    actor, role = _answer_identity(actor, env)
     if not isinstance(answer_text, str) or not answer_text.strip():
         raise QuestionRefused("blank_answer", "the answer has no text")
+    return _record_answer(conn, question_id, answer_text, actor=actor, role=role, override_actor=override_actor,
+                          now_iso=now_iso, repair=False)
+
+
+def _repair_path(value: Any) -> str:
+    """One allowed path of a repair: relative, inside the repository, and never in .git."""
+    path = value.strip() if isinstance(value, str) else ""
+    parts = path.split("/")
+    if (
+        not path or not path.isprintable() or "\\" in path or path.startswith(("/", "~")) or path[1:2] == ":"
+        or ".." in parts or posixpath.normpath(path) == "." or any(part.lower() == ".git" for part in parts)
+    ):
+        raise QuestionRefused(
+            "invalid_repair_spec", f"allowed_paths entry {value!r} is not a safe path relative to the repository")
+    return path
+
+
+def parse_goal_repair_spec(text: str) -> dict[str, Any]:
+    """The normalized repair spec in `text`; anything unclear raises `QuestionRefused`.
+
+    Required: goal, allowed_paths, acceptance_cmd. Optional: fast_acceptance_cmd, executor, tier.
+    An unknown or repeated key is refused, so a typing error never drops a limit silently.
+    """
+    def refuse(detail: str) -> QuestionRefused:
+        return QuestionRefused("invalid_repair_spec", detail)
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(pairs)) != len(pairs):
+            raise refuse("the repair spec repeats a key")
+        return dict(pairs)
+
+    try:
+        raw = json.loads(text, object_pairs_hook=unique)
+    except (TypeError, ValueError, RecursionError) as error:
+        if isinstance(error, QuestionRefused):
+            raise
+        raise refuse(f"the repair spec is not valid JSON: {error}") from error
+    if not isinstance(raw, dict):
+        raise refuse("the repair spec must be one JSON object")
+    unknown = sorted(set(raw) - set(_REPAIR_SPEC_KEYS))
+    if unknown:
+        raise refuse(f"unknown keys {', '.join(map(repr, unknown))}; allowed: {', '.join(_REPAIR_SPEC_KEYS)}")
+
+    def text_of(key: str) -> str:
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise refuse(f"{key} must be a non-empty string")
+        return raw[key].strip()
+
+    paths = raw.get("allowed_paths")
+    if not isinstance(paths, list) or not paths:
+        raise refuse("allowed_paths must be a non-empty list of paths")
+    spec: dict[str, Any] = {
+        "goal": text_of("goal"),
+        "allowed_paths": list(dict.fromkeys(_repair_path(item) for item in paths)),
+        "acceptance_cmd": text_of("acceptance_cmd"),
+        "executor": text_of("executor") if "executor" in raw else "auto",
+    }
+    if raw.get("fast_acceptance_cmd") is not None:
+        spec["fast_acceptance_cmd"] = text_of("fast_acceptance_cmd")
+    if "tier" in raw:
+        if type(raw["tier"]) is not int or raw["tier"] not in (1, 2, 3):
+            raise refuse("tier must be 1, 2, or 3")
+        spec["tier"] = raw["tier"]
+    return spec
+
+
+def submit_goal_repair(
+    conn: sqlite3.Connection, question_id: str, spec_text: str, *, actor: str | None = None,
+    override_actor: bool = False, env: Mapping[str, str] | None = None, now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Answer one "goal_repair" question with a validated repair spec, under the guard of `answer_question`.
+
+    The spec is checked before the question is touched: a bad one leaves it pending, so the planner
+    can correct the file and submit it again. The normalized spec is stored as the answer.
+    """
+    actor, role = _answer_identity(actor, env)
+    answer_text = json.dumps(parse_goal_repair_spec(spec_text), sort_keys=True, ensure_ascii=False)
+    return _record_answer(conn, question_id, answer_text, actor=actor, role=role, override_actor=override_actor,
+                          now_iso=now_iso, repair=True)
+
+
+def _record_answer(
+    conn: sqlite3.Connection, question_id: str, answer_text: str, *, actor: str, role: str,
+    override_actor: bool, now_iso: str | None, repair: bool,
+) -> dict[str, Any]:
+    """Write one answer in one transaction, after every check on the stored question."""
     ensure_loop_questions_table(conn)
     with _immediate(conn):
         now = _timestamp(now_iso)
@@ -264,6 +358,17 @@ def answer_question(
         if not rows:
             raise QuestionRefused("question_not_found", f"no question {question_id!r}")
         question = rows[0]
+        if repair and question["kind"] != "goal_repair":
+            raise QuestionRefused(
+                "not_a_repair_question",
+                f"question {question_id} is a {question['kind']} question; answer it with: pitloop loop answer",
+            )
+        if not repair and question["kind"] == "goal_repair":
+            raise QuestionRefused(
+                "repair_spec_required",
+                f"question {question_id} needs a repair spec; submit it with: "
+                "pitloop loop repair --from-file <spec.json>",
+            )
         recipient = question["recipient_planner"]
         if actor != recipient and override_actor is not True:
             raise QuestionRefused(
@@ -322,12 +427,20 @@ def deliver_question_to_planner(
     if ttl_sec <= 0:
         return False, "question_expired"
     recipient = question["recipient_planner"]
+    if question["kind"] == "goal_repair":
+        reply = (
+            f"Repair: pitloop loop repair {shlex.quote(question_id)} --actor {shlex.quote(recipient)} "
+            "--from-file <spec.json> (JSON object: goal, allowed_paths, acceptance_cmd; "
+            "optional: fast_acceptance_cmd, executor, tier)"
+        )
+    else:
+        reply = f'Answer: pitloop loop answer {shlex.quote(question_id)} --actor {shlex.quote(recipient)} "..."'
     message = "\n".join((
         f"Loop question {question_id} ({question['kind']}) needs your ruling before {question['expires_at']}.",
         f"Project: {question['project']} | goal: {question['goal_id']} | task: {question['task_id']} "
         f"| round: {question['round_num']}",
         f"Question: {question_summary(question)}",
-        f'Answer: pitloop loop answer {shlex.quote(question_id)} --actor {shlex.quote(recipient)} "..."',
+        reply,
     ))
     try:
         # The named address fixes project="inbox"; the real project is in the message.
