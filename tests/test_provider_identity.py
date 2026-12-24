@@ -176,18 +176,28 @@ class ProviderResolutionTests(_HomeCase):
 
     def test_manifest_provider_keys_are_strictly_validated(self) -> None:
         base = {"name": "zed", "family": "zfam", "executable": "zed", "default_model": "m1"}
-        spec = _validate_manifest({"harness": {**base, "model_provider": "openai", "provider_host": "local"}}, "zed.toml")
-        self.assertEqual((spec.model_provider, spec.provider_host), ("openai", "local"))
+        for provider in ("openai", "deepseek", "mistral", "qwen"):
+            with self.subTest(provider=provider):
+                spec = _validate_manifest(
+                    {"harness": {**base, "model_provider": provider, "provider_host": "local"}}, "zed.toml"
+                )
+                self.assertEqual((spec.model_provider, spec.provider_host), (provider, "local"))
         for bad in ({"model_provider": "acme"}, {"provider_host": "cloud"}, {"model_providers": "openai"},
                     {"model_provider": ""}):
             with self.subTest(bad=bad), self.assertRaises(HarnessManifestError):
                 _validate_manifest({"harness": {**base, **bad}}, "zed.toml")
 
     def test_custom_config_provider_keys_are_validated(self) -> None:
-        good = {"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": "google"}}
-        self.assertEqual(parse_custom_harnesses(good)["x1"].model_provider, "google")
+        for provider in ("google", "deepseek", "mistral", "qwen"):
+            with self.subTest(provider=provider):
+                good = {"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": provider}}
+                self.assertEqual(parse_custom_harnesses(good)["x1"].model_provider, provider)
+                bundled_override = build_registry({"aider": {"bundled": True, "model_provider": provider}})
+                self.assertEqual(bundled_override["aider"].model_provider, provider)
         with self.assertRaises(ValueError):
             parse_custom_harnesses({"x1": {"family": "f", "executable": "x", "default_model": "m", "model_provider": "acme"}})
+        with self.assertRaises(ValueError):
+            build_registry({"aider": {"bundled": True, "model_provider": "acme"}})
 
 
 class RoutePrefixAndBindingTests(_HomeCase):
@@ -203,14 +213,17 @@ class RoutePrefixAndBindingTests(_HomeCase):
         self.assertEqual(resolve_model_provider("aider", "openai/gpt-6.1-sol", custom=AIDER)[0], "openai")
         self.assertEqual(resolve_model_provider("aider", "bedrock/claude-opus-5-5", custom=AIDER)[0], "anthropic")
         self.assertEqual(resolve_model_provider("aider", "vertex_ai/qwen2.5-coder", custom=AIDER)[0], "qwen")
+        self.assertEqual(resolve_model_provider("aider", "openrouter/qwen/qwq-32b", custom=AIDER)[0], "qwen")
         self.assertEqual(
             resolve_model_provider("aider", "openrouter/deepseek/deepseek-v4.1-flash-1214", custom=AIDER)[0],
             "deepseek",
         )
-        self.assertEqual(
-            resolve_model_provider("aider", "openrouter/mistralai/mistral-5-flash", custom=AIDER)[0],
-            "mistral",
-        )
+        for mistral_leaf in ("mistral-5-flash", "magistral-medium", "voxtral-small"):
+            with self.subTest(mistral_leaf=mistral_leaf):
+                self.assertEqual(
+                    resolve_model_provider("aider", f"openrouter/mistralai/{mistral_leaf}", custom=AIDER)[0],
+                    "mistral",
+                )
 
     def test_open_weight_vendors_enforce_opposite_vendor_critic_independence(self) -> None:
         omp_pair = {
@@ -228,7 +241,7 @@ class RoutePrefixAndBindingTests(_HomeCase):
                 "critic_argv_template": ["-p", "--model", "{model}", "--", "{prompt}"],
             },
         }
-        # Mixed-state check: existing proprietary authors vs open-weight DeepSeek critic,
+        # Mixed-state check: proprietary Claude author vs open-weight DeepSeek critic,
         # and Mistral author vs DeepSeek critic (different vendor + different family) PASS;
         # Mistral author vs Mistral critic (same vendor, different family) FAILS CLOSED.
         self.assertEqual(
@@ -239,12 +252,20 @@ class RoutePrefixAndBindingTests(_HomeCase):
             resolve_model_provider("omp-critic", "openrouter/deepseek/deepseek-v4.1-flash-1214", custom=omp_pair, role="critic")[0],
             "deepseek",
         )
-        import subprocess
         ok_runner = mock.Mock(
             return_value=subprocess.CompletedProcess(
                 ["omp"], 0, '{"verdict":"approve","summary":"All invariants hold.","blockers":[],"notes":[]}', ""
             )
         )
+        prop_author = run_critic_review(
+            managed_task(executor="claude", model="sonnet"),
+            base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
+            reviewer="omp-critic", model="openrouter/deepseek/deepseek-v4.1-flash-1214",
+            runner=ok_runner, load_base_rules=False, custom_harnesses=omp_pair,
+            available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
+        )
+        self.assertEqual((prop_author.verdict, prop_author.author_provider, prop_author.reviewer_provider),
+                         ("approve", "anthropic", "deepseek"))
         passed = run_critic_review(
             managed_task(executor="omp", model="openrouter/mistralai/mistral-5-flash"),
             base_sha="a" * 40, head_sha="b" * 40, diff_text=DIFF, round_num=1,
@@ -261,7 +282,11 @@ class RoutePrefixAndBindingTests(_HomeCase):
             runner=blocked_runner, load_base_rules=False, custom_harnesses=omp_pair,
             available_fn=lambda exe: True, enforce_opposite_vendor=True, now_iso=NOW,
         )
-        self.assertEqual(same_vendor.verdict, "error")
+        self.assertEqual(
+            (same_vendor.verdict, same_vendor.author_provider, same_vendor.reviewer_provider),
+            ("error", "mistral", "mistral"),
+        )
+        self.assertIn("same-vendor critic refused", same_vendor.summary)
         blocked_runner.assert_not_called()
 
     def test_route_prefixed_unknown_author_fails_closed(self) -> None:

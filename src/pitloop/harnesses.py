@@ -512,7 +512,7 @@ _ANTHROPIC_MODEL_RE = re.compile(r"^(claude|sonnet|opus|haiku)(\b|[-_.:0-9]|$)")
 _OPENAI_MODEL_RE = re.compile(r"^(gpt|chatgpt|codex|o1|o3|o4)(\b|[-_.:0-9]|$)")
 _GOOGLE_MODEL_RE = re.compile(r"^gemini(\b|[-_.:0-9]|$)")
 _DEEPSEEK_MODEL_RE = re.compile(r"^deepseek(\b|[-_.:0-9]|$)")
-_MISTRAL_MODEL_RE = re.compile(r"^(mistral|ministral|codestral|devstral|pixtral)(\b|[-_.:0-9]|$)")
+_MISTRAL_MODEL_RE = re.compile(r"^(mistral|ministral|magistral|codestral|devstral|pixtral|voxtral)(\b|[-_.:0-9]|$)")
 _QWEN_MODEL_RE = re.compile(r"^(qwen|qwq)(\b|[-_.:0-9]|$)")
 def model_provider_from_name(model: str | None) -> str | None:
     """The vendor a model name proves, or None when the name proves nothing.
