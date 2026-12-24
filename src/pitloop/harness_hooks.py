@@ -41,6 +41,7 @@ from .rollover import (
     evaluate_rollover_stop,
     load_session_identity,
     record_session_identity,
+    touch_session_identity,
     record_subagent_start,
     record_subagent_stop,
 )
@@ -154,13 +155,22 @@ def _extract_launch_cwd(
     return cwd
 
 
+def _launch_role(env: Mapping[str, str]) -> str:
+    """Explicit launch role; PITLOOP_ROLE wins over the legacy OCX_ROLE."""
+    return ((env.get("PITLOOP_ROLE") or "").strip() or (env.get("OCX_ROLE") or "").strip()).lower()
+
+
 def resolve_session_identity(
     payload: Mapping[str, Any], env: Mapping[str, str], *, state_dir: Path | None = None,
     cwd: str | None = None, persist: bool = False, now_epoch: float | None = None,
+    exclude_paths: Sequence[str] = (),
 ) -> SessionIdentity:
-    """Resolve immutable birth identity, with explicit worker launch roles first."""
+    """Resolve immutable birth identity, with explicit worker launch roles first.
+
+    With persist, no new record is written for a launch directory under an excluded path.
+    """
     session_id = _extract_session_id(payload)
-    explicit_role = (env.get("OCX_ROLE") or "").strip().lower()
+    explicit_role = _launch_role(env)
     if explicit_role not in ("executor", "critic", "delegate") and session_id:
         existing = load_session_identity(session_id, state_dir=state_dir)
         if existing is not None:
@@ -169,7 +179,7 @@ def resolve_session_identity(
     role = explicit_role if explicit_role in ("executor", "critic", "delegate") else (
         "executor" if _is_executor_session(launch_cwd, env) else "planner"
     )
-    if persist and session_id:
+    if persist and session_id and not _is_excluded_cwd(launch_cwd, exclude_paths, env):
         try:
             recorded = record_session_identity(
                 session_id, role=role, launch_cwd=launch_cwd, state_dir=state_dir, now_epoch=now_epoch,
@@ -184,7 +194,7 @@ def resolve_session_identity(
 
 
 def _is_executor_session(cwd: str, env: Mapping[str, str]) -> bool:
-    role = (env.get("OCX_ROLE") or "").strip().lower()
+    role = _launch_role(env)
     if role == "delegate":
         return False
     if role in ("executor", "critic"):
@@ -1161,8 +1171,11 @@ def handle_rollover_event(
     cwd = _extract_cwd(payload, eff_env)
     identity = resolve_session_identity(
         payload, eff_env, state_dir=state_dir, cwd=cwd,
-        persist=(norm_event == "session-start"), now_epoch=now_epoch,
+        persist=(norm_event == "session-start"), now_epoch=now_epoch, exclude_paths=exclude_paths,
     )
+    # Every hook event counts as activity, so pruning spares sessions whose rollover
+    # state lives in a profile directory apart from the identity records.
+    touch_session_identity(identity.session_id, state_dir=state_dir, now_epoch=now_epoch)
     if identity.role == "delegate":
         return {}
     launch_cwd = identity.launch_cwd
@@ -1181,14 +1194,14 @@ def handle_rollover_event(
 
     # Never interfere with explicitly excluded workspace roots, executors, or critics.
     # For subagent-start/stop payloads that omit cwd, keep exclude_paths active against
-    # the fallback cwd and check explicit OCX_ROLE without falsely skipping on an
+    # the fallback cwd and check the explicit launch role without falsely skipping on an
     # unrelated process cwd.
     if _is_excluded_cwd(launch_cwd, exclude_paths, eff_env):
         return {}
     if norm_event in ("subagent-start", "subagent-stop") and not has_explicit_cwd:
         persisted = load_session_identity(identity.session_id, state_dir=state_dir) if identity.session_id else None
         if (persisted is not None and identity.role != "planner") or (
-            (eff_env.get("OCX_ROLE") or "").strip().lower() in ("executor", "critic", "delegate")
+            _launch_role(eff_env) in ("executor", "critic", "delegate")
         ):
             return {}
     elif identity.role != "planner":

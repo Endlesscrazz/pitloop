@@ -7,12 +7,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, asdict
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
+from ocx import rollover
 from ocx.rollover import (
+    DEFAULT_PRUNE_INTERVAL_SEC,
+    _lock_shard,
     can_execute_clear,
     default_identity_state_dir,
     default_rollover_state_dir,
@@ -20,6 +25,7 @@ from ocx.rollover import (
     get_rollover_status,
     list_active_subagents,
     load_session_identity,
+    prune_stale_rollover_state,
     record_session_identity,
     record_subagent_start,
     record_subagent_stop,
@@ -147,6 +153,194 @@ class SessionIdentityTests(unittest.TestCase):
                 records = list(pool.map(record, range(8)))
             self.assertEqual(records, [records[0]] * 8)
             self.assertEqual(load_session_identity("race", state_dir=Path(tmp)), records[0])
+
+
+T0 = 1_700_000_000.0
+DAY = 86400.0
+
+
+def _identity_path(root: Path, session_id: str) -> Path:
+    return root / "identities" / f"{session_id}.json"
+
+
+def _set_mtime(path: Path, stamp: float) -> None:
+    os.utime(path, (stamp, stamp))
+
+
+class SessionLockShardTests(unittest.TestCase):
+    def test_shard_index_is_stable_across_hash_seeds(self):
+        session_ids = ["birth", "planner-sess-1", "0f8b6c1e-2d3a-4c5b-9e7f-1a2b3c4d5e6f", "a/b c"]
+        script = (
+            "import json, sys\n"
+            "from ocx.rollover import _lock_shard\n"
+            "print(json.dumps([_lock_shard(s) for s in sys.argv[1:]]))\n"
+        )
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        expected = [_lock_shard(sid) for sid in session_ids]
+        for seed in ("1", "2", "42"):
+            result = subprocess.run(
+                [sys.executable, "-c", script, *session_ids],
+                capture_output=True, text=True, check=True, timeout=30,
+                env=dict(os.environ, PYTHONPATH=src, PYTHONHASHSEED=seed, PYTHONDONTWRITEBYTECODE="1"),
+            )
+            self.assertEqual(json.loads(result.stdout), expected, seed)
+        self.assertTrue(all(0 <= shard < 32 for shard in expected))
+
+    def test_many_sessions_share_a_bounded_lock_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(120):
+                sid = f"session-{index}"
+                record_session_identity(sid, role="planner", launch_cwd="/repo", state_dir=root, now_epoch=T0)
+                evaluate_rollover_stop(sid, context_pct=60, state_dir=root, now_epoch=T0)
+            locks = list((root / "locks").glob("*.lock"))
+            self.assertLessEqual(len(locks), 32)
+            self.assertTrue(all(path.name.startswith("shard-") for path in locks))
+            self.assertEqual(list((root / "sessions").glob("*.lock")), [])
+            self.assertEqual(len(list((root / "sessions").glob("*.json"))), 120)
+
+
+class CorruptIdentityRecoveryTests(unittest.TestCase):
+    CORRUPT = ("{not json", "", "[]", json.dumps({"session_id": "birth", "role": "nobody"}))
+
+    def test_corrupt_record_is_replaced_with_a_valid_identity(self):
+        for body in self.CORRUPT:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = _identity_path(root, "birth")
+                path.parent.mkdir()
+                path.write_text(body)
+                identity = record_session_identity(
+                    "birth", role="executor", launch_cwd="/repo", state_dir=root, now_epoch=T0,
+                )
+                self.assertEqual((identity.role, identity.recorded_at), ("executor", T0))
+                self.assertEqual(load_session_identity("birth", state_dir=root), identity)
+                self.assertEqual([p.name for p in path.parent.iterdir()], ["birth.json"])
+
+    def test_concurrent_callers_recover_one_identity(self):
+        for body in self.CORRUPT:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = _identity_path(root, "birth")
+                path.parent.mkdir()
+                path.write_text(body)
+                barrier = threading.Barrier(8)
+
+                def record(index):
+                    barrier.wait(timeout=5)
+                    return record_session_identity(
+                        "birth", role="planner", launch_cwd=f"/repo/{index}", state_dir=root,
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    records = list(pool.map(record, range(8)))
+                self.assertIsNotNone(records[0])
+                self.assertEqual(records, [records[0]] * 8)
+                self.assertEqual(load_session_identity("birth", state_dir=root), records[0])
+
+
+class StaleStatePruningTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def record(self, session_id, now, role="planner", cwd="/repo"):
+        return record_session_identity(
+            session_id, role=role, launch_cwd=cwd, state_dir=self.root, now_epoch=now,
+        )
+
+    def test_resume_refreshes_activity_without_rewriting_the_record(self):
+        first = self.record("resumed", T0, role="critic")
+        path = _identity_path(self.root, "resumed")
+        original = path.read_bytes()
+        self.assertEqual(path.stat().st_mtime, T0)
+        self.assertEqual(self.record("resumed", T0 + 20 * DAY, cwd="/elsewhere"), first)
+        self.assertEqual(path.stat().st_mtime, T0 + 20 * DAY)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(load_session_identity("resumed", state_dir=self.root), first)
+        self.assertEqual(path.stat().st_mtime, T0 + 20 * DAY)
+
+    def test_old_but_resumed_sessions_survive_and_idle_ones_are_pruned(self):
+        born = {sid: self.record(sid, T0, role="executor", cwd="/repo/wt")
+                for sid in ("restarted", "rolled", "delegating", "idle")}
+        original = {sid: _identity_path(self.root, sid).read_bytes() for sid in born}
+        for sid in ("rolled", "idle"):
+            evaluate_rollover_stop(sid, context_pct=60, state_dir=self.root, now_epoch=T0)
+            _set_mtime(self.root / "sessions" / f"{sid}.json", T0)
+        later = T0 + 20 * DAY
+        # Hold the throttled auto-prune off so the explicit call below does the work.
+        _set_mtime(self.root / "locks" / ".last_prune", later)
+
+        self.record("restarted", later)
+        _set_mtime(self.root / "sessions" / "rolled.json", later - DAY)
+        record_subagent_start("delegating", "child", state_dir=self.root, now_epoch=later)
+        _set_mtime(self.root / "subagents" / "delegating" / "child.json", later - DAY)
+
+        self.assertEqual(prune_stale_rollover_state(self.root, now_epoch=later), 2)
+
+        for sid in ("restarted", "rolled", "delegating"):
+            with self.subTest(sid=sid):
+                self.assertEqual(load_session_identity(sid, state_dir=self.root), born[sid])
+                self.assertEqual(_identity_path(self.root, sid).read_bytes(), original[sid])
+        self.assertTrue((self.root / "sessions" / "rolled.json").is_file())
+        self.assertFalse(_identity_path(self.root, "idle").exists())
+        self.assertFalse((self.root / "sessions" / "idle.json").exists())
+
+    def test_retention_boundary_kept_session_and_orphan_state(self):
+        for sid in ("edge", "stale", "kept"):
+            self.record(sid, T0)
+        orphan = self.root / "sessions" / "orphan.json"
+        orphan.parent.mkdir(exist_ok=True)
+        orphan.write_text("{}")
+        _set_mtime(orphan, T0)
+        _set_mtime(_identity_path(self.root, "edge"), T0 + DAY)
+
+        removed = prune_stale_rollover_state(
+            self.root, now_epoch=T0 + 15 * DAY, keep_session_id="kept",
+        )
+
+        self.assertEqual(removed, 2)
+        self.assertTrue(_identity_path(self.root, "edge").is_file())
+        self.assertTrue(_identity_path(self.root, "kept").is_file())
+        self.assertFalse(_identity_path(self.root, "stale").exists())
+        self.assertFalse(orphan.exists())
+
+    def test_lock_files_are_never_deleted(self):
+        self.record("old-session", T0)
+        legacy = self.root / "sessions" / "old-session.lock"
+        legacy.parent.mkdir(exist_ok=True)
+        legacy.touch()
+        _set_mtime(legacy, T0 - 60 * DAY)
+        shards = sorted((self.root / "locks").glob("*.lock"))
+        for shard in shards:
+            _set_mtime(shard, T0 - 60 * DAY)
+
+        prune_stale_rollover_state(self.root, now_epoch=T0 + 60 * DAY)
+
+        self.assertFalse(_identity_path(self.root, "old-session").exists())
+        self.assertTrue(legacy.is_file())
+        self.assertEqual(legacy.stat().st_mtime, T0 - 60 * DAY)
+        self.assertTrue(shards)
+        self.assertTrue(all(shard.is_file() for shard in shards))
+
+    def test_recording_prunes_at_most_once_per_interval(self):
+        self.record("first", T0)
+        later = T0 + 20 * DAY
+        self.record("second", later)
+        self.assertFalse(_identity_path(self.root, "first").exists())
+
+        self.record("third", T0)
+        _set_mtime(self.root / "locks" / ".last_prune", later)
+        self.record("fourth", later + DEFAULT_PRUNE_INTERVAL_SEC - 1)
+        self.assertTrue(_identity_path(self.root, "third").is_file())
+        self.record("fifth", later + DEFAULT_PRUNE_INTERVAL_SEC)
+        self.assertFalse(_identity_path(self.root, "third").exists())
+
+    def test_pruning_failure_never_breaks_recording(self):
+        with patch.object(rollover, "prune_stale_rollover_state", side_effect=OSError("disk")):
+            identity = self.record("birth", T0)
+        self.assertEqual(load_session_identity("birth", state_dir=self.root), identity)
 
 
 class RolloverSubagentLeewayTests(unittest.TestCase):

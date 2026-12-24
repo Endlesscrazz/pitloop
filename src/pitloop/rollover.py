@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import contextlib
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import os
@@ -28,6 +29,11 @@ DEFAULT_MAX_LEEWAY_SEC = 600.0
 DEFAULT_STALE_SUBAGENT_SEC = 900.0
 DEFAULT_ROLLOVER_COOLDOWN_SEC = 180.0
 DEFAULT_HANDOFF_TIMEOUT_SEC = 600.0
+DEFAULT_IDENTITY_RETENTION_SEC = 14 * 86400.0
+DEFAULT_PRUNE_INTERVAL_SEC = 3600.0
+
+_LOCK_SHARD_COUNT = 32
+_PRUNE_STAMP_NAME = ".last_prune"
 
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -99,10 +105,20 @@ def _session_state_path(state_dir: Path, session_id: str) -> Path:
     return state_dir / "sessions" / f"{_safe_key(session_id)}.json"
 
 
+def _lock_shard(session_id: str) -> int:
+    """Map a session to a lock shard that every process agrees on (never the salted hash())."""
+    digest = hashlib.sha256(_safe_key(session_id).encode("utf-8")).hexdigest()
+    return int(digest, 16) % _LOCK_SHARD_COUNT
+
+
 @contextlib.contextmanager
 def _session_lock(state_dir: Path, session_id: str) -> Iterator[None]:
-    """Serialize read-modify-write transitions on a session state file across concurrent hooks."""
-    lock_path = state_dir / "sessions" / f"{_safe_key(session_id)}.lock"
+    """Serialize read-modify-write transitions on a session state file across concurrent hooks.
+
+    Sessions share a fixed pool of shard locks so lock files stay bounded. Shards are not
+    reentrant: never take a second session lock while holding one.
+    """
+    lock_path = state_dir / "locks" / f"shard-{_lock_shard(session_id):02d}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as handle:
         if _fcntl is not None:
@@ -156,15 +172,38 @@ def load_session_identity(
         return None
 
 
+def touch_session_identity(
+    session_id: str, *, state_dir: Path | None = None, now_epoch: float | None = None,
+) -> None:
+    """Mark an existing birth record as recently active; never creates or rewrites it."""
+    root = default_identity_state_dir() if state_dir is None else Path(state_dir)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    with contextlib.suppress(OSError, ValueError, OverflowError):
+        os.utime(root / "identities" / f"{_safe_key(session_id)}.json", (now, now))
+
+
 def record_session_identity(
     session_id: str, *, role: str, launch_cwd: str, state_dir: Path | None = None,
     now_epoch: float | None = None,
 ) -> SessionIdentity:
     """Freeze session birth identity once, independently of rollover transitions."""
     root = default_identity_state_dir() if state_dir is None else Path(state_dir)
+    identity = _record_session_identity_locked(
+        session_id, role=role, launch_cwd=launch_cwd, root=root, now_epoch=now_epoch,
+    )
+    # Outside the shard lock: pruning takes other sessions' locks, possibly on the same shard.
+    _maybe_prune_rollover_state(root, now_epoch=now_epoch, keep_session_id=session_id)
+    return identity
+
+
+def _record_session_identity_locked(
+    session_id: str, *, role: str, launch_cwd: str, root: Path, now_epoch: float | None,
+) -> SessionIdentity:
     with _session_lock(root, session_id):
+        path = root / "identities" / f"{_safe_key(session_id)}.json"
         existing = load_session_identity(session_id, state_dir=root)
         if existing is not None:
+            touch_session_identity(session_id, state_dir=root, now_epoch=now_epoch)
             return existing
         if role not in ("planner", "executor", "critic", "delegate"):
             raise ValueError(f"Invalid session role: {role!r}")
@@ -177,8 +216,89 @@ def record_session_identity(
             session_id, cast(Literal["planner", "executor", "critic", "delegate"], role),
             launch_cwd.strip(), recorded_at,
         )
-        _atomic_write_json(root / "identities" / f"{_safe_key(session_id)}.json", asdict(identity))
+        # os.replace overwrites a corrupt or invalid record in one step.
+        _atomic_write_json(path, asdict(identity))
+        if now_epoch is not None:
+            # Keep the file's activity time on the same clock as the record.
+            touch_session_identity(session_id, state_dir=root, now_epoch=recorded_at)
         return identity
+
+
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _last_activity(state_dir: Path, key: str) -> float | None:
+    """Newest mtime across a session's identity, rollover state, and subagent records."""
+    paths = [state_dir / "identities" / f"{key}.json", state_dir / "sessions" / f"{key}.json"]
+    with contextlib.suppress(OSError):
+        paths.extend((state_dir / "subagents" / key).glob("*.json"))
+    return max((stamp for stamp in map(_mtime, paths) if stamp is not None), default=None)
+
+
+def prune_stale_rollover_state(
+    state_dir: Path,
+    *,
+    now_epoch: float | None = None,
+    max_age_sec: float = DEFAULT_IDENTITY_RETENTION_SEC,
+    keep_session_id: str | None = None,
+) -> int:
+    """Delete identity and state JSON of sessions idle longer than max_age_sec.
+
+    Returns the number of files removed. Lock files are never touched.
+    """
+    root = Path(state_dir)
+    cutoff = (time.time() if now_epoch is None else float(now_epoch)) - max_age_sec
+    keep = _safe_key(keep_session_id) if keep_session_id else None
+    keys: set[str] = set()
+    for folder in ("identities", "sessions"):
+        with contextlib.suppress(OSError):
+            keys.update(
+                path.stem for path in (root / folder).glob("*.json") if not path.name.startswith(".")
+            )
+    keys.discard(keep or "")
+
+    removed = 0
+    for key in sorted(keys):
+        activity = _last_activity(root, key)
+        if activity is None or activity >= cutoff:
+            continue
+        try:
+            with _session_lock(root, key):
+                # Re-check under the lock: the session may have resumed since the scan.
+                activity = _last_activity(root, key)
+                if activity is None or activity >= cutoff:
+                    continue
+                for folder in ("identities", "sessions"):
+                    try:
+                        (root / folder / f"{key}.json").unlink()
+                    except OSError:
+                        continue
+                    removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
+def _maybe_prune_rollover_state(
+    state_dir: Path, *, now_epoch: float | None, keep_session_id: str,
+) -> None:
+    """Best-effort pruning, at most once per DEFAULT_PRUNE_INTERVAL_SEC."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    stamp = state_dir / "locks" / _PRUNE_STAMP_NAME
+    try:
+        last = _mtime(stamp)
+        # A stamp from the future (clock step) must not disable pruning.
+        if last is not None and 0.0 <= now - last < DEFAULT_PRUNE_INTERVAL_SEC:
+            return
+        stamp.touch()
+        os.utime(stamp, (now, now))
+        prune_stale_rollover_state(state_dir, now_epoch=now, keep_session_id=keep_session_id)
+    except (OSError, ValueError, OverflowError):
+        pass
 
 
 @dataclass(frozen=True)
