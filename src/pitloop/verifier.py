@@ -988,6 +988,7 @@ def run_shell_check(
     scaled_workers: int | None = None,
     loadavg_fn: Callable[[], tuple[float, float, float]] | None = None,
     allow_zero_tests: bool = False,
+    metadata_out: dict[str, Any] | None = None,
 ) -> CheckResult:
     """Run one declared command, persist redacted full output to disk if requested, and return a concise check.
 
@@ -996,6 +997,10 @@ def run_shell_check(
     INTERRUPTED_BY_SLEEP even when the command exited 0. With ``load_threshold`` the host load
     is read after the slot is taken and a pytest-xdist worker flag above ``scaled_workers``
     is lowered when the load exceeds it (``None`` keeps the command unchanged).
+
+    Only the ``acceptance`` check turns a zero-test run into a failure. Any other caller can pass
+    ``metadata_out`` to receive ``test_count`` (see ``detect_test_runner_count``, read from the full
+    output) and ``interrupted_by_sleep``, and apply its own rule.
     """
     started = time.perf_counter()
     argv = ["/bin/sh", "-lc", command]
@@ -1125,6 +1130,10 @@ def run_shell_check(
             )))
             if exit_code == 0:
                 exit_code = 125
+    if metadata_out is not None:
+        metadata_out.update(
+            test_count=detect_test_runner_count(output), interrupted_by_sleep=bool(guard_note),
+        )
     if name == "acceptance" and exit_code == 0:
         count = detect_test_runner_count(output)
         if count == 0 and not allow_zero_tests:
