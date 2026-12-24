@@ -13,10 +13,12 @@ removed) proves the counters can see a leak, so a zero is not vacuous.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import inspect
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -408,6 +410,139 @@ class IsolationHelperTests(unittest.TestCase):
                 if issubclass(cls, unittest.TestCase) and cls.__module__ == module.__name__:
                     with self.subTest(module=module.__name__, case=name):
                         self.assertTrue(issubclass(cls, IsolatedTestCase), f"{name} is not isolated")
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_parallel_runner() -> types.ModuleType:
+    """Import scripts/test_parallel.py by path; `scripts` is not a package."""
+    spec = importlib.util.spec_from_file_location("parallel_runner", REPO_ROOT / "scripts" / "test_parallel.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# A stand-in test module for a throwaway repository. It reads its environment the way any reader
+# might (new setting name first) and writes through every location it was given.
+WRITER_PROBE = '''
+import os
+import unittest
+from pathlib import Path
+
+from pitloop import config
+
+
+class WriterProbe(unittest.TestCase):
+    def test_write_through_every_inherited_location(self):
+        for name in ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                     "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+            if name in os.environ:
+                directory = Path(os.environ[name])
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "probe").write_text(name)
+        for suffix in ("DB_PATH", "STATE_PATH"):
+            Path(os.environ.get("PITLOOP_" + suffix) or os.environ["OCX_" + suffix]).write_text(suffix)
+        config.check_settings()
+'''
+
+
+class ParallelRunnerIsolationTests(unittest.TestCase):
+    """scripts/test_parallel.py: nothing from the caller's environment reaches a test worker."""
+
+    POISONED = (
+        "PITLOOP_DB_PATH", "PITLOOP_STATE_PATH", "PITLOOP_PROFILE", "PITLOOP_ROLE", "PITLOOP_PLANNER_PANE",
+        "PITLOOP_PLANNER_SESSION", "PITLOOP_ROLLOVER_STATE_DIR", "PITLOOP_CONFIG_PATH",
+        "PITLOOP_SETTINGS_MIRRORED", "PITLOOP_FUTURE_THING", "OCX_ROLE", "OCX_ROLLOVER_STATE_DIR",
+        "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET", "TMUX", "TMUX_PANE", "TMUX_TMPDIR",
+        "HOME", "TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR", "PYTHONPATH",
+    )
+    # The only names with an isolated prefix that a worker may see, and where each path must point.
+    WORKER_PATHS = (
+        "HOME", "TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        "OCX_DB_PATH", "OCX_STATE_PATH", "OCX_DIAGNOSTICS_PATH", "OCX_MODELS_PATH", "OCX_CONFIG_PATH",
+        "OCX_ACTIVE_OVERRIDE_PATH", "PITLOOP_PROFILES_PATH",
+    )
+    WORKER_FLAGS = {"PITLOOP_MAX_PARALLEL_TESTS": "0", "OCX_DISABLE_PLANNER_NOTIFY": "1"}
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="pitloop-runner-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.runner = _load_parallel_runner()
+
+    def poisoned_env(self) -> dict[str, str]:
+        env = {name: f"/poison/{name}" for name in self.POISONED}
+        env.update({f"{prefix}{key}": f"/poison/{prefix}{key}"
+                    for key in config.SETTINGS for prefix in ("PITLOOP_", "OCX_")})
+        return env
+
+    def assertIsolated(self, env: dict[str, str]) -> None:
+        self.assertEqual({name: value for name, value in env.items() if "/poison/" in value}, {})
+        prefixed = {name for name in env if name.startswith(("PITLOOP_", "OCX_", "HERDR_", "TMUX", "XDG_"))}
+        allowed = {*self.WORKER_PATHS, *self.WORKER_FLAGS} - {"HOME", "TMPDIR"}
+        self.assertEqual(prefixed, allowed)
+        for name in self.WORKER_PATHS:
+            self.assertTrue(Path(env[name]).is_relative_to(self.root), f"{name}={env[name]}")
+        self.assertEqual({name: env[name] for name in self.WORKER_FLAGS}, self.WORKER_FLAGS)
+        self.assertEqual((env["PYTHONPATH"], env["PYTHONDONTWRITEBYTECODE"], env["PYTHONNOUSERSITE"]),
+                         ("src-dir", "1", "1"))
+        self.assertTrue(Path(env["HOME"]).is_dir())
+        self.assertTrue(Path(env["TMPDIR"]).is_dir())
+        config.check_settings(env)  # no PITLOOP_/OCX_ pair conflicts
+
+    def test_worker_env_strips_every_inherited_setting_and_redirects_paths(self):
+        base = {**self.poisoned_env(), "PATH": "/kept/bin"}
+        before = dict(base)
+        env = self.runner._build_worker_env("src-dir", self.root, base)
+        self.assertIsolated(env)
+        self.assertEqual(env["PATH"], "/kept/bin")
+        self.assertEqual(base, before, "the caller's mapping is not modified")
+
+    def test_worker_env_defaults_to_the_process_environment(self):
+        with mock.patch.dict(os.environ, self.poisoned_env()):
+            env = self.runner._build_worker_env("src-dir", self.root)
+        self.assertIsolated(env)
+
+    def run_under_poisoned_parent(self, repo_root: Path, test_file: str) -> tuple[dict[str, object], Path]:
+        """Run one module through `_run_module` while os.environ names locations under `caller`."""
+        caller = self.root / "caller"
+        directories = ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                       "XDG_STATE_HOME", "XDG_RUNTIME_DIR")
+        for name in directories:
+            (caller / name).mkdir(parents=True)
+        poison = {
+            **{name: str(caller / name) for name in directories},
+            "PITLOOP_DB_PATH": str(caller / "poison.db"),
+            "PITLOOP_STATE_PATH": str(caller / "poison-state.json"),
+            "PITLOOP_PROFILE": "unknown-profile",
+            "PITLOOP_ROLE": "executor",
+            "PITLOOP_PLANNER_PANE": "w9:p9",
+            "OCX_ROLE": "executor",
+            "HERDR_PANE_ID": "w9:p9",
+        }
+        with mock.patch.dict(os.environ, poison):
+            result = self.runner._run_module((str(repo_root), str(REPO_ROOT / "src"), test_file))
+        return result, caller
+
+    def assertCallerUntouched(self, caller: Path) -> None:
+        self.assertEqual([str(p.relative_to(caller)) for p in caller.rglob("*") if not p.is_dir()], [])
+
+    def test_real_module_passes_under_a_poisoned_parent_environment(self):
+        result, caller = self.run_under_poisoned_parent(REPO_ROOT, "test_cli.py")
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertGreater(result["ran"], 0)
+        self.assertCallerUntouched(caller)
+
+    def test_a_writing_worker_cannot_reach_any_caller_location(self):
+        repo = self.root / "repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "tests" / "test_probe.py").write_text(WRITER_PROBE)
+        result, caller = self.run_under_poisoned_parent(repo, "test_probe.py")
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertEqual(result["ran"], 1)
+        self.assertCallerUntouched(caller)
 
 
 if __name__ == "__main__":
