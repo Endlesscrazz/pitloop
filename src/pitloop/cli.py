@@ -44,7 +44,7 @@ from .active_override import (
     warn_override_problem,
 )
 from .adapters import (
-    CodexAdapter, _attempt_marker, build_headless_argv, ensure_claude_worktree_trusted,
+    CodexAdapter, _attempt_marker, build_headless_argv, build_worker_env, ensure_claude_worktree_trusted,
     ensure_worktree_trusted, get_adapter, model_cli_args, prune_worktree_trust,
 )
 from .doctor import run_harness_doctor
@@ -56,6 +56,7 @@ from .harnesses import (
     build_registry,
     harness_sends_model,
     is_canonical_harness,
+    is_executable_available,
     model_compatible_with_harness,
     resolve_harness_spec,
     resolve_model_for_harness,
@@ -123,6 +124,9 @@ from .contracts import (
 from .critic import (
     CriticError,
     DEFAULT_MAX_DIFF_CHARS,
+    build_critic_command,
+    extract_cli_review_envelope,
+    resolve_executed_model_id,
     review_identity_payload,
     HARD_MAX_ROUNDS,
     MAX_AUTO_ROUNDS,
@@ -184,6 +188,10 @@ from .failover_cooldown import (
     select_healthy_failover,
 )
 from .finding_tracker import attribute_fold_churn, attribute_task_merge, scan_post_merge_regressions
+from .goal_verifier import (
+    GoalVerificationReport, GoalVerifierRequest, GoalVerifierResponse, _remove_tree, _tree_git,
+    run_capability_probe, verify_goal,
+)
 from .goal_watch import (
     EXIT_ERROR, EXIT_QUIET, WatchConfig, WatchMemo, WatchResult, run_goal_watch,
 )
@@ -219,6 +227,7 @@ from .loop_engine import (
     format_planner_rulings,
     check_goal_executor_policy,
     check_goal_reviewer_policy,
+    combine_goal_policies,
     goal_policy_lanes,
     load_goal_contract,
     load_task_goal_executor_policy,
@@ -282,6 +291,7 @@ from .skill_match import format_skill_pointers, match_skills
 from .schema import (
     ALLOWED_TRANSITIONS,
     StateSnapshot,
+    TaskContract,
     default_db_path,
     default_diagnostics_path,
     default_logs_dir,
@@ -9731,6 +9741,7 @@ def _stored_goal(db_path: Path, goal_id: str) -> dict[str, Any] | None:
 
 _LOOP_POLL_SEC = 0.25
 _LOOP_HEARTBEAT_SAMPLE_SEC = 2.0
+_GOAL_VERIFIER_TIMEOUT_SEC = 600.0
 
 
 def _headless_loop_argv(plan: Any, workdir: Path, *, restricted: bool = False) -> tuple[str, ...]:
@@ -9894,6 +9905,9 @@ def _build_loop_callbacks(
     Each callback works on the task's own worktree and branch. The merge callback
     only ever targets the envelope's wave/* branch, never main or master.
 
+    The goal gate callbacks (pre-launch probe, final verification) only run for a goal that declares
+    [[checks]] or a result.
+
     Also returns the failover options for run_unattended_loop: the cooldown store path and
     TTL, the harness registry, the failover chain rule, and the per-task executor resolver
     that applies an active executor override (a quota failover lifts it for the replacement).
@@ -9921,11 +9935,11 @@ def _build_loop_callbacks(
     # identity comes from here so launch and review always agree.
     loop_authors: dict[str, tuple[str, str]] = {}
 
-    def _launch_author(executor: str) -> tuple[str, str]:
+    def _launch_author(executor: str, model: str | None = None) -> tuple[str, str]:
         """The (harness, model) a loop worker for this executor launches with."""
         author_adapter = get_adapter(executor, custom_harnesses=cfg.harnesses)
         sends = getattr(author_adapter, "sends_model", True)  # duck-typed adapters predate the property
-        return author_adapter.kind, (author_adapter.default_model if sends else "auto")
+        return author_adapter.kind, ((model or author_adapter.default_model) if sends else "auto")
     resolved_auto: dict[str, str] = {}
 
     def _goal_policies(envelope_field: str, column: str) -> list[Any]:
@@ -10994,8 +11008,120 @@ def _build_loop_callbacks(
                 mode="config" if effective_mode == "config" else "derived",
             )[1]
 
+    def _possible_authors() -> list[tuple[str, str]]:
+        """Every (harness, model) that may write code: the tasks', the failover chain's, the allowed ones."""
+        authors: list[tuple[str, str]] = []
+        for spec in envelope.tasks:
+            executor, model, _decision = _resolve_worker_target(spec)
+            authors.append(_launch_author(executor, model))
+        fallbacks = [
+            name for harness, _model in tuple(authors)
+            for name in (failover_chain_fn(harness) if effective_mode == "config" else envelope.failover_executors)
+        ]
+        allowed = combine_goal_policies(_goal_policies("executor_policy", "allowed_executors_json"), "executors")
+        if isinstance(allowed, Mapping):
+            fallbacks += allowed.get("executors") or ()
+        for name in fallbacks:
+            try:
+                harness, model = _launch_author(name)
+            except ValueError:
+                continue  # no such harness: it can never launch
+            if _executor_problem(harness, model, model != "auto") is None:  # a refused one never launches
+                authors.append((harness, model))
+        return list(dict.fromkeys(authors))
+
+    def _reviewer_policy() -> Any:
+        return combine_goal_policies(_goal_policies("reviewer_policy", "allowed_reviewers_json"), "reviewers")
+
+    def capability_probe_fn() -> Any:
+        return run_capability_probe(
+            machine.connection, project=project, repo_root=repo_root, goal_id=envelope.goal_id,
+            wave_branch=envelope.wave_branch, checks=envelope.checks, author_identities=_possible_authors(),
+            reviewer_policy=_reviewer_policy(), custom_harnesses=cfg.harnesses,
+            available_fn=is_executable_available,
+        )
+
+    def _run_goal_verifier(request: GoalVerifierRequest) -> GoalVerifierResponse:
+        """Run one read-only verifier CLI in a throwaway worktree of exactly the verified wave commit."""
+        def not_started(reason: str) -> GoalVerifierResponse:
+            return GoalVerifierResponse(exit_code=None, output=f"verifier not started: {reason}", cost_usd=0.0)
+
+        # The checks may have run for long: a stop or the wall clock wins over a new paid process.
+        stopped = _loop_stop_reason()
+        if stopped is not None:
+            return not_started(stopped)
+        timeout = min(_GOAL_VERIFIER_TIMEOUT_SEC, loop_started + float(envelope.wall_clock_sec) - time.monotonic())
+        if timeout <= 0:
+            return not_started("wall_clock_cap: the loop wall-clock limit is reached")
+        harness, model = request.target.harness, request.target.model
+        spec = registry[harness]
+        # Scrubbed: the diff is untrusted text. Only the harness's own sign-in and settings location pass.
+        environment = build_worker_env(TaskContract(
+            project=project, task_id="goal-verify", repo_root=str(repo_root), goal=request.goal_id, tier=3,
+        ), scrub=True)
+        environment["OCX_ROLE"] = "critic"
+        for key in (*spec.auth_env_vars, *spec.optional_auth_env_vars,
+                    f"{harness.upper()}_HOME", f"{harness.upper()}_CONFIG_DIR"):
+            if os.environ.get(key):
+                environment[key] = os.environ[key]
+        holder = Path(tempfile.mkdtemp(prefix="pitloop-goal-verifier-")).resolve()
+        tree = holder / "wave"
+        try:
+            try:
+                _tree_git(repo_root, "worktree", "add", "--quiet", "--detach", str(tree), request.wave_sha)
+                command = build_critic_command(
+                    harness, model, tree, request.prompt, use_stdin=True, custom_harnesses=cfg.harnesses,
+                    mcp_allowlist=_effective_mcp_allowlist(cfg, project),
+                )
+            except (WorktreeError, CriticError, ValueError) as error:
+                return not_started(f"{type(error).__name__}: {error}")
+            # A template that takes the prompt as an argument gets nothing on stdin.
+            in_argv = any("{prompt}" in token for token in spec.critic_argv_template)
+            try:
+                result = subprocess.run(
+                    command, cwd=tree, capture_output=True, text=True, timeout=timeout, env=environment,
+                    start_new_session=True, **({"stdin": subprocess.DEVNULL} if in_argv else {"input": request.prompt}),
+                )
+            except subprocess.TimeoutExpired:  # it ran, so what it spent is unknown
+                return GoalVerifierResponse(exit_code=124, output=f"the verifier timed out after {timeout:g}s")
+            except OSError as error:
+                return not_started(f"{type(error).__name__}: {error}")
+        finally:
+            leftover = _remove_tree(repo_root, holder, tree)
+            if leftover:
+                record_diagnostic("goal_verifier_worktree_left", leftover, command="loop", project=project)
+        stdout, stderr = result.stdout or "", result.stderr or ""
+        output, observed = extract_cli_review_envelope(harness, stdout)
+        # stderr first: a CLI's own model header is there, and the answer in stdout must not pose as one.
+        executed = resolve_executed_model_id(
+            harness, model, cli_output=f"{stderr}\n{stdout}", observed_model=observed)
+        sent = harness_sends_model(harness, role="critic", custom=cfg.harnesses)
+        cost, cost_status = harness_usage_cost(stdout, model=executed if sent or executed != model else "auto")
+        exit_code = result.returncode
+        if exit_code != 0:
+            output = (stderr or stdout or "no diagnostic output").strip()
+        reported = executed if executed not in (model, "auto") else None
+        if reported is not None:
+            # The goal's rules hold for the model that ran, not only for the one that was asked for.
+            problem = check_goal_reviewer_policy(
+                _reviewer_policy(), harness, reported, model_sent=True, custom_harnesses=cfg.harnesses)
+            if problem is not None:
+                exit_code, output = 1, f"reviewer_policy_violation: the executed model is not allowed: {problem}"
+        return GoalVerifierResponse(
+            exit_code=exit_code, output=output, cost_usd=None if cost_status == "unknown" else cost, model=reported)
+
+    def goal_verify_fn(verified_run_id: str) -> GoalVerificationReport:
+        return verify_goal(
+            machine.connection, run_id=verified_run_id, project=project, repo_root=repo_root,
+            goal_id=envelope.goal_id, wave_branch=envelope.wave_branch, base_sha=envelope.base_sha,
+            verifier_fn=_run_goal_verifier, checks=envelope.checks, result_text=envelope.result_summary,
+            reviewer_policy=_reviewer_policy(), custom_harnesses=cfg.harnesses,
+            available_fn=is_executable_available,
+        )
+
     return {
         "worker_fn": worker_fn, "verify_fn": verify_fn, "critic_fn": critic_fn, "merge_fn": merge_fn,
+        "capability_probe_fn": capability_probe_fn, "goal_verify_fn": goal_verify_fn,
         "hook_hash_fn": hook_hash_fn,
         "cooldown_path": default_cooldown_path(),
         "cooldown_ttl_sec": cfg.default_failover_cooldown_sec,
@@ -11156,7 +11282,7 @@ def _loop(arguments: argparse.Namespace) -> int:
         ))
         if getattr(arguments, "execute", False) and deferred:
             raise EnvelopeValidationError(
-                f"goal_fields_not_enforced_yet: {', '.join(deferred)}. This version cannot enforce them, so "
+                f"goal_fields_not_enforced_yet: {', '.join(deferred)}. This version cannot read or enforce them, so "
                 "--execute is refused with 0 workers launched. --dry-run still validates the file."
             )
         runtime = resolve_loop_runtime(envelope.isolation)
@@ -11225,7 +11351,7 @@ def _loop(arguments: argparse.Namespace) -> int:
                     "run_id", "status", "merged_tasks", "parked_tasks", "skipped_tasks",
                     "verified_merged_count", "parked_count", "skipped_count",
                     "failovers", "stop_reason", "spent_usd", "cost_status", "unknown_cost_operations",
-                    "runtime",
+                    "runtime", "capability_probe", "goal_verification",
                 )
             }
             if arguments.json:
@@ -11243,6 +11369,13 @@ def _loop(arguments: argparse.Namespace) -> int:
                     print(f"  [parked] {tid}: {why}")
                 for tid, why in (summary["skipped_tasks"] or {}).items():
                     print(f"  [skipped] {tid}: {why}")
+                probe, verification = summary["capability_probe"], summary["goal_verification"]
+                if probe:
+                    print(f"  [goal probe] {probe.get('status')}")
+                if verification:
+                    # A summary may carry the verifier's whole answer; its first line names every check.
+                    first_line = (str(verification.get("summary") or "").splitlines() or ["-"])[0]
+                    print(f"  [goal verification] {verification['outcome']}: {first_line}")
             # Only a run where every task was verified and wave-integrated is a success;
             # a parked-only or partly parked run never exits 0.
             return 0 if summary["status"] == "completed" else 1
