@@ -123,11 +123,21 @@ sys.exit(step.get("exit", 0))
 '''
 
 CRITIC_SCRIPT = r'''
-import json, sys
+import json, os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 prompt = sys.stdin.read()
+nonce = re.search(r"\[BEGIN RESULT (verify-[0-9a-f]{16})\]", prompt)
+if nonce:  # the final goal verification, not a Stage 2 review
+    with (HERE / "verifier_calls.jsonl").open("a", encoding="utf-8") as stream:
+        seen = sorted(str(path) for path in Path("src").glob("*"))
+        stream.write(json.dumps({"prompt": prompt, "cwd": str(Path.cwd()), "src": seen,
+                                 "env": sorted(os.environ)}) + "\n")
+    reply = json.loads((HERE / "verifier.json").read_text())
+    reply["result"] = reply["result"].replace("{nonce}", nonce[1])
+    sys.stdout.write(json.dumps(reply))
+    sys.exit(0)
 calls = HERE / "critic_calls.jsonl"
 prior = len(calls.read_text().splitlines()) if calls.exists() else 0
 with calls.open("a", encoding="utf-8") as stream:
@@ -1069,27 +1079,31 @@ class LockedGoalCliTests(GoalContractCliBase):
         self.assertTrue(record["allow_override"])
         self.assertEqual(record["widened"], ["--spend 6 (contract 5)"])
 
-    def test_unenforced_fields_refuse_execute_but_register_and_dry_run(self):
+    def test_checks_and_result_are_enforced_now(self):
         action = "create"
-        for field, extra in (
-            ("[[checks]]", '[[checks]]\nid = "c"\ncmd = "true"\n'),
-            ("result", 'result = "the feature works"\n'),
-            # An accepted spend cap never opens the way for a field that is still unenforced.
-            ("[[checks]]", 'agents_cap_usd = 1\ndriver_cap_usd = 1\n[[checks]]\nid = "c"\ncmd = "true"\n'),
-            ("result", 'agents_cap_usd = 1\ndriver_cap_usd = 1\nresult = "the feature works"\n'),
-        ):
-            with self.subTest(field=field):
+        for extra in ('[[checks]]\nid = "c"\ncmd = "true"\n', 'result = "the feature works"\n',
+                      'max_goal_repair_rounds = 1\n[result]\nsummary = "the feature works"\n'):
+            with self.subTest(extra=extra):
                 self.contract(extra=extra)
                 self.register(action)
                 action = "update"
                 code, payload, out, err = self.start(execute=False)
                 self.assertEqual(code, 0, err + out)
-                self.assertIn(field, payload["not_enforced_yet"])
-                code, _, out, err = self.start()
-                self.assertNotEqual(code, 0)
-                self.assertIn("goal_fields_not_enforced_yet", out + err)
-                self.assertIn(field, out + err)
-                self.assert_nothing_launched()
+                self.assertEqual(payload["not_enforced_yet"], [])
+
+    def test_malformed_stored_contract_json_refuses_execute(self):
+        self.contract(extra='[[checks]]\nid = "c"\ncmd = "true"\n')
+        self.register()
+        for column in ("checks_json", "limits_json"):
+            (good,), = self.sql(f"SELECT {column} FROM goals WHERE goal_id = 'e2e'")
+            for bad in ("not json", '"text"', "{}" if column == "checks_json" else "[]", '[{"id": "c"}]'):
+                with self.subTest(column=column, bad=bad):
+                    self.sql(f"UPDATE goals SET {column} = ? WHERE goal_id = 'e2e'", bad)
+                    code, _, out, err = self.start()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(f"goal_fields_not_enforced_yet: {column}", out + err)
+            self.sql(f"UPDATE goals SET {column} = ? WHERE goal_id = 'e2e'", good)
+        self.assert_nothing_launched()
 
     def test_spend_caps_are_accepted_stored_and_execute(self):
         self.contract(extra="agents_cap_usd = 40\ndriver_cap_usd = 2.5\n")
@@ -1425,6 +1439,195 @@ class GoalPolicyCliTests(GoalContractCliBase):
                 self.assertEqual(repair.call_count, repairs, err + out)
                 if not repairs:
                     self.assertIn("executor_policy_violation", out + err)
+
+
+class GoalGateCliTests(GoalContractCliBase):
+    """The pre-launch probe and the final 3-state gate through the real CLI, worker, checks and verifier."""
+
+    PASS = {"result": "The wave delivers it.\nVERDICT:{nonce}:pass", "total_cost_usd": 0.03}
+    REVIEWERS = '[reviewers]\nallowed = ["fixturecritic"]\n'
+
+    def setUp(self):
+        super().setUp()
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        harnesses = config["harnesses"]
+        # A worker of the same vendor as fixturecritic, a reviewer that really sends its model, and one
+        # whose CLI is not installed.
+        harnesses["fixturegoogle"] = {**harnesses["fixture"], "family": "google-labs", "model_provider": "google"}
+        harnesses["fixturesender"] = {
+            **harnesses["fixturecritic"], "family": "sender-labs", "default_model": "gemini-fixture",
+            "critic_argv_template": [*harnesses["fixturecritic"]["critic_argv_template"], "{model}"],
+        }
+        harnesses["fixturemissing"] = {
+            **harnesses["fixturecritic"], "family": "missing-labs", "executable": str(self.root / "no-such-cli"),
+        }
+        # The default chain's harness sends a model of no known vendor: the probe would rightly refuse it.
+        del config["defaults"]
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.main_sha = self.git("rev-parse", "HEAD")
+        self.verifier(self.PASS)
+
+    def verifier(self, reply):
+        (self.fixture_dir / "verifier.json").write_text(json.dumps(reply), encoding="utf-8")
+
+    def verifier_calls(self):
+        path = self.fixture_dir / "verifier_calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def gated(self, *commands, extra="", reviewers=REVIEWERS, **options):
+        checks = "".join(f'[[checks]]\nid = "c{n}"\ncmd = "{cmd}"\n' for n, cmd in enumerate(commands, start=1))
+        self.contract(extra=f'{extra}result = "src/t1.py sets A"\n{reviewers}{checks}', **options)
+
+    def assert_stopped(self, status, *, launched=1, verifier_calls=0):
+        """The run ended as `status` with exit 1; the stored row agrees and main never moved."""
+        code, payload, out, err = self.start()
+        self.assertIsNotNone(payload, err + out)
+        self.assertEqual((code, payload["status"]), (1, status), err + out)
+        (stored, ended, reason), = self.sql(
+            "SELECT status, ended_at, stop_reason FROM loop_runs WHERE run_id = ?", payload["run_id"])
+        self.assertEqual((stored, reason), (status, payload["stop_reason"]))
+        self.assertTrue(ended)
+        self.assertEqual(len(self.calls()), launched)
+        self.assertEqual(len(self.verifier_calls()), verifier_calls)
+        self.assertEqual(self.wave_exists(), bool(launched), "a merged wave is kept, never removed")
+        self.assert_main_untouched()
+        return payload
+
+    def assert_main_untouched(self):
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.main_sha)
+        self.assertNotIn("pitloop-goal-verif", self.git("worktree", "list", "--porcelain"))
+
+    def test_happy_path_completes_with_an_independent_nonce_verdict(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["harnesses"]["fixturecritic"]["auth_env_vars"] = ["FIXTURE_LOGIN"]
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.gated("test -f src/t1.py", tier=2)
+        self.critic_config({"fields": {"total_cost_usd": 0.02, "reviewed_files": ["src/t1.py"]}})
+        with patch.dict(os.environ, {"FIXTURE_LOGIN": "x", "FIXTURECRITIC_HOME": "x", "OTHER_TOKEN": "x"}):
+            code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual(payload["capability_probe"]["status"], "ready")
+        self.assertEqual(payload["goal_verification"]["outcome"], "pass")
+        self.assertEqual((payload["spent_usd"], payload["cost_status"]), (0.05, "reported"))
+        self.assertEqual((self.critic_calls(), len(self.verifier_calls())), (1, 1))
+        call, = self.verifier_calls()
+        self.assertEqual(call["src"], ["src/t1.py"], "the verifier sees the wave commit, not the checkout")
+        self.assertNotEqual(call["cwd"], str(self.repo))
+        self.assertIn("src/t1.py sets A", call["prompt"])
+        self.assertLessEqual({"FIXTURE_LOGIN", "FIXTURECRITIC_HOME"}, set(call["env"]))
+        self.assertNotIn("OTHER_TOKEN", call["env"], "the verifier gets no secret of anything else")
+        row, = self.sql("SELECT run_id, outcome, wave_sha, verifier_harness, verifier_provider, cost_usd "
+                        "FROM goal_verifications")
+        self.assertEqual(row, (payload["run_id"], "pass", self.git("rev-parse", "wave/e2e"),
+                               "fixturecritic", "google", 0.03))
+        self.assert_main_untouched()
+        # A restart launches no worker again, and verifies the same wave afresh.
+        code, _, out, err = self.start(as_json=False)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("[goal probe] ready", out)
+        self.assertIn("[goal verification] pass: all 1 checks passed", out)
+        self.assertEqual((len(self.calls()), len(self.verifier_calls())), (1, 2))
+
+    def test_a_blocked_probe_launches_no_worker(self):
+        for missing, options in (
+            ("teleport", {"reviewers": self.REVIEWERS + '[[checks]]\nid = "t"\ncmd = "true"\nrequires = ["teleport"]\n'}),
+            ("independent_verifier", {"executor": "fixturegoogle"}),
+            ("independent_verifier", {"extra": 'failover_executors = ["fixturegoogle"]\n'}),
+            ("independent_verifier", {"reviewers": self.REVIEWERS + '[executors]\nallowed = ["fixture", "fixturegoogle"]\n'}),
+            ("independent_verifier", {"reviewers": '[reviewers]\nallowed = ["fixturemissing"]\n'}),
+        ):
+            with self.subTest(missing=missing, options=options):
+                self.gated("true", **options)
+                payload = self.assert_stopped("could_not_check", launched=0)
+                self.assertEqual(payload["capability_probe"]["missing_capabilities"], [missing])
+                self.assertIn(missing, payload["stop_reason"])
+                self.assertIsNone(payload["goal_verification"])
+                self.assertEqual(payload["cost_status"], "zero_fixture")
+
+    def test_exit_zero_without_a_nonce_verdict_could_not_check(self):
+        self.gated("true")
+        self.verifier({"result": "Everything looks good to me. pass", "total_cost_usd": 0.03})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertIn("no_nonce_verdict", payload["stop_reason"])
+        self.assertEqual(payload["spent_usd"], 0.03)
+
+    def test_six_of_nine_unrun_checks_are_all_named(self):
+        self.gated("true", "exit 127", "exit 126", "true", "no-such-command-here", "exit 124",
+                   "echo 'Ran 0 tests in 0.000s'; exit 5", "exit 125", "true")
+        payload = self.assert_stopped("could_not_check")
+        unrun = ["c2", "c3", "c5", "c6", "c7", "c8"]
+        self.assertEqual(payload["goal_verification"]["unrun_checks"], unrun)
+        self.assertIn(f"unrun checks: {', '.join(unrun)}", payload["stop_reason"])
+        self.assertIn("6 of 9 checks did not run", payload["goal_verification"]["summary"])
+        self.assertEqual(payload["cost_status"], "zero_fixture")
+
+    def test_authors_that_exhaust_every_reviewer_could_not_check(self):
+        self.gated("true", extra='failover_executors = ["fixturegoogle"]\n')
+        self.scenario({"t1": [{"stdout": ZERO + "\n429 rate limit exceeded\n", "exit": 1},
+                              {"write": {"src/t1.py": "A = 1\n"}, "stdout": ZERO}]})
+        # The real probe already refuses this chain (see above); the final gate must not rely on that.
+        with patch("ocx.cli.run_capability_probe", return_value={"status": "ready"}):
+            payload = self.assert_stopped("could_not_check", launched=2)
+        self.assertEqual(self.sql("SELECT harness FROM loop_task_authors ORDER BY id"),
+                         [("fixture",), ("fixturegoogle",)])
+        self.assertEqual(payload["goal_verification"]["missing_capabilities"], ["independent_verifier"])
+
+    def test_a_failed_check_fails_the_goal_and_keeps_the_wave(self):
+        self.gated("true", "grep -q 'A = 2' src/t1.py")
+        payload = self.assert_stopped("failed_goal_check")
+        self.assertIn("failed checks: c2", payload["stop_reason"])
+        self.assertEqual(self.git("show", "wave/e2e:src/t1.py"), "A = 1")
+        self.assertEqual(payload["merged_tasks"], ["t1"])
+
+    def test_a_verifier_fail_verdict_fails_the_goal(self):
+        self.gated("true")
+        self.verifier({**self.PASS, "result": "A is wrong.\nVERDICT:{nonce}:fail"})
+        self.assert_stopped("failed_goal_check", verifier_calls=1)
+
+    def test_an_unknown_verifier_cost_is_reported_as_unknown(self):
+        self.gated("true")
+        self.verifier({"result": self.PASS["result"]})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
+        self.assertEqual((payload["cost_status"], payload["unknown_cost_operations"]), ("unknown", ["goal_verify"]))
+
+    def test_an_invalid_verifier_cost_never_passes(self):
+        self.gated("true")
+        self.verifier({**self.PASS, "total_cost_usd": -1.0})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertEqual(payload["cost_status"], "unknown")
+
+    def test_goal_stop_wins_before_the_gate_and_before_the_verifier(self):
+        def stopping(real):
+            def run(*args, **kwargs):
+                result = real(*args, **kwargs)
+                self.assertEqual(self.cli("goal", "stop", "e2e", "--reason", "operator")[0], 0)
+                return result
+            return run
+
+        from ocx.goal_verifier import run_goal_checks
+
+        self.gated("true")
+        for target, real, verified in (
+            ("ocx.loop_engine._record_task_merge", _record_task_merge, False),
+            ("ocx.goal_verifier.run_goal_checks", run_goal_checks, True),
+        ):
+            with self.subTest(target=target), patch(target, stopping(real)):
+                payload = self.assert_stopped("stopped_goal")
+                self.assertEqual(payload["goal_verification"] is not None, verified)
+                self.assertEqual(payload["spent_usd"], 0.0)
+            self.assertEqual(self.cli("goal", "resume", "e2e")[0], 0)
+
+    def test_an_executed_model_outside_the_policy_never_passes(self):
+        policy = '[reviewers]\nallowed = ["fixturesender"]\nallowed_models = ["gemini-fixture"]\n'
+        self.gated("true", reviewers=policy)
+        self.verifier({**self.PASS, "model": "gemini-other"})
+        payload = self.assert_stopped("could_not_check", verifier_calls=1)
+        self.assertIn("reviewer_policy_violation", payload["stop_reason"])
+        self.assertEqual(payload["spent_usd"], 0.03, "a refused verdict was still paid for")
+        self.verifier({**self.PASS, "model": "gemini-fixture"})
+        code, payload, out, err = self.start()
+        self.assertEqual((code, payload["status"]), (0, "completed"), err + out)
 
 
 class Counter:

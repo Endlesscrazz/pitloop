@@ -27,6 +27,9 @@ import uuid
 
 from .dag import _task_walls_overlap
 from .harnesses import build_registry, resolve_harness_spec, resolve_model_for_harness
+from .goal_verifier import (
+    GOAL_VERIFICATION_OUTCOMES, GoalCheckError, GoalCheckSpec, parse_goal_checks, run_capability_probe,
+)
 from .failover_cooldown import (
     DEFAULT_FAILOVER_COOLDOWN_SEC,
     cooldown_family_for_harness,
@@ -43,6 +46,7 @@ from .schema import (
     LEDGER_TABLES_DDL, LOOP_RESTART_DDL, apply_ledger_pragmas, assert_database_not_retired, ddl_transaction,
     execute_ddl_script, schema_is_current,
 )
+from .verifier import redact_secret
 
 
 def _accepts_candidate(fn: Callable[..., Any]) -> bool:
@@ -162,11 +166,12 @@ _GOAL_LIMIT_KEYS = frozenset({
     "spend_cap_usd", "wall_clock_hours", "wall_clock_sec", "max_fix_rounds", "max_consecutive_failures",
     "isolation", "critic_profile", "failover_executors", "worker_watchdog_sec", "max_session_pct",
     "max_weekly_pct", "hook_paths", "question_timeout_sec", "agents_cap_usd", "driver_cap_usd",
+    "max_goal_repair_rounds",
 })
 _GOAL_PICK_KEYS = _GOAL_IDENTITY_KEYS | _GOAL_LIMIT_KEYS
 _GOAL_SECTION_KEYS: dict[str, frozenset[str]] = {
     "goal": _GOAL_PICK_KEYS | {"result", "result_summary"},
-    "limits": _GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"},
+    "limits": _GOAL_LIMIT_KEYS,
     "executors": frozenset({"allowed", "allowed_executors", "allowed_models", "models", "require_explicit_model"}),
     "reviewers": frozenset({"allowed", "allowed_reviewers", "allowed_models", "models"}),
     "result": frozenset({"summary", "description"}),
@@ -182,7 +187,7 @@ _GOAL_ARRAY_KEYS: dict[str, frozenset[str]] = {
 }
 _GOAL_ROOT_KEYS = _GOAL_PICK_KEYS | {"goal", "limits", "tasks", "reviewers", "executors", "checks", "result"}
 # Declared but not enforced yet: `loop start --execute` refuses them instead of ignoring them.
-# No limit key is deferred now (`goal watch` enforces the spend caps); [[checks]] and result still are.
+# Nothing is deferred now: `goal watch` enforces the spend caps, the goal gate [[checks]] and result.
 _DEFERRED_GOAL_KEYS: tuple[str, ...] = ()
 
 
@@ -265,19 +270,29 @@ def _parse_policy_section(raw: Mapping[str, Any], section: str, list_key: str) -
 
 def _declared_deferred_fields(raw: Mapping[str, Any]) -> tuple[str, ...]:
     sections = [raw.get("goal") or {}, raw.get("limits") or {}, raw]
-    found: list[str] = []
-    if raw.get("checks"):
-        found.append("[[checks]]")
-    goal_section = raw.get("goal") or {}
-    if any(value not in (None, "", {}, []) for value in (
-        raw.get("result"), goal_section.get("result"), goal_section.get("result_summary"),
-    )):
-        found.append("result")
-    found.extend(
+    return tuple(
         key for key in _DEFERRED_GOAL_KEYS
         if any(section.get(key) not in (None, "") for section in sections)
     )
-    return tuple(found)
+
+
+def _goal_result_text(raw: Mapping[str, Any]) -> str:
+    """The declared result of a goal: a string, or a table with summary or description; "" when absent."""
+    goal_section = raw.get("goal") or {}
+    for label, value in (
+        ("[goal].result_summary", goal_section.get("result_summary")),
+        ("[goal].result", goal_section.get("result")), ("result", raw.get("result")),
+    ):
+        if value in (None, "", {}, []):
+            continue
+        text = (value.get("summary") or value.get("description")) if isinstance(value, Mapping) else value
+        if not isinstance(text, str) or not text.strip():
+            # Never dropped in silence: a declared result turns the final goal gate on.
+            raise EnvelopeValidationError(
+                f"{label} must be a non-empty string or a table with a summary or description, got {value!r}"
+            )
+        return text.strip()
+    return ""
 
 
 # --- executor / model / reviewer policy (one rule for every spawn path) ---
@@ -373,6 +388,30 @@ def check_goal_reviewer_policy(
         goal_policy, "reviewers", "reviewer", reviewer, resolved_model,
         model_sent=model_sent, custom=custom_harnesses,
     )
+
+
+def combine_goal_policies(policies: Sequence[Any], list_key: str) -> Any:
+    """One policy that allows only what every given policy allows; None when there is none.
+
+    A malformed policy is returned as it is, so the policy check refuses everything under it.
+    """
+    combined: dict[str, Any] = {}
+    for raw in policies:
+        if raw is None:
+            continue
+        policy = _load_policy(raw)
+        if not isinstance(policy, Mapping) or not policy or not all(
+            isinstance(policy[key], (list, tuple)) and policy[key]
+            and all(isinstance(item, str) and item.strip() for item in policy[key])
+            for key in (list_key, "models") if key in policy
+        ):
+            return raw
+        for key, value in policy.items():
+            if key in (list_key, "models") and key in combined:
+                combined[key] = [item for item in combined[key] if item in value]
+            else:
+                combined[key] = value or combined.get(key, value)
+    return combined or None
 
 
 def goal_policy_lanes(goal_policy: Any, *, custom_harnesses: Mapping[str, Any] | None = None) -> list[str] | None:
@@ -485,6 +524,14 @@ class GoalEnvelope:
     # Who answers reviewer questions (None: an "ask" parks its task at once) and for how long to wait.
     owner_planner: str | None = None
     question_timeout_sec: float = DEFAULT_QUESTION_TIMEOUT_SEC
+    # What the whole goal must deliver. Either of the first two turns the final goal gate on.
+    checks: tuple[GoalCheckSpec, ...] = ()
+    result_summary: str = ""
+    max_goal_repair_rounds: int = 0
+
+    @property
+    def has_goal_gate(self) -> bool:
+        return bool(self.checks or self.result_summary.strip())
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -1165,6 +1212,11 @@ def load_goal_envelope_toml(
     if owner_planner is not None and not isinstance(owner_planner, str):
         raise EnvelopeValidationError(f"owner_planner must be a string, got {owner_planner!r}")
 
+    try:
+        checks = parse_goal_checks(raw)
+    except GoalCheckError as error:
+        raise EnvelopeValidationError(str(error)) from error
+
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list):
         raise EnvelopeValidationError("goal.toml must define a [[tasks]] array")
@@ -1239,7 +1291,33 @@ def load_goal_envelope_toml(
         deferred_fields=_declared_deferred_fields(raw),
         owner_planner=(owner_planner or "").strip() or None,
         question_timeout_sec=_question_timeout(_pick("question_timeout_sec", DEFAULT_QUESTION_TIMEOUT_SEC)),
+        checks=checks,
+        result_summary=_goal_result_text(raw),
+        max_goal_repair_rounds=_goal_repair_rounds(_pick("max_goal_repair_rounds", 0)),
     )
+
+
+def _goal_repair_rounds(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise EnvelopeValidationError(f"max_goal_repair_rounds must be an integer of at least 0, got {value!r}")
+    return value
+
+
+def _validate_goal_checks(checks: Any) -> None:
+    """Hold checks built in code to the same rules as [[checks]] tables."""
+    if not isinstance(checks, (tuple, list)) or not all(isinstance(item, GoalCheckSpec) for item in checks):
+        raise EnvelopeValidationError(f"checks must be a sequence of GoalCheckSpec, got {checks!r}")
+    try:
+        parse_goal_checks([
+            {"id": item.check_id, "cmd": item.command, "timeout_sec": item.timeout_sec,
+             "capabilities": item.capabilities,
+             **{key: value for key, value in (
+                 ("name", item.name), ("probe_cmd", item.probe_cmd), ("description", item.description),
+             ) if value not in (None, "")}}
+            for item in checks
+        ])
+    except GoalCheckError as error:
+        raise EnvelopeValidationError(str(error)) from error
 
 
 def _question_timeout(value: Any) -> float:
@@ -1291,17 +1369,11 @@ def load_goal_contract(path: Path) -> GoalContract:
     validate_goal_envelope(envelope)
     goal_section = raw.get("goal") or {}
     limits_section = raw.get("limits") or {}
-    result = next((
-        value for value in (goal_section.get("result_summary"), goal_section.get("result"), raw.get("result"))
-        if value not in (None, "", {}, [])
-    ), None)
-    if isinstance(result, dict):
-        result = result.get("summary") or result.get("description")
     limits = {
         key: source[key]
         # Later sources win, matching the loader's [goal] > [limits] > top-level order.
         for source in (raw, limits_section, goal_section)
-        for key in (_GOAL_LIMIT_KEYS | {"max_goal_repair_rounds"})
+        for key in _GOAL_LIMIT_KEYS
         if key in source
     }
 
@@ -1318,7 +1390,7 @@ def load_goal_contract(path: Path) -> GoalContract:
         columns={
             "spec_path": str(goal_file.path.resolve()),
             "spec_sha256": goal_file.spec_sha256,
-            "result_summary": None if result is None else str(result),
+            "result_summary": envelope.result_summary or None,
             "checks_json": _json(raw.get("checks")),
             "limits_json": _json(limits or None),
             "allowed_reviewers_json": _json(envelope.reviewer_policy),
@@ -1328,22 +1400,22 @@ def load_goal_contract(path: Path) -> GoalContract:
 
 
 def stored_deferred_fields(goal: Mapping[str, Any]) -> tuple[str, ...]:
-    """Not-yet-enforced fields declared by a stored goal contract (unreadable JSON counts)."""
+    """Fields of a stored goal contract that cannot be enforced: malformed JSON, or a deferred key."""
     found: list[str] = []
-    if goal.get("result_summary"):
-        found.append("result")
-    for column, label in (("checks_json", "[[checks]]"), ("limits_json", "limits_json")):
-        text = goal.get(column)
-        if text is None:
-            continue
-        value = _load_policy(text)
-        if column == "checks_json":
-            if value is False or value:
-                found.append(label)
-        elif not isinstance(value, Mapping):
-            found.append(label)
+    if goal.get("checks_json") is not None:
+        checks = _load_policy(goal["checks_json"])
+        try:
+            readable = isinstance(checks, list) and parse_goal_checks(checks) is not None
+        except GoalCheckError:
+            readable = False
+        if not readable:
+            found.append("checks_json")
+    if goal.get("limits_json") is not None:
+        limits = _load_policy(goal["limits_json"])
+        if not isinstance(limits, Mapping):
+            found.append("limits_json")
         else:
-            found.extend(key for key in _DEFERRED_GOAL_KEYS if value.get(key) not in (None, ""))
+            found.extend(key for key in _DEFERRED_GOAL_KEYS if limits.get(key) not in (None, ""))
     return tuple(found)
 
 
@@ -1531,6 +1603,10 @@ def validate_goal_envelope(envelope: GoalEnvelope) -> None:
     if envelope.owner_planner is not None and not isinstance(envelope.owner_planner, str):
         raise EnvelopeValidationError(f"owner_planner must be a string, got {envelope.owner_planner!r}")
     _question_timeout(envelope.question_timeout_sec)
+    _validate_goal_checks(envelope.checks)
+    if not isinstance(envelope.result_summary, str):
+        raise EnvelopeValidationError(f"result_summary must be a string, got {envelope.result_summary!r}")
+    _goal_repair_rounds(envelope.max_goal_repair_rounds)
 
     wb = envelope.wave_branch
     if not isinstance(wb, str) or not wb:
@@ -2737,6 +2813,40 @@ def _detect_tree_hash_changed(
     return (tree_hash != base_sha), tree_hash
 
 
+# --- final goal gate ---
+
+_GATE_REASON_CHARS = 4000
+
+
+def _gate_report(value: Any) -> dict[str, Any]:
+    """A probe or verification report as a plain dict; anything else is no report."""
+    payload = value.to_dict() if callable(getattr(value, "to_dict", None)) else value
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"expected a report, got {type(value).__name__}")
+    return dict(payload)
+
+
+def _gate_names(value: Any) -> str:
+    return ", ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else ""
+
+
+def _gate_reason(label: str, *parts: tuple[str, str]) -> str:
+    """One bounded, redacted stop reason. The names come first, so a cut only shortens the prose."""
+    text = "; ".join(f"{title}: {detail}" if title else detail for title, detail in parts if detail)
+    return redact_secret(f"{label}: {text or 'no reason was given'}")[:_GATE_REASON_CHARS]
+
+
+def _call_goal_verify(goal_verify_fn: Callable[..., Any], run_id: str) -> Any:
+    """Call goal_verify_fn(run_id), or goal_verify_fn() when it takes no argument."""
+    try:
+        inspect.signature(goal_verify_fn).bind(run_id)
+    except TypeError:
+        return goal_verify_fn()
+    except ValueError:  # a builtin without a signature
+        pass
+    return goal_verify_fn(run_id)
+
+
 @_releases_wave_lease
 def run_unattended_loop(
     conn: sqlite3.Connection,
@@ -2763,6 +2873,8 @@ def run_unattended_loop(
     deliver_question_fn: Callable[[sqlite3.Connection, str], tuple[bool, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     poll_interval_sec: float = DEFAULT_QUESTION_POLL_SEC,
+    capability_probe_fn: Callable[[], Any] | None = None,
+    goal_verify_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated goal DAG unattended inside hard limits onto wave_branch.
 
@@ -2792,6 +2904,15 @@ def run_unattended_loop(
     returns (delivered, receipt or reason)) and only that task waits; the other tasks keep running.
     An answer repeats the round that asked, so it costs no fix round. With nothing else to run the loop
     polls every `poll_interval_sec` (at most MAX_QUESTION_POLL_SEC) and checks every goal guard each time.
+
+    Goal gate: only a goal that declares [[checks]] or a result has one, and it needs `goal_verify_fn`.
+
+    * `capability_probe_fn()` runs before the first worker and returns a CapabilityProbeResult (or its
+      dict). Anything but "ready" ends the run as "could_not_check" with no worker. Without it the loop
+      runs `run_capability_probe` on the envelope itself.
+    * `goal_verify_fn(run_id)` runs once every task is on the wave and returns a GoalVerificationReport (or
+      its dict): "pass" completes the run, "fail" ends it as "failed_goal_check", and everything else,
+      also an exception, as "could_not_check". The wave branch stays as it is in all three cases.
     """
     validate_goal_envelope(envelope)
     if is_autonomous_action_allowed("merge_to_main"):
@@ -2806,6 +2927,10 @@ def run_unattended_loop(
             raise EnvelopeValidationError(
                 "critic_fn is required for Tier 2/3 tasks: " + ", ".join(needs_critic)
             )
+    if envelope.has_goal_gate and goal_verify_fn is None:
+        raise EnvelopeValidationError(
+            "goal_verify_fn is required for a goal that declares [[checks]] or a result"
+        )
     if hook_hash_fn is None and envelope.hook_paths:
         watched = tuple(envelope.hook_paths)
 
@@ -3004,6 +3129,83 @@ def run_unattended_loop(
                 return ("stopped_hook_changed", "hook_set_changed")
         return None
 
+    capability_probe: dict[str, Any] | None = None
+    goal_verification: dict[str, Any] | None = None
+
+    def _probe_goal_gate() -> tuple[str, str] | None:
+        """Prove before the first worker that the finished goal can be verified."""
+        nonlocal capability_probe
+        ready = False
+        try:
+            if capability_probe_fn is not None:
+                result = capability_probe_fn()
+            else:
+                result = run_capability_probe(
+                    conn, project=project, repo_root=repo_key, goal_id=envelope.goal_id,
+                    wave_branch=envelope.wave_branch, checks=envelope.checks,
+                    task_executors=[
+                        resolve_executor_fn(task) if resolve_executor_fn is not None else task.executor
+                        for task in envelope.tasks
+                    ],
+                    failover_executors=envelope.failover_executors, executor_policy=envelope.executor_policy,
+                    reviewer_policy=envelope.reviewer_policy, custom_harnesses=custom_harnesses,
+                )
+            capability_probe = _gate_report(result)
+            ready = capability_probe.get("status") == "ready" and (
+                getattr(result, "ok", capability_probe.get("ok", True)) is True
+            )
+        except Exception as error:  # fail closed: a probe that breaks proves nothing
+            capability_probe = {
+                "status": "could_not_check", "missing_capabilities": [],
+                "reasons": [redact_secret(f"the capability probe failed: {type(error).__name__}: {error}")],
+            }
+        if ready:
+            return None
+        return "could_not_check", _gate_reason(
+            "capability_probe", ("missing", _gate_names(capability_probe.get("missing_capabilities"))),
+            ("", "; ".join(str(item) for item in capability_probe.get("reasons") or ())),
+        )
+
+    def _verify_whole_goal() -> tuple[str, str | None]:
+        """The final gate: (run status, stop reason) once every task is on the wave."""
+        nonlocal goal_verification
+        guard_hit = _check_goal_guards()
+        if guard_hit is not None:
+            return guard_hit
+        try:
+            goal_verification = _gate_report(_call_goal_verify(goal_verify_fn, run_id))
+        except Exception as error:  # fail closed; it may have spent before it broke, so its cost is unknown
+            goal_verification = {
+                "outcome": "could_not_check",
+                "summary": redact_secret(f"the goal verification failed: {type(error).__name__}: {error}"),
+            }
+        report = goal_verification
+        _advance_clock()
+        cost = report.get("cost_usd")
+        if cost is None and type(report.get("verifier_calls")) is int and report["verifier_calls"] == 0:
+            _account_cost({"cost_usd": 0.0, "cost_status": "zero_fixture"}, "goal_verify")  # no model ran
+        else:
+            _account_cost(
+                {"cost_usd": cost, "cost_status": "unknown" if cost is None else "reported"}, "goal_verify",
+            )
+        outcome = report.get("outcome")
+        if outcome not in GOAL_VERIFICATION_OUTCOMES:
+            report.update(outcome="could_not_check", summary=f"unknown goal verification outcome {outcome!r}")
+        elif invalid_cost_reason is not None:
+            report.update(outcome="could_not_check", summary=f"invalid_cost: {invalid_cost_reason}")
+        if report["outcome"] == "pass":
+            return "completed", None
+        if report["outcome"] == "could_not_check":
+            operator_stop = _operator_stop()
+            if operator_stop is not None:
+                return operator_stop
+        reason = _gate_reason(
+            "goal_verification", ("unrun checks", _gate_names(report.get("unrun_checks"))),
+            ("failed checks", _gate_names(report.get("failed_checks"))),
+            ("missing", _gate_names(report.get("missing_capabilities"))), ("", str(report.get("summary") or "")),
+        )
+        return ("failed_goal_check" if report["outcome"] == "fail" else "could_not_check"), reason
+
     lease_refusal = acquire_wave_lease(
         conn, run_id=run_id, goal_id=envelope.goal_id, repo_root=repo_key,
         wave_branch=envelope.wave_branch, now_iso=get_now_iso(),
@@ -3025,6 +3227,10 @@ def run_unattended_loop(
                 f"new task IDs, or reset {envelope.wave_branch} and clear its stale loop_task_merges rows "
                 "through an audited reset"
             )
+        elif envelope.has_goal_gate:
+            probe_block = _probe_goal_gate()
+            if probe_block is not None:
+                final_status, stop_reason = probe_block
     pending_ids = [] if final_status is not None else [tid for tid in pending_ids if tid not in merged_tasks]
 
     owner_planner = (envelope.owner_planner or "").strip()
@@ -3865,7 +4071,7 @@ def run_unattended_loop(
             final_status = str(current_run["status"])
             stop_reason = current_run.get("stop_reason")
         elif set(tasks_by_id).issubset(merged_tasks):
-            final_status = "completed"
+            final_status, stop_reason = _verify_whole_goal() if envelope.has_goal_gate else ("completed", None)
         elif merged_tasks:
             final_status = "completed_with_parked"
         else:
@@ -3912,4 +4118,7 @@ def run_unattended_loop(
         "stop_reason": stop_reason,
         "breakers": breakers.list_breakers(run_id),
         "failovers": list_failover_checkpoints(conn, run_id),
+        # Both None for a goal without a gate; the second also when the gate was never reached.
+        "capability_probe": capability_probe,
+        "goal_verification": goal_verification,
     }
